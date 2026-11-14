@@ -231,6 +231,13 @@ mod tests {
     }
 
     #[test]
+    fn the_global_is_advertised() {
+        let mut globals = crate::globals::Globals::new();
+        globals.initialize();
+        assert!(globals.contains_interface(ZwlrVirtualPointerManagerV1::INTERFACE_NAME));
+    }
+
+    #[test]
     fn the_manager_binds_at_version_two_and_is_hidden_from_sandboxes() {
         assert_eq!(
             ZwlrVirtualPointerManagerV1Global.interface(),

@@ -397,7 +397,8 @@ pub struct SeatState {
     intercepted_keyboard_keys: BTreeSet<u32>,
     intercepted_pointer_buttons: BTreeSet<u32>,
     pub(crate) ime: ImeState,
-    /// Last real libinput event on this seat. Absent until the first one.
+    /// Last real input event on this seat (libinput or a virtual pointer).
+    /// Absent until the first one.
     /// A held key or button does not refresh it, and neither do synthetic
     /// pause releases or focus changes.
     last_real_input: Option<Instant>,
@@ -491,7 +492,7 @@ pub(crate) fn install_x_selection(
 }
 
 impl SeatState {
-    /// Record one real libinput event.
+    /// Record one real input event.
     ///
     /// Idle time starts at this instant. A key or button that stays down does
     /// not call this again, so holding input does not postpone idle.
@@ -1509,6 +1510,17 @@ impl SeatState {
         self.intercepted_pointer_buttons.remove(&button)
     }
 
+    /// `true` while some device holds `button` down on this seat.
+    pub(crate) fn pointer_button_pressed(&self, button: u32) -> bool {
+        self.pressed_buttons.contains(&button)
+    }
+
+    /// Number of buttons held down on this seat, for tests.
+    #[cfg(test)]
+    pub(crate) fn pointer_button_count(&self) -> u32 {
+        self.pointer_button_count
+    }
+
     pub(crate) fn validate_implicit_grab_serial(
         &self,
         client_id: ClientId,
@@ -2187,6 +2199,25 @@ pub(crate) fn monotonic_time_msec() -> u32 {
         .saturating_mul(1000)
         .saturating_add((ts.tv_nsec as u64) / 1_000_000);
     millis.min(u64::from(u32::MAX)) as u32
+}
+
+pub(crate) fn monotonic_time_usec() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+        return 0;
+    }
+    (ts.tv_sec as u64)
+        .saturating_mul(1_000_000)
+        .saturating_add((ts.tv_nsec as u64) / 1_000)
+}
+
+/// Record one real input event: a libinput event, or input from a virtual
+/// pointer. Idle time starts here. Synthetic releases (session pause, a
+/// destroyed virtual pointer) never call this.
+pub(crate) fn record_real_input(state: &mut State, dispatcher: &mut Dispatcher) {
+    let now = Instant::now();
+    state.seat.note_real_input(now);
+    crate::wayland_objects::ext_idle_notification_v1::on_activity(state, dispatcher, now);
 }
 
 pub fn finish_active_drag(state: &mut State, dispatcher: &mut Dispatcher) {

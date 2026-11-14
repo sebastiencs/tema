@@ -3,7 +3,6 @@ use std::{
     os::fd::{AsRawFd, OwnedFd},
     path::Path,
     sync::{Arc, Mutex},
-    time::Instant,
 };
 
 use input::{
@@ -27,7 +26,8 @@ use crate::{
     },
     runner::{Dispatcher, Model, ModelFailure, Redispatcher, ShutdownReason},
     seat::{
-        self, PointerAxisChange, PointerScrollDirection, PointerScrollFrame, PointerScrollSource,
+        self, record_real_input, PointerAxisChange, PointerScrollDirection, PointerScrollFrame,
+        PointerScrollSource,
     },
     state::{InputId, State},
     udev::UdevAction,
@@ -211,12 +211,6 @@ impl From<std::io::Result<PollCompleted>> for LibinputAction {
             Err(error) => Self::PollFailed { message: error.to_string() },
         }
     }
-}
-
-fn record_real_input(state: &mut State, dispatcher: &mut Dispatcher) {
-    let now = Instant::now();
-    state.seat.note_real_input(now);
-    crate::wayland_objects::ext_idle_notification_v1::on_activity(state, dispatcher, now);
 }
 
 impl Model for Libinput {
