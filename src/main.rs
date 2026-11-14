@@ -190,6 +190,7 @@ mod ipc;
 mod libinput;
 mod logger;
 mod object;
+mod output_power;
 mod output_scale;
 mod process;
 mod protocol;

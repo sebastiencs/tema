@@ -184,6 +184,25 @@ pub fn on_protected_frame_presented(
     dispatcher.dispatch_to(client_id, crate::clients::ClientAction::SendSessionLockLocked);
 }
 
+/// An output was powered off while locking. It no longer has to present.
+pub(crate) fn on_output_powered_off(
+    state: &mut State,
+    output_id: crate::state::OutputId,
+    dispatcher: &mut crate::runner::Dispatcher,
+) {
+    if !state.session_lock.release_unpowered_output(output_id) {
+        return;
+    }
+    let Some(lock) = state.session_lock.confirm_if_presented() else {
+        return;
+    };
+    let client_id = lock.client_id();
+    if let Some(mut lock) = lock.try_ref_mut(state) {
+        lock.mark_locked_sent();
+    }
+    dispatcher.dispatch_to(client_id, crate::clients::ClientAction::SendSessionLockLocked);
+}
+
 fn release_lock(
     client: &mut Client,
     state: &mut State,
@@ -411,8 +430,16 @@ pub(crate) fn accept_lock(
     let keep_focus = state.session_lock.phase() == SessionLockPhase::Abandoned;
     let focus = capture_focus(state);
     let outputs = enabled_outputs(state);
+    let unpowered = outputs
+        .iter()
+        .copied()
+        .filter(|output_id| !state.output_powered(*output_id))
+        .collect::<Vec<_>>();
     state
         .session_lock
         .install(client_id, lock, keep_focus, focus, outputs);
+    for output_id in unpowered {
+        state.session_lock.release_unpowered_output(output_id);
+    }
     true
 }

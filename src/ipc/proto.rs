@@ -38,10 +38,20 @@ pub enum Request {
         #[serde(default = "one")]
         scale: u32,
     },
+    /// Turn outputs on or off (DPMS). `output` absent or null is every enabled output.
+    SetOutputPower {
+        #[serde(default)]
+        output: Option<String>,
+        on: bool,
+    },
 }
 
 fn default_icon_size() -> u32 {
     32
+}
+
+fn powered_default() -> bool {
+    true
 }
 
 fn one() -> u32 {
@@ -79,6 +89,8 @@ pub enum Response {
     FocusedWindow(Option<Window>),
     WindowIcon(WindowIcon),
     Subscribed,
+    /// `set_output_power` was accepted.
+    Done,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -185,6 +197,9 @@ pub struct Output {
     pub refresh_mhz: i32,
     pub scale: f64,
     pub active_workspace: Option<String>,
+    /// `false` after a power off. Absent from older compositors, read as `true`.
+    #[serde(default = "powered_default")]
+    pub powered: bool,
 }
 
 const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -394,6 +409,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn set_output_power_requests_and_the_done_reply() {
+        let named: Request =
+            serde_json::from_str(r#"{"request":"set_output_power","output":"DP-1","on":false}"#)
+                .unwrap();
+        assert_eq!(named, Request::SetOutputPower { output: Some("DP-1".into()), on: false });
+        let every: Request =
+            serde_json::from_str(r#"{"request":"set_output_power","on":true}"#).unwrap();
+        assert_eq!(every, Request::SetOutputPower { output: None, on: true });
+        assert_eq!(serde_json::to_string(&Reply::Ok(Response::Done)).unwrap(), r#"{"ok":"done"}"#);
+    }
+
+    #[test]
+    fn an_output_without_powered_reads_as_on() {
+        let old: Output = serde_json::from_str(
+            r#"{"name":"DP-1","make":"Dell","model":"U2723QE","description":"","enabled":true,"x":0,"y":0,"width":1,"height":1,"refresh_mhz":60000,"scale":1.0,"active_workspace":null}"#,
+        )
+        .unwrap();
+        assert!(old.powered);
+    }
+
     fn output() -> Output {
         Output {
             name: "DP-1".to_string(),
@@ -408,6 +444,7 @@ mod tests {
             refresh_mhz: 239_960,
             scale: 1.25,
             active_workspace: Some("ws-1-2".to_string()),
+            powered: true,
         }
     }
 
@@ -446,7 +483,7 @@ mod tests {
         );
         assert_json(
             &Reply::Ok(Response::Outputs(vec![output()])),
-            r#"{"ok":{"outputs":[{"name":"DP-1","make":"Dell","model":"U2723QE","description":"Dell Inc. U2723QE","enabled":true,"x":0,"y":0,"width":2560,"height":1440,"refresh_mhz":239960,"scale":1.25,"active_workspace":"ws-1-2"}]}}"#,
+            r#"{"ok":{"outputs":[{"name":"DP-1","make":"Dell","model":"U2723QE","description":"Dell Inc. U2723QE","enabled":true,"x":0,"y":0,"width":2560,"height":1440,"refresh_mhz":239960,"scale":1.25,"active_workspace":"ws-1-2","powered":true}]}}"#,
         );
         assert_json(
             &Reply::Ok(Response::Workspaces(vec![workspace()])),
@@ -488,7 +525,7 @@ mod tests {
         );
         assert_json(
             &Event::Outputs { outputs: vec![output()] },
-            r#"{"event":"outputs","outputs":[{"name":"DP-1","make":"Dell","model":"U2723QE","description":"Dell Inc. U2723QE","enabled":true,"x":0,"y":0,"width":2560,"height":1440,"refresh_mhz":239960,"scale":1.25,"active_workspace":"ws-1-2"}]}"#,
+            r#"{"event":"outputs","outputs":[{"name":"DP-1","make":"Dell","model":"U2723QE","description":"Dell Inc. U2723QE","enabled":true,"x":0,"y":0,"width":2560,"height":1440,"refresh_mhz":239960,"scale":1.25,"active_workspace":"ws-1-2","powered":true}]}"#,
         );
         assert_json(
             &Event::Workspaces { workspaces: vec![] },
@@ -513,7 +550,7 @@ mod tests {
         disabled.active_workspace = None;
         assert_json(
             &Reply::Ok(Response::Outputs(vec![disabled])),
-            r#"{"ok":{"outputs":[{"name":"DP-1","make":"Dell","model":"U2723QE","description":"Dell Inc. U2723QE","enabled":true,"x":0,"y":0,"width":2560,"height":1440,"refresh_mhz":239960,"scale":1.25,"active_workspace":null}]}}"#,
+            r#"{"ok":{"outputs":[{"name":"DP-1","make":"Dell","model":"U2723QE","description":"Dell Inc. U2723QE","enabled":true,"x":0,"y":0,"width":2560,"height":1440,"refresh_mhz":239960,"scale":1.25,"active_workspace":null,"powered":true}]}}"#,
         );
     }
 

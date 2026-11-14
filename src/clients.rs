@@ -262,6 +262,13 @@ pub enum ClientManagerAction {
     GammaControlFailed {
         output_id: OutputId,
     },
+    /// Every client sends `mode` with `powered` to its power controls of this
+    /// output. The value travels with the action, so a fast off/on is seen as
+    /// mode(off) then mode(on).
+    OutputPowerChanged {
+        output_id: OutputId,
+        powered: bool,
+    },
     DiscardSurfacePresentationFeedbacksForBackend {
         drm_id: DrmId,
     },
@@ -738,6 +745,14 @@ impl Model for ClientManager {
                         .dispatch_to(client_id, ClientAction::GammaControlFailed { output_id });
                 }
             }
+            OutputPowerChanged { output_id, powered } => {
+                for client_id in self.set.iter().copied() {
+                    dispatcher.dispatch_to(
+                        client_id,
+                        ClientAction::OutputPowerChanged { output_id, powered },
+                    );
+                }
+            }
             DiscardSurfacePresentationFeedbacksForBackend { drm_id } => {
                 for client_id in self.set.iter().copied() {
                     dispatcher.dispatch_to(
@@ -969,6 +984,10 @@ pub enum ClientAction {
     BackgroundEffectCapabilitiesChanged,
     GammaControlFailed {
         output_id: OutputId,
+    },
+    OutputPowerChanged {
+        output_id: OutputId,
+        powered: bool,
     },
     WorkspaceStateChanged,
     RefreshLayerSurfaces,
@@ -1681,7 +1700,8 @@ impl Client {
         // Surface-local pointer values are logical. A wire-scaled client
         // receives them multiplied by S: positions, relative motion and gesture
         // deltas. Pinch scale and rotation are unitless. wl_touch is not
-        // advertised; tablet and wp_pointer_warp do not exist.
+        // advertised; tablet does not exist. wp_pointer_warp_v1 coordinates are
+        // converted from wire to logical before they reach the seat.
         let scale = dispatcher.wire_scale();
         match event {
             SeatClientEvent::PointerEnter { serial, surface, x, y } => {
@@ -3239,6 +3259,7 @@ impl Client {
         dispatcher: &mut ClientDispatcher,
         output_id: OutputId,
     ) {
+        self.fail_output_power_for_output(state, dispatcher, output_id);
         self.invalidate_gamma_control_for_output(state, dispatcher, output_id);
         self.forget_ctm_state_for_output(state, output_id);
         self.refresh_surface_outputs(state, dispatcher);
@@ -3307,6 +3328,46 @@ impl Client {
             invalidated = true;
         }
         invalidated
+    }
+
+    pub(crate) fn send_output_power_mode(
+        &mut self,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+        output_id: OutputId,
+        powered: bool,
+    ) {
+        let controls = self
+            .iter_resolved_of::<crate::protocol_generated::ZwlrOutputPowerV1Id>(state)
+            .collect::<Vec<_>>();
+        for control in controls {
+            let Some(control) = control.try_ref(state) else {
+                continue;
+            };
+            if control.output_id() == Some(output_id) {
+                control.send_mode(powered, dispatcher);
+            }
+        }
+    }
+
+    /// The output is gone: each of its power controls sends `failed` and turns inert.
+    pub(crate) fn fail_output_power_for_output(
+        &mut self,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+        output_id: OutputId,
+    ) {
+        let controls = self
+            .iter_resolved_of::<crate::protocol_generated::ZwlrOutputPowerV1Id>(state)
+            .collect::<Vec<_>>();
+        for control in controls {
+            let Some(control) = control.try_ref_mut(state) else {
+                continue;
+            };
+            if control.output_id() == Some(output_id) {
+                control.fail(dispatcher);
+            }
+        }
     }
 
     fn forget_ctm_state_for_output(&mut self, state: &mut State, output_id: OutputId) {
@@ -3811,6 +3872,9 @@ impl Model for Client {
                 {
                     request_output(state, output_id, &mut dispatcher);
                 }
+            }
+            OutputPowerChanged { output_id, powered } => {
+                self.send_output_power_mode(state, &mut dispatcher, output_id, powered);
             }
             RefreshLayerSurfaces => {
                 relayout_client_layer_surfaces(self, state, &mut dispatcher);

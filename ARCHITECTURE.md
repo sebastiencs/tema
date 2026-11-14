@@ -185,6 +185,38 @@ The check runs before compositor bindings, the input-method grab, and the lock g
 
 `SwitchTo` is not sent when tema is nested under X11, because session control was not taken, or after session control has been released on shutdown. An error reply logs `could not switch to VT n: …` and leaves the session running. Pause, quiesce, and resume are the existing session pause path: `PauseDevice`, then `Active=false`, then the resume signals on the way back.
 
+## 5.3 Client pointer warps
+
+`wp_pointer_warp_v1` lets a client move the pointer onto its own window (SDL, Wine, Xwayland's `XWarpPointer`). The logic is in `src/input/pointer_warp.rs`. A warp may name the pointer-focus surface or any surface of the same root tree (its subsurfaces and popups). The serial must be the latest `wl_pointer.enter`, sent to that client. The point must be inside the named surface, and a pick at the destination must hit a surface of the same tree. When outputs exist the destination is rounded first, like every pointer move. A warp is refused while the session is inactive or locked, during a compositor move/resize grab or a drag, while the pointer is locked, and outside an active confinement. Refusals are silent: the protocol has no error.
+
+If the pointer stays on the focus surface, the client gets `wl_pointer.warp` (`motion` before version 11) and `frame`. If the pick lands on another surface of the tree, focus moves through the normal `leave`/`enter`. No relative motion is sent. The cursor outputs are refreshed, the outputs under the old and new positions are repainted, and pointer constraints are re-checked, so a persistent lock or confinement can activate at the new position. The global is hidden from sandboxed clients.
+
+## 5.4 Virtual pointer
+
+`zwlr_virtual_pointer_v1` lets wayvnc, KDE Connect and `wlrctl` drive the pointer. It is hidden from sandboxed clients, like the virtual keyboard. Unlike virtual keys, its requests enter the same seat functions as libinput (`handle_pointer_motion`, `handle_pointer_motion_absolute`, `handle_pointer_button`, `handle_pointer_scroll`), so bindings, title-bar clicks, grabs, drags, pointer constraints and the lock gate treat it as a mouse. Accepted input restarts idle timers. Nothing is delivered while the session is paused.
+
+Motion and buttons apply at once; scroll requests wait for `frame` and become one scroll frame. Absolute motion spans the output given to `create_virtual_pointer_with_output`, or the whole layout when there is none or it is gone. Client timestamps are replaced by the compositor clock. Each virtual pointer remembers the buttons it pressed; a press of a button the seat already holds is dropped, and destroy or disconnect releases what is still held.
+
+## 5.5 Output power
+
+`Output::powered` is the wanted DPMS state; `enabled` is whether the output is part of the layout. An off output keeps its mode, layout, workspaces and `wl_output`. Only `output_power::set_output_power` writes `powered`. It sends `DrmAction::SyncPower` to the output's DRM model, `OutputPowerChanged` to every client (each `zwlr_output_power_v1` of that output gets `mode`) and marks the IPC snapshot dirty.
+
+`SyncPower` asks `output_power::power_step` what to do from the session state, `powered`, `DrmOutput::crtc_powered` and whether a flip is in flight. Off disarms the output scheduler and commits `ACTIVE=0` alone, blocking and without an event, once no flip is in flight (`handle_flip_complete` and `handle_flip_watchdog` retry). Wanted on with the CRTC still on sends the idempotent `Restored`, which repairs an off-then-on during a flip. On reuses the VT restore: `arm_crtc_restore` tests a full modeset and leaves it for the next frame, then `Restored` paints one full frame. `render_frame` and `maybe_resume_after_restore` refuse an off output. While the session is paused nothing is committed; the resume restore turns every output on.
+
+`output_power::wake_on_input` is the one wake function. It is called at press sites only: libinput motion, scroll, gestures, key and button presses, touch-down, tablet and pad events; virtual pointer motion, button presses and scroll frames; virtual keyboard presses. Releases never wake, so the release of the binding key does not undo `power-off-outputs`. `seat::record_real_input` stays idle-only. The waking event is still delivered. After a failed power on, input is ignored for one second (`State::output_power_retry_after`).
+
+Clients on an off output behave as during a VT switch: frame callbacks and presentation feedback wait for the first frame after power on, captures stay pending, commit-timing targets are used as is. A fifo barrier falls back after 1 s. A session lock does not wait for an off output: it leaves the `locked` barrier but stays covered.
+
+Controls: `zwlr_output_power_manager_v1` v1, hidden from sandboxed clients, not exclusive; `failed` on output removal or for a disabled output; `invalid_mode` for a mode other than 0/1. Bindings `power-off-outputs` and `power-on-outputs` (skipped while locked); IPC `set_output_power` and `temactl output-power on|off [NAME]`.
+
+### Manual check
+
+1. `wlopm` prints every output `on`. `wlopm --off '*'` darkens them; a mouse move lights them with the desktop intact.
+2. `swayidle -w timeout 5 'wlopm --off \*' resume 'wlopm --on \*'`: screens go dark after 5 s and come back on input.
+3. `temactl output-power off DP-1` darkens that output only; `temactl outputs` shows `(powered off)`; a key press turns it on.
+4. Lock with `swaylock` while screens are off: `swaylock` reports locked at once; waking shows the lock screen, never the desktop.
+5. Turn outputs off, switch VT and back: every output is on.
+
 ## 6. Linux Graphics Stack: The Lower Half
 
 This is the part that usually feels like a wall of acronyms:

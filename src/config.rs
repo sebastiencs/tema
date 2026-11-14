@@ -517,6 +517,10 @@ pub enum CompositorAction {
     ToggleFullscreen,
     /// Flip the keyboard-shortcuts inhibitor of the focused surface. Never inhibited.
     ToggleShortcutsInhibit,
+    /// Turn every enabled output off (DPMS). A press or pointer motion turns them back on.
+    PowerOffOutputs,
+    /// Turn every enabled output back on.
+    PowerOnOutputs,
     /// One-based workspace on the active output's group.
     WorkspaceIndex {
         index: u32,
@@ -1856,6 +1860,12 @@ pub fn execute_action(state: &mut State, dispatcher: &mut Dispatcher, action: Co
                 state, dispatcher,
             );
         }
+        CompositorAction::PowerOffOutputs => {
+            crate::output_power::set_all_outputs_power(state, dispatcher, false);
+        }
+        CompositorAction::PowerOnOutputs => {
+            crate::output_power::set_all_outputs_power(state, dispatcher, true);
+        }
         CompositorAction::WorkspaceIndex { index } => {
             select_workspace_index(state, dispatcher, index);
         }
@@ -1908,6 +1918,12 @@ fn compositor_action_from_file(
             index,
             CompositorAction::ToggleShortcutsInhibit,
         ),
+        "power-off-outputs" => {
+            unit_action(description, &action, command, index, CompositorAction::PowerOffOutputs)
+        }
+        "power-on-outputs" => {
+            unit_action(description, &action, command, index, CompositorAction::PowerOnOutputs)
+        }
         "workspace-index" => indexed_action(description, &action, command, index, |index| {
             CompositorAction::WorkspaceIndex { index }
         }),
@@ -4374,6 +4390,70 @@ mod tests {
                 &xkb,
             );
             assert!(error.is_err(), "toggle-shortcuts-inhibit accepted `{extra}`");
+        }
+    }
+
+    #[test]
+    fn power_off_outputs_parses() {
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::parse_for_test(
+            r#"
+            [bindings]
+            "Super+P" = { action = "power-off-outputs" }
+            "#,
+            &xkb,
+        )
+        .unwrap();
+        let actions: Vec<_> = config
+            .bindings
+            .into_iter()
+            .map(|binding| binding.action)
+            .collect();
+        assert_eq!(actions, vec![CompositorAction::PowerOffOutputs]);
+
+        for extra in ["command = \"x\"", "index = 1"] {
+            let error = RuntimeConfig::parse_for_test(
+                &format!(
+                    r#"
+                    [bindings]
+                    "Super+P" = {{ action = "power-off-outputs", {extra} }}
+                    "#
+                ),
+                &xkb,
+            );
+            assert!(error.is_err(), "power-off-outputs accepted `{extra}`");
+        }
+    }
+
+    #[test]
+    fn power_on_outputs_parses() {
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::parse_for_test(
+            r#"
+            [bindings]
+            "Super+P" = { action = "power-on-outputs" }
+            "#,
+            &xkb,
+        )
+        .unwrap();
+        let actions: Vec<_> = config
+            .bindings
+            .into_iter()
+            .map(|binding| binding.action)
+            .collect();
+        assert_eq!(actions, vec![CompositorAction::PowerOnOutputs]);
+
+        for extra in ["command = \"x\"", "index = 1"] {
+            let error = RuntimeConfig::parse_for_test(
+                &format!(
+                    r#"
+                    [bindings]
+                    "Super+P" = {{ action = "power-on-outputs", {extra} }}
+                    "#
+                ),
+                &xkb,
+            );
+            assert!(error.is_err(), "power-on-outputs accepted `{extra}`");
         }
     }
 

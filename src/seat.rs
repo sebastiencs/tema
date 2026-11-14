@@ -357,7 +357,10 @@ pub struct SeatState {
     pub(crate) keyboard_focus: Option<SurfaceFocus>,
     keyboard_focus_history: VecDeque<SurfaceFocus>,
     pub(crate) pointer_button_count: u32,
-    pressed_buttons: BTreeSet<u32>,
+    /// Buttons held on this seat, each with the press id that took it down.
+    pressed_buttons: BTreeMap<u32, u64>,
+    /// Source of press ids. Bumped for every press the seat accepts.
+    button_press_epoch: u64,
     last_pointer_press: Option<PointerPressState>,
     last_keyboard_trigger: Option<KeyboardTriggerState>,
     cursor: CursorState,
@@ -397,7 +400,8 @@ pub struct SeatState {
     intercepted_keyboard_keys: BTreeSet<u32>,
     intercepted_pointer_buttons: BTreeSet<u32>,
     pub(crate) ime: ImeState,
-    /// Last real libinput event on this seat. Absent until the first one.
+    /// Last real input event on this seat (libinput or a virtual pointer).
+    /// Absent until the first one.
     /// A held key or button does not refresh it, and neither do synthetic
     /// pause releases or focus changes.
     last_real_input: Option<Instant>,
@@ -419,7 +423,8 @@ impl Default for SeatState {
             keyboard_focus: None,
             keyboard_focus_history: VecDeque::new(),
             pointer_button_count: 0,
-            pressed_buttons: BTreeSet::new(),
+            pressed_buttons: BTreeMap::new(),
+            button_press_epoch: 0,
             last_pointer_press: None,
             last_keyboard_trigger: None,
             cursor,
@@ -491,7 +496,7 @@ pub(crate) fn install_x_selection(
 }
 
 impl SeatState {
-    /// Record one real libinput event.
+    /// Record one real input event.
     ///
     /// Idle time starts at this instant. A key or button that stays down does
     /// not call this again, so holding input does not postpone idle.
@@ -1308,6 +1313,14 @@ impl SeatState {
         self.last_pointer_enter = None;
     }
 
+    /// `serial` is the latest `wl_pointer.enter` serial, and that enter went to
+    /// `client_id`. The enter is recorded when it is queued, so a newer enter the
+    /// client has not read yet makes its older serial fail (intended).
+    pub(crate) fn pointer_enter_serial_matches(&self, client_id: ClientId, serial: u32) -> bool {
+        self.last_pointer_enter
+            .is_some_and(|enter| enter.client_id == client_id && enter.serial == serial)
+    }
+
     pub fn pointer_cursor_request_allowed(&self, client_id: ClientId, serial: u32) -> bool {
         if !self
             .pointer_focus
@@ -1499,6 +1512,23 @@ impl SeatState {
 
     fn take_intercepted_pointer_button(&mut self, button: u32) -> bool {
         self.intercepted_pointer_buttons.remove(&button)
+    }
+
+    /// `true` while some device holds `button` down on this seat.
+    pub(crate) fn pointer_button_pressed(&self, button: u32) -> bool {
+        self.pressed_buttons.contains_key(&button)
+    }
+
+    /// The press id that holds `button` down, if any. A release clears it, so
+    /// a later press of the same button gets a new id.
+    pub(crate) fn pointer_button_press_id(&self, button: u32) -> Option<u64> {
+        self.pressed_buttons.get(&button).copied()
+    }
+
+    /// Number of buttons held down on this seat, for tests.
+    #[cfg(test)]
+    pub(crate) fn pointer_button_count(&self) -> u32 {
+        self.pointer_button_count
     }
 
     pub(crate) fn validate_implicit_grab_serial(
@@ -1731,13 +1761,22 @@ pub fn handle_pointer_button(
     );
 
     let serial = state.seat.next_serial();
-    state
-        .seat
-        .record_pointer_button(button_state, serial, pointer_focus.map(|focus| focus.target));
-    if button_state == 1 {
-        state.seat.pressed_buttons.insert(button);
-    } else {
-        state.seat.pressed_buttons.remove(&button);
+    // A press of a button another device already holds is not a new press. It
+    // must not add to the press count, so the one release that follows balances.
+    let duplicate_press = button_state == 1 && state.seat.pointer_button_pressed(button);
+    if !duplicate_press {
+        state.seat.record_pointer_button(
+            button_state,
+            serial,
+            pointer_focus.map(|focus| focus.target),
+        );
+        if button_state == 1 {
+            state.seat.button_press_epoch += 1;
+            let epoch = state.seat.button_press_epoch;
+            state.seat.pressed_buttons.insert(button, epoch);
+        } else {
+            state.seat.pressed_buttons.remove(&button);
+        }
     }
 
     if button_state != 1 && state.seat.take_intercepted_pointer_button(button) {
@@ -1892,7 +1931,7 @@ pub fn gate_for_session_lock(state: &mut State, dispatcher: &mut Dispatcher) {
         abort_pointer_interactive_grab(state, dispatcher, time);
     }
     let keys = state.keyboard.pressed_keys().to_u32s();
-    let buttons: Vec<u32> = state.seat.pressed_buttons.iter().copied().collect();
+    let buttons: Vec<u32> = state.seat.pressed_buttons.keys().copied().collect();
     for key in keys {
         handle_keyboard_key(state, dispatcher, key, 0, time);
     }
@@ -1915,7 +1954,7 @@ pub fn quiesce_for_session_pause(state: &mut State, dispatcher: &mut Dispatcher)
         abort_pointer_interactive_grab(state, dispatcher, time);
     }
     let keys = state.keyboard.pressed_keys().to_u32s();
-    let buttons: Vec<u32> = state.seat.pressed_buttons.iter().copied().collect();
+    let buttons: Vec<u32> = state.seat.pressed_buttons.keys().copied().collect();
     for key in keys {
         handle_keyboard_key(state, dispatcher, key, 0, time);
     }
@@ -2181,6 +2220,25 @@ pub(crate) fn monotonic_time_msec() -> u32 {
     millis.min(u64::from(u32::MAX)) as u32
 }
 
+pub(crate) fn monotonic_time_usec() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+        return 0;
+    }
+    (ts.tv_sec as u64)
+        .saturating_mul(1_000_000)
+        .saturating_add((ts.tv_nsec as u64) / 1_000)
+}
+
+/// Record one real input event: a libinput event, or input from a virtual
+/// pointer. Idle time starts here. Synthetic releases (session pause, a
+/// destroyed virtual pointer) never call this.
+pub(crate) fn record_real_input(state: &mut State, dispatcher: &mut Dispatcher) {
+    let now = Instant::now();
+    state.seat.note_real_input(now);
+    crate::wayland_objects::ext_idle_notification_v1::on_activity(state, dispatcher, now);
+}
+
 pub fn finish_active_drag(state: &mut State, dispatcher: &mut Dispatcher) {
     crate::input::toplevel_drag::end(state, dispatcher, ToplevelDragEnd::Cancelled);
     let Some(drag) = state.seat.clear_active_drag() else {
@@ -2362,6 +2420,20 @@ pub(crate) fn clamp_pointer_to_outputs(state: &mut State) {
     };
     state.seat.pointer_pos.0 = clamped_x as f64;
     state.seat.pointer_pos.1 = clamped_y as f64;
+}
+
+/// Cursor bookkeeping after the compositor moved the pointer without device
+/// motion: the same tail as `handle_pointer_motion`, minus focus and DnD.
+pub(crate) fn after_pointer_warp(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    old_pointer_pos: (f64, f64),
+) {
+    refresh_visible_cursor_surface_outputs(state, dispatcher);
+    if state.seat.cursor_is_visible() {
+        let new_pointer_pos = state.seat.pointer_position();
+        request_outputs_for_points(state, [old_pointer_pos, new_pointer_pos], dispatcher);
+    }
 }
 
 fn output_bounds(state: &State) -> Option<crate::region::RectI> {
@@ -8025,6 +8097,24 @@ mod xdg_seat_tests {
     }
 
     #[test]
+    fn pointer_enter_serial_matches_only_the_latest_enter_of_that_client() {
+        let mut seat = SeatState::default();
+        assert!(!seat.pointer_enter_serial_matches(ClientId::from_raw(7), 100));
+
+        seat.record_pointer_enter(ClientId::from_raw(7), 100);
+        assert!(seat.pointer_enter_serial_matches(ClientId::from_raw(7), 100));
+        assert!(!seat.pointer_enter_serial_matches(ClientId::from_raw(7), 99));
+        assert!(!seat.pointer_enter_serial_matches(ClientId::from_raw(8), 100));
+
+        seat.record_pointer_enter(ClientId::from_raw(8), 101);
+        assert!(!seat.pointer_enter_serial_matches(ClientId::from_raw(7), 100));
+        assert!(seat.pointer_enter_serial_matches(ClientId::from_raw(8), 101));
+
+        seat.clear_pointer_enter();
+        assert!(!seat.pointer_enter_serial_matches(ClientId::from_raw(8), 101));
+    }
+
+    #[test]
     fn pointer_cursor_request_accepts_active_grab_serial_for_focused_client() {
         let mut seat = SeatState::default();
         let focus = fake_focus(ClientId::from_raw(7), WlSurfaceId::from(50));
@@ -8614,7 +8704,7 @@ mod xdg_seat_tests {
         let client_id = ClientId::from_raw(7);
         let surface = fake_focus(client_id, WlSurfaceId::from(50));
         state.keyboard.update_key(30, true);
-        state.seat.pressed_buttons.insert(0x110);
+        state.seat.pressed_buttons.insert(0x110, 1);
         state.seat.pointer_button_count = 1;
         state.seat.keyboard_focus = Some(surface);
         state.seat.remember_keyboard_focus(surface);

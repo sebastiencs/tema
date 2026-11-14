@@ -319,6 +319,9 @@ pub struct Output {
     pub name: String,
     pub description: String,
     pub enabled: bool,
+    /// Wanted DPMS state. `false` keeps the output in the layout with its CRTC off.
+    /// Written only by `output_power::set_output_power`. Independent of `enabled`.
+    pub powered: bool,
     pub current_mode: OutputMode,
     pub preferred_mode: Option<OutputMode>,
     /// SDR image description for this connector. Untagged surfaces stay passthrough.
@@ -380,6 +383,7 @@ impl Output {
             name: String::new(),
             description: String::new(),
             enabled: false,
+            powered: true,
             current_mode: OutputMode { width: 0, height: 0, refresh_millihz: 0 },
             preferred_mode: None,
             color_description: color_manager.srgb_gamma22(),
@@ -1148,6 +1152,8 @@ pub struct State {
     pub next_workspace_serial: u32,
     pub backend_syncobj_globals: BTreeMap<DrmId, GlobalName>,
     pub session_active: bool,
+    /// After a failed power-on TEST_ONLY, input before this instant does not retry.
+    pub output_power_retry_after: Option<Instant>,
     /// Live `ext_idle_notification_v1` objects. Destroying the manager does not clear this.
     pub idle_notifications: Vec<Resolved<ExtIdleNotificationV1Id>>,
     /// Shared linux-dmabuf format table. `None` until the first refresh.
@@ -1313,6 +1319,7 @@ impl State {
             next_workspace_serial: 1,
             backend_syncobj_globals: Default::default(),
             session_active: true,
+            output_power_retry_after: None,
             idle_notifications: Vec::new(),
             dmabuf_feedback: None,
             dmabuf_feedbacks: Vec::new(),
@@ -4916,6 +4923,13 @@ impl State {
             .is_some_and(|size| size > 0)
     }
 
+    /// `false` for an unknown output and after a DPMS-style power off.
+    pub fn output_powered(&self, output_id: OutputId) -> bool {
+        self.outputs
+            .try_get(output_id)
+            .is_some_and(|output| output.powered)
+    }
+
     pub fn output_supports_ctm_control(&self, output_id: OutputId) -> bool {
         self.outputs
             .try_get(output_id)
@@ -4947,6 +4961,13 @@ impl State {
     /// `zwp_virtual_keyboard_manager_v1` is advertised to every client. The
     /// check stays in one place so a later privilege model can refuse the bind.
     pub fn client_allows_virtual_keyboard(&self, _client: &crate::clients::Client) -> bool {
+        true
+    }
+
+    /// `zwlr_virtual_pointer_manager_v1` is advertised to every client that is
+    /// not sandboxed. The check stays in one place so a later privilege model
+    /// can make a client's virtual pointers inert.
+    pub fn client_allows_virtual_pointer(&self, _client: &crate::clients::Client) -> bool {
         true
     }
 
@@ -6471,6 +6492,7 @@ mod tests {
             name: "left".to_string(),
             description: String::new(),
             enabled: true,
+            powered: true,
             current_mode: OutputMode { width: 100, height: 50, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
@@ -6498,6 +6520,7 @@ mod tests {
             name: "right".to_string(),
             description: String::new(),
             enabled: true,
+            powered: true,
             current_mode: OutputMode { width: 120, height: 80, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
@@ -6535,6 +6558,7 @@ mod tests {
             name: "first".to_string(),
             description: String::new(),
             enabled: true,
+            powered: true,
             current_mode: OutputMode { width: 100, height: 100, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
@@ -6562,6 +6586,7 @@ mod tests {
             name: "second".to_string(),
             description: String::new(),
             enabled: true,
+            powered: true,
             current_mode: OutputMode { width: 100, height: 100, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
@@ -6599,6 +6624,7 @@ mod tests {
             name: "left".to_string(),
             description: String::new(),
             enabled: true,
+            powered: true,
             current_mode: OutputMode { width: 100, height: 100, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
@@ -6626,6 +6652,7 @@ mod tests {
             name: "right".to_string(),
             description: String::new(),
             enabled: true,
+            powered: true,
             current_mode: OutputMode { width: 100, height: 100, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
@@ -6677,6 +6704,7 @@ mod tests {
             name: "blank".to_string(),
             description: String::new(),
             enabled: true,
+            powered: true,
             current_mode: OutputMode { width: 0, height: 0, refresh_millihz: 0 },
             preferred_mode: None,
             color_description: stock_output_color(),
@@ -6704,6 +6732,7 @@ mod tests {
             name: "real".to_string(),
             description: String::new(),
             enabled: true,
+            powered: true,
             current_mode: OutputMode { width: 100, height: 80, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),

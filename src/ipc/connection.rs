@@ -193,6 +193,16 @@ impl IpcConnection {
         if let Ok(Request::Subscribe { events }) = serde_json::from_str::<Request>(line) {
             return self.subscribe(state, &events, dispatcher);
         }
+        if let Ok(Request::SetOutputPower { output, on }) = serde_json::from_str::<Request>(line) {
+            let reply = match crate::output_power::outputs_by_name(state, output.as_deref()) {
+                Ok(_) => {
+                    dispatcher.dispatch(IpcServerAction::SetOutputPower { output, on });
+                    Reply::Ok(Response::Done)
+                }
+                Err(error) => Reply::Error(error),
+            };
+            return self.enqueue_or_close(&proto::encode_line(&reply));
+        }
         self.enqueue_or_close(&handle_line(state, line))
     }
 
@@ -281,6 +291,9 @@ pub(crate) fn handle_line(state: &State, line: &str) -> Vec<u8> {
             Reply::Ok(Response::FocusedWindow(snapshot::build(state).focused_window))
         }
         Ok(Request::Subscribe { .. }) => Reply::Ok(Response::Subscribed),
+        Ok(Request::SetOutputPower { .. }) => {
+            Reply::Error("set_output_power needs a connection".to_string())
+        }
         Ok(Request::WindowIcon { id, size, scale }) => {
             match snapshot::window_icon(state, id, size, scale) {
                 Ok(icon) => Reply::Ok(Response::WindowIcon(icon)),
@@ -314,9 +327,8 @@ fn request_error(line: &str) -> String {
         return "malformed request".to_string();
     };
     match name {
-        "version" | "outputs" | "workspaces" | "focused_window" | "subscribe" | "window_icon" => {
-            "malformed request".to_string()
-        }
+        "version" | "outputs" | "workspaces" | "focused_window" | "subscribe" | "window_icon"
+        | "set_output_power" => "malformed request".to_string(),
         other => format!("unknown request `{other}`"),
     }
 }
@@ -586,6 +598,35 @@ mod tests {
             .unwrap();
         assert!(connection.closing);
         assert!(connection.out_queue.is_empty());
+    }
+
+    #[test]
+    fn set_output_power_replies_done_and_asks_the_server() {
+        let mut connection = open_connection();
+        let mut dispatcher = Dispatcher::default();
+        let mut state = state_for_tests();
+        let output = state.insert_output(crate::test_support::test_output_drm1(0, 0, 800, 600));
+        let name = state.outputs.get(output).name.clone();
+        let line =
+            format!("{{\"request\":\"set_output_power\",\"output\":\"{name}\",\"on\":false}}\n");
+        assert!(connection.ingest(&state, line.as_bytes(), &mut dispatcher));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert!(matches!(
+            dispatcher
+                .test_take_queued_actions::<IpcServerAction>()
+                .as_slice(),
+            [IpcServerAction::SetOutputPower { on: false, .. }]
+        ));
+
+        assert!(connection.ingest(
+            &state,
+            b"{\"request\":\"set_output_power\",\"output\":\"DP-9\",\"on\":false}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"error\":\"no output named `DP-9`\"}\n");
+        assert!(dispatcher
+            .test_take_queued_actions::<IpcServerAction>()
+            .is_empty());
     }
 
     #[test]

@@ -313,6 +313,7 @@ impl OutputScheduler {
             || !self.restore_confirmed
             || !state.session_active
             || self.session_active
+            || !state.output_powered(self.output_id)
         {
             return;
         }
@@ -846,6 +847,53 @@ mod tests {
         dispatcher.test_count_queued_action(|action: &DrmAction| {
             matches!(action, DrmAction::RenderFrame { .. })
         })
+    }
+
+    #[test]
+    fn a_restore_leaves_a_powered_off_output_disarmed() {
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output(
+            BackendOutputRef::new(DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "test-output",
+        ));
+        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut dispatcher = Dispatcher::default();
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Disarm, &mut dispatcher)
+            .unwrap();
+        state.session_active = true;
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::SessionChanged { active: true },
+                &mut dispatcher,
+            )
+            .unwrap();
+
+        state.outputs.get_mut(output_id).powered = false;
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Restored, &mut dispatcher)
+            .unwrap();
+        assert!(!scheduler.session_active);
+        assert_eq!(render_frames(&dispatcher), 0);
+
+        state.outputs.get_mut(output_id).powered = true;
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Restored, &mut dispatcher)
+            .unwrap();
+        assert!(scheduler.session_active);
+        assert_eq!(render_frames(&dispatcher), 1);
+
+        // Restored is idempotent: the clock is not restarted.
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Restored, &mut dispatcher)
+            .unwrap();
+        assert_eq!(render_frames(&dispatcher), 1);
     }
 
     #[test]

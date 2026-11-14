@@ -76,6 +76,7 @@ pub(crate) enum IpcServerAction {
     Subscribed { id: IpcConnectionId, topics: BTreeSet<proto::Topic> },
     Refresh,
     Bell { window: Option<u64> },
+    SetOutputPower { output: Option<String>, on: bool },
     Stop,
 }
 
@@ -234,6 +235,15 @@ impl Model for IpcServer {
             }
             IpcServerAction::Refresh => self.refresh(state, dispatcher),
             IpcServerAction::Bell { window } => self.bell(window, dispatcher),
+            IpcServerAction::SetOutputPower { output, on } => {
+                if let Ok(output_ids) =
+                    crate::output_power::outputs_by_name(state, output.as_deref())
+                {
+                    for output_id in output_ids {
+                        crate::output_power::set_output_power(state, dispatcher, output_id, on);
+                    }
+                }
+            }
             IpcServerAction::Stop => {
                 state.ipc_enabled = false;
                 self.stop(dispatcher);

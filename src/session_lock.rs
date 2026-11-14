@@ -51,6 +51,9 @@ pub struct SessionLock {
     outputs: BTreeMap<OutputId, LockOutput>,
     focus: PreLockFocus,
     locked_sent: bool,
+    /// A required output left the barrier because it was powered off. Only then
+    /// may a barrier with no required output confirm.
+    released_unpowered: bool,
     /// Bumped when the protected coverage changes. Epoch 0 is the unlocked desktop.
     coverage_epoch: u64,
     /// `(epoch, full frames still owed)` per output. Two frames cover both render buffers.
@@ -66,6 +69,7 @@ impl Default for SessionLock {
             outputs: BTreeMap::new(),
             focus: PreLockFocus::default(),
             locked_sent: false,
+            released_unpowered: false,
             coverage_epoch: 0,
             coverage_applied: BTreeMap::new(),
         }
@@ -133,6 +137,7 @@ impl SessionLock {
         self.owner = Some(client_id);
         self.lock = Some(lock);
         self.locked_sent = false;
+        self.released_unpowered = false;
         self.outputs = outputs
             .into_iter()
             .map(|output_id| {
@@ -349,13 +354,32 @@ impl SessionLock {
     }
 
     /// Every output that was active at acceptance has presented. An empty set does not.
+    /// A barrier emptied by powered-off outputs does.
     pub fn barrier_satisfied(&self) -> bool {
-        self.outputs.values().any(|output| output.required)
+        (self.released_unpowered || self.outputs.values().any(|output| output.required))
             && self
                 .outputs
                 .values()
                 .filter(|output| output.required)
                 .all(|output| output.presented)
+    }
+
+    /// A powered-off output cannot present. While `Locking`, it leaves the
+    /// acceptance barrier but stays covered, so its first frame after power-on
+    /// is the lock scene.
+    pub fn release_unpowered_output(&mut self, output_id: OutputId) -> bool {
+        if self.phase != SessionLockPhase::Locking || self.locked_sent {
+            return false;
+        }
+        let Some(output) = self.outputs.get_mut(&output_id) else {
+            return false;
+        };
+        if !output.required {
+            return false;
+        }
+        output.required = false;
+        self.released_unpowered = true;
+        true
     }
 
     /// Move `Locking` to `Locked` once the barrier is met. The caller sends the event.

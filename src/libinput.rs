@@ -3,7 +3,6 @@ use std::{
     os::fd::{AsRawFd, OwnedFd},
     path::Path,
     sync::{Arc, Mutex},
-    time::Instant,
 };
 
 use input::{
@@ -27,7 +26,8 @@ use crate::{
     },
     runner::{Dispatcher, Model, ModelFailure, Redispatcher, ShutdownReason},
     seat::{
-        self, PointerAxisChange, PointerScrollDirection, PointerScrollFrame, PointerScrollSource,
+        self, record_real_input, PointerAxisChange, PointerScrollDirection, PointerScrollFrame,
+        PointerScrollSource,
     },
     state::{InputId, State},
     udev::UdevAction,
@@ -213,12 +213,6 @@ impl From<std::io::Result<PollCompleted>> for LibinputAction {
     }
 }
 
-fn record_real_input(state: &mut State, dispatcher: &mut Dispatcher) {
-    let now = Instant::now();
-    state.seat.note_real_input(now);
-    crate::wayland_objects::ext_idle_notification_v1::on_activity(state, dispatcher, now);
-}
-
 impl Model for Libinput {
     type Action = LibinputAction;
 
@@ -258,6 +252,7 @@ impl Model for Libinput {
                         input::Event::Pointer(pointer) => match pointer {
                             PointerEvent::Motion(motion) => {
                                 record_real_input(state, dispatcher);
+                                crate::output_power::wake_on_input(state, dispatcher);
                                 log::debug!(
                                     "libinput pointer motion dx={} dy={} time={}",
                                     motion.dx(),
@@ -277,6 +272,7 @@ impl Model for Libinput {
                             }
                             PointerEvent::MotionAbsolute(motion) => {
                                 record_real_input(state, dispatcher);
+                                crate::output_power::wake_on_input(state, dispatcher);
                                 let Some(bounds) = current_output_layout_bounds(state) else {
                                     continue;
                                 };
@@ -311,6 +307,9 @@ impl Model for Libinput {
                                     ButtonState::Pressed => 1,
                                     ButtonState::Released => 0,
                                 };
+                                if button_state == 1 {
+                                    crate::output_power::wake_on_input(state, dispatcher);
+                                }
                                 log::debug!(
                                     "libinput pointer button button={} state={} time={}",
                                     button.button(),
@@ -327,10 +326,12 @@ impl Model for Libinput {
                             }
                             PointerEvent::ScrollWheel(wheel) => {
                                 record_real_input(state, dispatcher);
+                                crate::output_power::wake_on_input(state, dispatcher);
                                 deliver_wheel_scroll(state, dispatcher, &wheel)
                             }
                             PointerEvent::ScrollFinger(finger) => {
                                 record_real_input(state, dispatcher);
+                                crate::output_power::wake_on_input(state, dispatcher);
                                 deliver_smooth_scroll(
                                     state,
                                     dispatcher,
@@ -340,6 +341,7 @@ impl Model for Libinput {
                             }
                             PointerEvent::ScrollContinuous(continuous) => {
                                 record_real_input(state, dispatcher);
+                                crate::output_power::wake_on_input(state, dispatcher);
                                 deliver_smooth_scroll(
                                     state,
                                     dispatcher,
@@ -360,6 +362,9 @@ impl Model for Libinput {
                                     KeyState::Pressed => 1,
                                     KeyState::Released => 0,
                                 };
+                                if key_state == 1 {
+                                    crate::output_power::wake_on_input(state, dispatcher);
+                                }
                                 log::debug!(
                                     "libinput keyboard key key={} state={} time={}",
                                     key.key(),
@@ -378,7 +383,14 @@ impl Model for Libinput {
                         },
                         input::Event::Gesture(gesture) => {
                             record_real_input(state, dispatcher);
+                            crate::output_power::wake_on_input(state, dispatcher);
                             deliver_gesture(state, dispatcher, gesture);
+                        }
+                        // Not routed to clients yet; they still mean the user is back.
+                        input::Event::Touch(input::event::TouchEvent::Down(_))
+                        | input::Event::Tablet(_)
+                        | input::Event::TabletPad(_) => {
+                            crate::output_power::wake_on_input(state, dispatcher);
                         }
                         _ => {}
                     }

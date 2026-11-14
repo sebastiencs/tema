@@ -182,6 +182,32 @@ pub(crate) fn release_grabbed_pointer_confine(
     end_confine(state, dispatcher, fields, send_unconfined, false);
 }
 
+/// `true` when no confinement is active, or when the surface-local `local` of
+/// `surface` lies inside the active confinement's effective region. Everything
+/// else refuses (fail closed): a confinement on another surface, or an active
+/// id whose object is gone (the next recheck clears that id).
+pub(crate) fn active_confine_allows(
+    state: &State,
+    surface: Resolved<WlSurfaceId>,
+    local: (f64, f64),
+) -> bool {
+    let Some(id) = state.seat.active_pointer_confine else {
+        return true;
+    };
+    let Some(fields) = confine_fields(state, id) else {
+        return false;
+    };
+    if fields.surface != surface {
+        return false;
+    }
+    let Some(placed) = placed_region(state, &fields) else {
+        return false;
+    };
+    placed
+        .effective
+        .contains(local.0.floor() as i32, local.1.floor() as i32)
+}
+
 fn warp_active_confine_into_region(state: &mut State, dispatcher: &mut Dispatcher) {
     let Some(id) = state.seat.active_pointer_confine else {
         return;
@@ -284,7 +310,7 @@ fn global_from_origin(origin: (i32, i32), local: (f64, f64)) -> (f64, f64) {
     (origin.0 as f64 + local.0, origin.1 as f64 + local.1)
 }
 
-fn warp_pointer(
+pub(crate) fn warp_pointer(
     state: &mut State,
     dispatcher: &mut Dispatcher,
     focus: SurfaceFocusPick,
