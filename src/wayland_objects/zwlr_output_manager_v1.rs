@@ -535,6 +535,28 @@ mod tests {
     }
 
     #[test]
+    fn the_head_reports_adaptive_sync_changes() {
+        let mut fixture = two_outputs();
+        let first = fixture.first;
+        {
+            let output = &mut fixture.state.outputs[first];
+            output.vrr_capable = true;
+            output.vrr_range = Some(crate::scheduler::frame_clock::VrrRange {
+                min_refresh_millihz: 48_000,
+                max_refresh_millihz: 60_000,
+            });
+        }
+        bind(&mut fixture, 4);
+        let heads = head_ids(&fixture.dispatcher);
+        assert_eq!(args(&fixture.dispatcher, heads[0], 13), vec![1]);
+        fixture.dispatcher = Dispatcher::default();
+        fixture.state.outputs[first].management.adaptive_sync = Some(false);
+        refresh(&mut fixture);
+        assert_eq!(args(&fixture.dispatcher, heads[0], 13), vec![0]);
+        assert_eq!(args(&fixture.dispatcher, 5, 1), vec![2]);
+    }
+
+    #[test]
     fn the_head_reports_a_disabled_output() {
         let mut fixture = two_outputs();
         bind(&mut fixture, 4);

@@ -14,7 +14,10 @@ pub(crate) fn adaptive_sync_reported(state: &State, output_id: OutputId) -> bool
     };
     output.vrr_capable
         && output.vrr_range.is_some()
-        && state.config.output_vrr(&output.name) != crate::config::VrrMode::Off
+        && match output.management.adaptive_sync {
+            Some(enabled) => enabled,
+            None => state.config.output_vrr(&output.name) != crate::config::VrrMode::Off,
+        }
 }
 
 /// Accepted distance between a custom refresh and an advertised one.
@@ -68,8 +71,6 @@ pub(crate) enum ConfigFailure {
     ScaleDoesNotFit,
     PositionOverflow,
     AdaptiveSyncUnsupported,
-    /// A change a later phase implements.
-    NotSupportedYet(&'static str),
     Drm(String),
 }
 
@@ -224,22 +225,6 @@ pub(crate) fn plan_configuration(
     Ok(targets)
 }
 
-/// Changes not implemented yet. Later phases delete one line each; Phase 6 deletes
-/// the function and its call.
-fn unsupported_change(state: &State, target: &HeadTarget) -> Option<&'static str> {
-    state.outputs.try_get(target.output_id)?;
-    if !target.enabled {
-        return None;
-    }
-    if target
-        .adaptive_sync
-        .is_some_and(|enabled| enabled != adaptive_sync_reported(state, target.output_id))
-    {
-        return Some("adaptive sync");
-    }
-    None
-}
-
 /// Move/scale enabled targets. Returns the outputs whose layout changed.
 pub(crate) fn commit_layout(state: &mut State, targets: &[HeadTarget]) -> Vec<OutputId> {
     // Pass 1: store every new position and scale, so the floating-window pass
@@ -265,7 +250,14 @@ pub(crate) fn commit_layout(state: &mut State, targets: &[HeadTarget]) -> Vec<Ou
             output.management.scale_override = (scale != configured).then_some(scale);
             output.scale = scale;
         }
-        if dx != 0 || dy != 0 || output.scale != old_scale {
+        let mut vrr_changed = false;
+        if let Some(enabled) = target.adaptive_sync {
+            if output.management.adaptive_sync != Some(enabled) {
+                output.management.adaptive_sync = Some(enabled);
+                vrr_changed = true;
+            }
+        }
+        if dx != 0 || dy != 0 || output.scale != old_scale || vrr_changed {
             changed.push(target.output_id);
         }
         if dx != 0 || dy != 0 {
@@ -326,15 +318,16 @@ pub(crate) fn publish_output_changes(
     }
 }
 
-/// Config reload (`state.config` is already the new config): drop the client's
-/// scale for every output whose `[output.scales]` entry changed, so the config
-/// applies again. Returns the outputs whose adaptive-sync override was cleared
-/// (always empty until Phase 6).
+/// Config reload (`state.config` is already the new config): drop the client's scale
+/// where the `[output.scales]` entry changed and its adaptive sync where the
+/// `[output.vrr]` entry changed, so the config applies again. Outputs whose VRR
+/// override was dropped get `ModeUpdated` and a frame; they are returned.
 pub(crate) fn forget_config_overrides(
     state: &mut State,
-    _dispatcher: &mut Dispatcher,
+    dispatcher: &mut Dispatcher,
     previous: &crate::config::RuntimeConfig,
 ) -> Vec<OutputId> {
+    let mut vrr_cleared = Vec::new();
     let output_ids: Vec<OutputId> = state
         .outputs
         .iter()
@@ -349,13 +342,25 @@ pub(crate) fn forget_config_overrides(
             continue;
         };
         let scale_changed = previous.output_scale(&name) != state.config.output_scale(&name);
-        if let Some(output) = state.outputs.try_get_mut(output_id) {
-            if scale_changed {
-                output.management.scale_override = None;
-            }
+        let vrr_changed = previous.output_vrr_entry(&name) != state.config.output_vrr_entry(&name);
+        let Some(output) = state.outputs.try_get_mut(output_id) else {
+            continue;
+        };
+        if scale_changed {
+            output.management.scale_override = None;
+        }
+        if vrr_changed && output.management.adaptive_sync.take().is_some() {
+            vrr_cleared.push(output_id);
         }
     }
-    Vec::new()
+    for output_id in &vrr_cleared {
+        dispatcher.dispatch_to(
+            crate::scheduler::output_scheduler_id(*output_id),
+            crate::scheduler::OutputSchedulerAction::ModeUpdated,
+        );
+        crate::drm::request_output(state, *output_id, dispatcher);
+    }
+    vrr_cleared
 }
 
 /// State side of a disable. Runs while the output is still enabled.
@@ -443,12 +448,6 @@ pub(crate) fn apply_configuration(
 ) -> Result<(), ConfigFailure> {
     // (1) Plan.
     let targets = plan_configuration(state, requests)?;
-    if let Some(what) = targets
-        .iter()
-        .find_map(|target| unsupported_change(state, target))
-    {
-        return Err(ConfigFailure::NotSupportedYet(what));
-    }
     // Only an output the client disabled can be enabled again. Any other disabled
     // output has no connector in use (it was never connected, or hot-unplugged).
     let mut enabling: Vec<OutputId> = Vec::new();
@@ -554,9 +553,6 @@ pub(crate) fn apply_configuration(
         crate::drm::stage_output_mode(state, output_id, ready);
         crate::capture::output_removed(state, dispatcher, output_id);
     }
-    // A re-enable with a new mode is armed after staging: its TEST_ONLY installs the
-    // staged buffers first. Its mode passed a full TEST_ONLY in (2), so a failure here
-    // is logged and handed to the power path instead of rolled back.
     for output_id in enabling.iter().filter(|output_id| changes_mode(output_id)) {
         let result = crate::drm::test_output_reactivation(state, *output_id)
             .and_then(|blob| crate::drm::reactivate_output(state, dispatcher, *output_id, blob));
@@ -573,8 +569,6 @@ pub(crate) fn apply_configuration(
     for output_id in &disabling {
         disable_in_layout(state, dispatcher, *output_id);
     }
-    // After the enables: refresh reads the staged configured_mode and recomputes the
-    // scale with `enabled == true`.
     for (output_id, _) in &mode_changes {
         state.refresh_output_from_backend(*output_id);
     }
@@ -760,26 +754,6 @@ mod tests {
         state.session_active = false;
         let requests = both_enabled(first, second);
         assert_eq!(plan_configuration(&state, &requests), Err(ConfigFailure::SessionInactive));
-    }
-
-    #[test]
-    fn a_real_change_is_not_supported_yet() {
-        let (mut state, first, second) = two_outputs();
-        {
-            let output = &mut state.outputs[first];
-            output.vrr_capable = true;
-            output.vrr_range = Some(crate::scheduler::frame_clock::VrrRange {
-                min_refresh_millihz: 48_000,
-                max_refresh_millihz: 60_000,
-            });
-        }
-        let mut requests = both_enabled(first, second);
-        requests[0].settings.adaptive_sync = Some(false);
-        let mut dispatcher = Dispatcher::default();
-        assert_eq!(
-            apply_configuration(&mut state, &mut dispatcher, &requests, ApplyKind::Apply),
-            Err(ConfigFailure::NotSupportedYet("adaptive sync"))
-        );
     }
 
     /// Like `two_outputs`, but through `insert_output`, so workspace groups exist.
@@ -996,6 +970,101 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         disable_in_layout(&mut state, &mut dispatcher, first);
         assert_eq!(state.output_bounds(first), None);
+    }
+
+    fn vrr_capable(state: &mut State, output_id: OutputId) {
+        let output = &mut state.outputs[output_id];
+        output.vrr_capable = true;
+        output.vrr_range = Some(crate::scheduler::frame_clock::VrrRange {
+            min_refresh_millihz: 48_000,
+            max_refresh_millihz: 60_000,
+        });
+    }
+
+    #[test]
+    fn adaptive_sync_override_beats_the_config() {
+        let xkb = crate::xkb::Xkb::new();
+        let config = crate::config::RuntimeConfig::parse_for_test(
+            "[output.vrr]\n\"DP-1\" = \"off\"\n",
+            &xkb,
+        )
+        .unwrap();
+        let mut state = crate::test_support::state_for_tests_with_config(config);
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let first = state.insert_output(test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
+        let second = state.insert_output(test_output(backend, 2, 1920, 0, 2560, 1440, "HDMI-A-1"));
+        vrr_capable(&mut state, first);
+        assert!(!adaptive_sync_reported(&state, first));
+
+        let mut requests = vec![head(first, true), head(second, true)];
+        requests[0].settings.adaptive_sync = Some(true);
+        let mut dispatcher = Dispatcher::default();
+        assert_eq!(
+            apply_configuration(&mut state, &mut dispatcher, &requests, ApplyKind::Apply),
+            Ok(())
+        );
+
+        assert_eq!(state.outputs[first].management.adaptive_sync, Some(true));
+        assert!(state.output_vrr_allowed(first));
+        assert!(adaptive_sync_reported(&state, first));
+        assert!(dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
+            matches!(action, ClientManagerAction::OutputStateChanged { output_id } if *output_id == first)
+        }));
+    }
+
+    #[test]
+    fn disabling_adaptive_sync_wins_over_on() {
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let first = state.insert_output(test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
+        let second = state.insert_output(test_output(backend, 2, 1920, 0, 2560, 1440, "HDMI-A-1"));
+        vrr_capable(&mut state, first);
+        let mut requests = vec![head(first, true), head(second, true)];
+        requests[0].settings.adaptive_sync = Some(false);
+        let mut dispatcher = Dispatcher::default();
+        assert_eq!(
+            apply_configuration(&mut state, &mut dispatcher, &requests, ApplyKind::Apply),
+            Ok(())
+        );
+        assert!(!state.output_vrr_allowed(first));
+        assert!(!adaptive_sync_reported(&state, first));
+    }
+
+    #[test]
+    fn forget_config_overrides_is_per_table() {
+        let xkb = crate::xkb::Xkb::new();
+        let scales_1_5 = "[output.scales]\n\"DP-1\" = 1.5\n";
+        let mut state = crate::test_support::state_for_tests_with_config(
+            crate::config::RuntimeConfig::parse_for_test(scales_1_5, &xkb).unwrap(),
+        );
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let first = state.insert_output(test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
+        state.outputs[first].management.scale_override = Some(FractionalScale::TWO);
+        state.outputs[first].management.adaptive_sync = Some(true);
+        let mut dispatcher = Dispatcher::default();
+
+        // Only the scale section changed: the scale override goes, adaptive sync stays.
+        let previous =
+            crate::config::RuntimeConfig::parse_for_test("[output.scales]\n\"DP-1\" = 1.0\n", &xkb)
+                .unwrap();
+        assert!(forget_config_overrides(&mut state, &mut dispatcher, &previous).is_empty());
+        assert_eq!(state.outputs[first].management.scale_override, None);
+        assert_eq!(state.outputs[first].management.adaptive_sync, Some(true));
+
+        // Only the [output.vrr] entry changed: the adaptive sync override goes.
+        let previous = crate::config::RuntimeConfig::parse_for_test(scales_1_5, &xkb).unwrap();
+        state.config = crate::config::RuntimeConfig::parse_for_test(
+            "[output.scales]\n\"DP-1\" = 1.5\n[output.vrr]\n\"DP-1\" = \"on\"\n",
+            &xkb,
+        )
+        .unwrap();
+        assert_eq!(forget_config_overrides(&mut state, &mut dispatcher, &previous), vec![first]);
+        assert_eq!(state.outputs[first].management.adaptive_sync, None);
+        assert!(dispatcher.test_has_queued_action(
+            |action: &crate::scheduler::OutputSchedulerAction| {
+                matches!(action, crate::scheduler::OutputSchedulerAction::ModeUpdated)
+            }
+        ));
     }
 
     #[test]

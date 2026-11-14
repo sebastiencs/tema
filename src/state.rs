@@ -368,6 +368,8 @@ pub struct OutputManagementState {
     pub scale_override: Option<FractionalScale>,
     /// A client disabled this output. Kept until a client enables it or tema restarts.
     pub disabled: bool,
+    /// Client `set_adaptive_sync`: `Some(true)` acts as VRR mode `on`, `Some(false)` as `off`.
+    pub adaptive_sync: Option<bool>,
 }
 
 /// EDID serial number as wlroots reports it.
@@ -4091,6 +4093,9 @@ impl State {
         let Some(output) = self.outputs.try_get(output_id) else {
             return false;
         };
+        if let Some(enabled) = output.management.adaptive_sync {
+            return enabled;
+        }
         match self.config.output_vrr(&output.name) {
             crate::config::VrrMode::Off => false,
             crate::config::VrrMode::On => true,

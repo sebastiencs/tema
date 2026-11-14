@@ -1098,6 +1098,11 @@ impl RuntimeConfig {
             .unwrap_or(OutputColorConfig::DEFAULT)
     }
 
+    /// The `[output.vrr]` entry for this connector, without the `general.vrr` fallback.
+    pub fn output_vrr_entry(&self, output_name: &str) -> Option<VrrMode> {
+        self.output_vrr.get(output_name).copied()
+    }
+
     pub fn binding_for_key(&self, keyboard: &KeyboardState, key: u32) -> Option<CompositorAction> {
         let keysym = keyboard.key_get_one_sym(key);
         if keysym.raw() == xkb::keysyms::KEY_NoSymbol {
