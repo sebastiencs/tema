@@ -1308,6 +1308,14 @@ impl SeatState {
         self.last_pointer_enter = None;
     }
 
+    /// `serial` is the latest `wl_pointer.enter` serial, and that enter went to
+    /// `client_id`. The enter is recorded when it is queued, so a newer enter the
+    /// client has not read yet makes its older serial fail (intended).
+    pub(crate) fn pointer_enter_serial_matches(&self, client_id: ClientId, serial: u32) -> bool {
+        self.last_pointer_enter
+            .is_some_and(|enter| enter.client_id == client_id && enter.serial == serial)
+    }
+
     pub fn pointer_cursor_request_allowed(&self, client_id: ClientId, serial: u32) -> bool {
         if !self
             .pointer_focus
@@ -2362,6 +2370,20 @@ pub(crate) fn clamp_pointer_to_outputs(state: &mut State) {
     };
     state.seat.pointer_pos.0 = clamped_x as f64;
     state.seat.pointer_pos.1 = clamped_y as f64;
+}
+
+/// Cursor bookkeeping after the compositor moved the pointer without device
+/// motion: the same tail as `handle_pointer_motion`, minus focus and DnD.
+pub(crate) fn after_pointer_warp(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    old_pointer_pos: (f64, f64),
+) {
+    refresh_visible_cursor_surface_outputs(state, dispatcher);
+    if state.seat.cursor_is_visible() {
+        let new_pointer_pos = state.seat.pointer_position();
+        request_outputs_for_points(state, [old_pointer_pos, new_pointer_pos], dispatcher);
+    }
 }
 
 fn output_bounds(state: &State) -> Option<crate::region::RectI> {
@@ -8022,6 +8044,24 @@ mod xdg_seat_tests {
         seat.record_pointer_enter(ClientId::from_raw(7), 100);
 
         assert!(!seat.pointer_cursor_request_allowed(ClientId::from_raw(7), 200));
+    }
+
+    #[test]
+    fn pointer_enter_serial_matches_only_the_latest_enter_of_that_client() {
+        let mut seat = SeatState::default();
+        assert!(!seat.pointer_enter_serial_matches(ClientId::from_raw(7), 100));
+
+        seat.record_pointer_enter(ClientId::from_raw(7), 100);
+        assert!(seat.pointer_enter_serial_matches(ClientId::from_raw(7), 100));
+        assert!(!seat.pointer_enter_serial_matches(ClientId::from_raw(7), 99));
+        assert!(!seat.pointer_enter_serial_matches(ClientId::from_raw(8), 100));
+
+        seat.record_pointer_enter(ClientId::from_raw(8), 101);
+        assert!(!seat.pointer_enter_serial_matches(ClientId::from_raw(7), 100));
+        assert!(seat.pointer_enter_serial_matches(ClientId::from_raw(8), 101));
+
+        seat.clear_pointer_enter();
+        assert!(!seat.pointer_enter_serial_matches(ClientId::from_raw(8), 101));
     }
 
     #[test]
