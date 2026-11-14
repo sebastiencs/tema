@@ -38,6 +38,8 @@ pub(crate) const SANDBOX_ALLOWED_INTERFACES: &[&str] = &[
     "xdg_toplevel_icon_manager_v1",
     "xdg_toplevel_drag_manager_v1",
     "xdg_session_manager_v1",
+    "zxdg_exporter_v2",
+    "zxdg_importer_v2",
     // buffers, presentation, color
     "zwp_linux_dmabuf_v1",
     "wp_linux_drm_syncobj_manager_v1",
@@ -127,6 +129,8 @@ mod tests {
             <crate::wayland_objects::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1 as Constants>::INTERFACE_NAME,
             <crate::wayland_objects::xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1 as Constants>::INTERFACE_NAME,
             <crate::wayland_objects::xdg_session_manager_v1::XdgSessionManagerV1 as Constants>::INTERFACE_NAME,
+            <crate::wayland_objects::zxdg_exporter_v2::ZxdgExporterV2 as Constants>::INTERFACE_NAME,
+            <crate::wayland_objects::zxdg_importer_v2::ZxdgImporterV2 as Constants>::INTERFACE_NAME,
             <crate::wayland_objects::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1 as Constants>::INTERFACE_NAME,
             <crate::wayland_objects::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1 as Constants>::INTERFACE_NAME,
             <crate::wayland_objects::wp_presentation::WpPresentation as Constants>::INTERFACE_NAME,
@@ -192,5 +196,7 @@ mod tests {
         assert!(sandbox_may_see("zwp_linux_dmabuf_v1"));
         assert!(sandbox_may_see("zxdg_output_manager_v1"));
         assert!(sandbox_may_see("zwp_keyboard_shortcuts_inhibit_manager_v1"));
+        assert!(sandbox_may_see("zxdg_exporter_v2"));
+        assert!(sandbox_may_see("zxdg_importer_v2"));
     }
 }
