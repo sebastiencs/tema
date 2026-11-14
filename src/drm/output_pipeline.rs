@@ -57,6 +57,17 @@ struct PendingDamage {
 }
 
 impl OutputPipeline {
+    /// Use buffers of a new mode. Only while idle with no frame in flight.
+    pub(super) fn replace_buffers(&mut self, buffers: [RenderBuffer; 2]) -> [RenderBuffer; 2] {
+        let old = std::mem::replace(&mut self.buffers, buffers);
+        self.core.displayed_buffer_index = 0;
+        self.core.render_buffer_index = 1;
+        self.core.rendered_buffer_present_id = [None, None];
+        self.core.damage_history.clear();
+        self.core.force_full_redraw = true;
+        old
+    }
+
     pub(super) fn new(buffers: [RenderBuffer; 2]) -> Self {
         Self {
             buffers,

@@ -326,6 +326,8 @@ pub struct Output {
     pub preferred_mode: Option<OutputMode>,
     /// SDR image description for this connector. Untagged surfaces stay passthrough.
     pub color_description: Rc<ImageDescription>,
+    /// Output-management data (`zwlr_output_manager_v1`).
+    pub management: OutputManagementState,
 }
 
 /// Fields advertised to clients or used to place the output. Identity and
@@ -351,6 +353,50 @@ struct PublishedOutputState {
     vrr_policy_enabled: bool,
     vrr_enabled: bool,
     vrr_range: Option<VrrRange>,
+    management: OutputManagementState,
+}
+
+/// Output-management (`zwlr_output_manager_v1`) data. Reporting fields are refreshed
+/// from the connector; runtime fields are client changes that last until restart.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OutputManagementState {
+    /// Distinct advertised modes, connector order, plus the current mode if missing.
+    pub modes: Vec<OutputMode>,
+    /// EDID serial: the descriptor string, else the product serial as `0x%08X`, else empty.
+    pub serial_number: String,
+    /// Client `set_scale`, until restart or a change of this output's config section.
+    pub scale_override: Option<FractionalScale>,
+    /// A client disabled this output. Kept until a client enables it or tema restarts.
+    pub disabled: bool,
+    /// Client `set_adaptive_sync`: `Some(true)` acts as VRR mode `on`, `Some(false)` as `off`.
+    pub adaptive_sync: Option<bool>,
+}
+
+/// EDID serial number as wlroots reports it.
+pub(crate) fn serial_number_from(descriptor: Option<&str>, product_serial: u32) -> String {
+    if let Some(text) = descriptor.map(str::trim).filter(|text| !text.is_empty()) {
+        return text.to_string();
+    }
+    if product_serial != 0 {
+        format!("0x{product_serial:08X}")
+    } else {
+        String::new()
+    }
+}
+
+fn edid_serial_number(edid: Option<&edid_rs::EDID>) -> String {
+    let Some(edid) = edid else {
+        return String::new();
+    };
+    let descriptor = edid
+        .descriptors
+        .0
+        .iter()
+        .find_map(|descriptor| match descriptor {
+            edid_rs::MonitorDescriptor::SerialNumber(text) => Some(text.as_str()),
+            _ => None,
+        });
+    serial_number_from(descriptor, edid.product.serial_number)
 }
 
 impl Output {
@@ -387,6 +433,7 @@ impl Output {
             current_mode: OutputMode { width: 0, height: 0, refresh_millihz: 0 },
             preferred_mode: None,
             color_description: color_manager.srgb_gamma22(),
+            management: OutputManagementState::default(),
         };
         output.refresh_from_backend(drm);
         output
@@ -446,13 +493,24 @@ impl Output {
         self.model = model;
         self.name = name;
         self.description = description;
-        self.enabled = true;
+        self.enabled = !self.management.disabled;
         self.gamma_lut_size = drm.output_gamma_size(self.drm_crtc_id);
         self.ctm_supported = drm.output_supports_ctm(self.drm_crtc_id);
         self.vrr_capable = drm.output_vrr_capable(self.drm_crtc_id);
         self.vrr_policy_enabled = self.vrr_capable;
         self.vrr_enabled = drm.output_vrr_enabled(self.drm_crtc_id);
         self.vrr_range = drm.output_vrr_range(self.drm_crtc_id);
+        let mut modes: Vec<OutputMode> = Vec::new();
+        for mode in connector.modes.iter().filter_map(OutputMode::from_drm_mode) {
+            if !modes.contains(&mode) {
+                modes.push(mode);
+            }
+        }
+        if current_mode.has_area() && !modes.contains(&current_mode) {
+            modes.push(current_mode.clone());
+        }
+        self.management.modes = modes;
+        self.management.serial_number = edid_serial_number(connector.edid.as_ref());
         self.current_mode = current_mode;
         self.preferred_mode = preferred_mode;
     }
@@ -491,6 +549,15 @@ impl Output {
             fallback.as_f64(),
         );
         fallback
+    }
+
+    /// The client's scale when set (snapped to the current mode), else the config's.
+    pub fn effective_scale(&self, config: &RuntimeConfig) -> FractionalScale {
+        match self.management.scale_override {
+            Some(scale) => snap_scale(self.current_mode.width, self.current_mode.height, scale)
+                .unwrap_or(scale),
+            None => self.configured_scale(config),
+        }
     }
 
     pub fn auto_scale(&self) -> FractionalScale {
@@ -559,6 +626,7 @@ impl Output {
             vrr_policy_enabled: self.vrr_policy_enabled,
             vrr_enabled: self.vrr_enabled,
             vrr_range: self.vrr_range,
+            management: self.management.clone(),
         }
     }
 }
@@ -4025,6 +4093,9 @@ impl State {
         let Some(output) = self.outputs.try_get(output_id) else {
             return false;
         };
+        if let Some(enabled) = output.management.adaptive_sync {
+            return enabled;
+        }
         match self.config.output_vrr(&output.name) {
             crate::config::VrrMode::Off => false,
             crate::config::VrrMode::On => true,
@@ -4393,6 +4464,19 @@ impl State {
         if dx == 0 && dy == 0 {
             return;
         }
+        self.translate_workspace_floating_windows(workspace_id, dx, dy);
+        tiling::mark_workspace_dirty(self, workspace_id);
+        tiling::relayout_dirty_workspaces_with_motion(self, WindowGeometryMotion::Relocation);
+    }
+
+    /// Move the floating roots of `workspace_id` (and their remembered floating
+    /// frames) by `(dx, dy)`. Tiled roots are placed by the next relayout.
+    pub(crate) fn translate_workspace_floating_windows(
+        &mut self,
+        workspace_id: WorkspaceId,
+        dx: i32,
+        dy: i32,
+    ) {
         for managed in self.managed_windows.values_mut() {
             if managed.workspace_id != workspace_id {
                 continue;
@@ -4436,8 +4520,6 @@ impl State {
             }
             self.translate_root_surface(surface, dx, dy);
         }
-        tiling::mark_workspace_dirty(self, workspace_id);
-        tiling::relayout_dirty_workspaces_with_motion(self, WindowGeometryMotion::Relocation);
     }
 
     fn restore_root_surface_floating_state(
@@ -4773,19 +4855,23 @@ impl State {
 
     pub fn insert_output(&mut self, output: Output) -> OutputId {
         let mut output = output;
-        output.scale = output.configured_scale(&self.config);
+        output.scale = output.effective_scale(&self.config);
         let output_id = self.outputs.insert(output);
         self.active_output.get_or_insert(output_id);
         self.create_workspace_group_for_output(output_id);
         output_id
     }
 
-    pub fn remove_output(
+    /// What an output leaving the layout takes with it: capture sessions, its lock
+    /// surface, its workspace group (workspaces move to another output's group) and the
+    /// active-output slot. Hot-unplug calls it after removing the output; a client
+    /// disable calls it while the output is still enabled, so floating windows are
+    /// translated to their new output.
+    pub(crate) fn detach_output_from_layout(
         &mut self,
         output_id: OutputId,
         dispatcher: &mut crate::runner::Dispatcher,
-    ) -> Option<Output> {
-        let removed = self.outputs.remove(output_id)?;
+    ) {
         crate::capture::output_removed(self, dispatcher, output_id);
         if let Some(lock_surface) = self.session_lock.detach_output(output_id) {
             if let Some(lock_surface) = lock_surface.try_ref_mut(self) {
@@ -4816,8 +4902,21 @@ impl State {
             let _ = self.workspace_groups.remove(group_id);
         }
         if self.active_output == Some(output_id) {
-            self.active_output = self.outputs.iter().next().map(|(other_id, _)| other_id);
+            self.active_output = self
+                .outputs
+                .iter()
+                .find(|(other_id, other)| *other_id != output_id && other.enabled)
+                .map(|(other_id, _)| other_id);
         }
+    }
+
+    pub fn remove_output(
+        &mut self,
+        output_id: OutputId,
+        dispatcher: &mut crate::runner::Dispatcher,
+    ) -> Option<Output> {
+        let removed = self.outputs.remove(output_id)?;
+        self.detach_output_from_layout(output_id, dispatcher);
         crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::refresh_dmabuf_feedback(
             self, dispatcher,
         );
@@ -4928,6 +5027,14 @@ impl State {
         self.outputs
             .try_get(output_id)
             .is_some_and(|output| output.powered)
+    }
+
+    /// The CRTC should be lit: the output is in the layout and powered.
+    /// A client-disabled output is never relit by the power path.
+    pub fn output_wants_crtc(&self, output_id: OutputId) -> bool {
+        self.outputs
+            .try_get(output_id)
+            .is_some_and(|output| output.enabled && output.powered)
     }
 
     pub fn output_supports_ctm_control(&self, output_id: OutputId) -> bool {
@@ -5145,7 +5252,7 @@ impl State {
             };
             let previous_scale = output.scale;
             output.refresh_from_backend(drm);
-            output.scale = output.configured_scale(&self.config);
+            output.scale = output.effective_scale(&self.config);
             output.scale != previous_scale
         };
         if scale_changed {
@@ -5162,7 +5269,7 @@ impl State {
             .collect::<Vec<_>>();
         let mut changed = Vec::new();
         for output_id in output_ids {
-            let desired_scale = self.outputs[output_id].configured_scale(&self.config);
+            let desired_scale = self.outputs[output_id].effective_scale(&self.config);
             let Some(output) = self.outputs.try_get_mut(output_id) else {
                 continue;
             };
@@ -5215,7 +5322,7 @@ impl State {
                 let before = output.published_state();
                 let previous_scale = output.scale;
                 output.refresh_from_backend(drm);
-                output.scale = output.configured_scale(&self.config);
+                output.scale = output.effective_scale(&self.config);
                 if output.scale != previous_scale {
                     scale_changed.push(*output_id);
                 }
@@ -5471,6 +5578,92 @@ mod tests {
         },
         std::time::Duration,
     };
+
+    #[test]
+    fn detach_moves_workspaces_while_the_output_is_still_enabled() {
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let dp1 = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1920, 1080));
+        let hdmi = state.insert_output(test_output_with_crtc_name(backend, 2, 1920, 0, 2560, 1440));
+        let (_, object_id) = state.insert_object(WlSurface::new(
+            WlSurfaceId::from(21u32),
+            ClientId::from_raw(10),
+            6,
+        ));
+        {
+            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            surface.test_map(ObjectId::from(1usize), 0, 0, 120, 100);
+        }
+        let root_surface = root(&state, object_id);
+        state.register_root_surface(root_surface);
+        crate::test_support::insert_window(&mut state, root_surface);
+        state.managed_window_mut(root_surface).unwrap().mode = ManagedWindowMode::Floating;
+        let workspace = state.active_workspace_for_output(dp1).unwrap();
+        state.assign_root_surface_to_workspace(root_surface, workspace);
+        let before = root_surface.try_ref(&state).unwrap().root_position();
+
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        state.detach_output_from_layout(dp1, &mut dispatcher);
+
+        assert!(state.workspace_group_for_output(dp1).is_none());
+        assert_eq!(state.workspace_output_id(workspace), Some(hdmi));
+        let after = root_surface.try_ref(&state).unwrap().root_position();
+        assert_eq!((after.0 - before.0, after.1 - before.1), (1920, 0));
+    }
+
+    #[test]
+    fn active_output_skips_disabled_outputs() {
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let first = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 100, 100));
+        let second = state.insert_output(test_output_with_crtc_name(backend, 2, 100, 0, 100, 100));
+        let third = state.insert_output(test_output_with_crtc_name(backend, 3, 200, 0, 100, 100));
+        state.outputs[second].enabled = false;
+        state.active_output = Some(first);
+
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        state.detach_output_from_layout(first, &mut dispatcher);
+
+        assert_eq!(state.active_output, Some(third));
+    }
+
+    #[test]
+    fn output_wants_crtc_needs_enabled_and_powered() {
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id = state
+            .outputs
+            .insert(test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
+        assert!(state.output_wants_crtc(output_id));
+        state.outputs[output_id].enabled = false;
+        assert!(!state.output_wants_crtc(output_id));
+        state.outputs[output_id].enabled = true;
+        state.outputs[output_id].powered = false;
+        assert!(!state.output_wants_crtc(output_id));
+    }
+
+    #[test]
+    fn effective_scale_prefers_the_override() {
+        let mut state = state_for_tests();
+        let xkb = crate::xkb::Xkb::new();
+        state.config =
+            crate::config::RuntimeConfig::parse_for_test("[output.scales]\n\"DP-1\" = 1.0\n", &xkb)
+                .unwrap();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id = state.insert_output(test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
+        assert_eq!(state.outputs[output_id].effective_scale(&state.config), FractionalScale::ONE);
+        state.outputs[output_id].management.scale_override = Some(FractionalScale::TWO);
+        assert_eq!(state.outputs[output_id].effective_scale(&state.config), FractionalScale::TWO);
+        state.outputs[output_id].management.scale_override = None;
+        assert_eq!(state.outputs[output_id].effective_scale(&state.config), FractionalScale::ONE);
+    }
+
+    #[test]
+    fn serial_number_prefers_the_descriptor_then_the_product_serial() {
+        assert_eq!(serial_number_from(Some("  ABC123 \n"), 7), "ABC123");
+        assert_eq!(serial_number_from(Some("   "), 0x1234), "0x00001234");
+        assert_eq!(serial_number_from(None, 0), "");
+    }
 
     fn stock_output_color() -> std::rc::Rc<crate::color::ImageDescription> {
         crate::color::ColorManager::new().srgb_gamma22()
@@ -6496,6 +6689,7 @@ mod tests {
             current_mode: OutputMode { width: 100, height: 50, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
+            management: Default::default(),
         });
         let right_id = outputs.insert(Output {
             backend: BackendOutputRef::new(DrmId::from(2usize)),
@@ -6524,6 +6718,7 @@ mod tests {
             current_mode: OutputMode { width: 120, height: 80, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
+            management: Default::default(),
         });
         let layout = OutputLayout::from_outputs(&outputs);
         assert_eq!(layout.extents(), RectI::from_extents(-100, 0, 120, 80));
@@ -6562,6 +6757,7 @@ mod tests {
             current_mode: OutputMode { width: 100, height: 100, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
+            management: Default::default(),
         });
         let second_id = outputs.insert(Output {
             backend: BackendOutputRef::new(DrmId::from(2usize)),
@@ -6590,6 +6786,7 @@ mod tests {
             current_mode: OutputMode { width: 100, height: 100, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
+            management: Default::default(),
         });
         let layout = OutputLayout::from_outputs(&outputs);
         let even_split = RectI::new(50, 0, 100, 100).unwrap();
@@ -6628,6 +6825,7 @@ mod tests {
             current_mode: OutputMode { width: 100, height: 100, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
+            management: Default::default(),
         });
         let right_id = outputs.insert(Output {
             backend: BackendOutputRef::new(DrmId::from(2usize)),
@@ -6656,6 +6854,7 @@ mod tests {
             current_mode: OutputMode { width: 100, height: 100, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
+            management: Default::default(),
         });
         let layout = OutputLayout::from_outputs(&outputs);
         assert_eq!(layout.nearest_point(150, 10), Some((right_id, (200, 10))));
@@ -6708,6 +6907,7 @@ mod tests {
             current_mode: OutputMode { width: 0, height: 0, refresh_millihz: 0 },
             preferred_mode: None,
             color_description: stock_output_color(),
+            management: Default::default(),
         });
         let real_id = outputs.insert(Output {
             backend: BackendOutputRef::new(DrmId::from(1usize)),
@@ -6736,6 +6936,7 @@ mod tests {
             current_mode: OutputMode { width: 100, height: 80, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
+            management: Default::default(),
         });
         let layout = OutputLayout::from_outputs(&outputs);
         assert_eq!(layout.entries().len(), 1);

@@ -34,7 +34,16 @@ impl Global for WlOutputGlobal {
         dispatcher: &mut ClientDispatcher,
     ) {
         let id = WlOutputId::from(id);
-        let _ = client.insert_object(state, WlOutput::new(id, self.output_id, version));
+        let enabled = state
+            .outputs
+            .try_get(self.output_id)
+            .is_some_and(|output| output.enabled);
+        let mut wl_output = WlOutput::new(id, self.output_id, version);
+        if !enabled {
+            // A bind racing the withdrawal of a disabled output's global.
+            wl_output.mark_removed();
+        }
+        let _ = client.insert_object(state, wl_output);
         let Some(wl_output) = client.resolve(id, state) else {
             return;
         };
@@ -244,6 +253,40 @@ mod tests {
     }
 
     const WL_OUTPUT_ID: u32 = 12;
+
+    /// Whether any queued message was addressed to `object`.
+    fn sent_to(dispatcher: &Dispatcher, object: u32) -> bool {
+        let mut any = false;
+        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
+            if let IoUringAction::Sendmsg { buffer, .. } = action {
+                if buffer.len() >= 4
+                    && u32::from_ne_bytes(buffer[0..4].try_into().unwrap()) == object
+                {
+                    any = true;
+                }
+            }
+        });
+        any
+    }
+
+    #[test]
+    fn binding_a_disabled_outputs_global_sends_nothing() {
+        let (mut state, output_id) = output_state();
+        state.outputs.try_get_mut(output_id).unwrap().enabled = false;
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            let mut global = WlOutputGlobal { output_id };
+            global.bind(
+                &mut client,
+                &mut state,
+                crate::protocol_generated::NewId::from(WL_OUTPUT_ID),
+                4,
+                &mut client_dispatcher,
+            );
+        }
+        assert!(!sent_to(&dispatcher, WL_OUTPUT_ID));
+    }
 
     fn queued_state(scale: WireScale) -> Dispatcher {
         let (state, output_id) = output_state();

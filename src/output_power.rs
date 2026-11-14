@@ -293,6 +293,18 @@ mod tests {
     }
 
     #[test]
+    fn a_layout_disabled_output_is_never_relit_by_the_power_path() {
+        let mut state = state_for_tests();
+        let output_id = state.outputs.insert(test_output_drm1(0, 0, 1920, 1080));
+        state.outputs[output_id].enabled = false;
+        state.outputs[output_id].powered = true;
+        assert_eq!(
+            power_step(true, state.output_wants_crtc(output_id), false, false),
+            PowerStep::Nothing
+        );
+    }
+
+    #[test]
     fn power_step_table() {
         assert_eq!(power_step(true, true, true, false), PowerStep::ResumeClock);
         assert_eq!(power_step(true, true, true, true), PowerStep::ResumeClock);

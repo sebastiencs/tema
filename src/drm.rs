@@ -553,6 +553,14 @@ pub struct DrmOutput {
     allow_fb_damage_clips: bool,
     /// Mode this compositor intends to program. Independent of the kernel MODE_ID blob.
     configured_mode: OutputMode,
+    /// DRM mode this output programs (startup: the connector's preferred mode).
+    drm_mode: control::Mode,
+    /// Mode change waiting for the next frame start (or restore) to install it.
+    staged_mode: Option<PreparedOutputMode>,
+    /// Last mode a `test` prepared; reused by a later test or apply of the same mode.
+    tested_mode: Option<PreparedOutputMode>,
+    /// Buffers of the previous mode, kept until the modeset commit replaced them on screen.
+    retired_buffers: Option<[RenderBuffer; 2]>,
     /// Plane state the next composited commit still has to apply. Startup records
     /// geometry here after a TEST_ONLY check; the first rendered frame commits it.
     pending_modeset: Option<PendingModeset>,
@@ -586,6 +594,9 @@ pub struct DrmOutput {
     /// What KMS has: `false` after `power_off_output`, `true` again once a full
     /// CRTC restore is armed (KMS itself stays ACTIVE=0 until that first frame).
     crtc_powered: bool,
+    /// A client disabled this output (wlr-output-management): the CRTC is fully off and
+    /// VT resume leaves it alone.
+    layout_disabled: bool,
 }
 
 /// HDR KMS state after a successful commit.
@@ -696,6 +707,24 @@ struct ScanoutMaxBpc {
     connector: connector::Handle,
     property: control::property::Handle,
     bits: u64,
+}
+
+/// A tested mode change: buffers at the new size and its MODE_ID blob.
+#[derive(Debug)]
+pub(crate) struct PreparedOutputMode {
+    drm_mode: control::Mode,
+    configured_mode: OutputMode,
+    buffers: [RenderBuffer; 2],
+    mode_blob_id: u64,
+    geometry: PrimaryPlaneGeometry,
+}
+
+fn same_drm_mode(a: &control::Mode, b: &control::Mode) -> bool {
+    a.size() == b.size()
+        && a.clock() == b.clock()
+        && a.hsync() == b.hsync()
+        && a.vsync() == b.vsync()
+        && a.flags() == b.flags()
 }
 
 /// Properties that still have to be applied on the next composited commit.
@@ -2224,6 +2253,8 @@ pub struct Connector {
     pub edid: Option<edid_rs::EDID>,
     pub crtcs: BTreeSet<crtc::Handle>,
     pub preferred_mode: Option<control::Mode>,
+    /// Every mode the connector advertised when it was probed, in kernel order.
+    pub modes: Vec<control::Mode>,
     pub state: connector::State,
     pub mm_width: u32,
     pub mm_height: u32,
@@ -2985,6 +3016,43 @@ impl Drm {
         Ok(())
     }
 
+    /// A client disabled the output: full KMS disable (CRTC, connector, planes).
+    /// Blocking; the kernel waits for a flip still in flight.
+    fn deactivate_output_crtc(&mut self, drm_crtc_id: u32) -> Result<(), String> {
+        // First, so a failed disable still keeps the output out of VT-resume restore.
+        if let Some(output) = self.output_mut(drm_crtc_id) {
+            output.layout_disabled = true;
+        }
+        self.disable_output(drm_crtc_id)?;
+        // `staged_mode` stays: `drm_mode` already names it, and the re-enable's
+        // `test_crtc_restore` installs its buffers first.
+        let (blobs, tested, retired) = {
+            let output = self
+                .output_mut(drm_crtc_id)
+                .ok_or_else(|| "missing DRM output".to_string())?;
+            output.crtc_powered = false;
+            output.in_use.crtc.active = false;
+            let pending = output
+                .pending_modeset
+                .take()
+                .and_then(|pending| pending.crtc)
+                .map(|crtc| crtc.mode_blob_id);
+            let owned = output.in_use.crtc.owned_mode_blob_id.take();
+            let tested = output.tested_mode.take();
+            let retired = output.retired_buffers.take();
+            ([pending, owned], tested, retired)
+        };
+        for blob in blobs.into_iter().flatten() {
+            let _ = self.fd.destroy_property_blob(blob);
+        }
+        if let Some(tested) = tested {
+            self.discard_prepared_mode(tested);
+        }
+        self.renderer.make_current();
+        drop(retired);
+        Ok(())
+    }
+
     /// Check each retained output's modeset and leave the commit for its next frame.
     /// Failed CRTCs are returned so the caller can remove only those outputs.
     pub(crate) fn restore_outputs_in_place(
@@ -2996,7 +3064,12 @@ impl Drm {
             OutputRestoreError,
         >,
     )> {
-        let crtc_ids: Vec<u32> = self.outputs.keys().copied().collect();
+        let crtc_ids: Vec<u32> = self
+            .outputs
+            .iter()
+            .filter(|(_, output)| !output.layout_disabled)
+            .map(|(id, _)| *id)
+            .collect();
         crtc_ids
             .into_iter()
             .map(|crtc_id| (crtc_id, self.restore_output(crtc_id)))
@@ -3023,11 +3096,192 @@ impl Drm {
         (Vec<DeferredRelease>, Vec<SubmissionPresentationFeedback>, Option<u64>),
         OutputRestoreError,
     > {
+        let mode_blob_id = self.test_crtc_restore(drm_crtc_id)?;
+        self.arm_tested_crtc_restore(drm_crtc_id, mode_blob_id)
+    }
+
+    /// The connector mode matching `mode`, preferring the one flagged preferred.
+    pub(crate) fn drm_mode_for(
+        &self,
+        drm_crtc_id: u32,
+        mode: &OutputMode,
+    ) -> Option<control::Mode> {
+        let modes = &self.output(drm_crtc_id)?.in_use.connector.modes;
+        let matching = || {
+            modes
+                .iter()
+                .filter(|candidate| OutputMode::from_drm_mode(candidate).as_ref() == Some(mode))
+        };
+        matching()
+            .find(|candidate| candidate.mode_type().contains(ModeTypeFlags::PREFERRED))
+            .or_else(|| matching().next())
+            .copied()
+    }
+
+    /// Buffers for `mode` in the current scanout format (reusing the tested-mode cache when
+    /// it holds the same mode) and a TEST_ONLY full modeset with them. Nothing on screen
+    /// changes.
+    pub(crate) fn prepare_output_mode(
+        &mut self,
+        drm_crtc_id: u32,
+        mode: control::Mode,
+    ) -> Result<PreparedOutputMode, String> {
+        let configured_mode =
+            OutputMode::from_drm_mode(&mode).ok_or_else(|| "mode is not usable".to_string())?;
+        // Checked before the tested-mode cache is taken: an early return after that
+        // would leak the cached blob.
+        if !self.outputs.contains_key(&drm_crtc_id) {
+            return Err("missing DRM output".to_string());
+        }
+        let cached = self
+            .outputs
+            .get_mut(&drm_crtc_id)
+            .and_then(|output| output.tested_mode.take());
+        let reused = match cached {
+            Some(cached) if same_drm_mode(&cached.drm_mode, &mode) => Some(cached),
+            Some(other) => {
+                self.discard_prepared_mode(other);
+                None
+            }
+            None => None,
+        };
+        self.renderer.make_current();
+        let output = self
+            .outputs
+            .get(&drm_crtc_id)
+            .ok_or_else(|| "missing DRM output".to_string())?;
+        let (buffers, mode_blob_id) = match reused {
+            Some(cached) => (cached.buffers, cached.mode_blob_id),
+            None => {
+                let fourcc = output
+                    .render_buffer()
+                    .bo
+                    .dmabuf()
+                    .map(|dmabuf| dmabuf.format.drm)
+                    .ok_or_else(|| "render buffer has no dmabuf".to_string())?;
+                let buffers = [
+                    Self::make_render_buffer(
+                        &self.fd,
+                        self.renderer.as_mut(),
+                        &self.gbm,
+                        &output.in_use,
+                        &mode,
+                        fourcc,
+                        false,
+                    )
+                    .map_err(|error| format!("render buffer #0: {error}"))?,
+                    Self::make_render_buffer(
+                        &self.fd,
+                        self.renderer.as_mut(),
+                        &self.gbm,
+                        &output.in_use,
+                        &mode,
+                        fourcc,
+                        false,
+                    )
+                    .map_err(|error| format!("render buffer #1: {error}"))?,
+                ];
+                let raw_mode = Self::modeinfo_from_mode(mode);
+                let mode_blob_id = self
+                    .fd
+                    .create_property_blob(&raw_mode)
+                    .map_err(|error| format!("mode blob: {error}"))?
+                    .as_blob()
+                    .ok_or_else(|| "mode blob id missing".to_string())?;
+                (buffers, mode_blob_id)
+            }
+        };
+        let (width, height) = mode.size();
+        let changes =
+            Self::modeset_request(output, mode_blob_id, buffers[0].drm_fb.id(), (width, height));
+        if let Err(error) = self.fd.atomic_commit(
+            control::AtomicCommitFlags::ALLOW_MODESET | control::AtomicCommitFlags::TEST_ONLY,
+            changes,
+        ) {
+            let _ = self.fd.destroy_property_blob(mode_blob_id);
+            drop(buffers);
+            return Err(format!("mode {width}x{height} rejected: {error}"));
+        }
+        Ok(PreparedOutputMode {
+            drm_mode: mode,
+            configured_mode,
+            buffers,
+            mode_blob_id,
+            geometry: primary_plane_geometry(u64::from(width), u64::from(height)),
+        })
+    }
+
+    pub(crate) fn discard_prepared_mode(&mut self, prepared: PreparedOutputMode) {
+        self.renderer.make_current();
+        let _ = self.fd.destroy_property_blob(prepared.mode_blob_id);
+        drop(prepared);
+    }
+
+    /// Keep what a `test` prepared for a later test or apply of the same mode.
+    pub(crate) fn keep_tested_mode(&mut self, drm_crtc_id: u32, prepared: PreparedOutputMode) {
+        let replaced = match self.outputs.get_mut(&drm_crtc_id) {
+            Some(output) => output.tested_mode.replace(prepared),
+            None => Some(prepared),
+        };
+        if let Some(old) = replaced {
+            self.discard_prepared_mode(old);
+        }
+    }
+
+    /// Record a tested mode: state sees it now; buffers swap when the next frame starts.
+    pub(crate) fn stage_output_mode(&mut self, drm_crtc_id: u32, prepared: PreparedOutputMode) {
+        let (replaced, cached) = match self.outputs.get_mut(&drm_crtc_id) {
+            Some(output) => {
+                output.drm_mode = prepared.drm_mode;
+                output.configured_mode = prepared.configured_mode.clone();
+                (output.staged_mode.replace(prepared), output.tested_mode.take())
+            }
+            None => (Some(prepared), None),
+        };
+        for old in replaced.into_iter().chain(cached) {
+            self.discard_prepared_mode(old);
+        }
+    }
+
+    /// Swap in staged buffers and arm the modeset. Only while the pipeline is idle: right
+    /// after `begin_render`, or from a restore (pipeline quiesced).
+    fn install_staged_mode(&mut self, drm_crtc_id: u32) {
+        let (older, previous_blob) = {
+            let Some(output) = self.outputs.get_mut(&drm_crtc_id) else {
+                return;
+            };
+            let Some(staged) = output.staged_mode.take() else {
+                return;
+            };
+            let PreparedOutputMode { buffers, mode_blob_id, geometry, .. } = staged;
+            let old = output.pipeline.replace_buffers(buffers);
+            let previous_blob = output
+                .pending_modeset
+                .and_then(|pending| pending.crtc)
+                .map(|crtc| crtc.mode_blob_id);
+            output.pending_modeset =
+                Some(PendingModeset { geometry, crtc: Some(PendingCrtc { mode_blob_id }) });
+            (output.retired_buffers.replace(old), previous_blob)
+        };
+        if older.is_some() {
+            self.renderer.make_current();
+            drop(older);
+        }
+        if let Some(blob) = previous_blob {
+            let _ = self.fd.destroy_property_blob(blob);
+        }
+    }
+
+    /// TEST_ONLY the full restore modeset. Returns the mode blob for
+    /// arm_tested_crtc_restore; on any later failure the caller destroys it with
+    /// destroy_mode_blob.
+    fn test_crtc_restore(&mut self, drm_crtc_id: u32) -> Result<u64, OutputRestoreError> {
+        self.install_staged_mode(drm_crtc_id);
         let mode = self
             .output(drm_crtc_id)
-            .and_then(|output| output.in_use.connector.preferred_mode)
+            .map(|output| output.drm_mode)
             .ok_or_else(|| OutputRestoreError::Refresh("connector has no retained mode".into()))?;
-        let configured_mode = OutputMode::from_drm_mode(&mode)
+        OutputMode::from_drm_mode(&mode)
             .ok_or_else(|| OutputRestoreError::Refresh("retained mode is not usable".into()))?;
         let raw_mode = Self::modeinfo_from_mode(mode);
         let mode_blob = self
@@ -3042,7 +3296,12 @@ impl Drm {
                 let _ = self.fd.destroy_property_blob(mode_blob_id);
                 return Err(OutputRestoreError::Refresh("missing DRM output".into()));
             };
-            Self::restore_modeset_request(output, mode_blob_id)
+            Self::modeset_request(
+                output,
+                mode_blob_id,
+                output.render_buffer().drm_fb.id(),
+                output.drm_mode.size(),
+            )
         };
         if let Err(error) = self.fd.atomic_commit(
             control::AtomicCommitFlags::ALLOW_MODESET | control::AtomicCommitFlags::TEST_ONLY,
@@ -3051,17 +3310,33 @@ impl Drm {
             let _ = self.fd.destroy_property_blob(mode_blob_id);
             return Err(OutputRestoreError::Modeset(error.to_string()));
         }
+        Ok(mode_blob_id)
+    }
+
+    /// Arm a TEST_ONLY-passed restore for the next rendered frame.
+    fn arm_tested_crtc_restore(
+        &mut self,
+        drm_crtc_id: u32,
+        mode_blob_id: u64,
+    ) -> Result<
+        (Vec<DeferredRelease>, Vec<SubmissionPresentationFeedback>, Option<u64>),
+        OutputRestoreError,
+    > {
+        let configured_mode = self
+            .output(drm_crtc_id)
+            .map(|output| output.drm_mode)
+            .as_ref()
+            .and_then(OutputMode::from_drm_mode);
+        let Some(configured_mode) = configured_mode else {
+            let _ = self.fd.destroy_property_blob(mode_blob_id);
+            return Err(OutputRestoreError::Refresh("retained mode is not usable".into()));
+        };
         let (replaced_blob, reset) = {
             let Some(output) = self.output_mut(drm_crtc_id) else {
                 let _ = self.fd.destroy_property_blob(mode_blob_id);
                 return Err(OutputRestoreError::Modeset("missing DRM output".into()));
             };
-            let (width, height) = output
-                .in_use
-                .connector
-                .preferred_mode
-                .map(|mode| mode.size())
-                .unwrap_or((0, 0));
+            let (width, height) = output.drm_mode.size();
             let previous_blob = output
                 .pending_modeset
                 .and_then(|pending| pending.crtc)
@@ -3087,6 +3362,10 @@ impl Drm {
         Ok(reset)
     }
 
+    pub(crate) fn destroy_mode_blob(&self, mode_blob_id: u64) {
+        let _ = self.fd.destroy_property_blob(mode_blob_id);
+    }
+
     fn refresh_retained_output(&mut self, drm_crtc_id: u32) -> Result<(), String> {
         let (connector_handle, retained_mode, crtc_handle, plane_handle) = {
             let output = self
@@ -3095,7 +3374,7 @@ impl Drm {
             let (plane, _) = output.in_use.primary_plane();
             (
                 output.in_use.connector.handler,
-                output.in_use.connector.preferred_mode,
+                Some(output.drm_mode),
                 output.in_use.crtc.handle,
                 plane.handle,
             )
@@ -3213,19 +3492,14 @@ impl Drm {
         Ok(named)
     }
 
-    fn restore_modeset_request(
+    fn modeset_request(
         output: &DrmOutput,
         mode_blob_id: u64,
+        fb: control::framebuffer::Handle,
+        (width, height): (u16, u16),
     ) -> control::atomic::AtomicModeReq {
         let mut changes = control::atomic::AtomicModeReq::new();
         let (plane, _) = output.in_use.primary_plane();
-        let fb = output.render_buffer().drm_fb.id();
-        let (width, height) = output
-            .in_use
-            .connector
-            .preferred_mode
-            .map(|mode| mode.size())
-            .unwrap_or((0, 0));
         if let Some(active_prop) = output.in_use.crtc.active_prop {
             changes.add_property(
                 output.in_use.crtc.handle,
@@ -4042,6 +4316,13 @@ impl Drm {
                             retired_mode_blob(previous, crtc_state.mode_blob_id)
                         });
                         self.output_mut(drm_crtc_id).unwrap().pending_modeset = None;
+                        // The previous mode's buffers left the screen with this commit.
+                        let retired_frame_buffers =
+                            self.output_mut(drm_crtc_id).unwrap().retired_buffers.take();
+                        if retired_frame_buffers.is_some() {
+                            self.renderer.make_current();
+                        }
+                        drop(retired_frame_buffers);
                         self.scanout_feedback_dirty = true;
                         if let Some(blob) = retired {
                             let _ = self.fd.destroy_property_blob(blob);
@@ -4785,6 +5066,7 @@ impl Drm {
         let Some(mode) = in_use.connector.preferred_mode.as_ref() else {
             return Err("connector has no mode".into());
         };
+        let drm_mode = *mode;
         let Some(configured_mode) = OutputMode::from_drm_mode(mode) else {
             return Err(format!(
                 "connector {} mode is not usable",
@@ -4855,6 +5137,7 @@ impl Drm {
                 renderer,
                 gbm,
                 &in_use,
+                mode,
                 attempt_fourcc,
                 hdisplay,
                 vdisplay,
@@ -4899,6 +5182,10 @@ impl Drm {
             allow_in_fence_fd: true,
             allow_fb_damage_clips: true,
             configured_mode,
+            drm_mode,
+            staged_mode: None,
+            tested_mode: None,
+            retired_buffers: None,
             pending_modeset: Some(PendingModeset { geometry, crtc: None }),
             committed_primary_geometry: None,
             committed_cursor: None,
@@ -4915,6 +5202,7 @@ impl Drm {
             content_type_rejected: false,
             last_content_type_write: None,
             crtc_powered: true,
+            layout_disabled: false,
         })
     }
 
@@ -4923,6 +5211,7 @@ impl Drm {
         renderer: &mut dyn Renderer,
         gbm: &GbmDevice,
         in_use: &ConnectorInUse,
+        mode: &control::Mode,
         fourcc: DrmFourcc,
         hdisplay: u16,
         vdisplay: u16,
@@ -4930,9 +5219,9 @@ impl Drm {
     ) -> Result<ProgrammedScanout, String> {
         let (primary_plane, _) = in_use.primary_plane();
         let buffers: [_; 2] = [
-            Self::make_render_buffer(drm, renderer, gbm, in_use, fourcc, false)
+            Self::make_render_buffer(drm, renderer, gbm, in_use, mode, fourcc, false)
                 .map_err(|error| format!("render buffer #0: {error}"))?,
-            Self::make_render_buffer(drm, renderer, gbm, in_use, fourcc, false)
+            Self::make_render_buffer(drm, renderer, gbm, in_use, mode, fourcc, false)
                 .map_err(|error| format!("render buffer #1: {error}"))?,
         ];
         let mut changes = control::atomic::AtomicModeReq::new();
@@ -5003,13 +5292,11 @@ impl Drm {
         renderer: &mut dyn Renderer,
         gbm: &GbmDevice,
         in_use: &ConnectorInUse,
+        mode: &control::Mode,
         fourcc: DrmFourcc,
         is_cursor: bool,
     ) -> std::io::Result<RenderBuffer> {
         let (_, plane_modifiers) = in_use.primary_plane();
-        let Some(mode) = in_use.connector.preferred_mode.as_ref() else {
-            return Err(std::io::Error::other("connector has no mode"));
-        };
 
         let modifiers: Vec<_> = {
             let Some(format) = renderer
@@ -5424,6 +5711,7 @@ impl Drm {
             edid,
             crtcs,
             preferred_mode,
+            modes: connector.modes().to_vec(),
             state,
             mm_width,
             mm_height,
@@ -6769,11 +7057,13 @@ impl DrmOutputModel {
         let frame_time_msec = monotonic_time_msec();
         let ready = {
             let drm = state.drm.get_mut(self.drm_id);
-            if let Some(output) = drm.output_mut(drm_crtc_id) {
-                output.begin_render()
-            } else {
-                false
+            let ready = drm
+                .output_mut(drm_crtc_id)
+                .is_some_and(|output| output.begin_render());
+            if ready {
+                drm.install_staged_mode(drm_crtc_id);
             }
+            ready
         };
         let failed_releases = {
             if !ready {
@@ -7587,7 +7877,7 @@ impl DrmOutputModel {
         };
         let step = crate::output_power::power_step(
             state.session_active,
-            state.output_powered(self.output_id),
+            state.output_wants_crtc(self.output_id),
             crtc_powered,
             waiting,
         );
@@ -7791,7 +8081,176 @@ fn resync_power_after_flip(
         .try_get(drm_id)
         .and_then(|drm| drm.output(drm_crtc_id))
         .is_some_and(|output| output.crtc_powered);
-    if crtc_powered != state.output_powered(output_id) {
+    if crtc_powered != state.output_wants_crtc(output_id) {
+        dispatcher.dispatch_to(output_id, DrmAction::SyncPower);
+    }
+}
+
+fn output_drm(state: &State, output_id: OutputId) -> Result<(DrmId, u32), String> {
+    state
+        .outputs
+        .try_get(output_id)
+        .map(|output| (output.backend.drm_id, output.drm_crtc_id))
+        .ok_or_else(|| "output disappeared".to_string())
+}
+
+/// TEST_ONLY a re-enable. The blob goes to `reactivate_output` or `discard_reactivation`.
+pub(crate) fn test_output_reactivation(
+    state: &mut State,
+    output_id: OutputId,
+) -> Result<u64, String> {
+    let (drm_id, drm_crtc_id) = output_drm(state, output_id)?;
+    state
+        .drm
+        .try_get_mut(drm_id)
+        .ok_or_else(|| "backend disappeared".to_string())?
+        .test_crtc_restore(drm_crtc_id)
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn discard_reactivation(state: &State, output_id: OutputId, mode_blob_id: u64) {
+    if let Ok((drm_id, _)) = output_drm(state, output_id) {
+        if let Some(drm) = state.drm.try_get(drm_id) {
+            drm.destroy_mode_blob(mode_blob_id);
+        }
+    }
+}
+
+pub(crate) fn prepare_output_mode(
+    state: &mut State,
+    output_id: OutputId,
+    mode: &OutputMode,
+) -> Result<PreparedOutputMode, String> {
+    let (drm_id, drm_crtc_id) = output_drm(state, output_id)?;
+    let drm = state
+        .drm
+        .try_get_mut(drm_id)
+        .ok_or_else(|| "backend disappeared".to_string())?;
+    let drm_mode = drm
+        .drm_mode_for(drm_crtc_id, mode)
+        .ok_or_else(|| "connector does not advertise this mode".to_string())?;
+    drm.prepare_output_mode(drm_crtc_id, drm_mode)
+}
+
+pub(crate) fn discard_output_mode(
+    state: &mut State,
+    output_id: OutputId,
+    prepared: PreparedOutputMode,
+) {
+    if let Ok((drm_id, _)) = output_drm(state, output_id) {
+        if let Some(drm) = state.drm.try_get_mut(drm_id) {
+            drm.discard_prepared_mode(prepared);
+        }
+    }
+}
+
+pub(crate) fn keep_tested_mode(
+    state: &mut State,
+    output_id: OutputId,
+    prepared: PreparedOutputMode,
+) {
+    match output_drm(state, output_id) {
+        Ok((drm_id, drm_crtc_id)) => match state.drm.try_get_mut(drm_id) {
+            Some(drm) => drm.keep_tested_mode(drm_crtc_id, prepared),
+            None => drop(prepared),
+        },
+        Err(_) => drop(prepared),
+    }
+}
+
+pub(crate) fn stage_output_mode(
+    state: &mut State,
+    output_id: OutputId,
+    prepared: PreparedOutputMode,
+) {
+    match output_drm(state, output_id) {
+        Ok((drm_id, drm_crtc_id)) => match state.drm.try_get_mut(drm_id) {
+            Some(drm) => drm.stage_output_mode(drm_crtc_id, prepared),
+            None => drop(prepared),
+        },
+        Err(_) => drop(prepared),
+    }
+}
+
+/// Arm a tested re-enable for the next frame and let the scheduler paint it.
+pub(crate) fn reactivate_output(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    output_id: OutputId,
+    mode_blob_id: u64,
+) -> Result<(), String> {
+    // Every early error before `arm_tested_crtc_restore` runs leaves the blob to us.
+    let (drm_id, drm_crtc_id) = match output_drm(state, output_id) {
+        Ok(ids) => ids,
+        Err(error) => {
+            discard_reactivation(state, output_id, mode_blob_id);
+            return Err(error);
+        }
+    };
+    if state.drm.try_get(drm_id).is_none() {
+        discard_reactivation(state, output_id, mode_blob_id);
+        return Err("backend disappeared".to_string());
+    }
+    let (releases, feedbacks, damage_blob) = {
+        // `arm_tested_crtc_restore` destroys the blob itself on its own errors.
+        let drm = state
+            .drm
+            .try_get_mut(drm_id)
+            .ok_or_else(|| "backend disappeared".to_string())?;
+        let reset = drm
+            .arm_tested_crtc_restore(drm_crtc_id, mode_blob_id)
+            .map_err(|error| error.to_string())?;
+        if let Some(output) = drm.output_mut(drm_crtc_id) {
+            output.layout_disabled = false;
+        }
+        reset
+    };
+    settle_pipeline_reset(state, dispatcher, drm_id, output_id, releases, feedbacks, damage_blob);
+    dispatcher.dispatch_to(output_scheduler_id(output_id), OutputSchedulerAction::Restored);
+    Ok(())
+}
+
+/// Stop rendering and fully turn off an output a client disables.
+pub(crate) fn deactivate_output(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    output_id: OutputId,
+) -> Result<(), String> {
+    let (drm_id, drm_crtc_id) = output_drm(state, output_id)?;
+    // quiesce_output uses `state.drm.get_mut`, which panics on a missing backend.
+    if state.drm.try_get(drm_id).is_none() {
+        return Err("backend disappeared".to_string());
+    }
+    dispatcher.dispatch_to(output_scheduler_id(output_id), OutputSchedulerAction::Disarm);
+    quiesce_output(state, dispatcher, drm_id, output_id);
+    state
+        .drm
+        .try_get_mut(drm_id)
+        .ok_or_else(|| "backend disappeared".to_string())?
+        .deactivate_output_crtc(drm_crtc_id)
+}
+
+/// Rollback of a disable (the output is still enabled in `State`): relight it now,
+/// or hand it to the power path, which retries on input when its TEST_ONLY fails.
+pub(crate) fn relight_output(state: &mut State, dispatcher: &mut Dispatcher, output_id: OutputId) {
+    if let Ok((drm_id, drm_crtc_id)) = output_drm(state, output_id) {
+        if let Some(output) = state
+            .drm
+            .try_get_mut(drm_id)
+            .and_then(|drm| drm.output_mut(drm_crtc_id))
+        {
+            output.layout_disabled = false;
+        }
+    }
+    // A powered-off output stays dark: the power path relights it on the next wish.
+    if !state.output_powered(output_id) {
+        dispatcher.dispatch_to(output_id, DrmAction::SyncPower);
+        return;
+    }
+    let result = test_output_reactivation(state, output_id)
+        .and_then(|blob| reactivate_output(state, dispatcher, output_id, blob));
+    if let Err(error) = result {
+        log::warn!("output {output_id:?}: relight after a failed configuration: {error}");
         dispatcher.dispatch_to(output_id, DrmAction::SyncPower);
     }
 }

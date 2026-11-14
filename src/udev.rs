@@ -694,6 +694,9 @@ impl Udev {
     /// Let schedulers paint outputs whose DRM device is no longer waiting for a resume fd.
     fn confirm_ready_outputs(&self, state: &State, dispatcher: &mut Dispatcher) {
         for (output_id, output) in state.outputs.iter() {
+            if !output.enabled {
+                continue;
+            }
             let waiting = state
                 .drm
                 .try_get(output.backend.drm_id)
@@ -742,6 +745,9 @@ impl Udev {
                 .any(|parked| matches!(parked.kind, ParkedKind::Drm(_)))
     }
 
+    /// Known limitation: a DRM device re-taken here builds new `Output` values, so a
+    /// client-disabled output on it comes back enabled (its `management.disabled` is
+    /// lost). Clients see it reappear and may disable it again.
     fn on_drm_taken(
         &mut self,
         device: udev::Device,
@@ -800,7 +806,7 @@ impl Udev {
             );
             let output_id = state.insert_output(output);
             self.place_output_automatically(output_id, state);
-            self.publish_output_node(output_id, state, dispatcher);
+            publish_output_global(state, dispatcher, output_id);
             let output_scheduler = state
                 .drm
                 .get(drm_id)
@@ -812,6 +818,7 @@ impl Udev {
             output_ids.push(output_id);
         }
         sync_output_nodes_for_backend(state, drm_id);
+        dispatcher.dispatch(ClientManagerAction::OutputHeadsChanged);
         // Both output models are queued to start, and the layout now has the
         // refreshed mode. The first frame is a full clear; nothing else asks
         // for one until input arrives.
@@ -874,7 +881,7 @@ impl Udev {
 
     fn fatal_if_no_output(&self, state: &State) -> std::result::Result<(), ModelFailure> {
         let pending = usize::from(self.drm_restore_pending());
-        Self::fatal_when(Self::bringup_decision(state.outputs.iter().count(), pending))
+        Self::fatal_when(Self::bringup_decision(usable_output_count(state), pending))
     }
 
     fn fatal_when(decision: Bringup) -> std::result::Result<(), ModelFailure> {
@@ -885,25 +892,6 @@ impl Udev {
             ))),
             Bringup::Continue | Bringup::WaitForDevice => Ok(()),
         }
-    }
-
-    fn publish_output_node(
-        &self,
-        output_id: OutputId,
-        state: &mut State,
-        dispatcher: &mut Dispatcher,
-    ) {
-        let global = WlOutputGlobal::new(output_id);
-        let (interface, version) = global.interface();
-        let global_name = state.insert_global(global);
-        if let Some(output) = state.outputs.try_get_mut(output_id) {
-            output.global_name = Some(global_name);
-        }
-        dispatcher.dispatch(ClientManagerAction::RegistryGlobalAdded {
-            name: global_name.as_u32(),
-            interface: interface.to_string(),
-            version,
-        });
     }
 
     fn remove_output_node(
@@ -933,6 +921,7 @@ impl Udev {
             .outputs
             .iter()
             .filter(|(other_output_id, _)| *other_output_id != output_id)
+            .filter(|(_, output)| output.enabled)
             .filter_map(|(_, output)| output.logical_bounds().map(|bounds| bounds.x2()))
             .max()
             .unwrap_or(0);
@@ -989,7 +978,52 @@ impl Udev {
     }
 }
 
-fn sync_color_control_globals(state: &mut State, dispatcher: &mut Dispatcher) {
+/// Outputs that can show something. A client-disabled output is kept in `state.outputs`
+/// but is not usable, so it does not keep a session without a lit output alive.
+fn usable_output_count(state: &State) -> usize {
+    state
+        .outputs
+        .iter()
+        .filter(|(_, output)| output.enabled)
+        .count()
+}
+
+pub(crate) fn publish_output_global(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    output_id: OutputId,
+) {
+    let global = WlOutputGlobal::new(output_id);
+    let (interface, version) = global.interface();
+    let global_name = state.insert_global(global);
+    if let Some(output) = state.outputs.try_get_mut(output_id) {
+        output.global_name = Some(global_name);
+    }
+    dispatcher.dispatch(ClientManagerAction::RegistryGlobalAdded {
+        name: global_name.as_u32(),
+        interface: interface.to_string(),
+        version,
+    });
+}
+
+/// Withdraw an output's `wl_output` global; the output stays in `state.outputs`.
+pub(crate) fn withdraw_output_global(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    output_id: OutputId,
+) {
+    let global_name = state
+        .outputs
+        .try_get_mut(output_id)
+        .and_then(|output| output.global_name.take());
+    if let Some(global_name) = global_name {
+        let _ = state.remove_global(global_name);
+        dispatcher
+            .dispatch(ClientManagerAction::RegistryGlobalRemoved { name: global_name.as_u32() });
+    }
+}
+
+pub(crate) fn sync_color_control_globals(state: &mut State, dispatcher: &mut Dispatcher) {
     sync_color_control_global(
         state,
         dispatcher,
@@ -1008,7 +1042,30 @@ fn sync_color_control_globals(state: &mut State, dispatcher: &mut Dispatcher) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bringup, Udev};
+    use {
+        super::{usable_output_count, Bringup, Udev},
+        crate::{
+            state::{BackendOutputRef, DrmId},
+            test_support::{state_for_tests, test_output},
+        },
+    };
+
+    #[test]
+    fn a_client_disabled_output_does_not_keep_the_session_alive() {
+        let mut state = state_for_tests();
+        let output_id = state.outputs.insert(test_output(
+            BackendOutputRef::new(DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "DP-1",
+        ));
+        assert_eq!(usable_output_count(&state), 1);
+        state.outputs[output_id].enabled = false;
+        assert_eq!(usable_output_count(&state), 0);
+    }
 
     #[test]
     fn bringup_keeps_a_session_that_has_one_working_output() {

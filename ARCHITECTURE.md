@@ -217,6 +217,40 @@ Controls: `zwlr_output_power_manager_v1` v1, hidden from sandboxed clients, not 
 4. Lock with `swaylock` while screens are off: `swaylock` reports locked at once; waking shows the lock screen, never the desktop.
 5. Turn outputs off, switch VT and back: every output is on.
 
+## 5.6 Output management
+
+`zwlr_output_manager_v1` (hidden from sandboxed clients) shows one head per
+`state::Output`, enabled or not, with its modes. A client's managers are found by
+type on the client; `Client::refresh_output_managers` runs on `OutputStateChanged`,
+`OutputRemoved` and `OutputHeadsChanged` and sends only what changed, then `done` with
+a new per-manager serial. `apply`/`test` sync the manager first; an old serial is
+`cancelled`.
+
+`output_management::plan_configuration` checks a whole configuration without touching
+state (normal transform only, advertised modes, scales 0.25–10 snapped to the mode, at
+least one output enabled). `apply_configuration` then `TEST_ONLY`s every mode change and
+re-enable, commits disables, arms re-enables (undoing its own KMS changes on failure),
+and only then changes state: enables, disables, staged modes, positions, scales,
+adaptive sync. A staged mode swaps its buffers when the next frame starts and is
+committed by the existing deferred modeset; restores and power-on program
+`DrmOutput.drm_mode`. `test` keeps the last tested mode's buffers per output.
+
+Disabled is not powered off (5.5): a disabled output leaves the layout like a
+hot-unplug (workspaces move, `wl_output` withdrawn, power controls fail) and its CRTC
+is fully off, but it stays in `state.outputs`, so its head stays. Disabling resets
+`powered` to `true`; `State::output_wants_crtc` (enabled and powered) keeps the power
+path from relighting it.
+
+Client changes are runtime only. A reload drops `management.scale_override` for outputs
+whose `[output.scales]` entry changed and `management.adaptive_sync` for those whose
+`[output.vrr]` entry changed; enabled state, mode and position are not config values
+and stay.
+
+Manual check: `wlr-randr`; `wlr-randr --output DP-1 --pos 1920,0 --scale 1.5`;
+`--off`/`--on`; `--mode 1280x720`; `--adaptive-sync disabled`; kanshi with two profiles.
+
+Known limitation: a DRM device that is re-taken (`Udev::on_drm_taken`) builds new `Output` values, so a client-disabled output on it comes back enabled. Clients see it reappear and may disable it again.
+
 ## 6. Linux Graphics Stack: The Lower Half
 
 This is the part that usually feels like a wall of acronyms:

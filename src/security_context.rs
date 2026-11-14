@@ -183,6 +183,7 @@ mod tests {
             "wp_pointer_warp_v1",
             "zwp_input_method_manager_v2",
             "zwlr_gamma_control_manager_v1",
+            "zwlr_output_manager_v1",
             "hyprland_ctm_control_manager_v1",
             "ext_workspace_manager_v1",
             "xwayland_shell_v1",
@@ -194,7 +195,6 @@ mod tests {
 
     #[test]
     fn an_unknown_interface_is_hidden() {
-        assert!(!sandbox_may_see("zwlr_output_manager_v1"));
         assert!(!sandbox_may_see("wp_drm_lease_device_v1"));
         assert!(!sandbox_may_see("some_future_global_v1"));
     }
