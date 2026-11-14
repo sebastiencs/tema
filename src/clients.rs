@@ -1018,6 +1018,17 @@ pub enum ClientAction {
     },
     /// Queued commits of this client may be ready.
     FlushCommitQueues,
+    /// The io_uring read of an ICC file for `image` ended (`op` is the read).
+    IccFileRead {
+        image: Resolved<crate::protocol_generated::WpImageDescriptionV1Id>,
+        op: crate::io_uring::ring::RingId,
+        result: std::io::Result<Box<[u8]>>,
+    },
+    /// The timeout of the ICC file read `op` for `image` fired.
+    IccFileTimeout {
+        image: Resolved<crate::protocol_generated::WpImageDescriptionV1Id>,
+        op: crate::io_uring::ring::RingId,
+    },
     /// The acquire wait of a queue head of one of this client's surfaces ended.
     AcquireWaitDone {
         surface: Resolved<WlSurfaceId>,
@@ -3899,6 +3910,33 @@ impl Model for Client {
                 crate::wayland_objects::wl_surface::flush_client(self, state, &mut dispatcher);
                 while let Some(action) = dispatcher.post_actions.pop_front() {
                     action.execute(self, state, &mut dispatcher);
+                }
+            }
+            IccFileRead { image, op, result } => {
+                if let Some(mut image) = image.try_grab(state) {
+                    let outcome = match result {
+                        Ok(bytes) => {
+                            crate::wayland_objects::wp_image_description_v1::IccReadOutcome::Data(
+                                bytes,
+                            )
+                        }
+                        Err(error) => {
+                            crate::wayland_objects::wp_image_description_v1::IccReadOutcome::Error(
+                                error,
+                            )
+                        }
+                    };
+                    image.finish_icc_read(state, &mut dispatcher, op, outcome);
+                }
+            }
+            IccFileTimeout { image, op } => {
+                if let Some(mut image) = image.try_grab(state) {
+                    image.finish_icc_read(
+                        state,
+                        &mut dispatcher,
+                        op,
+                        crate::wayland_objects::wp_image_description_v1::IccReadOutcome::TimedOut,
+                    );
                 }
             }
             AcquireWaitDone { surface, waiter_id, failed } => {

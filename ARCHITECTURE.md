@@ -1792,3 +1792,21 @@ The two managers are ordinary globals at version 1, advertised to every client, 
 ### Non-goals
 
 tema does not move a variable-refresh output toward the target time. For a variable-refresh output, the target is used as is. Targets are not predicted across more than one output: with two or more outputs the target is used as is. The fallback deadlines are not configurable, and there is no config option for either protocol. A barrier does not make a surface wait for another surface's barrier.
+
+## 30. ICC image descriptions
+
+`wp_color_manager_v1` advertises `icc_v2_v4`. tema has no ICC transform pipeline: `wp_image_description_creator_icc_v1` fits the profile onto the same parametric description the params creator builds (`color::fit_icc`, `src/color/icc.rs`), and the renderers never see an ICC profile.
+
+### Reading the file
+
+`set_icc_file` validates the fd and keeps it: the length must be 1 byte to 32 MiB (`bad_size`), the fd must be readable, seekable and a regular file (`bad_fd`), and `offset + length` must fit in its size (`out_of_file`). `create` destroys the creator at once and leaves the new description pending. It reads the range with an io_uring `Read`, raced against a 2 s timerfd read, so a slow or hostile file (FUSE, NFS) never blocks the event loop. Both completions come back to the client as `ClientAction::IccFileRead` and `ClientAction::IccFileTimeout`, and `WpImageDescriptionV1::finish_icc_read` sends `ready2` or `failed`. Each completion closure owns its fd, so a fd stays open until io_uring has dropped the operation. Destroying the pending description, or disconnecting, cancels both reads. A file that shrank fails with `unsupported`, a read error or the timeout with `operating_system`. Profiles above 4 MiB fail without a read: parsing runs on the event loop, and matrix/TRC profiles are far smaller.
+
+### Fitting
+
+moxcms parses the profile. It must be version 2 or 4, RGB, display or color-space class, XYZ PCS, and matrix/TRC only (any A2B/B2A lookup table fails). The colorants are adapted back from D50 with the inverse of `chad`, or for a version 2 profile without `chad` with Bradford from D50 to `wtpt`. The primaries are their xy and the white point is the xy of their sum. Primaries within 0.002 of a named set become that set; others are rounded to 1e-6. Each tone curve is sampled at 1025 points and matched within 0.002 against linear, gamma 2.2, gamma 2.8, sRGB, PQ, a pure power (exponent rounded to 1e-4), then BT.1886 with a raised black. The red curve is fitted, and green and blue must stay within the same tolerance of that fit. Luminances are the transfer function's defaults. Anything else fails the description with `unsupported` and the reason as the message.
+
+An ICC profile equivalent to a parametric description interns to the same record and gets the same identity. ICC-created descriptions refuse `get_information` (spec), so tema never sends `icc_file`.
+
+### Manual check
+
+Run a client that creates an image description from an sRGB ICC file (for example a test client using `wp_image_description_creator_icc_v1` with `/usr/share/color/icc/colord/sRGB.icc`) and look for `ready2`; `WAYLAND_DEBUG=1` shows the identity, which equals the one for parametric `compound_power_2_4` + `srgb`. A printer profile gets `failed` with cause 1 and the reason.

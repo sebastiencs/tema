@@ -2,7 +2,8 @@ use std::rc::Rc;
 
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest},
-    color::ImageDescription,
+    color::{fit_icc, ImageDescription},
+    io_uring::{model::IoUringAction, ring::RingId},
     object::{Object, RequestResult},
     protocol_generated::{wp_image_description_v1, WaylandId, WpImageDescriptionV1Id},
     state::{GrabbedObject, State},
@@ -21,6 +22,24 @@ pub struct WpImageDescriptionV1 {
     information_allowed: bool,
     ready: bool,
     failure: Option<(u32, String)>,
+    /// The ICC file read this description waits for (`create` of an ICC creator).
+    icc_read: Option<IccRead>,
+}
+
+/// The two io_uring operations of an ICC file read: the data read and the
+/// read of its timeout timerfd. Each operation's completion closure owns its fd.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IccRead {
+    pub(crate) data_op: RingId,
+    pub(crate) timer_op: RingId,
+}
+
+/// How an ICC file read ended.
+#[derive(Debug)]
+pub(crate) enum IccReadOutcome {
+    Data(Box<[u8]>),
+    Error(std::io::Error),
+    TimedOut,
 }
 
 impl WpImageDescriptionV1 {
@@ -37,6 +56,78 @@ impl WpImageDescriptionV1 {
             information_allowed,
             ready: false,
             failure: None,
+            icc_read: None,
+        }
+    }
+
+    /// An ICC description whose file read is about to start ([`Self::set_icc_read`]).
+    /// It is not ready and sends nothing until [`Self::finish_icc_read`].
+    pub(crate) fn pending_icc(id: WpImageDescriptionV1Id, version: u32) -> Self {
+        Self {
+            id,
+            version,
+            description: None,
+            information_allowed: false,
+            ready: false,
+            failure: None,
+            icc_read: None,
+        }
+    }
+
+    pub(crate) fn set_icc_read(&mut self, read: IccRead) {
+        self.icc_read = Some(read);
+    }
+
+    /// Ends the ICC read `op`: fits the data and sends `ready2`/`ready` or
+    /// `failed`. A completion for another or an already finished read is ignored.
+    pub(crate) fn finish_icc_read(
+        &mut self,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+        op: RingId,
+        outcome: IccReadOutcome,
+    ) {
+        let Some(read) = self.icc_read.filter(|read| read.data_op == op) else {
+            return;
+        };
+        self.icc_read = None;
+        use wp_image_description_v1::Cause;
+        let result = match outcome {
+            IccReadOutcome::Data(bytes) => {
+                dispatcher.dispatch(IoUringAction::Cancel { target: read.timer_op });
+                fit_icc(&bytes)
+                    .map(|params| state.color_manager.intern(params))
+                    .map_err(|message| (Cause::Unsupported, message))
+            }
+            IccReadOutcome::Error(error) => {
+                dispatcher.dispatch(IoUringAction::Cancel { target: read.timer_op });
+                if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                    Err((Cause::Unsupported, "the ICC file ended before offset + length".into()))
+                } else {
+                    Err((Cause::OperatingSystem, format!("reading the ICC file failed: {error}")))
+                }
+            }
+            IccReadOutcome::TimedOut => {
+                dispatcher.dispatch(IoUringAction::Cancel { target: read.data_op });
+                Err((Cause::OperatingSystem, "reading the ICC file timed out".to_string()))
+            }
+        };
+        match result {
+            Ok(description) => self.description = Some(description),
+            Err((cause, message)) => {
+                log::debug!("ICC image description failed: {message}");
+                self.failure = Some((cause as u32, message));
+            }
+        }
+        self.publish(dispatcher);
+    }
+
+    /// Cancels a pending ICC read. Its completions are then ignored, and the
+    /// closures that own the fds are dropped with them.
+    fn cancel_icc_read(&mut self, dispatcher: &mut ClientDispatcher) {
+        if let Some(read) = self.icc_read.take() {
+            dispatcher.dispatch(IoUringAction::Cancel { target: read.data_op });
+            dispatcher.dispatch(IoUringAction::Cancel { target: read.timer_op });
         }
     }
 
@@ -53,6 +144,7 @@ impl WpImageDescriptionV1 {
             information_allowed: false,
             ready: false,
             failure: Some((cause, message.to_string())),
+            icc_read: None,
         }
     }
 
@@ -134,8 +226,17 @@ impl Object for WpImageDescriptionV1 {
         self.id.into()
     }
 
+    fn on_client_disconnect(
+        &mut self,
+        _client: &mut Client,
+        _state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+    ) {
+        self.cancel_icc_read(dispatcher);
+    }
+
     fn on(
-        self: GrabbedObject<Self>,
+        mut self: GrabbedObject<Self>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -144,6 +245,7 @@ impl Object for WpImageDescriptionV1 {
         use wp_image_description_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
+                self.cancel_icc_read(dispatcher);
                 client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
             }
             GetInformation { information } => {
