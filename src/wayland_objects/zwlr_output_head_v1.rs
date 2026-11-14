@@ -88,7 +88,8 @@ impl ZwlrOutputHeadV1 {
         }
     }
 
-    /// Name, description, physical size, make, model and serial: sent once.
+    /// Name, description, physical size, make, model and serial. Sent once at
+    /// announce time; the identity fields are not resent when they change.
     pub(crate) fn send_static(&self, state: &State, dispatcher: &mut ClientDispatcher) {
         let Some(output) = self.output_id.and_then(|id| state.outputs.try_get(id)) else {
             return;
@@ -181,6 +182,9 @@ impl ZwlrOutputHeadV1 {
         }
 
         let previous = self.sent.replace(snapshot.clone());
+        // Stays true unless the current mode has no live object yet; then the
+        // old `current_mode` is kept in `sent` so the next sync retries.
+        let mut current_mode_sent = true;
         let enabled_changed = previous.as_ref().map(|sent| sent.enabled) != Some(snapshot.enabled);
         if enabled_changed {
             self.send_event(
@@ -206,6 +210,8 @@ impl ZwlrOutputHeadV1 {
                         dispatcher,
                     );
                     changed = true;
+                } else {
+                    current_mode_sent = false;
                 }
             }
             if all
@@ -230,6 +236,14 @@ impl ZwlrOutputHeadV1 {
                     dispatcher,
                 );
                 changed = true;
+            }
+        }
+        if !current_mode_sent {
+            if let Some(sent) = self.sent.as_mut() {
+                sent.current_mode = previous
+                    .as_ref()
+                    .map(|old| old.current_mode.clone())
+                    .unwrap_or(OutputMode { width: 0, height: 0, refresh_millihz: 0 });
             }
         }
         if self.version >= zwlr_output_head_v1::ADAPTIVE_SYNC_SINCE

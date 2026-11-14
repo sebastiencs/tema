@@ -2,7 +2,10 @@
 //! configuration is checked and applied. Objects live in
 //! `wayland_objects::zwlr_output_*`.
 
-use crate::state::{OutputId, State};
+use crate::{
+    runner::Dispatcher,
+    state::{snap_scale, FractionalScale, Output, OutputId, OutputMode, State},
+};
 
 /// Value of `zwlr_output_head_v1.adaptive_sync`: VRR may be used on this output.
 pub(crate) fn adaptive_sync_reported(state: &State, output_id: OutputId) -> bool {
@@ -13,11 +16,6 @@ pub(crate) fn adaptive_sync_reported(state: &State, output_id: OutputId) -> bool
         && output.vrr_range.is_some()
         && state.config.output_vrr(&output.name) != crate::config::VrrMode::Off
 }
-
-use crate::{
-    runner::Dispatcher,
-    state::{snap_scale, FractionalScale, Output, OutputMode},
-};
 
 /// Accepted distance between a custom refresh and an advertised one.
 const CUSTOM_REFRESH_TOLERANCE_MHZ: i32 = 500;
@@ -96,6 +94,9 @@ fn resolve_mode(output: &Output, request: &ModeRequest) -> Result<OutputMode, Co
             .then(|| mode.clone())
             .ok_or(ConfigFailure::UnknownMode),
         ModeRequest::Custom { width, height, refresh_millihz } => {
+            if *refresh_millihz < 0 || *width <= 0 || *height <= 0 {
+                return Err(ConfigFailure::UnknownMode);
+            }
             let same_size = modes
                 .iter()
                 .filter(|mode| mode.width == *width && mode.height == *height);
@@ -109,9 +110,12 @@ fn resolve_mode(output: &Output, request: &ModeRequest) -> Result<OutputMode, Co
                     .ok_or(ConfigFailure::UnknownMode);
             }
             same_size
-                .min_by_key(|mode| (mode.refresh_millihz - refresh_millihz).abs())
+                .min_by_key(|mode| {
+                    (i64::from(mode.refresh_millihz) - i64::from(*refresh_millihz)).abs()
+                })
                 .filter(|mode| {
-                    (mode.refresh_millihz - refresh_millihz).abs() <= CUSTOM_REFRESH_TOLERANCE_MHZ
+                    (i64::from(mode.refresh_millihz) - i64::from(*refresh_millihz)).abs()
+                        <= i64::from(CUSTOM_REFRESH_TOLERANCE_MHZ)
                 })
                 .cloned()
                 .ok_or(ConfigFailure::UnknownMode)

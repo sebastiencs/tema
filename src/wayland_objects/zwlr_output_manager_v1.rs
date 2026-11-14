@@ -191,7 +191,9 @@ mod tests {
             globals::Global,
             io_uring::model::IoUringAction,
             object::RequestResult,
-            protocol_generated::{NewId, ZwlrOutputHeadV1Id, ZwlrOutputManagerV1Id},
+            protocol_generated::{
+                NewId, ZwlrOutputHeadV1Id, ZwlrOutputManagerV1Id, ZwlrOutputModeV1Id,
+            },
             runner::Dispatcher,
             state::{BackendOutputRef, DrmId, ObjectId, OutputId, OutputMode, State},
             test_support::{state_for_tests, test_client_and_dispatcher, test_output},
@@ -507,5 +509,118 @@ mod tests {
             assert!(!sent(&fixture.dispatcher, head, 12));
             assert!(!sent(&fixture.dispatcher, head, 13));
         }
+    }
+
+    /// Mode object ids the head `head_wire` announced, in announce order.
+    fn mode_ids_of(dispatcher: &Dispatcher, head_wire: u32) -> Vec<u32> {
+        events(dispatcher)
+            .iter()
+            .filter(|(o, op, _)| *o == head_wire && *op == 3)
+            .map(|(_, _, words)| words[0])
+            .collect()
+    }
+
+    /// The announced mode object of `head_wire` whose size is `width` x `height`.
+    fn mode_with_size(dispatcher: &Dispatcher, head_wire: u32, width: u32, height: u32) -> u32 {
+        mode_ids_of(dispatcher, head_wire)
+            .into_iter()
+            .find(|mode| {
+                events(dispatcher)
+                    .iter()
+                    .any(|(o, op, words)| *o == *mode && *op == 0 && words == &vec![width, height])
+            })
+            .expect("mode with that size")
+    }
+
+    #[test]
+    fn version_two_sends_make_and_serial_number() {
+        let mut fixture = two_outputs();
+        let first = fixture.first;
+        fixture.state.outputs[first].make = "DEL".to_string();
+        fixture.state.outputs[first].management.serial_number = "X".to_string();
+        bind(&mut fixture, 2);
+        let head = head_ids(&fixture.dispatcher)[0];
+        assert!(sent(&fixture.dispatcher, head, 10));
+        assert!(sent(&fixture.dispatcher, head, 12));
+        assert!(!sent(&fixture.dispatcher, head, 13));
+    }
+
+    #[test]
+    fn version_four_reports_adaptive_sync_when_vrr_is_possible() {
+        let mut fixture = two_outputs();
+        let first = fixture.first;
+        {
+            let output = &mut fixture.state.outputs[first];
+            output.vrr_capable = true;
+            output.vrr_range = Some(crate::scheduler::frame_clock::VrrRange {
+                min_refresh_millihz: 48_000,
+                max_refresh_millihz: 144_000,
+            });
+        }
+        bind(&mut fixture, 4);
+        let head = head_ids(&fixture.dispatcher)[0];
+        assert_eq!(args(&fixture.dispatcher, head, 13), vec![1]);
+    }
+
+    #[test]
+    fn re_enabling_resends_the_enabled_only_properties_and_bumps_the_serial() {
+        let mut fixture = two_outputs();
+        let second = fixture.second;
+        fixture.state.outputs[second].enabled = false;
+        bind(&mut fixture, 4);
+        let heads = head_ids(&fixture.dispatcher);
+        fixture.dispatcher = Dispatcher::default();
+        fixture.state.outputs[second].enabled = true;
+        refresh(&mut fixture);
+        let head = heads[1];
+        for opcode in [4, 5, 6, 7, 8] {
+            assert!(sent(&fixture.dispatcher, head, opcode), "opcode {opcode}");
+        }
+        assert_eq!(args(&fixture.dispatcher, head, 4), vec![1]);
+        assert_eq!(args(&fixture.dispatcher, 5, 1), vec![2]);
+    }
+
+    #[test]
+    fn removing_a_non_current_mode_finishes_only_that_mode() {
+        let mut fixture = two_outputs();
+        bind(&mut fixture, 4);
+        let heads = head_ids(&fixture.dispatcher);
+        let low = mode_with_size(&fixture.dispatcher, heads[0], 1280, 720);
+        fixture.dispatcher = Dispatcher::default();
+        let first = fixture.first;
+        fixture.state.outputs[first]
+            .management
+            .modes
+            .retain(|mode| mode.width != 1280);
+        refresh(&mut fixture);
+        assert!(sent(&fixture.dispatcher, low, 3));
+        assert!(!sent(&fixture.dispatcher, heads[0], 9));
+        assert_eq!(args(&fixture.dispatcher, 5, 1), vec![2]);
+    }
+
+    #[test]
+    fn a_released_mode_is_dropped_from_its_head() {
+        let mut fixture = two_outputs();
+        bind(&mut fixture, 4);
+        let heads = head_ids(&fixture.dispatcher);
+        let low = mode_with_size(&fixture.dispatcher, heads[0], 1280, 720);
+        let low_object = fixture
+            .client
+            .resolve(ZwlrOutputModeV1Id::from(low), &fixture.state)
+            .unwrap()
+            .object_id();
+        dispatch(&mut fixture, low_object, low, 0, &[]).unwrap();
+        fixture.dispatcher = Dispatcher::default();
+        refresh(&mut fixture);
+        assert!(events(&fixture.dispatcher).is_empty());
+        // The mode is gone from the output: the released object gets nothing.
+        let first = fixture.first;
+        fixture.state.outputs[first]
+            .management
+            .modes
+            .retain(|mode| mode.width != 1280);
+        refresh(&mut fixture);
+        assert!(!sent(&fixture.dispatcher, low, 3));
+        assert_eq!(args(&fixture.dispatcher, 5, 1), vec![2]);
     }
 }

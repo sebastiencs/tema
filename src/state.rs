@@ -353,11 +353,12 @@ struct PublishedOutputState {
     vrr_policy_enabled: bool,
     vrr_enabled: bool,
     vrr_range: Option<VrrRange>,
+    management: OutputManagementState,
 }
 
 /// Output-management (`zwlr_output_manager_v1`) data. Reporting fields are refreshed
 /// from the connector; runtime fields are client changes that last until restart.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OutputManagementState {
     /// Distinct advertised modes, connector order, plus the current mode if missing.
     pub modes: Vec<OutputMode>,
@@ -610,6 +611,7 @@ impl Output {
             vrr_policy_enabled: self.vrr_policy_enabled,
             vrr_enabled: self.vrr_enabled,
             vrr_range: self.vrr_range,
+            management: self.management.clone(),
         }
     }
 }
