@@ -3128,6 +3128,11 @@ impl Drm {
     ) -> Result<PreparedOutputMode, String> {
         let configured_mode =
             OutputMode::from_drm_mode(&mode).ok_or_else(|| "mode is not usable".to_string())?;
+        // Checked before the tested-mode cache is taken: an early return after that
+        // would leak the cached blob.
+        if !self.outputs.contains_key(&drm_crtc_id) {
+            return Err("missing DRM output".to_string());
+        }
         let cached = self
             .outputs
             .get_mut(&drm_crtc_id)
@@ -4314,6 +4319,9 @@ impl Drm {
                         // The previous mode's buffers left the screen with this commit.
                         let retired_frame_buffers =
                             self.output_mut(drm_crtc_id).unwrap().retired_buffers.take();
+                        if retired_frame_buffers.is_some() {
+                            self.renderer.make_current();
+                        }
                         drop(retired_frame_buffers);
                         self.scanout_feedback_dirty = true;
                         if let Some(blob) = retired {
