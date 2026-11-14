@@ -31,6 +31,10 @@ impl ZwlrOutputModeV1 {
         self.output_id
     }
 
+    pub(crate) fn head(&self) -> Resolved<ZwlrOutputHeadV1Id> {
+        self.head
+    }
+
     pub(crate) fn mode(&self) -> &OutputMode {
         &self.mode
     }

@@ -7903,9 +7903,24 @@ pub(crate) fn reactivate_output(
     output_id: OutputId,
     mode_blob_id: u64,
 ) -> Result<(), String> {
-    let (drm_id, drm_crtc_id) = output_drm(state, output_id)?;
+    // Every early error before `arm_tested_crtc_restore` runs leaves the blob to us.
+    let (drm_id, drm_crtc_id) = match output_drm(state, output_id) {
+        Ok(ids) => ids,
+        Err(error) => {
+            discard_reactivation(state, output_id, mode_blob_id);
+            return Err(error);
+        }
+    };
+    if state.drm.try_get(drm_id).is_none() {
+        discard_reactivation(state, output_id, mode_blob_id);
+        return Err("backend disappeared".to_string());
+    }
     let (releases, feedbacks, damage_blob) = {
-        let drm = state.drm.get_mut(drm_id);
+        // `arm_tested_crtc_restore` destroys the blob itself on its own errors.
+        let drm = state
+            .drm
+            .try_get_mut(drm_id)
+            .ok_or_else(|| "backend disappeared".to_string())?;
         let reset = drm
             .arm_tested_crtc_restore(drm_crtc_id, mode_blob_id)
             .map_err(|error| error.to_string())?;

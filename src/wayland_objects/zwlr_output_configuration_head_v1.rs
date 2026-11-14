@@ -2,11 +2,12 @@
 //! Destroyed with its configuration.
 
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     object::{Object, Parser, RequestResult},
     output_management::{HeadSettings, ModeRequest},
     protocol_generated::{
         zwlr_output_configuration_head_v1, WaylandId, ZwlrOutputConfigurationHeadV1Id,
+        ZwlrOutputHeadV1Id,
     },
     state::{GrabbedObject, OutputId, State},
 };
@@ -16,14 +17,20 @@ use zwlr_output_configuration_head_v1::Error;
 #[derive(Debug)]
 pub struct ZwlrOutputConfigurationHeadV1 {
     id: ZwlrOutputConfigurationHeadV1Id,
+    /// The head this settings object belongs to.
+    head: Resolved<ZwlrOutputHeadV1Id>,
     /// `None` when the head was already inert.
     output_id: Option<OutputId>,
     settings: HeadSettings,
 }
 
 impl ZwlrOutputConfigurationHeadV1 {
-    pub(crate) fn new(id: ZwlrOutputConfigurationHeadV1Id, output_id: Option<OutputId>) -> Self {
-        Self { id, output_id, settings: HeadSettings::default() }
+    pub(crate) fn new(
+        id: ZwlrOutputConfigurationHeadV1Id,
+        head: Resolved<ZwlrOutputHeadV1Id>,
+        output_id: Option<OutputId>,
+    ) -> Self {
+        Self { id, head, output_id, settings: HeadSettings::default() }
     }
 
     pub(crate) fn settings(&self) -> &HeadSettings {
@@ -65,6 +72,7 @@ impl Object for ZwlrOutputConfigurationHeadV1 {
                 if self
                     .output_id
                     .is_some_and(|output_id| output_id != mode.output_id())
+                    || mode.head().object_id() != self.head.object_id()
                 {
                     self.fail(
                         client,

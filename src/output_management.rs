@@ -21,6 +21,8 @@ pub(crate) fn adaptive_sync_reported(state: &State, output_id: OutputId) -> bool
 const CUSTOM_REFRESH_TOLERANCE_MHZ: i32 = 500;
 const MIN_SCALE: f64 = 0.25;
 const MAX_SCALE: f64 = 10.0;
+/// Largest accepted position magnitude; keeps every layout sum far from i32 overflow.
+const MAX_COORD: i32 = 1 << 24;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ModeRequest {
@@ -178,6 +180,9 @@ pub(crate) fn plan_configuration(
             }
         };
         let (x, y) = settings.position.unwrap_or((output.x, output.y));
+        if x.unsigned_abs() > MAX_COORD as u32 || y.unsigned_abs() > MAX_COORD as u32 {
+            return Err(ConfigFailure::PositionOverflow);
+        }
         let width = scale.logical_length(mode.width);
         let height = scale.logical_length(mode.height);
         if width <= 0
@@ -243,7 +248,10 @@ fn unsupported_change(state: &State, target: &HeadTarget) -> Option<&'static str
 
 /// Move/scale enabled targets. Returns the outputs whose layout changed.
 pub(crate) fn commit_layout(state: &mut State, targets: &[HeadTarget]) -> Vec<OutputId> {
+    // Pass 1: store every new position and scale, so the floating-window pass
+    // of pass 2 sees the final layout.
     let mut changed = Vec::new();
+    let mut moved: Vec<(OutputId, i32, i32)> = Vec::new();
     for target in targets.iter().filter(|target| target.enabled) {
         let Some((old_x, old_y, old_scale, configured)) =
             state.outputs.try_get(target.output_id).map(|output| {
@@ -253,16 +261,6 @@ pub(crate) fn commit_layout(state: &mut State, targets: &[HeadTarget]) -> Vec<Ou
             continue;
         };
         let (dx, dy) = (target.x - old_x, target.y - old_y);
-        if dx != 0 || dy != 0 {
-            let workspaces = state
-                .workspace_group_for_output(target.output_id)
-                .and_then(|group_id| state.workspace_groups.try_get(group_id))
-                .map(|group| group.workspaces.clone())
-                .unwrap_or_default();
-            for workspace_id in workspaces {
-                state.translate_workspace_floating_windows(workspace_id, dx, dy);
-            }
-        }
         let Some(output) = state.outputs.try_get_mut(target.output_id) else {
             continue;
         };
@@ -275,6 +273,20 @@ pub(crate) fn commit_layout(state: &mut State, targets: &[HeadTarget]) -> Vec<Ou
         }
         if dx != 0 || dy != 0 || output.scale != old_scale {
             changed.push(target.output_id);
+        }
+        if dx != 0 || dy != 0 {
+            moved.push((target.output_id, dx, dy));
+        }
+    }
+    // Pass 2: move the floating windows of each moved output's workspaces.
+    for (output_id, dx, dy) in moved {
+        let workspaces = state
+            .workspace_group_for_output(output_id)
+            .and_then(|group_id| state.workspace_groups.try_get(group_id))
+            .map(|group| group.workspaces.clone())
+            .unwrap_or_default();
+        for workspace_id in workspaces {
+            state.translate_workspace_floating_windows(workspace_id, dx, dy);
         }
     }
     changed
@@ -452,6 +464,21 @@ mod tests {
             apply_configuration(&mut state, &mut dispatcher, &requests, ApplyKind::Apply),
             Ok(())
         );
+    }
+
+    #[test]
+    fn a_position_beyond_the_coordinate_bound_fails() {
+        let (mut state, first, second) = two_outputs();
+        for position in [(i32::MAX - 2000, 0), (i32::MIN, 0)] {
+            let mut requests = both_enabled(first, second);
+            requests[0].settings.position = Some(position);
+            let mut dispatcher = Dispatcher::default();
+            assert_eq!(
+                apply_configuration(&mut state, &mut dispatcher, &requests, ApplyKind::Apply),
+                Err(ConfigFailure::PositionOverflow)
+            );
+        }
+        assert_eq!(state.outputs[first].x, 0);
     }
 
     #[test]

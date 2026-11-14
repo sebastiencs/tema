@@ -96,7 +96,7 @@ impl ZwlrOutputConfigurationV1 {
         };
         let settings = settings_id.map(|id| {
             client
-                .insert_object(state, ZwlrOutputConfigurationHeadV1::new(id, output_id))
+                .insert_object(state, ZwlrOutputConfigurationHeadV1::new(id, head, output_id))
                 .0
         });
         self.heads
@@ -584,6 +584,20 @@ mod tests {
             (fixture.state.outputs[fixture.first].x, fixture.state.outputs[fixture.first].y),
             position
         );
+    }
+
+    #[test]
+    fn a_mode_of_another_head_on_the_same_output_is_invalid() {
+        let mut fixture = with_configuration(1);
+        bind_manager(&mut fixture, 6);
+        let other = heads_of(&fixture.dispatcher, 6);
+        enable(&mut fixture, 11, other[0]);
+        // Manager 5's DP-1 mode: same output as the config head, but another head.
+        let own_mode = fixture.modes[0][0];
+        fixture.dispatcher = Dispatcher::default();
+        let _ = config_head(&mut fixture, 11, 0, &[own_mode]);
+        assert!(closed(&fixture));
+        assert_eq!(error_code(&fixture.dispatcher), Some(2));
     }
 
     #[test]
