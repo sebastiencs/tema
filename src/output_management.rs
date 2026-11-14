@@ -227,12 +227,9 @@ pub(crate) fn plan_configuration(
 /// Changes not implemented yet. Later phases delete one line each; Phase 6 deletes
 /// the function and its call.
 fn unsupported_change(state: &State, target: &HeadTarget) -> Option<&'static str> {
-    let output = state.outputs.try_get(target.output_id)?;
+    state.outputs.try_get(target.output_id)?;
     if !target.enabled {
         return None;
-    }
-    if target.mode != output.current_mode {
-        return Some("mode");
     }
     if target
         .adaptive_sync
@@ -430,6 +427,13 @@ fn was_enabled(state: &State, output_id: OutputId) -> bool {
         .is_some_and(|output| output.enabled)
 }
 
+/// `discard`-style helper: drops prepared mode buffers the apply did not use.
+fn discard_modes(state: &mut State, prepared: Vec<(OutputId, crate::drm::PreparedOutputMode)>) {
+    for (output_id, ready) in prepared {
+        crate::drm::discard_output_mode(state, output_id, ready);
+    }
+}
+
 /// `apply` or `test` one configuration: all heads or none.
 pub(crate) fn apply_configuration(
     state: &mut State,
@@ -466,20 +470,47 @@ pub(crate) fn apply_configuration(
         .filter(|target| !target.enabled && was_enabled(state, target.output_id))
         .map(|target| target.output_id)
         .collect();
+    let mode_changes: Vec<(OutputId, OutputMode)> = targets
+        .iter()
+        .filter(|target| {
+            target.enabled
+                && state
+                    .outputs
+                    .try_get(target.output_id)
+                    .is_some_and(|output| output.current_mode != target.mode)
+        })
+        .map(|target| (target.output_id, target.mode.clone()))
+        .collect();
+    let changes_mode =
+        |output_id: &OutputId| mode_changes.iter().any(|(changed, _)| changed == output_id);
 
-    // (2) TEST_ONLY every re-enable; no side effects.
+    // (2) TEST_ONLY every mode change and every re-enable without a mode change.
+    let mut prepared: Vec<(OutputId, crate::drm::PreparedOutputMode)> = Vec::new();
+    for (output_id, mode) in &mode_changes {
+        match crate::drm::prepare_output_mode(state, *output_id, mode) {
+            Ok(ready) => prepared.push((*output_id, ready)),
+            Err(error) => {
+                discard_modes(state, prepared);
+                return Err(ConfigFailure::Drm(error));
+            }
+        }
+    }
     let mut tested: Vec<(OutputId, u64)> = Vec::new();
-    for output_id in &enabling {
+    for output_id in enabling.iter().filter(|output_id| !changes_mode(output_id)) {
         match crate::drm::test_output_reactivation(state, *output_id) {
             Ok(blob) => tested.push((*output_id, blob)),
             Err(error) => {
                 discard_all(state, &tested);
+                discard_modes(state, prepared);
                 return Err(ConfigFailure::Drm(error));
             }
         }
     }
     if kind == ApplyKind::Test {
         discard_all(state, &tested);
+        for (output_id, ready) in prepared {
+            crate::drm::keep_tested_mode(state, output_id, ready);
+        }
         return Ok(());
     }
 
@@ -494,11 +525,12 @@ pub(crate) fn apply_configuration(
                 crate::drm::relight_output(state, dispatcher, *back);
             }
             discard_all(state, &tested);
+            discard_modes(state, prepared);
             return Err(ConfigFailure::Drm(error));
         }
     }
 
-    // (4) Arm the re-enables.
+    // (4) Arm the re-enables without a mode change; then stage modes.
     let mut armed: Vec<OutputId> = Vec::new();
     let mut pending = tested.into_iter();
     while let Some((output_id, blob)) = pending.next() {
@@ -513,9 +545,25 @@ pub(crate) fn apply_configuration(
             for back in &turned_off {
                 crate::drm::relight_output(state, dispatcher, *back);
             }
+            discard_modes(state, prepared);
             return Err(ConfigFailure::Drm(error));
         }
         armed.push(output_id);
+    }
+    for (output_id, ready) in prepared {
+        crate::drm::stage_output_mode(state, output_id, ready);
+        crate::capture::output_removed(state, dispatcher, output_id);
+    }
+    // A re-enable with a new mode is armed after staging: its TEST_ONLY installs the
+    // staged buffers first. Its mode passed a full TEST_ONLY in (2), so a failure here
+    // is logged and handed to the power path instead of rolled back.
+    for output_id in enabling.iter().filter(|output_id| changes_mode(output_id)) {
+        let result = crate::drm::test_output_reactivation(state, *output_id)
+            .and_then(|blob| crate::drm::reactivate_output(state, dispatcher, *output_id, blob));
+        if let Err(error) = result {
+            log::warn!("output {output_id:?}: re-enable with a new mode: {error}");
+            dispatcher.dispatch_to(*output_id, crate::drm::DrmAction::SyncPower);
+        }
     }
 
     // (5) Infallible state updates. Enables first, so evacuated workspaces find a group.
@@ -525,8 +573,14 @@ pub(crate) fn apply_configuration(
     for output_id in &disabling {
         disable_in_layout(state, dispatcher, *output_id);
     }
+    // After the enables: refresh reads the staged configured_mode and recomputes the
+    // scale with `enabled == true`.
+    for (output_id, _) in &mode_changes {
+        state.refresh_output_from_backend(*output_id);
+    }
     let mut changed = commit_layout(state, &targets);
     changed.extend(enabling.iter().copied());
+    changed.extend(mode_changes.iter().map(|(output_id, _)| *output_id));
     changed.sort_unstable();
     changed.dedup();
 
@@ -711,12 +765,20 @@ mod tests {
     #[test]
     fn a_real_change_is_not_supported_yet() {
         let (mut state, first, second) = two_outputs();
+        {
+            let output = &mut state.outputs[first];
+            output.vrr_capable = true;
+            output.vrr_range = Some(crate::scheduler::frame_clock::VrrRange {
+                min_refresh_millihz: 48_000,
+                max_refresh_millihz: 60_000,
+            });
+        }
         let mut requests = both_enabled(first, second);
-        requests[0].settings.mode = Some(ModeRequest::Advertised(mode(1280, 720, 60_000)));
+        requests[0].settings.adaptive_sync = Some(false);
         let mut dispatcher = Dispatcher::default();
         assert_eq!(
             apply_configuration(&mut state, &mut dispatcher, &requests, ApplyKind::Apply),
-            Err(ConfigFailure::NotSupportedYet("mode"))
+            Err(ConfigFailure::NotSupportedYet("adaptive sync"))
         );
     }
 
@@ -962,6 +1024,39 @@ mod tests {
         assert!(!dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
             matches!(action, ClientManagerAction::OutputRemoved { .. })
         }));
+    }
+
+    #[test]
+    fn a_mode_change_without_drm_fails_cleanly() {
+        let (mut state, first, second) = real_outputs();
+        let mut requests = both_enabled(first, second);
+        requests[0].settings.mode = Some(ModeRequest::Advertised(mode(1280, 720, 60_000)));
+        let current = state.outputs[first].current_mode.clone();
+        let scale = state.outputs[first].scale;
+        let mut dispatcher = Dispatcher::default();
+        assert!(matches!(
+            apply_configuration(&mut state, &mut dispatcher, &requests, ApplyKind::Apply),
+            Err(ConfigFailure::Drm(_))
+        ));
+        assert_eq!(state.outputs[first].current_mode, current);
+        assert_eq!(state.outputs[first].scale, scale);
+        assert!(!dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
+            matches!(action, ClientManagerAction::OutputStateChanged { .. })
+        }));
+    }
+
+    #[test]
+    fn a_mode_test_without_drm_fails_cleanly() {
+        let (mut state, first, second) = real_outputs();
+        let mut requests = both_enabled(first, second);
+        requests[0].settings.mode = Some(ModeRequest::Advertised(mode(1280, 720, 60_000)));
+        let current = state.outputs[first].current_mode.clone();
+        let mut dispatcher = Dispatcher::default();
+        assert!(matches!(
+            apply_configuration(&mut state, &mut dispatcher, &requests, ApplyKind::Test),
+            Err(ConfigFailure::Drm(_))
+        ));
+        assert_eq!(state.outputs[first].current_mode, current);
     }
 
     #[test]
