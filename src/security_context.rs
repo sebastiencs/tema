@@ -43,6 +43,7 @@ pub(crate) const SANDBOX_ALLOWED_INTERFACES: &[&str] = &[
     "wp_linux_drm_syncobj_manager_v1",
     "wp_presentation",
     "wp_viewporter",
+    "wp_single_pixel_buffer_manager_v1",
     "wp_fractional_scale_manager_v1",
     "wp_alpha_modifier_v1",
     "wp_color_manager_v1",
@@ -131,6 +132,7 @@ mod tests {
             <crate::wayland_objects::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1 as Constants>::INTERFACE_NAME,
             <crate::wayland_objects::wp_presentation::WpPresentation as Constants>::INTERFACE_NAME,
             <crate::wayland_objects::wp_viewporter::WpViewporter as Constants>::INTERFACE_NAME,
+            <crate::wayland_objects::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1 as Constants>::INTERFACE_NAME,
             <crate::wayland_objects::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1 as Constants>::INTERFACE_NAME,
             <crate::wayland_objects::wp_alpha_modifier_v1::WpAlphaModifierV1 as Constants>::INTERFACE_NAME,
             <crate::wayland_objects::wp_color_manager_v1::WpColorManagerV1 as Constants>::INTERFACE_NAME,
@@ -192,5 +194,6 @@ mod tests {
         assert!(sandbox_may_see("zwp_linux_dmabuf_v1"));
         assert!(sandbox_may_see("zxdg_output_manager_v1"));
         assert!(sandbox_may_see("zwp_keyboard_shortcuts_inhibit_manager_v1"));
+        assert!(sandbox_may_see("wp_single_pixel_buffer_manager_v1"));
     }
 }

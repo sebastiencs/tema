@@ -625,8 +625,14 @@ If coming back after a long time, this order should restore the mental model qui
    Remember how globals are advertised.
 7. `src/wayland_objects/wl_surface.rs`
    Rebuild the attach/commit model. The X role and its serial are section 17.
-8. `src/wayland_objects/wl_buffer.rs` and `src/wayland_objects/wl_shm*.rs`
-   See where client image data enters the compositor.
+8. `src/wayland_objects/wl_buffer.rs`, `src/wayland_objects/wl_shm*.rs`, and `src/buffer_content.rs`
+   See where client image data enters the compositor. A `BufferContent` is SHM, dma-buf, or a
+   single pixel from `wp_single_pixel_buffer_manager_v1`. The single pixel is kept as one
+   8-bit premultiplied `ARGB8888`/`XRGB8888` pixel and drawn as a stretched 1x1 texture
+   (cached per DRM device in `src/render/single_pixel.rs`), so viewport scaling,
+   alpha-modifier, color management and opacity work as for any texture. It is never scanned
+   out and never a capture destination, accepts explicit sync points like a dma-buf, and is
+   released like SHM.
 9. `src/render/`
    See how a DRM device chooses OpenGL ES or Vulkan, then how that backend imports a buffer.
 10. `src/drm.rs` and `src/output_scale.rs`

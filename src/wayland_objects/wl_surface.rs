@@ -3665,7 +3665,7 @@ impl WlSurface {
                 client,
                 dispatcher,
                 wp_linux_drm_syncobj_surface_v1::Error::UnsupportedBuffer as u32,
-                "explicit sync currently only supports dma-buf wl_buffers",
+                "explicit sync supports only dma-buf and single-pixel wl_buffers",
             );
             return false;
         }
@@ -9312,6 +9312,15 @@ mod tests {
             resolved
         }
 
+        fn insert_single_pixel_buffer(&mut self, id: u32, rgba: [u32; 4]) -> Resolved<WlBufferId> {
+            let [r, g, b, a] = rgba;
+            let (resolved, _) = self.client.insert_object(
+                &mut self.state,
+                WlBuffer::new_single_pixel(WlBufferId::from(id), r, g, b, a),
+            );
+            resolved
+        }
+
         fn commit_buffer(&mut self, buffer: Resolved<WlBufferId>) {
             let attached = crate::buffer_content::AttachedBuffer::resolve(&self.state, buffer)
                 .expect("test buffer");
@@ -9390,6 +9399,29 @@ mod tests {
             }
         });
         found
+    }
+
+    /// A DRM render node for syncobj tests. `None` when the machine has none.
+    fn render_node_for_sync_tests() -> Option<crate::drm::DrmFd> {
+        let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir("/dev/dri")
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("renderD"))
+            })
+            .collect();
+        paths.sort();
+        let file = paths.into_iter().find_map(|path| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .ok()
+        })?;
+        Some(crate::drm::DrmFd::from_owned(std::os::fd::OwnedFd::from(file)))
     }
 
     fn done_event_was_sent(dispatcher: &Dispatcher, id: u32) -> bool {
@@ -9532,6 +9564,111 @@ mod tests {
         assert!(life
             .client
             .contains_object(WlBufferId::from(20), &life.state));
+    }
+
+    #[test]
+    fn a_single_pixel_buffer_takes_its_size_from_the_viewport() {
+        let mut life = BufferLifetime::new();
+        let buffer = life.insert_single_pixel_buffer(20, [0, 0, 0, u32::MAX]);
+        life.surface.grab(&mut life.state).pending.viewport =
+            SurfaceViewport { src: None, dst: Some(SizeI { width: 100, height: 50 }) };
+        life.commit_buffer(buffer);
+        let surface = life.surface.grab(&mut life.state);
+        let attached = surface.on_screen.buffer.as_ref().expect("buffer on screen");
+        assert_eq!(attached.content.dimensions(), (1, 1));
+        assert_eq!(surface.on_screen.logical_size, Some(SizeI { width: 100, height: 50 }));
+    }
+
+    #[test]
+    fn a_single_pixel_lock_commit_is_sized_by_the_viewport() {
+        let mut life = BufferLifetime::new();
+        let buffer = life.insert_single_pixel_buffer(20, [0, 0, 0, u32::MAX]);
+        let attached = crate::buffer_content::AttachedBuffer::resolve(&life.state, buffer)
+            .expect("single-pixel buffer");
+        {
+            let mut surface = life.surface.grab(&mut life.state);
+            surface.pending.buffer = Some(Some(attached));
+            surface.pending.viewport =
+                SurfaceViewport { src: None, dst: Some(SizeI { width: 1920, height: 1080 }) };
+        }
+        assert_eq!(
+            life.surface
+                .rref(&life.state)
+                .lock_commit_logical_size(&life.state),
+            Some(SizeI { width: 1920, height: 1080 })
+        );
+    }
+
+    #[test]
+    fn a_replaced_single_pixel_buffer_is_released() {
+        let mut life = BufferLifetime::new();
+        let first = life.insert_single_pixel_buffer(20, [u32::MAX, 0, 0, u32::MAX]);
+        life.commit_buffer(first);
+        let second = life.insert_single_pixel_buffer(21, [0, u32::MAX, 0, u32::MAX]);
+        life.commit_buffer(second);
+        life.release_retired();
+        assert!(buffer_release_was_sent(&life.dispatcher, 20));
+        assert!(!buffer_release_was_sent(&life.dispatcher, 21));
+    }
+
+    #[test]
+    fn a_single_pixel_buffer_accepts_explicit_sync_and_signals_its_release() {
+        use drm::control::Device as _;
+        let Some(drm) = render_node_for_sync_tests() else {
+            eprintln!("skipping single-pixel explicit sync: no DRM render node");
+            return;
+        };
+        let (Ok(acquire_handle), Ok(release_handle)) =
+            (drm.create_syncobj(false), drm.create_syncobj(false))
+        else {
+            eprintln!("skipping single-pixel explicit sync: no syncobj support");
+            return;
+        };
+        if drm
+            .syncobj_timeline_signal(&[acquire_handle], &[2])
+            .is_err()
+        {
+            eprintln!("skipping single-pixel explicit sync: no timeline syncobjs");
+            return;
+        }
+        let acquire = crate::sync::SyncTimeline::new(drm.clone(), acquire_handle);
+        let release = crate::sync::SyncTimeline::new(drm.clone(), release_handle);
+        let release_signaled = |point: u64| {
+            drm.syncobj_timeline_wait(&[release_handle], &[point], 0, false, false, true)
+                .is_ok()
+        };
+
+        let mut life = BufferLifetime::new();
+        let (syncobj, _) = life.client.insert_object(
+            &mut life.state,
+            WpLinuxDrmSyncobjSurfaceV1::new(WpLinuxDrmSyncobjSurfaceV1Id::from(30), life.surface),
+        );
+        life.surface
+            .grab(&mut life.state)
+            .set_syncobj_surface_object(syncobj)
+            .unwrap();
+
+        let sync_points = |point: u64| SurfaceSyncState {
+            acquire: crate::sync::AcquireSync::TimelinePoint { timeline: acquire.clone(), point },
+            release: crate::sync::ReleasePoint::TimelinePoint { timeline: release.clone(), point },
+        };
+        let first = life.insert_single_pixel_buffer(20, [0, 0, 0, u32::MAX]);
+        life.surface.grab(&mut life.state).pending.sync = sync_points(1);
+        life.commit_buffer(first);
+        assert!(!life
+            .dispatcher
+            .test_has_queued_action(|action: &ClientManagerAction| {
+                matches!(action, ClientManagerAction::Close { .. })
+            }));
+        assert!(life.surface.rref(&life.state).on_screen.buffer.is_some());
+        assert!(!release_signaled(1));
+
+        let second = life.insert_single_pixel_buffer(21, [u32::MAX, 0, 0, u32::MAX]);
+        life.surface.grab(&mut life.state).pending.sync = sync_points(2);
+        life.commit_buffer(second);
+        life.release_retired();
+        assert!(release_signaled(1));
+        assert!(!release_signaled(2));
     }
 
     fn insert_request_buffer(client: &mut Client, state: &mut State, id: u32) {

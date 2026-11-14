@@ -22,6 +22,7 @@ use crate::{
         wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1Global,
         wp_presentation::WpPresentationGlobal,
         wp_security_context_manager_v1::WpSecurityContextManagerV1Global,
+        wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1Global,
         wp_tearing_control_manager_v1::WpTearingControlManagerV1Global,
         wp_viewporter::WpViewporterGlobal, xdg_activation_v1::XdgActivationV1Global,
         xdg_dialog_v1::XdgWmDialogV1Global, xdg_system_bell_v1::XdgSystemBellV1Global,
@@ -184,6 +185,7 @@ impl Globals {
             ExtWorkspaceManagerV1Global::new,
             XwaylandShellV1Global::new,
             WpSecurityContextManagerV1Global::new,
+            WpSinglePixelBufferManagerV1Global::new,
         ] {
             self.insert(fun());
         }
