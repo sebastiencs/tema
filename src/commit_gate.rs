@@ -21,6 +21,8 @@ use crate::{
 
 pub(crate) const FIFO_FALLBACK_SHORT: Duration = Duration::from_millis(25);
 pub(crate) const FIFO_FALLBACK_LONG_MIN: Duration = Duration::from_millis(100);
+/// A powered-off output never latches. One second keeps fifo clients from spinning.
+pub(crate) const FIFO_FALLBACK_UNPOWERED: Duration = Duration::from_secs(1);
 const FIFO_FALLBACK_LONG_REFRESHES: u32 = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -189,6 +191,14 @@ fn output_period(state: &State, output: OutputId) -> Option<Duration> {
 }
 
 pub(crate) fn fallback_deadline(state: &State, output: Option<OutputId>, now: Instant) -> Instant {
+    if output.is_some_and(|output| {
+        state
+            .outputs
+            .try_get(output)
+            .is_some_and(|output| !output.powered)
+    }) {
+        return now + FIFO_FALLBACK_UNPOWERED;
+    }
     let long = output.filter(|_| state.session_active).and_then(|output| {
         let snapshot = state.frame_scheduler.get(&output)?;
         if snapshot.clock.mode == crate::scheduler::frame_clock::FrameClockMode::Passive {
@@ -587,6 +597,18 @@ mod tests {
             .insert(out, snapshot(FrameClockMode::Fixed, 60_000, false, None));
         state.session_active = false;
         assert_eq!(fallback_deadline(&state, Some(out), now), now + FIFO_FALLBACK_SHORT);
+    }
+
+    #[test]
+    fn fallback_is_one_second_on_a_powered_off_output() {
+        let mut state = state_for_tests();
+        let out = test_out(&mut state, 1, 60_000);
+        state
+            .frame_scheduler
+            .insert(out, snapshot(FrameClockMode::Fixed, 60_000, false, None));
+        state.outputs.get_mut(out).powered = false;
+        let now = Instant::now();
+        assert_eq!(fallback_deadline(&state, Some(out), now), now + FIFO_FALLBACK_UNPOWERED);
     }
 
     #[test]

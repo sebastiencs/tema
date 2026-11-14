@@ -319,6 +319,9 @@ pub struct Output {
     pub name: String,
     pub description: String,
     pub enabled: bool,
+    /// Wanted DPMS state. `false` keeps the output in the layout with its CRTC off.
+    /// Written only by `output_power::set_output_power`. Independent of `enabled`.
+    pub powered: bool,
     pub current_mode: OutputMode,
     pub preferred_mode: Option<OutputMode>,
     /// SDR image description for this connector. Untagged surfaces stay passthrough.
@@ -380,6 +383,7 @@ impl Output {
             name: String::new(),
             description: String::new(),
             enabled: false,
+            powered: true,
             current_mode: OutputMode { width: 0, height: 0, refresh_millihz: 0 },
             preferred_mode: None,
             color_description: color_manager.srgb_gamma22(),
@@ -4865,6 +4869,13 @@ impl State {
             .is_some_and(|size| size > 0)
     }
 
+    /// `false` for an unknown output and after a DPMS-style power off.
+    pub fn output_powered(&self, output_id: OutputId) -> bool {
+        self.outputs
+            .try_get(output_id)
+            .is_some_and(|output| output.powered)
+    }
+
     pub fn output_supports_ctm_control(&self, output_id: OutputId) -> bool {
         self.outputs
             .try_get(output_id)
@@ -6427,6 +6438,7 @@ mod tests {
             name: "left".to_string(),
             description: String::new(),
             enabled: true,
+            powered: true,
             current_mode: OutputMode { width: 100, height: 50, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
@@ -6454,6 +6466,7 @@ mod tests {
             name: "right".to_string(),
             description: String::new(),
             enabled: true,
+            powered: true,
             current_mode: OutputMode { width: 120, height: 80, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
@@ -6491,6 +6504,7 @@ mod tests {
             name: "first".to_string(),
             description: String::new(),
             enabled: true,
+            powered: true,
             current_mode: OutputMode { width: 100, height: 100, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
@@ -6518,6 +6532,7 @@ mod tests {
             name: "second".to_string(),
             description: String::new(),
             enabled: true,
+            powered: true,
             current_mode: OutputMode { width: 100, height: 100, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
@@ -6555,6 +6570,7 @@ mod tests {
             name: "left".to_string(),
             description: String::new(),
             enabled: true,
+            powered: true,
             current_mode: OutputMode { width: 100, height: 100, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
@@ -6582,6 +6598,7 @@ mod tests {
             name: "right".to_string(),
             description: String::new(),
             enabled: true,
+            powered: true,
             current_mode: OutputMode { width: 100, height: 100, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
@@ -6633,6 +6650,7 @@ mod tests {
             name: "blank".to_string(),
             description: String::new(),
             enabled: true,
+            powered: true,
             current_mode: OutputMode { width: 0, height: 0, refresh_millihz: 0 },
             preferred_mode: None,
             color_description: stock_output_color(),
@@ -6660,6 +6678,7 @@ mod tests {
             name: "real".to_string(),
             description: String::new(),
             enabled: true,
+            powered: true,
             current_mode: OutputMode { width: 100, height: 80, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
