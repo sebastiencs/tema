@@ -254,6 +254,8 @@ pub enum ClientManagerAction {
     OutputRemoved {
         output_id: OutputId,
     },
+    /// An output appeared; output-management heads must be announced.
+    OutputHeadsChanged,
     OutputColorDescriptionChanged {
         output_id: OutputId,
     },
@@ -725,6 +727,11 @@ impl Model for ClientManager {
                     dispatcher.dispatch_to(client_id, ClientAction::OutputRemoved { output_id });
                 }
             }
+            OutputHeadsChanged => {
+                for client_id in self.set.iter().copied() {
+                    dispatcher.dispatch_to(client_id, ClientAction::OutputHeadsChanged);
+                }
+            }
             OutputColorDescriptionChanged { output_id } => {
                 for client_id in self.set.iter().copied() {
                     dispatcher.dispatch_to(
@@ -978,6 +985,7 @@ pub enum ClientAction {
     OutputRemoved {
         output_id: OutputId,
     },
+    OutputHeadsChanged,
     OutputColorDescriptionChanged {
         output_id: OutputId,
     },
@@ -2834,6 +2842,15 @@ impl Client {
         }
     }
 
+    pub(crate) fn refresh_output_managers(
+        &mut self,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+    ) {
+        // Phase 1b replaces this body; the manager object does not exist yet.
+        let _ = (state, dispatcher);
+    }
+
     pub(crate) fn replay_surface_output_for_output(
         &self,
         state: &mut State,
@@ -3855,11 +3872,14 @@ impl Model for Client {
                 self.refresh_workspace_protocols(state, &mut dispatcher);
                 self.reconfigure_mapped_toplevels(state, &mut dispatcher);
                 relayout_client_layer_surfaces(self, state, &mut dispatcher);
+                self.refresh_output_managers(state, &mut dispatcher);
             }
             OutputRemoved { output_id } => {
                 self.handle_output_removed(state, &mut dispatcher, output_id);
                 self.refresh_workspace_protocols(state, &mut dispatcher);
+                self.refresh_output_managers(state, &mut dispatcher);
             }
+            OutputHeadsChanged => self.refresh_output_managers(state, &mut dispatcher),
             OutputColorDescriptionChanged { output_id } => {
                 self.notify_output_color_description(state, &mut dispatcher, output_id);
             }

@@ -326,6 +326,8 @@ pub struct Output {
     pub preferred_mode: Option<OutputMode>,
     /// SDR image description for this connector. Untagged surfaces stay passthrough.
     pub color_description: Rc<ImageDescription>,
+    /// Output-management data (`zwlr_output_manager_v1`).
+    pub management: OutputManagementState,
 }
 
 /// Fields advertised to clients or used to place the output. Identity and
@@ -351,6 +353,43 @@ struct PublishedOutputState {
     vrr_policy_enabled: bool,
     vrr_enabled: bool,
     vrr_range: Option<VrrRange>,
+}
+
+/// Output-management (`zwlr_output_manager_v1`) data. Reporting fields are refreshed
+/// from the connector; runtime fields are client changes that last until restart.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OutputManagementState {
+    /// Distinct advertised modes, connector order, plus the current mode if missing.
+    pub modes: Vec<OutputMode>,
+    /// EDID serial: the descriptor string, else the product serial as `0x%08X`, else empty.
+    pub serial_number: String,
+}
+
+/// EDID serial number as wlroots reports it.
+pub(crate) fn serial_number_from(descriptor: Option<&str>, product_serial: u32) -> String {
+    if let Some(text) = descriptor.map(str::trim).filter(|text| !text.is_empty()) {
+        return text.to_string();
+    }
+    if product_serial != 0 {
+        format!("0x{product_serial:08X}")
+    } else {
+        String::new()
+    }
+}
+
+fn edid_serial_number(edid: Option<&edid_rs::EDID>) -> String {
+    let Some(edid) = edid else {
+        return String::new();
+    };
+    let descriptor = edid
+        .descriptors
+        .0
+        .iter()
+        .find_map(|descriptor| match descriptor {
+            edid_rs::MonitorDescriptor::SerialNumber(text) => Some(text.as_str()),
+            _ => None,
+        });
+    serial_number_from(descriptor, edid.product.serial_number)
 }
 
 impl Output {
@@ -387,6 +426,7 @@ impl Output {
             current_mode: OutputMode { width: 0, height: 0, refresh_millihz: 0 },
             preferred_mode: None,
             color_description: color_manager.srgb_gamma22(),
+            management: OutputManagementState::default(),
         };
         output.refresh_from_backend(drm);
         output
@@ -453,6 +493,17 @@ impl Output {
         self.vrr_policy_enabled = self.vrr_capable;
         self.vrr_enabled = drm.output_vrr_enabled(self.drm_crtc_id);
         self.vrr_range = drm.output_vrr_range(self.drm_crtc_id);
+        let mut modes: Vec<OutputMode> = Vec::new();
+        for mode in connector.modes.iter().filter_map(OutputMode::from_drm_mode) {
+            if !modes.contains(&mode) {
+                modes.push(mode);
+            }
+        }
+        if current_mode.has_area() && !modes.contains(&current_mode) {
+            modes.push(current_mode.clone());
+        }
+        self.management.modes = modes;
+        self.management.serial_number = edid_serial_number(connector.edid.as_ref());
         self.current_mode = current_mode;
         self.preferred_mode = preferred_mode;
     }
@@ -5472,6 +5523,13 @@ mod tests {
         std::time::Duration,
     };
 
+    #[test]
+    fn serial_number_prefers_the_descriptor_then_the_product_serial() {
+        assert_eq!(serial_number_from(Some("  ABC123 \n"), 7), "ABC123");
+        assert_eq!(serial_number_from(Some("   "), 0x1234), "0x00001234");
+        assert_eq!(serial_number_from(None, 0), "");
+    }
+
     fn stock_output_color() -> std::rc::Rc<crate::color::ImageDescription> {
         crate::color::ColorManager::new().srgb_gamma22()
     }
@@ -6496,6 +6554,7 @@ mod tests {
             current_mode: OutputMode { width: 100, height: 50, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
+            management: Default::default(),
         });
         let right_id = outputs.insert(Output {
             backend: BackendOutputRef::new(DrmId::from(2usize)),
@@ -6524,6 +6583,7 @@ mod tests {
             current_mode: OutputMode { width: 120, height: 80, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
+            management: Default::default(),
         });
         let layout = OutputLayout::from_outputs(&outputs);
         assert_eq!(layout.extents(), RectI::from_extents(-100, 0, 120, 80));
@@ -6562,6 +6622,7 @@ mod tests {
             current_mode: OutputMode { width: 100, height: 100, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
+            management: Default::default(),
         });
         let second_id = outputs.insert(Output {
             backend: BackendOutputRef::new(DrmId::from(2usize)),
@@ -6590,6 +6651,7 @@ mod tests {
             current_mode: OutputMode { width: 100, height: 100, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
+            management: Default::default(),
         });
         let layout = OutputLayout::from_outputs(&outputs);
         let even_split = RectI::new(50, 0, 100, 100).unwrap();
@@ -6628,6 +6690,7 @@ mod tests {
             current_mode: OutputMode { width: 100, height: 100, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
+            management: Default::default(),
         });
         let right_id = outputs.insert(Output {
             backend: BackendOutputRef::new(DrmId::from(2usize)),
@@ -6656,6 +6719,7 @@ mod tests {
             current_mode: OutputMode { width: 100, height: 100, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
+            management: Default::default(),
         });
         let layout = OutputLayout::from_outputs(&outputs);
         assert_eq!(layout.nearest_point(150, 10), Some((right_id, (200, 10))));
@@ -6708,6 +6772,7 @@ mod tests {
             current_mode: OutputMode { width: 0, height: 0, refresh_millihz: 0 },
             preferred_mode: None,
             color_description: stock_output_color(),
+            management: Default::default(),
         });
         let real_id = outputs.insert(Output {
             backend: BackendOutputRef::new(DrmId::from(1usize)),
@@ -6736,6 +6801,7 @@ mod tests {
             current_mode: OutputMode { width: 100, height: 80, refresh_millihz: 60_000 },
             preferred_mode: None,
             color_description: stock_output_color(),
+            management: Default::default(),
         });
         let layout = OutputLayout::from_outputs(&outputs);
         assert_eq!(layout.entries().len(), 1);

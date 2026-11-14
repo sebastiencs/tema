@@ -2224,6 +2224,8 @@ pub struct Connector {
     pub edid: Option<edid_rs::EDID>,
     pub crtcs: BTreeSet<crtc::Handle>,
     pub preferred_mode: Option<control::Mode>,
+    /// Every mode the connector advertised when it was probed, in kernel order.
+    pub modes: Vec<control::Mode>,
     pub state: connector::State,
     pub mm_width: u32,
     pub mm_height: u32,
@@ -5424,6 +5426,7 @@ impl Drm {
             edid,
             crtcs,
             preferred_mode,
+            modes: connector.modes().to_vec(),
             state,
             mm_width,
             mm_height,
