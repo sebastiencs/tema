@@ -541,14 +541,16 @@ mod tests {
     }
 
     #[test]
-    fn a_position_change_fails_for_now() {
+    fn a_position_change_succeeds() {
         let mut fixture = with_configuration(1);
         enable_both(&mut fixture);
         config_head(&mut fixture, 11, 2, &[100, 0]).unwrap();
         fixture.dispatcher = Dispatcher::default();
         apply(&mut fixture);
-        assert!(sent(&fixture.dispatcher, 10, 1));
+        assert!(sent(&fixture.dispatcher, 10, 0));
         assert!(!closed(&fixture));
+        let first = fixture.first;
+        assert_eq!(fixture.state.outputs[first].x, 100);
     }
 
     #[test]

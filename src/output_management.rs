@@ -232,12 +232,6 @@ fn unsupported_change(state: &State, target: &HeadTarget) -> Option<&'static str
     if target.mode != output.current_mode {
         return Some("mode");
     }
-    if (target.x, target.y) != (output.x, output.y) {
-        return Some("position");
-    }
-    if target.scale != output.scale {
-        return Some("scale");
-    }
     if target
         .adaptive_sync
         .is_some_and(|enabled| enabled != adaptive_sync_reported(state, target.output_id))
@@ -247,13 +241,123 @@ fn unsupported_change(state: &State, target: &HeadTarget) -> Option<&'static str
     None
 }
 
-/// `apply` or `test` one configuration: all heads or none. Phase 3, 4c, 5b and 6
-/// replace this function with the complete listing given there.
-pub(crate) fn apply_configuration(
+/// Move/scale enabled targets. Returns the outputs whose layout changed.
+pub(crate) fn commit_layout(state: &mut State, targets: &[HeadTarget]) -> Vec<OutputId> {
+    let mut changed = Vec::new();
+    for target in targets.iter().filter(|target| target.enabled) {
+        let Some((old_x, old_y, old_scale, configured)) =
+            state.outputs.try_get(target.output_id).map(|output| {
+                (output.x, output.y, output.scale, output.configured_scale(&state.config))
+            })
+        else {
+            continue;
+        };
+        let (dx, dy) = (target.x - old_x, target.y - old_y);
+        if dx != 0 || dy != 0 {
+            let workspaces = state
+                .workspace_group_for_output(target.output_id)
+                .and_then(|group_id| state.workspace_groups.try_get(group_id))
+                .map(|group| group.workspaces.clone())
+                .unwrap_or_default();
+            for workspace_id in workspaces {
+                state.translate_workspace_floating_windows(workspace_id, dx, dy);
+            }
+        }
+        let Some(output) = state.outputs.try_get_mut(target.output_id) else {
+            continue;
+        };
+        output.x = target.x;
+        output.y = target.y;
+        if let Some(scale) = target.scale_override {
+            // The config's own value is not pinned: the output follows the config again.
+            output.management.scale_override = (scale != configured).then_some(scale);
+            output.scale = scale;
+        }
+        if dx != 0 || dy != 0 || output.scale != old_scale {
+            changed.push(target.output_id);
+        }
+    }
+    changed
+}
+
+/// Tell the rest of tema that these outputs changed (the config-reload scale path,
+/// plus a relayout and a pointer clamp).
+pub(crate) fn publish_output_changes(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    changed: &[OutputId],
+) {
+    if changed.is_empty() {
+        return;
+    }
+    for output_id in changed {
+        state.force_output_redraw(*output_id);
+    }
+    state.mark_all_workspaces_dirty();
+    crate::seat::clamp_pointer_to_outputs(state);
+    let all: Vec<OutputId> = state
+        .outputs
+        .iter()
+        .map(|(output_id, _)| output_id)
+        .collect();
+    crate::wayland_objects::ext_workspace_manager_v1::publish_workspace_state_changed(
+        state, dispatcher, all,
+    );
+    for output_id in changed {
+        if state
+            .outputs
+            .try_get(*output_id)
+            .is_some_and(|output| output.enabled)
+        {
+            dispatcher.dispatch_to(
+                crate::scheduler::output_scheduler_id(*output_id),
+                crate::scheduler::OutputSchedulerAction::ModeUpdated,
+            );
+            dispatcher.dispatch(crate::clients::ClientManagerAction::OutputStateChanged {
+                output_id: *output_id,
+            });
+        }
+    }
+}
+
+/// Config reload (`state.config` is already the new config): drop the client's
+/// scale for every output whose `[output.scales]` entry changed, so the config
+/// applies again. Returns the outputs whose adaptive-sync override was cleared
+/// (always empty until Phase 6).
+pub(crate) fn forget_config_overrides(
     state: &mut State,
     _dispatcher: &mut Dispatcher,
+    previous: &crate::config::RuntimeConfig,
+) -> Vec<OutputId> {
+    let output_ids: Vec<OutputId> = state
+        .outputs
+        .iter()
+        .map(|(output_id, _)| output_id)
+        .collect();
+    for output_id in output_ids {
+        let Some(name) = state
+            .outputs
+            .try_get(output_id)
+            .map(|output| output.name.clone())
+        else {
+            continue;
+        };
+        let scale_changed = previous.output_scale(&name) != state.config.output_scale(&name);
+        if let Some(output) = state.outputs.try_get_mut(output_id) {
+            if scale_changed {
+                output.management.scale_override = None;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// `apply` or `test` one configuration: all heads or none.
+pub(crate) fn apply_configuration(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
     requests: &[HeadRequest],
-    _kind: ApplyKind,
+    kind: ApplyKind,
 ) -> Result<(), ConfigFailure> {
     let targets = plan_configuration(state, requests)?;
     if let Some(what) = targets
@@ -262,6 +366,11 @@ pub(crate) fn apply_configuration(
     {
         return Err(ConfigFailure::NotSupportedYet(what));
     }
+    if kind == ApplyKind::Test {
+        return Ok(());
+    }
+    let changed = commit_layout(state, &targets);
+    publish_output_changes(state, dispatcher, &changed);
     Ok(())
 }
 
@@ -270,9 +379,12 @@ mod tests {
     use {
         super::*,
         crate::{
+            clients::{ClientId, ClientManagerAction},
+            protocol_generated::WlSurfaceId,
             runner::Dispatcher,
-            state::{BackendOutputRef, DrmId},
-            test_support::{state_for_tests, test_output},
+            state::{BackendOutputRef, DrmId, ManagedWindowMode, ObjectId},
+            test_support::{insert_window, resolved_wl_surface, state_for_tests, test_output},
+            wayland_objects::wl_surface::WlSurface,
         },
     };
 
@@ -411,12 +523,110 @@ mod tests {
     #[test]
     fn a_real_change_is_not_supported_yet() {
         let (mut state, first, second) = two_outputs();
-        let mut requests = both_enabled(first, second);
+        let requests = vec![head(first, false), head(second, true)];
+        let mut dispatcher = Dispatcher::default();
+        assert_eq!(
+            apply_configuration(&mut state, &mut dispatcher, &requests, ApplyKind::Apply),
+            Err(ConfigFailure::NotSupportedYet("enable/disable"))
+        );
+    }
+
+    /// Like `two_outputs`, but through `insert_output`, so workspace groups exist.
+    fn real_outputs() -> (State, OutputId, OutputId) {
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let first = state.insert_output(test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
+        let second = state.insert_output(test_output(backend, 2, 1920, 0, 2560, 1440, "HDMI-A-1"));
+        let low = mode(1280, 720, 60_000);
+        state.outputs[first].management.modes = vec![mode(1920, 1080, 60_000), low.clone()];
+        state.outputs[second].management.modes = vec![mode(2560, 1440, 60_000), low];
+        (state, first, second)
+    }
+
+    #[test]
+    fn a_position_change_moves_the_output_and_its_floating_windows() {
+        let (mut state, first, second) = real_outputs();
+        let (_, object_id) = state.insert_object(WlSurface::new(
+            WlSurfaceId::from(19u32),
+            ClientId::from_raw(10),
+            6,
+        ));
+        {
+            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            surface.test_map(ObjectId::from(1usize), 0, 0, 120, 100);
+        }
+        let root_surface = resolved_wl_surface(&state, object_id);
+        state.register_root_surface(root_surface);
+        insert_window(&mut state, root_surface);
+        state.managed_window_mut(root_surface).unwrap().mode = ManagedWindowMode::Floating;
+        let workspace = state.active_workspace_for_output(first).unwrap();
+        state.assign_root_surface_to_workspace(root_surface, workspace);
+        let before = root_surface.try_ref(&state).unwrap().root_position();
+
+        let target = HeadTarget {
+            output_id: first,
+            enabled: true,
+            mode: state.outputs[first].current_mode.clone(),
+            x: 0,
+            y: 1080,
+            scale: state.outputs[first].scale,
+            scale_override: None,
+            adaptive_sync: None,
+        };
+        assert_eq!(commit_layout(&mut state, &[target]), vec![first]);
+        assert_eq!(state.outputs[first].y, 1080);
+        assert_eq!(state.outputs[second].y, 0);
+        let after = root_surface.try_ref(&state).unwrap().root_position();
+        assert_eq!((after.0 - before.0, after.1 - before.1), (0, 1080));
+    }
+
+    #[test]
+    fn a_scale_change_sets_the_override() {
+        let (mut state, first, second) = real_outputs();
+        let mut scaled = head(second, true);
+        scaled.settings.scale = Some(2.0);
+        let requests = vec![head(first, true), scaled];
+        let targets = plan_configuration(&state, &requests).unwrap();
+        assert_eq!(commit_layout(&mut state, &targets), vec![second]);
+        let output = &state.outputs[second];
+        assert_eq!(output.scale, FractionalScale::TWO);
+        assert_eq!(output.management.scale_override, Some(FractionalScale::TWO));
+        assert_eq!(output.scale.logical_length(2560), 1280);
+        assert_eq!(output.scale.logical_length(1440), 720);
+    }
+
+    #[test]
+    fn apply_publishes_output_state_changed() {
+        let (mut state, first, second) = real_outputs();
+        let mut requests = vec![head(first, true), head(second, true)];
         requests[0].settings.position = Some((100, 0));
         let mut dispatcher = Dispatcher::default();
         assert_eq!(
             apply_configuration(&mut state, &mut dispatcher, &requests, ApplyKind::Apply),
-            Err(ConfigFailure::NotSupportedYet("position"))
+            Ok(())
         );
+        assert_eq!(state.outputs[first].x, 100);
+        assert!(dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
+            matches!(action, ClientManagerAction::OutputStateChanged { output_id } if *output_id == first)
+        }));
+        assert!(!dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
+            matches!(action, ClientManagerAction::OutputStateChanged { output_id } if *output_id == second)
+        }));
+    }
+
+    #[test]
+    fn test_does_not_move_anything() {
+        let (mut state, first, second) = real_outputs();
+        let mut requests = vec![head(first, true), head(second, true)];
+        requests[0].settings.position = Some((100, 0));
+        let mut dispatcher = Dispatcher::default();
+        assert_eq!(
+            apply_configuration(&mut state, &mut dispatcher, &requests, ApplyKind::Test),
+            Ok(())
+        );
+        assert_eq!(state.outputs[first].x, 0);
+        assert!(!dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
+            matches!(action, ClientManagerAction::OutputStateChanged { .. })
+        }));
     }
 }

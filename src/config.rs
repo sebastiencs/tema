@@ -1685,7 +1685,9 @@ pub fn reload_from_disk(
         || next.output_vrr != state.config.output_vrr;
     let previous_blur = state.config.effects.blur;
     let changed = state.config != next;
+    let previous_config = state.config.clone();
     state.config = next;
+    let _ = crate::output_management::forget_config_overrides(state, dispatcher, &previous_config);
     if import_changed {
         let import_environment = state.config.general.import_environment;
         log::info!("general.import_environment changed to {import_environment}");
@@ -1718,6 +1720,7 @@ pub fn reload_from_disk(
         }
     }
     if changed {
+        dispatcher.dispatch(ClientManagerAction::OutputHeadsChanged);
         state.mark_all_workspaces_dirty();
         dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
         dispatcher.dispatch(ClientManagerAction::BackgroundEffectCapabilitiesChanged);
@@ -3622,6 +3625,77 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("failed to parse"));
         assert_eq!(state.config, config);
+    }
+
+    #[test]
+    fn setting_the_config_scale_clears_the_override() {
+        use crate::{
+            output_management::{commit_layout, HeadTarget},
+            state::{BackendOutputRef, DrmId, FractionalScale},
+            test_support::test_output,
+        };
+        let xkb = Xkb::new();
+        let mut state = state_for_tests_with_config(
+            RuntimeConfig::parse_for_test("[output.scales]\n\"DP-1\" = 1.0\n", &xkb).unwrap(),
+        );
+        let output_id = state.insert_output(test_output(
+            BackendOutputRef::new(DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "DP-1",
+        ));
+        state.outputs[output_id].management.scale_override = Some(FractionalScale::TWO);
+        state.outputs[output_id].scale = FractionalScale::TWO;
+        let target = HeadTarget {
+            output_id,
+            enabled: true,
+            mode: state.outputs[output_id].current_mode.clone(),
+            x: 0,
+            y: 0,
+            scale: FractionalScale::ONE,
+            scale_override: Some(FractionalScale::ONE),
+            adaptive_sync: None,
+        };
+        commit_layout(&mut state, &[target]);
+        assert_eq!(state.outputs[output_id].management.scale_override, None);
+        assert_eq!(state.outputs[output_id].scale, FractionalScale::ONE);
+    }
+
+    #[test]
+    fn reload_drops_the_scale_override_only_for_a_changed_section() {
+        use crate::{
+            state::{BackendOutputRef, DrmId, FractionalScale},
+            test_support::test_output,
+        };
+        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let path = temp_dir.to_path_buf().join("config.toml");
+        fs::write(&path, "[output.scales]\n\"DP-1\" = 1.0\n\"HDMI-A-1\" = 1.0\n").unwrap();
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
+        let mut state = state_for_tests_with_config(config);
+        state.config.path = path.clone();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let dp = state.insert_output(test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
+        let hdmi = state.insert_output(test_output(backend, 2, 1920, 0, 2560, 1440, "HDMI-A-1"));
+        for output_id in [dp, hdmi] {
+            state.outputs[output_id].management.scale_override = Some(FractionalScale::TWO);
+            state.outputs[output_id].scale = FractionalScale::TWO;
+        }
+        fs::write(&path, "[output.scales]\n\"DP-1\" = 1.5\n\"HDMI-A-1\" = 1.0\n").unwrap();
+        let mut dispatcher = Dispatcher::default();
+
+        reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
+
+        assert_eq!(state.outputs[dp].management.scale_override, None);
+        assert_eq!(state.outputs[dp].scale, FractionalScale::ONE_POINT_FIVE);
+        assert_eq!(state.outputs[hdmi].management.scale_override, Some(FractionalScale::TWO));
+        assert_eq!(state.outputs[hdmi].scale, FractionalScale::TWO);
+        assert!(dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
+            matches!(action, ClientManagerAction::OutputHeadsChanged)
+        }));
     }
 
     #[test]

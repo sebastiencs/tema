@@ -364,6 +364,8 @@ pub struct OutputManagementState {
     pub modes: Vec<OutputMode>,
     /// EDID serial: the descriptor string, else the product serial as `0x%08X`, else empty.
     pub serial_number: String,
+    /// Client `set_scale`, until restart or a change of this output's config section.
+    pub scale_override: Option<FractionalScale>,
 }
 
 /// EDID serial number as wlroots reports it.
@@ -543,6 +545,15 @@ impl Output {
             fallback.as_f64(),
         );
         fallback
+    }
+
+    /// The client's scale when set (snapped to the current mode), else the config's.
+    pub fn effective_scale(&self, config: &RuntimeConfig) -> FractionalScale {
+        match self.management.scale_override {
+            Some(scale) => snap_scale(self.current_mode.width, self.current_mode.height, scale)
+                .unwrap_or(scale),
+            None => self.configured_scale(config),
+        }
     }
 
     pub fn auto_scale(&self) -> FractionalScale {
@@ -4446,6 +4457,19 @@ impl State {
         if dx == 0 && dy == 0 {
             return;
         }
+        self.translate_workspace_floating_windows(workspace_id, dx, dy);
+        tiling::mark_workspace_dirty(self, workspace_id);
+        tiling::relayout_dirty_workspaces_with_motion(self, WindowGeometryMotion::Relocation);
+    }
+
+    /// Move the floating roots of `workspace_id` (and their remembered floating
+    /// frames) by `(dx, dy)`. Tiled roots are placed by the next relayout.
+    pub(crate) fn translate_workspace_floating_windows(
+        &mut self,
+        workspace_id: WorkspaceId,
+        dx: i32,
+        dy: i32,
+    ) {
         for managed in self.managed_windows.values_mut() {
             if managed.workspace_id != workspace_id {
                 continue;
@@ -4489,8 +4513,6 @@ impl State {
             }
             self.translate_root_surface(surface, dx, dy);
         }
-        tiling::mark_workspace_dirty(self, workspace_id);
-        tiling::relayout_dirty_workspaces_with_motion(self, WindowGeometryMotion::Relocation);
     }
 
     fn restore_root_surface_floating_state(
@@ -4826,7 +4848,7 @@ impl State {
 
     pub fn insert_output(&mut self, output: Output) -> OutputId {
         let mut output = output;
-        output.scale = output.configured_scale(&self.config);
+        output.scale = output.effective_scale(&self.config);
         let output_id = self.outputs.insert(output);
         self.active_output.get_or_insert(output_id);
         self.create_workspace_group_for_output(output_id);
@@ -5198,7 +5220,7 @@ impl State {
             };
             let previous_scale = output.scale;
             output.refresh_from_backend(drm);
-            output.scale = output.configured_scale(&self.config);
+            output.scale = output.effective_scale(&self.config);
             output.scale != previous_scale
         };
         if scale_changed {
@@ -5215,7 +5237,7 @@ impl State {
             .collect::<Vec<_>>();
         let mut changed = Vec::new();
         for output_id in output_ids {
-            let desired_scale = self.outputs[output_id].configured_scale(&self.config);
+            let desired_scale = self.outputs[output_id].effective_scale(&self.config);
             let Some(output) = self.outputs.try_get_mut(output_id) else {
                 continue;
             };
@@ -5268,7 +5290,7 @@ impl State {
                 let before = output.published_state();
                 let previous_scale = output.scale;
                 output.refresh_from_backend(drm);
-                output.scale = output.configured_scale(&self.config);
+                output.scale = output.effective_scale(&self.config);
                 if output.scale != previous_scale {
                     scale_changed.push(*output_id);
                 }
@@ -5524,6 +5546,22 @@ mod tests {
         },
         std::time::Duration,
     };
+
+    #[test]
+    fn effective_scale_prefers_the_override() {
+        let mut state = state_for_tests();
+        let xkb = crate::xkb::Xkb::new();
+        state.config =
+            crate::config::RuntimeConfig::parse_for_test("[output.scales]\n\"DP-1\" = 1.0\n", &xkb)
+                .unwrap();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id = state.insert_output(test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
+        assert_eq!(state.outputs[output_id].effective_scale(&state.config), FractionalScale::ONE);
+        state.outputs[output_id].management.scale_override = Some(FractionalScale::TWO);
+        assert_eq!(state.outputs[output_id].effective_scale(&state.config), FractionalScale::TWO);
+        state.outputs[output_id].management.scale_override = None;
+        assert_eq!(state.outputs[output_id].effective_scale(&state.config), FractionalScale::ONE);
+    }
 
     #[test]
     fn serial_number_prefers_the_descriptor_then_the_product_serial() {
