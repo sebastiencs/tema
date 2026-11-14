@@ -119,6 +119,9 @@ enum PostWlSurface {
     PlaceDialog {
         root: Resolved<WlSurfaceId>,
     },
+    ContentTypeChanged {
+        surface: Resolved<WlSurfaceId>,
+    },
 }
 
 impl PostAction for PostWlSurface {
@@ -167,6 +170,11 @@ impl PostAction for PostWlSurface {
             }
             PostWlSurface::PlaceDialog { root } => {
                 crate::wayland_objects::xdg_dialog_v1::place_on_map(state, dispatcher, root);
+            }
+            PostWlSurface::ContentTypeChanged { surface } => {
+                crate::wayland_objects::wp_content_type_v1::content_type_applied(
+                    state, dispatcher, surface,
+                );
             }
         }
     }
@@ -3065,7 +3073,10 @@ impl WlSurface {
         let this = client.resolve(self.id, state).unwrap();
         let set_barrier = update.fifo_set_barrier;
         self.apply_xwayland_serial(client, this, update.xwayland_serial, dispatcher);
-        self.committed_content_type = update.content_type;
+        if update.content_type != self.committed_content_type {
+            self.committed_content_type = update.content_type;
+            dispatcher.dispatch_post_action(PostWlSurface::ContentTypeChanged { surface: this });
+        }
         if let Some(pointer_constraint) = &update.pointer_constraint {
             apply_pointer_constraint_commit(
                 self,

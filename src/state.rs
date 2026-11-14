@@ -3978,6 +3978,37 @@ impl State {
         Ok(surface)
     }
 
+    /// Root surface of the fullscreen window on the output's active workspace.
+    pub(crate) fn output_fullscreen_root(
+        &self,
+        output_id: OutputId,
+    ) -> Option<Resolved<WlSurfaceId>> {
+        let workspace_id = self.active_workspace_for_output(output_id)?;
+        let window = self
+            .workspaces
+            .try_get(workspace_id)?
+            .layout
+            .fullscreen
+            .as_ref()?
+            .window;
+        self.window_root_surface(window)
+    }
+
+    /// Committed content type of the output's fullscreen root. `None` without a
+    /// fullscreen window and while the session lock hides the desktop.
+    pub(crate) fn output_fullscreen_content_type(
+        &self,
+        output_id: OutputId,
+    ) -> crate::wayland_objects::wp_content_type_v1::ContentType {
+        use crate::wayland_objects::wp_content_type_v1::ContentType;
+        if self.session_lock.input_gated() {
+            return ContentType::None;
+        }
+        self.output_fullscreen_root(output_id)
+            .and_then(|surface| surface.try_ref(self))
+            .map_or(ContentType::None, |surface| surface.committed_content_type())
+    }
+
     pub fn is_tiled_root_surface(&self, surface: Resolved<WlSurfaceId>) -> bool {
         self.window_for_root(surface)
             .is_some_and(|window| self.window_is_tiled(window))
@@ -5275,7 +5306,7 @@ impl State {
         Some(EdidChromaticities::from_edid(&edid.color))
     }
 
-    fn force_output_redraw(&mut self, output_id: OutputId) {
+    pub(crate) fn force_output_redraw(&mut self, output_id: OutputId) {
         let Some(output) = self.outputs.try_get(output_id) else {
             return;
         };

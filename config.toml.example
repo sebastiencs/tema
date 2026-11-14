@@ -22,6 +22,12 @@ import_environment = false
 # A per-output value under [output.tearing] replaces this for that connector.
 allow_tearing = true
 
+# Send the content type of each output's fullscreen window (wp_content_type_v1) to the
+# display through the connector "content type" property, so a TV can switch to its game
+# or cinema mode. A change needs a modeset-capable commit; turn this off if the screen
+# blanks when a game or a video goes fullscreen. Applies on reload.
+send_content_type = true
+
 # Tiling gaps (logical pixels). Outer gap shrinks the tiling region inside the usable area;
 # inner gap is space between sibling tiles. Fullscreen ignores gaps.
 outer_gap = 10

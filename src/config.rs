@@ -235,6 +235,7 @@ pub struct GeneralConfig {
     pub renderer: RendererSelection,
     pub import_environment: bool,
     pub allow_tearing: bool,
+    pub send_content_type: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -843,6 +844,7 @@ struct GeneralConfigFile {
     renderer: String,
     import_environment: bool,
     allow_tearing: bool,
+    send_content_type: bool,
 }
 
 impl RuntimeConfig {
@@ -965,6 +967,7 @@ impl RuntimeConfig {
                 renderer: parse_renderer(&parsed.general.renderer)?,
                 import_environment: parsed.general.import_environment,
                 allow_tearing: parsed.general.allow_tearing,
+                send_content_type: parsed.general.send_content_type,
             },
             xwayland: XwaylandConfig {
                 enabled: parsed.xwayland.enabled,
@@ -1012,6 +1015,7 @@ impl RuntimeConfig {
                 renderer: RendererSelection::OpenGl,
                 import_environment: GeneralConfig::default_import_environment(),
                 allow_tearing: true,
+                send_content_type: GeneralConfig::default_send_content_type(),
             },
             xwayland: XwaylandConfig::default(),
             session_management: SessionManagementConfig::default(),
@@ -1161,6 +1165,10 @@ impl GeneralConfig {
     pub fn default_allow_tearing() -> bool {
         true
     }
+
+    pub fn default_send_content_type() -> bool {
+        true
+    }
 }
 
 impl Default for DecorationsConfig {
@@ -1282,6 +1290,7 @@ impl Default for GeneralConfigFile {
             renderer: RendererSelection::default().to_string(),
             import_environment: GeneralConfig::default_import_environment(),
             allow_tearing: GeneralConfig::default_allow_tearing(),
+            send_content_type: GeneralConfig::default_send_content_type(),
         }
     }
 }
@@ -1616,6 +1625,9 @@ pub fn reload_from_disk(
     let scaling_mode_changed = next.xwayland.scaling_mode != state.config.xwayland.scaling_mode;
     let import_changed = next.general.import_environment != state.config.general.import_environment;
     let session_management_changed = next.session_management != state.config.session_management;
+    // Settings read at render time only: the next frame must commit even without damage.
+    let output_policy_changed =
+        next.general.send_content_type != state.config.general.send_content_type;
     let previous_blur = state.config.effects.blur;
     let changed = state.config != next;
     state.config = next;
@@ -1640,6 +1652,16 @@ pub fn reload_from_disk(
         crate::session::sync_session_manager_global(state, dispatcher);
     }
     apply_output_settings(state, dispatcher);
+    if output_policy_changed {
+        let output_ids: Vec<_> = state
+            .outputs
+            .iter()
+            .map(|(output_id, _)| output_id)
+            .collect();
+        for output_id in output_ids {
+            state.force_output_redraw(output_id);
+        }
+    }
     if changed {
         state.mark_all_workspaces_dirty();
         dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
@@ -3764,6 +3786,47 @@ mod tests {
 
         assert!(changed);
         assert!(!state.config.output_allows_tearing("DP-1"));
+        assert!(output_frame_requested(&dispatcher, output_id));
+    }
+
+    #[test]
+    fn send_content_type_defaults_on_and_parses_off() {
+        let xkb = Xkb::new();
+        assert!(
+            RuntimeConfig::parse_for_test("", &xkb)
+                .unwrap()
+                .general
+                .send_content_type
+        );
+        assert!(
+            !RuntimeConfig::parse_for_test("[general]\nsend_content_type = false\n", &xkb)
+                .unwrap()
+                .general
+                .send_content_type
+        );
+    }
+
+    #[test]
+    fn reload_requests_a_frame_when_send_content_type_changes() {
+        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let path = temp_dir.to_path_buf().join("config.toml");
+        fs::write(&path, "[general]\nsend_content_type = true\n").unwrap();
+
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
+        let mut state = state_for_tests_with_config(config);
+        state.config.path = path.clone();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, "DP-1"));
+        let mut dispatcher = Dispatcher::default();
+
+        fs::write(&path, "[general]\nsend_content_type = false\n").unwrap();
+
+        let changed =
+            reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
+
+        assert!(changed);
+        assert!(!state.config.general.send_content_type);
         assert!(output_frame_requested(&dispatcher, output_id));
     }
 

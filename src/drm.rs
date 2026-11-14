@@ -574,6 +574,13 @@ pub struct DrmOutput {
     held_hdr_blob: Option<u64>,
     /// The startup atomic test rejected HDR, so a later refresh must not turn it back on.
     hdr_kms_rejected: bool,
+    /// `content type` value the output should show. "No Data" by default.
+    desired_content_type: u64,
+    /// Last value a successful commit wrote. `None` means not written since this output
+    /// was created or restored after a VT switch.
+    programmed_content_type: Option<u64>,
+    /// The driver refused `content type` (EINVAL that a retry without it fixed).
+    content_type_rejected: bool,
 }
 
 /// HDR KMS state after a successful commit.
@@ -597,6 +604,48 @@ fn hdr_property_update(
         (_, Some(wanted)) => Some(ProgrammedHdr::On(wanted)),
         (_, None) => Some(ProgrammedHdr::Off),
     }
+}
+
+/// `DRM_MODE_CONTENT_TYPE_NO_DATA`, the kernel default of the connector `content type`.
+const DRM_CONTENT_TYPE_NO_DATA: u64 = 0;
+
+/// Value to write to the connector `content type`, or `None` to leave it alone: a
+/// connector never programmed that wants "No Data", or one already showing the value.
+fn content_type_property_update(programmed: Option<u64>, desired: u64) -> Option<u64> {
+    match programmed {
+        None if desired == DRM_CONTENT_TYPE_NO_DATA => None,
+        Some(current) if current == desired => None,
+        _ => Some(desired),
+    }
+}
+
+/// Commit attempts of a render-buffer frame as (damage clips, in-fence, content type).
+/// When the frame writes `content type`, every plane attempt is tried with it and then
+/// once without it, so an EINVAL it causes is told apart from the optional plane props.
+fn render_commit_attempts(
+    want_damage_clips: bool,
+    want_in_fence: bool,
+    writes_content_type: bool,
+) -> Vec<(bool, bool, bool)> {
+    optional_plane_attempts(want_damage_clips, want_in_fence)
+        .into_iter()
+        .flat_map(|(damage, fence)| {
+            writes_content_type
+                .then_some((damage, fence, true))
+                .into_iter()
+                .chain(std::iter::once((damage, fence, false)))
+        })
+        .collect()
+}
+
+/// The attempt that succeeded is the retry without `content type` of the plane
+/// configuration that just failed with EINVAL while writing it.
+fn content_type_was_rejected(
+    einval_with_content_type: Option<(bool, bool)>,
+    attempt: (bool, bool, bool),
+) -> bool {
+    let (damage, fence, content_type) = attempt;
+    !content_type && einval_with_content_type == Some((damage, fence))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -643,6 +692,8 @@ struct PendingColorBlobs {
     /// Created for this commit. Destroyed if the commit fails. A reused blob stays out.
     new_hdr_blob: Option<u64>,
     hdr_applied: Option<ProgrammedHdr>,
+    /// The `content type` value this commit writes, if any.
+    content_type_applied: Option<u64>,
 }
 
 type SurfaceKey = Resolved<WlSurfaceId>;
@@ -1163,6 +1214,7 @@ struct AsyncFlipGate {
     gamma_dirty: bool,
     ctm_dirty: bool,
     hdr_dirty: bool,
+    content_type_dirty: bool,
     committed_vrr_enabled: Option<bool>,
     vrr_enabled: bool,
 }
@@ -1190,7 +1242,7 @@ fn async_flip_block_reason(gate: &AsyncFlipGate) -> Option<AsyncFlipBlock> {
     if gate.cursor_newly_uploaded || gate.committed_cursor != Some(gate.cursor) {
         return Some(AsyncFlipBlock::Cursor);
     }
-    if gate.gamma_dirty || gate.ctm_dirty || gate.hdr_dirty {
+    if gate.gamma_dirty || gate.ctm_dirty || gate.hdr_dirty || gate.content_type_dirty {
         return Some(AsyncFlipBlock::Color);
     }
     if gate.committed_vrr_enabled != Some(gate.vrr_enabled) {
@@ -1676,6 +1728,19 @@ impl DrmOutput {
         &self.in_use.connector.interface_name
     }
 
+    /// The value `content type` should change to, ignoring the rate limit.
+    fn pending_content_type(&self) -> Option<u64> {
+        if self.content_type_rejected || self.in_use.connector.content_type_prop.is_none() {
+            return None;
+        }
+        content_type_property_update(self.programmed_content_type, self.desired_content_type)
+    }
+
+    /// Value the next non-async commit writes to `content type`, if any.
+    fn content_type_update(&self) -> Option<u64> {
+        self.pending_content_type()
+    }
+
     /// Physical framebuffer, at the origin. Layout rects are `State::output_bounds`.
     fn output_bounds(&self) -> RectI {
         let buffer = self.render_buffer();
@@ -2124,6 +2189,8 @@ pub struct Connector {
     pub cta: edid_cta::Cta861,
     /// Present when `Colorspace` has `Default` and `BT2020_RGB` and `HDR_OUTPUT_METADATA` exists.
     pub hdr: Option<ConnectorHdrProperties>,
+    /// Connector `"content type"` enum property. Absent when the driver does not expose it.
+    pub content_type_prop: Option<control::property::Handle>,
 }
 
 /// Connector properties used to enter and leave HDR.
@@ -2407,6 +2474,31 @@ impl Drm {
             .is_none_or(|output| !output.hdr_kms_rejected)
     }
 
+    /// Queues the connector `content type` value.
+    pub fn set_output_content_type(&mut self, drm_crtc_id: u32, value: u64) {
+        if let Some(output) = self.output_mut(drm_crtc_id) {
+            output.desired_content_type = value;
+        }
+    }
+
+    /// A commit now would write `content type`.
+    fn output_content_type_due(&self, drm_crtc_id: u32) -> bool {
+        self.output(drm_crtc_id)
+            .is_some_and(|output| output.content_type_update().is_some())
+    }
+
+    fn note_content_type_rejected(&mut self, drm_crtc_id: u32) {
+        if let Some(output) = self.output_mut(drm_crtc_id) {
+            if !output.content_type_rejected {
+                log::warn!(
+                    "output {}: the driver rejected the connector content type; it is no longer set",
+                    output.output_name()
+                );
+            }
+            output.content_type_rejected = true;
+        }
+    }
+
     fn hdr_needs_modeset(&self, drm_crtc_id: u32) -> bool {
         self.output(drm_crtc_id).is_some_and(|output| {
             hdr_property_update(output.programmed_hdr, output.desired_hdr).is_some()
@@ -2418,6 +2510,7 @@ impl Drm {
         &mut self,
         drm_crtc_id: u32,
         changes: &mut control::atomic::AtomicModeReq,
+        include_content_type: bool,
     ) -> std::io::Result<PendingColorBlobs> {
         let Some(output) = self.output(drm_crtc_id) else {
             return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing DRM output"));
@@ -2494,6 +2587,20 @@ impl Drm {
         }
 
         self.append_hdr_metadata(drm_crtc_id, changes, &mut pending)?;
+        if include_content_type {
+            if let Some(output) = self.output(drm_crtc_id) {
+                if let (Some(value), Some(property)) =
+                    (output.content_type_update(), output.in_use.connector.content_type_prop)
+                {
+                    changes.add_property(
+                        output.in_use.connector.handler,
+                        property,
+                        control::property::Value::Unknown(value),
+                    );
+                    pending.content_type_applied = Some(value);
+                }
+            }
+        }
         Ok(pending)
     }
 
@@ -2629,6 +2736,9 @@ impl Drm {
                 }
                 None => None,
             };
+            if let Some(value) = blobs.content_type_applied {
+                output.programmed_content_type = Some(value);
+            }
             (old_gamma_blob, old_ctm_blob, old_hdr_blob)
         };
 
@@ -2861,6 +2971,8 @@ impl Drm {
                 .and_then(|pending| pending.crtc)
                 .map(|crtc| crtc.mode_blob_id);
             output.configured_mode = configured_mode;
+            // Another DRM master may have changed it while tema was away.
+            output.programmed_content_type = None;
             output.pending_modeset = Some(PendingModeset {
                 geometry: primary_plane_geometry(u64::from(width), u64::from(height)),
                 crtc: Some(PendingCrtc { mode_blob_id }),
@@ -3388,6 +3500,7 @@ impl Drm {
             gamma_dirty: output.color_state.gamma_dirty,
             ctm_dirty: output.color_state.ctm_dirty,
             hdr_dirty: hdr_property_update(output.programmed_hdr, output.desired_hdr).is_some(),
+            content_type_dirty: output.content_type_update().is_some(),
             committed_vrr_enabled: output.committed_vrr_enabled,
             vrr_enabled: output.in_use.crtc.vrr_enabled,
         })
@@ -3647,6 +3760,11 @@ impl Drm {
                 }
             }
         }
+        let writes_content_type = self
+            .output(drm_crtc_id)
+            .is_some_and(|output| output.content_type_update().is_some());
+        // Plane options of the last attempt that failed with EINVAL while writing it.
+        let mut content_type_einval: Option<(bool, bool)> = None;
         let mut last_error = None;
 
         let render_fence_present = render_completion.in_fence_fd.is_some();
@@ -3654,8 +3772,8 @@ impl Drm {
             !cursor.completion.used_blocking_fallback && cursor.completion.in_fence_fd.is_some()
         });
         let mut waited_dropped_fence = false;
-        for (use_damage_clips, use_in_fence) in
-            optional_plane_attempts(want_damage_clips, want_in_fence)
+        for (use_damage_clips, use_in_fence, use_content_type) in
+            render_commit_attempts(want_damage_clips, want_in_fence, writes_content_type)
         {
             let (wait_render, wait_cursor) =
                 dropped_in_fence_wait(use_in_fence, render_fence_present, cursor_fence_present);
@@ -3757,13 +3875,15 @@ impl Drm {
                 }
             }
 
-            let color_blobs = match self.append_output_color_changes(drm_crtc_id, &mut changes) {
-                Ok(blobs) => blobs,
-                Err(error) => {
-                    self.wait_cursor_render_from(cursor_plane.take());
-                    return Err(error);
-                }
-            };
+            let color_blobs =
+                match self.append_output_color_changes(drm_crtc_id, &mut changes, use_content_type)
+                {
+                    Ok(blobs) => blobs,
+                    Err(error) => {
+                        self.wait_cursor_render_from(cursor_plane.take());
+                        return Err(error);
+                    }
+                };
             if let Err(error) = self.append_output_vrr_change(drm_crtc_id, &mut changes) {
                 self.wait_cursor_render_from(cursor_plane.take());
                 return Err(error);
@@ -3771,7 +3891,9 @@ impl Drm {
 
             let commit_result = self.fd.atomic_commit(
                 render_buffer_commit_flags(
-                    pending_modeset.is_some() || self.hdr_needs_modeset(drm_crtc_id),
+                    pending_modeset.is_some()
+                        || self.hdr_needs_modeset(drm_crtc_id)
+                        || color_blobs.content_type_applied.is_some(),
                 ),
                 changes,
             );
@@ -3780,7 +3902,14 @@ impl Drm {
                     let submitted_at = Instant::now();
                     let render_submit_duration =
                         submitted_at.saturating_duration_since(render_started_at);
+                    let content_type_landed = content_type_was_rejected(
+                        content_type_einval,
+                        (use_damage_clips, use_in_fence, use_content_type),
+                    );
                     self.finish_output_color_commit(drm_crtc_id, color_blobs);
+                    if content_type_landed {
+                        self.note_content_type_rejected(drm_crtc_id);
+                    }
                     if want_damage_clips && !use_damage_clips {
                         log::warn!(
                             "drm submit_render_buffer: driver rejected FB_DAMAGE_CLIPS on {}, disabling output damage clips",
@@ -3855,18 +3984,25 @@ impl Drm {
                     });
                 }
                 Err(error) => {
+                    let content_type_written = color_blobs.content_type_applied.is_some();
                     self.destroy_pending_color_blobs(color_blobs);
                     if let Some(blob) = damage_blob {
                         let _ = self.fd.destroy_property_blob(blob);
                     }
-                    let retryable = error.raw_os_error() == Some(libc::EINVAL)
-                        && ((want_damage_clips && use_damage_clips)
+                    let einval = error.raw_os_error() == Some(libc::EINVAL);
+                    if einval && content_type_written {
+                        content_type_einval = Some((use_damage_clips, use_in_fence));
+                    }
+                    let retryable = einval
+                        && (content_type_written
+                            || (want_damage_clips && use_damage_clips)
                             || (want_in_fence && use_in_fence));
                     if retryable {
                         log::warn!(
-                            "drm submit_render_buffer: atomic commit rejected optional props (damage_clips={}, in_fence={}) on {}: {:?}",
+                            "drm submit_render_buffer: atomic commit rejected optional props (damage_clips={}, in_fence={}, content_type={}) on {}: {:?}",
                             use_damage_clips,
                             use_in_fence,
+                            content_type_written,
                             self.driver.name,
                             error
                         );
@@ -4029,7 +4165,7 @@ impl Drm {
             );
         }
 
-        let color_blobs = match self.append_output_color_changes(drm_crtc_id, &mut changes) {
+        let color_blobs = match self.append_output_color_changes(drm_crtc_id, &mut changes, true) {
             Ok(blobs) => blobs,
             Err(error) => {
                 self.wait_cursor_render_from(cursor_plane.take());
@@ -4042,7 +4178,7 @@ impl Drm {
         }
         let mut scanout_flags =
             control::AtomicCommitFlags::PAGE_FLIP_EVENT | control::AtomicCommitFlags::NONBLOCK;
-        if self.hdr_needs_modeset(drm_crtc_id) {
+        if self.hdr_needs_modeset(drm_crtc_id) || color_blobs.content_type_applied.is_some() {
             scanout_flags |= control::AtomicCommitFlags::ALLOW_MODESET;
         }
         if let Err(error) = self.fd.atomic_commit(scanout_flags, changes) {
@@ -4667,6 +4803,9 @@ impl Drm {
             programmed_hdr: None,
             held_hdr_blob: hdr_blob,
             hdr_kms_rejected: metadata.is_some() && programmed_metadata.is_none(),
+            desired_content_type: DRM_CONTENT_TYPE_NO_DATA,
+            programmed_content_type: None,
+            content_type_rejected: false,
         })
     }
 
@@ -5197,6 +5336,7 @@ impl Drm {
                 }),
             cta,
             hdr: connector_hdr_properties(&props),
+            content_type_prop: props.get("content type").map(|(_, info)| info.handle()),
         };
 
         Some((connector_handle, connector))
@@ -6500,6 +6640,19 @@ impl DrmOutputModel {
                     // A capture reads this frame's back buffer, so buffer age must not leave
                     // stale pixels outside the damaged area.
                     output.pipeline.set_force_full_redraw(true);
+                }
+            }
+            let content_type = if state.config.general.send_content_type {
+                state.output_fullscreen_content_type(self.output_id)
+            } else {
+                crate::wayland_objects::wp_content_type_v1::ContentType::None
+            };
+            {
+                let drm = state.drm.get_mut(self.drm_id);
+                drm.set_output_content_type(drm_crtc_id, content_type.drm_value());
+                if drm.output_content_type_due(drm_crtc_id) {
+                    // Before planning, so a frame with no damage still commits the write.
+                    drm.force_full_redraw(drm_crtc_id);
                 }
             }
             let scene = state.build_scene_model();
@@ -12527,17 +12680,18 @@ mod presentation_timing_tests {
             async_fence_plan, async_flip_block_reason, async_flip_is_allowed, async_flip_steps,
             async_page_flip_flags, build_named_cursor_plane_request,
             build_surface_cursor_plane_request, collect_submission_metadata,
-            commit_cursor_slot_results, cursor_allocation_result_accepted,
-            cursor_buffer_allocations, cursor_buffer_modifier_accepted, cursor_buffer_row,
-            cursor_dmabuf_retained, cursor_fences_for_attempts, cursor_in_fence_value,
-            cursor_plane_commit_dimensions, cursor_plane_presentation, cursor_plane_recipe,
-            cursor_plane_supports_requested_cursor, cursor_render_sync_mode, cursor_target_damage,
-            cursor_target_size_retained, cursor_theme_pixels, cursor_upload_reuses_cached,
-            direct_scanout_blocked, dropped_in_fence_wait, effect_transition_requires_full_redraw,
+            commit_cursor_slot_results, content_type_property_update, content_type_was_rejected,
+            cursor_allocation_result_accepted, cursor_buffer_allocations,
+            cursor_buffer_modifier_accepted, cursor_buffer_row, cursor_dmabuf_retained,
+            cursor_fences_for_attempts, cursor_in_fence_value, cursor_plane_commit_dimensions,
+            cursor_plane_presentation, cursor_plane_recipe, cursor_plane_supports_requested_cursor,
+            cursor_render_sync_mode, cursor_target_damage, cursor_target_size_retained,
+            cursor_theme_pixels, cursor_upload_reuses_cached, direct_scanout_blocked,
+            dropped_in_fence_wait, effect_transition_requires_full_redraw,
             find_cursor_slot_index_for_key, hdr_property_update, import_cursor_render_target,
             log_async_flip_rejection, mode_blob_replaced, multiplier_hides_opaque_region,
             optional_plane_attempts, pending_modeset_scope, primary_plane_geometry,
-            rejected_explicit_kms_sync, render_buffer_commit_flags,
+            rejected_explicit_kms_sync, render_buffer_commit_flags, render_commit_attempts,
             render_planner::select_presentation_output_for_scene, request_output,
             request_outputs_for_rects, retired_mode_blob, rgba_to_drm_argb8888,
             scene_item_requires_compositor_compositing, select_cursor_upload_slot,
@@ -12547,6 +12701,7 @@ mod presentation_timing_tests {
             PendingModesetScope, ProgrammedHdr, RecordedCursor, RenderSyncMode, SceneItem,
             SceneItemContentKey, SceneItemKey, SceneItemMask, SceneItemState,
             SubmissionPresentationFeedback, SubmittedFrame, ARGB8888, CURSOR_CLEAR,
+            DRM_CONTENT_TYPE_NO_DATA,
         },
         crate::{
             clients::{ClientId, Resolved},
@@ -12997,9 +13152,52 @@ mod presentation_timing_tests {
             gamma_dirty: false,
             ctm_dirty: false,
             hdr_dirty: false,
+            content_type_dirty: false,
             committed_vrr_enabled: Some(false),
             vrr_enabled: false,
         }
+    }
+
+    #[test]
+    fn content_type_is_written_only_when_it_changes() {
+        assert_eq!(content_type_property_update(None, DRM_CONTENT_TYPE_NO_DATA), None);
+        assert_eq!(content_type_property_update(None, 4), Some(4));
+        assert_eq!(content_type_property_update(Some(4), 4), None);
+        assert_eq!(content_type_property_update(Some(4), 0), Some(0));
+        assert_eq!(content_type_property_update(Some(0), 0), None);
+    }
+
+    #[test]
+    fn each_attempt_is_retried_once_without_the_content_type() {
+        let plain = optional_plane_attempts(true, true);
+        assert_eq!(
+            render_commit_attempts(true, true, false),
+            plain
+                .iter()
+                .map(|&(damage, fence)| (damage, fence, false))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            render_commit_attempts(false, false, true),
+            vec![(false, false, true), (false, false, false)]
+        );
+        // Every attempt that writes `content type` is directly followed by the same plane
+        // options without it. The order inside the list follows `optional_plane_attempts`.
+        let written = render_commit_attempts(true, false, true);
+        assert_eq!(written.len(), 2 * optional_plane_attempts(true, false).len());
+        for pair in written.chunks(2) {
+            assert!(pair[0].2);
+            assert!(!pair[1].2);
+            assert_eq!((pair[0].0, pair[0].1), (pair[1].0, pair[1].1));
+        }
+    }
+
+    #[test]
+    fn only_the_retry_without_it_proves_a_rejection() {
+        assert!(content_type_was_rejected(Some((true, true)), (true, true, false)));
+        assert!(!content_type_was_rejected(Some((true, true)), (true, true, true)));
+        assert!(!content_type_was_rejected(Some((true, true)), (false, true, false)));
+        assert!(!content_type_was_rejected(None, (true, true, false)));
     }
 
     #[test]
@@ -13018,6 +13216,10 @@ mod presentation_timing_tests {
         let mut modeset = matching_async_gate();
         modeset.pending_modeset = true;
         assert!(!async_flip_is_allowed(&modeset));
+
+        let mut content = matching_async_gate();
+        content.content_type_dirty = true;
+        assert_eq!(async_flip_block_reason(&content), Some(AsyncFlipBlock::Color));
 
         let mut hdr = matching_async_gate();
         hdr.hdr_dirty = true;

@@ -34,6 +34,17 @@ impl ContentType {
         }
     }
 
+    /// `DRM_MODE_CONTENT_TYPE_*` for the connector `content type` property.
+    /// `None` is 0 "No Data", the kernel default (Hyprland sends 1 "Graphics").
+    pub(crate) fn drm_value(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Photo => 2,
+            Self::Video => 3,
+            Self::Game => 4,
+        }
+    }
+
     /// Lowercase protocol name, used by IPC.
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -115,6 +126,26 @@ impl Object for WpContentTypeV1 {
     }
 }
 
+/// A surface's committed content type changed. Outputs showing it as their
+/// fullscreen root redraw in full, so the next frame commits the connector
+/// content type and the VRR state even when the commit had no damage.
+pub(crate) fn content_type_applied(
+    state: &mut State,
+    dispatcher: &mut crate::runner::Dispatcher,
+    surface: Resolved<WlSurfaceId>,
+) {
+    let outputs: Vec<_> = state
+        .outputs
+        .iter()
+        .map(|(output_id, _)| output_id)
+        .filter(|output_id| state.output_fullscreen_root(*output_id) == Some(surface))
+        .collect();
+    for output_id in outputs {
+        state.force_output_redraw(output_id);
+        crate::drm::request_output(state, output_id, dispatcher);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::ContentType;
@@ -131,5 +162,164 @@ mod tests {
         assert_eq!(ContentType::Photo.name(), "photo");
         assert_eq!(ContentType::Video.name(), "video");
         assert_eq!(ContentType::Game.name(), "game");
+    }
+
+    use {
+        super::{content_type_applied, WpContentTypeV1},
+        crate::{
+            clients::{Client, RawEvent, RawRequest, Resolved},
+            object::{IdToObject, Object, RequestResult},
+            protocol_generated::{WaylandId, WlSurfaceId, WpContentTypeV1Id},
+            runner::Dispatcher,
+            state::{BackendOutputRef, DrmId, OutputId, State},
+            test_support::{
+                make_fullscreen_root, state_for_tests, test_client_and_dispatcher, test_output,
+            },
+            wayland_objects::wl_surface::WlSurface,
+        },
+    };
+
+    fn output_frame_requested(dispatcher: &Dispatcher, output: OutputId) -> bool {
+        dispatcher.test_has_queued_action_for(
+            crate::scheduler::output_scheduler::output_scheduler_id(output),
+            |action: &crate::scheduler::output_scheduler::OutputSchedulerAction| {
+                matches!(
+                    action,
+                    crate::scheduler::output_scheduler::OutputSchedulerAction::RequestFrame { .. }
+                )
+            },
+        )
+    }
+
+    fn insert_output(state: &mut State) -> OutputId {
+        state.insert_output(test_output(
+            BackendOutputRef::new(DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            100,
+            100,
+            "DP-1",
+        ))
+    }
+
+    fn insert_root(state: &mut State, client: &mut Client, raw: u32) -> Resolved<WlSurfaceId> {
+        client
+            .insert_object(state, WlSurface::new(WlSurfaceId::from(raw), client.client_id(), 6))
+            .0
+    }
+
+    fn set_committed(state: &mut State, surface: Resolved<WlSurfaceId>, content_type: ContentType) {
+        surface
+            .grab(state)
+            .test_set_committed_content_type(content_type);
+    }
+
+    fn request(object: WaylandId, opcode: u16, args: &[u32]) -> RawRequest<'static> {
+        let mut event = RawEvent::new(object, opcode, args.len());
+        for arg in args {
+            event.uint(*arg);
+        }
+        (&*event.into_bytes()).try_into().unwrap()
+    }
+
+    fn dispatch<K>(
+        client: &mut Client,
+        state: &mut State,
+        dispatcher: &mut Dispatcher,
+        id: K,
+        opcode: u16,
+        args: &[u32],
+    ) -> RequestResult
+    where
+        K: IdToObject + Copy + Into<WaylandId>,
+        K::Object: Object,
+    {
+        let wire: WaylandId = id.into();
+        let mut client_dispatcher = client.test_dispatcher(dispatcher);
+        client_dispatcher.set_requester_object_id_for_tests(wire);
+        let mut object = client.grab_object(id, state);
+        let result = object.on(client, state, request(wire, opcode, args), &mut client_dispatcher);
+        client_dispatcher.drain_post_actions(client, state);
+        result
+    }
+
+    #[test]
+    fn drm_values_follow_the_kernel_enum() {
+        assert_eq!(ContentType::None.drm_value(), 0);
+        assert_eq!(ContentType::Photo.drm_value(), 2);
+        assert_eq!(ContentType::Video.drm_value(), 3);
+        assert_eq!(ContentType::Game.drm_value(), 4);
+    }
+
+    #[test]
+    fn the_fullscreen_root_gives_the_output_its_content_type() {
+        let mut state = state_for_tests();
+        let (mut client, _) = test_client_and_dispatcher(1);
+        let output = insert_output(&mut state);
+        let root = insert_root(&mut state, &mut client, 41);
+        set_committed(&mut state, root, ContentType::Game);
+        assert_eq!(state.output_fullscreen_content_type(output), ContentType::None);
+
+        make_fullscreen_root(&mut state, root);
+        assert_eq!(state.output_fullscreen_root(output), Some(root));
+        assert_eq!(state.output_fullscreen_content_type(output), ContentType::Game);
+    }
+
+    #[test]
+    fn a_session_lock_hides_the_content_type() {
+        let mut state = state_for_tests();
+        let (mut client, _) = test_client_and_dispatcher(1);
+        let output = insert_output(&mut state);
+        let root = insert_root(&mut state, &mut client, 41);
+        set_committed(&mut state, root, ContentType::Game);
+        make_fullscreen_root(&mut state, root);
+        state
+            .session_lock
+            .set_phase_for_tests(crate::session_lock::SessionLockPhase::Locked);
+        assert_eq!(state.output_fullscreen_content_type(output), ContentType::None);
+    }
+
+    #[test]
+    fn a_change_on_the_fullscreen_root_requests_its_output() {
+        let mut state = state_for_tests();
+        let (mut client, _) = test_client_and_dispatcher(1);
+        let output = insert_output(&mut state);
+        let fullscreen = insert_root(&mut state, &mut client, 41);
+        make_fullscreen_root(&mut state, fullscreen);
+        let other = insert_root(&mut state, &mut client, 42);
+        state.register_root_surface(other);
+
+        let mut dispatcher = Dispatcher::default();
+        content_type_applied(&mut state, &mut dispatcher, other);
+        assert!(!output_frame_requested(&dispatcher, output));
+
+        let mut dispatcher = Dispatcher::default();
+        content_type_applied(&mut state, &mut dispatcher, fullscreen);
+        assert!(output_frame_requested(&dispatcher, output));
+    }
+
+    #[test]
+    fn a_commit_that_changes_the_type_requests_the_output() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
+        let output = insert_output(&mut state);
+        let surface = insert_root(&mut state, &mut client, 4);
+        make_fullscreen_root(&mut state, surface);
+        let content = WpContentTypeV1Id::from(5);
+        client.insert_object(&mut state, WpContentTypeV1::new(content, surface));
+        surface
+            .grab(&mut state)
+            .set_content_type_object(client.resolve(content, &state).unwrap());
+
+        // Wire value 2 is `video`.
+        dispatch(&mut client, &mut state, &mut dispatcher, content, 1, &[2]).unwrap();
+        dispatch(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(4), 6, &[]).unwrap();
+        assert_eq!(surface.rref(&state).committed_content_type(), ContentType::Video);
+        assert!(output_frame_requested(&dispatcher, output));
+
+        let mut dispatcher = Dispatcher::default();
+        dispatch(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(4), 6, &[]).unwrap();
+        assert!(!output_frame_requested(&dispatcher, output));
     }
 }

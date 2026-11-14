@@ -71,6 +71,24 @@ pub fn insert_window(state: &mut State, root: Resolved<WlSurfaceId>) -> crate::w
     window
 }
 
+/// Registers `surface` as a root, gives it a window, and makes that window the
+/// fullscreen window of its workspace. Insert the output first.
+pub fn make_fullscreen_root(
+    state: &mut State,
+    surface: Resolved<WlSurfaceId>,
+) -> crate::window::WindowId {
+    state.register_root_surface(surface);
+    let window = insert_window(state, surface);
+    let workspace_id = state.root_surface_workspace(surface).unwrap();
+    assert!(state
+        .workspaces
+        .try_get_mut(workspace_id)
+        .unwrap()
+        .layout
+        .set_fullscreen(Some(window)));
+    window
+}
+
 pub fn insert_wl_subsurface(
     state: &mut State,
     client_id: ClientId,
