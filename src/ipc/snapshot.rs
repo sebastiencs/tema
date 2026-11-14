@@ -73,7 +73,20 @@ fn focused_window(state: &State) -> Option<proto::Window> {
                 app_id: metadata.app_id.clone(),
                 instance_id: metadata.instance_id.clone(),
             }),
+        content_type: window_content_type(state, window),
     })
+}
+
+/// Content type of the window's root surface. X11 windows have none.
+fn window_content_type(state: &State, window: crate::window::WindowId) -> String {
+    state
+        .window_root_surface(window)
+        .and_then(|root| root.try_ref(state))
+        .map_or(crate::wayland_objects::wp_content_type_v1::ContentType::None, |surface| {
+            surface.committed_content_type()
+        })
+        .name()
+        .to_string()
 }
 
 pub(crate) fn window_icon(
@@ -411,6 +424,36 @@ mod tests {
             .workspaces
             .iter()
             .any(|workspace| workspace.focused));
+    }
+
+    #[test]
+    fn focused_window_reports_the_content_type_of_its_root() {
+        let mut fixture = mapped_window("nvim — ~/src", "Alacritty");
+        assert_eq!(
+            build(&fixture.state)
+                .focused_window
+                .expect("focused window")
+                .content_type,
+            "none"
+        );
+
+        let root = fixture.state.window_root_surface(fixture.window).unwrap();
+        fixture
+            .state
+            .objects
+            .get_mut(root.object_id())
+            .downcast_mut::<WlSurface>()
+            .unwrap()
+            .test_set_committed_content_type(
+                crate::wayland_objects::wp_content_type_v1::ContentType::Game,
+            );
+        assert_eq!(
+            build(&fixture.state)
+                .focused_window
+                .expect("focused window")
+                .content_type,
+            "game"
+        );
     }
 
     #[test]

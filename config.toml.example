@@ -22,6 +22,19 @@ import_environment = false
 # A per-output value under [output.tearing] replaces this for that connector.
 allow_tearing = true
 
+# Send the content type of each output's fullscreen window (wp_content_type_v1) to the
+# display through the connector "content type" property, so a TV can switch to its game
+# or cinema mode. A change needs a modeset-capable commit; turn this off if the screen
+# blanks when a game or a video goes fullscreen. Applies on reload.
+send_content_type = true
+
+# Variable refresh rate on outputs that support it. "on" keeps it on, "off" never uses
+# it, "auto" uses it only while the output shows a fullscreen window whose content type
+# (wp_content_type_v1) is video or game. A per-output value under [output.vrr] replaces
+# this for that connector. Applies on reload. The value must be a quoted string:
+# "on", "off" or "auto".
+vrr = "on"
+
 # Tiling gaps (logical pixels). Outer gap shrinks the tiling region inside the usable area;
 # inner gap is space between sibling tiles. Fullscreen ignores gaps.
 outer_gap = 10
@@ -230,3 +243,8 @@ style = "fade"
 # [output.color]
 # "DP-1" = { tf = "gamma22", primaries = "edid", sdr_white = 80, bitdepth = 8 }
 # "eDP-1" = { mode = "hdr", bitdepth = 10 }
+
+# Optional: replace general.vrr for one connector. Names match wl_output.name.
+# [output.vrr]
+# "DP-1" = "auto"
+# "eDP-1" = "off"

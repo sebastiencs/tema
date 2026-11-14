@@ -5,6 +5,7 @@ mod factory;
 pub mod gles;
 pub mod recipe;
 mod shader_source;
+pub(crate) mod single_pixel;
 pub mod visual;
 mod vulkan;
 

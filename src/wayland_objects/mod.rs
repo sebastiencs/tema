@@ -53,6 +53,8 @@ pub mod wp_color_representation_manager_v1;
 pub mod wp_color_representation_surface_v1;
 pub mod wp_commit_timer_v1;
 pub mod wp_commit_timing_manager_v1;
+pub mod wp_content_type_manager_v1;
+pub mod wp_content_type_v1;
 pub mod wp_cursor_shape_device_v1;
 pub mod wp_cursor_shape_manager_v1;
 pub mod wp_fifo_manager_v1;
@@ -66,6 +68,7 @@ pub mod wp_presentation;
 pub mod wp_presentation_feedback;
 pub mod wp_security_context_manager_v1;
 pub mod wp_security_context_v1;
+pub mod wp_single_pixel_buffer_manager_v1;
 pub mod wp_tearing_control_manager_v1;
 pub mod wp_tearing_control_v1;
 pub mod wp_viewport;
@@ -211,13 +214,10 @@ fake_obj! {
     // { xdg_surface, XdgSurface },
     // { xdg_toplevel, XdgToplevel },
     // { xdg_popup, XdgPopup },
-    { wp_content_type_manager_v1, WpContentTypeManagerV1 },
-    { wp_content_type_v1, WpContentTypeV1 },
     { wp_drm_lease_device_v1, WpDrmLeaseDeviceV1 },
     { wp_drm_lease_connector_v1, WpDrmLeaseConnectorV1 },
     { wp_drm_lease_request_v1, WpDrmLeaseRequestV1 },
     { wp_drm_lease_v1, WpDrmLeaseV1 },
-    { wp_single_pixel_buffer_manager_v1, WpSinglePixelBufferManagerV1 },
     // { xdg_activation_v1, XdgActivationV1 },
     { zwp_linux_buffer_release_v1, ZwpLinuxBufferReleaseV1 },
     { zwp_linux_explicit_synchronization_v1, ZwpLinuxExplicitSynchronizationV1 },

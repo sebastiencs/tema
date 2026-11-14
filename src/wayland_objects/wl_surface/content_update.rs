@@ -34,6 +34,8 @@ pub(crate) struct ContentUpdate {
     pub(super) fifo_wait_barrier: bool,
     /// The commit may not apply before this time (commit timing).
     pub(super) commit_target: Option<Instant>,
+    /// The surface's `wp_content_type_v1` type at capture.
+    pub(super) content_type: ContentType,
     /// Test-only: the readiness check holds this update until it is released.
     #[cfg(test)]
     pub(super) test_hold: bool,
@@ -101,6 +103,7 @@ impl ContentUpdate {
             fifo_set_barrier: false,
             fifo_wait_barrier: false,
             commit_target: None,
+            content_type: ContentType::None,
             #[cfg(test)]
             test_hold: false,
         }
@@ -179,6 +182,7 @@ impl ContentUpdate {
         self.fifo_set_barrier |= next.fifo_set_barrier;
         self.fifo_wait_barrier |= next.fifo_wait_barrier;
         self.commit_target = self.commit_target.max(next.commit_target);
+        self.content_type = next.content_type;
         #[cfg(test)]
         {
             self.test_hold |= next.test_hold;

@@ -72,9 +72,21 @@ enum BufferBacking {
         dmabuf: DmaBuf,
         y_inverted: bool,
     },
+    /// `wp_single_pixel_buffer_manager_v1`: one premultiplied pixel held in
+    /// compositor memory as DRM `ARGB8888` bytes (`B, G, R, A`).
+    SinglePixel {
+        bgra: [u8; 4],
+    },
 }
 
-/// One shared-memory sample. The bytes are borrowed from the buffer's pool.
+/// Nearest 8-bit value of a channel that spans `0..=u32::MAX`.
+fn unorm32_to_unorm8(value: u32) -> u8 {
+    let max = u64::from(u32::MAX);
+    ((u64::from(value) * 255 + max / 2) / max) as u8
+}
+
+/// One CPU-side sample: bytes borrowed from the buffer's SHM pool, or the
+/// pixel of a single-pixel buffer.
 #[derive(Debug)]
 pub(crate) struct ShmSample<'a> {
     pub bytes: &'a [u8],
@@ -243,6 +255,21 @@ impl BufferContent {
         })
     }
 
+    /// A 1x1 buffer from `wp_single_pixel_buffer_manager_v1.create_u32_rgba_buffer`.
+    /// Each channel is rounded to 8 bits. The values stay premultiplied.
+    pub fn new_single_pixel(r: u32, g: u32, b: u32, a: u32) -> Rc<Self> {
+        let bgra = [
+            unorm32_to_unorm8(b),
+            unorm32_to_unorm8(g),
+            unorm32_to_unorm8(r),
+            unorm32_to_unorm8(a),
+        ];
+        Rc::new(Self {
+            import_rejected: false,
+            backing: BufferBacking::SinglePixel { bgra },
+        })
+    }
+
     pub(crate) fn import_rejected(&self) -> bool {
         self.import_rejected
     }
@@ -251,6 +278,7 @@ impl BufferContent {
         match &self.backing {
             BufferBacking::Shm { width, height, .. } => (*width as i32, *height as i32),
             BufferBacking::Dmabuf { dmabuf, .. } => (dmabuf.width, dmabuf.height),
+            BufferBacking::SinglePixel { .. } => (1, 1),
         }
     }
 
@@ -258,30 +286,42 @@ impl BufferContent {
         match &self.backing {
             BufferBacking::Shm { format, .. } => format,
             BufferBacking::Dmabuf { dmabuf, .. } => dmabuf.format,
+            BufferBacking::SinglePixel { bgra } => {
+                if bgra[3] == u8::MAX {
+                    crate::drm::XRGB8888
+                } else {
+                    ARGB8888
+                }
+            }
         }
     }
 
     pub fn dmabuf(&self) -> Option<&DmaBuf> {
         match &self.backing {
-            BufferBacking::Shm { .. } => None,
+            BufferBacking::Shm { .. } | BufferBacking::SinglePixel { .. } => None,
             BufferBacking::Dmabuf { dmabuf, .. } => Some(dmabuf),
         }
     }
 
     pub fn y_inverted(&self) -> bool {
         match &self.backing {
-            BufferBacking::Shm { .. } => true,
+            BufferBacking::Shm { .. } | BufferBacking::SinglePixel { .. } => true,
             BufferBacking::Dmabuf { y_inverted, .. } => *y_inverted,
         }
     }
 
+    /// dma-buf and single-pixel buffers accept `wp_linux_drm_syncobj_surface_v1`
+    /// points. A single pixel has no client storage; its release point is
+    /// signaled when the buffer is retired, like a dma-buf's.
     pub fn supports_explicit_sync(&self) -> bool {
-        matches!(self.backing, BufferBacking::Dmabuf { .. })
+        matches!(self.backing, BufferBacking::Dmabuf { .. } | BufferBacking::SinglePixel { .. })
     }
 
     pub fn base_tex_transform(&self) -> crate::transform::Mat3 {
         match &self.backing {
-            BufferBacking::Shm { .. } => crate::transform::Mat3::identity(),
+            BufferBacking::Shm { .. } | BufferBacking::SinglePixel { .. } => {
+                crate::transform::Mat3::identity()
+            }
             BufferBacking::Dmabuf { y_inverted, .. } => {
                 if *y_inverted {
                     crate::transform::normalized_texcoord_flip_y()
@@ -292,24 +332,41 @@ impl BufferContent {
         }
     }
 
-    /// Shared-memory pixels for one sample. The client can rewrite them between commits.
+    /// CPU pixels for one sample: an SHM buffer's pool bytes (the client can
+    /// rewrite them between commits) or a single-pixel buffer's color.
     pub(crate) fn shm_sample(&self) -> Option<ShmSample<'_>> {
-        let BufferBacking::Shm { offset, width, height, stride, format, mem } = &self.backing
-        else {
-            return None;
-        };
-        let bytes = stride.saturating_mul(*height);
-        let end = offset.checked_add(bytes)?;
-        if end > mem.len() {
-            return None;
+        match &self.backing {
+            BufferBacking::Shm { offset, width, height, stride, format, mem } => {
+                let bytes = stride.saturating_mul(*height);
+                let end = offset.checked_add(bytes)?;
+                if end > mem.len() {
+                    return None;
+                }
+                Some(ShmSample {
+                    bytes: mem.bytes_at(*offset, bytes),
+                    width: *width as i32,
+                    height: *height as i32,
+                    stride: *stride,
+                    fourcc: format.drm,
+                })
+            }
+            BufferBacking::SinglePixel { bgra } => Some(ShmSample {
+                bytes: bgra.as_slice(),
+                width: 1,
+                height: 1,
+                stride: 4,
+                fourcc: self.format().drm,
+            }),
+            BufferBacking::Dmabuf { .. } => None,
         }
-        Some(ShmSample {
-            bytes: mem.bytes_at(*offset, bytes),
-            width: *width as i32,
-            height: *height as i32,
-            stride: *stride,
-            fourcc: format.drm,
-        })
+    }
+
+    /// The `ARGB8888` bytes of a single-pixel buffer, `None` for other kinds.
+    pub(crate) fn single_pixel_bgra(&self) -> Option<[u8; 4]> {
+        match self.backing {
+            BufferBacking::SinglePixel { bgra } => Some(bgra),
+            BufferBacking::Shm { .. } | BufferBacking::Dmabuf { .. } => None,
+        }
     }
 
     /// Accept an SHM `XRGB8888` or `ARGB8888` destination for one capture.
@@ -418,5 +475,52 @@ impl BufferContent {
             height: *height,
             stride: *stride,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{unorm32_to_unorm8, BufferContent, CaptureBufferError, IconBufferError};
+
+    #[test]
+    fn unorm32_channels_round_to_the_nearest_byte() {
+        assert_eq!(unorm32_to_unorm8(0), 0);
+        assert_eq!(unorm32_to_unorm8(u32::MAX), 255);
+        assert_eq!(unorm32_to_unorm8(0x0101_0101), 1);
+        assert_eq!(unorm32_to_unorm8(0x7fff_ffff), 127);
+        assert_eq!(unorm32_to_unorm8(0x8000_0000), 128);
+    }
+
+    #[test]
+    fn an_opaque_single_pixel_is_a_one_by_one_xrgb_sample() {
+        let content = BufferContent::new_single_pixel(u32::MAX, 0, 0, u32::MAX);
+        assert_eq!(content.dimensions(), (1, 1));
+        assert!(!content.format().has_alpha);
+        let sample = content.shm_sample().expect("single pixel sample");
+        assert_eq!(sample.bytes, &[0_u8, 0, 255, 255][..]);
+        assert_eq!((sample.width, sample.height, sample.stride), (1, 1, 4));
+        assert_eq!(sample.fourcc, crate::drm::XRGB8888.drm);
+    }
+
+    #[test]
+    fn a_translucent_single_pixel_keeps_premultiplied_values() {
+        let half = 0x8000_0000;
+        let content = BufferContent::new_single_pixel(half, 0, 0, half);
+        assert!(content.format().has_alpha);
+        let sample = content.shm_sample().expect("single pixel sample");
+        assert_eq!(sample.bytes, &[0_u8, 0, 128, 128][..]);
+        assert_eq!(sample.fourcc, crate::drm::ARGB8888.drm);
+    }
+
+    #[test]
+    fn a_single_pixel_syncs_explicitly_but_never_scans_out_or_takes_a_capture() {
+        let content = BufferContent::new_single_pixel(0, 0, 0, u32::MAX);
+        assert!(content.dmabuf().is_none());
+        assert!(content.supports_explicit_sync());
+        assert!(!content.import_rejected());
+        assert_eq!(content.base_tex_transform(), crate::transform::Mat3::identity());
+        assert_eq!(content.begin_capture_write(1, 1).unwrap_err(), CaptureBufferError::NotShm);
+        assert_eq!(content.copy_shm_square_argb().unwrap_err(), IconBufferError::NotShm);
+        assert!(content.shm_cursor_argb8888().is_none());
     }
 }

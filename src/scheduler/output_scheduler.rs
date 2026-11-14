@@ -188,6 +188,7 @@ impl OutputScheduler {
                 )
             })
             .unwrap_or((60_000, false, false, None));
+        let vrr_policy_enabled = vrr_policy_enabled && state.output_vrr_allowed(self.output_id);
         let mode = if nominal_refresh_millihz == 0 {
             FrameClockMode::Passive
         } else if vrr_capable && vrr_policy_enabled && vrr_range.is_some() {
@@ -602,6 +603,78 @@ mod tests {
                 max_refresh_millihz: 60_000,
             })
         );
+    }
+
+    fn capable_vrr_output(state: &mut State) -> OutputId {
+        let output_id = state.insert_output(test_output(
+            BackendOutputRef::new(DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "test-output",
+        ));
+        let output = state.outputs.try_get_mut(output_id).unwrap();
+        output.vrr_capable = true;
+        output.vrr_policy_enabled = true;
+        output.vrr_enabled = true;
+        output.vrr_range = Some(crate::scheduler::frame_clock::VrrRange {
+            min_refresh_millihz: 48_000,
+            max_refresh_millihz: 60_000,
+        });
+        output_id
+    }
+
+    fn request_frame_mode(state: &mut State, output_id: OutputId) -> FrameClockMode {
+        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut dispatcher = Dispatcher::default();
+        scheduler
+            .process(
+                state,
+                OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Input },
+                &mut dispatcher,
+            )
+            .unwrap();
+        let mut mode = None;
+        dispatcher.test_matching_actions_for::<DrmAction, _>(output_id, |action| {
+            if let DrmAction::RenderFrame { decision } = action {
+                mode = Some(decision.mode);
+            }
+        });
+        mode.expect("a render decision")
+    }
+
+    #[test]
+    fn vrr_off_dispatches_fixed_mode_render() {
+        let mut state = state_for_tests();
+        let output_id = capable_vrr_output(&mut state);
+        state.config.general.vrr = crate::config::VrrMode::Off;
+        assert_eq!(request_frame_mode(&mut state, output_id), FrameClockMode::Fixed);
+    }
+
+    #[test]
+    fn vrr_auto_turns_variable_for_a_fullscreen_game() {
+        use crate::{
+            clients::ClientId,
+            protocol_generated::WlSurfaceId,
+            test_support::{make_fullscreen_root, test_client_and_dispatcher},
+            wayland_objects::{wl_surface::WlSurface, wp_content_type_v1::ContentType},
+        };
+        let mut state = state_for_tests();
+        let output_id = capable_vrr_output(&mut state);
+        state.config.general.vrr = crate::config::VrrMode::Auto;
+        assert_eq!(request_frame_mode(&mut state, output_id), FrameClockMode::Fixed);
+
+        let (mut client, _) = test_client_and_dispatcher(1);
+        let (root, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(41), ClientId::from_raw(1), 6),
+        );
+        make_fullscreen_root(&mut state, root);
+        root.grab(&mut state)
+            .test_set_committed_content_type(ContentType::Game);
+        assert_eq!(request_frame_mode(&mut state, output_id), FrameClockMode::Variable);
     }
 
     #[test]

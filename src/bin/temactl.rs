@@ -352,6 +352,9 @@ fn format_focused_window(window: Option<&proto::Window>) -> String {
     if window.modal {
         text.push_str("  Modal: yes\n");
     }
+    if window.content_type != "none" {
+        text.push_str(&format!("  Content type: {}\n", window.content_type));
+    }
     if let Some(tag) = &window.tag {
         text.push_str(&format!("  Tag: {tag}\n"));
     }
@@ -925,6 +928,7 @@ mod tests {
             icon: None,
             modal: false,
             sandbox: None,
+            content_type: "none".to_string(),
         }
     }
 
@@ -1283,6 +1287,12 @@ Window 12: nvim — ~/src
         modal.modal = true;
         assert!(format_focused_window(Some(&modal)).ends_with("  Fullscreen: no\n  Modal: yes\n"));
         assert!(!format_focused_window(Some(&window())).contains("Modal"));
+
+        let mut game = window();
+        game.content_type = "game".to_string();
+        assert!(format_focused_window(Some(&game))
+            .ends_with("  Fullscreen: no\n  Content type: game\n"));
+        assert!(!format_focused_window(Some(&window())).contains("Content type"));
 
         let named = proto::WindowIcon {
             id: 12,

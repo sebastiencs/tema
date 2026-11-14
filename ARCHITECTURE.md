@@ -625,8 +625,14 @@ If coming back after a long time, this order should restore the mental model qui
    Remember how globals are advertised.
 7. `src/wayland_objects/wl_surface.rs`
    Rebuild the attach/commit model. The X role and its serial are section 17.
-8. `src/wayland_objects/wl_buffer.rs` and `src/wayland_objects/wl_shm*.rs`
-   See where client image data enters the compositor.
+8. `src/wayland_objects/wl_buffer.rs`, `src/wayland_objects/wl_shm*.rs`, and `src/buffer_content.rs`
+   See where client image data enters the compositor. A `BufferContent` is SHM, dma-buf, or a
+   single pixel from `wp_single_pixel_buffer_manager_v1`. The single pixel is kept as one
+   8-bit premultiplied `ARGB8888`/`XRGB8888` pixel and drawn as a stretched 1x1 texture
+   (cached per DRM device in `src/render/single_pixel.rs`), so viewport scaling,
+   alpha-modifier, color management and opacity work as for any texture. It is never scanned
+   out and never a capture destination, accepts explicit sync points like a dma-buf, and is
+   released like SHM.
 9. `src/render/`
    See how a DRM device chooses OpenGL ES or Vulkan, then how that backend imports a buffer.
 10. `src/drm.rs` and `src/output_scale.rs`
@@ -1592,6 +1598,8 @@ The calls are in `ClientManager`, on `WorkspaceStateChanged`, `OutputStateChange
 
 `Window.modal` is true when the focused window is an xdg dialog with `set_modal` and a parent that still exists. `xdg_dialog_v1` requests and every `xdg_toplevel.destroy` mark the snapshot dirty.
 
+`Window.content_type` is the `wp_content_type_v1` type of the focused window's root surface (`none`, `photo`, `video`, `game`; always `none` for X11 windows). A change of a window root's committed type marks the snapshot dirty.
+
 `bell` is a topic with no snapshot field. `ipc::bell` sends `IpcServerAction::Bell` at once. The event is `{"event":"bell","window":N}`, or `"window":null` when the ring names no window. Subscribers of `bell`, and subscribers whose topic set is empty, receive it. The initial subscribe dump does not include one, because the snapshot has no bell. The same window, and a ring with no surface, are each limited to one event per 100 ms. `destroy_window` drops that window's throttle entry. There is no sound and no urgency hint.
 
 `window_icon` is a request. `size` defaults to 32 and `scale` to 1. The reply picks the pixmap whose `size * scale` equals the request, else the next larger product, else the largest smaller one, and among those the scale closest to the request. `data` is standard base64 of little-endian premultiplied BGRA. No pixmap leaves `data`, `size`, and `scale` null and still returns the name. An unknown id is `{"error":"no such window"}`. `temactl window-icon` is this request. `--size` and `--scale` select the pixmap, `-o FILE` writes a PNG, and `-j` prints the ok value.
@@ -1686,7 +1694,7 @@ A `wl_surface.commit` runs in three steps. The check runs at request time and ch
 
 `WlSurface::on_commit` runs the role prologue first. The xdg check (`XdgSurface::check_commit`) and the layer check (`ZwlrLayerSurfaceV1::check_commit`) are read-only. They send their protocol errors there. Then the wl_surface checks run for mapping, explicit sync and representation. Only when all of them pass does the role capture (`take_commit_capture`) run, followed by `capture_commit`. A rejected commit leaves the xdg and layer state untouched.
 
-`capture_commit` builds the payload from the pending state. It takes the pending frame callbacks, presentation feedback, pointer constraint region and hint, and the xwayland serial. It takes the `cached_update` of each synchronized child in the pending stack, and the pending stack and child positions. These go into `ContentUpdate.children` and `ContentUpdate.tree`. It also numbers the commit with `next_update_seq`.
+`capture_commit` builds the payload from the pending state. It takes the pending frame callbacks, presentation feedback, pointer constraint region and hint, and the xwayland serial. It copies the pending content type, which stays pending for the next commit. It takes the `cached_update` of each synchronized child in the pending stack, and the pending stack and child positions. These go into `ContentUpdate.children` and `ContentUpdate.tree`. It also numbers the commit with `next_update_seq`.
 
 Request-time checks read only state the capture maintains: `WlSurface.latest` (the newest committed buffer, color representation and regions, `LatestCommitted`), `latest_xwayland_serial`, the xdg surface's `initial_commit_requested`, a popup's `map_requested`, and a layer surface's `committed` and `initial_commit_requested`. They never read applied state. A null-buffer commit resets the role's `last_acked` configure at capture. The reset that happens at apply does not touch `last_acked`, so a buffer attached right after an unmap is checked against the reset state.
 
@@ -1853,3 +1861,52 @@ its own windows to a window whose handle it was given.
 2. In a Flatpak app, open a file chooser through a GTK4 portal. The dialog
    floats centered over the app window, and a zwlr taskbar shows it as the app
    window's child. Close the app window: the dialog loses its parent.
+
+## 32. Content type and variable refresh
+
+`wp_content_type_manager_v1` (`src/wayland_objects/wp_content_type_manager_v1.rs`,
+`wp_content_type_v1.rs`) is a version 1 global, visible to sandboxed clients. A
+surface has at most one `wp_content_type_v1`; a second one is `already_constructed`
+while the first is alive. `set_content_type` writes `WlSurface.pending.content_type`,
+which stays set across commits. `capture_commit` copies it into
+`ContentUpdate.content_type`, a synchronized merge keeps the newest, and
+`apply_content` makes it `committed_content_type`. Destroying the object sets the
+pending type to `none`; a destroyed surface leaves the object inert.
+
+An output's content type is the committed type of the root surface of the fullscreen
+window on its active workspace (`State::output_fullscreen_content_type`), `none`
+without one and while the session lock is up. A change of a root's committed type
+queues `PostWlSurface::ContentTypeChanged`; outputs showing that root redraw in full
+and request a frame, and the window's IPC snapshot is marked dirty.
+
+`DrmOutputModel::render_frame` hands that type to `Drm::set_output_content_type`
+unless `general.send_content_type` is false (then "No Data"). The connector
+`content type` property is written only on connectors that have it, only when the
+value changes (a connector never written that wants "No Data" is left alone), in
+the color step of the render and direct-scanout commits, with `ALLOW_MODESET`
+because amdgpu and i915 flag a mode change for it. `none` is "No Data", `photo`
+"Photo", `video` "Cinema", `game` "Game". A pending write blocks async flips
+(reported as color). Writes are at most one per output per second; a change inside
+that second is written when it ends, woken by `ContentTypeTimer`
+(`src/content_type_timer.rs`), which calls `flush_deferred_content_types` and
+re-arms for the earliest write still deferred. A render commit that writes it and
+fails with EINVAL is retried at once without it; if that retry succeeds the output sets
+`content_type_rejected` and never writes it again. After a VT switch the
+programmed value is forgotten and written again.
+
+`general.vrr` and `[output.vrr]` take `on` (default: variable whenever the output
+is capable and has an EDID range, as before), `off`, or `auto`.
+`OutputScheduler::sync_mode_from_state` asks `State::output_vrr_allowed`; in
+`auto` that is true only while the output's content type is video or game. The
+frame clock mode then drives `VRR_ENABLED` as before. A reload that changes
+`general.vrr`, `[output.vrr]` or `general.send_content_type` forces a full redraw
+of every output.
+
+### Manual check
+
+1. `wayland-info | grep wp_content_type_manager_v1` lists version 1.
+2. Fullscreen mpv (`--vo=gpu-next`, which sets `video`) on a TV:
+   `temactl focused-window` shows `Content type: video`; `drm_info | grep -A1 "content type"`
+   on that connector shows `Cinema`; leaving fullscreen shows `No Data`.
+3. With `vrr = "auto"` on a VRR monitor: `drm_info | grep VRR_ENABLED` on that CRTC
+   reads 1 only while the fullscreen video plays (the monitor OSD agrees).

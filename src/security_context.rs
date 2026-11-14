@@ -47,11 +47,13 @@ pub(crate) const SANDBOX_ALLOWED_INTERFACES: &[&str] = &[
     "wp_linux_drm_syncobj_manager_v1",
     "wp_presentation",
     "wp_viewporter",
+    "wp_single_pixel_buffer_manager_v1",
     "wp_fractional_scale_manager_v1",
     "wp_alpha_modifier_v1",
     "wp_color_manager_v1",
     "wp_color_representation_manager_v1",
     "wp_tearing_control_manager_v1",
+    "wp_content_type_manager_v1",
     "wp_fifo_manager_v1",
     "wp_commit_timing_manager_v1",
     "ext_background_effect_manager_v1",
@@ -139,11 +141,13 @@ mod tests {
             <crate::wayland_objects::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1 as Constants>::INTERFACE_NAME,
             <crate::wayland_objects::wp_presentation::WpPresentation as Constants>::INTERFACE_NAME,
             <crate::wayland_objects::wp_viewporter::WpViewporter as Constants>::INTERFACE_NAME,
+            <crate::wayland_objects::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1 as Constants>::INTERFACE_NAME,
             <crate::wayland_objects::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1 as Constants>::INTERFACE_NAME,
             <crate::wayland_objects::wp_alpha_modifier_v1::WpAlphaModifierV1 as Constants>::INTERFACE_NAME,
             <crate::wayland_objects::wp_color_manager_v1::WpColorManagerV1 as Constants>::INTERFACE_NAME,
             <crate::wayland_objects::wp_color_representation_manager_v1::WpColorRepresentationManagerV1 as Constants>::INTERFACE_NAME,
             <crate::wayland_objects::wp_tearing_control_manager_v1::WpTearingControlManagerV1 as Constants>::INTERFACE_NAME,
+            <crate::wayland_objects::wp_content_type_manager_v1::WpContentTypeManagerV1 as Constants>::INTERFACE_NAME,
             <crate::wayland_objects::wp_fifo_manager_v1::WpFifoManagerV1 as Constants>::INTERFACE_NAME,
             <crate::wayland_objects::wp_commit_timing_manager_v1::WpCommitTimingManagerV1 as Constants>::INTERFACE_NAME,
             <crate::wayland_objects::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1 as Constants>::INTERFACE_NAME,
@@ -204,5 +208,7 @@ mod tests {
         assert!(sandbox_may_see("zxdg_importer_v2"));
         assert!(sandbox_may_see("zxdg_exporter_v1"));
         assert!(sandbox_may_see("zxdg_importer_v1"));
+        assert!(sandbox_may_see("wp_single_pixel_buffer_manager_v1"));
+        assert!(sandbox_may_see("wp_content_type_manager_v1"));
     }
 }

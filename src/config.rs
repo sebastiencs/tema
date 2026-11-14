@@ -40,6 +40,17 @@ const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
 
+/// `general.vrr` and `[output.vrr]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VrrMode {
+    /// Never variable.
+    Off,
+    /// Variable whenever the output supports it (the behavior before this setting).
+    On,
+    /// Variable only while the output's fullscreen window has content type video or game.
+    Auto,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputScaleSetting {
     Auto,
@@ -157,6 +168,7 @@ pub struct RuntimeConfig {
     pub gesture_bindings: Vec<GestureBinding>,
     output_scales: BTreeMap<String, OutputScaleSetting>,
     output_tearing: BTreeMap<String, bool>,
+    output_vrr: BTreeMap<String, VrrMode>,
     output_color: BTreeMap<String, OutputColorConfig>,
     pub color_management: ColorManagementConfig,
 }
@@ -235,6 +247,8 @@ pub struct GeneralConfig {
     pub renderer: RendererSelection,
     pub import_environment: bool,
     pub allow_tearing: bool,
+    pub send_content_type: bool,
+    pub vrr: VrrMode,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -665,6 +679,8 @@ struct OutputConfigFile {
     #[serde(default)]
     tearing: BTreeMap<String, bool>,
     #[serde(default)]
+    vrr: BTreeMap<String, String>,
+    #[serde(default)]
     color: BTreeMap<String, OutputColorFile>,
 }
 
@@ -843,6 +859,8 @@ struct GeneralConfigFile {
     renderer: String,
     import_environment: bool,
     allow_tearing: bool,
+    send_content_type: bool,
+    vrr: String,
 }
 
 impl RuntimeConfig {
@@ -921,6 +939,12 @@ impl RuntimeConfig {
             output_scales.insert(name, setting);
         }
 
+        let mut output_vrr = BTreeMap::new();
+        for (name, value) in parsed.output.vrr {
+            let mode = parse_vrr_mode(&value, &format!("output.vrr value for `{name}`"))?;
+            output_vrr.insert(name, mode);
+        }
+
         let border = BorderDecorationConfig {
             size: sanitize_non_negative_i32(parsed.decorations.border.size),
             active_start_color: parse_rgba_color(&parsed.decorations.border.active_start_color)
@@ -965,6 +989,8 @@ impl RuntimeConfig {
                 renderer: parse_renderer(&parsed.general.renderer)?,
                 import_environment: parsed.general.import_environment,
                 allow_tearing: parsed.general.allow_tearing,
+                send_content_type: parsed.general.send_content_type,
+                vrr: parse_vrr_mode(&parsed.general.vrr, "general.vrr")?,
             },
             xwayland: XwaylandConfig {
                 enabled: parsed.xwayland.enabled,
@@ -996,6 +1022,7 @@ impl RuntimeConfig {
             gesture_bindings,
             output_scales,
             output_tearing: parsed.output.tearing,
+            output_vrr,
             output_color: output_colors_from_file(parsed.output.color)?,
             color_management: ColorManagementConfig { enabled: parsed.color_management.enabled },
         })
@@ -1012,6 +1039,8 @@ impl RuntimeConfig {
                 renderer: RendererSelection::OpenGl,
                 import_environment: GeneralConfig::default_import_environment(),
                 allow_tearing: true,
+                send_content_type: GeneralConfig::default_send_content_type(),
+                vrr: GeneralConfig::default_vrr(),
             },
             xwayland: XwaylandConfig::default(),
             session_management: SessionManagementConfig::default(),
@@ -1024,6 +1053,7 @@ impl RuntimeConfig {
             gesture_bindings: Vec::new(),
             output_scales: BTreeMap::new(),
             output_tearing: BTreeMap::new(),
+            output_vrr: BTreeMap::new(),
             output_color: BTreeMap::new(),
             color_management: ColorManagementConfig::default(),
         }
@@ -1044,6 +1074,15 @@ impl RuntimeConfig {
             .get(output_name)
             .copied()
             .unwrap_or(self.general.allow_tearing)
+    }
+
+    /// Per-output override when present, otherwise `general.vrr`.
+    /// `output_name` is the connector name, the same key `[output.tearing]` uses.
+    pub fn output_vrr(&self, output_name: &str) -> VrrMode {
+        self.output_vrr
+            .get(output_name)
+            .copied()
+            .unwrap_or(self.general.vrr)
     }
 
     /// Per-connector SDR description. A missing connector uses [`OutputColorConfig::DEFAULT`].
@@ -1160,6 +1199,14 @@ impl GeneralConfig {
 
     pub fn default_allow_tearing() -> bool {
         true
+    }
+
+    pub fn default_send_content_type() -> bool {
+        true
+    }
+
+    pub fn default_vrr() -> VrrMode {
+        VrrMode::On
     }
 }
 
@@ -1282,7 +1329,18 @@ impl Default for GeneralConfigFile {
             renderer: RendererSelection::default().to_string(),
             import_environment: GeneralConfig::default_import_environment(),
             allow_tearing: GeneralConfig::default_allow_tearing(),
+            send_content_type: GeneralConfig::default_send_content_type(),
+            vrr: "on".to_string(),
         }
+    }
+}
+
+fn parse_vrr_mode(raw: &str, key: &str) -> anyhow::Result<VrrMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok(VrrMode::Off),
+        "on" => Ok(VrrMode::On),
+        "auto" => Ok(VrrMode::Auto),
+        _ => bail!("invalid {key} `{raw}`; expected \"on\", \"off\", or \"auto\""),
     }
 }
 
@@ -1616,6 +1674,11 @@ pub fn reload_from_disk(
     let scaling_mode_changed = next.xwayland.scaling_mode != state.config.xwayland.scaling_mode;
     let import_changed = next.general.import_environment != state.config.general.import_environment;
     let session_management_changed = next.session_management != state.config.session_management;
+    // Settings read at render time only: the next frame must commit even without damage.
+    let output_policy_changed = next.general.send_content_type
+        != state.config.general.send_content_type
+        || next.general.vrr != state.config.general.vrr
+        || next.output_vrr != state.config.output_vrr;
     let previous_blur = state.config.effects.blur;
     let changed = state.config != next;
     state.config = next;
@@ -1640,6 +1703,16 @@ pub fn reload_from_disk(
         crate::session::sync_session_manager_global(state, dispatcher);
     }
     apply_output_settings(state, dispatcher);
+    if output_policy_changed {
+        let output_ids: Vec<_> = state
+            .outputs
+            .iter()
+            .map(|(output_id, _)| output_id)
+            .collect();
+        for output_id in output_ids {
+            state.force_output_redraw(output_id);
+        }
+    }
     if changed {
         state.mark_all_workspaces_dirty();
         dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
@@ -3765,6 +3838,148 @@ mod tests {
         assert!(changed);
         assert!(!state.config.output_allows_tearing("DP-1"));
         assert!(output_frame_requested(&dispatcher, output_id));
+    }
+
+    #[test]
+    fn send_content_type_defaults_on_and_parses_off() {
+        let xkb = Xkb::new();
+        assert!(
+            RuntimeConfig::parse_for_test("", &xkb)
+                .unwrap()
+                .general
+                .send_content_type
+        );
+        assert!(
+            !RuntimeConfig::parse_for_test("[general]\nsend_content_type = false\n", &xkb)
+                .unwrap()
+                .general
+                .send_content_type
+        );
+    }
+
+    #[test]
+    fn reload_requests_a_frame_when_send_content_type_changes() {
+        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let path = temp_dir.to_path_buf().join("config.toml");
+        fs::write(&path, "[general]\nsend_content_type = true\n").unwrap();
+
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
+        let mut state = state_for_tests_with_config(config);
+        state.config.path = path.clone();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, "DP-1"));
+        let mut dispatcher = Dispatcher::default();
+
+        fs::write(&path, "[general]\nsend_content_type = false\n").unwrap();
+
+        let changed =
+            reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
+
+        assert!(changed);
+        assert!(!state.config.general.send_content_type);
+        assert!(output_frame_requested(&dispatcher, output_id));
+    }
+
+    #[test]
+    fn vrr_defaults_on_and_a_per_output_value_wins() {
+        let xkb = Xkb::new();
+        let defaults = RuntimeConfig::parse_for_test("", &xkb).unwrap();
+        assert_eq!(defaults.general.vrr, VrrMode::On);
+        assert_eq!(defaults.output_vrr("DP-1"), VrrMode::On);
+
+        let config = RuntimeConfig::parse_for_test(
+            "[general]\nvrr = \"auto\"\n\n[output.vrr]\n\"DP-1\" = \"OFF\"\n",
+            &xkb,
+        )
+        .unwrap();
+        assert_eq!(config.general.vrr, VrrMode::Auto);
+        assert_eq!(config.output_vrr("DP-1"), VrrMode::Off);
+        assert_eq!(config.output_vrr("eDP-1"), VrrMode::Auto);
+        assert_eq!(config.output_vrr("dp-1"), VrrMode::Auto);
+    }
+
+    #[test]
+    fn an_unknown_vrr_value_is_an_error() {
+        let xkb = Xkb::new();
+        let error = RuntimeConfig::parse_for_test("[general]\nvrr = \"maybe\"\n", &xkb)
+            .err()
+            .expect("unknown general.vrr");
+        assert!(format!("{error:#}").contains("invalid general.vrr `maybe`"));
+
+        let error = RuntimeConfig::parse_for_test("[output.vrr]\n\"DP-1\" = \"fast\"\n", &xkb)
+            .err()
+            .expect("unknown output.vrr");
+        assert!(format!("{error:#}").contains("`DP-1`"));
+    }
+
+    #[test]
+    fn reload_requests_a_frame_when_vrr_changes() {
+        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let path = temp_dir.to_path_buf().join("config.toml");
+        fs::write(&path, "[general]\nvrr = \"on\"\n").unwrap();
+
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
+        let mut state = state_for_tests_with_config(config);
+        state.config.path = path.clone();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, "DP-1"));
+        let mut dispatcher = Dispatcher::default();
+
+        fs::write(&path, "[general]\nvrr = \"on\"\n\n[output.vrr]\n\"DP-1\" = \"auto\"\n").unwrap();
+
+        let changed =
+            reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
+
+        assert!(changed);
+        assert_eq!(state.config.output_vrr("DP-1"), VrrMode::Auto);
+        assert!(output_frame_requested(&dispatcher, output_id));
+    }
+
+    #[test]
+    fn reload_requests_a_frame_when_general_vrr_changes_alone() {
+        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let path = temp_dir.to_path_buf().join("config.toml");
+        fs::write(&path, "[general]\nvrr = \"on\"\n").unwrap();
+
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
+        let mut state = state_for_tests_with_config(config);
+        state.config.path = path.clone();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, "DP-1"));
+        let mut dispatcher = Dispatcher::default();
+
+        fs::write(&path, "[general]\nvrr = \"auto\"\n").unwrap();
+
+        let changed =
+            reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
+
+        assert!(changed);
+        assert_eq!(state.config.general.vrr, VrrMode::Auto);
+        assert!(output_frame_requested(&dispatcher, output_id));
+    }
+
+    #[test]
+    fn reload_with_unchanged_vrr_requests_no_frame() {
+        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let path = temp_dir.to_path_buf().join("config.toml");
+        fs::write(&path, "[general]\nvrr = \"auto\"\n").unwrap();
+
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
+        let mut state = state_for_tests_with_config(config);
+        state.config.path = path.clone();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, "DP-1"));
+        let mut dispatcher = Dispatcher::default();
+
+        let changed =
+            reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
+
+        assert!(!changed);
+        assert!(!output_frame_requested(&dispatcher, output_id));
     }
 
     #[test]

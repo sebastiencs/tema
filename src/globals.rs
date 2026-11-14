@@ -22,11 +22,13 @@ use crate::{
         wp_color_manager_v1::WpColorManagerV1Global,
         wp_color_representation_manager_v1::WpColorRepresentationManagerV1Global,
         wp_commit_timing_manager_v1::WpCommitTimingManagerV1Global,
+        wp_content_type_manager_v1::WpContentTypeManagerV1Global,
         wp_cursor_shape_manager_v1::WpCursorShapeManagerV1Global,
         wp_fifo_manager_v1::WpFifoManagerV1Global,
         wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1Global,
         wp_presentation::WpPresentationGlobal,
         wp_security_context_manager_v1::WpSecurityContextManagerV1Global,
+        wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1Global,
         wp_tearing_control_manager_v1::WpTearingControlManagerV1Global,
         wp_viewporter::WpViewporterGlobal,
         xdg_activation_v1::XdgActivationV1Global,
@@ -198,6 +200,8 @@ impl Globals {
             ZxdgImporterV2Global::new,
             ZxdgExporterV1Global::new,
             ZxdgImporterV1Global::new,
+            WpSinglePixelBufferManagerV1Global::new,
+            WpContentTypeManagerV1Global::new,
         ] {
             self.insert(fun());
         }

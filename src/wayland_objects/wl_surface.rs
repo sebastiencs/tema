@@ -24,9 +24,9 @@ use crate::{
         WaylandId, WlBufferId, WlCallbackId, WlOutputId, WlRegionId, WlSubsurfaceId, WlSurfaceId,
         WpAlphaModifierSurfaceV1Id, WpColorManagementSurfaceFeedbackV1Id,
         WpColorManagementSurfaceV1Id, WpColorRepresentationSurfaceV1Id, WpCommitTimerV1Id,
-        WpFifoV1Id, WpFractionalScaleV1Id, WpLinuxDrmSyncobjSurfaceV1Id, WpPresentationFeedbackId,
-        WpTearingControlV1Id, WpViewportId, XdgSurfaceId, XwaylandSurfaceV1Id,
-        ZwlrLayerSurfaceV1Id, ZwpIdleInhibitorV1Id, ZwpInputPopupSurfaceV2Id,
+        WpContentTypeV1Id, WpFifoV1Id, WpFractionalScaleV1Id, WpLinuxDrmSyncobjSurfaceV1Id,
+        WpPresentationFeedbackId, WpTearingControlV1Id, WpViewportId, XdgSurfaceId,
+        XwaylandSurfaceV1Id, ZwlrLayerSurfaceV1Id, ZwpIdleInhibitorV1Id, ZwpInputPopupSurfaceV2Id,
         ZwpKeyboardShortcutsInhibitorV1Id,
     },
     region::{DamageRegion, RectI, RegionValue},
@@ -38,6 +38,7 @@ use crate::{
         pointer_constraint::SurfacePointerConstraint,
         wl_callback::WlCallback,
         wl_region::WlRegion,
+        wp_content_type_v1::ContentType,
         wp_fractional_scale_v1::WpFractionalScaleV1,
         xdg_surface::XdgSurface,
         zwlr_layer_surface_v1::{
@@ -118,6 +119,9 @@ enum PostWlSurface {
     PlaceDialog {
         root: Resolved<WlSurfaceId>,
     },
+    ContentTypeChanged {
+        surface: Resolved<WlSurfaceId>,
+    },
 }
 
 impl PostAction for PostWlSurface {
@@ -166,6 +170,11 @@ impl PostAction for PostWlSurface {
             }
             PostWlSurface::PlaceDialog { root } => {
                 crate::wayland_objects::xdg_dialog_v1::place_on_map(state, dispatcher, root);
+            }
+            PostWlSurface::ContentTypeChanged { surface } => {
+                crate::wayland_objects::wp_content_type_v1::content_type_applied(
+                    state, dispatcher, surface,
+                );
             }
         }
     }
@@ -286,6 +295,9 @@ pub struct WlSurface {
     syncobj_surface_object: Option<Resolved<WpLinuxDrmSyncobjSurfaceV1Id>>,
     fractional_scale_object: Option<Resolved<WpFractionalScaleV1Id>>,
     tearing_control_object: Option<Resolved<WpTearingControlV1Id>>,
+    content_type_object: Option<Resolved<WpContentTypeV1Id>>,
+    /// Content type of the last applied commit.
+    committed_content_type: ContentType,
     fifo_object: Option<Resolved<WpFifoV1Id>>,
     commit_timer_object: Option<Resolved<WpCommitTimerV1Id>>,
     alpha_modifier_object: Option<Resolved<WpAlphaModifierSurfaceV1Id>>,
@@ -406,6 +418,8 @@ struct Pending {
     buffer_scale: i32,
     viewport: SurfaceViewport,
     presentation_hint: PresentationHint,
+    /// `wp_content_type_v1.set_content_type`. Persistent like the tearing hint.
+    content_type: ContentType,
     /// `u32::MAX` is opaque. Kept as the raw protocol value.
     alpha_multiplier: u32,
     /// `None` means this commit does not change the description.
@@ -441,6 +455,7 @@ impl Default for Pending {
             buffer_scale: 1,
             viewport: SurfaceViewport::default(),
             presentation_hint: PresentationHint::Vsync,
+            content_type: ContentType::None,
             alpha_multiplier: u32::MAX,
             color: None,
             representation: RepresentationUpdate::default(),
@@ -759,6 +774,8 @@ impl WlSurface {
             syncobj_surface_object: None,
             fractional_scale_object: None,
             tearing_control_object: None,
+            content_type_object: None,
+            committed_content_type: ContentType::None,
             fifo_object: None,
             commit_timer_object: None,
             alpha_modifier_object: None,
@@ -959,6 +976,10 @@ impl WlSurface {
 
         if self.tearing_control_object.take().is_some() {
             self.pending.presentation_hint = PresentationHint::Vsync;
+        }
+
+        if self.content_type_object.take().is_some() {
+            self.pending.content_type = ContentType::None;
         }
 
         if self.alpha_modifier_object.take().is_some() {
@@ -1673,6 +1694,23 @@ impl WlSurface {
         self.tearing_control_object.is_some()
     }
 
+    /// The caller checked [`Self::has_content_type_object`] first.
+    pub(crate) fn set_content_type_object(&mut self, object: Resolved<WpContentTypeV1Id>) {
+        self.content_type_object = Some(object);
+    }
+
+    /// Destroying the object resets the pending type to `None` (double-buffered).
+    pub(crate) fn clear_content_type_object(&mut self, object: Resolved<WpContentTypeV1Id>) {
+        if self.content_type_object == Some(object) {
+            self.content_type_object = None;
+            self.pending.content_type = ContentType::None;
+        }
+    }
+
+    pub(crate) fn has_content_type_object(&self) -> bool {
+        self.content_type_object.is_some()
+    }
+
     pub(crate) fn set_fifo_object(&mut self, object: Resolved<WpFifoV1Id>) {
         self.fifo_object = Some(object);
     }
@@ -1905,6 +1943,19 @@ impl WlSurface {
 
     pub(crate) fn test_set_committed_presentation_hint(&mut self, hint: PresentationHint) {
         self.on_screen.presentation_hint = hint;
+    }
+
+    pub(crate) fn set_pending_content_type(&mut self, content_type: ContentType) {
+        self.pending.content_type = content_type;
+    }
+
+    pub(crate) fn committed_content_type(&self) -> ContentType {
+        self.committed_content_type
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_committed_content_type(&mut self, content_type: ContentType) {
+        self.committed_content_type = content_type;
     }
 
     fn send_syncobj_surface_error(
@@ -3022,6 +3073,10 @@ impl WlSurface {
         let this = client.resolve(self.id, state).unwrap();
         let set_barrier = update.fifo_set_barrier;
         self.apply_xwayland_serial(client, this, update.xwayland_serial, dispatcher);
+        if update.content_type != self.committed_content_type {
+            self.committed_content_type = update.content_type;
+            dispatcher.dispatch_post_action(PostWlSurface::ContentTypeChanged { surface: this });
+        }
         if let Some(pointer_constraint) = &update.pointer_constraint {
             apply_pointer_constraint_commit(
                 self,
@@ -3232,6 +3287,7 @@ impl WlSurface {
         update.fifo_set_barrier = std::mem::take(&mut self.pending.fifo_set_barrier);
         update.fifo_wait_barrier = std::mem::take(&mut self.pending.fifo_wait_barrier);
         update.commit_target = self.pending.commit_target.take();
+        update.content_type = self.pending.content_type;
         update.implicit_fences = content_update::implicit_fences(&update.payload);
         if update.xwayland_serial.is_some() {
             self.latest_xwayland_serial = update.xwayland_serial;
@@ -3665,7 +3721,7 @@ impl WlSurface {
                 client,
                 dispatcher,
                 wp_linux_drm_syncobj_surface_v1::Error::UnsupportedBuffer as u32,
-                "explicit sync currently only supports dma-buf wl_buffers",
+                "explicit sync supports only dma-buf and single-pixel wl_buffers",
             );
             return false;
         }
@@ -8926,6 +8982,26 @@ mod tests {
     }
 
     #[test]
+    fn merged_cached_update_keeps_the_newest_content_type() {
+        use crate::wayland_objects::wp_content_type_v1::ContentType;
+        let mut surface = WlSurface::new(WlSurfaceId::from(1), ClientId::from_raw(1), 6);
+        let mut first =
+            ContentUpdate::test_new(WlSurface::test_payload(None), Vec::new(), Vec::new());
+        first.content_type = ContentType::Game;
+        surface.merge_cached_update(first);
+        let mut second =
+            ContentUpdate::new(2, 0, WlSurface::test_payload(None), Vec::new(), Vec::new());
+        second.content_type = ContentType::Video;
+        surface.merge_cached_update(second);
+        assert_eq!(surface.cached_update.as_ref().unwrap().content_type, ContentType::Video);
+        let mut third =
+            ContentUpdate::new(3, 0, WlSurface::test_payload(None), Vec::new(), Vec::new());
+        third.content_type = ContentType::None;
+        surface.merge_cached_update(third);
+        assert_eq!(surface.cached_update.as_ref().unwrap().content_type, ContentType::None);
+    }
+
+    #[test]
     fn subsurface_destroy_with_cached_update_does_not_freeze_later_commits() {
         let mut state = state_for_tests();
         let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
@@ -9312,6 +9388,15 @@ mod tests {
             resolved
         }
 
+        fn insert_single_pixel_buffer(&mut self, id: u32, rgba: [u32; 4]) -> Resolved<WlBufferId> {
+            let [r, g, b, a] = rgba;
+            let (resolved, _) = self.client.insert_object(
+                &mut self.state,
+                WlBuffer::new_single_pixel(WlBufferId::from(id), r, g, b, a),
+            );
+            resolved
+        }
+
         fn commit_buffer(&mut self, buffer: Resolved<WlBufferId>) {
             let attached = crate::buffer_content::AttachedBuffer::resolve(&self.state, buffer)
                 .expect("test buffer");
@@ -9390,6 +9475,29 @@ mod tests {
             }
         });
         found
+    }
+
+    /// A DRM render node for syncobj tests. `None` when the machine has none.
+    fn render_node_for_sync_tests() -> Option<crate::drm::DrmFd> {
+        let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir("/dev/dri")
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("renderD"))
+            })
+            .collect();
+        paths.sort();
+        let file = paths.into_iter().find_map(|path| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .ok()
+        })?;
+        Some(crate::drm::DrmFd::from_owned(std::os::fd::OwnedFd::from(file)))
     }
 
     fn done_event_was_sent(dispatcher: &Dispatcher, id: u32) -> bool {
@@ -9532,6 +9640,111 @@ mod tests {
         assert!(life
             .client
             .contains_object(WlBufferId::from(20), &life.state));
+    }
+
+    #[test]
+    fn a_single_pixel_buffer_takes_its_size_from_the_viewport() {
+        let mut life = BufferLifetime::new();
+        let buffer = life.insert_single_pixel_buffer(20, [0, 0, 0, u32::MAX]);
+        life.surface.grab(&mut life.state).pending.viewport =
+            SurfaceViewport { src: None, dst: Some(SizeI { width: 100, height: 50 }) };
+        life.commit_buffer(buffer);
+        let surface = life.surface.grab(&mut life.state);
+        let attached = surface.on_screen.buffer.as_ref().expect("buffer on screen");
+        assert_eq!(attached.content.dimensions(), (1, 1));
+        assert_eq!(surface.on_screen.logical_size, Some(SizeI { width: 100, height: 50 }));
+    }
+
+    #[test]
+    fn a_single_pixel_lock_commit_is_sized_by_the_viewport() {
+        let mut life = BufferLifetime::new();
+        let buffer = life.insert_single_pixel_buffer(20, [0, 0, 0, u32::MAX]);
+        let attached = crate::buffer_content::AttachedBuffer::resolve(&life.state, buffer)
+            .expect("single-pixel buffer");
+        {
+            let mut surface = life.surface.grab(&mut life.state);
+            surface.pending.buffer = Some(Some(attached));
+            surface.pending.viewport =
+                SurfaceViewport { src: None, dst: Some(SizeI { width: 1920, height: 1080 }) };
+        }
+        assert_eq!(
+            life.surface
+                .rref(&life.state)
+                .lock_commit_logical_size(&life.state),
+            Some(SizeI { width: 1920, height: 1080 })
+        );
+    }
+
+    #[test]
+    fn a_replaced_single_pixel_buffer_is_released() {
+        let mut life = BufferLifetime::new();
+        let first = life.insert_single_pixel_buffer(20, [u32::MAX, 0, 0, u32::MAX]);
+        life.commit_buffer(first);
+        let second = life.insert_single_pixel_buffer(21, [0, u32::MAX, 0, u32::MAX]);
+        life.commit_buffer(second);
+        life.release_retired();
+        assert!(buffer_release_was_sent(&life.dispatcher, 20));
+        assert!(!buffer_release_was_sent(&life.dispatcher, 21));
+    }
+
+    #[test]
+    fn a_single_pixel_buffer_accepts_explicit_sync_and_signals_its_release() {
+        use drm::control::Device as _;
+        let Some(drm) = render_node_for_sync_tests() else {
+            eprintln!("skipping single-pixel explicit sync: no DRM render node");
+            return;
+        };
+        let (Ok(acquire_handle), Ok(release_handle)) =
+            (drm.create_syncobj(false), drm.create_syncobj(false))
+        else {
+            eprintln!("skipping single-pixel explicit sync: no syncobj support");
+            return;
+        };
+        if drm
+            .syncobj_timeline_signal(&[acquire_handle], &[2])
+            .is_err()
+        {
+            eprintln!("skipping single-pixel explicit sync: no timeline syncobjs");
+            return;
+        }
+        let acquire = crate::sync::SyncTimeline::new(drm.clone(), acquire_handle);
+        let release = crate::sync::SyncTimeline::new(drm.clone(), release_handle);
+        let release_signaled = |point: u64| {
+            drm.syncobj_timeline_wait(&[release_handle], &[point], 0, false, false, true)
+                .is_ok()
+        };
+
+        let mut life = BufferLifetime::new();
+        let (syncobj, _) = life.client.insert_object(
+            &mut life.state,
+            WpLinuxDrmSyncobjSurfaceV1::new(WpLinuxDrmSyncobjSurfaceV1Id::from(30), life.surface),
+        );
+        life.surface
+            .grab(&mut life.state)
+            .set_syncobj_surface_object(syncobj)
+            .unwrap();
+
+        let sync_points = |point: u64| SurfaceSyncState {
+            acquire: crate::sync::AcquireSync::TimelinePoint { timeline: acquire.clone(), point },
+            release: crate::sync::ReleasePoint::TimelinePoint { timeline: release.clone(), point },
+        };
+        let first = life.insert_single_pixel_buffer(20, [0, 0, 0, u32::MAX]);
+        life.surface.grab(&mut life.state).pending.sync = sync_points(1);
+        life.commit_buffer(first);
+        assert!(!life
+            .dispatcher
+            .test_has_queued_action(|action: &ClientManagerAction| {
+                matches!(action, ClientManagerAction::Close { .. })
+            }));
+        assert!(life.surface.rref(&life.state).on_screen.buffer.is_some());
+        assert!(!release_signaled(1));
+
+        let second = life.insert_single_pixel_buffer(21, [u32::MAX, 0, 0, u32::MAX]);
+        life.surface.grab(&mut life.state).pending.sync = sync_points(2);
+        life.commit_buffer(second);
+        life.release_retired();
+        assert!(release_signaled(1));
+        assert!(!release_signaled(2));
     }
 
     fn insert_request_buffer(client: &mut Client, state: &mut State, id: u32) {

@@ -532,6 +532,35 @@ fn vulkan_draws_a_texture_when_the_frame_also_has_an_effect() {
     assert!(read[3] > 200, "the opaque texture should remain under the overlay");
 }
 
+#[test]
+fn a_single_pixel_buffer_fills_its_destination_in_both_renderers() {
+    let Some(mut pair) = pair() else {
+        eprintln!("skipping single-pixel fill: no matching DRM node");
+        return;
+    };
+    let content = crate::buffer_content::BufferContent::new_single_pixel(0, u32::MAX, 0, u32::MAX);
+    let want = [0_u8, 255, 0, 255];
+    let sample = content.shm_sample().expect("single pixel sample");
+    for renderer in [&mut pair.gl, &mut pair.vulkan] {
+        let texture = renderer
+            .import_shm(ShmImage {
+                bytes: sample.bytes,
+                width: sample.width,
+                height: sample.height,
+                stride: sample.stride,
+                fourcc: sample.fourcc,
+            })
+            .expect("single pixel import");
+        let bytes =
+            paint(&mut **renderer, element(texture, 0, 0, 4, 3, u8::MAX, TextureMask::None), 4, 3);
+        for y in 0..3 {
+            for x in 0..4 {
+                assert_close(pixel(&bytes, 4, x, y), &want, 1);
+            }
+        }
+    }
+}
+
 fn paint_elements(
     renderer: &mut dyn Renderer,
     elements: Vec<FrameElement>,

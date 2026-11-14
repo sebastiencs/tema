@@ -131,6 +131,14 @@ impl MockRenderer {
             .count()
     }
 
+    pub(crate) fn shm_import_count(&self) -> usize {
+        self.calls
+            .borrow()
+            .iter()
+            .filter(|call| **call == Call::ImportShm)
+            .count()
+    }
+
     pub(crate) fn live_targets(&self) -> usize {
         self.live_targets.get()
     }
