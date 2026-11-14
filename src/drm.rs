@@ -581,6 +581,8 @@ pub struct DrmOutput {
     programmed_content_type: Option<u64>,
     /// The driver refused `content type` (EINVAL that a retry without it fixed).
     content_type_rejected: bool,
+    /// When a successful commit last wrote `content type` (rate limit).
+    last_content_type_write: Option<Instant>,
 }
 
 /// HDR KMS state after a successful commit.
@@ -646,6 +648,35 @@ fn content_type_was_rejected(
 ) -> bool {
     let (damage, fence, content_type) = attempt;
     !content_type && einval_with_content_type == Some((damage, fence))
+}
+
+/// Minimum time between two writes of `content type` on one output. Each write is a
+/// modeset-capable commit.
+const CONTENT_TYPE_WRITE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// When a pending `content type` write may happen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContentTypeWrite {
+    /// Nothing to write.
+    Idle,
+    /// Write on this frame's commit.
+    Now,
+    /// Rate-limited: write at this time.
+    At(Instant),
+}
+
+fn content_type_write_plan(
+    update: Option<u64>,
+    last_write: Option<Instant>,
+    now: Instant,
+) -> ContentTypeWrite {
+    if update.is_none() {
+        return ContentTypeWrite::Idle;
+    }
+    match last_write.map(|at| at + CONTENT_TYPE_WRITE_INTERVAL) {
+        Some(ready) if ready > now => ContentTypeWrite::At(ready),
+        _ => ContentTypeWrite::Now,
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1736,9 +1767,15 @@ impl DrmOutput {
         content_type_property_update(self.programmed_content_type, self.desired_content_type)
     }
 
-    /// Value the next non-async commit writes to `content type`, if any.
-    fn content_type_update(&self) -> Option<u64> {
-        self.pending_content_type()
+    fn content_type_write(&self, now: Instant) -> ContentTypeWrite {
+        content_type_write_plan(self.pending_content_type(), self.last_content_type_write, now)
+    }
+
+    /// Value a commit made `now` writes to `content type`, if any.
+    fn content_type_update(&self, now: Instant) -> Option<u64> {
+        (self.content_type_write(now) == ContentTypeWrite::Now)
+            .then(|| self.pending_content_type())
+            .flatten()
     }
 
     /// Physical framebuffer, at the origin. Layout rects are `State::output_bounds`.
@@ -2481,10 +2518,10 @@ impl Drm {
         }
     }
 
-    /// A commit now would write `content type`.
-    fn output_content_type_due(&self, drm_crtc_id: u32) -> bool {
+    /// When the pending `content type` write of this output may happen.
+    fn output_content_type_write(&self, drm_crtc_id: u32, now: Instant) -> ContentTypeWrite {
         self.output(drm_crtc_id)
-            .is_some_and(|output| output.content_type_update().is_some())
+            .map_or(ContentTypeWrite::Idle, |output| output.content_type_write(now))
     }
 
     fn note_content_type_rejected(&mut self, drm_crtc_id: u32) {
@@ -2589,9 +2626,10 @@ impl Drm {
         self.append_hdr_metadata(drm_crtc_id, changes, &mut pending)?;
         if include_content_type {
             if let Some(output) = self.output(drm_crtc_id) {
-                if let (Some(value), Some(property)) =
-                    (output.content_type_update(), output.in_use.connector.content_type_prop)
-                {
+                if let (Some(value), Some(property)) = (
+                    output.content_type_update(Instant::now()),
+                    output.in_use.connector.content_type_prop,
+                ) {
                     changes.add_property(
                         output.in_use.connector.handler,
                         property,
@@ -2738,6 +2776,7 @@ impl Drm {
             };
             if let Some(value) = blobs.content_type_applied {
                 output.programmed_content_type = Some(value);
+                output.last_content_type_write = Some(Instant::now());
             }
             (old_gamma_blob, old_ctm_blob, old_hdr_blob)
         };
@@ -3500,7 +3539,7 @@ impl Drm {
             gamma_dirty: output.color_state.gamma_dirty,
             ctm_dirty: output.color_state.ctm_dirty,
             hdr_dirty: hdr_property_update(output.programmed_hdr, output.desired_hdr).is_some(),
-            content_type_dirty: output.content_type_update().is_some(),
+            content_type_dirty: output.content_type_update(Instant::now()).is_some(),
             committed_vrr_enabled: output.committed_vrr_enabled,
             vrr_enabled: output.in_use.crtc.vrr_enabled,
         })
@@ -3762,7 +3801,7 @@ impl Drm {
         }
         let writes_content_type = self
             .output(drm_crtc_id)
-            .is_some_and(|output| output.content_type_update().is_some());
+            .is_some_and(|output| output.content_type_update(Instant::now()).is_some());
         // Plane options of the last attempt that failed with EINVAL while writing it.
         let mut content_type_einval: Option<(bool, bool)> = None;
         let mut last_error = None;
@@ -4806,6 +4845,7 @@ impl Drm {
             desired_content_type: DRM_CONTENT_TYPE_NO_DATA,
             programmed_content_type: None,
             content_type_rejected: false,
+            last_content_type_write: None,
         })
     }
 
@@ -5908,6 +5948,32 @@ pub fn request_output(state: &State, output_id: OutputId, dispatcher: &mut Dispa
     request_output_frame(state, output_id, RequestFrameReason::Damage, dispatcher);
 }
 
+/// `ContentTypeTimer` wakeup: outputs whose rate-limited `content type` write is due
+/// redraw in full and get a frame. Returns the earliest write still deferred.
+pub(crate) fn flush_deferred_content_types(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    now: Instant,
+) -> Option<Instant> {
+    let mut due = Vec::new();
+    let mut next: Option<Instant> = None;
+    for (output_id, output) in state.outputs.iter() {
+        let Some(drm) = state.drm.try_get(output.backend.drm_id) else {
+            continue;
+        };
+        match drm.output_content_type_write(output.drm_crtc_id, now) {
+            ContentTypeWrite::Idle => {}
+            ContentTypeWrite::Now => due.push(output_id),
+            ContentTypeWrite::At(at) => next = Some(next.map_or(at, |next| next.min(at))),
+        }
+    }
+    for output_id in due {
+        state.force_output_redraw(output_id);
+        request_output(state, output_id, dispatcher);
+    }
+    next
+}
+
 pub fn request_active_output(state: &State, dispatcher: &mut Dispatcher) {
     let Some(output_id) = state.active_output_id() else {
         log::warn!("request_active_output: no active logical output");
@@ -6650,9 +6716,17 @@ impl DrmOutputModel {
             {
                 let drm = state.drm.get_mut(self.drm_id);
                 drm.set_output_content_type(drm_crtc_id, content_type.drm_value());
-                if drm.output_content_type_due(drm_crtc_id) {
+                // `content_type_update(now)` is evaluated again at append, at the modeset flag
+                // and at the async gate, each with its own `Instant::now()`. Time only moves
+                // forward, so a value can only go from `At` to `Now` between them: the worst
+                // case is one frame that writes without a forced full redraw, or one deferred
+                // to the timer. Both are harmless.
+                match drm.output_content_type_write(drm_crtc_id, Instant::now()) {
+                    ContentTypeWrite::Idle => {}
                     // Before planning, so a frame with no damage still commits the write.
-                    drm.force_full_redraw(drm_crtc_id);
+                    ContentTypeWrite::Now => drm.force_full_redraw(drm_crtc_id),
+                    ContentTypeWrite::At(at) => dispatcher
+                        .dispatch(crate::content_type_timer::ContentTypeTimerAction::Arm { at }),
                 }
             }
             let scene = state.build_scene_model();
@@ -12681,7 +12755,7 @@ mod presentation_timing_tests {
             async_page_flip_flags, build_named_cursor_plane_request,
             build_surface_cursor_plane_request, collect_submission_metadata,
             commit_cursor_slot_results, content_type_property_update, content_type_was_rejected,
-            cursor_allocation_result_accepted, cursor_buffer_allocations,
+            content_type_write_plan, cursor_allocation_result_accepted, cursor_buffer_allocations,
             cursor_buffer_modifier_accepted, cursor_buffer_row, cursor_dmabuf_retained,
             cursor_fences_for_attempts, cursor_in_fence_value, cursor_plane_commit_dimensions,
             cursor_plane_presentation, cursor_plane_recipe, cursor_plane_supports_requested_cursor,
@@ -12696,12 +12770,12 @@ mod presentation_timing_tests {
             request_outputs_for_rects, retired_mode_blob, rgba_to_drm_argb8888,
             scene_item_requires_compositor_compositing, select_cursor_upload_slot,
             submitted_frame_feedbacks_for_discard, surface_allows_direct_scanout, AsyncFencePlan,
-            AsyncFlipBlock, AsyncFlipGate, AsyncFlipStep, CommittedCursor, CursorBufferAllocation,
-            CursorPlaneContentKey, CursorSurfaceContentKey, Modifier, OutputSubmission,
-            PendingModesetScope, ProgrammedHdr, RecordedCursor, RenderSyncMode, SceneItem,
-            SceneItemContentKey, SceneItemKey, SceneItemMask, SceneItemState,
-            SubmissionPresentationFeedback, SubmittedFrame, ARGB8888, CURSOR_CLEAR,
-            DRM_CONTENT_TYPE_NO_DATA,
+            AsyncFlipBlock, AsyncFlipGate, AsyncFlipStep, CommittedCursor, ContentTypeWrite,
+            CursorBufferAllocation, CursorPlaneContentKey, CursorSurfaceContentKey, Duration,
+            Instant, Modifier, OutputSubmission, PendingModesetScope, ProgrammedHdr,
+            RecordedCursor, RenderSyncMode, SceneItem, SceneItemContentKey, SceneItemKey,
+            SceneItemMask, SceneItemState, SubmissionPresentationFeedback, SubmittedFrame,
+            ARGB8888, CONTENT_TYPE_WRITE_INTERVAL, CURSOR_CLEAR, DRM_CONTENT_TYPE_NO_DATA,
         },
         crate::{
             clients::{ClientId, Resolved},
@@ -13156,6 +13230,27 @@ mod presentation_timing_tests {
             committed_vrr_enabled: Some(false),
             vrr_enabled: false,
         }
+    }
+
+    #[test]
+    fn content_type_writes_are_rate_limited() {
+        let now = Instant::now();
+        let interval = CONTENT_TYPE_WRITE_INTERVAL;
+        assert_eq!(content_type_write_plan(None, None, now), ContentTypeWrite::Idle);
+        assert_eq!(content_type_write_plan(Some(4), None, now), ContentTypeWrite::Now);
+        assert_eq!(
+            content_type_write_plan(Some(4), Some(now), now),
+            ContentTypeWrite::At(now + interval)
+        );
+        assert_eq!(
+            content_type_write_plan(Some(4), Some(now), now + Duration::from_millis(999)),
+            ContentTypeWrite::At(now + interval)
+        );
+        assert_eq!(
+            content_type_write_plan(Some(4), Some(now), now + interval),
+            ContentTypeWrite::Now
+        );
+        assert_eq!(content_type_write_plan(None, Some(now), now), ContentTypeWrite::Idle);
     }
 
     #[test]
