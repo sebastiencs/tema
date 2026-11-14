@@ -48,6 +48,10 @@ fn one() -> u32 {
     1
 }
 
+fn default_content_type() -> String {
+    "none".to_string()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Topic {
@@ -117,6 +121,10 @@ pub struct Window {
     /// Absent on older clients. `None` unless the window's client is sandboxed.
     #[serde(default)]
     pub sandbox: Option<WindowSandbox>,
+    /// `wp_content_type_v1` of the window's surface: "none", "photo", "video" or "game".
+    /// Absent on older clients.
+    #[serde(default = "default_content_type")]
+    pub content_type: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -369,6 +377,7 @@ mod tests {
             icon: None,
             modal: false,
             sandbox: None,
+            content_type: "none".to_string(),
         }
     }
 
@@ -445,7 +454,7 @@ mod tests {
         );
         assert_json(
             &Reply::Ok(Response::FocusedWindow(Some(window()))),
-            r#"{"ok":{"focused_window":{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":"ws-1-2","output":"DP-1","floating":false,"fullscreen":false,"tag":null,"description":null,"icon":null,"modal":false,"sandbox":null}}}"#,
+            r#"{"ok":{"focused_window":{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":"ws-1-2","output":"DP-1","floating":false,"fullscreen":false,"tag":null,"description":null,"icon":null,"modal":false,"sandbox":null,"content_type":"none"}}}"#,
         );
         assert_json(&Reply::Ok(Response::FocusedWindow(None)), r#"{"ok":{"focused_window":null}}"#);
         assert_json(&Reply::Ok(Response::Subscribed), r#"{"ok":"subscribed"}"#);
@@ -467,7 +476,7 @@ mod tests {
 
         assert_json(
             &Event::FocusedWindow { window: Some(window()) },
-            r#"{"event":"focused_window","window":{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":"ws-1-2","output":"DP-1","floating":false,"fullscreen":false,"tag":null,"description":null,"icon":null,"modal":false,"sandbox":null}}"#,
+            r#"{"event":"focused_window","window":{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":"ws-1-2","output":"DP-1","floating":false,"fullscreen":false,"tag":null,"description":null,"icon":null,"modal":false,"sandbox":null,"content_type":"none"}}"#,
         );
         assert_json(
             &Event::FocusedWindow { window: None },
@@ -495,10 +504,11 @@ mod tests {
         nulls.output = None;
         assert_json(
             &nulls,
-            r#"{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":null,"output":null,"floating":false,"fullscreen":false,"tag":null,"description":null,"icon":null,"modal":false,"sandbox":null}"#,
+            r#"{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":null,"output":null,"floating":false,"fullscreen":false,"tag":null,"description":null,"icon":null,"modal":false,"sandbox":null,"content_type":"none"}"#,
         );
         let older = r#"{"id":12,"title":"nvim — ~/src","app_id":"Alacritty","workspace":null,"output":null,"floating":false,"fullscreen":false}"#;
         assert_eq!(serde_json::from_str::<Window>(older).unwrap().sandbox, None);
+        assert_eq!(serde_json::from_str::<Window>(older).unwrap().content_type, "none");
         let mut disabled = output();
         disabled.active_workspace = None;
         assert_json(

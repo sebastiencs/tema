@@ -134,6 +134,9 @@ pub(crate) fn content_type_applied(
     dispatcher: &mut crate::runner::Dispatcher,
     surface: Resolved<WlSurfaceId>,
 ) {
+    if state.window_for_root(surface).is_some() {
+        crate::ipc::mark_dirty(state, dispatcher);
+    }
     let outputs: Vec<_> = state
         .outputs
         .iter()
@@ -368,5 +371,25 @@ mod tests {
             RuntimeConfig::parse_for_test("[output.vrr]\n\"DP-1\" = \"off\"\n", &state.xkb)
                 .unwrap();
         assert!(!state.output_vrr_allowed(output));
+    }
+
+    #[test]
+    fn a_change_on_a_window_root_marks_ipc_dirty() {
+        let mut state = state_for_tests();
+        let (mut client, _) = test_client_and_dispatcher(1);
+        insert_output(&mut state);
+        let root = insert_root(&mut state, &mut client, 41);
+        state.register_root_surface(root);
+        crate::test_support::insert_window(&mut state, root);
+        assert!(state.window_for_root(root).is_some());
+        let bare = insert_root(&mut state, &mut client, 42);
+
+        state.ipc_enabled = true;
+        state.ipc_dirty = false;
+        let mut dispatcher = Dispatcher::default();
+        content_type_applied(&mut state, &mut dispatcher, bare);
+        assert!(!state.ipc_dirty);
+        content_type_applied(&mut state, &mut dispatcher, root);
+        assert!(state.ipc_dirty);
     }
 }
