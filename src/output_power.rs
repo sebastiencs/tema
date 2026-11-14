@@ -33,6 +33,7 @@ pub(crate) fn set_output_power(
         output_id,
         powered: on,
     });
+    crate::ipc::mark_dirty(state, dispatcher);
     if !on {
         crate::wayland_objects::ext_session_lock_v1::on_output_powered_off(
             state, output_id, dispatcher,
@@ -83,6 +84,20 @@ pub(crate) fn power_step(
         PowerStep::TurnOn
     } else {
         PowerStep::TurnOff
+    }
+}
+
+/// IPC selector. `None` is every enabled output; a name must match `Output::name`.
+pub(crate) fn outputs_by_name(state: &State, name: Option<&str>) -> Result<Vec<OutputId>, String> {
+    let output_ids = state
+        .outputs
+        .iter()
+        .filter(|(_, output)| output.enabled && name.is_none_or(|name| output.name == name))
+        .map(|(output_id, _)| output_id)
+        .collect::<Vec<_>>();
+    match name {
+        Some(name) if output_ids.is_empty() => Err(format!("no output named `{name}`")),
+        _ => Ok(output_ids),
     }
 }
 
@@ -164,6 +179,21 @@ mod tests {
         assert!(!dispatcher.test_has_queued_action(|action: &DrmAction| {
             matches!(action, DrmAction::SyncPower)
         }));
+    }
+
+    #[test]
+    fn outputs_by_name_matches_names_and_rejects_unknown_ones() {
+        let mut state = state_for_tests();
+        let first = state.insert_output(test_output_drm1(0, 0, 800, 600));
+        let second = state.insert_output(test_output_drm1_crtc(2, 800, 0, 800, 600));
+        let name = state.outputs.get(first).name.clone();
+        assert_eq!(outputs_by_name(&state, Some(&name)), Ok(vec![first]));
+        let all = outputs_by_name(&state, None).unwrap();
+        assert!(all.contains(&first) && all.contains(&second));
+        assert_eq!(
+            outputs_by_name(&state, Some("DP-9")),
+            Err("no output named `DP-9`".to_string())
+        );
     }
 
     #[test]

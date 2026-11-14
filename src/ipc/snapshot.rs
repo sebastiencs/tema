@@ -163,6 +163,7 @@ fn outputs(state: &State) -> Vec<proto::Output> {
             refresh_mhz: output.current_mode.refresh_millihz,
             scale: output.scale.as_f64(),
             active_workspace: active_workspace(state, id),
+            powered: output.powered,
         })
         .collect();
     rows.sort_by(|left, right| left.name.cmp(&right.name));

@@ -410,6 +410,20 @@ One useful simplified model is:
 
 And underneath the plane sits a framebuffer object pointing at image memory.
 
+## 5.5 Output power
+
+`Output::powered` is the wanted DPMS state; `enabled` is whether the output is part of the layout. An off output keeps its mode, layout, workspaces and `wl_output`. Only `output_power::set_output_power` writes `powered`. It sends `DrmAction::SyncPower` to the output's DRM model, `OutputPowerChanged` to every client (each `zwlr_output_power_v1` of that output gets `mode`) and marks the IPC snapshot dirty.
+
+`SyncPower` asks `output_power::power_step` what to do from the session state, `powered`, `DrmOutput::crtc_powered` and whether a flip is in flight. Off disarms the output scheduler and commits `ACTIVE=0` alone, blocking and without an event, once no flip is in flight (`handle_flip_complete` and `handle_flip_watchdog` retry). Wanted on with the CRTC still on sends the idempotent `Restored`, which repairs an off-then-on during a flip. On reuses the VT restore: `arm_crtc_restore` tests a full modeset and leaves it for the next frame, then `Restored` paints one full frame. `render_frame` and `maybe_resume_after_restore` refuse an off output. While the session is paused nothing is committed; the resume restore turns every output on.
+
+`output_power::wake_on_input` is the one wake function. It is called at press sites only: libinput motion, scroll, gestures, key and button presses, touch-down, tablet and pad events; virtual pointer motion, button presses and scroll frames; virtual keyboard presses. Releases never wake, so the release of the binding key does not undo `power-off-outputs`. `seat::record_real_input` stays idle-only. The waking event is still delivered. After a failed power on, input is ignored for one second (`State::output_power_retry_after`).
+
+Clients on an off output behave as during a VT switch: frame callbacks and presentation feedback wait for the first frame after power on, captures stay pending, commit-timing targets are used as is. A fifo barrier falls back after 1 s. A session lock does not wait for an off output: it leaves the `locked` barrier but stays covered.
+
+Controls: `zwlr_output_power_manager_v1` v1, hidden from sandboxed clients, not exclusive; `failed` on output removal or for a disabled output; `invalid_mode` for a mode other than 0/1. Bindings `power-off-outputs` and `power-on-outputs`; IPC `set_output_power` and `temactl output-power on|off [NAME]`.
+
+Manual check: `wlopm` prints every output `on`; `wlopm --off '*'` darkens them and a mouse move lights them with the desktop intact. `temactl output-power off DP-1` darkens that output only and a key press turns it on. Turn outputs off, switch VT and back: every output is on.
+
 ## 8. Scanout, Page Flip, and Direct Scanout
 
 ### Scanout

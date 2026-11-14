@@ -22,6 +22,7 @@ Usage: temactl <command>
 Commands:
   version
   outputs [-j]
+  output-power on|off [NAME]
   workspaces [-j]
   focused-window [-j]
   window-icon ID [--size N] [--scale S] [-o FILE] [-j]
@@ -35,6 +36,7 @@ to all of them.
 
 -j prints the ok value as one line of compact JSON.
 waybar window prints one Waybar custom JSON object per change.
+output-power without NAME turns every output on or off. Input turns them on.
 ";
 
 const EX_REPLY: u8 = 1;
@@ -46,6 +48,7 @@ enum Command {
     Help,
     Version,
     Outputs { json: bool },
+    OutputPower { on: bool, output: Option<String> },
     Workspaces { json: bool },
     FocusedWindow { json: bool },
     WindowIcon(WindowIconCommand),
@@ -121,6 +124,14 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Command, ()
         ["version"] => Ok(Command::Version),
         ["outputs"] => Ok(Command::Outputs { json: false }),
         ["outputs", "-j"] => Ok(Command::Outputs { json: true }),
+        ["output-power", "on"] => Ok(Command::OutputPower { on: true, output: None }),
+        ["output-power", "off"] => Ok(Command::OutputPower { on: false, output: None }),
+        ["output-power", "on", name] => {
+            Ok(Command::OutputPower { on: true, output: Some(name.to_string()) })
+        }
+        ["output-power", "off", name] => {
+            Ok(Command::OutputPower { on: false, output: Some(name.to_string()) })
+        }
         ["workspaces"] => Ok(Command::Workspaces { json: false }),
         ["workspaces", "-j"] => Ok(Command::Workspaces { json: true }),
         ["focused-window"] => Ok(Command::FocusedWindow { json: false }),
@@ -195,6 +206,10 @@ fn execute(command: Command) -> Result<(), Failure> {
                 proto::Response::Outputs(outputs) => Some(format_outputs(outputs)),
                 _ => None,
             })
+        }
+        Command::OutputPower { on, output } => {
+            ok_response(request(&proto::Request::SetOutputPower { output, on })?)?;
+            Ok(())
         }
         Command::Workspaces { json } => {
             show(request(&proto::Request::Workspaces)?, json, |response| match response {
@@ -290,10 +305,11 @@ fn format_outputs(outputs: &[proto::Output]) -> String {
 
 fn format_output(output: &proto::Output) -> String {
     let mut text = format!(
-        "Output {}{}{}\n",
+        "Output {}{}{}{}\n",
         output.name,
         quoted_identity(&output.make, &output.model),
-        if output.enabled { "" } else { " (disabled)" }
+        if output.enabled { "" } else { " (disabled)" },
+        if output.powered { "" } else { " (powered off)" }
     );
     if !output.description.is_empty() {
         text.push_str(&format!("  Description: {}\n", output.description));
@@ -968,7 +984,19 @@ mod tests {
             refresh_mhz: 239_960,
             scale: 1.25,
             active_workspace: Some("ws-1-2".to_string()),
+            powered: true,
         }
+    }
+
+    #[test]
+    fn a_powered_off_output_is_marked() {
+        let mut output = output(true);
+        output.powered = false;
+        assert!(format_output(&output)
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with(" (powered off)"));
     }
 
     #[test]
@@ -991,6 +1019,16 @@ mod tests {
 
         assert!(parse_args(std::iter::empty()).is_err());
         assert!(parse_args(["-j", "outputs"]).is_err());
+        assert_eq!(
+            parse_args(["output-power", "on"]).unwrap(),
+            Command::OutputPower { on: true, output: None }
+        );
+        assert_eq!(
+            parse_args(["output-power", "off", "DP-1"]).unwrap(),
+            Command::OutputPower { on: false, output: Some("DP-1".into()) }
+        );
+        assert!(parse_args(["output-power"]).is_err());
+        assert!(parse_args(["output-power", "dim"]).is_err());
         assert!(parse_args(["outputs", "-j", "-j"]).is_err());
         assert!(parse_args(["version", "-j"]).is_err());
         assert!(parse_args(["subscribe", "focused-window"]).is_err());
