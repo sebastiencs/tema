@@ -62,6 +62,7 @@ pub mod wp_fractional_scale_v1;
 pub mod wp_linux_drm_syncobj_manager_v1;
 pub mod wp_linux_drm_syncobj_surface_v1;
 pub mod wp_linux_drm_syncobj_timeline_v1;
+pub mod wp_pointer_warp_v1;
 pub mod wp_presentation;
 pub mod wp_presentation_feedback;
 pub mod wp_security_context_manager_v1;
@@ -226,7 +227,6 @@ fake_obj! {
     { zwp_tablet_v2, ZwpTabletV2 },
     { zwp_tablet_tool_v2, ZwpTabletToolV2 },
     { zwp_tablet_seat_v2, ZwpTabletSeatV2 },
-    { wp_pointer_warp_v1, WpPointerWarpV1 },
     { zxdg_exporter_v1, ZxdgExporterV1 },
     { zxdg_importer_v1, ZxdgImporterV1 },
     { zxdg_exported_v1, ZxdgExportedV1 },
