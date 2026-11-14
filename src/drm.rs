@@ -553,6 +553,8 @@ pub struct DrmOutput {
     allow_fb_damage_clips: bool,
     /// Mode this compositor intends to program. Independent of the kernel MODE_ID blob.
     configured_mode: OutputMode,
+    /// DRM mode this output programs (startup: the connector's preferred mode).
+    drm_mode: control::Mode,
     /// Plane state the next composited commit still has to apply. Startup records
     /// geometry here after a TEST_ONLY check; the first rendered frame commits it.
     pending_modeset: Option<PendingModeset>,
@@ -3071,7 +3073,7 @@ impl Drm {
     fn test_crtc_restore(&mut self, drm_crtc_id: u32) -> Result<u64, OutputRestoreError> {
         let mode = self
             .output(drm_crtc_id)
-            .and_then(|output| output.in_use.connector.preferred_mode)
+            .map(|output| output.drm_mode)
             .ok_or_else(|| OutputRestoreError::Refresh("connector has no retained mode".into()))?;
         OutputMode::from_drm_mode(&mode)
             .ok_or_else(|| OutputRestoreError::Refresh("retained mode is not usable".into()))?;
@@ -3088,7 +3090,12 @@ impl Drm {
                 let _ = self.fd.destroy_property_blob(mode_blob_id);
                 return Err(OutputRestoreError::Refresh("missing DRM output".into()));
             };
-            Self::restore_modeset_request(output, mode_blob_id)
+            Self::modeset_request(
+                output,
+                mode_blob_id,
+                output.render_buffer().drm_fb.id(),
+                output.drm_mode.size(),
+            )
         };
         if let Err(error) = self.fd.atomic_commit(
             control::AtomicCommitFlags::ALLOW_MODESET | control::AtomicCommitFlags::TEST_ONLY,
@@ -3111,7 +3118,7 @@ impl Drm {
     > {
         let configured_mode = self
             .output(drm_crtc_id)
-            .and_then(|output| output.in_use.connector.preferred_mode)
+            .map(|output| output.drm_mode)
             .as_ref()
             .and_then(OutputMode::from_drm_mode);
         let Some(configured_mode) = configured_mode else {
@@ -3123,12 +3130,7 @@ impl Drm {
                 let _ = self.fd.destroy_property_blob(mode_blob_id);
                 return Err(OutputRestoreError::Modeset("missing DRM output".into()));
             };
-            let (width, height) = output
-                .in_use
-                .connector
-                .preferred_mode
-                .map(|mode| mode.size())
-                .unwrap_or((0, 0));
+            let (width, height) = output.drm_mode.size();
             let previous_blob = output
                 .pending_modeset
                 .and_then(|pending| pending.crtc)
@@ -3166,7 +3168,7 @@ impl Drm {
             let (plane, _) = output.in_use.primary_plane();
             (
                 output.in_use.connector.handler,
-                output.in_use.connector.preferred_mode,
+                Some(output.drm_mode),
                 output.in_use.crtc.handle,
                 plane.handle,
             )
@@ -3284,19 +3286,14 @@ impl Drm {
         Ok(named)
     }
 
-    fn restore_modeset_request(
+    fn modeset_request(
         output: &DrmOutput,
         mode_blob_id: u64,
+        fb: control::framebuffer::Handle,
+        (width, height): (u16, u16),
     ) -> control::atomic::AtomicModeReq {
         let mut changes = control::atomic::AtomicModeReq::new();
         let (plane, _) = output.in_use.primary_plane();
-        let fb = output.render_buffer().drm_fb.id();
-        let (width, height) = output
-            .in_use
-            .connector
-            .preferred_mode
-            .map(|mode| mode.size())
-            .unwrap_or((0, 0));
         if let Some(active_prop) = output.in_use.crtc.active_prop {
             changes.add_property(
                 output.in_use.crtc.handle,
@@ -4856,6 +4853,7 @@ impl Drm {
         let Some(mode) = in_use.connector.preferred_mode.as_ref() else {
             return Err("connector has no mode".into());
         };
+        let drm_mode = *mode;
         let Some(configured_mode) = OutputMode::from_drm_mode(mode) else {
             return Err(format!(
                 "connector {} mode is not usable",
@@ -4926,6 +4924,7 @@ impl Drm {
                 renderer,
                 gbm,
                 &in_use,
+                mode,
                 attempt_fourcc,
                 hdisplay,
                 vdisplay,
@@ -4970,6 +4969,7 @@ impl Drm {
             allow_in_fence_fd: true,
             allow_fb_damage_clips: true,
             configured_mode,
+            drm_mode,
             pending_modeset: Some(PendingModeset { geometry, crtc: None }),
             committed_primary_geometry: None,
             committed_cursor: None,
@@ -4995,6 +4995,7 @@ impl Drm {
         renderer: &mut dyn Renderer,
         gbm: &GbmDevice,
         in_use: &ConnectorInUse,
+        mode: &control::Mode,
         fourcc: DrmFourcc,
         hdisplay: u16,
         vdisplay: u16,
@@ -5002,9 +5003,9 @@ impl Drm {
     ) -> Result<ProgrammedScanout, String> {
         let (primary_plane, _) = in_use.primary_plane();
         let buffers: [_; 2] = [
-            Self::make_render_buffer(drm, renderer, gbm, in_use, fourcc, false)
+            Self::make_render_buffer(drm, renderer, gbm, in_use, mode, fourcc, false)
                 .map_err(|error| format!("render buffer #0: {error}"))?,
-            Self::make_render_buffer(drm, renderer, gbm, in_use, fourcc, false)
+            Self::make_render_buffer(drm, renderer, gbm, in_use, mode, fourcc, false)
                 .map_err(|error| format!("render buffer #1: {error}"))?,
         ];
         let mut changes = control::atomic::AtomicModeReq::new();
@@ -5075,13 +5076,11 @@ impl Drm {
         renderer: &mut dyn Renderer,
         gbm: &GbmDevice,
         in_use: &ConnectorInUse,
+        mode: &control::Mode,
         fourcc: DrmFourcc,
         is_cursor: bool,
     ) -> std::io::Result<RenderBuffer> {
         let (_, plane_modifiers) = in_use.primary_plane();
-        let Some(mode) = in_use.connector.preferred_mode.as_ref() else {
-            return Err(std::io::Error::other("connector has no mode"));
-        };
 
         let modifiers: Vec<_> = {
             let Some(format) = renderer
