@@ -500,6 +500,9 @@ pub struct Drm {
     device: udev::Device,
     resources: DrmResources,
     pub outputs: BTreeMap<u32, DrmOutput>,
+    /// 1x1 textures of single-pixel buffers. Declared before `renderer` so the
+    /// textures drop first, while `Drm::drop` keeps the context current.
+    single_pixel_textures: crate::render::single_pixel::SinglePixelTextures,
     renderer: Box<dyn Renderer>,
     gbm: GbmDevice,
     driver: Driver,
@@ -2711,6 +2714,7 @@ impl Drm {
             device,
             resources,
             outputs,
+            single_pixel_textures: Default::default(),
             renderer,
             gbm,
             driver,
@@ -7879,6 +7883,18 @@ fn import_client_texture(
     if buffer.import_rejected() {
         log::warn!("skipping dma-buf wl_buffer rejected at creation");
         return None;
+    }
+    if let Some(bgra) = buffer.single_pixel_bgra() {
+        return match drm
+            .single_pixel_textures
+            .get_or_upload(drm.renderer.as_mut(), bgra)
+        {
+            Ok(texture) => Some(texture),
+            Err(error) => {
+                log::warn!("failed to upload single-pixel wl_buffer: {error}");
+                None
+            }
+        };
     }
     if let Some(dmabuf) = buffer.dmabuf() {
         return match drm.renderer.import_dmabuf(dmabuf) {

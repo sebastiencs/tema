@@ -361,6 +361,14 @@ impl BufferContent {
         }
     }
 
+    /// The `ARGB8888` bytes of a single-pixel buffer, `None` for other kinds.
+    pub(crate) fn single_pixel_bgra(&self) -> Option<[u8; 4]> {
+        match self.backing {
+            BufferBacking::SinglePixel { bgra } => Some(bgra),
+            BufferBacking::Shm { .. } | BufferBacking::Dmabuf { .. } => None,
+        }
+    }
+
     /// Accept an SHM `XRGB8888` or `ARGB8888` destination for one capture.
     ///
     /// The buffer size must match the capture, the stride must hold each row, and the mapped
