@@ -101,9 +101,7 @@ impl Object for ZxdgExporterV1 {
             }
             Export { id, surface } => {
                 let surface = client.resolve_or_disconnect(surface, state, dispatcher)?;
-                if xdg_foreign::exports_of(state, client.client_id())
-                    >= xdg_foreign::MAX_EXPORTS_PER_CLIENT
-                {
+                if xdg_foreign::exports_held(state, client) >= xdg_foreign::MAX_EXPORTS_PER_CLIENT {
                     client.protocol_violation_disconnect(
                         dispatcher,
                         self.id.into(),
@@ -164,9 +162,7 @@ impl Object for ZxdgImporterV1 {
                 client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
             }
             Import { id, handle } => {
-                if xdg_foreign::imports_of(state, client.client_id())
-                    >= xdg_foreign::MAX_IMPORTS_PER_CLIENT
-                {
+                if xdg_foreign::imports_held(state, client) >= xdg_foreign::MAX_IMPORTS_PER_CLIENT {
                     client.protocol_violation_disconnect(
                         dispatcher,
                         self.id.into(),
@@ -391,6 +387,7 @@ mod tests {
         );
         let _ = f.export_req(exp_v1, 6, 40, 60);
         assert!(f.closed(APP));
+        assert_protocol_error(&f.dispatcher, 6, 0);
     }
 
     #[test]
@@ -433,6 +430,7 @@ mod tests {
         );
         let _ = f.set_parent_of_req(Ver::V1, 50, 60);
         assert!(f.closed(PORTAL));
+        assert_protocol_error(&f.dispatcher, 50, 0);
     }
 
     #[test]

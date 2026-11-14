@@ -101,9 +101,7 @@ impl Object for ZxdgExporterV2 {
             }
             ExportToplevel { id, surface } => {
                 let surface = client.resolve_or_disconnect(surface, state, dispatcher)?;
-                if xdg_foreign::exports_of(state, client.client_id())
-                    >= xdg_foreign::MAX_EXPORTS_PER_CLIENT
-                {
+                if xdg_foreign::exports_held(state, client) >= xdg_foreign::MAX_EXPORTS_PER_CLIENT {
                     client.protocol_violation_disconnect(
                         dispatcher,
                         self.id.into(),
@@ -164,9 +162,7 @@ impl Object for ZxdgImporterV2 {
                 client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
             }
             ImportToplevel { id, handle } => {
-                if xdg_foreign::imports_of(state, client.client_id())
-                    >= xdg_foreign::MAX_IMPORTS_PER_CLIENT
-                {
+                if xdg_foreign::imports_held(state, client) >= xdg_foreign::MAX_IMPORTS_PER_CLIENT {
                     client.protocol_violation_disconnect(
                         dispatcher,
                         self.id.into(),
@@ -404,6 +400,7 @@ mod tests {
         assert!(plain.exists(&f.state));
         let _ = f.export_req(exporter, 6, 40, 60);
         assert!(f.closed(APP));
+        assert_protocol_error(&f.dispatcher, 6, 0);
         assert!(!f.app.contains_object(ZxdgExportedV2Id::from(40), &f.state));
     }
 
@@ -439,6 +436,7 @@ mod tests {
         );
         let _ = f.set_parent_of_req(Ver::V2, 50, 60);
         assert!(f.closed(PORTAL));
+        assert_protocol_error(&f.dispatcher, 50, 0);
     }
 
     #[test]
@@ -515,6 +513,11 @@ mod tests {
         assert_eq!(exports_of(&f.state, ClientId::from_raw(APP)), MAX_EXPORTS_PER_CLIENT);
         let _ = f.export_req(exporter, 6, 40, 20);
         assert!(f.closed(APP));
+        assert_protocol_error(
+            &f.dispatcher,
+            6,
+            crate::protocol_generated::wl_display::Error::NoMemory as u32,
+        );
         assert!(!f.app.contains_object(ZxdgExportedV2Id::from(40), &f.state));
     }
 
@@ -526,8 +529,103 @@ mod tests {
         }
         let _ = f.import_req(importer, 7, 50, "nope");
         assert!(f.closed(PORTAL));
+        assert_protocol_error(
+            &f.dispatcher,
+            7,
+            crate::protocol_generated::wl_display::Error::NoMemory as u32,
+        );
         assert!(!f
             .portal
             .contains_object(ZxdgImportedV2Id::from(50), &f.state));
+    }
+
+    use crate::{
+        clients::Resolved,
+        protocol_generated::{XdgDialogV1Id, XdgSurfaceId},
+        state::ManagedWindowMode,
+        wayland_objects::xdg_foreign::exports_held,
+    };
+
+    fn attach_dialog(f: &mut Fixture) {
+        let dialog = Resolved::new(
+            ClientId::from_raw(PORTAL),
+            XdgDialogV1Id::from(70),
+            ObjectId::from(920_000usize),
+        );
+        f.p.toplevel.ref_mut(&mut f.state).attach_dialog(dialog);
+    }
+
+    /// The portal's initial commit on its xdg_surface 21 (no link yet).
+    fn initial_commit_of_portal_child(f: &mut Fixture) {
+        // A root with no workspace yet looks up its popup parent through the grabbed
+        // xdg_surface; register the workspace first, as a real window has by then.
+        f.state
+            .insert_output(crate::test_support::test_output_drm0_wh(800, 600));
+        f.state.ensure_root_surface_workspace(f.p.root);
+        let xdg_surface = f.portal.resolve(XdgSurfaceId::from(21), &f.state).unwrap();
+        let mut cd = f.portal.test_dispatcher(&mut f.dispatcher);
+        let mut xdg = xdg_surface.grab(&mut f.state);
+        xdg.test_commit(&mut f.portal, &mut f.state, &mut cd, false, false, None);
+    }
+
+    #[test]
+    fn a_dialog_linked_before_its_first_commit_is_a_floating_candidate() {
+        let (mut f, exporter, importer) = setup();
+        attach_dialog(&mut f);
+        link(&mut f, exporter, importer);
+        let child = f.p.toplevel.rref(&f.state);
+        assert!(child.floats_as_dialog());
+        assert_eq!(child.dialog_parent_window(), Some(f.a.window));
+    }
+
+    #[test]
+    fn a_link_made_after_the_first_commit_does_not_float() {
+        let (mut f, exporter, importer) = setup();
+        initial_commit_of_portal_child(&mut f);
+        attach_dialog(&mut f);
+        link(&mut f, exporter, importer);
+        assert_eq!(f.parent_of(f.p.window), Some(f.a.window));
+        assert!(f.state.managed_window_state(f.p.window).is_some());
+        assert!(!f
+            .state
+            .managed_window_state(f.p.window)
+            .is_some_and(|managed| managed.mode == ManagedWindowMode::Floating));
+        assert!(!f.p.toplevel.rref(&f.state).test_center_on_map());
+    }
+
+    #[test]
+    fn inert_exported_objects_count_toward_the_export_cap() {
+        let (mut f, exporter, _) = setup();
+        f.export_req(exporter, 6, 40, 20).unwrap();
+        f.destroy_app_toplevel().unwrap();
+        // The export is inert: no registry entry, but its zxdg_exported object lives on.
+        assert_eq!(exports_of(&f.state, ClientId::from_raw(APP)), 0);
+        assert_eq!(exports_held(&f.state, &f.app), 1);
+        for wire in 1000..1000 + MAX_EXPORTS_PER_CLIENT as u32 - 1 {
+            f.app
+                .insert_object(&mut f.state, ZxdgExportedV2::new(ZxdgExportedV2Id::from(wire)));
+        }
+        assert_eq!(exports_held(&f.state, &f.app), MAX_EXPORTS_PER_CLIENT);
+        // Checked before the surface, so the error is the cap, not invalid_surface.
+        let _ = f.export_req(exporter, 6, 41, 20);
+        assert!(f.closed(APP));
+        assert_protocol_error(
+            &f.dispatcher,
+            6,
+            crate::protocol_generated::wl_display::Error::NoMemory as u32,
+        );
+    }
+
+    #[test]
+    fn a_dialog_linked_before_its_first_commit_floats() {
+        let (mut f, exporter, importer) = setup();
+        attach_dialog(&mut f);
+        link(&mut f, exporter, importer);
+        initial_commit_of_portal_child(&mut f);
+        assert!(f
+            .state
+            .managed_window_state(f.p.window)
+            .is_some_and(|managed| managed.mode == ManagedWindowMode::Floating));
+        assert!(f.p.toplevel.rref(&f.state).test_center_on_map());
     }
 }

@@ -1441,6 +1441,14 @@ impl Client {
         })
     }
 
+    /// Live objects of `K`'s interface this client holds, inert or not.
+    pub(crate) fn count_objects_of<K>(&self, state: &State) -> usize
+    where
+        K: IdToObject,
+    {
+        self.iter_resolved_of::<K>(state).count()
+    }
+
     /// Return whether a client-visible Wayland id currently refers to a live
     /// object of the expected interface type `K::Object`.
     ///

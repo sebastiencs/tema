@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    clients::{ClientAction, ClientDispatcher, ClientId, EventWriter, Resolved},
+    clients::{Client, ClientAction, ClientDispatcher, ClientId, EventWriter, Resolved},
     protocol_generated::{
         zxdg_imported_v1, zxdg_imported_v2, WlSurfaceId, XdgToplevelId, ZxdgExportedV1Id,
         ZxdgExportedV2Id, ZxdgImportedV1Id, ZxdgImportedV2Id,
@@ -61,6 +61,23 @@ pub(crate) fn exports_of(state: &State, client: ClientId) -> usize {
         .values()
         .filter(|export| export.exported.client_id() == client)
         .count()
+}
+
+/// Exports `client` holds for the cap: the larger of its live registry entries and
+/// its live `zxdg_exported` objects (an export whose toplevel died stays as an inert
+/// object until the client destroys it, and still counts).
+pub(crate) fn exports_held(state: &State, client: &Client) -> usize {
+    let objects = client.count_objects_of::<ZxdgExportedV1Id>(state)
+        + client.count_objects_of::<ZxdgExportedV2Id>(state);
+    exports_of(state, client.client_id()).max(objects)
+}
+
+/// Import objects `client` holds for the cap: the larger of the registry count and
+/// its live `zxdg_imported` objects.
+pub(crate) fn imports_held(state: &State, client: &Client) -> usize {
+    let objects = client.count_objects_of::<ZxdgImportedV1Id>(state)
+        + client.count_objects_of::<ZxdgImportedV2Id>(state);
+    imports_of(state, client.client_id()).max(objects)
 }
 
 /// Import objects of `client`.
@@ -781,6 +798,33 @@ pub(crate) mod testing {
             strings.push(String::from_utf8(buffer[12..12 + len - 1].to_vec()).unwrap());
         });
         strings
+    }
+
+    /// `wl_display.error` events queued to the client, as `(object id, code)`.
+    pub(crate) fn wl_display_errors(dispatcher: &Dispatcher) -> Vec<(u32, u32)> {
+        let mut errors = Vec::new();
+        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
+            let IoUringAction::Sendmsg { buffer, .. } = action else {
+                return;
+            };
+            if buffer.len() < 16 {
+                return;
+            }
+            let id = u32::from_ne_bytes(buffer[0..4].try_into().unwrap());
+            let op = u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff;
+            if id != 1 || op != 0 {
+                return;
+            }
+            let object = u32::from_ne_bytes(buffer[8..12].try_into().unwrap());
+            let code = u32::from_ne_bytes(buffer[12..16].try_into().unwrap());
+            errors.push((object, code));
+        });
+        errors
+    }
+
+    /// Asserts that the only queued `wl_display.error` is for `object` with `code`.
+    pub(crate) fn assert_protocol_error(dispatcher: &Dispatcher, object: u32, code: u32) {
+        assert_eq!(wl_display_errors(dispatcher), vec![(object, code)]);
     }
 
     /// Number of queued events `(object, opcode)`.
