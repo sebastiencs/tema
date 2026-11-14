@@ -1070,6 +1070,11 @@ pub enum ClientAction {
         inhibitor: Resolved<crate::protocol_generated::ZwpKeyboardShortcutsInhibitorV1Id>,
         active: bool,
     },
+    /// `zxdg_imported_v1/v2.destroyed`: the export behind the import is gone,
+    /// or its handle named no export.
+    XdgImportedDestroyed {
+        imported: crate::wayland_objects::xdg_foreign::ImportedRef,
+    },
 }
 
 #[derive(Debug)]
@@ -1445,6 +1450,14 @@ impl Client {
             (entry.type_id == type_id && state.objects.contains(entry.object_id))
                 .then_some(Resolved::new(self.id, K::from(*wayland_id), entry.object_id))
         })
+    }
+
+    /// Live objects of `K`'s interface this client holds, inert or not.
+    pub(crate) fn count_objects_of<K>(&self, state: &State) -> usize
+    where
+        K: IdToObject,
+    {
+        self.iter_resolved_of::<K>(state).count()
     }
 
     /// Return whether a client-visible Wayland id currently refers to a live
@@ -4065,6 +4078,13 @@ impl Model for Client {
                 if let Some(inhibitor) = inhibitor.try_ref(state) {
                     inhibitor.send_state(active, &mut dispatcher);
                 }
+            }
+            XdgImportedDestroyed { imported } => {
+                crate::wayland_objects::xdg_foreign::send_destroyed(
+                    imported,
+                    state,
+                    &mut dispatcher,
+                );
             }
             SendDmabufFeedback { id } => {
                 let Some(resolved) = self.resolve(id, state) else {

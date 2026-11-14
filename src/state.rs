@@ -881,7 +881,7 @@ impl ActivationTokenStore {
     }
 
     /// 128 bits from the OS RNG, encoded as 32 lowercase hex digits (same shape as wlroots).
-    fn random_hex_token() -> String {
+    pub(crate) fn random_hex_token() -> String {
         let mut buf = [0u8; 16];
         OsRng.fill_bytes(&mut buf);
         Self::format_16_bytes_hex(&buf)
@@ -1177,6 +1177,8 @@ pub struct State {
     pub presentation: PresentationSubsystem,
     pub globals: Globals,
     pub activation_tokens: ActivationTokenStore,
+    /// xdg-foreign v1/v2 exports and imports, shared by both versions.
+    pub(crate) xdg_foreign: crate::wayland_objects::xdg_foreign::XdgForeignRegistry,
     pub config: RuntimeConfig,
     /// One integer scale for the Xwayland wire. `ONE` in `default` mode.
     pub(crate) xwayland_wire_scale: WireScale,
@@ -1329,6 +1331,7 @@ impl State {
             presentation: Default::default(),
             globals,
             activation_tokens: Default::default(),
+            xdg_foreign: Default::default(),
             config,
             xwayland_wire_scale: WireScale::ONE,
             seat: SeatState::default(),

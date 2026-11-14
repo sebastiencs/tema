@@ -1810,3 +1810,46 @@ An ICC profile equivalent to a parametric description interns to the same record
 ### Manual check
 
 Run a client that creates an image description from an sRGB ICC file (for example a test client using `wp_image_description_creator_icc_v1` with `/usr/share/color/icc/colord/sRGB.icc`) and look for `ready2`; `WAYLAND_DEBUG=1` shows the identity, which equals the one for parametric `compound_power_2_4` + `srgb`. A printer profile gets `failed` with cause 1 and the reason.
+
+## 31. xdg-foreign
+
+`zxdg_exporter_v1`/`v2` and `zxdg_importer_v1`/`v2` are version-1 globals
+(`src/wayland_objects/xdg_foreign_v1.rs`, `xdg_foreign_v2.rs`); the registry and
+rules are `src/wayland_objects/xdg_foreign.rs`, held in `State::xdg_foreign`.
+Both versions share one registry, so a GTK3 (v1) handle can be imported by a
+GTK4 (v2) portal and the reverse.
+
+A handle is 128 bits from the OS RNG as 32 lowercase hex digits, unique among
+live exports, and never logged. Only the root of an `xdg_toplevel` may be
+exported; anything else is `invalid_surface` (v2) or `wl_display.invalid_object`
+on the v1 object. An unknown handle gives an inert import that is sent
+`destroyed`.
+
+`set_parent_of` writes the same `parent` / `parent_window` fields as
+`xdg_toplevel.set_parent`, marked with the import that set them. The last
+request wins: the child's own `set_parent` replaces the link, and a later
+`set_parent_of` replaces the child's own parent. A link that would make a cycle
+is ignored. Because the fields are shared, a cross-client parent has every
+effect of a same-client one: the zwlr foreign-toplevel `parent`, the xdg-dialog
+float-and-center rule (only for a toplevel that also has an `xdg_dialog_v1` and
+is linked before its first initial commit), IPC `Window.modal`, session restore.
+Neither kind affects stacking or focus.
+
+Destroying the `zxdg_exported`, destroying its `xdg_toplevel`, or the exporting
+client disconnecting ends the export: every import becomes inert, the links it
+set are removed, and `destroyed` is delivered through
+`ClientAction::XdgImportedDestroyed`. Destroying an import removes its links.
+Unmapping the child or the exported window changes nothing beyond what an unmap
+already does to a same-client parent. A client may hold 1024 exports and 1024
+imports; one more is `wl_display.no_memory`.
+
+Sandboxed clients see both exporters and importers, as in Hyprland and sway:
+portals must parent dialogs to Flatpak windows, and an importer can only parent
+its own windows to a window whose handle it was given.
+
+### Manual check
+
+1. `wayland-info` lists all four globals, also under `flatpak run`.
+2. In a Flatpak app, open a file chooser through a GTK4 portal. The dialog
+   floats centered over the app window, and a zwlr taskbar shows it as the app
+   window's child. Close the app window: the dialog loses its parent.

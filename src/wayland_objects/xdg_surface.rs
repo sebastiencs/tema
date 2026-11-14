@@ -1184,6 +1184,9 @@ pub mod xdg_toplevel {
         center_on_map: bool,
         parent: Option<Resolved<XdgToplevelId>>,
         parent_window: Option<WindowId>,
+        /// Import whose `set_parent_of` set `parent`. `None` when the client's own
+        /// `set_parent` set it, or there is no parent.
+        foreign_parent: Option<crate::wayland_objects::xdg_foreign::ImportedRef>,
         min_size: Option<(i32, i32)>,
         max_size: Option<(i32, i32)>,
         requested_fullscreen: bool,
@@ -1259,6 +1262,7 @@ pub mod xdg_toplevel {
                 center_on_map: false,
                 parent: None,
                 parent_window: None,
+                foreign_parent: None,
                 min_size: None,
                 max_size: None,
                 requested_fullscreen: false,
@@ -1771,6 +1775,38 @@ pub mod xdg_toplevel {
             self.parent_window.is_some()
         }
 
+        pub(crate) fn foreign_parent(
+            &self,
+        ) -> Option<crate::wayland_objects::xdg_foreign::ImportedRef> {
+            self.foreign_parent
+        }
+
+        /// Parent from another client's export, set by `zxdg_imported_*.set_parent_of`.
+        pub(crate) fn set_foreign_parent(
+            &mut self,
+            parent: Resolved<XdgToplevelId>,
+            parent_window: WindowId,
+            imported: crate::wayland_objects::xdg_foreign::ImportedRef,
+        ) {
+            self.parent = Some(parent);
+            self.parent_window = Some(parent_window);
+            self.foreign_parent = Some(imported);
+        }
+
+        /// Drop the parent when `imported` set it. Returns whether it did.
+        pub(crate) fn clear_foreign_parent(
+            &mut self,
+            imported: crate::wayland_objects::xdg_foreign::ImportedRef,
+        ) -> bool {
+            if self.foreign_parent != Some(imported) {
+                return false;
+            }
+            self.parent = None;
+            self.parent_window = None;
+            self.foreign_parent = None;
+            true
+        }
+
         pub(crate) fn dialog(&self) -> Option<Resolved<XdgDialogV1Id>> {
             self.dialog
         }
@@ -2176,21 +2212,22 @@ pub mod xdg_toplevel {
             );
         }
 
-        fn validate_parent(&self, parent: Option<Resolved<XdgToplevelId>>, state: &State) -> bool {
+        pub(crate) fn validate_parent(
+            &self,
+            parent: Option<Resolved<XdgToplevelId>>,
+            state: &State,
+        ) -> bool {
             let Some(mut current) = parent else {
                 return true;
             };
-            if current.wayland_id() == self.id {
-                return false;
-            }
             loop {
-                if current.wayland_id() == self.id {
+                // Wire ids repeat across clients; an xdg-foreign parent is another client's.
+                if current.client_id() == self.client_id && current.wayland_id() == self.id {
                     return false;
                 }
-                if !current.exists(state) {
+                let Some(toplevel) = current.try_ref(state) else {
                     return true;
-                }
-                let toplevel = current.rref(state);
+                };
                 let Some(next) = toplevel.parent else {
                     return true;
                 };
@@ -2467,6 +2504,14 @@ pub mod xdg_toplevel {
                     self.dialog_modal = false;
                     // A dialog of this window may have been modal; IPC re-reads it.
                     crate::ipc::mark_dirty(state, dispatcher);
+                    // Exports of this toplevel end; importers get `destroyed`. `self` is grabbed,
+                    // but this only touches children of this toplevel's exports, and `self` can
+                    // never be one (set_parent_of refuses a cycle), so no grabbed slot is read.
+                    if let Some(this) = self.resolved() {
+                        crate::wayland_objects::xdg_foreign::toplevel_destroyed(
+                            state, dispatcher, this,
+                        );
+                    }
                     crate::capture::unmap_window(state, dispatcher, self.window);
                     state.destroy_window(self.window);
                     if let Some(affected_outputs) = affected_outputs {
@@ -2511,6 +2556,7 @@ pub mod xdg_toplevel {
                         return Ok(());
                     }
                     self.parent = parent;
+                    self.foreign_parent = None;
                     self.parent_window = parent
                         .and_then(|parent| parent.try_ref(state).map(|parent| parent.window()));
                     crate::capture::note_window_parent(
@@ -2716,6 +2762,11 @@ pub mod xdg_toplevel {
             state: &mut State,
             dispatcher: &mut ClientDispatcher,
         ) {
+            // Same as the Destroy arm. Idempotent: the exported object's own disconnect
+            // hook may already have ended the export, and then nothing is found.
+            if let Some(this) = self.resolved() {
+                crate::wayland_objects::xdg_foreign::toplevel_destroyed(state, dispatcher, this);
+            }
             if let Some(session) = self.session.take() {
                 crate::session::toplevel_gone(state, client, session, self.window);
             }
