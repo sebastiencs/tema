@@ -15,7 +15,10 @@ use crate::{
         ZwlrOutputManagerV1Id,
     },
     state::{GrabbedObject, OutputId, State},
-    wayland_objects::{wl_display::WlDisplay, zwlr_output_head_v1::ZwlrOutputHeadV1},
+    wayland_objects::{
+        wl_display::WlDisplay, zwlr_output_configuration_v1::ZwlrOutputConfigurationV1,
+        zwlr_output_head_v1::ZwlrOutputHeadV1,
+    },
 };
 
 #[derive(Debug)]
@@ -169,9 +172,8 @@ impl Object for ZwlrOutputManagerV1 {
         use zwlr_output_manager_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
             CreateConfiguration { id, serial } => {
-                // Phase 2b replaces this arm. The global is not advertised before that.
-                let _ = (id, serial);
-                log::warn!("zwlr_output_manager_v1.create_configuration before Phase 2b");
+                let manager = Resolved::new(client.client_id(), self.id, client.object_id(self.id));
+                client.insert_object(state, ZwlrOutputConfigurationV1::new(id, manager, serial));
             }
             Stop => {
                 self.send_event(zwlr_output_manager_v1::Event::Finished, dispatcher);

@@ -77,6 +77,10 @@ impl ZwlrOutputHeadV1 {
         self.output_id
     }
 
+    pub(crate) fn manager(&self) -> Resolved<ZwlrOutputManagerV1Id> {
+        self.manager
+    }
+
     pub(crate) fn forget_mode(&mut self, mode: ZwlrOutputModeV1Id) {
         for slot in &mut self.modes {
             if slot
