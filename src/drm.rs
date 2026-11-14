@@ -571,6 +571,9 @@ pub struct DrmOutput {
     held_hdr_blob: Option<u64>,
     /// The startup atomic test rejected HDR, so a later refresh must not turn it back on.
     hdr_kms_rejected: bool,
+    /// What KMS has: `false` after `power_off_output`, `true` again once a full
+    /// CRTC restore is armed (KMS itself stays ACTIVE=0 until that first frame).
+    crtc_powered: bool,
 }
 
 /// HDR KMS state after a successful commit.
@@ -2786,6 +2789,35 @@ impl Drm {
             .map_err(|error| format!("{error:?}"))
     }
 
+    /// DPMS off: CRTC `ACTIVE=0` only. Mode, planes and connector routing stay.
+    /// Blocking, without a page-flip event; the caller makes sure no flip is in flight.
+    fn power_off_output(&mut self, drm_crtc_id: u32) -> Result<(), String> {
+        let changes = {
+            let output = self
+                .output(drm_crtc_id)
+                .ok_or_else(|| "missing DRM output".to_string())?;
+            let active_prop = output
+                .in_use
+                .crtc
+                .active_prop
+                .ok_or_else(|| "CRTC has no ACTIVE property".to_string())?;
+            let mut changes = control::atomic::AtomicModeReq::new();
+            changes.add_property(
+                output.in_use.crtc.handle,
+                active_prop,
+                control::property::Value::UnsignedRange(0),
+            );
+            changes
+        };
+        self.fd
+            .atomic_commit(control::AtomicCommitFlags::ALLOW_MODESET, changes)
+            .map_err(|error| format!("{error:?}"))?;
+        if let Some(output) = self.output_mut(drm_crtc_id) {
+            output.crtc_powered = false;
+        }
+        Ok(())
+    }
+
     /// Check each retained output's modeset and leave the commit for its next frame.
     /// Failed CRTCs are returned so the caller can remove only those outputs.
     pub(crate) fn restore_outputs_in_place(
@@ -2813,6 +2845,17 @@ impl Drm {
     > {
         self.refresh_retained_output(drm_crtc_id)
             .map_err(OutputRestoreError::Refresh)?;
+        self.arm_crtc_restore(drm_crtc_id)
+    }
+
+    /// TEST_ONLY a full CRTC + connector + primary plane modeset and leave it for the next rendered frame. Used by the VT restore and by power-on.
+    fn arm_crtc_restore(
+        &mut self,
+        drm_crtc_id: u32,
+    ) -> Result<
+        (Vec<DeferredRelease>, Vec<SubmissionPresentationFeedback>, Option<u64>),
+        OutputRestoreError,
+    > {
         let mode = self
             .output(drm_crtc_id)
             .and_then(|output| output.in_use.connector.preferred_mode)
@@ -2861,6 +2904,7 @@ impl Drm {
                 geometry: primary_plane_geometry(u64::from(width), u64::from(height)),
                 crtc: Some(PendingCrtc { mode_blob_id }),
             });
+            output.crtc_powered = true;
             let bounds = output.output_bounds();
             let reset = output.pipeline.reset_after_session_resume();
             output.pipeline.resume_commits();
@@ -4663,6 +4707,7 @@ impl Drm {
             programmed_hdr: None,
             held_hdr_blob: hdr_blob,
             hdr_kms_rejected: metadata.is_some() && programmed_metadata.is_none(),
+            crtc_powered: true,
         })
     }
 
@@ -5724,10 +5769,22 @@ impl ModelInstanceId for OutputId {
 
 pub enum DrmAction {
     Start,
-    RenderFrame { decision: ClockDecision },
-    FlipComplete { sequence: u32, tv_sec: u32, tv_usec: u32, crtc_id: u32, generation: u64 },
+    RenderFrame {
+        decision: ClockDecision,
+    },
+    FlipComplete {
+        sequence: u32,
+        tv_sec: u32,
+        tv_usec: u32,
+        crtc_id: u32,
+        generation: u64,
+    },
     FlipWatchdog,
-    SessionChanged { active: bool },
+    SessionChanged {
+        active: bool,
+    },
+    /// Make the CRTC match `Output::powered` (DPMS). See `output_power`.
+    SyncPower,
     Stop,
 }
 
@@ -6152,6 +6209,7 @@ impl Model for DrmOutputModel {
             DrmAction::SessionChanged { active } => {
                 self.handle_session_changed(state, dispatcher, active);
             }
+            DrmAction::SyncPower => self.sync_power(state, dispatcher),
             DrmAction::Stop => {}
         };
         Ok(())
@@ -6458,6 +6516,13 @@ impl DrmOutputModel {
         decision: ClockDecision,
     ) {
         if !state.session_active {
+            dispatcher.dispatch_to(
+                output_scheduler_id(self.output_id),
+                OutputSchedulerAction::RenderAttempted { started: false },
+            );
+            return;
+        }
+        if !output_lit(state, self.drm_id, self.output_id) {
             dispatcher.dispatch_to(
                 output_scheduler_id(self.output_id),
                 OutputSchedulerAction::RenderAttempted { started: false },
@@ -7199,6 +7264,7 @@ impl DrmOutputModel {
             output_scheduler_id(self.output_id),
             OutputSchedulerAction::ScheduleAnimation { delay_msec: cursor_animation_delay_msec },
         );
+        resync_power_after_flip(state, dispatcher, self.drm_id, self.output_id);
     }
 
     fn handle_flip_watchdog(&mut self, state: &mut State, dispatcher: &mut Dispatcher) {
@@ -7235,6 +7301,86 @@ impl DrmOutputModel {
                 );
             },
         );
+        resync_power_after_flip(state, dispatcher, self.drm_id, self.output_id);
+    }
+
+    /// Make the CRTC match `Output::powered`. See `output_power::power_step`.
+    fn sync_power(&mut self, state: &mut crate::state::State, dispatcher: &mut Dispatcher) {
+        let Some(drm_crtc_id) = state.output_crtc_id(self.output_id) else {
+            return;
+        };
+        let Some((crtc_powered, waiting)) = state
+            .drm
+            .try_get(self.drm_id)
+            .and_then(|drm| drm.output(drm_crtc_id))
+            .map(|output| (output.crtc_powered, output.pipeline.is_waiting_for_flip()))
+        else {
+            return;
+        };
+        let step = crate::output_power::power_step(
+            state.session_active,
+            state.output_powered(self.output_id),
+            crtc_powered,
+            waiting,
+        );
+        match step {
+            crate::output_power::PowerStep::Nothing
+            | crate::output_power::PowerStep::WaitForFlip => {}
+            crate::output_power::PowerStep::ResumeClock => {
+                dispatcher.dispatch_to(
+                    output_scheduler_id(self.output_id),
+                    OutputSchedulerAction::Restored,
+                );
+            }
+            crate::output_power::PowerStep::TurnOn => {
+                let result = state.drm.get_mut(self.drm_id).arm_crtc_restore(drm_crtc_id);
+                match result {
+                    Ok((releases, feedbacks, damage_blob)) => {
+                        settle_pipeline_reset(
+                            state,
+                            dispatcher,
+                            self.drm_id,
+                            self.output_id,
+                            releases,
+                            feedbacks,
+                            damage_blob,
+                        );
+                        log::info!("output {:?}: CRTC power on armed", self.output_id);
+                        dispatcher.dispatch_to(
+                            output_scheduler_id(self.output_id),
+                            OutputSchedulerAction::Restored,
+                        );
+                    }
+                    Err(error) => {
+                        log::warn!("output {:?}: power on failed: {error}", self.output_id);
+                        crate::output_power::power_on_failed(state, dispatcher, self.output_id);
+                    }
+                }
+            }
+            crate::output_power::PowerStep::TurnOff => {
+                dispatcher.dispatch_to(
+                    output_scheduler_id(self.output_id),
+                    OutputSchedulerAction::Disarm,
+                );
+                let result = state.drm.get_mut(self.drm_id).power_off_output(drm_crtc_id);
+                match result {
+                    Ok(()) => log::info!("output {:?}: CRTC powered off", self.output_id),
+                    Err(error) => {
+                        log::warn!("output {:?}: power off failed: {error}", self.output_id);
+                        crate::output_power::set_output_power(
+                            state,
+                            dispatcher,
+                            self.output_id,
+                            true,
+                        );
+                        dispatcher.dispatch_to(
+                            output_scheduler_id(self.output_id),
+                            OutputSchedulerAction::Restored,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn handle_session_changed(
@@ -7301,6 +7447,7 @@ pub(crate) fn resume_drm_backend(
                     feedbacks,
                     damage_blob,
                 );
+                crate::output_power::set_output_power(state, dispatcher, output_id, true);
             }
             Err(error) => {
                 isolate_session_fault(error.fault(), format!("CRTC {crtc_id}: {error}"));
@@ -7334,6 +7481,41 @@ fn quiesce_output(
         output.pipeline.quiesce()
     };
     settle_pipeline_reset(state, dispatcher, drm_id, output_id, releases, feedbacks, damage_blob);
+}
+
+/// The user wants this output on and its CRTC is on (or turns on with the next commit).
+fn output_lit(state: &State, drm_id: DrmId, output_id: OutputId) -> bool {
+    if !state.output_powered(output_id) {
+        return false;
+    }
+    let Some(drm_crtc_id) = state.output_crtc_id(output_id) else {
+        return false;
+    };
+    state
+        .drm
+        .try_get(drm_id)
+        .and_then(|drm| drm.output(drm_crtc_id))
+        .is_some_and(|output| output.crtc_powered)
+}
+
+/// After a flip completed or was given up: retry a power change that waited for it.
+fn resync_power_after_flip(
+    state: &State,
+    dispatcher: &mut Dispatcher,
+    drm_id: DrmId,
+    output_id: OutputId,
+) {
+    let Some(drm_crtc_id) = state.output_crtc_id(output_id) else {
+        return;
+    };
+    let crtc_powered = state
+        .drm
+        .try_get(drm_id)
+        .and_then(|drm| drm.output(drm_crtc_id))
+        .is_some_and(|output| output.crtc_powered);
+    if crtc_powered != state.output_powered(output_id) {
+        dispatcher.dispatch_to(output_id, DrmAction::SyncPower);
+    }
 }
 
 fn settle_pipeline_reset(

@@ -1152,6 +1152,8 @@ pub struct State {
     pub next_workspace_serial: u32,
     pub backend_syncobj_globals: BTreeMap<DrmId, GlobalName>,
     pub session_active: bool,
+    /// After a failed power-on TEST_ONLY, input before this instant does not retry.
+    pub output_power_retry_after: Option<Instant>,
     /// Live `ext_idle_notification_v1` objects. Destroying the manager does not clear this.
     pub idle_notifications: Vec<Resolved<ExtIdleNotificationV1Id>>,
     /// Shared linux-dmabuf format table. `None` until the first refresh.
@@ -1315,6 +1317,7 @@ impl State {
             next_workspace_serial: 1,
             backend_syncobj_globals: Default::default(),
             session_active: true,
+            output_power_retry_after: None,
             idle_notifications: Vec::new(),
             dmabuf_feedback: None,
             dmabuf_feedbacks: Vec::new(),
