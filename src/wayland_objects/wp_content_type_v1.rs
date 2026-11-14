@@ -322,4 +322,51 @@ mod tests {
         dispatch(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(4), 6, &[]).unwrap();
         assert!(!output_frame_requested(&dispatcher, output));
     }
+
+    #[test]
+    fn vrr_auto_follows_the_fullscreen_content_type() {
+        use crate::config::VrrMode;
+        let mut state = state_for_tests();
+        let (mut client, _) = test_client_and_dispatcher(1);
+        let output = insert_output(&mut state);
+        state.config.general.vrr = VrrMode::Auto;
+        assert!(!state.output_vrr_allowed(output));
+
+        let root = insert_root(&mut state, &mut client, 41);
+        make_fullscreen_root(&mut state, root);
+        for (content_type, allowed) in [
+            (ContentType::None, false),
+            (ContentType::Photo, false),
+            (ContentType::Video, true),
+            (ContentType::Game, true),
+        ] {
+            set_committed(&mut state, root, content_type);
+            assert_eq!(state.output_vrr_allowed(output), allowed, "{content_type:?}");
+        }
+        state
+            .session_lock
+            .set_phase_for_tests(crate::session_lock::SessionLockPhase::Locked);
+        assert!(!state.output_vrr_allowed(output));
+    }
+
+    #[test]
+    fn vrr_on_and_off_ignore_the_content_type() {
+        use crate::config::{RuntimeConfig, VrrMode};
+        let mut state = state_for_tests();
+        let (mut client, _) = test_client_and_dispatcher(1);
+        let output = insert_output(&mut state);
+        let root = insert_root(&mut state, &mut client, 41);
+        make_fullscreen_root(&mut state, root);
+        set_committed(&mut state, root, ContentType::Game);
+
+        state.config.general.vrr = VrrMode::On;
+        assert!(state.output_vrr_allowed(output));
+        state.config.general.vrr = VrrMode::Off;
+        assert!(!state.output_vrr_allowed(output));
+
+        state.config =
+            RuntimeConfig::parse_for_test("[output.vrr]\n\"DP-1\" = \"off\"\n", &state.xkb)
+                .unwrap();
+        assert!(!state.output_vrr_allowed(output));
+    }
 }

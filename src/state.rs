@@ -4009,6 +4009,23 @@ impl State {
             .map_or(ContentType::None, |surface| surface.committed_content_type())
     }
 
+    /// `general.vrr` / `[output.vrr]` allow variable refresh on this output now.
+    /// Capability and the EDID range are checked by the scheduler.
+    pub(crate) fn output_vrr_allowed(&self, output_id: OutputId) -> bool {
+        let Some(output) = self.outputs.try_get(output_id) else {
+            return false;
+        };
+        match self.config.output_vrr(&output.name) {
+            crate::config::VrrMode::Off => false,
+            crate::config::VrrMode::On => true,
+            crate::config::VrrMode::Auto => matches!(
+                self.output_fullscreen_content_type(output_id),
+                crate::wayland_objects::wp_content_type_v1::ContentType::Video
+                    | crate::wayland_objects::wp_content_type_v1::ContentType::Game
+            ),
+        }
+    }
+
     pub fn is_tiled_root_surface(&self, surface: Resolved<WlSurfaceId>) -> bool {
         self.window_for_root(surface)
             .is_some_and(|window| self.window_is_tiled(window))
