@@ -73,6 +73,7 @@ pub mod wp_viewporter;
 pub mod xdg_activation_token_v1;
 pub mod xdg_activation_v1;
 pub mod xdg_dialog_v1;
+pub(crate) mod xdg_foreign;
 pub mod xdg_popup;
 pub mod xdg_positioner;
 pub mod xdg_session_manager_v1;
