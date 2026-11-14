@@ -24,6 +24,9 @@ pub const MAX_FITTED_ICC_SIZE: u32 = 4 * 1024 * 1024;
 /// The ICC profile connection space illuminant (D50), `XYZ` with `Y = 1`.
 const PCS_D50: [f64; 3] = [0.9642, 1.0, 0.8249];
 
+/// CIE 1931 xy of D65, the white of sRGB and most displays.
+const D65_XY: (f64, f64) = (0.3127, 0.3290);
+
 /// Fitted primaries within this distance of a named set, on every coordinate,
 /// become that named set. Named sets differ by at least 0.01 somewhere.
 const NAMED_PRIMARIES_TOLERANCE: f64 = 0.002;
@@ -137,22 +140,26 @@ fn fit_primaries(
     major: u8,
 ) -> Result<(Primaries, Option<NamedPrimaries>), String> {
     let to_native = native_adaptation(profile, major)?;
-    let red = mul3(to_native, xyz(profile.red_colorant));
-    let green = mul3(to_native, xyz(profile.green_colorant));
-    let blue = mul3(to_native, xyz(profile.blue_colorant));
-    let white =
-        [red[0] + green[0] + blue[0], red[1] + green[1] + blue[1], red[2] + green[2] + blue[2]];
-    let unusable = || "ICC colorants are missing or unusable".to_string();
-    let fitted = Primaries {
-        r: xyz_to_xy(red).ok_or_else(unusable)?,
-        g: xyz_to_xy(green).ok_or_else(unusable)?,
-        b: xyz_to_xy(blue).ok_or_else(unusable)?,
-        w: xyz_to_xy(white).ok_or_else(unusable)?,
-    };
-    if let Some(named) = NAMED
-        .into_iter()
-        .find(|named| close(named.chromaticities(), fitted))
-    {
+    let fitted = fitted_primaries(profile, to_native)?;
+    if profile.chromatic_adaptation.is_none() && major == 2 {
+        // Version 2 display profiles without chad often name D50 as their white
+        // while their D50-adapted colorants were meant for D65. Try that too, and
+        // use it only when it snaps to a named set.
+        let d65 = xyz_to_xy(PCS_D50)
+            .and_then(|pcs| bradford(pcs, D65_XY))
+            .map(|m| {
+                [
+                    [m[0][0], m[0][1], m[0][2]],
+                    [m[1][0], m[1][1], m[1][2]],
+                    [m[2][0], m[2][1], m[2][2]],
+                ]
+            })
+            .and_then(|matrix| fitted_primaries(profile, matrix).ok());
+        if let Some(named) = d65.and_then(named_for) {
+            return Ok((named.chromaticities(), Some(named)));
+        }
+    }
+    if let Some(named) = named_for(fitted) {
         return Ok((named.chromaticities(), Some(named)));
     }
     let rounded = Primaries {
@@ -164,6 +171,29 @@ fn fit_primaries(
     Primaries::from_chromaticities(rounded.r, rounded.g, rounded.b, rounded.w)
         .map(|primaries| (primaries, None))
         .ok_or_else(|| "ICC primaries are unusable".to_string())
+}
+
+/// The primaries and white of the colorants, adapted by `to_native`.
+fn fitted_primaries(profile: &ColorProfile, to_native: [[f64; 3]; 3]) -> Result<Primaries, String> {
+    let red = mul3(to_native, xyz(profile.red_colorant));
+    let green = mul3(to_native, xyz(profile.green_colorant));
+    let blue = mul3(to_native, xyz(profile.blue_colorant));
+    let white =
+        [red[0] + green[0] + blue[0], red[1] + green[1] + blue[1], red[2] + green[2] + blue[2]];
+    let unusable = || "ICC colorants are missing or unusable".to_string();
+    Ok(Primaries {
+        r: xyz_to_xy(red).ok_or_else(unusable)?,
+        g: xyz_to_xy(green).ok_or_else(unusable)?,
+        b: xyz_to_xy(blue).ok_or_else(unusable)?,
+        w: xyz_to_xy(white).ok_or_else(unusable)?,
+    })
+}
+
+/// The named primaries set that `fitted` snaps to, if any.
+fn named_for(fitted: Primaries) -> Option<NamedPrimaries> {
+    NAMED
+        .into_iter()
+        .find(|named| close(named.chromaticities(), fitted))
 }
 
 /// Matrix from the profile's D50-adapted colorants back to the device's own white.
@@ -670,6 +700,16 @@ mod tests {
         // A curve that is not monotonic.
         let table = vec![0, 65535, 0, 65535];
         assert!(fit_icc(&with_curve(Curve::Table(table)).build()).is_err());
+    }
+
+    #[test]
+    fn a_version_2_profile_with_a_d50_white_snaps_to_d65_named_primaries() {
+        // HP and Microsoft sRGB style: D50-adapted colorants, wtpt D50, no chad.
+        let builder = IccBuilder { white: Some([0.9642, 1.0, 0.8249]), ..IccBuilder::srgb_v2() };
+        let params = fit_icc(&builder.build()).unwrap();
+        assert_eq!(params.named_primaries, Some(NamedPrimaries::Srgb));
+        assert_eq!(params.primaries, Primaries::SRGB);
+        assert_eq!(params.tf, TransferFunction::CompoundPower24);
     }
 
     #[test]

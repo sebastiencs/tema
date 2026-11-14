@@ -149,10 +149,18 @@ fn start_icc_read(
         fd: raw_timer,
         offset: 0,
         length: std::mem::size_of::<u64>(),
-        dispatch_to: Redispatcher::to_instance(client_id, move |_result| {
-            let _keep_open: &Rc<TimerFd> = &timer;
-            ClientAction::IccFileTimeout { image, op: data_op }
-        }),
+        dispatch_to: Redispatcher::to_instance(
+            client_id,
+            move |result: std::io::Result<ReadWriteCompleted>| {
+                let _keep_open: &Rc<TimerFd> = &timer;
+                // Any completion of the timer means "give up". A failed timer read is
+                // only logged: the data read is cancelled and the description fails.
+                if let Err(error) = result {
+                    log::warn!("the ICC read timer failed: {error}");
+                }
+                ClientAction::IccFileTimeout { image, op: data_op }
+            },
+        ),
     });
     read
 }

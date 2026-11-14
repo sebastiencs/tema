@@ -14,7 +14,10 @@ use crate::{
     },
     drm::ARGB8888,
     globals::{Global, Globals},
-    io_uring::{model::IoUringAction, ring::RingId},
+    io_uring::{
+        model::IoUringAction,
+        ring::{ReadWriteCompleted, RingId},
+    },
     object::{IdToObject, Object, RequestResult},
     protocol_generated::{
         wp_color_management_surface_feedback_v1, wp_color_management_surface_v1,
@@ -26,7 +29,7 @@ use crate::{
         WpImageDescriptionCreatorParamsV1Id, WpImageDescriptionInfoV1Id,
         WpImageDescriptionReferenceV1Id, WpImageDescriptionV1Id,
     },
-    runner::{Dispatcher, Model},
+    runner::{Dispatcher, Model, Redispatcher},
     test_support::{
         memfd_with_bytes, state_for_tests, test_client_and_dispatcher, test_output_drm1,
         test_output_drm1_crtc,
@@ -557,6 +560,7 @@ fn icc_creator_protocol_errors_disconnect() {
 
     let session = icc_error(memfd_with_bytes(&profile), 0, 32 * 1024 * 1024 + 1);
     assert_eq!(session.errors(), vec![(30, Error::BadSize as u32)]);
+    assert!(session.closed());
 
     let (reader, _writer) = std::io::pipe().unwrap();
     let session = icc_error(OwnedFd::from(reader), 0, length);
@@ -636,6 +640,86 @@ fn destroying_a_pending_icc_description_cancels_its_reads() {
     let result = perform_read(data);
     process(&mut session, ClientAction::IccFileRead { image, op: data.op, result });
     assert!(session.opcodes(31).is_empty());
+}
+
+#[test]
+fn disconnecting_with_a_pending_icc_description_cancels_its_reads() {
+    let mut session = Session::new();
+    session.bind(8, 3);
+    let profile = IccBuilder::srgb_v4().build();
+    let creator = icc_creator_with_file(
+        &mut session,
+        30,
+        memfd_with_bytes(&profile),
+        0,
+        profile.len() as u32,
+    );
+    session.dispatch(creator, 0, &[31]).unwrap();
+    let (data, timer) = last_icc_read(&session);
+    {
+        let mut object = session
+            .client
+            .grab_object(WpImageDescriptionV1Id::from(31), &mut session.state);
+        let mut dispatcher = session.client.test_dispatcher(&mut session.dispatcher);
+        object.on_client_disconnect(&mut session.client, &mut session.state, &mut dispatcher);
+    }
+    assert_eq!(queued_cancels(&session), vec![data.op, timer.op]);
+}
+
+/// The `dispatch_to` of every queued io_uring read, in queue order.
+fn queued_read_completions(
+    session: &Session,
+) -> Vec<(RingId, Redispatcher<std::io::Result<ReadWriteCompleted>>)> {
+    let mut reads = Vec::new();
+    session
+        .dispatcher
+        .test_for_each_queued_action::<IoUringAction>(|action| {
+            if let IoUringAction::Read { id: Some(op), dispatch_to, .. } = action {
+                reads.push((*op, dispatch_to.clone()));
+            }
+        });
+    reads
+}
+
+#[test]
+fn icc_read_completions_route_to_the_data_and_timer_operations() {
+    let mut session = Session::new();
+    session.bind(8, 3);
+    let profile = IccBuilder::srgb_v4().build();
+    let creator = icc_creator_with_file(
+        &mut session,
+        30,
+        memfd_with_bytes(&profile),
+        0,
+        profile.len() as u32,
+    );
+    session.dispatch(creator, 0, &[31]).unwrap();
+    let (data, timer) = last_icc_read(&session);
+    let completions = queued_read_completions(&session);
+    let n = completions.len();
+    let (data_op, data_to) = completions[n - 2].clone();
+    let (timer_op, timer_to) = completions[n - 1].clone();
+    assert_eq!((data_op, timer_op), (data.op, timer.op));
+
+    let completed =
+        || ReadWriteCompleted { fd: 0, offset: 0, buffer: profile.clone().into_boxed_slice() };
+    session.dispatcher.redispatch_to(data_to, Ok(completed()));
+    let actions = session
+        .dispatcher
+        .test_take_queued_actions::<ClientAction>();
+    assert!(matches!(
+        actions.as_slice(),
+        [ClientAction::IccFileRead { op, .. }] if *op == data.op
+    ));
+
+    session.dispatcher.redispatch_to(timer_to, Ok(completed()));
+    let actions = session
+        .dispatcher
+        .test_take_queued_actions::<ClientAction>();
+    assert!(matches!(
+        actions.as_slice(),
+        [ClientAction::IccFileTimeout { op, .. }] if *op == data.op
+    ));
 }
 
 #[test]
