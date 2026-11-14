@@ -6,7 +6,7 @@
 //! activity. Motion and buttons apply at once; scroll is collected until
 //! `frame`. Client timestamps are replaced by the compositor clock.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest},
@@ -114,8 +114,10 @@ pub struct ZwlrVirtualPointerV1 {
     output: Option<OutputId>,
     /// Created by a manager whose bind was refused. All input is dropped.
     inert: bool,
-    /// Buttons this pointer pressed and the seat accepted.
-    pressed: BTreeSet<u32>,
+    /// Buttons this pointer pressed and the seat accepted, each with the seat's
+    /// press id for that press. A press id that no longer matches the seat means
+    /// another device has since released and re-pressed the button.
+    pressed: BTreeMap<u32, u64>,
     /// Scroll waiting for `frame`.
     scroll: PendingScroll,
 }
@@ -126,7 +128,7 @@ impl ZwlrVirtualPointerV1 {
             id,
             output,
             inert,
-            pressed: BTreeSet::new(),
+            pressed: BTreeMap::new(),
             scroll: PendingScroll::default(),
         }
     }
@@ -144,8 +146,26 @@ impl ZwlrVirtualPointerV1 {
     /// Input reaches the seat only from a live pointer while the session is
     /// active and no shutdown is under way, the same gates as the libinput
     /// event loop (`Libinput::process`, arm `Event`).
-    fn accepts_input(&self, state: &State, dispatcher: &Dispatcher) -> bool {
-        !self.inert && state.session_active && !dispatcher.shutdown_requested()
+    /// Before a request is accepted, buttons this pointer no longer owns are
+    /// forgotten, so they are never released on its behalf later.
+    fn accepts_input(&mut self, state: &State, dispatcher: &Dispatcher) -> bool {
+        let accepted = !self.inert && state.session_active && !dispatcher.shutdown_requested();
+        if accepted {
+            self.forget_stale(state);
+        }
+        accepted
+    }
+
+    /// `true` while the seat still holds `button` from the press `id` (this
+    /// pointer's press). A release by another device, then a press, makes it
+    /// false.
+    fn owns(state: &State, button: u32, id: u64) -> bool {
+        state.seat.pointer_button_press_id(button) == Some(id)
+    }
+
+    fn forget_stale(&mut self, state: &State) {
+        self.pressed
+            .retain(|button, id| Self::owns(state, *button, *id));
     }
 
     /// Layout rectangle that `motion_absolute` spans.
@@ -160,10 +180,10 @@ impl ZwlrVirtualPointerV1 {
         if self.pressed.is_empty() {
             return;
         }
-        let buttons: Vec<u32> = std::mem::take(&mut self.pressed).into_iter().collect();
+        let held: Vec<(u32, u64)> = std::mem::take(&mut self.pressed).into_iter().collect();
         let time = monotonic_time_msec();
-        for button in buttons {
-            if state.seat.pointer_button_pressed(button) {
+        for (button, id) in held {
+            if Self::owns(state, button, id) {
                 seat::handle_pointer_button(state, dispatcher, button, 0, time);
             }
         }
@@ -258,13 +278,13 @@ impl Object for ZwlrVirtualPointerV1 {
                 if !self.accepts_input(state, dispatcher) {
                     return Ok(());
                 }
-                seat::record_real_input(state, dispatcher);
                 let Some(rect) = self.absolute_rect(state) else {
                     return Ok(());
                 };
                 let Some((x, y)) = absolute_position(state, rect, x, y, x_extent, y_extent) else {
                     return Ok(());
                 };
+                seat::record_real_input(state, dispatcher);
                 seat::handle_pointer_motion_absolute(
                     state,
                     dispatcher,
@@ -290,17 +310,34 @@ impl Object for ZwlrVirtualPointerV1 {
                     }
                     return Ok(());
                 }
-                seat::record_real_input(state, dispatcher);
                 if pressed {
-                    if self.pressed.contains(&button) || state.seat.pointer_button_pressed(button) {
+                    if self.pressed.contains_key(&button)
+                        || state.seat.pointer_button_pressed(button)
+                    {
                         return Ok(());
                     }
-                    self.pressed.insert(button);
-                } else if !self.pressed.remove(&button)
-                    || !state.seat.pointer_button_pressed(button)
-                {
+                    seat::record_real_input(state, dispatcher);
+                    seat::handle_pointer_button(
+                        state,
+                        dispatcher,
+                        button,
+                        1,
+                        monotonic_time_msec(),
+                    );
+                    // Own the press only if the seat took it. A bound shortcut or
+                    // a lock gate can consume a press without the seat holding it.
+                    if let Some(id) = state.seat.pointer_button_press_id(button) {
+                        self.pressed.insert(button, id);
+                    }
                     return Ok(());
                 }
+                let Some(id) = self.pressed.remove(&button) else {
+                    return Ok(());
+                };
+                if !Self::owns(state, button, id) {
+                    return Ok(());
+                }
+                seat::record_real_input(state, dispatcher);
                 seat::handle_pointer_button(
                     state,
                     dispatcher,
@@ -798,5 +835,82 @@ mod tests {
         f.state.session_active = true;
         send(&mut f, 40, 4, &[]).unwrap();
         assert!(take_scroll_frames(&mut f).is_empty());
+    }
+
+    #[test]
+    fn inputs_the_seat_does_not_take_are_not_activity() {
+        let mut f = new_fixture();
+        send(&mut f, 40, 1, &[5, 10, 10, 0, 600]).unwrap();
+        assert!(f.state.seat.last_real_input().is_none());
+        send(&mut f, 40, 2, &[5, 0x111, 0]).unwrap();
+        assert!(f.state.seat.last_real_input().is_none());
+    }
+
+    #[test]
+    fn a_hardware_press_after_a_hardware_release_is_not_released_by_destroy() {
+        let mut f = new_fixture();
+        send(&mut f, 40, 2, &[5, 0x110, 1]).unwrap();
+        crate::seat::handle_pointer_button(&mut f.state, &mut f.dispatcher, 0x110, 0, 1);
+        crate::seat::handle_pointer_button(&mut f.state, &mut f.dispatcher, 0x110, 1, 2);
+        assert!(f.state.seat.pointer_button_pressed(0x110));
+        send(&mut f, 40, 8, &[]).unwrap();
+        assert!(f.state.seat.pointer_button_pressed(0x110));
+        assert_eq!(f.state.seat.pointer_button_count(), 1);
+    }
+
+    #[test]
+    fn a_stale_press_is_forgotten_by_the_next_accepted_request() {
+        let mut f = new_fixture();
+        send(&mut f, 40, 2, &[5, 0x110, 1]).unwrap();
+        crate::seat::handle_pointer_button(&mut f.state, &mut f.dispatcher, 0x110, 0, 1);
+        send(&mut f, 40, 0, &[5, fixed(1.0), fixed(1.0)]).unwrap();
+        let object_id = f.vp.object_id_for_wayland(40).unwrap();
+        let pointer = f
+            .state
+            .objects
+            .try_grab_object::<ZwlrVirtualPointerV1>(object_id)
+            .unwrap();
+        assert!(pointer.pressed.is_empty());
+    }
+
+    #[test]
+    fn input_is_dropped_while_shutdown_is_requested() {
+        let mut f = new_fixture();
+        focus_app(&mut f);
+        send(&mut f, 40, 3, &[5, 0, fixed(1.0)]).unwrap();
+        f.dispatcher
+            .request_shutdown(crate::runner::ShutdownReason::Signal(libc::SIGTERM));
+        send(&mut f, 40, 0, &[5, fixed(30.0), fixed(20.0)]).unwrap();
+        send(&mut f, 40, 2, &[5, 0x110, 1]).unwrap();
+        send(&mut f, 40, 4, &[]).unwrap();
+        assert_eq!(f.state.seat.pointer_position(), (0.0, 0.0));
+        assert!(!f.state.seat.pointer_button_pressed(0x110));
+        assert!(take_scroll_frames(&mut f).is_empty());
+        assert!(f.state.seat.last_real_input().is_none());
+    }
+
+    #[test]
+    fn a_press_released_after_a_session_pause_leaves_no_button_held() {
+        let mut f = new_fixture();
+        send(&mut f, 40, 2, &[5, 0x110, 1]).unwrap();
+        assert_eq!(f.state.seat.pointer_button_count(), 1);
+        f.state.session_active = false;
+        crate::seat::quiesce_for_session_pause(&mut f.state, &mut f.dispatcher);
+        assert_eq!(f.state.seat.pointer_button_count(), 0);
+        send(&mut f, 40, 2, &[5, 0x110, 0]).unwrap();
+        assert_eq!(f.state.seat.pointer_button_count(), 0);
+        assert!(!f.state.seat.pointer_button_pressed(0x110));
+    }
+
+    #[test]
+    fn axis_and_axis_discrete_on_one_axis_add_up_in_one_frame() {
+        let mut f = new_fixture();
+        focus_app(&mut f);
+        send(&mut f, 40, 3, &[5, 0, fixed(2.0)]).unwrap();
+        send(&mut f, 40, 7, &[5, 0, fixed(1.5), 2]).unwrap();
+        send(&mut f, 40, 4, &[]).unwrap();
+        let frames = take_scroll_frames(&mut f);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].vertical, Some(scroll(3.5, Some(2))));
     }
 }

@@ -357,7 +357,10 @@ pub struct SeatState {
     pub(crate) keyboard_focus: Option<SurfaceFocus>,
     keyboard_focus_history: VecDeque<SurfaceFocus>,
     pub(crate) pointer_button_count: u32,
-    pressed_buttons: BTreeSet<u32>,
+    /// Buttons held on this seat, each with the press id that took it down.
+    pressed_buttons: BTreeMap<u32, u64>,
+    /// Source of press ids. Bumped for every press the seat accepts.
+    button_press_epoch: u64,
     last_pointer_press: Option<PointerPressState>,
     last_keyboard_trigger: Option<KeyboardTriggerState>,
     cursor: CursorState,
@@ -420,7 +423,8 @@ impl Default for SeatState {
             keyboard_focus: None,
             keyboard_focus_history: VecDeque::new(),
             pointer_button_count: 0,
-            pressed_buttons: BTreeSet::new(),
+            pressed_buttons: BTreeMap::new(),
+            button_press_epoch: 0,
             last_pointer_press: None,
             last_keyboard_trigger: None,
             cursor,
@@ -1512,7 +1516,13 @@ impl SeatState {
 
     /// `true` while some device holds `button` down on this seat.
     pub(crate) fn pointer_button_pressed(&self, button: u32) -> bool {
-        self.pressed_buttons.contains(&button)
+        self.pressed_buttons.contains_key(&button)
+    }
+
+    /// The press id that holds `button` down, if any. A release clears it, so
+    /// a later press of the same button gets a new id.
+    pub(crate) fn pointer_button_press_id(&self, button: u32) -> Option<u64> {
+        self.pressed_buttons.get(&button).copied()
     }
 
     /// Number of buttons held down on this seat, for tests.
@@ -1755,7 +1765,10 @@ pub fn handle_pointer_button(
         .seat
         .record_pointer_button(button_state, serial, pointer_focus.map(|focus| focus.target));
     if button_state == 1 {
-        state.seat.pressed_buttons.insert(button);
+        // A press of a button already held keeps the first holder's id.
+        state.seat.button_press_epoch += 1;
+        let epoch = state.seat.button_press_epoch;
+        state.seat.pressed_buttons.entry(button).or_insert(epoch);
     } else {
         state.seat.pressed_buttons.remove(&button);
     }
@@ -1912,7 +1925,7 @@ pub fn gate_for_session_lock(state: &mut State, dispatcher: &mut Dispatcher) {
         abort_pointer_interactive_grab(state, dispatcher, time);
     }
     let keys = state.keyboard.pressed_keys().to_u32s();
-    let buttons: Vec<u32> = state.seat.pressed_buttons.iter().copied().collect();
+    let buttons: Vec<u32> = state.seat.pressed_buttons.keys().copied().collect();
     for key in keys {
         handle_keyboard_key(state, dispatcher, key, 0, time);
     }
@@ -1935,7 +1948,7 @@ pub fn quiesce_for_session_pause(state: &mut State, dispatcher: &mut Dispatcher)
         abort_pointer_interactive_grab(state, dispatcher, time);
     }
     let keys = state.keyboard.pressed_keys().to_u32s();
-    let buttons: Vec<u32> = state.seat.pressed_buttons.iter().copied().collect();
+    let buttons: Vec<u32> = state.seat.pressed_buttons.keys().copied().collect();
     for key in keys {
         handle_keyboard_key(state, dispatcher, key, 0, time);
     }
@@ -8685,7 +8698,7 @@ mod xdg_seat_tests {
         let client_id = ClientId::from_raw(7);
         let surface = fake_focus(client_id, WlSurfaceId::from(50));
         state.keyboard.update_key(30, true);
-        state.seat.pressed_buttons.insert(0x110);
+        state.seat.pressed_buttons.insert(0x110, 1);
         state.seat.pointer_button_count = 1;
         state.seat.keyboard_focus = Some(surface);
         state.seat.remember_keyboard_focus(surface);
