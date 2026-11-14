@@ -170,9 +170,6 @@ style = "fade"
 # Ctrl+Alt+F1..F12 switch VT (built in); bindings on those chords never fire.
 "Super+Escape" = { action = "quit" }
 "Super+Shift+C" = { action = "reload-config" }
-# Turn every output off. A key press, click, scroll, touch or pointer motion
-# turns them back on; releasing the binding's keys does not.
-# "Super+Shift+P" = { action = "power-off-outputs" }
 "Super+Return" = { action = "spawn", command = "alacritty" }
 "Super+Q" = { action = "close" }
 "Super+Left" = { action = "focus-previous" }
@@ -181,6 +178,9 @@ style = "fade"
 "Super+F" = { action = "toggle-fullscreen" }
 # Restore (or give back) compositor shortcuts when a VM or remote desktop grabbed them.
 "Super+Shift+Escape" = { action = "toggle-shortcuts-inhibit" }
+# Turn every output off. A key press, click, scroll, touch or pointer motion
+# turns them back on; releasing the binding's keys does not.
+# "Super+Shift+P" = { action = "power-off-outputs" }
 # Each output starts with four workspaces. Page Up and Page Down wrap through that list.
 "Super+Page_Up" = { action = "workspace-next" }
 "Super+Page_Down" = { action = "workspace-previous" }

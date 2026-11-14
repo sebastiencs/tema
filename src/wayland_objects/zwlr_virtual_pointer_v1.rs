@@ -319,6 +319,8 @@ impl Object for ZwlrVirtualPointerV1 {
                     {
                         return Ok(());
                     }
+                    // Only accepted presses wake: a duplicate press returned above,
+                    // and releases never reach this branch.
                     seat::record_real_input(state, dispatcher);
                     crate::output_power::wake_on_input(state, dispatcher);
                     seat::handle_pointer_button(

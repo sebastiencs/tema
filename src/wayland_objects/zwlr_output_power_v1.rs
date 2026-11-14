@@ -66,6 +66,9 @@ impl ZwlrOutputPowerV1 {
         let Some(output_id) = self.output_id else {
             return;
         };
+        if state.outputs.try_get(output_id).is_none() {
+            return;
+        }
         if !crate::output_power::set_output_power(state, dispatcher, output_id, on) {
             self.send_mode(state.output_powered(output_id), dispatcher);
         }

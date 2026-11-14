@@ -182,6 +182,29 @@ mod tests {
     }
 
     #[test]
+    fn a_bound_power_key_is_ignored_while_the_session_is_locked() {
+        use crate::config::{CompositorAction, RuntimeConfig};
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let id = state.insert_output(test_output_drm1(0, 0, 800, 600));
+        state.config = RuntimeConfig::parse_for_test(
+            r#"
+            [bindings]
+            "F1" = { action = "power-off-outputs" }
+            "#,
+            &state.xkb,
+        )
+        .unwrap();
+        state.session_lock.mark_locked_for_tests();
+        assert_eq!(
+            state.config.binding_for_key(&state.keyboard, 59),
+            Some(CompositorAction::PowerOffOutputs)
+        );
+        crate::seat::handle_keyboard_key(&mut state, &mut dispatcher, 59, 1, 20);
+        assert!(state.output_powered(id));
+    }
+
+    #[test]
     fn outputs_by_name_matches_names_and_rejects_unknown_ones() {
         let mut state = state_for_tests();
         let first = state.insert_output(test_output_drm1(0, 0, 800, 600));
