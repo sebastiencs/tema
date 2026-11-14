@@ -89,7 +89,7 @@ mod tests {
 
     use crate::{
         clients::{Arguments, Client, ClientId, ClientManagerAction, RawRequest},
-        globals::Global,
+        globals::{Global, Globals},
         input::SurfaceRect,
         object::{Object, RequestResult},
         protocol_generated::{Constants, NewId, WlPointerId, WlSurfaceId, WpPointerWarpV1Id},
@@ -178,7 +178,11 @@ mod tests {
     }
 
     #[test]
-    fn binding_creates_the_manager() {
+    fn the_warp_global_is_advertised_at_version_one() {
+        let mut globals = Globals::new();
+        globals.initialize();
+        assert!(globals.contains_interface(WpPointerWarpV1::INTERFACE_NAME));
+
         let mut state = state_for_tests();
         let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);

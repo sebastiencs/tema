@@ -166,6 +166,7 @@ mod tests {
             "zwlr_data_control_manager_v1",
             "ext_data_control_manager_v1",
             "zwp_virtual_keyboard_manager_v1",
+            "wp_pointer_warp_v1",
             "zwp_input_method_manager_v2",
             "zwlr_gamma_control_manager_v1",
             "hyprland_ctm_control_manager_v1",

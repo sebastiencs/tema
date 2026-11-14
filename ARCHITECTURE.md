@@ -185,6 +185,12 @@ The check runs before compositor bindings, the input-method grab, and the lock g
 
 `SwitchTo` is not sent when tema is nested under X11, because session control was not taken, or after session control has been released on shutdown. An error reply logs `could not switch to VT n: …` and leaves the session running. Pause, quiesce, and resume are the existing session pause path: `PauseDevice`, then `Active=false`, then the resume signals on the way back.
 
+## 5.3 Client pointer warps
+
+`wp_pointer_warp_v1` lets a client move the pointer onto its own window (SDL, Wine, Xwayland's `XWarpPointer`). The logic is in `src/input/pointer_warp.rs`. A warp may name the pointer-focus surface or any surface of the same root tree (its subsurfaces and popups). The serial must be the latest `wl_pointer.enter`, sent to that client. The point must be inside the named surface, and a pick at the destination must hit a surface of the same tree. When outputs exist the destination is rounded first, like every pointer move. A warp is refused while the session is inactive or locked, during a compositor move/resize grab or a drag, while the pointer is locked, and outside an active confinement. Refusals are silent: the protocol has no error.
+
+If the pointer stays on the focus surface, the client gets `wl_pointer.warp` (`motion` before version 11) and `frame`. If the pick lands on another surface of the tree, focus moves through the normal `leave`/`enter`. No relative motion is sent. The cursor outputs are refreshed, the outputs under the old and new positions are repainted, and pointer constraints are re-checked, so a persistent lock or confinement can activate at the new position. The global is hidden from sandboxed clients.
+
 ## 6. Linux Graphics Stack: The Lower Half
 
 This is the part that usually feels like a wall of acronyms:

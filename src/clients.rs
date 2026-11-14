@@ -1657,7 +1657,8 @@ impl Client {
         // Surface-local pointer values are logical. A wire-scaled client
         // receives them multiplied by S: positions, relative motion and gesture
         // deltas. Pinch scale and rotation are unitless. wl_touch is not
-        // advertised; tablet and wp_pointer_warp do not exist.
+        // advertised; tablet does not exist. wp_pointer_warp_v1 coordinates are
+        // converted from wire to logical before they reach the seat.
         let scale = dispatcher.wire_scale();
         match event {
             SeatClientEvent::PointerEnter { serial, surface, x, y } => {
