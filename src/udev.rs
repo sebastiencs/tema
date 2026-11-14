@@ -694,6 +694,9 @@ impl Udev {
     /// Let schedulers paint outputs whose DRM device is no longer waiting for a resume fd.
     fn confirm_ready_outputs(&self, state: &State, dispatcher: &mut Dispatcher) {
         for (output_id, output) in state.outputs.iter() {
+            if !output.enabled {
+                continue;
+            }
             let waiting = state
                 .drm
                 .try_get(output.backend.drm_id)
@@ -800,7 +803,7 @@ impl Udev {
             );
             let output_id = state.insert_output(output);
             self.place_output_automatically(output_id, state);
-            self.publish_output_node(output_id, state, dispatcher);
+            publish_output_global(state, dispatcher, output_id);
             let output_scheduler = state
                 .drm
                 .get(drm_id)
@@ -888,25 +891,6 @@ impl Udev {
         }
     }
 
-    fn publish_output_node(
-        &self,
-        output_id: OutputId,
-        state: &mut State,
-        dispatcher: &mut Dispatcher,
-    ) {
-        let global = WlOutputGlobal::new(output_id);
-        let (interface, version) = global.interface();
-        let global_name = state.insert_global(global);
-        if let Some(output) = state.outputs.try_get_mut(output_id) {
-            output.global_name = Some(global_name);
-        }
-        dispatcher.dispatch(ClientManagerAction::RegistryGlobalAdded {
-            name: global_name.as_u32(),
-            interface: interface.to_string(),
-            version,
-        });
-    }
-
     fn remove_output_node(
         &self,
         output_id: OutputId,
@@ -934,6 +918,7 @@ impl Udev {
             .outputs
             .iter()
             .filter(|(other_output_id, _)| *other_output_id != output_id)
+            .filter(|(_, output)| output.enabled)
             .filter_map(|(_, output)| output.logical_bounds().map(|bounds| bounds.x2()))
             .max()
             .unwrap_or(0);
@@ -990,7 +975,42 @@ impl Udev {
     }
 }
 
-fn sync_color_control_globals(state: &mut State, dispatcher: &mut Dispatcher) {
+pub(crate) fn publish_output_global(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    output_id: OutputId,
+) {
+    let global = WlOutputGlobal::new(output_id);
+    let (interface, version) = global.interface();
+    let global_name = state.insert_global(global);
+    if let Some(output) = state.outputs.try_get_mut(output_id) {
+        output.global_name = Some(global_name);
+    }
+    dispatcher.dispatch(ClientManagerAction::RegistryGlobalAdded {
+        name: global_name.as_u32(),
+        interface: interface.to_string(),
+        version,
+    });
+}
+
+/// Withdraw an output's `wl_output` global; the output stays in `state.outputs`.
+pub(crate) fn withdraw_output_global(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    output_id: OutputId,
+) {
+    let global_name = state
+        .outputs
+        .try_get_mut(output_id)
+        .and_then(|output| output.global_name.take());
+    if let Some(global_name) = global_name {
+        let _ = state.remove_global(global_name);
+        dispatcher
+            .dispatch(ClientManagerAction::RegistryGlobalRemoved { name: global_name.as_u32() });
+    }
+}
+
+pub(crate) fn sync_color_control_globals(state: &mut State, dispatcher: &mut Dispatcher) {
     sync_color_control_global(
         state,
         dispatcher,

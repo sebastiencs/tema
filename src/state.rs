@@ -366,6 +366,8 @@ pub struct OutputManagementState {
     pub serial_number: String,
     /// Client `set_scale`, until restart or a change of this output's config section.
     pub scale_override: Option<FractionalScale>,
+    /// A client disabled this output. Kept until a client enables it or tema restarts.
+    pub disabled: bool,
 }
 
 /// EDID serial number as wlroots reports it.
@@ -489,7 +491,7 @@ impl Output {
         self.model = model;
         self.name = name;
         self.description = description;
-        self.enabled = true;
+        self.enabled = !self.management.disabled;
         self.gamma_lut_size = drm.output_gamma_size(self.drm_crtc_id);
         self.ctm_supported = drm.output_supports_ctm(self.drm_crtc_id);
         self.vrr_capable = drm.output_vrr_capable(self.drm_crtc_id);
@@ -4855,12 +4857,16 @@ impl State {
         output_id
     }
 
-    pub fn remove_output(
+    /// What an output leaving the layout takes with it: capture sessions, its lock
+    /// surface, its workspace group (workspaces move to another output's group) and the
+    /// active-output slot. Hot-unplug calls it after removing the output; a client
+    /// disable calls it while the output is still enabled, so floating windows are
+    /// translated to their new output.
+    pub(crate) fn detach_output_from_layout(
         &mut self,
         output_id: OutputId,
         dispatcher: &mut crate::runner::Dispatcher,
-    ) -> Option<Output> {
-        let removed = self.outputs.remove(output_id)?;
+    ) {
         crate::capture::output_removed(self, dispatcher, output_id);
         if let Some(lock_surface) = self.session_lock.detach_output(output_id) {
             if let Some(lock_surface) = lock_surface.try_ref_mut(self) {
@@ -4891,8 +4897,21 @@ impl State {
             let _ = self.workspace_groups.remove(group_id);
         }
         if self.active_output == Some(output_id) {
-            self.active_output = self.outputs.iter().next().map(|(other_id, _)| other_id);
+            self.active_output = self
+                .outputs
+                .iter()
+                .find(|(other_id, other)| *other_id != output_id && other.enabled)
+                .map(|(other_id, _)| other_id);
         }
+    }
+
+    pub fn remove_output(
+        &mut self,
+        output_id: OutputId,
+        dispatcher: &mut crate::runner::Dispatcher,
+    ) -> Option<Output> {
+        let removed = self.outputs.remove(output_id)?;
+        self.detach_output_from_layout(output_id, dispatcher);
         crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::refresh_dmabuf_feedback(
             self, dispatcher,
         );
@@ -5554,6 +5573,54 @@ mod tests {
         },
         std::time::Duration,
     };
+
+    #[test]
+    fn detach_moves_workspaces_while_the_output_is_still_enabled() {
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let dp1 = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1920, 1080));
+        let hdmi = state.insert_output(test_output_with_crtc_name(backend, 2, 1920, 0, 2560, 1440));
+        let (_, object_id) = state.insert_object(WlSurface::new(
+            WlSurfaceId::from(21u32),
+            ClientId::from_raw(10),
+            6,
+        ));
+        {
+            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            surface.test_map(ObjectId::from(1usize), 0, 0, 120, 100);
+        }
+        let root_surface = root(&state, object_id);
+        state.register_root_surface(root_surface);
+        crate::test_support::insert_window(&mut state, root_surface);
+        state.managed_window_mut(root_surface).unwrap().mode = ManagedWindowMode::Floating;
+        let workspace = state.active_workspace_for_output(dp1).unwrap();
+        state.assign_root_surface_to_workspace(root_surface, workspace);
+        let before = root_surface.try_ref(&state).unwrap().root_position();
+
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        state.detach_output_from_layout(dp1, &mut dispatcher);
+
+        assert!(state.workspace_group_for_output(dp1).is_none());
+        assert_eq!(state.workspace_output_id(workspace), Some(hdmi));
+        let after = root_surface.try_ref(&state).unwrap().root_position();
+        assert_eq!((after.0 - before.0, after.1 - before.1), (1920, 0));
+    }
+
+    #[test]
+    fn active_output_skips_disabled_outputs() {
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let first = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 100, 100));
+        let second = state.insert_output(test_output_with_crtc_name(backend, 2, 100, 0, 100, 100));
+        let third = state.insert_output(test_output_with_crtc_name(backend, 3, 200, 0, 100, 100));
+        state.outputs[second].enabled = false;
+        state.active_output = Some(first);
+
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        state.detach_output_from_layout(first, &mut dispatcher);
+
+        assert_eq!(state.active_output, Some(third));
+    }
 
     #[test]
     fn output_wants_crtc_needs_enabled_and_powered() {

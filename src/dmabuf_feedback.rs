@@ -125,6 +125,9 @@ pub fn build(
 pub fn collect_scanout(state: &State) -> Vec<ScanoutFormats> {
     let mut offers = Vec::new();
     for (output_id, output) in state.outputs.iter() {
+        if !output.enabled {
+            continue;
+        }
         let Some(drm) = state.drm.try_get(output.backend.drm_id) else {
             continue;
         };
