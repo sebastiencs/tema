@@ -29,6 +29,11 @@ pub(crate) fn set_output_power(
     output.powered = on;
     log::info!("output {}: power {}", output.name, if on { "on" } else { "off" });
     dispatcher.dispatch_to(output_id, DrmAction::SyncPower);
+    if !on {
+        crate::wayland_objects::ext_session_lock_v1::on_output_powered_off(
+            state, output_id, dispatcher,
+        );
+    }
     true
 }
 
