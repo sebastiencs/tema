@@ -162,6 +162,7 @@ wayland_id! {
   WpFifoV1Id,
   WpFractionalScaleManagerV1Id,
   WpFractionalScaleV1Id,
+  WpPointerWarpV1Id,
   WpSecurityContextManagerV1Id,
   WpSecurityContextV1Id,
   WpSinglePixelBufferManagerV1Id,
@@ -209,6 +210,14 @@ wayland_id! {
   ZwpTextInputManagerV3Id,
   ZxdgDecorationManagerV1Id,
   ZxdgToplevelDecorationV1Id,
+  ZxdgExporterV1Id,
+  ZxdgImporterV1Id,
+  ZxdgExportedV1Id,
+  ZxdgImportedV1Id,
+  ZxdgExporterV2Id,
+  ZxdgImporterV2Id,
+  ZxdgExportedV2Id,
+  ZxdgImportedV2Id,
   ZxdgOutputManagerV1Id,
   ZxdgOutputV1Id,
   XdgToplevelDragManagerV1Id,
@@ -222,12 +231,21 @@ wayland_id! {
   ZwlrDataControlOfferV1Id,
   ZwlrForeignToplevelManagerV1Id,
   ZwlrForeignToplevelHandleV1Id,
+  ZwlrOutputManagerV1Id,
+  ZwlrOutputHeadV1Id,
+  ZwlrOutputModeV1Id,
+  ZwlrOutputConfigurationV1Id,
+  ZwlrOutputConfigurationHeadV1Id,
   ZwlrScreencopyManagerV1Id,
   ZwlrScreencopyFrameV1Id,
   ZwlrGammaControlManagerV1Id,
   ZwlrGammaControlV1Id,
   ZwlrLayerShellV1Id,
   ZwlrLayerSurfaceV1Id,
+  ZwlrOutputPowerManagerV1Id,
+  ZwlrOutputPowerV1Id,
+  ZwlrVirtualPointerV1Id,
+  ZwlrVirtualPointerManagerV1Id,
   ZwpInputMethodV2Id,
   ZwpInputPopupSurfaceV2Id,
   ZwpInputMethodKeyboardGrabV2Id,
@@ -15889,6 +15907,81 @@ pub mod wp_fractional_scale_v1 {
     }
 }
 
+/// Reposition the pointer to a location on a surface
+///
+/// This global interface allows applications to request the pointer to be
+/// moved to a position relative to a wl_surface.
+///
+/// Note that if the desired behavior is to constrain the pointer to an area
+/// or lock it to a position, this protocol does not provide a reliable way
+/// to do that. The pointer constraint and pointer lock protocols should be
+/// used for those use cases instead.
+///
+/// Warning! The protocol described in this file is currently in the testing
+/// phase. Backward compatible changes may be added together with the
+/// corresponding interface version bump. Backward incompatible changes can
+/// only be done by creating a new major version of the extension.
+pub mod wp_pointer_warp_v1 {
+    use super::*;
+    impl Constants for crate::wayland_objects::wp_pointer_warp_v1::WpPointerWarpV1 {
+        const INTERFACE_NAME: &'static str = "wp_pointer_warp_v1";
+        const INTERFACE_VERSION: u32 = 1;
+    }
+    impl crate::object::IdToObject for WpPointerWarpV1Id {
+        type Object = crate::wayland_objects::wp_pointer_warp_v1::WpPointerWarpV1;
+    }
+    impl crate::object::ObjectWithId for crate::wayland_objects::wp_pointer_warp_v1::WpPointerWarpV1 {
+        type Id = WpPointerWarpV1Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Destroy the warp manager
+        ///
+        /// Destroy the pointer warp manager.
+        Destroy,
+        /// Reposition the pointer
+        ///
+        /// Request the compositor to move the pointer to a surface-local position.
+        /// Whether or not the compositor honors the request is implementation defined,
+        /// but it should
+        /// - honor it if the surface has pointer focus, including
+        /// when it has an implicit pointer grab
+        /// - reject it if the enter serial is incorrect
+        /// - reject it if the requested position is outside of the surface
+        ///
+        /// Note that the enter serial is valid for any surface of the client,
+        /// and does not have to be from the surface the pointer is warped to.
+        WarpPointer {
+            /// Surface to position the pointer on,
+            surface: WlSurfaceId,
+            /// The pointer that should be repositioned,
+            pointer: WlPointerId,
+            x: f32,
+            y: f32,
+            /// Serial number of the enter event,
+            serial: u32,
+        },
+    }
+    impl Parser for crate::wayland_objects::wp_pointer_warp_v1::WpPointerWarpV1 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => Destroy,
+                1 => WarpPointer {
+                    surface: req.id()?,
+                    pointer: req.id()?,
+                    x: req.fixed()?,
+                    y: req.fixed()?,
+                    serial: req.uint()?,
+                },
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+}
+
 /// Client security context manager
 ///
 /// This interface allows a client to register a new Wayland connection to
@@ -20946,6 +21039,530 @@ pub mod zxdg_toplevel_decoration_v1 {
     }
 }
 
+/// Interface for exporting surfaces
+///
+/// A global interface used for exporting surfaces that can later be imported
+/// using xdg_importer.
+pub mod zxdg_exporter_v1 {
+    use super::*;
+    impl Constants for crate::wayland_objects::zxdg_exporter_v1::ZxdgExporterV1 {
+        const INTERFACE_NAME: &'static str = "zxdg_exporter_v1";
+        const INTERFACE_VERSION: u32 = 1;
+    }
+    impl crate::object::IdToObject for ZxdgExporterV1Id {
+        type Object = crate::wayland_objects::zxdg_exporter_v1::ZxdgExporterV1;
+    }
+    impl crate::object::ObjectWithId for crate::wayland_objects::zxdg_exporter_v1::ZxdgExporterV1 {
+        type Id = ZxdgExporterV1Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Destroy the xdg_exporter object
+        ///
+        /// Notify the compositor that the xdg_exporter object will no longer be
+        /// used.
+        Destroy,
+        /// Export a surface
+        ///
+        /// The export request exports the passed surface so that it can later be
+        /// imported via xdg_importer. When called, a new xdg_exported object will
+        /// be created and xdg_exported.handle will be sent immediately. See the
+        /// corresponding interface and event for details.
+        ///
+        /// A surface may be exported multiple times, and each exported handle may
+        /// be used to create an xdg_imported multiple times. Only xdg_surface
+        /// surfaces may be exported.
+        Export {
+            /// The new xdg_exported object,
+            id: ZxdgExportedV1Id,
+            /// The surface to export,
+            surface: WlSurfaceId,
+        },
+    }
+    impl Parser for crate::wayland_objects::zxdg_exporter_v1::ZxdgExporterV1 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => Destroy,
+                1 => Export { id: req.id()?, surface: req.id()? },
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+}
+
+/// Interface for importing surfaces
+///
+/// A global interface used for importing surfaces exported by xdg_exporter.
+/// With this interface, a client can create a reference to a surface of
+/// another client.
+pub mod zxdg_importer_v1 {
+    use super::*;
+    impl Constants for crate::wayland_objects::zxdg_importer_v1::ZxdgImporterV1 {
+        const INTERFACE_NAME: &'static str = "zxdg_importer_v1";
+        const INTERFACE_VERSION: u32 = 1;
+    }
+    impl crate::object::IdToObject for ZxdgImporterV1Id {
+        type Object = crate::wayland_objects::zxdg_importer_v1::ZxdgImporterV1;
+    }
+    impl crate::object::ObjectWithId for crate::wayland_objects::zxdg_importer_v1::ZxdgImporterV1 {
+        type Id = ZxdgImporterV1Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Destroy the xdg_importer object
+        ///
+        /// Notify the compositor that the xdg_importer object will no longer be
+        /// used.
+        Destroy,
+        /// Import a surface
+        ///
+        /// The import request imports a surface from any client given a handle
+        /// retrieved by exporting said surface using xdg_exporter.export. When
+        /// called, a new xdg_imported object will be created. This new object
+        /// represents the imported surface, and the importing client can
+        /// manipulate its relationship using it. See xdg_imported for details.
+        Import {
+            /// The new xdg_imported object,
+            id: ZxdgImportedV1Id,
+            /// The exported surface handle,
+            handle: String,
+        },
+    }
+    impl Parser for crate::wayland_objects::zxdg_importer_v1::ZxdgImporterV1 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => Destroy,
+                1 => Import { id: req.id()?, handle: req.string()? },
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+}
+
+/// An exported surface handle
+///
+/// An xdg_exported object represents an exported reference to a surface. The
+/// exported surface may be referenced as long as the xdg_exported object not
+/// destroyed. Destroying the xdg_exported invalidates any relationship the
+/// importer may have established using xdg_imported.
+pub mod zxdg_exported_v1 {
+    use super::*;
+    impl Constants for crate::wayland_objects::zxdg_exported_v1::ZxdgExportedV1 {
+        const INTERFACE_NAME: &'static str = "zxdg_exported_v1";
+        const INTERFACE_VERSION: u32 = 1;
+    }
+    impl crate::object::IdToObject for ZxdgExportedV1Id {
+        type Object = crate::wayland_objects::zxdg_exported_v1::ZxdgExportedV1;
+    }
+    impl crate::object::ObjectWithId for crate::wayland_objects::zxdg_exported_v1::ZxdgExportedV1 {
+        type Id = ZxdgExportedV1Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Unexport the exported surface
+        ///
+        /// Revoke the previously exported surface. This invalidates any
+        /// relationship the importer may have set up using the xdg_imported created
+        /// given the handle sent via xdg_exported.handle.
+        Destroy,
+    }
+    impl Parser for crate::wayland_objects::zxdg_exported_v1::ZxdgExportedV1 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => Destroy,
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+    #[derive(Debug)]
+    pub enum Event {
+        /// The exported surface handle
+        ///
+        /// The handle event contains the unique handle of this exported surface
+        /// reference. It may be shared with any client, which then can use it to
+        /// import the surface by calling xdg_importer.import. A handle may be
+        /// used to import the surface multiple times.
+        Handle {
+            /// The exported surface handle,
+            handle: String,
+        },
+    }
+    impl EventWriter for crate::wayland_objects::zxdg_exported_v1::ZxdgExportedV1 {
+        type Event = Event;
+        fn object_id(&self) -> WaylandId {
+            use crate::object::Object;
+            self.id()
+        }
+        fn to_raw_event(&self, event: Event) -> RawEvent {
+            use {crate::object::Object, Event::*};
+            match event {
+                Handle { handle } => {
+                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    raw.string(handle);
+                    raw
+                }
+            }
+        }
+    }
+}
+
+/// An imported surface handle
+///
+/// An xdg_imported object represents an imported reference to surface exported
+/// by some client. A client can use this interface to manipulate
+/// relationships between its own surfaces and the imported surface.
+pub mod zxdg_imported_v1 {
+    use super::*;
+    impl Constants for crate::wayland_objects::zxdg_imported_v1::ZxdgImportedV1 {
+        const INTERFACE_NAME: &'static str = "zxdg_imported_v1";
+        const INTERFACE_VERSION: u32 = 1;
+    }
+    impl crate::object::IdToObject for ZxdgImportedV1Id {
+        type Object = crate::wayland_objects::zxdg_imported_v1::ZxdgImportedV1;
+    }
+    impl crate::object::ObjectWithId for crate::wayland_objects::zxdg_imported_v1::ZxdgImportedV1 {
+        type Id = ZxdgImportedV1Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Destroy the xdg_imported object
+        ///
+        /// Notify the compositor that it will no longer use the xdg_imported
+        /// object. Any relationship that may have been set up will at this point
+        /// be invalidated.
+        Destroy,
+        /// Set as the parent of some surface
+        ///
+        /// Set the imported surface as the parent of some surface of the client.
+        /// The passed surface must be a toplevel xdg_surface. Calling this function
+        /// sets up a surface to surface relation with the same stacking and positioning
+        /// semantics as xdg_surface.set_parent.
+        SetParentOf {
+            /// The child surface,
+            surface: WlSurfaceId,
+        },
+    }
+    impl Parser for crate::wayland_objects::zxdg_imported_v1::ZxdgImportedV1 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => Destroy,
+                1 => SetParentOf { surface: req.id()? },
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+    #[derive(Debug)]
+    pub enum Event {
+        /// The imported surface handle has been destroyed
+        ///
+        /// The imported surface handle has been destroyed and any relationship set
+        /// up has been invalidated. This may happen for various reasons, for
+        /// example if the exported surface or the exported surface handle has been
+        /// destroyed, if the handle used for importing was invalid.
+        Destroyed,
+    }
+    impl EventWriter for crate::wayland_objects::zxdg_imported_v1::ZxdgImportedV1 {
+        type Event = Event;
+        fn object_id(&self) -> WaylandId {
+            use crate::object::Object;
+            self.id()
+        }
+        fn to_raw_event(&self, event: Event) -> RawEvent {
+            use {crate::object::Object, Event::*};
+            match event {
+                Destroyed {} => {
+                    let mut raw = RawEvent::new(self.id(), 0, 0);
+                    raw
+                }
+            }
+        }
+    }
+}
+
+/// Interface for exporting surfaces
+///
+/// A global interface used for exporting surfaces that can later be imported
+/// using xdg_importer.
+pub mod zxdg_exporter_v2 {
+    use super::*;
+    impl Constants for crate::wayland_objects::zxdg_exporter_v2::ZxdgExporterV2 {
+        const INTERFACE_NAME: &'static str = "zxdg_exporter_v2";
+        const INTERFACE_VERSION: u32 = 1;
+    }
+    impl crate::object::IdToObject for ZxdgExporterV2Id {
+        type Object = crate::wayland_objects::zxdg_exporter_v2::ZxdgExporterV2;
+    }
+    impl crate::object::ObjectWithId for crate::wayland_objects::zxdg_exporter_v2::ZxdgExporterV2 {
+        type Id = ZxdgExporterV2Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Destroy the xdg_exporter object
+        ///
+        /// Notify the compositor that the xdg_exporter object will no longer be
+        /// used.
+        Destroy,
+        /// Export a toplevel surface
+        ///
+        /// The export_toplevel request exports the passed surface so that it can later be
+        /// imported via xdg_importer. When called, a new xdg_exported object will
+        /// be created and xdg_exported.handle will be sent immediately. See the
+        /// corresponding interface and event for details.
+        ///
+        /// A surface may be exported multiple times, and each exported handle may
+        /// be used to create an xdg_imported multiple times. Only xdg_toplevel
+        /// equivalent surfaces may be exported, otherwise an invalid_surface
+        /// protocol error is sent.
+        ExportToplevel {
+            /// The new xdg_exported object,
+            id: ZxdgExportedV2Id,
+            /// The surface to export,
+            surface: WlSurfaceId,
+        },
+    }
+    impl Parser for crate::wayland_objects::zxdg_exporter_v2::ZxdgExporterV2 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => Destroy,
+                1 => ExportToplevel { id: req.id()?, surface: req.id()? },
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+    /// Error values
+    ///
+    /// These errors can be emitted in response to invalid xdg_exporter
+    /// requests.
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+    pub enum Error {
+        /// Surface is not an xdg_toplevel,
+        InvalidSurface = 0,
+    }
+}
+
+/// Interface for importing surfaces
+///
+/// A global interface used for importing surfaces exported by xdg_exporter.
+/// With this interface, a client can create a reference to a surface of
+/// another client.
+pub mod zxdg_importer_v2 {
+    use super::*;
+    impl Constants for crate::wayland_objects::zxdg_importer_v2::ZxdgImporterV2 {
+        const INTERFACE_NAME: &'static str = "zxdg_importer_v2";
+        const INTERFACE_VERSION: u32 = 1;
+    }
+    impl crate::object::IdToObject for ZxdgImporterV2Id {
+        type Object = crate::wayland_objects::zxdg_importer_v2::ZxdgImporterV2;
+    }
+    impl crate::object::ObjectWithId for crate::wayland_objects::zxdg_importer_v2::ZxdgImporterV2 {
+        type Id = ZxdgImporterV2Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Destroy the xdg_importer object
+        ///
+        /// Notify the compositor that the xdg_importer object will no longer be
+        /// used.
+        Destroy,
+        /// Import a toplevel surface
+        ///
+        /// The import_toplevel request imports a surface from any client given a handle
+        /// retrieved by exporting said surface using xdg_exporter.export_toplevel.
+        /// When called, a new xdg_imported object will be created. This new object
+        /// represents the imported surface, and the importing client can
+        /// manipulate its relationship using it. See xdg_imported for details.
+        ImportToplevel {
+            /// The new xdg_imported object,
+            id: ZxdgImportedV2Id,
+            /// The exported surface handle,
+            handle: String,
+        },
+    }
+    impl Parser for crate::wayland_objects::zxdg_importer_v2::ZxdgImporterV2 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => Destroy,
+                1 => ImportToplevel { id: req.id()?, handle: req.string()? },
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+}
+
+/// An exported surface handle
+///
+/// An xdg_exported object represents an exported reference to a surface. The
+/// exported surface may be referenced as long as the xdg_exported object not
+/// destroyed. Destroying the xdg_exported invalidates any relationship the
+/// importer may have established using xdg_imported.
+pub mod zxdg_exported_v2 {
+    use super::*;
+    impl Constants for crate::wayland_objects::zxdg_exported_v2::ZxdgExportedV2 {
+        const INTERFACE_NAME: &'static str = "zxdg_exported_v2";
+        const INTERFACE_VERSION: u32 = 1;
+    }
+    impl crate::object::IdToObject for ZxdgExportedV2Id {
+        type Object = crate::wayland_objects::zxdg_exported_v2::ZxdgExportedV2;
+    }
+    impl crate::object::ObjectWithId for crate::wayland_objects::zxdg_exported_v2::ZxdgExportedV2 {
+        type Id = ZxdgExportedV2Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Unexport the exported surface
+        ///
+        /// Revoke the previously exported surface. This invalidates any
+        /// relationship the importer may have set up using the xdg_imported created
+        /// given the handle sent via xdg_exported.handle.
+        Destroy,
+    }
+    impl Parser for crate::wayland_objects::zxdg_exported_v2::ZxdgExportedV2 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => Destroy,
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+    #[derive(Debug)]
+    pub enum Event {
+        /// The exported surface handle
+        ///
+        /// The handle event contains the unique handle of this exported surface
+        /// reference. It may be shared with any client, which then can use it to
+        /// import the surface by calling xdg_importer.import_toplevel. A handle
+        /// may be used to import the surface multiple times.
+        Handle {
+            /// The exported surface handle,
+            handle: String,
+        },
+    }
+    impl EventWriter for crate::wayland_objects::zxdg_exported_v2::ZxdgExportedV2 {
+        type Event = Event;
+        fn object_id(&self) -> WaylandId {
+            use crate::object::Object;
+            self.id()
+        }
+        fn to_raw_event(&self, event: Event) -> RawEvent {
+            use {crate::object::Object, Event::*};
+            match event {
+                Handle { handle } => {
+                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    raw.string(handle);
+                    raw
+                }
+            }
+        }
+    }
+}
+
+/// An imported surface handle
+///
+/// An xdg_imported object represents an imported reference to surface exported
+/// by some client. A client can use this interface to manipulate
+/// relationships between its own surfaces and the imported surface.
+pub mod zxdg_imported_v2 {
+    use super::*;
+    impl Constants for crate::wayland_objects::zxdg_imported_v2::ZxdgImportedV2 {
+        const INTERFACE_NAME: &'static str = "zxdg_imported_v2";
+        const INTERFACE_VERSION: u32 = 1;
+    }
+    impl crate::object::IdToObject for ZxdgImportedV2Id {
+        type Object = crate::wayland_objects::zxdg_imported_v2::ZxdgImportedV2;
+    }
+    impl crate::object::ObjectWithId for crate::wayland_objects::zxdg_imported_v2::ZxdgImportedV2 {
+        type Id = ZxdgImportedV2Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Destroy the xdg_imported object
+        ///
+        /// Notify the compositor that it will no longer use the xdg_imported
+        /// object. Any relationship that may have been set up will at this point
+        /// be invalidated.
+        Destroy,
+        /// Set as the parent of some surface
+        ///
+        /// Set the imported surface as the parent of some surface of the client.
+        /// The passed surface must be an xdg_toplevel equivalent, otherwise an
+        /// invalid_surface protocol error is sent. Calling this function sets up
+        /// a surface to surface relation with the same stacking and positioning
+        /// semantics as xdg_toplevel.set_parent.
+        SetParentOf {
+            /// The child surface,
+            surface: WlSurfaceId,
+        },
+    }
+    impl Parser for crate::wayland_objects::zxdg_imported_v2::ZxdgImportedV2 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => Destroy,
+                1 => SetParentOf { surface: req.id()? },
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+    #[derive(Debug)]
+    pub enum Event {
+        /// The imported surface handle has been destroyed
+        ///
+        /// The imported surface handle has been destroyed and any relationship set
+        /// up has been invalidated. This may happen for various reasons, for
+        /// example if the exported surface or the exported surface handle has been
+        /// destroyed, if the handle used for importing was invalid.
+        Destroyed,
+    }
+    impl EventWriter for crate::wayland_objects::zxdg_imported_v2::ZxdgImportedV2 {
+        type Event = Event;
+        fn object_id(&self) -> WaylandId {
+            use crate::object::Object;
+            self.id()
+        }
+        fn to_raw_event(&self, event: Event) -> RawEvent {
+            use {crate::object::Object, Event::*};
+            match event {
+                Destroyed {} => {
+                    let mut raw = RawEvent::new(self.id(), 0, 0);
+                    raw
+                }
+            }
+        }
+    }
+    /// Error values
+    ///
+    /// These errors can be emitted in response to invalid xdg_imported
+    /// requests.
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+    pub enum Error {
+        /// Surface is not an xdg_toplevel,
+        InvalidSurface = 0,
+    }
+}
+
 /// Manage xdg_output objects
 ///
 /// A global factory interface for xdg_output objects.
@@ -22659,6 +23276,838 @@ pub mod zwlr_foreign_toplevel_handle_v1 {
     }
 }
 
+/// Output device configuration manager
+///
+/// This interface is a manager that allows reading and writing the current
+/// output device configuration.
+///
+/// Output devices that display pixels (e.g. a physical monitor or a virtual
+/// output in a window) are represented as heads. Heads cannot be created nor
+/// destroyed by the client, but they can be enabled or disabled and their
+/// properties can be changed. Each head may have one or more available modes.
+///
+/// Whenever a head appears (e.g. a monitor is plugged in), it will be
+/// advertised via the head event. Immediately after the output manager is
+/// bound, all current heads are advertised.
+///
+/// Whenever a head's properties change, the relevant wlr_output_head events
+/// will be sent. Not all head properties will be sent: only properties that
+/// have changed need to.
+///
+/// Whenever a head disappears (e.g. a monitor is unplugged), a
+/// wlr_output_head.finished event will be sent.
+///
+/// After one or more heads appear, change or disappear, the done event will
+/// be sent. It carries a serial which can be used in a create_configuration
+/// request to update heads properties.
+///
+/// The information obtained from this protocol should only be used for output
+/// configuration purposes. This protocol is not designed to be a generic
+/// output property advertisement protocol for regular clients. Instead,
+/// protocols such as xdg-output should be used.
+pub mod zwlr_output_manager_v1 {
+    use super::*;
+    impl Constants for crate::wayland_objects::zwlr_output_manager_v1::ZwlrOutputManagerV1 {
+        const INTERFACE_NAME: &'static str = "zwlr_output_manager_v1";
+        const INTERFACE_VERSION: u32 = 4;
+    }
+    impl crate::object::IdToObject for ZwlrOutputManagerV1Id {
+        type Object = crate::wayland_objects::zwlr_output_manager_v1::ZwlrOutputManagerV1;
+    }
+    impl crate::object::ObjectWithId
+        for crate::wayland_objects::zwlr_output_manager_v1::ZwlrOutputManagerV1
+    {
+        type Id = ZwlrOutputManagerV1Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Create a new output configuration object
+        ///
+        /// Create a new output configuration object. This allows to update head
+        /// properties.
+        CreateConfiguration { id: ZwlrOutputConfigurationV1Id, serial: u32 },
+        /// Stop sending events
+        ///
+        /// Indicates the client no longer wishes to receive events for output
+        /// configuration changes. However the compositor may emit further events,
+        /// until the finished event is emitted.
+        ///
+        /// The client must not send any more requests after this one.
+        Stop,
+    }
+    impl Parser for crate::wayland_objects::zwlr_output_manager_v1::ZwlrOutputManagerV1 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => CreateConfiguration { id: req.id()?, serial: req.uint()? },
+                1 => Stop,
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+    #[derive(Debug)]
+    pub enum Event {
+        /// Introduce a new head
+        ///
+        /// This event introduces a new head. This happens whenever a new head
+        /// appears (e.g. a monitor is plugged in) or after the output manager is
+        /// bound.
+        Head { head: ZwlrOutputHeadV1Id },
+        /// Sent all information about current configuration
+        ///
+        /// This event is sent after all information has been sent after binding to
+        /// the output manager object and after any subsequent changes. This applies
+        /// to child head and mode objects as well. In other words, this event is
+        /// sent whenever a head or mode is created or destroyed and whenever one of
+        /// their properties has been changed. Not all state is re-sent each time
+        /// the current configuration changes: only the actual changes are sent.
+        ///
+        /// This allows changes to the output configuration to be seen as atomic,
+        /// even if they happen via multiple events.
+        ///
+        /// A serial is sent to be used in a future create_configuration request.
+        Done {
+            /// Current configuration serial,
+            serial: u32,
+        },
+        /// The compositor has finished with the manager
+        ///
+        /// This event indicates that the compositor is done sending manager events.
+        /// The compositor will destroy the object immediately after sending this
+        /// event, so it will become invalid and the client should release any
+        /// resources associated with it.
+        Finished,
+    }
+    impl EventWriter for crate::wayland_objects::zwlr_output_manager_v1::ZwlrOutputManagerV1 {
+        type Event = Event;
+        fn object_id(&self) -> WaylandId {
+            use crate::object::Object;
+            self.id()
+        }
+        fn to_raw_event(&self, event: Event) -> RawEvent {
+            use {crate::object::Object, Event::*};
+            match event {
+                Head { head } => {
+                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    raw.id(head);
+                    raw
+                }
+                Done { serial } => {
+                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    raw.uint(serial);
+                    raw
+                }
+                Finished {} => {
+                    let mut raw = RawEvent::new(self.id(), 2, 0);
+                    raw
+                }
+            }
+        }
+    }
+}
+
+/// Output device
+///
+/// A head is an output device. The difference between a wl_output object and
+/// a head is that heads are advertised even if they are turned off. A head
+/// object only advertises properties and cannot be used directly to change
+/// them.
+///
+/// A head has some read-only properties: modes, name, description and
+/// physical_size. These cannot be changed by clients.
+///
+/// Other properties can be updated via a wlr_output_configuration object.
+///
+/// Properties sent via this interface are applied atomically via the
+/// wlr_output_manager.done event. No guarantees are made regarding the order
+/// in which properties are sent.
+pub mod zwlr_output_head_v1 {
+    use super::*;
+    impl Constants for crate::wayland_objects::zwlr_output_head_v1::ZwlrOutputHeadV1 {
+        const INTERFACE_NAME: &'static str = "zwlr_output_head_v1";
+        const INTERFACE_VERSION: u32 = 4;
+    }
+    impl crate::object::IdToObject for ZwlrOutputHeadV1Id {
+        type Object = crate::wayland_objects::zwlr_output_head_v1::ZwlrOutputHeadV1;
+    }
+    impl crate::object::ObjectWithId for crate::wayland_objects::zwlr_output_head_v1::ZwlrOutputHeadV1 {
+        type Id = ZwlrOutputHeadV1Id;
+    }
+    /// Minimum interface version for the `release` message (XML `since` / `version`).
+    pub const RELEASE_SINCE: u32 = 3;
+    #[derive(Debug)]
+    pub enum Request {
+        /// Destroy the head object
+        ///
+        /// This request indicates that the client will no longer use this head
+        /// object.
+        Release,
+    }
+    impl Parser for crate::wayland_objects::zwlr_output_head_v1::ZwlrOutputHeadV1 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => Release,
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+    /// Minimum interface version for the `make` message (XML `since` / `version`).
+    pub const MAKE_SINCE: u32 = 2;
+    /// Minimum interface version for the `model` message (XML `since` / `version`).
+    pub const MODEL_SINCE: u32 = 2;
+    /// Minimum interface version for the `serial_number` message (XML `since` / `version`).
+    pub const SERIAL_NUMBER_SINCE: u32 = 2;
+    /// Minimum interface version for the `adaptive_sync` message (XML `since` / `version`).
+    pub const ADAPTIVE_SYNC_SINCE: u32 = 4;
+    #[derive(Debug)]
+    pub enum Event {
+        /// Head name
+        ///
+        /// This event describes the head name.
+        ///
+        /// The naming convention is compositor defined, but limited to alphanumeric
+        /// characters and dashes (-). Each name is unique among all wlr_output_head
+        /// objects, but if a wlr_output_head object is destroyed the same name may
+        /// be reused later. The names will also remain consistent across sessions
+        /// with the same hardware and software configuration.
+        ///
+        /// Examples of names include 'HDMI-A-1', 'WL-1', 'X11-1', etc. However, do
+        /// not assume that the name is a reflection of an underlying DRM
+        /// connector, X11 connection, etc.
+        ///
+        /// If this head matches a wl_output, the wl_output.name event must report
+        /// the same name.
+        ///
+        /// The name event is sent after a wlr_output_head object is created. This
+        /// event is only sent once per object, and the name does not change over
+        /// the lifetime of the wlr_output_head object.
+        Name { name: String },
+        /// Head description
+        ///
+        /// This event describes a human-readable description of the head.
+        ///
+        /// The description is a UTF-8 string with no convention defined for its
+        /// contents. Examples might include 'Foocorp 11" Display' or 'Virtual X11
+        /// output via :1'. However, do not assume that the name is a reflection of
+        /// the make, model, serial of the underlying DRM connector or the display
+        /// name of the underlying X11 connection, etc.
+        ///
+        /// If this head matches a wl_output, the wl_output.description event must
+        /// report the same name.
+        ///
+        /// The description event is sent after a wlr_output_head object is created.
+        /// This event is only sent once per object, and the description does not
+        /// change over the lifetime of the wlr_output_head object.
+        Description { description: String },
+        /// Head physical size
+        ///
+        /// This event describes the physical size of the head. This event is only
+        /// sent if the head has a physical size (e.g. is not a projector or a
+        /// virtual device).
+        ///
+        /// The physical size event is sent after a wlr_output_head object is created. This
+        /// event is only sent once per object, and the physical size does not change over
+        /// the lifetime of the wlr_output_head object.
+        PhysicalSize {
+            /// Width in millimeters of the output,
+            width: i32,
+            /// Height in millimeters of the output,
+            height: i32,
+        },
+        /// Introduce a mode
+        ///
+        /// This event introduces a mode for this head. It is sent once per
+        /// supported mode.
+        Mode { mode: ZwlrOutputModeV1Id },
+        /// Head is enabled or disabled
+        ///
+        /// This event describes whether the head is enabled. A disabled head is not
+        /// mapped to a region of the global compositor space.
+        ///
+        /// When a head is disabled, some properties (current_mode, position,
+        /// transform and scale) are irrelevant.
+        Enabled {
+            /// Zero if disabled, non-zero if enabled,
+            enabled: i32,
+        },
+        /// Current mode
+        ///
+        /// This event describes the mode currently in use for this head. It is only
+        /// sent if the output is enabled.
+        CurrentMode { mode: ZwlrOutputModeV1Id },
+        /// Current position
+        ///
+        /// This events describes the position of the head in the global compositor
+        /// space. It is only sent if the output is enabled.
+        Position {
+            /// X position within the global compositor space,
+            x: i32,
+            /// Y position within the global compositor space,
+            y: i32,
+        },
+        /// Current transformation
+        ///
+        /// This event describes the transformation currently applied to the head.
+        /// It is only sent if the output is enabled.
+        Transform { transform: i32 },
+        /// Current scale
+        ///
+        /// This events describes the scale of the head in the global compositor
+        /// space. It is only sent if the output is enabled.
+        Scale { scale: f32 },
+        /// The head has disappeared
+        ///
+        /// This event indicates that the head is no longer available. The head
+        /// object becomes inert. Clients should send a destroy request and release
+        /// any resources associated with it.
+        Finished,
+        /// Head manufacturer
+        ///
+        /// This event describes the manufacturer of the head.
+        ///
+        /// Together with the model and serial_number events the purpose is to
+        /// allow clients to recognize heads from previous sessions and for example
+        /// load head-specific configurations back.
+        ///
+        /// It is not guaranteed this event will be ever sent. A reason for that
+        /// can be that the compositor does not have information about the make of
+        /// the head or the definition of a make is not sensible in the current
+        /// setup, for example in a virtual session. Clients can still try to
+        /// identify the head by available information from other events but should
+        /// be aware that there is an increased risk of false positives.
+        ///
+        /// If sent, the make event is sent after a wlr_output_head object is
+        /// created and only sent once per object. The make does not change over
+        /// the lifetime of the wlr_output_head object.
+        ///
+        /// It is not recommended to display the make string in UI to users. For
+        /// that the string provided by the description event should be preferred.
+        Make { make: String },
+        /// Head model
+        ///
+        /// This event describes the model of the head.
+        ///
+        /// Together with the make and serial_number events the purpose is to
+        /// allow clients to recognize heads from previous sessions and for example
+        /// load head-specific configurations back.
+        ///
+        /// It is not guaranteed this event will be ever sent. A reason for that
+        /// can be that the compositor does not have information about the model of
+        /// the head or the definition of a model is not sensible in the current
+        /// setup, for example in a virtual session. Clients can still try to
+        /// identify the head by available information from other events but should
+        /// be aware that there is an increased risk of false positives.
+        ///
+        /// If sent, the model event is sent after a wlr_output_head object is
+        /// created and only sent once per object. The model does not change over
+        /// the lifetime of the wlr_output_head object.
+        ///
+        /// It is not recommended to display the model string in UI to users. For
+        /// that the string provided by the description event should be preferred.
+        Model { model: String },
+        /// Head serial number
+        ///
+        /// This event describes the serial number of the head.
+        ///
+        /// Together with the make and model events the purpose is to allow clients
+        /// to recognize heads from previous sessions and for example load head-
+        /// specific configurations back.
+        ///
+        /// It is not guaranteed this event will be ever sent. A reason for that
+        /// can be that the compositor does not have information about the serial
+        /// number of the head or the definition of a serial number is not sensible
+        /// in the current setup. Clients can still try to identify the head by
+        /// available information from other events but should be aware that there
+        /// is an increased risk of false positives.
+        ///
+        /// If sent, the serial number event is sent after a wlr_output_head object
+        /// is created and only sent once per object. The serial number does not
+        /// change over the lifetime of the wlr_output_head object.
+        ///
+        /// It is not recommended to display the serial_number string in UI to
+        /// users. For that the string provided by the description event should be
+        /// preferred.
+        SerialNumber { serial_number: String },
+        /// Current adaptive sync state
+        ///
+        /// This event describes whether adaptive sync is currently enabled for
+        /// the head or not. Adaptive sync is also known as Variable Refresh
+        /// Rate or VRR.
+        AdaptiveSync { state: u32 },
+    }
+    impl EventWriter for crate::wayland_objects::zwlr_output_head_v1::ZwlrOutputHeadV1 {
+        type Event = Event;
+        fn object_id(&self) -> WaylandId {
+            use crate::object::Object;
+            self.id()
+        }
+        fn to_raw_event(&self, event: Event) -> RawEvent {
+            use {crate::object::Object, Event::*};
+            match event {
+                Name { name } => {
+                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    raw.string(name);
+                    raw
+                }
+                Description { description } => {
+                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    raw.string(description);
+                    raw
+                }
+                PhysicalSize { width, height } => {
+                    let mut raw = RawEvent::new(self.id(), 2, 2);
+                    raw.int(width);
+                    raw.int(height);
+                    raw
+                }
+                Mode { mode } => {
+                    let mut raw = RawEvent::new(self.id(), 3, 1);
+                    raw.id(mode);
+                    raw
+                }
+                Enabled { enabled } => {
+                    let mut raw = RawEvent::new(self.id(), 4, 1);
+                    raw.int(enabled);
+                    raw
+                }
+                CurrentMode { mode } => {
+                    let mut raw = RawEvent::new(self.id(), 5, 1);
+                    raw.id(mode);
+                    raw
+                }
+                Position { x, y } => {
+                    let mut raw = RawEvent::new(self.id(), 6, 2);
+                    raw.int(x);
+                    raw.int(y);
+                    raw
+                }
+                Transform { transform } => {
+                    let mut raw = RawEvent::new(self.id(), 7, 1);
+                    raw.int(transform);
+                    raw
+                }
+                Scale { scale } => {
+                    let mut raw = RawEvent::new(self.id(), 8, 1);
+                    raw.fixed(scale);
+                    raw
+                }
+                Finished {} => {
+                    let mut raw = RawEvent::new(self.id(), 9, 0);
+                    raw
+                }
+                Make { make } => {
+                    let mut raw = RawEvent::new(self.id(), 10, 1);
+                    raw.string(make);
+                    raw
+                }
+                Model { model } => {
+                    let mut raw = RawEvent::new(self.id(), 11, 1);
+                    raw.string(model);
+                    raw
+                }
+                SerialNumber { serial_number } => {
+                    let mut raw = RawEvent::new(self.id(), 12, 1);
+                    raw.string(serial_number);
+                    raw
+                }
+                AdaptiveSync { state } => {
+                    let mut raw = RawEvent::new(self.id(), 13, 1);
+                    raw.uint(state);
+                    raw
+                }
+            }
+        }
+    }
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+    pub enum AdaptiveSyncState {
+        /// Adaptive sync is disabled,
+        Disabled = 0,
+        /// Adaptive sync is enabled,
+        Enabled = 1,
+    }
+}
+
+/// Output mode
+///
+/// This object describes an output mode.
+///
+/// Some heads don't support output modes, in which case modes won't be
+/// advertised.
+///
+/// Properties sent via this interface are applied atomically via the
+/// wlr_output_manager.done event. No guarantees are made regarding the order
+/// in which properties are sent.
+pub mod zwlr_output_mode_v1 {
+    use super::*;
+    impl Constants for crate::wayland_objects::zwlr_output_mode_v1::ZwlrOutputModeV1 {
+        const INTERFACE_NAME: &'static str = "zwlr_output_mode_v1";
+        const INTERFACE_VERSION: u32 = 3;
+    }
+    impl crate::object::IdToObject for ZwlrOutputModeV1Id {
+        type Object = crate::wayland_objects::zwlr_output_mode_v1::ZwlrOutputModeV1;
+    }
+    impl crate::object::ObjectWithId for crate::wayland_objects::zwlr_output_mode_v1::ZwlrOutputModeV1 {
+        type Id = ZwlrOutputModeV1Id;
+    }
+    /// Minimum interface version for the `release` message (XML `since` / `version`).
+    pub const RELEASE_SINCE: u32 = 3;
+    #[derive(Debug)]
+    pub enum Request {
+        /// Destroy the mode object
+        ///
+        /// This request indicates that the client will no longer use this mode
+        /// object.
+        Release,
+    }
+    impl Parser for crate::wayland_objects::zwlr_output_mode_v1::ZwlrOutputModeV1 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => Release,
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+    #[derive(Debug)]
+    pub enum Event {
+        /// Mode size
+        ///
+        /// This event describes the mode size. The size is given in physical
+        /// hardware units of the output device. This is not necessarily the same as
+        /// the output size in the global compositor space. For instance, the output
+        /// may be scaled or transformed.
+        Size {
+            /// Width of the mode in hardware units,
+            width: i32,
+            /// Height of the mode in hardware units,
+            height: i32,
+        },
+        /// Mode refresh rate
+        ///
+        /// This event describes the mode's fixed vertical refresh rate. It is only
+        /// sent if the mode has a fixed refresh rate.
+        Refresh {
+            /// Vertical refresh rate in mHz,
+            refresh: i32,
+        },
+        /// Mode is preferred
+        ///
+        /// This event advertises this mode as preferred.
+        Preferred,
+        /// The mode has disappeared
+        ///
+        /// This event indicates that the mode is no longer available. The mode
+        /// object becomes inert. Clients should send a destroy request and release
+        /// any resources associated with it.
+        Finished,
+    }
+    impl EventWriter for crate::wayland_objects::zwlr_output_mode_v1::ZwlrOutputModeV1 {
+        type Event = Event;
+        fn object_id(&self) -> WaylandId {
+            use crate::object::Object;
+            self.id()
+        }
+        fn to_raw_event(&self, event: Event) -> RawEvent {
+            use {crate::object::Object, Event::*};
+            match event {
+                Size { width, height } => {
+                    let mut raw = RawEvent::new(self.id(), 0, 2);
+                    raw.int(width);
+                    raw.int(height);
+                    raw
+                }
+                Refresh { refresh } => {
+                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    raw.int(refresh);
+                    raw
+                }
+                Preferred {} => {
+                    let mut raw = RawEvent::new(self.id(), 2, 0);
+                    raw
+                }
+                Finished {} => {
+                    let mut raw = RawEvent::new(self.id(), 3, 0);
+                    raw
+                }
+            }
+        }
+    }
+}
+
+/// Output configuration
+///
+/// This object is used by the client to describe a full output configuration.
+///
+/// First, the client needs to setup the output configuration. Each head can
+/// be either enabled (and configured) or disabled. It is a protocol error to
+/// send two enable_head or disable_head requests with the same head. It is a
+/// protocol error to omit a head in a configuration.
+///
+/// Then, the client can apply or test the configuration. The compositor will
+/// then reply with a succeeded, failed or cancelled event. Finally the client
+/// should destroy the configuration object.
+pub mod zwlr_output_configuration_v1 {
+    use super::*;
+    impl Constants for crate::wayland_objects::zwlr_output_configuration_v1::ZwlrOutputConfigurationV1 {
+        const INTERFACE_NAME: &'static str = "zwlr_output_configuration_v1";
+        const INTERFACE_VERSION: u32 = 4;
+    }
+    impl crate::object::IdToObject for ZwlrOutputConfigurationV1Id {
+        type Object =
+            crate::wayland_objects::zwlr_output_configuration_v1::ZwlrOutputConfigurationV1;
+    }
+    impl crate::object::ObjectWithId
+        for crate::wayland_objects::zwlr_output_configuration_v1::ZwlrOutputConfigurationV1
+    {
+        type Id = ZwlrOutputConfigurationV1Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Enable and configure a head
+        ///
+        /// Enable a head. This request creates a head configuration object that can
+        /// be used to change the head's properties.
+        EnableHead {
+            /// A new object to configure the head,
+            id: ZwlrOutputConfigurationHeadV1Id,
+            /// The head to be enabled,
+            head: ZwlrOutputHeadV1Id,
+        },
+        /// Disable a head
+        ///
+        /// Disable a head.
+        DisableHead {
+            /// The head to be disabled,
+            head: ZwlrOutputHeadV1Id,
+        },
+        /// Apply the configuration
+        ///
+        /// Apply the new output configuration.
+        ///
+        /// In case the configuration is successfully applied, there is no guarantee
+        /// that the new output state matches completely the requested
+        /// configuration. For instance, a compositor might round the scale if it
+        /// doesn't support fractional scaling.
+        ///
+        /// After this request has been sent, the compositor must respond with an
+        /// succeeded, failed or cancelled event. Sending a request that isn't the
+        /// destructor is a protocol error.
+        Apply,
+        /// Test the configuration
+        ///
+        /// Test the new output configuration. The configuration won't be applied,
+        /// but will only be validated.
+        ///
+        /// Even if the compositor succeeds to test a configuration, applying it may
+        /// fail.
+        ///
+        /// After this request has been sent, the compositor must respond with an
+        /// succeeded, failed or cancelled event. Sending a request that isn't the
+        /// destructor is a protocol error.
+        Test,
+        /// Destroy the output configuration
+        ///
+        /// Using this request a client can tell the compositor that it is not going
+        /// to use the configuration object anymore. Any changes to the outputs
+        /// that have not been applied will be discarded.
+        ///
+        /// This request also destroys wlr_output_configuration_head objects created
+        /// via this object.
+        Destroy,
+    }
+    impl Parser for crate::wayland_objects::zwlr_output_configuration_v1::ZwlrOutputConfigurationV1 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => EnableHead { id: req.id()?, head: req.id()? },
+                1 => DisableHead { head: req.id()? },
+                2 => Apply,
+                3 => Test,
+                4 => Destroy,
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+    #[derive(Debug)]
+    pub enum Event {
+        /// Configuration changes succeeded
+        ///
+        /// Sent after the compositor has successfully applied the changes or
+        /// tested them.
+        ///
+        /// Upon receiving this event, the client should destroy this object.
+        ///
+        /// If the current configuration has changed, events to describe the changes
+        /// will be sent followed by a wlr_output_manager.done event.
+        Succeeded,
+        /// Configuration changes failed
+        ///
+        /// Sent if the compositor rejects the changes or failed to apply them. The
+        /// compositor should revert any changes made by the apply request that
+        /// triggered this event.
+        ///
+        /// Upon receiving this event, the client should destroy this object.
+        Failed,
+        /// Configuration has been cancelled
+        ///
+        /// Sent if the compositor cancels the configuration because the state of an
+        /// output changed and the client has outdated information (e.g. after an
+        /// output has been hotplugged).
+        ///
+        /// The client can create a new configuration with a newer serial and try
+        /// again.
+        ///
+        /// Upon receiving this event, the client should destroy this object.
+        Cancelled,
+    }
+    impl EventWriter
+        for crate::wayland_objects::zwlr_output_configuration_v1::ZwlrOutputConfigurationV1
+    {
+        type Event = Event;
+        fn object_id(&self) -> WaylandId {
+            use crate::object::Object;
+            self.id()
+        }
+        fn to_raw_event(&self, event: Event) -> RawEvent {
+            use {crate::object::Object, Event::*};
+            match event {
+                Succeeded {} => {
+                    let mut raw = RawEvent::new(self.id(), 0, 0);
+                    raw
+                }
+                Failed {} => {
+                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    raw
+                }
+                Cancelled {} => {
+                    let mut raw = RawEvent::new(self.id(), 2, 0);
+                    raw
+                }
+            }
+        }
+    }
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+    pub enum Error {
+        /// Head has been configured twice,
+        AlreadyConfiguredHead = 1,
+        /// Head has not been configured,
+        UnconfiguredHead = 2,
+        /// Request sent after configuration has been applied or tested,
+        AlreadyUsed = 3,
+    }
+}
+
+/// Head configuration
+///
+/// This object is used by the client to update a single head's configuration.
+///
+/// It is a protocol error to set the same property twice.
+pub mod zwlr_output_configuration_head_v1 {
+    use super::*;
+    impl Constants
+        for crate::wayland_objects::zwlr_output_configuration_head_v1::ZwlrOutputConfigurationHeadV1
+    {
+        const INTERFACE_NAME: &'static str = "zwlr_output_configuration_head_v1";
+        const INTERFACE_VERSION: u32 = 4;
+    }
+    impl crate::object::IdToObject for ZwlrOutputConfigurationHeadV1Id {
+        type Object = crate::wayland_objects::zwlr_output_configuration_head_v1::ZwlrOutputConfigurationHeadV1;
+    }
+    impl crate::object::ObjectWithId
+        for crate::wayland_objects::zwlr_output_configuration_head_v1::ZwlrOutputConfigurationHeadV1
+    {
+        type Id = ZwlrOutputConfigurationHeadV1Id;
+    }
+    /// Minimum interface version for the `set_adaptive_sync` message (XML `since` / `version`).
+    pub const SET_ADAPTIVE_SYNC_SINCE: u32 = 4;
+    #[derive(Debug)]
+    pub enum Request {
+        /// Set the mode
+        ///
+        /// This request sets the head's mode.
+        SetMode { mode: ZwlrOutputModeV1Id },
+        /// Set a custom mode
+        ///
+        /// This request assigns a custom mode to the head. The size is given in
+        /// physical hardware units of the output device. If set to zero, the
+        /// refresh rate is unspecified.
+        ///
+        /// It is a protocol error to set both a mode and a custom mode.
+        SetCustomMode {
+            /// Width of the mode in hardware units,
+            width: i32,
+            /// Height of the mode in hardware units,
+            height: i32,
+            /// Vertical refresh rate in mHz or zero,
+            refresh: i32,
+        },
+        /// Set the position
+        ///
+        /// This request sets the head's position in the global compositor space.
+        SetPosition {
+            /// X position in the global compositor space,
+            x: i32,
+            /// Y position in the global compositor space,
+            y: i32,
+        },
+        /// Set the transform
+        ///
+        /// This request sets the head's transform.
+        SetTransform { transform: i32 },
+        /// Set the scale
+        ///
+        /// This request sets the head's scale.
+        SetScale { scale: f32 },
+        /// Enable/disable adaptive sync
+        ///
+        /// This request enables/disables adaptive sync. Adaptive sync is also
+        /// known as Variable Refresh Rate or VRR.
+        SetAdaptiveSync { state: u32 },
+    }
+    impl Parser
+        for crate::wayland_objects::zwlr_output_configuration_head_v1::ZwlrOutputConfigurationHeadV1
+    {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => SetMode { mode: req.id()? },
+                1 => SetCustomMode { width: req.int()?, height: req.int()?, refresh: req.int()? },
+                2 => SetPosition { x: req.int()?, y: req.int()? },
+                3 => SetTransform { transform: req.int()? },
+                4 => SetScale { scale: req.fixed()? },
+                5 => SetAdaptiveSync { state: req.uint()? },
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+    pub enum Error {
+        /// Property has already been set,
+        AlreadySet = 1,
+        /// Mode doesn't belong to head,
+        InvalidMode = 2,
+        /// Mode is invalid,
+        InvalidCustomMode = 3,
+        /// Transform value outside enum,
+        InvalidTransform = 4,
+        /// Scale negative or zero,
+        InvalidScale = 5,
+        /// Invalid enum value used in the set_adaptive_sync request,
+        InvalidAdaptiveSyncState = 6,
+    }
+}
+
 /// Manager to inform clients and begin capturing
 ///
 /// This object is a manager which offers requests to start capturing from a
@@ -23582,6 +25031,380 @@ pub mod zwlr_layer_surface_v1 {
         Left = 4,
         /// The right edge of the anchor rectangle,
         Right = 8,
+    }
+}
+
+/// Manager to create per-output power management
+///
+/// This interface is a manager that allows creating per-output power
+/// management mode controls.
+pub mod zwlr_output_power_manager_v1 {
+    use super::*;
+    impl Constants for crate::wayland_objects::zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1 {
+        const INTERFACE_NAME: &'static str = "zwlr_output_power_manager_v1";
+        const INTERFACE_VERSION: u32 = 1;
+    }
+    impl crate::object::IdToObject for ZwlrOutputPowerManagerV1Id {
+        type Object =
+            crate::wayland_objects::zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1;
+    }
+    impl crate::object::ObjectWithId
+        for crate::wayland_objects::zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1
+    {
+        type Id = ZwlrOutputPowerManagerV1Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Get a power management for an output
+        ///
+        /// Create an output power management mode control that can be used to
+        /// adjust the power management mode for a given output.
+        GetOutputPower { id: ZwlrOutputPowerV1Id, output: WlOutputId },
+        /// Destroy the manager
+        ///
+        /// All objects created by the manager will still remain valid, until their
+        /// appropriate destroy request has been called.
+        Destroy,
+    }
+    impl Parser for crate::wayland_objects::zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => GetOutputPower { id: req.id()?, output: req.id()? },
+                1 => Destroy,
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+}
+
+/// Adjust power management mode for an output
+///
+/// This object offers requests to set the power management mode of
+/// an output.
+pub mod zwlr_output_power_v1 {
+    use super::*;
+    impl Constants for crate::wayland_objects::zwlr_output_power_v1::ZwlrOutputPowerV1 {
+        const INTERFACE_NAME: &'static str = "zwlr_output_power_v1";
+        const INTERFACE_VERSION: u32 = 1;
+    }
+    impl crate::object::IdToObject for ZwlrOutputPowerV1Id {
+        type Object = crate::wayland_objects::zwlr_output_power_v1::ZwlrOutputPowerV1;
+    }
+    impl crate::object::ObjectWithId
+        for crate::wayland_objects::zwlr_output_power_v1::ZwlrOutputPowerV1
+    {
+        type Id = ZwlrOutputPowerV1Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Set an outputs power save mode
+        ///
+        /// Set an output's power save mode to the given mode. The mode change
+        /// is effective immediately. If the output does not support the given
+        /// mode a failed event is sent.
+        SetMode {
+            /// The power save mode to set,
+            mode: u32,
+        },
+        /// Destroy this power management
+        ///
+        /// Destroys the output power management mode control object.
+        Destroy,
+    }
+    impl Parser for crate::wayland_objects::zwlr_output_power_v1::ZwlrOutputPowerV1 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => SetMode { mode: req.uint()? },
+                1 => Destroy,
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+    #[derive(Debug)]
+    pub enum Event {
+        /// Report a power management mode change
+        ///
+        /// Report the power management mode change of an output.
+        ///
+        /// The mode event is sent after an output changed its power
+        /// management mode. The reason can be a client using set_mode or the
+        /// compositor deciding to change an output's mode.
+        /// This event is also sent immediately when the object is created
+        /// so the client is informed about the current power management mode.
+        Mode {
+            /// The output's new power management mode,
+            mode: u32,
+        },
+        /// Object no longer valid
+        ///
+        /// This event indicates that the output power management mode control
+        /// is no longer valid. This can happen for a number of reasons,
+        /// including:
+        /// - The output doesn't support power management
+        /// - Another client already has exclusive power management mode control
+        /// for this output
+        /// - The output disappeared
+        ///
+        /// Upon receiving this event, the client should destroy this object.
+        Failed,
+    }
+    impl EventWriter for crate::wayland_objects::zwlr_output_power_v1::ZwlrOutputPowerV1 {
+        type Event = Event;
+        fn object_id(&self) -> WaylandId {
+            use crate::object::Object;
+            self.id()
+        }
+        fn to_raw_event(&self, event: Event) -> RawEvent {
+            use {crate::object::Object, Event::*};
+            match event {
+                Mode { mode } => {
+                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    raw.uint(mode);
+                    raw
+                }
+                Failed {} => {
+                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    raw
+                }
+            }
+        }
+    }
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+    pub enum Mode {
+        /// Output is turned off.,
+        Off = 0,
+        /// Output is turned on, no power saving,
+        On = 1,
+    }
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+    pub enum Error {
+        /// Nonexistent power save mode,
+        InvalidMode = 1,
+    }
+}
+
+/// Virtual pointer
+///
+/// This protocol allows clients to emulate a physical pointer device. The
+/// requests are mostly mirror opposites of those specified in wl_pointer.
+pub mod zwlr_virtual_pointer_v1 {
+    use super::*;
+    impl Constants for crate::wayland_objects::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1 {
+        const INTERFACE_NAME: &'static str = "zwlr_virtual_pointer_v1";
+        const INTERFACE_VERSION: u32 = 2;
+    }
+    impl crate::object::IdToObject for ZwlrVirtualPointerV1Id {
+        type Object = crate::wayland_objects::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
+    }
+    impl crate::object::ObjectWithId
+        for crate::wayland_objects::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1
+    {
+        type Id = ZwlrVirtualPointerV1Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Pointer relative motion event
+        ///
+        /// The pointer has moved by a relative amount to the previous request.
+        ///
+        /// Values are in the global compositor space.
+        Motion {
+            /// Timestamp with millisecond granularity,
+            time: u32,
+            /// Displacement on the x-axis,
+            dx: f32,
+            /// Displacement on the y-axis,
+            dy: f32,
+        },
+        /// Pointer absolute motion event
+        ///
+        /// The pointer has moved in an absolute coordinate frame.
+        ///
+        /// Value of x can range from 0 to x_extent, value of y can range from 0
+        /// to y_extent.
+        MotionAbsolute {
+            /// Timestamp with millisecond granularity,
+            time: u32,
+            /// Position on the x-axis,
+            x: u32,
+            /// Position on the y-axis,
+            y: u32,
+            /// Extent of the x-axis,
+            x_extent: u32,
+            /// Extent of the y-axis,
+            y_extent: u32,
+        },
+        /// Button event
+        ///
+        /// A button was pressed or released.
+        Button {
+            /// Timestamp with millisecond granularity,
+            time: u32,
+            /// Button that produced the event,
+            button: u32,
+            /// Physical state of the button,
+            state: u32,
+        },
+        /// Axis event
+        ///
+        /// Scroll and other axis requests.
+        Axis {
+            /// Timestamp with millisecond granularity,
+            time: u32,
+            /// Axis type,
+            axis: u32,
+            /// Length of vector in touchpad coordinates,
+            value: f32,
+        },
+        /// End of a pointer event sequence
+        ///
+        /// Indicates the set of events that logically belong together.
+        Frame,
+        /// Axis source event
+        ///
+        /// Source information for scroll and other axis.
+        AxisSource {
+            /// Source of the axis event,
+            axis_source: u32,
+        },
+        /// Axis stop event
+        ///
+        /// Stop notification for scroll and other axes.
+        AxisStop {
+            /// Timestamp with millisecond granularity,
+            time: u32,
+            /// The axis stopped with this event,
+            axis: u32,
+        },
+        /// Axis click event
+        ///
+        /// Discrete step information for scroll and other axes.
+        ///
+        /// This event allows the client to extend data normally sent using the axis
+        /// event with discrete value.
+        AxisDiscrete {
+            /// Timestamp with millisecond granularity,
+            time: u32,
+            /// Axis type,
+            axis: u32,
+            /// Length of vector in touchpad coordinates,
+            value: f32,
+            /// Number of steps,
+            discrete: i32,
+        },
+        /// Destroy the virtual pointer object
+        ///
+        ///
+        Destroy,
+    }
+    impl Parser for crate::wayland_objects::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => Motion { time: req.uint()?, dx: req.fixed()?, dy: req.fixed()? },
+                1 => MotionAbsolute {
+                    time: req.uint()?,
+                    x: req.uint()?,
+                    y: req.uint()?,
+                    x_extent: req.uint()?,
+                    y_extent: req.uint()?,
+                },
+                2 => Button { time: req.uint()?, button: req.uint()?, state: req.uint()? },
+                3 => Axis { time: req.uint()?, axis: req.uint()?, value: req.fixed()? },
+                4 => Frame,
+                5 => AxisSource { axis_source: req.uint()? },
+                6 => AxisStop { time: req.uint()?, axis: req.uint()? },
+                7 => AxisDiscrete {
+                    time: req.uint()?,
+                    axis: req.uint()?,
+                    value: req.fixed()?,
+                    discrete: req.int()?,
+                },
+                8 => Destroy,
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+    pub enum Error {
+        /// Client sent invalid axis enumeration value,
+        InvalidAxis = 0,
+        /// Client sent invalid axis source enumeration value,
+        InvalidAxisSource = 1,
+    }
+}
+
+/// Virtual pointer manager
+///
+/// This object allows clients to create individual virtual pointer objects.
+pub mod zwlr_virtual_pointer_manager_v1 {
+    use super::*;
+    impl Constants
+        for crate::wayland_objects::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1
+    {
+        const INTERFACE_NAME: &'static str = "zwlr_virtual_pointer_manager_v1";
+        const INTERFACE_VERSION: u32 = 2;
+    }
+    impl crate::object::IdToObject for ZwlrVirtualPointerManagerV1Id {
+        type Object =
+            crate::wayland_objects::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
+    }
+    impl crate::object::ObjectWithId
+        for crate::wayland_objects::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1
+    {
+        type Id = ZwlrVirtualPointerManagerV1Id;
+    }
+    /// Minimum interface version for the `create_virtual_pointer_with_output` message (XML `since` / `version`).
+    pub const CREATE_VIRTUAL_POINTER_WITH_OUTPUT_SINCE: u32 = 2;
+    #[derive(Debug)]
+    pub enum Request {
+        /// Create a new virtual pointer
+        ///
+        /// Creates a new virtual pointer. The optional seat is a suggestion to the
+        /// compositor.
+        CreateVirtualPointer { seat: WlSeatId, id: ZwlrVirtualPointerV1Id },
+        /// Destroy the virtual pointer manager
+        ///
+        ///
+        Destroy,
+        /// Create a new virtual pointer
+        ///
+        /// Creates a new virtual pointer. The seat and the output arguments are
+        /// optional. If the seat argument is set, the compositor should assign the
+        /// input device to the requested seat. If the output argument is set, the
+        /// compositor should map the input device to the requested output.
+        CreateVirtualPointerWithOutput {
+            seat: WlSeatId,
+            output: WlOutputId,
+            id: ZwlrVirtualPointerV1Id,
+        },
+    }
+    impl Parser
+        for crate::wayland_objects::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1
+    {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => CreateVirtualPointer { seat: req.id()?, id: req.id()? },
+                1 => Destroy,
+                2 => CreateVirtualPointerWithOutput {
+                    seat: req.id()?,
+                    output: req.id()?,
+                    id: req.id()?,
+                },
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
     }
 }
 
