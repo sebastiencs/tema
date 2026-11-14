@@ -586,6 +586,9 @@ pub struct DrmOutput {
     /// What KMS has: `false` after `power_off_output`, `true` again once a full
     /// CRTC restore is armed (KMS itself stays ACTIVE=0 until that first frame).
     crtc_powered: bool,
+    /// A client disabled this output (wlr-output-management): the CRTC is fully off and
+    /// VT resume leaves it alone.
+    layout_disabled: bool,
 }
 
 /// HDR KMS state after a successful commit.
@@ -2987,6 +2990,31 @@ impl Drm {
         Ok(())
     }
 
+    /// A client disabled the output: full KMS disable (CRTC, connector, planes).
+    /// Blocking; the kernel waits for a flip still in flight.
+    fn deactivate_output_crtc(&mut self, drm_crtc_id: u32) -> Result<(), String> {
+        self.disable_output(drm_crtc_id)?;
+        let blobs = {
+            let output = self
+                .output_mut(drm_crtc_id)
+                .ok_or_else(|| "missing DRM output".to_string())?;
+            output.layout_disabled = true;
+            output.crtc_powered = false;
+            output.in_use.crtc.active = false;
+            let pending = output
+                .pending_modeset
+                .take()
+                .and_then(|pending| pending.crtc)
+                .map(|crtc| crtc.mode_blob_id);
+            let owned = output.in_use.crtc.owned_mode_blob_id.take();
+            [pending, owned]
+        };
+        for blob in blobs.into_iter().flatten() {
+            let _ = self.fd.destroy_property_blob(blob);
+        }
+        Ok(())
+    }
+
     /// Check each retained output's modeset and leave the commit for its next frame.
     /// Failed CRTCs are returned so the caller can remove only those outputs.
     pub(crate) fn restore_outputs_in_place(
@@ -2998,7 +3026,12 @@ impl Drm {
             OutputRestoreError,
         >,
     )> {
-        let crtc_ids: Vec<u32> = self.outputs.keys().copied().collect();
+        let crtc_ids: Vec<u32> = self
+            .outputs
+            .iter()
+            .filter(|(_, output)| !output.layout_disabled)
+            .map(|(id, _)| *id)
+            .collect();
         crtc_ids
             .into_iter()
             .map(|crtc_id| (crtc_id, self.restore_output(crtc_id)))
@@ -3025,11 +3058,19 @@ impl Drm {
         (Vec<DeferredRelease>, Vec<SubmissionPresentationFeedback>, Option<u64>),
         OutputRestoreError,
     > {
+        let mode_blob_id = self.test_crtc_restore(drm_crtc_id)?;
+        self.arm_tested_crtc_restore(drm_crtc_id, mode_blob_id)
+    }
+
+    /// TEST_ONLY the full restore modeset. Returns the mode blob for
+    /// arm_tested_crtc_restore; on any later failure the caller destroys it with
+    /// destroy_mode_blob.
+    fn test_crtc_restore(&mut self, drm_crtc_id: u32) -> Result<u64, OutputRestoreError> {
         let mode = self
             .output(drm_crtc_id)
             .and_then(|output| output.in_use.connector.preferred_mode)
             .ok_or_else(|| OutputRestoreError::Refresh("connector has no retained mode".into()))?;
-        let configured_mode = OutputMode::from_drm_mode(&mode)
+        OutputMode::from_drm_mode(&mode)
             .ok_or_else(|| OutputRestoreError::Refresh("retained mode is not usable".into()))?;
         let raw_mode = Self::modeinfo_from_mode(mode);
         let mode_blob = self
@@ -3053,6 +3094,27 @@ impl Drm {
             let _ = self.fd.destroy_property_blob(mode_blob_id);
             return Err(OutputRestoreError::Modeset(error.to_string()));
         }
+        Ok(mode_blob_id)
+    }
+
+    /// Arm a TEST_ONLY-passed restore for the next rendered frame.
+    fn arm_tested_crtc_restore(
+        &mut self,
+        drm_crtc_id: u32,
+        mode_blob_id: u64,
+    ) -> Result<
+        (Vec<DeferredRelease>, Vec<SubmissionPresentationFeedback>, Option<u64>),
+        OutputRestoreError,
+    > {
+        let configured_mode = self
+            .output(drm_crtc_id)
+            .and_then(|output| output.in_use.connector.preferred_mode)
+            .as_ref()
+            .and_then(OutputMode::from_drm_mode);
+        let Some(configured_mode) = configured_mode else {
+            let _ = self.fd.destroy_property_blob(mode_blob_id);
+            return Err(OutputRestoreError::Refresh("retained mode is not usable".into()));
+        };
         let (replaced_blob, reset) = {
             let Some(output) = self.output_mut(drm_crtc_id) else {
                 let _ = self.fd.destroy_property_blob(mode_blob_id);
@@ -3087,6 +3149,10 @@ impl Drm {
         }
         log::info!("deferred output restore until the first rendered frame: crtc={drm_crtc_id}");
         Ok(reset)
+    }
+
+    pub(crate) fn destroy_mode_blob(&self, mode_blob_id: u64) {
+        let _ = self.fd.destroy_property_blob(mode_blob_id);
     }
 
     fn refresh_retained_output(&mut self, drm_crtc_id: u32) -> Result<(), String> {
@@ -4917,6 +4983,7 @@ impl Drm {
             content_type_rejected: false,
             last_content_type_write: None,
             crtc_powered: true,
+            layout_disabled: false,
         })
     }
 
@@ -7590,7 +7657,7 @@ impl DrmOutputModel {
         };
         let step = crate::output_power::power_step(
             state.session_active,
-            state.output_powered(self.output_id),
+            state.output_wants_crtc(self.output_id),
             crtc_powered,
             waiting,
         );
@@ -7794,7 +7861,100 @@ fn resync_power_after_flip(
         .try_get(drm_id)
         .and_then(|drm| drm.output(drm_crtc_id))
         .is_some_and(|output| output.crtc_powered);
-    if crtc_powered != state.output_powered(output_id) {
+    if crtc_powered != state.output_wants_crtc(output_id) {
+        dispatcher.dispatch_to(output_id, DrmAction::SyncPower);
+    }
+}
+
+fn output_drm(state: &State, output_id: OutputId) -> Result<(DrmId, u32), String> {
+    state
+        .outputs
+        .try_get(output_id)
+        .map(|output| (output.backend.drm_id, output.drm_crtc_id))
+        .ok_or_else(|| "output disappeared".to_string())
+}
+
+/// TEST_ONLY a re-enable. The blob goes to `reactivate_output` or `discard_reactivation`.
+pub(crate) fn test_output_reactivation(
+    state: &mut State,
+    output_id: OutputId,
+) -> Result<u64, String> {
+    let (drm_id, drm_crtc_id) = output_drm(state, output_id)?;
+    state
+        .drm
+        .try_get_mut(drm_id)
+        .ok_or_else(|| "backend disappeared".to_string())?
+        .test_crtc_restore(drm_crtc_id)
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn discard_reactivation(state: &State, output_id: OutputId, mode_blob_id: u64) {
+    if let Ok((drm_id, _)) = output_drm(state, output_id) {
+        if let Some(drm) = state.drm.try_get(drm_id) {
+            drm.destroy_mode_blob(mode_blob_id);
+        }
+    }
+}
+
+/// Arm a tested re-enable for the next frame and let the scheduler paint it.
+pub(crate) fn reactivate_output(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    output_id: OutputId,
+    mode_blob_id: u64,
+) -> Result<(), String> {
+    let (drm_id, drm_crtc_id) = output_drm(state, output_id)?;
+    let (releases, feedbacks, damage_blob) = {
+        let drm = state.drm.get_mut(drm_id);
+        let reset = drm
+            .arm_tested_crtc_restore(drm_crtc_id, mode_blob_id)
+            .map_err(|error| error.to_string())?;
+        if let Some(output) = drm.output_mut(drm_crtc_id) {
+            output.layout_disabled = false;
+        }
+        reset
+    };
+    settle_pipeline_reset(state, dispatcher, drm_id, output_id, releases, feedbacks, damage_blob);
+    dispatcher.dispatch_to(output_scheduler_id(output_id), OutputSchedulerAction::Restored);
+    Ok(())
+}
+
+/// Stop rendering and fully turn off an output a client disables.
+pub(crate) fn deactivate_output(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    output_id: OutputId,
+) -> Result<(), String> {
+    let (drm_id, drm_crtc_id) = output_drm(state, output_id)?;
+    // quiesce_output uses `state.drm.get_mut`, which panics on a missing backend.
+    if state.drm.try_get(drm_id).is_none() {
+        return Err("backend disappeared".to_string());
+    }
+    dispatcher.dispatch_to(output_scheduler_id(output_id), OutputSchedulerAction::Disarm);
+    quiesce_output(state, dispatcher, drm_id, output_id);
+    state
+        .drm
+        .try_get_mut(drm_id)
+        .ok_or_else(|| "backend disappeared".to_string())?
+        .deactivate_output_crtc(drm_crtc_id)
+}
+
+/// Rollback of a disable (the output is still enabled in `State`): relight it now,
+/// or hand it to the power path, which retries on input when its TEST_ONLY fails.
+pub(crate) fn relight_output(state: &mut State, dispatcher: &mut Dispatcher, output_id: OutputId) {
+    if let Ok((drm_id, drm_crtc_id)) = output_drm(state, output_id) {
+        if let Some(output) = state
+            .drm
+            .try_get_mut(drm_id)
+            .and_then(|drm| drm.output_mut(drm_crtc_id))
+        {
+            output.layout_disabled = false;
+        }
+    }
+    let result = test_output_reactivation(state, output_id)
+        .and_then(|blob| reactivate_output(state, dispatcher, output_id, blob));
+    if let Err(error) = result {
+        log::warn!("output {output_id:?}: relight after a failed configuration: {error}");
         dispatcher.dispatch_to(output_id, DrmAction::SyncPower);
     }
 }

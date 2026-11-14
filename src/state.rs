@@ -5005,6 +5005,14 @@ impl State {
             .is_some_and(|output| output.powered)
     }
 
+    /// The CRTC should be lit: the output is in the layout and powered.
+    /// A client-disabled output is never relit by the power path.
+    pub fn output_wants_crtc(&self, output_id: OutputId) -> bool {
+        self.outputs
+            .try_get(output_id)
+            .is_some_and(|output| output.enabled && output.powered)
+    }
+
     pub fn output_supports_ctm_control(&self, output_id: OutputId) -> bool {
         self.outputs
             .try_get(output_id)
@@ -5546,6 +5554,21 @@ mod tests {
         },
         std::time::Duration,
     };
+
+    #[test]
+    fn output_wants_crtc_needs_enabled_and_powered() {
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id = state
+            .outputs
+            .insert(test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
+        assert!(state.output_wants_crtc(output_id));
+        state.outputs[output_id].enabled = false;
+        assert!(!state.output_wants_crtc(output_id));
+        state.outputs[output_id].enabled = true;
+        state.outputs[output_id].powered = false;
+        assert!(!state.output_wants_crtc(output_id));
+    }
 
     #[test]
     fn effective_scale_prefers_the_override() {
