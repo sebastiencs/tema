@@ -57,6 +57,11 @@ impl WlBuffer {
         })
     }
 
+    /// `wp_single_pixel_buffer_manager_v1.create_u32_rgba_buffer`.
+    pub fn new_single_pixel(id: WlBufferId, r: u32, g: u32, b: u32, a: u32) -> Self {
+        Self { id, content: BufferContent::new_single_pixel(r, g, b, a) }
+    }
+
     pub fn content(&self) -> &Rc<BufferContent> {
         &self.content
     }
