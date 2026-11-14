@@ -2548,6 +2548,7 @@ impl Drm {
         drm_crtc_id: u32,
         changes: &mut control::atomic::AtomicModeReq,
         include_content_type: bool,
+        now: Instant,
     ) -> std::io::Result<PendingColorBlobs> {
         let Some(output) = self.output(drm_crtc_id) else {
             return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing DRM output"));
@@ -2626,10 +2627,9 @@ impl Drm {
         self.append_hdr_metadata(drm_crtc_id, changes, &mut pending)?;
         if include_content_type {
             if let Some(output) = self.output(drm_crtc_id) {
-                if let (Some(value), Some(property)) = (
-                    output.content_type_update(Instant::now()),
-                    output.in_use.connector.content_type_prop,
-                ) {
+                if let (Some(value), Some(property)) =
+                    (output.content_type_update(now), output.in_use.connector.content_type_prop)
+                {
                     changes.add_property(
                         output.in_use.connector.handler,
                         property,
@@ -3525,6 +3525,7 @@ impl Drm {
         drm_crtc_id: u32,
         geometry: PrimaryPlaneGeometry,
         cursor: Option<&CursorPlaneCandidate>,
+        now: Instant,
     ) -> Option<AsyncFlipGate> {
         let output = self.output(drm_crtc_id)?;
         Some(AsyncFlipGate {
@@ -3539,7 +3540,7 @@ impl Drm {
             gamma_dirty: output.color_state.gamma_dirty,
             ctm_dirty: output.color_state.ctm_dirty,
             hdr_dirty: hdr_property_update(output.programmed_hdr, output.desired_hdr).is_some(),
-            content_type_dirty: output.content_type_update(Instant::now()).is_some(),
+            content_type_dirty: output.content_type_update(now).is_some(),
             committed_vrr_enabled: output.committed_vrr_enabled,
             vrr_enabled: output.in_use.crtc.vrr_enabled,
         })
@@ -3550,8 +3551,9 @@ impl Drm {
         drm_crtc_id: u32,
         geometry: PrimaryPlaneGeometry,
         cursor: Option<&CursorPlaneCandidate>,
+        now: Instant,
     ) -> Option<AsyncFlipBlock> {
-        let Some(gate) = self.async_flip_gate(drm_crtc_id, geometry, cursor) else {
+        let Some(gate) = self.async_flip_gate(drm_crtc_id, geometry, cursor, now) else {
             return Some(AsyncFlipBlock::Capability);
         };
         async_flip_block_reason(&gate)
@@ -3562,8 +3564,9 @@ impl Drm {
         drm_crtc_id: u32,
         geometry: PrimaryPlaneGeometry,
         cursor: Option<&CursorPlaneCandidate>,
+        now: Instant,
     ) -> bool {
-        self.async_flip_block(drm_crtc_id, geometry, cursor)
+        self.async_flip_block(drm_crtc_id, geometry, cursor, now)
             .is_none()
     }
 
@@ -3676,6 +3679,9 @@ impl Drm {
         protected: bool,
         async_flip: bool,
     ) -> std::io::Result<SubmittedFrameRegistration> {
+        // One clock read for every content-type decision of this submission: the async
+        // gate, the attempt loop and the colour changes must agree on whether a write is due.
+        let now = Instant::now();
         let (primary_plane, fb, crtc) = {
             let output = self
                 .output(drm_crtc_id)
@@ -3733,7 +3739,7 @@ impl Drm {
         };
         if async_flip {
             let geometry = self.requested_render_geometry(drm_crtc_id);
-            if self.async_flip_allowed(drm_crtc_id, geometry, cursor_plane.as_ref()) {
+            if self.async_flip_allowed(drm_crtc_id, geometry, cursor_plane.as_ref(), now) {
                 let use_damage_rects = ENABLE_DAMAGE
                     && self
                         .output(drm_crtc_id)
@@ -3801,7 +3807,7 @@ impl Drm {
         }
         let writes_content_type = self
             .output(drm_crtc_id)
-            .is_some_and(|output| output.content_type_update(Instant::now()).is_some());
+            .is_some_and(|output| output.content_type_update(now).is_some());
         // Plane options of the last attempt that failed with EINVAL while writing it.
         let mut content_type_einval: Option<(bool, bool)> = None;
         let mut last_error = None;
@@ -3914,28 +3920,29 @@ impl Drm {
                 }
             }
 
-            let color_blobs =
-                match self.append_output_color_changes(drm_crtc_id, &mut changes, use_content_type)
-                {
-                    Ok(blobs) => blobs,
-                    Err(error) => {
-                        self.wait_cursor_render_from(cursor_plane.take());
-                        return Err(error);
-                    }
-                };
+            let color_blobs = match self.append_output_color_changes(
+                drm_crtc_id,
+                &mut changes,
+                use_content_type,
+                now,
+            ) {
+                Ok(blobs) => blobs,
+                Err(error) => {
+                    self.wait_cursor_render_from(cursor_plane.take());
+                    return Err(error);
+                }
+            };
             if let Err(error) = self.append_output_vrr_change(drm_crtc_id, &mut changes) {
                 self.wait_cursor_render_from(cursor_plane.take());
                 return Err(error);
             }
 
-            let commit_result = self.fd.atomic_commit(
-                render_buffer_commit_flags(
-                    pending_modeset.is_some()
-                        || self.hdr_needs_modeset(drm_crtc_id)
-                        || color_blobs.content_type_applied.is_some(),
-                ),
-                changes,
+            let commit_flags = render_buffer_commit_flags(
+                pending_modeset.is_some()
+                    || self.hdr_needs_modeset(drm_crtc_id)
+                    || color_blobs.content_type_applied.is_some(),
             );
+            let commit_result = self.fd.atomic_commit(commit_flags, changes);
             match commit_result {
                 Ok(()) => {
                     let submitted_at = Instant::now();
@@ -3946,7 +3953,11 @@ impl Drm {
                         (use_damage_clips, use_in_fence, use_content_type),
                     );
                     self.finish_output_color_commit(drm_crtc_id, color_blobs);
-                    if content_type_landed {
+                    // An attempt that failed with EINVAL is a rejection only when it was not an
+                    // async flip: async commits never write `content type`.
+                    if content_type_landed
+                        && !commit_flags.contains(control::AtomicCommitFlags::PAGE_FLIP_ASYNC)
+                    {
                         self.note_content_type_rejected(drm_crtc_id);
                     }
                     if want_damage_clips && !use_damage_clips {
@@ -4075,6 +4086,8 @@ impl Drm {
         render_started_at: Instant,
         async_flip: bool,
     ) -> std::io::Result<SubmittedFrameRegistration> {
+        // One clock read for this scanout submission, shared by its async gate and colour changes.
+        let now = Instant::now();
         let (primary_plane, crtc) = {
             let output = self
                 .output(drm_crtc_id)
@@ -4096,7 +4109,7 @@ impl Drm {
             }
         };
         if async_flip
-            && self.async_flip_allowed(drm_crtc_id, scanout_geometry, cursor_plane.as_ref())
+            && self.async_flip_allowed(drm_crtc_id, scanout_geometry, cursor_plane.as_ref(), now)
         {
             let empty_damage = Vec::new();
             let damage_rects = primary_plane
@@ -4204,13 +4217,14 @@ impl Drm {
             );
         }
 
-        let color_blobs = match self.append_output_color_changes(drm_crtc_id, &mut changes, true) {
-            Ok(blobs) => blobs,
-            Err(error) => {
-                self.wait_cursor_render_from(cursor_plane.take());
-                return Err(error);
-            }
-        };
+        let color_blobs =
+            match self.append_output_color_changes(drm_crtc_id, &mut changes, true, now) {
+                Ok(blobs) => blobs,
+                Err(error) => {
+                    self.wait_cursor_render_from(cursor_plane.take());
+                    return Err(error);
+                }
+            };
         if let Err(error) = self.append_output_vrr_change(drm_crtc_id, &mut changes) {
             self.wait_cursor_render_from(cursor_plane.take());
             return Err(error);
@@ -6716,11 +6730,12 @@ impl DrmOutputModel {
             {
                 let drm = state.drm.get_mut(self.drm_id);
                 drm.set_output_content_type(drm_crtc_id, content_type.drm_value());
-                // `content_type_update(now)` is evaluated again at append, at the modeset flag
-                // and at the async gate, each with its own `Instant::now()`. Time only moves
-                // forward, so a value can only go from `At` to `Now` between them: the worst
-                // case is one frame that writes without a forced full redraw, or one deferred
-                // to the timer. Both are harmless.
+                // This decision and the one in `submit_render_buffer` read the clock at
+                // different instants. The clock only moves forward, so a write forced here
+                // is due at submit too. A write that is not due here but is due by submit
+                // is written without the forced redraw, which is harmless. Either way the
+                // `ContentTypeTimer` armed for a deferred write sweeps the output when it is
+                // due, forcing a full redraw and a frame, so no write is lost.
                 match drm.output_content_type_write(drm_crtc_id, Instant::now()) {
                     ContentTypeWrite::Idle => {}
                     // Before planning, so a frame with no damage still commits the write.
@@ -6829,8 +6844,12 @@ impl DrmOutputModel {
                     candidate.bounds.width as u64,
                     candidate.bounds.height as u64,
                 );
-                let scanout_block =
-                    drm.async_flip_block(drm_crtc_id, scanout_geometry, cursor_plane.as_ref());
+                let scanout_block = drm.async_flip_block(
+                    drm_crtc_id,
+                    scanout_geometry,
+                    cursor_plane.as_ref(),
+                    Instant::now(),
+                );
                 match kms_submit::submit_direct_scanout(
                     drm,
                     drm_crtc_id,
@@ -7025,8 +7044,12 @@ impl DrmOutputModel {
                     log::debug!("Submitting DRM frame with cursor plane enabled");
                 }
                 let render_geometry = drm.requested_render_geometry(drm_crtc_id);
-                let render_block =
-                    drm.async_flip_block(drm_crtc_id, render_geometry, cursor_plane.as_ref());
+                let render_block = drm.async_flip_block(
+                    drm_crtc_id,
+                    render_geometry,
+                    cursor_plane.as_ref(),
+                    Instant::now(),
+                );
                 let submit_result = kms_submit::submit_render_buffer(
                     drm,
                     drm_crtc_id,
@@ -7071,8 +7094,12 @@ impl DrmOutputModel {
                                 linear_blend,
                             );
                             let fallback_geometry = drm.requested_render_geometry(drm_crtc_id);
-                            let fallback_block =
-                                drm.async_flip_block(drm_crtc_id, fallback_geometry, None);
+                            let fallback_block = drm.async_flip_block(
+                                drm_crtc_id,
+                                fallback_geometry,
+                                None,
+                                Instant::now(),
+                            );
                             match kms_submit::submit_render_buffer(
                                 drm,
                                 drm_crtc_id,
@@ -13293,6 +13320,12 @@ mod presentation_timing_tests {
         assert!(!content_type_was_rejected(Some((true, true)), (true, true, true)));
         assert!(!content_type_was_rejected(Some((true, true)), (false, true, false)));
         assert!(!content_type_was_rejected(None, (true, true, false)));
+    }
+
+    #[test]
+    fn a_retry_with_other_plane_options_is_not_a_rejection() {
+        assert!(!content_type_was_rejected(Some((true, true)), (false, true, false)));
+        assert!(content_type_was_rejected(Some((false, true)), (false, true, false)));
     }
 
     #[test]

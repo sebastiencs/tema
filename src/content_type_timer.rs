@@ -90,6 +90,8 @@ impl ContentTypeTimer {
             .set(Expiration::OneShot(wait.into()), TimerSetTimeFlags::empty())
         {
             log::warn!("failed to arm content type timer: {error}");
+            self.armed = None;
+            return;
         }
         self.armed = Some(at);
         if self.read.is_none() {
@@ -216,6 +218,39 @@ mod tests {
         timer
             .process(&mut state, ContentTypeTimerAction::Fired, &mut dispatcher)
             .unwrap();
+        assert!(timer.armed.is_none());
+    }
+
+    #[test]
+    fn a_stopped_timer_ignores_arm_and_cancels_its_read() {
+        let mut state = state_for_tests();
+        let mut timer = ContentTypeTimer::new();
+        let mut dispatcher = Dispatcher::default();
+        timer
+            .process(
+                &mut state,
+                ContentTypeTimerAction::Arm { at: Instant::now() + Duration::from_secs(5) },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(count_reads(&dispatcher), 1);
+
+        let mut dispatcher = Dispatcher::default();
+        timer
+            .process(&mut state, ContentTypeTimerAction::Stop, &mut dispatcher)
+            .unwrap();
+        assert!(dispatcher.test_has_queued_action::<IoUringAction>(|action| {
+            matches!(action, IoUringAction::Cancel { .. })
+        }));
+
+        timer
+            .process(
+                &mut state,
+                ContentTypeTimerAction::Arm { at: Instant::now() + Duration::from_secs(5) },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(count_reads(&dispatcher), 0);
         assert!(timer.armed.is_none());
     }
 }
