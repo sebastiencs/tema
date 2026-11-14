@@ -40,6 +40,9 @@ inotify = { version = "0.11.1", default-features = false }
 ash = "0.38"
 gpu-alloc = "0.6"
 gpu-alloc-ash = "0.7"
+# ICC profile parsing for wp_image_description_creator_icc_v1. Parsing only,
+# so the SIMD transform paths are off.
+moxcms = { version = "0.9.2", default-features = false }
 
 [build-dependencies]
 # Loads the installed libshaderc_shared. The shaderc crate needs development

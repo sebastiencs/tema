@@ -2,6 +2,7 @@
 
 mod description;
 pub(crate) mod hdr;
+pub(crate) mod icc;
 mod intent;
 mod luminance;
 mod manager;
@@ -14,6 +15,7 @@ pub mod yuv;
 #[allow(unused_imports)]
 pub use {
     description::{ImageDescription, ImageDescriptionParams},
+    icc::{fit_icc, MAX_FITTED_ICC_SIZE, MAX_ICC_SIZE},
     intent::RenderIntent,
     luminance::Luminances,
     manager::ColorManager,
