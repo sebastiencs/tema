@@ -170,6 +170,9 @@ style = "fade"
 # Ctrl+Alt+F1..F12 switch VT (built in); bindings on those chords never fire.
 "Super+Escape" = { action = "quit" }
 "Super+Shift+C" = { action = "reload-config" }
+# Turn every output off. A key press, click, scroll, touch or pointer motion
+# turns them back on; releasing the binding's keys does not.
+# "Super+Shift+P" = { action = "power-off-outputs" }
 "Super+Return" = { action = "spawn", command = "alacritty" }
 "Super+Q" = { action = "close" }
 "Super+Left" = { action = "focus-previous" }

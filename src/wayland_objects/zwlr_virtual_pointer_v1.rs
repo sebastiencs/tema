@@ -263,6 +263,7 @@ impl Object for ZwlrVirtualPointerV1 {
                     return Ok(());
                 }
                 seat::record_real_input(state, dispatcher);
+                crate::output_power::wake_on_input(state, dispatcher);
                 let (dx, dy) = (f64::from(dx), f64::from(dy));
                 seat::handle_pointer_motion(
                     state,
@@ -286,6 +287,7 @@ impl Object for ZwlrVirtualPointerV1 {
                     return Ok(());
                 };
                 seat::record_real_input(state, dispatcher);
+                crate::output_power::wake_on_input(state, dispatcher);
                 seat::handle_pointer_motion_absolute(
                     state,
                     dispatcher,
@@ -318,6 +320,7 @@ impl Object for ZwlrVirtualPointerV1 {
                         return Ok(());
                     }
                     seat::record_real_input(state, dispatcher);
+                    crate::output_power::wake_on_input(state, dispatcher);
                     seat::handle_pointer_button(
                         state,
                         dispatcher,
@@ -403,6 +406,7 @@ impl Object for ZwlrVirtualPointerV1 {
                     return Ok(());
                 }
                 seat::record_real_input(state, dispatcher);
+                crate::output_power::wake_on_input(state, dispatcher);
                 seat::handle_pointer_scroll(state, dispatcher, frame);
             }
             Destroy => {
@@ -932,5 +936,71 @@ mod tests {
         crate::seat::handle_pointer_button(&mut f.state, &mut f.dispatcher, 0x110, 0, 2);
         assert!(!f.state.seat.pointer_button_pressed(0x110));
         assert_eq!(f.state.seat.pointer_button_count(), 0);
+    }
+
+    fn power_all_off(fixture: &mut Fixture) {
+        let ids: Vec<OutputId> = fixture.state.outputs.iter().map(|(id, _)| id).collect();
+        for id in ids {
+            fixture.state.outputs.get_mut(id).powered = false;
+        }
+    }
+
+    fn all_powered(fixture: &Fixture) -> bool {
+        fixture
+            .state
+            .outputs
+            .iter()
+            .all(|(_, output)| output.powered)
+    }
+
+    #[test]
+    fn presses_motion_and_scroll_wake_outputs_but_releases_do_not() {
+        let mut fixture = new_fixture();
+        power_all_off(&mut fixture);
+        // Release of a button this pointer never pressed: recorded, never wakes.
+        call(&mut fixture.vp, &mut fixture.state, &mut fixture.dispatcher, 40, 2, &[5, 0x110, 0])
+            .unwrap();
+        assert!(fixture
+            .state
+            .outputs
+            .iter()
+            .all(|(_, output)| !output.powered));
+        // Relative motion wakes.
+        call(
+            &mut fixture.vp,
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            40,
+            0,
+            &[5, fixed(30.0), fixed(20.0)],
+        )
+        .unwrap();
+        assert!(all_powered(&fixture));
+        // A button press wakes.
+        power_all_off(&mut fixture);
+        call(&mut fixture.vp, &mut fixture.state, &mut fixture.dispatcher, 40, 2, &[5, 0x110, 1])
+            .unwrap();
+        assert!(all_powered(&fixture));
+        // Its release does not.
+        power_all_off(&mut fixture);
+        call(&mut fixture.vp, &mut fixture.state, &mut fixture.dispatcher, 40, 2, &[5, 0x110, 0])
+            .unwrap();
+        assert!(fixture
+            .state
+            .outputs
+            .iter()
+            .all(|(_, output)| !output.powered));
+        // A scroll frame (axis 0 = vertical, then frame) wakes.
+        call(
+            &mut fixture.vp,
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            40,
+            3,
+            &[5, 0, fixed(10.0)],
+        )
+        .unwrap();
+        call(&mut fixture.vp, &mut fixture.state, &mut fixture.dispatcher, 40, 4, &[]).unwrap();
+        assert!(all_powered(&fixture));
     }
 }

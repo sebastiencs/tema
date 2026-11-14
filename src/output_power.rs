@@ -82,12 +82,100 @@ pub(crate) fn power_step(
     }
 }
 
+pub(crate) fn set_all_outputs_power(state: &mut State, dispatcher: &mut Dispatcher, on: bool) {
+    let output_ids = state
+        .outputs
+        .iter()
+        .map(|(output_id, _)| output_id)
+        .collect::<Vec<_>>();
+    for output_id in output_ids {
+        set_output_power(state, dispatcher, output_id, on);
+    }
+}
+
+/// The single wake function: user input turns every powered-off output back on.
+/// Called at press, motion, scroll, gesture, touch-down and tablet sites, never
+/// for key or button releases. Called before the event is routed; the event is
+/// still delivered. Within `RETRY_AFTER_FAILURE` of a failed power on it does nothing.
+pub(crate) fn wake_on_input(state: &mut State, dispatcher: &mut Dispatcher) {
+    if state
+        .outputs
+        .iter()
+        .all(|(_, output)| output.powered || !output.enabled)
+    {
+        return;
+    }
+    if state
+        .output_power_retry_after
+        .is_some_and(|retry_after| Instant::now() < retry_after)
+    {
+        return;
+    }
+    set_all_outputs_power(state, dispatcher, true);
+}
+
 #[cfg(test)]
 mod tests {
     use {
         super::*,
-        crate::test_support::{state_for_tests, test_output_drm1},
+        crate::test_support::{state_for_tests, test_output_drm1, test_output_drm1_crtc},
     };
+
+    fn power_all_off(state: &mut State, dispatcher: &mut Dispatcher) {
+        set_all_outputs_power(state, dispatcher, false);
+    }
+
+    #[test]
+    fn wake_on_input_turns_every_off_output_on() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let first = state.insert_output(test_output_drm1(0, 0, 800, 600));
+        let second = state.insert_output(test_output_drm1_crtc(2, 800, 0, 800, 600));
+        power_all_off(&mut state, &mut dispatcher);
+        wake_on_input(&mut state, &mut dispatcher);
+        assert!(state.output_powered(first));
+        assert!(state.output_powered(second));
+    }
+
+    #[test]
+    fn wake_on_input_waits_after_a_failed_power_on() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let id = state.insert_output(test_output_drm1(0, 0, 800, 600));
+        power_all_off(&mut state, &mut dispatcher);
+        state.output_power_retry_after = Some(Instant::now() + Duration::from_secs(60));
+        wake_on_input(&mut state, &mut dispatcher);
+        assert!(!state.output_powered(id));
+        state.output_power_retry_after = None;
+        wake_on_input(&mut state, &mut dispatcher);
+        assert!(state.output_powered(id));
+    }
+
+    #[test]
+    fn wake_on_input_does_nothing_when_every_output_is_on() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        state.insert_output(test_output_drm1(0, 0, 800, 600));
+        wake_on_input(&mut state, &mut dispatcher);
+        assert!(!dispatcher.test_has_queued_action(|action: &DrmAction| {
+            matches!(action, DrmAction::SyncPower)
+        }));
+    }
+
+    #[test]
+    fn power_bindings_turn_every_output_off_and_on() {
+        use crate::config::{execute_action, CompositorAction};
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let first = state.insert_output(test_output_drm1(0, 0, 800, 600));
+        let second = state.insert_output(test_output_drm1_crtc(2, 800, 0, 800, 600));
+        execute_action(&mut state, &mut dispatcher, CompositorAction::PowerOffOutputs);
+        assert!(!state.output_powered(first));
+        assert!(!state.output_powered(second));
+        execute_action(&mut state, &mut dispatcher, CompositorAction::PowerOnOutputs);
+        assert!(state.output_powered(first));
+        assert!(state.output_powered(second));
+    }
 
     #[test]
     fn set_output_power_records_the_state_and_asks_the_drm_model() {

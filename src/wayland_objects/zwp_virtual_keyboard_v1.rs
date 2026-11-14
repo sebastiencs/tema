@@ -152,6 +152,9 @@ impl Object for ZwpVirtualKeyboardV1 {
                 if !legal {
                     return Ok(());
                 }
+                if pressed {
+                    crate::output_power::wake_on_input(state, dispatcher);
+                }
                 let Some(focus) = state.seat.keyboard_focus() else {
                     return Ok(());
                 };
@@ -684,5 +687,57 @@ xkb_symbols "(unnamed)" {
             .filter_map(|(opcode, args)| (opcode == 0).then(|| args[1]))
             .collect();
         assert_eq!(sizes, vec![current]);
+    }
+
+    #[test]
+    fn a_virtual_key_press_wakes_powered_off_outputs() {
+        let mut fixture = new_fixture();
+        let output = fixture
+            .state
+            .insert_output(crate::test_support::test_output_drm1(0, 0, 800, 600));
+        fixture.state.outputs.get_mut(output).powered = false;
+        send_keymap(&mut fixture, KEYMAP);
+        call(
+            &mut fixture.vk,
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            40,
+            1,
+            &[10, 1, 1],
+            None,
+        )
+        .unwrap();
+        assert!(fixture.state.output_powered(output));
+    }
+
+    #[test]
+    fn a_virtual_key_release_does_not_wake() {
+        let mut fixture = new_fixture();
+        let output = fixture
+            .state
+            .insert_output(crate::test_support::test_output_drm1(0, 0, 800, 600));
+        send_keymap(&mut fixture, KEYMAP);
+        call(
+            &mut fixture.vk,
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            40,
+            1,
+            &[10, 1, 1],
+            None,
+        )
+        .unwrap();
+        fixture.state.outputs.get_mut(output).powered = false;
+        call(
+            &mut fixture.vk,
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            40,
+            1,
+            &[11, 1, 0],
+            None,
+        )
+        .unwrap();
+        assert!(!fixture.state.output_powered(output));
     }
 }
