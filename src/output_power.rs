@@ -29,6 +29,10 @@ pub(crate) fn set_output_power(
     output.powered = on;
     log::info!("output {}: power {}", output.name, if on { "on" } else { "off" });
     dispatcher.dispatch_to(output_id, DrmAction::SyncPower);
+    dispatcher.dispatch(crate::clients::ClientManagerAction::OutputPowerChanged {
+        output_id,
+        powered: on,
+    });
     if !on {
         crate::wayland_objects::ext_session_lock_v1::on_output_powered_off(
             state, output_id, dispatcher,
@@ -186,6 +190,13 @@ mod tests {
         assert!(!state.output_powered(id));
         assert!(dispatcher.test_has_queued_action_for::<DrmAction, OutputId>(id, |action| {
             matches!(action, DrmAction::SyncPower)
+        }));
+        assert!(dispatcher.test_has_queued_action(|action: &crate::clients::ClientManagerAction| {
+            matches!(
+                action,
+                crate::clients::ClientManagerAction::OutputPowerChanged { output_id, powered: false }
+                    if *output_id == id
+            )
         }));
         assert!(!set_output_power(&mut state, &mut dispatcher, id, false));
         assert!(set_output_power(&mut state, &mut dispatcher, id, true));

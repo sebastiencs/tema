@@ -167,6 +167,7 @@ mod tests {
             "ext_data_control_manager_v1",
             "zwp_virtual_keyboard_manager_v1",
             "zwlr_virtual_pointer_manager_v1",
+            "zwlr_output_power_manager_v1",
             "wp_pointer_warp_v1",
             "zwp_input_method_manager_v2",
             "zwlr_gamma_control_manager_v1",
