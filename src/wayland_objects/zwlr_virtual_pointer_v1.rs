@@ -146,6 +146,7 @@ impl ZwlrVirtualPointerV1 {
     /// Input reaches the seat only from a live pointer while the session is
     /// active and no shutdown is under way, the same gates as the libinput
     /// event loop (`Libinput::process`, arm `Event`).
+    ///
     /// Before a request is accepted, buttons this pointer no longer owns are
     /// forgotten, so they are never released on its behalf later.
     fn accepts_input(&mut self, state: &State, dispatcher: &Dispatcher) -> bool {
@@ -324,8 +325,8 @@ impl Object for ZwlrVirtualPointerV1 {
                         1,
                         monotonic_time_msec(),
                     );
-                    // Own the press only if the seat took it. A bound shortcut or
-                    // a lock gate can consume a press without the seat holding it.
+                    // The seat records every press it is handed before any gate or
+                    // binding can return, so the id is present; keep it to own the press.
                     if let Some(id) = state.seat.pointer_button_press_id(button) {
                         self.pressed.insert(button, id);
                     }
@@ -912,5 +913,24 @@ mod tests {
         let frames = take_scroll_frames(&mut f);
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].vertical, Some(scroll(3.5, Some(2))));
+    }
+
+    #[test]
+    fn a_duplicate_press_of_a_held_button_is_not_counted_twice() {
+        let mut f = new_fixture();
+        crate::seat::handle_pointer_button(&mut f.state, &mut f.dispatcher, 0x110, 1, 1);
+        send(&mut f, 40, 2, &[5, 0x110, 1]).unwrap();
+        assert_eq!(f.state.seat.pointer_button_count(), 1);
+        let object_id = f.vp.object_id_for_wayland(40).unwrap();
+        let pointer = f
+            .state
+            .objects
+            .try_grab_object::<ZwlrVirtualPointerV1>(object_id)
+            .unwrap();
+        assert!(pointer.pressed.is_empty());
+        drop(pointer);
+        crate::seat::handle_pointer_button(&mut f.state, &mut f.dispatcher, 0x110, 0, 2);
+        assert!(!f.state.seat.pointer_button_pressed(0x110));
+        assert_eq!(f.state.seat.pointer_button_count(), 0);
     }
 }

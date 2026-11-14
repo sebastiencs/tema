@@ -808,4 +808,48 @@ mod tests {
         state.session_lock.mark_locked_for_tests();
         assert!(!state.session_lock.release_unpowered_output(output));
     }
+
+    #[test]
+    fn a_lit_unpresented_output_keeps_the_lock_waiting_beside_an_off_one() {
+        let mut state = state_for_tests();
+        let off = state.insert_output(test_output_drm1(0, 0, 800, 600));
+        state.outputs.get_mut(off).powered = false;
+        let lit =
+            state.insert_output(crate::test_support::test_output_drm1_crtc(2, 800, 0, 800, 600));
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+        insert_manager(&mut client, &mut state);
+        lock(&mut client, &mut state, &mut dispatcher, LOCK_ID);
+        assert_eq!(state.session_lock.phase(), SessionLockPhase::Locking);
+
+        crate::wayland_objects::ext_session_lock_v1::on_protected_frame_presented(
+            &mut state,
+            lit,
+            &mut dispatcher,
+        );
+        assert_eq!(state.session_lock.phase(), SessionLockPhase::Locked);
+    }
+
+    #[test]
+    fn powering_off_after_locked_sends_nothing() {
+        let mut state = state_for_tests();
+        let first = state.insert_output(test_output_drm1(0, 0, 800, 600));
+        let second =
+            state.insert_output(crate::test_support::test_output_drm1_crtc(2, 800, 0, 800, 600));
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+        insert_manager(&mut client, &mut state);
+        lock(&mut client, &mut state, &mut dispatcher, LOCK_ID);
+        state.session_lock.mark_output_presented(first);
+        state.session_lock.mark_output_presented(second);
+        assert!(state.session_lock.confirm_if_presented().is_some());
+        assert_eq!(state.session_lock.phase(), SessionLockPhase::Locked);
+
+        let mut dispatcher = Dispatcher::default();
+        assert!(crate::output_power::set_output_power(&mut state, &mut dispatcher, second, false));
+        assert!(!dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
+            client.client_id(),
+            |action| matches!(action, ClientAction::SendSessionLockLocked)
+        ));
+    }
 }

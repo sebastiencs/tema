@@ -1761,16 +1761,22 @@ pub fn handle_pointer_button(
     );
 
     let serial = state.seat.next_serial();
-    state
-        .seat
-        .record_pointer_button(button_state, serial, pointer_focus.map(|focus| focus.target));
-    if button_state == 1 {
-        // A press of a button already held keeps the first holder's id.
-        state.seat.button_press_epoch += 1;
-        let epoch = state.seat.button_press_epoch;
-        state.seat.pressed_buttons.entry(button).or_insert(epoch);
-    } else {
-        state.seat.pressed_buttons.remove(&button);
+    // A press of a button another device already holds is not a new press. It
+    // must not add to the press count, so the one release that follows balances.
+    let duplicate_press = button_state == 1 && state.seat.pointer_button_pressed(button);
+    if !duplicate_press {
+        state.seat.record_pointer_button(
+            button_state,
+            serial,
+            pointer_focus.map(|focus| focus.target),
+        );
+        if button_state == 1 {
+            state.seat.button_press_epoch += 1;
+            let epoch = state.seat.button_press_epoch;
+            state.seat.pressed_buttons.insert(button, epoch);
+        } else {
+            state.seat.pressed_buttons.remove(&button);
+        }
     }
 
     if button_state != 1 && state.seat.take_intercepted_pointer_button(button) {

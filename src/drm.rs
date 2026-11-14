@@ -2791,6 +2791,11 @@ impl Drm {
 
     /// DPMS off: CRTC `ACTIVE=0` only. Mode, planes and connector routing stay.
     /// Blocking, without a page-flip event; the caller makes sure no flip is in flight.
+    ///
+    /// One-frame window: from this commit until the first frame after power-on,
+    /// the panel holds its last scanout and shows nothing new. A session lock that
+    /// is still `Locking` does not hold back `locked` for an off output, so its lock
+    /// scene is painted by that first frame after power-on, not by this commit.
     fn power_off_output(&mut self, drm_crtc_id: u32) -> Result<(), String> {
         let changes = {
             let output = self
@@ -7377,6 +7382,10 @@ impl DrmOutputModel {
                             output_scheduler_id(self.output_id),
                             OutputSchedulerAction::Restored,
                         );
+                        // The scheduler was disarmed above. Ask for a frame after the
+                        // restore so the output repaints (the lock scene, if one is
+                        // active) at once.
+                        crate::drm::request_output(state, self.output_id, dispatcher);
                     }
                 }
             }
@@ -7447,7 +7456,13 @@ pub(crate) fn resume_drm_backend(
                     feedbacks,
                     damage_blob,
                 );
-                crate::output_power::set_output_power(state, dispatcher, output_id, true);
+                // The restore above already armed this CRTC, so the output is lit.
+                // Set the wanted state directly: a SyncPower here could resume the
+                // frame clock before the DRM fd is confirmed. confirm_ready_outputs
+                // sends Restored once it is.
+                if let Some(output) = state.outputs.try_get_mut(output_id) {
+                    output.powered = true;
+                }
             }
             Err(error) => {
                 isolate_session_fault(error.fault(), format!("CRTC {crtc_id}: {error}"));
