@@ -1,24 +1,38 @@
-use std::rc::Rc;
+use std::{
+    collections::VecDeque,
+    os::fd::{AsRawFd, OwnedFd, RawFd},
+    rc::Rc,
+};
 
 use crate::{
-    clients::{Client, ClientManagerAction, RawEvent},
-    color::{ImageDescription, RenderIntent, TransferFunction},
+    clients::{
+        Arguments, Client, ClientAction, ClientManagerAction, RawEvent, RawRequest, Resolved,
+    },
+    color::{
+        icc::test_profiles::{Curve, IccBuilder},
+        ImageDescription, RenderIntent, TransferFunction,
+    },
     drm::ARGB8888,
     globals::{Global, Globals},
-    io_uring::model::IoUringAction,
+    io_uring::{
+        model::IoUringAction,
+        ring::{ReadWriteCompleted, RingId},
+    },
     object::{IdToObject, Object, RequestResult},
     protocol_generated::{
         wp_color_management_surface_feedback_v1, wp_color_management_surface_v1,
-        wp_color_manager_v1, wp_image_description_creator_params_v1, wp_image_description_v1,
-        Constants, NewId, WaylandId, WlBufferId, WlOutputId, WlSubsurfaceId, WlSurfaceId,
+        wp_color_manager_v1, wp_image_description_creator_icc_v1,
+        wp_image_description_creator_params_v1, wp_image_description_v1, Constants, NewId,
+        WaylandId, WlBufferId, WlOutputId, WlSubsurfaceId, WlSurfaceId,
         WpColorManagementOutputV1Id, WpColorManagementSurfaceFeedbackV1Id,
         WpColorManagementSurfaceV1Id, WpColorManagerV1Id, WpImageDescriptionCreatorIccV1Id,
         WpImageDescriptionCreatorParamsV1Id, WpImageDescriptionInfoV1Id,
         WpImageDescriptionReferenceV1Id, WpImageDescriptionV1Id,
     },
-    runner::Dispatcher,
+    runner::{Dispatcher, Model, Redispatcher},
     test_support::{
-        state_for_tests, test_client_and_dispatcher, test_output_drm1, test_output_drm1_crtc,
+        memfd_with_bytes, state_for_tests, test_client_and_dispatcher, test_output_drm1,
+        test_output_drm1_crtc,
     },
     wayland_objects::{
         color_management::{
@@ -81,6 +95,32 @@ impl Session {
             request(wire, opcode, args),
             &mut client_dispatcher,
         )
+    }
+
+    /// Like `dispatch`, with one fd in the request's fd queue.
+    fn dispatch_with_fd<K>(
+        &mut self,
+        id: K,
+        opcode: u16,
+        args: &[u32],
+        fd: OwnedFd,
+    ) -> RequestResult
+    where
+        K: IdToObject + Copy + Into<WaylandId>,
+        K::Object: Object,
+    {
+        let wire: WaylandId = id.into();
+        let mut fds = VecDeque::from([fd]);
+        let mut client_dispatcher = self.client.test_dispatcher(&mut self.dispatcher);
+        client_dispatcher.set_requester_object_id_for_tests(wire);
+        let object = self.client.grab_object(id, &mut self.state);
+        let request = RawRequest {
+            object_id: u32::from(wire),
+            request_id: opcode,
+            arguments: Arguments::from_words(args.iter().copied().collect()),
+            fds: Some(&mut fds),
+        };
+        object.on(&mut self.client, &mut self.state, request, &mut client_dispatcher)
     }
 
     fn events(&self) -> Vec<Wire> {
@@ -218,7 +258,7 @@ fn bind_advertises_version_three_capabilities() {
     session.bind(8, 3);
     let manager = 8;
     assert_eq!(codes(&session, manager, 0), vec![0, 1, 4, 5]);
-    assert_eq!(codes(&session, manager, 1), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(codes(&session, manager, 1), vec![0, 1, 2, 3, 4, 5, 6, 7, 8]);
     assert_eq!(codes(&session, manager, 2), vec![1, 2, 3, 4, 5, 6, 7, 11, 12, 14]);
     assert_eq!(codes(&session, manager, 3), (1..=10).collect::<Vec<_>>());
     assert_eq!(*session.opcodes(manager).last().unwrap(), 4);
@@ -231,27 +271,455 @@ fn bind_version_one_advertises_srgb_names_and_not_bt2100() {
     let mut session = Session::new();
     session.bind(8, 1);
     assert_eq!(codes(&session, 8, 0), vec![0, 1, 4]);
-    assert_eq!(codes(&session, 8, 1), vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(codes(&session, 8, 1), vec![0, 1, 2, 3, 4, 5, 6, 7]);
     assert_eq!(codes(&session, 8, 2), vec![1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12]);
     assert_eq!(*session.opcodes(8).last().unwrap(), 4);
 }
 
+/// Creates ICC creator `creator` on manager 8 and sends `set_icc_file`.
+fn icc_creator_with_file(
+    session: &mut Session,
+    creator: u32,
+    fd: OwnedFd,
+    offset: u32,
+    length: u32,
+) -> WpImageDescriptionCreatorIccV1Id {
+    let manager = WpColorManagerV1Id::from(8);
+    session.dispatch(manager, 4, &[creator]).unwrap();
+    let creator = WpImageDescriptionCreatorIccV1Id::from(creator);
+    session
+        .dispatch_with_fd(creator, 1, &[offset, length], fd)
+        .unwrap();
+    creator
+}
+
+/// A fresh v3 session whose ICC creator 30 got `set_icc_file(fd, offset, length)`.
+fn icc_error(fd: OwnedFd, offset: u32, length: u32) -> Session {
+    let mut session = Session::new();
+    session.bind(8, 3);
+    icc_creator_with_file(&mut session, 30, fd, offset, length);
+    session
+}
+
+/// One queued `IoUringAction::Read`.
+#[derive(Clone, Copy)]
+struct QueuedRead {
+    op: RingId,
+    fd: RawFd,
+    offset: usize,
+    length: usize,
+}
+
+fn queued_reads(session: &Session) -> Vec<QueuedRead> {
+    let mut reads = Vec::new();
+    session
+        .dispatcher
+        .test_for_each_queued_action::<IoUringAction>(|action| {
+            if let IoUringAction::Read { id: Some(op), fd, offset, length, .. } = action {
+                reads.push(QueuedRead { op: *op, fd: *fd, offset: *offset, length: *length });
+            }
+        });
+    reads
+}
+
+fn queued_cancels(session: &Session) -> Vec<RingId> {
+    let mut cancels = Vec::new();
+    session
+        .dispatcher
+        .test_for_each_queued_action::<IoUringAction>(|action| {
+            if let IoUringAction::Cancel { target } = action {
+                cancels.push(*target);
+            }
+        });
+    cancels
+}
+
+/// The data read and the timer read the last `create` queued, in that order.
+fn last_icc_read(session: &Session) -> (QueuedRead, QueuedRead) {
+    let reads = queued_reads(session);
+    let [.., data, timer] = reads[..] else {
+        panic!("no ICC read was queued");
+    };
+    assert_eq!(timer.length, 8);
+    (data, timer)
+}
+
+/// What the io_uring read of `read` returns: `UnexpectedEof` when the file is short.
+fn perform_read(read: QueuedRead) -> std::io::Result<Box<[u8]>> {
+    let mut bytes = vec![0u8; read.length];
+    let done = unsafe {
+        libc::pread(read.fd, bytes.as_mut_ptr().cast(), read.length, read.offset as libc::off_t)
+    };
+    if done < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if done as usize != read.length {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(bytes.into_boxed_slice())
+}
+
+fn image_resolved(session: &Session, image: u32) -> Resolved<WpImageDescriptionV1Id> {
+    session
+        .client
+        .resolve(WpImageDescriptionV1Id::from(image), &session.state)
+        .unwrap()
+}
+
+fn process(session: &mut Session, action: ClientAction) {
+    session
+        .client
+        .process(&mut session.state, action, &mut session.dispatcher)
+        .unwrap();
+}
+
+/// Performs the last queued ICC data read and delivers its completion for `image`.
+fn finish_icc_read(session: &mut Session, image: u32) {
+    let (data, _) = last_icc_read(session);
+    let image = image_resolved(session, image);
+    let result = perform_read(data);
+    process(session, ClientAction::IccFileRead { image, op: data.op, result });
+}
+
+/// Sends a whole profile through a new ICC creator, `create`s image `image`
+/// and completes the read.
+fn icc_description(session: &mut Session, creator: u32, image: u32, profile: &[u8]) {
+    let length = profile.len() as u32;
+    let creator = icc_creator_with_file(session, creator, memfd_with_bytes(profile), 0, length);
+    session.dispatch(creator, 0, &[image]).unwrap();
+    assert!(session.opcodes(image).is_empty(), "nothing is sent before the read ends");
+    finish_icc_read(session, image);
+}
+
+fn failure_cause(session: &Session, image: u32) -> Vec<u32> {
+    session
+        .events()
+        .into_iter()
+        .filter(|event| event.object == image && event.opcode == 0)
+        .map(|event| event.args[0])
+        .collect()
+}
+
 #[test]
-fn icc_creator_is_unsupported_and_creates_nothing() {
+fn icc_srgb_profile_is_ready_and_shares_the_parametric_identity() {
     let mut session = Session::new();
     session.bind(8, 3);
     let manager = WpColorManagerV1Id::from(8);
-    let before = session.errors().len();
-    session.dispatch(manager, 4, &[23]).unwrap();
-    assert_eq!(session.errors().len(), before + 1);
-    assert_eq!(
-        session.errors().last().copied(),
-        Some((8, wp_color_manager_v1::Error::UnsupportedFeature as u32))
+    parametric(
+        &mut session,
+        manager,
+        WpImageDescriptionV1Id::from(20),
+        COMPOUND_TF,
+        SRGB_PRIMARIES,
     );
+    icc_description(&mut session, 30, 31, &IccBuilder::srgb_v4().build());
+    assert_eq!(session.opcodes(31), vec![2]);
+    assert_eq!(session.identity(31), session.identity(20));
     assert!(!session
         .client
-        .contains_object(WpImageDescriptionCreatorIccV1Id::from(23), &session.state));
+        .contains_object(WpImageDescriptionCreatorIccV1Id::from(30), &session.state));
+    assert!(session.errors().is_empty());
+    // The data read finished, so only its timer is cancelled.
+    let (data, timer) = last_icc_read(&session);
+    assert_eq!(queued_cancels(&session), vec![timer.op]);
+    assert_eq!((data.offset, data.length), (0, IccBuilder::srgb_v4().build().len()));
+
+    // A v2 profile with a sampled curve fits the same description.
+    icc_description(&mut session, 40, 41, &IccBuilder::srgb_v2().build());
+    assert_eq!(session.identity(41), session.identity(20));
+
+    // ICC descriptions do not allow get_information.
+    session
+        .dispatch(WpImageDescriptionV1Id::from(31), 1, &[50])
+        .unwrap();
+    assert_eq!(
+        session.errors().last().copied(),
+        Some((31, wp_image_description_v1::Error::NoInformation as u32))
+    );
+}
+
+#[test]
+fn a_pending_icc_description_is_not_ready() {
+    let mut session = Session::new();
+    session.bind(8, 3);
+    let profile = IccBuilder::srgb_v4().build();
+    let creator = icc_creator_with_file(
+        &mut session,
+        30,
+        memfd_with_bytes(&profile),
+        0,
+        profile.len() as u32,
+    );
+    session.dispatch(creator, 0, &[31]).unwrap();
+    assert!(!session
+        .client
+        .contains_object(WpImageDescriptionCreatorIccV1Id::from(30), &session.state));
+    session
+        .dispatch(WpImageDescriptionV1Id::from(31), 1, &[50])
+        .unwrap();
+    assert_eq!(
+        session.errors().last().copied(),
+        Some((31, wp_image_description_v1::Error::NotReady as u32))
+    );
+}
+
+#[test]
+fn icc_data_is_read_at_the_offset() {
+    let mut session = Session::new();
+    session.bind(8, 3);
+    let profile = IccBuilder { curve: Curve::Gamma(2.2), ..IccBuilder::srgb_v4() }.build();
+    let mut file = vec![0xAA; 16];
+    file.extend_from_slice(&profile);
+    file.extend_from_slice(&[0xBB; 8]);
+    let creator =
+        icc_creator_with_file(&mut session, 30, memfd_with_bytes(&file), 16, profile.len() as u32);
+    session.dispatch(creator, 0, &[31]).unwrap();
+    let (data, _) = last_icc_read(&session);
+    assert_eq!((data.offset, data.length), (16, profile.len()));
+    finish_icc_read(&mut session, 31);
+    assert_eq!(session.opcodes(31), vec![2]);
+    let description = session.description(WpImageDescriptionV1Id::from(31));
+    assert_eq!(description.transfer_function(), TransferFunction::Gamma22);
+    assert_eq!(description.id(), session.state.color_manager.srgb_gamma22().id());
+}
+
+#[test]
+fn an_unfitting_icc_profile_fails_with_unsupported() {
+    let mut session = Session::new();
+    session.bind(8, 3);
+    let printer = IccBuilder { class: *b"prtr", ..IccBuilder::srgb_v4() }.build();
+    icc_description(&mut session, 30, 31, &printer);
+    assert_eq!(session.opcodes(31), vec![0]);
+    assert_eq!(
+        failure_cause(&session, 31),
+        vec![wp_image_description_v1::Cause::Unsupported as u32]
+    );
     assert!(!session.closed());
+    // The failed object can only be destroyed.
+    session
+        .dispatch(WpImageDescriptionV1Id::from(31), 0, &[])
+        .unwrap();
+    assert!(!session
+        .client
+        .contains_object(WpImageDescriptionV1Id::from(31), &session.state));
+}
+
+#[test]
+fn an_icc_profile_above_4_mib_fails_without_a_read() {
+    let mut session = Session::new();
+    session.bind(8, 3);
+    let length = 4 * 1024 * 1024 + 1;
+    let creator = icc_creator_with_file(
+        &mut session,
+        30,
+        memfd_with_bytes(&vec![0; length]),
+        0,
+        length as u32,
+    );
+    session.dispatch(creator, 0, &[31]).unwrap();
+    assert!(queued_reads(&session).is_empty());
+    assert_eq!(
+        failure_cause(&session, 31),
+        vec![wp_image_description_v1::Cause::Unsupported as u32]
+    );
+    assert!(!session.closed());
+}
+
+#[test]
+fn icc_creator_protocol_errors_disconnect() {
+    use wp_image_description_creator_icc_v1::Error;
+    let profile = IccBuilder::srgb_v4().build();
+    let length = profile.len() as u32;
+
+    let mut session = Session::new();
+    session.bind(8, 3);
+    session
+        .dispatch(WpColorManagerV1Id::from(8), 4, &[30])
+        .unwrap();
+    session
+        .dispatch(WpImageDescriptionCreatorIccV1Id::from(30), 0, &[31])
+        .unwrap();
+    assert_eq!(session.errors(), vec![(30, Error::IncompleteSet as u32)]);
+    assert!(session.closed());
+
+    let mut session = icc_error(memfd_with_bytes(&profile), 0, length);
+    session
+        .dispatch_with_fd(
+            WpImageDescriptionCreatorIccV1Id::from(30),
+            1,
+            &[0, length],
+            memfd_with_bytes(&profile),
+        )
+        .unwrap();
+    assert_eq!(session.errors(), vec![(30, Error::AlreadySet as u32)]);
+    assert!(session.closed());
+
+    let session = icc_error(memfd_with_bytes(&profile), 0, 0);
+    assert_eq!(session.errors(), vec![(30, Error::BadSize as u32)]);
+    assert!(session.closed());
+
+    let session = icc_error(memfd_with_bytes(&profile), 0, 32 * 1024 * 1024 + 1);
+    assert_eq!(session.errors(), vec![(30, Error::BadSize as u32)]);
+    assert!(session.closed());
+
+    let (reader, _writer) = std::io::pipe().unwrap();
+    let session = icc_error(OwnedFd::from(reader), 0, length);
+    assert_eq!(session.errors(), vec![(30, Error::BadFd as u32)]);
+    assert!(session.closed());
+
+    let session = icc_error(memfd_with_bytes(&profile), 1, length);
+    assert_eq!(session.errors(), vec![(30, Error::OutOfFile as u32)]);
+    assert!(session.closed());
+}
+
+#[test]
+fn an_icc_file_truncated_before_the_read_fails_with_unsupported() {
+    let profile = IccBuilder::srgb_v4().build();
+    let fd = memfd_with_bytes(&profile);
+    let keep = fd.try_clone().unwrap();
+    let mut session = icc_error(fd, 0, profile.len() as u32);
+    session
+        .dispatch(WpImageDescriptionCreatorIccV1Id::from(30), 0, &[31])
+        .unwrap();
+    assert_eq!(unsafe { libc::ftruncate(keep.as_raw_fd(), 10) }, 0);
+    finish_icc_read(&mut session, 31);
+    assert_eq!(
+        failure_cause(&session, 31),
+        vec![wp_image_description_v1::Cause::Unsupported as u32]
+    );
+    assert!(session.errors().is_empty());
+    assert!(!session.closed());
+}
+
+#[test]
+fn an_icc_read_timeout_fails_and_cancels_the_read() {
+    let mut session = Session::new();
+    session.bind(8, 3);
+    let profile = IccBuilder::srgb_v4().build();
+    let creator = icc_creator_with_file(
+        &mut session,
+        30,
+        memfd_with_bytes(&profile),
+        0,
+        profile.len() as u32,
+    );
+    session.dispatch(creator, 0, &[31]).unwrap();
+    let (data, _) = last_icc_read(&session);
+    let image = image_resolved(&session, 31);
+    process(&mut session, ClientAction::IccFileTimeout { image, op: data.op });
+    assert_eq!(
+        failure_cause(&session, 31),
+        vec![wp_image_description_v1::Cause::OperatingSystem as u32]
+    );
+    assert_eq!(queued_cancels(&session), vec![data.op]);
+    // A completion that arrives after the timeout is ignored.
+    let result = perform_read(data);
+    process(&mut session, ClientAction::IccFileRead { image, op: data.op, result });
+    assert_eq!(session.opcodes(31), vec![0]);
+}
+
+#[test]
+fn destroying_a_pending_icc_description_cancels_its_reads() {
+    let mut session = Session::new();
+    session.bind(8, 3);
+    let profile = IccBuilder::srgb_v4().build();
+    let creator = icc_creator_with_file(
+        &mut session,
+        30,
+        memfd_with_bytes(&profile),
+        0,
+        profile.len() as u32,
+    );
+    session.dispatch(creator, 0, &[31]).unwrap();
+    let (data, timer) = last_icc_read(&session);
+    let image = image_resolved(&session, 31);
+    session
+        .dispatch(WpImageDescriptionV1Id::from(31), 0, &[])
+        .unwrap();
+    assert_eq!(queued_cancels(&session), vec![data.op, timer.op]);
+    let result = perform_read(data);
+    process(&mut session, ClientAction::IccFileRead { image, op: data.op, result });
+    assert!(session.opcodes(31).is_empty());
+}
+
+#[test]
+fn disconnecting_with_a_pending_icc_description_cancels_its_reads() {
+    let mut session = Session::new();
+    session.bind(8, 3);
+    let profile = IccBuilder::srgb_v4().build();
+    let creator = icc_creator_with_file(
+        &mut session,
+        30,
+        memfd_with_bytes(&profile),
+        0,
+        profile.len() as u32,
+    );
+    session.dispatch(creator, 0, &[31]).unwrap();
+    let (data, timer) = last_icc_read(&session);
+    {
+        let mut object = session
+            .client
+            .grab_object(WpImageDescriptionV1Id::from(31), &mut session.state);
+        let mut dispatcher = session.client.test_dispatcher(&mut session.dispatcher);
+        object.on_client_disconnect(&mut session.client, &mut session.state, &mut dispatcher);
+    }
+    assert_eq!(queued_cancels(&session), vec![data.op, timer.op]);
+}
+
+/// The `dispatch_to` of every queued io_uring read, in queue order.
+fn queued_read_completions(
+    session: &Session,
+) -> Vec<(RingId, Redispatcher<std::io::Result<ReadWriteCompleted>>)> {
+    let mut reads = Vec::new();
+    session
+        .dispatcher
+        .test_for_each_queued_action::<IoUringAction>(|action| {
+            if let IoUringAction::Read { id: Some(op), dispatch_to, .. } = action {
+                reads.push((*op, dispatch_to.clone()));
+            }
+        });
+    reads
+}
+
+#[test]
+fn icc_read_completions_route_to_the_data_and_timer_operations() {
+    let mut session = Session::new();
+    session.bind(8, 3);
+    let profile = IccBuilder::srgb_v4().build();
+    let creator = icc_creator_with_file(
+        &mut session,
+        30,
+        memfd_with_bytes(&profile),
+        0,
+        profile.len() as u32,
+    );
+    session.dispatch(creator, 0, &[31]).unwrap();
+    let (data, timer) = last_icc_read(&session);
+    let completions = queued_read_completions(&session);
+    let n = completions.len();
+    let (data_op, data_to) = completions[n - 2].clone();
+    let (timer_op, timer_to) = completions[n - 1].clone();
+    assert_eq!((data_op, timer_op), (data.op, timer.op));
+
+    let completed =
+        || ReadWriteCompleted { fd: 0, offset: 0, buffer: profile.clone().into_boxed_slice() };
+    session.dispatcher.redispatch_to(data_to, Ok(completed()));
+    let actions = session
+        .dispatcher
+        .test_take_queued_actions::<ClientAction>();
+    assert!(matches!(
+        actions.as_slice(),
+        [ClientAction::IccFileRead { op, .. }] if *op == data.op
+    ));
+
+    session.dispatcher.redispatch_to(timer_to, Ok(completed()));
+    let actions = session
+        .dispatcher
+        .test_take_queued_actions::<ClientAction>();
+    assert!(matches!(
+        actions.as_slice(),
+        [ClientAction::IccFileTimeout { op, .. }] if *op == data.op
+    ));
 }
 
 #[test]

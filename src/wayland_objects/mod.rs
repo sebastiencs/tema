@@ -164,6 +164,9 @@ pub use xdg_surface::xdg_toplevel;
 pub mod wp_color_manager_v1 {
     pub use super::color_management::wp_color_manager_v1::*;
 }
+pub mod wp_image_description_creator_icc_v1 {
+    pub use super::color_management::wp_image_description_creator_icc_v1::*;
+}
 pub mod wp_image_description_creator_params_v1 {
     pub use super::color_management::wp_image_description_creator_params_v1::*;
 }
@@ -207,7 +210,6 @@ fake_obj! {
     // { xdg_popup, XdgPopup },
     { wp_content_type_manager_v1, WpContentTypeManagerV1 },
     { wp_content_type_v1, WpContentTypeV1 },
-    { wp_image_description_creator_icc_v1, WpImageDescriptionCreatorIccV1 },
     { wp_drm_lease_device_v1, WpDrmLeaseDeviceV1 },
     { wp_drm_lease_connector_v1, WpDrmLeaseConnectorV1 },
     { wp_drm_lease_request_v1, WpDrmLeaseRequestV1 },

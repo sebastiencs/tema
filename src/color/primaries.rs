@@ -271,7 +271,7 @@ fn pad3(matrix: [[f64; 3]; 3]) -> Matrix3x4 {
     ]
 }
 
-fn mul3(matrix: [[f64; 3]; 3], vector: [f64; 3]) -> [f64; 3] {
+pub(super) fn mul3(matrix: [[f64; 3]; 3], vector: [f64; 3]) -> [f64; 3] {
     [
         matrix[0][0] * vector[0] + matrix[0][1] * vector[1] + matrix[0][2] * vector[2],
         matrix[1][0] * vector[0] + matrix[1][1] * vector[1] + matrix[1][2] * vector[2],
@@ -281,7 +281,7 @@ fn mul3(matrix: [[f64; 3]; 3], vector: [f64; 3]) -> [f64; 3] {
 
 /// `None` when a pivot is ~0 or the inverse is non-finite. Dividing by that
 /// pivot would be infinity, which must not enter a color transform.
-fn invert3(matrix: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+pub(super) fn invert3(matrix: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
     let mut rows = [
         [matrix[0][0], matrix[0][1], matrix[0][2], 1.0, 0.0, 0.0],
         [matrix[1][0], matrix[1][1], matrix[1][2], 0.0, 1.0, 0.0],

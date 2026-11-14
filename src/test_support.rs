@@ -239,3 +239,16 @@ pub fn focus_for_surface(
 pub fn fake_focus(client_id: ClientId, surface_id: WlSurfaceId) -> SurfaceFocus {
     focus_for_surface(client_id, surface_id, ObjectId::from(0usize))
 }
+
+/// A memfd holding `bytes`, for requests that take a file fd.
+pub fn memfd_with_bytes(bytes: &[u8]) -> std::os::fd::OwnedFd {
+    use std::{
+        io::Write,
+        os::fd::{FromRawFd, OwnedFd},
+    };
+    let raw = unsafe { libc::memfd_create(c"tema-test".as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(raw >= 0, "memfd_create failed: {}", std::io::Error::last_os_error());
+    let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+    file.write_all(bytes).unwrap();
+    OwnedFd::from(file)
+}

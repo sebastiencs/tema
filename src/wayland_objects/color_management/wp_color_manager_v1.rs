@@ -14,6 +14,7 @@ use crate::{
             wp_color_management_output_v1::WpColorManagementOutputV1,
             wp_color_management_surface_feedback_v1::WpColorManagementSurfaceFeedbackV1,
             wp_color_management_surface_v1::WpColorManagementSurfaceV1,
+            wp_image_description_creator_icc_v1::WpImageDescriptionCreatorIccV1,
             wp_image_description_creator_params_v1::WpImageDescriptionCreatorParamsV1,
         },
         wl_display::WlDisplay,
@@ -71,6 +72,7 @@ impl WpColorManagerV1 {
             );
         }
         for feature in [
+            IccV2V4,
             Parametric,
             SetPrimaries,
             SetTfPower,
@@ -122,15 +124,6 @@ impl WpColorManagerV1 {
             self.send_event(SupportedPrimariesNamed { primaries: primaries as u32 }, dispatcher);
         }
         self.send_event(Done, dispatcher);
-    }
-
-    fn unsupported(&self, client: &Client, dispatcher: &mut ClientDispatcher, message: &str) {
-        client.send_protocol_error(
-            dispatcher,
-            self.id.into(),
-            wp_color_manager_v1::Error::UnsupportedFeature as u32,
-            message,
-        );
     }
 
     fn publish_prebuilt(
@@ -202,8 +195,8 @@ impl Object for WpColorManagerV1 {
                 let object = client.resolve(id, state).unwrap();
                 surface.grab(state).add_color_feedback(object, preferred);
             }
-            CreateIccCreator { .. } => {
-                self.unsupported(client, dispatcher, "ICC image descriptions are not supported");
+            CreateIccCreator { obj } => {
+                client.insert_object(state, WpImageDescriptionCreatorIccV1::new(obj, self.version));
             }
             CreateParametricCreator { obj } => {
                 client.insert_object(
