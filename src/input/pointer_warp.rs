@@ -168,8 +168,8 @@ mod tests {
         clients::{ClientAction, ClientId, Resolved},
         input::{set_keyboard_focus, SurfaceFocus, SurfaceFocusPick},
         protocol_generated::{
-            WlPointerId, WlSubsurfaceId, WlSurfaceId, XdgPopupId, ZwpConfinedPointerV1Id,
-            ZwpLockedPointerV1Id,
+            WlPointerId, WlSubsurfaceId, WlSurfaceId, XdgPopupId, XdgSurfaceId, XdgWmBaseId,
+            ZwpConfinedPointerV1Id, ZwpLockedPointerV1Id,
         },
         region::{RectI, RegionSpec, RegionValue},
         runner::Dispatcher,
@@ -186,6 +186,8 @@ mod tests {
             pointer_constraint::{ConstraintLifetime, SurfacePointerConstraint},
             wl_pointer::WlPointer,
             wl_surface::WlSurface,
+            xdg_popup::XdgPopup,
+            xdg_surface::XdgSurface,
             zwp_confined_pointer_v1::ZwpConfinedPointerV1,
         },
     };
@@ -634,5 +636,160 @@ mod tests {
         assert_eq!(s.state.seat.pointer_pos, global(rect, (30.0, 41.0)));
         assert_eq!(warp_events(&s.dispatcher), vec![(30.0, 41.0)]);
         assert!(damage_requested(&s.dispatcher, output));
+    }
+
+    /// A mapped root of another client, at (`x`, `y`) with size `w` x `h`.
+    fn other_client_root(
+        state: &mut State,
+        other: &mut crate::clients::Client,
+        wl_id: u32,
+        object: usize,
+        (x, y, w, h): (i32, i32, i32, i32),
+    ) -> Resolved<WlSurfaceId> {
+        let (surface, _) = other
+            .insert_object(state, WlSurface::new(WlSurfaceId::from(wl_id), other.client_id(), 6));
+        surface
+            .try_ref_mut(state)
+            .unwrap()
+            .test_map(ObjectId::from(object), x, y, w, h);
+        state.register_root_surface(surface);
+        surface
+    }
+
+    #[test]
+    fn an_interactive_grab_refuses_the_warp() {
+        let mut s = prepare((10.0, 10.0));
+        let window = crate::test_support::insert_window(&mut s.state, s.surface);
+        s.state.seat.pointer_interactive_grab = Some(crate::input::ActiveGrabState::Move {
+            window,
+            root_surface: s.surface,
+            initial_pointer_pos: (0.0, 0.0),
+            initial_geometry: crate::root_geometry::WindowTargetGeometry {
+                root_pos: (0, 0),
+                resize_size: (10, 10),
+                target_rect: RectI { x: 0, y: 0, width: 10, height: 10 },
+                binding_rect: RectI { x: 0, y: 0, width: 10, height: 10 },
+            },
+        });
+        assert_eq!(warp(&mut s, (30.0, 30.0), ENTER_SERIAL), Err(WarpRefusal::CompositorGrab));
+        assert_eq!(s.state.seat.pointer_pos, (10.0, 10.0));
+    }
+
+    #[test]
+    fn a_surface_of_another_client_is_refused() {
+        let mut s = prepare((10.0, 10.0));
+        let (mut other, _other_dispatcher) = test_client_and_dispatcher(9);
+        let foreign = other_client_root(&mut s.state, &mut other, 30, 44, (200, 0, 50, 50));
+        assert_eq!(
+            warp_to(&mut s, foreign, (5.0, 5.0), ENTER_SERIAL),
+            Err(WarpRefusal::NotPointerFocus)
+        );
+        assert_eq!(s.state.seat.pointer_pos, (10.0, 10.0));
+    }
+
+    #[test]
+    fn another_clients_root_above_the_destination_is_refused() {
+        let (mut state, client, dispatcher, surface, pointer) = base();
+        let output = add_output(&mut state, surface);
+        let (mut other, _other_dispatcher) = test_client_and_dispatcher(9);
+        let upper = other_client_root(&mut state, &mut other, 30, 44, (0, 0, 50, 50));
+        let workspace_id = state.active_workspace_for_output(output).unwrap();
+        let _ = state.assign_root_surface_to_workspace(upper, workspace_id);
+        crate::test_support::insert_window(&mut state, upper);
+        let base_window = state.window_for_root(surface).unwrap();
+        let upper_window = state.window_for_root(upper).unwrap();
+        state
+            .workspaces
+            .try_get_mut(workspace_id)
+            .unwrap()
+            .layout
+            .floating
+            .stack = vec![base_window, upper_window];
+        state.managed_window_mut(upper).unwrap().mapped = true;
+
+        // The focus point (70, 70) is outside the other root (0..50).
+        let mut s = focus_at(state, client, dispatcher, surface, pointer, (70.0, 70.0));
+        assert_eq!(s.focus.target.surface, s.surface);
+        // (30, 30) lies inside the other client's root, which is on top.
+        assert_eq!(warp(&mut s, (30.0, 30.0), ENTER_SERIAL), Err(WarpRefusal::NotTopmostAtPoint));
+        assert_eq!(s.state.seat.pointer_pos, (70.0, 70.0));
+    }
+
+    #[test]
+    fn naming_a_popup_of_the_focused_toplevel_is_accepted() {
+        let (mut state, client, dispatcher, surface, pointer) = base();
+        let cid = ClientId::from_raw(CLIENT);
+        let wm_base = Resolved::new(cid, XdgWmBaseId::from(1), ObjectId::from(1usize));
+
+        let (_, root_xdg_object) =
+            state.insert_object(XdgSurface::new(XdgSurfaceId::from(40), wm_base, surface, 7));
+        let root_xdg = Resolved::new(cid, XdgSurfaceId::from(40), root_xdg_object);
+        surface
+            .try_ref_mut(&mut state)
+            .unwrap()
+            .set_xdg_surface_impl(root_xdg);
+
+        let (_, popup_wl_object) =
+            state.insert_object(WlSurface::new(WlSurfaceId::from(63), cid, 6));
+        let popup_wl = Resolved::new(cid, WlSurfaceId::from(63), popup_wl_object);
+        popup_wl
+            .try_ref_mut(&mut state)
+            .unwrap()
+            .test_map(ObjectId::from(402usize), 0, 0, 40, 30);
+        let (_, popup_xdg_object) =
+            state.insert_object(XdgSurface::new(XdgSurfaceId::from(41), wm_base, popup_wl, 7));
+        let popup_xdg = Resolved::new(cid, XdgSurfaceId::from(41), popup_xdg_object);
+        popup_wl
+            .try_ref_mut(&mut state)
+            .unwrap()
+            .set_xdg_surface_impl(popup_xdg);
+
+        let (_, popup_object) = state.insert_object(XdgPopup::new(
+            XdgPopupId::from(65),
+            popup_xdg,
+            Some(root_xdg),
+            crate::wayland_objects::xdg_positioner::PositionerState::default(),
+            7,
+        ));
+        let popup = Resolved::new(cid, XdgPopupId::from(65), popup_object);
+        state
+            .objects
+            .get_mut(popup_object)
+            .downcast_mut::<crate::wayland_objects::xdg_popup::XdgPopup>()
+            .unwrap()
+            .apply_acked_configure(RectI { x: 20, y: 20, width: 40, height: 30 });
+        {
+            let popup_surface = state
+                .objects
+                .get_mut(popup_xdg_object)
+                .downcast_mut::<crate::wayland_objects::xdg_surface::XdgSurface>()
+                .unwrap();
+            popup_surface.test_set_current_window_geometry(Some(RectI {
+                x: 0,
+                y: 0,
+                width: 40,
+                height: 30,
+            }));
+            popup_surface.test_set_popup_role(popup);
+        }
+        state
+            .objects
+            .get_mut(root_xdg_object)
+            .downcast_mut::<crate::wayland_objects::xdg_surface::XdgSurface>()
+            .unwrap()
+            .add_popup_child(popup);
+
+        // Focus stays on the toplevel: (10, 10) is outside the popup.
+        let mut s = focus_at(state, client, dispatcher, surface, pointer, (10.0, 10.0));
+        assert_eq!(s.focus.target.surface, surface);
+
+        let rect = super::surface_pick_rect(&s.state, popup_wl, 0).expect("the popup is mapped");
+        let point = (rect.x as f64 + 5.0, rect.y as f64 + 5.0);
+        let hit = crate::input::pick::surface_focus_pick_at(&s.state, point)
+            .expect("the popup is under the point");
+        assert_eq!(hit.target.surface, popup_wl);
+        assert_eq!(hit.rect, rect);
+
+        assert_eq!(warp_to(&mut s, popup_wl, (5.0, 5.0), ENTER_SERIAL), Ok(()));
     }
 }
