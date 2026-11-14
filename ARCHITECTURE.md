@@ -191,6 +191,12 @@ The check runs before compositor bindings, the input-method grab, and the lock g
 
 If the pointer stays on the focus surface, the client gets `wl_pointer.warp` (`motion` before version 11) and `frame`. If the pick lands on another surface of the tree, focus moves through the normal `leave`/`enter`. No relative motion is sent. The cursor outputs are refreshed, the outputs under the old and new positions are repainted, and pointer constraints are re-checked, so a persistent lock or confinement can activate at the new position. The global is hidden from sandboxed clients.
 
+## 5.4 Virtual pointer
+
+`zwlr_virtual_pointer_v1` lets wayvnc, KDE Connect and `wlrctl` drive the pointer. It is hidden from sandboxed clients, like the virtual keyboard. Unlike virtual keys, its requests enter the same seat functions as libinput (`handle_pointer_motion`, `handle_pointer_motion_absolute`, `handle_pointer_button`, `handle_pointer_scroll`), so bindings, title-bar clicks, grabs, drags, pointer constraints and the lock gate treat it as a mouse. Accepted input restarts idle timers. Nothing is delivered while the session is paused.
+
+Motion and buttons apply at once; scroll requests wait for `frame` and become one scroll frame. Absolute motion spans the output given to `create_virtual_pointer_with_output`, or the whole layout when there is none or it is gone. Client timestamps are replaced by the compositor clock. Each virtual pointer remembers the buttons it pressed; a press of a button the seat already holds is dropped, and destroy or disconnect releases what is still held.
+
 ## 6. Linux Graphics Stack: The Lower Half
 
 This is the part that usually feels like a wall of acronyms:

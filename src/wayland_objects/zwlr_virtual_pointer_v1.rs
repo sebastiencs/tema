@@ -17,7 +17,8 @@ use crate::{
     region::RectI,
     runner::Dispatcher,
     seat::{
-        self, monotonic_time_msec, monotonic_time_usec, PointerScrollAxis, PointerScrollSource,
+        self, monotonic_time_msec, monotonic_time_usec, PointerAxisChange, PointerScrollAxis,
+        PointerScrollDirection, PointerScrollFrame, PointerScrollSource,
     },
     state::{GrabbedObject, OutputId, State},
     wayland_objects::wl_display::WlDisplay,
@@ -30,6 +31,81 @@ const SOURCE_FINGER: u32 = wl_pointer::AxisSource::Finger as u32;
 const SOURCE_CONTINUOUS: u32 = wl_pointer::AxisSource::Continuous as u32;
 const SOURCE_WHEEL_TILT: u32 = wl_pointer::AxisSource::WheelTilt as u32;
 
+/// Scroll requests collected until `frame`.
+#[derive(Debug, Default)]
+struct PendingScroll {
+    source: Option<PointerScrollSource>,
+    vertical: Option<PendingAxis>,
+    horizontal: Option<PendingAxis>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PendingAxis {
+    Scroll { value: f32, discrete: i32 },
+    Stop,
+}
+
+impl PendingScroll {
+    fn slot(&mut self, axis: PointerScrollAxis) -> &mut Option<PendingAxis> {
+        match axis {
+            PointerScrollAxis::Vertical => &mut self.vertical,
+            PointerScrollAxis::Horizontal => &mut self.horizontal,
+        }
+    }
+
+    /// `axis` and `axis_discrete` on the same axis add up within one frame.
+    fn add(&mut self, axis: PointerScrollAxis, value: f32, discrete: i32) {
+        let slot = self.slot(axis);
+        *slot = Some(match *slot {
+            Some(PendingAxis::Scroll { value: old_value, discrete: old_discrete }) => {
+                PendingAxis::Scroll {
+                    value: old_value + value,
+                    discrete: old_discrete.saturating_add(discrete),
+                }
+            }
+            _ => PendingAxis::Scroll { value, discrete },
+        });
+    }
+
+    /// A stop is kept only when the axis has no scroll in this frame.
+    fn stop(&mut self, axis: PointerScrollAxis) {
+        let slot = self.slot(axis);
+        if slot.is_none() {
+            *slot = Some(PendingAxis::Stop);
+        }
+    }
+
+    /// Empty the batch. `None` when nothing scrolls or stops.
+    fn take_frame(&mut self, time: u32) -> Option<PointerScrollFrame> {
+        let pending = std::mem::take(self);
+        let frame = PointerScrollFrame {
+            time,
+            source: pending.source.unwrap_or(PointerScrollSource::Wheel),
+            vertical: pending.vertical.and_then(axis_change),
+            horizontal: pending.horizontal.and_then(axis_change),
+        };
+        (frame.vertical.is_some() || frame.horizontal.is_some()).then_some(frame)
+    }
+}
+
+fn axis_change(axis: PendingAxis) -> Option<PointerAxisChange> {
+    match axis {
+        PendingAxis::Stop => Some(PointerAxisChange::Stop),
+        PendingAxis::Scroll { value, discrete } => {
+            if value == 0.0 && discrete == 0 {
+                return None;
+            }
+            let discrete = (discrete != 0).then_some(discrete);
+            Some(PointerAxisChange::Scroll {
+                value,
+                discrete,
+                value120: discrete.map(|steps| steps.saturating_mul(120)),
+                relative_direction: Some(PointerScrollDirection::Identical),
+            })
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ZwlrVirtualPointerV1 {
     id: ZwlrVirtualPointerV1Id,
@@ -40,11 +116,19 @@ pub struct ZwlrVirtualPointerV1 {
     inert: bool,
     /// Buttons this pointer pressed and the seat accepted.
     pressed: BTreeSet<u32>,
+    /// Scroll waiting for `frame`.
+    scroll: PendingScroll,
 }
 
 impl ZwlrVirtualPointerV1 {
     pub(crate) fn new(id: ZwlrVirtualPointerV1Id, output: Option<OutputId>, inert: bool) -> Self {
-        Self { id, output, inert, pressed: BTreeSet::new() }
+        Self {
+            id,
+            output,
+            inert,
+            pressed: BTreeSet::new(),
+            scroll: PendingScroll::default(),
+        }
     }
 
     fn error(
@@ -225,8 +309,8 @@ impl Object for ZwlrVirtualPointerV1 {
                     monotonic_time_msec(),
                 );
             }
-            Axis { time: _, axis, value: _ } => {
-                if scroll_axis(axis).is_none() {
+            Axis { time: _, axis, value } => {
+                let Some(axis) = scroll_axis(axis) else {
                     self.error(
                         client,
                         dispatcher,
@@ -234,10 +318,11 @@ impl Object for ZwlrVirtualPointerV1 {
                         "zwlr_virtual_pointer_v1.axis: unknown axis",
                     );
                     return Ok(());
-                }
+                };
+                self.scroll.add(axis, value, 0);
             }
             AxisSource { axis_source } => {
-                if scroll_source(axis_source).is_none() {
+                let Some(source) = scroll_source(axis_source) else {
                     self.error(
                         client,
                         dispatcher,
@@ -245,10 +330,11 @@ impl Object for ZwlrVirtualPointerV1 {
                         "zwlr_virtual_pointer_v1.axis_source: unknown axis source",
                     );
                     return Ok(());
-                }
+                };
+                self.scroll.source = Some(source);
             }
             AxisStop { time: _, axis } => {
-                if scroll_axis(axis).is_none() {
+                let Some(axis) = scroll_axis(axis) else {
                     self.error(
                         client,
                         dispatcher,
@@ -256,10 +342,11 @@ impl Object for ZwlrVirtualPointerV1 {
                         "zwlr_virtual_pointer_v1.axis_stop: unknown axis",
                     );
                     return Ok(());
-                }
+                };
+                self.scroll.stop(axis);
             }
-            AxisDiscrete { time: _, axis, value: _, discrete: _ } => {
-                if scroll_axis(axis).is_none() {
+            AxisDiscrete { time: _, axis, value, discrete } => {
+                let Some(axis) = scroll_axis(axis) else {
                     self.error(
                         client,
                         dispatcher,
@@ -267,9 +354,19 @@ impl Object for ZwlrVirtualPointerV1 {
                         "zwlr_virtual_pointer_v1.axis_discrete: unknown axis",
                     );
                     return Ok(());
-                }
+                };
+                self.scroll.add(axis, value, discrete);
             }
-            Frame => {}
+            Frame => {
+                let Some(frame) = self.scroll.take_frame(monotonic_time_msec()) else {
+                    return Ok(());
+                };
+                if !self.accepts_input(state, dispatcher) {
+                    return Ok(());
+                }
+                seat::record_real_input(state, dispatcher);
+                seat::handle_pointer_scroll(state, dispatcher, frame);
+            }
             Destroy => {
                 self.release_pressed(state, dispatcher);
                 client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
@@ -563,5 +660,143 @@ mod tests {
         assert_eq!(f.state.seat.pointer_position(), (0.0, 0.0));
         assert!(!f.state.seat.pointer_button_pressed(0x110));
         assert!(f.state.seat.last_real_input().is_none());
+    }
+
+    use crate::{
+        clients::ClientAction,
+        input::{SurfaceFocus, SurfaceFocusPick, SurfaceRect},
+        protocol_generated::WlSurfaceId,
+        seat::{
+            PointerAxisChange, PointerScrollDirection, PointerScrollFrame, PointerScrollSource,
+            SeatClientEvent,
+        },
+        wayland_objects::wl_surface::WlSurface,
+    };
+
+    /// Client 1 gets pointer focus on a surface; scroll goes to it.
+    fn focus_app(fixture: &mut Fixture) {
+        let mut app = Client::new_for_tests(ClientId::from_raw(1));
+        let (surface, _) = app.insert_object(
+            &mut fixture.state,
+            WlSurface::new(WlSurfaceId::from(5), app.client_id(), 6),
+        );
+        fixture.state.seat.pointer_focus = Some(SurfaceFocusPick {
+            target: SurfaceFocus::new(surface),
+            rect: SurfaceRect { x: 0, y: 0, width: 10, height: 10 },
+        });
+    }
+
+    fn take_scroll_frames(fixture: &mut Fixture) -> Vec<PointerScrollFrame> {
+        fixture
+            .dispatcher
+            .test_take_actions_for::<ClientAction, ClientId>(ClientId::from_raw(1))
+            .into_iter()
+            .filter_map(|action| match action {
+                ClientAction::SeatEvent { event: SeatClientEvent::PointerScroll(frame) } => {
+                    Some(frame)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn scroll(value: f32, discrete: Option<i32>) -> PointerAxisChange {
+        PointerAxisChange::Scroll {
+            value,
+            discrete,
+            value120: discrete.map(|steps| steps * 120),
+            relative_direction: Some(PointerScrollDirection::Identical),
+        }
+    }
+
+    #[test]
+    fn axis_waits_for_frame() {
+        let mut f = new_fixture();
+        focus_app(&mut f);
+        send(&mut f, 40, 5, &[1]).unwrap();
+        send(&mut f, 40, 3, &[5, 0, fixed(3.5)]).unwrap();
+        assert!(take_scroll_frames(&mut f).is_empty());
+        send(&mut f, 40, 4, &[]).unwrap();
+        let frames = take_scroll_frames(&mut f);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].source, PointerScrollSource::Finger);
+        assert_eq!(frames[0].vertical, Some(scroll(3.5, None)));
+        assert_eq!(frames[0].horizontal, None);
+        assert!(f.state.seat.last_real_input().is_some());
+    }
+
+    #[test]
+    fn axis_discrete_becomes_value120() {
+        let mut f = new_fixture();
+        focus_app(&mut f);
+        send(&mut f, 40, 7, &[5, 0, fixed(15.0), 1]).unwrap();
+        send(&mut f, 40, 4, &[]).unwrap();
+        let frames = take_scroll_frames(&mut f);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].source, PointerScrollSource::Wheel);
+        assert_eq!(frames[0].vertical, Some(scroll(15.0, Some(1))));
+    }
+
+    #[test]
+    fn axis_requests_in_one_frame_add_up() {
+        let mut f = new_fixture();
+        focus_app(&mut f);
+        send(&mut f, 40, 3, &[5, 0, fixed(2.0)]).unwrap();
+        send(&mut f, 40, 3, &[5, 0, fixed(1.5)]).unwrap();
+        send(&mut f, 40, 3, &[5, 1, fixed(4.0)]).unwrap();
+        send(&mut f, 40, 4, &[]).unwrap();
+        let frames = take_scroll_frames(&mut f);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].vertical, Some(scroll(3.5, None)));
+        assert_eq!(frames[0].horizontal, Some(scroll(4.0, None)));
+    }
+
+    #[test]
+    fn axis_stop_is_delivered() {
+        let mut f = new_fixture();
+        focus_app(&mut f);
+        send(&mut f, 40, 6, &[5, 1]).unwrap();
+        send(&mut f, 40, 4, &[]).unwrap();
+        let frames = take_scroll_frames(&mut f);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].horizontal, Some(PointerAxisChange::Stop));
+        assert_eq!(frames[0].vertical, None);
+    }
+
+    #[test]
+    fn the_source_does_not_carry_to_the_next_frame() {
+        let mut f = new_fixture();
+        focus_app(&mut f);
+        send(&mut f, 40, 5, &[1]).unwrap();
+        send(&mut f, 40, 3, &[5, 0, fixed(1.0)]).unwrap();
+        send(&mut f, 40, 4, &[]).unwrap();
+        send(&mut f, 40, 3, &[5, 0, fixed(1.0)]).unwrap();
+        send(&mut f, 40, 4, &[]).unwrap();
+        let frames = take_scroll_frames(&mut f);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].source, PointerScrollSource::Finger);
+        assert_eq!(frames[1].source, PointerScrollSource::Wheel);
+    }
+
+    #[test]
+    fn a_frame_without_scroll_delivers_nothing() {
+        let mut f = new_fixture();
+        focus_app(&mut f);
+        send(&mut f, 40, 4, &[]).unwrap();
+        assert!(take_scroll_frames(&mut f).is_empty());
+        assert!(f.state.seat.last_real_input().is_none());
+    }
+
+    #[test]
+    fn scroll_is_dropped_while_the_session_is_paused() {
+        let mut f = new_fixture();
+        focus_app(&mut f);
+        f.state.session_active = false;
+        send(&mut f, 40, 3, &[5, 0, fixed(1.0)]).unwrap();
+        send(&mut f, 40, 4, &[]).unwrap();
+        assert!(take_scroll_frames(&mut f).is_empty());
+        f.state.session_active = true;
+        send(&mut f, 40, 4, &[]).unwrap();
+        assert!(take_scroll_frames(&mut f).is_empty());
     }
 }
