@@ -745,6 +745,9 @@ impl Udev {
                 .any(|parked| matches!(parked.kind, ParkedKind::Drm(_)))
     }
 
+    /// Known limitation: a DRM device re-taken here builds new `Output` values, so a
+    /// client-disabled output on it comes back enabled (its `management.disabled` is
+    /// lost). Clients see it reappear and may disable it again.
     fn on_drm_taken(
         &mut self,
         device: udev::Device,
@@ -878,7 +881,7 @@ impl Udev {
 
     fn fatal_if_no_output(&self, state: &State) -> std::result::Result<(), ModelFailure> {
         let pending = usize::from(self.drm_restore_pending());
-        Self::fatal_when(Self::bringup_decision(state.outputs.iter().count(), pending))
+        Self::fatal_when(Self::bringup_decision(usable_output_count(state), pending))
     }
 
     fn fatal_when(decision: Bringup) -> std::result::Result<(), ModelFailure> {
@@ -975,6 +978,16 @@ impl Udev {
     }
 }
 
+/// Outputs that can show something. A client-disabled output is kept in `state.outputs`
+/// but is not usable, so it does not keep a session without a lit output alive.
+fn usable_output_count(state: &State) -> usize {
+    state
+        .outputs
+        .iter()
+        .filter(|(_, output)| output.enabled)
+        .count()
+}
+
 pub(crate) fn publish_output_global(
     state: &mut State,
     dispatcher: &mut Dispatcher,
@@ -1029,7 +1042,30 @@ pub(crate) fn sync_color_control_globals(state: &mut State, dispatcher: &mut Dis
 
 #[cfg(test)]
 mod tests {
-    use super::{Bringup, Udev};
+    use {
+        super::{usable_output_count, Bringup, Udev},
+        crate::{
+            state::{BackendOutputRef, DrmId},
+            test_support::{state_for_tests, test_output},
+        },
+    };
+
+    #[test]
+    fn a_client_disabled_output_does_not_keep_the_session_alive() {
+        let mut state = state_for_tests();
+        let output_id = state.outputs.insert(test_output(
+            BackendOutputRef::new(DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "DP-1",
+        ));
+        assert_eq!(usable_output_count(&state), 1);
+        state.outputs[output_id].enabled = false;
+        assert_eq!(usable_output_count(&state), 0);
+    }
 
     #[test]
     fn bringup_keeps_a_session_that_has_one_working_output() {

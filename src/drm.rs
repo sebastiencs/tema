@@ -2993,12 +2993,15 @@ impl Drm {
     /// A client disabled the output: full KMS disable (CRTC, connector, planes).
     /// Blocking; the kernel waits for a flip still in flight.
     fn deactivate_output_crtc(&mut self, drm_crtc_id: u32) -> Result<(), String> {
+        // First, so a failed disable still keeps the output out of VT-resume restore.
+        if let Some(output) = self.output_mut(drm_crtc_id) {
+            output.layout_disabled = true;
+        }
         self.disable_output(drm_crtc_id)?;
         let blobs = {
             let output = self
                 .output_mut(drm_crtc_id)
                 .ok_or_else(|| "missing DRM output".to_string())?;
-            output.layout_disabled = true;
             output.crtc_powered = false;
             output.in_use.crtc.active = false;
             let pending = output
@@ -7965,6 +7968,11 @@ pub(crate) fn relight_output(state: &mut State, dispatcher: &mut Dispatcher, out
         {
             output.layout_disabled = false;
         }
+    }
+    // A powered-off output stays dark: the power path relights it on the next wish.
+    if !state.output_powered(output_id) {
+        dispatcher.dispatch_to(output_id, DrmAction::SyncPower);
+        return;
     }
     let result = test_output_reactivation(state, output_id)
         .and_then(|blob| reactivate_output(state, dispatcher, output_id, blob));

@@ -445,11 +445,22 @@ pub(crate) fn apply_configuration(
     {
         return Err(ConfigFailure::NotSupportedYet(what));
     }
-    let enabling: Vec<OutputId> = targets
+    // Only an output the client disabled can be enabled again. Any other disabled
+    // output has no connector in use (it was never connected, or hot-unplugged).
+    let mut enabling: Vec<OutputId> = Vec::new();
+    for target in targets
         .iter()
         .filter(|target| target.enabled && !was_enabled(state, target.output_id))
-        .map(|target| target.output_id)
-        .collect();
+    {
+        let client_disabled = state
+            .outputs
+            .try_get(target.output_id)
+            .is_some_and(|output| output.management.disabled);
+        if !client_disabled {
+            return Err(ConfigFailure::Drm("output is not connected".into()));
+        }
+        enabling.push(target.output_id);
+    }
     let disabling: Vec<OutputId> = targets
         .iter()
         .filter(|target| !target.enabled && was_enabled(state, target.output_id))
@@ -836,6 +847,52 @@ mod tests {
     }
 
     #[test]
+    fn relighting_a_powered_off_output_hands_it_to_the_power_path() {
+        let (mut state, first, _second) = real_outputs();
+        state.outputs[first].powered = false;
+        let mut dispatcher = Dispatcher::default();
+        crate::drm::relight_output(&mut state, &mut dispatcher, first);
+        assert!(dispatcher.test_has_queued_action(|action: &crate::drm::DrmAction| {
+            matches!(action, crate::drm::DrmAction::SyncPower)
+        }));
+    }
+
+    #[test]
+    fn a_disabled_output_ignores_power_requests() {
+        let (mut state, first, _second) = real_outputs();
+        let mut dispatcher = Dispatcher::default();
+        disable_in_layout(&mut state, &mut dispatcher, first);
+        assert!(!crate::output_power::set_output_power(&mut state, &mut dispatcher, first, true));
+        assert!(!crate::output_power::set_output_power(&mut state, &mut dispatcher, first, false));
+        assert!(state.outputs[first].powered);
+    }
+
+    #[test]
+    fn enabling_clears_the_client_disable_and_takes_the_empty_active_slot() {
+        let (mut state, first, _second) = real_outputs();
+        let mut dispatcher = Dispatcher::default();
+        disable_in_layout(&mut state, &mut dispatcher, first);
+        state.active_output = None;
+
+        enable_in_layout(&mut state, &mut dispatcher, first);
+
+        assert!(!state.outputs[first].management.disabled);
+        assert!(state.outputs[first].enabled);
+        assert_eq!(state.active_output, Some(first));
+    }
+
+    #[test]
+    fn disabling_the_active_output_moves_the_active_slot() {
+        let (mut state, first, second) = real_outputs();
+        let mut dispatcher = Dispatcher::default();
+        state.active_output = Some(first);
+
+        disable_in_layout(&mut state, &mut dispatcher, first);
+
+        assert_eq!(state.active_output, Some(second));
+    }
+
+    #[test]
     fn enable_in_layout_creates_a_group_publishes_a_global_and_rescales() {
         let xkb = crate::xkb::Xkb::new();
         let config =
@@ -880,6 +937,19 @@ mod tests {
     }
 
     #[test]
+    fn enabling_an_unconnected_output_fails() {
+        let (mut state, first, second) = real_outputs();
+        let mut dispatcher = Dispatcher::default();
+        // A connector that is not in use: disabled, but not by a client.
+        state.outputs[first].enabled = false;
+        let requests = both_enabled(first, second);
+        assert_eq!(
+            apply_configuration(&mut state, &mut dispatcher, &requests, ApplyKind::Test),
+            Err(ConfigFailure::Drm("output is not connected".into()))
+        );
+        assert!(!state.outputs[first].management.disabled);
+    }
+
     fn a_disable_without_drm_fails_cleanly() {
         let (mut state, first, second) = real_outputs();
         let requests = vec![head(first, false), head(second, true)];
