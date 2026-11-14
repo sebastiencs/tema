@@ -17,6 +17,7 @@ use crate::{
         wp_alpha_modifier_v1::WpAlphaModifierV1Global, wp_color_manager_v1::WpColorManagerV1Global,
         wp_color_representation_manager_v1::WpColorRepresentationManagerV1Global,
         wp_commit_timing_manager_v1::WpCommitTimingManagerV1Global,
+        wp_content_type_manager_v1::WpContentTypeManagerV1Global,
         wp_cursor_shape_manager_v1::WpCursorShapeManagerV1Global,
         wp_fifo_manager_v1::WpFifoManagerV1Global,
         wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1Global,
@@ -186,6 +187,7 @@ impl Globals {
             XwaylandShellV1Global::new,
             WpSecurityContextManagerV1Global::new,
             WpSinglePixelBufferManagerV1Global::new,
+            WpContentTypeManagerV1Global::new,
         ] {
             self.insert(fun());
         }

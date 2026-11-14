@@ -53,6 +53,8 @@ pub mod wp_color_representation_manager_v1;
 pub mod wp_color_representation_surface_v1;
 pub mod wp_commit_timer_v1;
 pub mod wp_commit_timing_manager_v1;
+pub mod wp_content_type_manager_v1;
+pub mod wp_content_type_v1;
 pub mod wp_cursor_shape_device_v1;
 pub mod wp_cursor_shape_manager_v1;
 pub mod wp_fifo_manager_v1;
@@ -206,8 +208,6 @@ fake_obj! {
     // { xdg_surface, XdgSurface },
     // { xdg_toplevel, XdgToplevel },
     // { xdg_popup, XdgPopup },
-    { wp_content_type_manager_v1, WpContentTypeManagerV1 },
-    { wp_content_type_v1, WpContentTypeV1 },
     { wp_image_description_creator_icc_v1, WpImageDescriptionCreatorIccV1 },
     { wp_drm_lease_device_v1, WpDrmLeaseDeviceV1 },
     { wp_drm_lease_connector_v1, WpDrmLeaseConnectorV1 },

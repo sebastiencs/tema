@@ -24,9 +24,9 @@ use crate::{
         WaylandId, WlBufferId, WlCallbackId, WlOutputId, WlRegionId, WlSubsurfaceId, WlSurfaceId,
         WpAlphaModifierSurfaceV1Id, WpColorManagementSurfaceFeedbackV1Id,
         WpColorManagementSurfaceV1Id, WpColorRepresentationSurfaceV1Id, WpCommitTimerV1Id,
-        WpFifoV1Id, WpFractionalScaleV1Id, WpLinuxDrmSyncobjSurfaceV1Id, WpPresentationFeedbackId,
-        WpTearingControlV1Id, WpViewportId, XdgSurfaceId, XwaylandSurfaceV1Id,
-        ZwlrLayerSurfaceV1Id, ZwpIdleInhibitorV1Id, ZwpInputPopupSurfaceV2Id,
+        WpContentTypeV1Id, WpFifoV1Id, WpFractionalScaleV1Id, WpLinuxDrmSyncobjSurfaceV1Id,
+        WpPresentationFeedbackId, WpTearingControlV1Id, WpViewportId, XdgSurfaceId,
+        XwaylandSurfaceV1Id, ZwlrLayerSurfaceV1Id, ZwpIdleInhibitorV1Id, ZwpInputPopupSurfaceV2Id,
         ZwpKeyboardShortcutsInhibitorV1Id,
     },
     region::{DamageRegion, RectI, RegionValue},
@@ -38,6 +38,7 @@ use crate::{
         pointer_constraint::SurfacePointerConstraint,
         wl_callback::WlCallback,
         wl_region::WlRegion,
+        wp_content_type_v1::ContentType,
         wp_fractional_scale_v1::WpFractionalScaleV1,
         xdg_surface::XdgSurface,
         zwlr_layer_surface_v1::{
@@ -286,6 +287,9 @@ pub struct WlSurface {
     syncobj_surface_object: Option<Resolved<WpLinuxDrmSyncobjSurfaceV1Id>>,
     fractional_scale_object: Option<Resolved<WpFractionalScaleV1Id>>,
     tearing_control_object: Option<Resolved<WpTearingControlV1Id>>,
+    content_type_object: Option<Resolved<WpContentTypeV1Id>>,
+    /// Content type of the last applied commit.
+    committed_content_type: ContentType,
     fifo_object: Option<Resolved<WpFifoV1Id>>,
     commit_timer_object: Option<Resolved<WpCommitTimerV1Id>>,
     alpha_modifier_object: Option<Resolved<WpAlphaModifierSurfaceV1Id>>,
@@ -406,6 +410,8 @@ struct Pending {
     buffer_scale: i32,
     viewport: SurfaceViewport,
     presentation_hint: PresentationHint,
+    /// `wp_content_type_v1.set_content_type`. Persistent like the tearing hint.
+    content_type: ContentType,
     /// `u32::MAX` is opaque. Kept as the raw protocol value.
     alpha_multiplier: u32,
     /// `None` means this commit does not change the description.
@@ -441,6 +447,7 @@ impl Default for Pending {
             buffer_scale: 1,
             viewport: SurfaceViewport::default(),
             presentation_hint: PresentationHint::Vsync,
+            content_type: ContentType::None,
             alpha_multiplier: u32::MAX,
             color: None,
             representation: RepresentationUpdate::default(),
@@ -759,6 +766,8 @@ impl WlSurface {
             syncobj_surface_object: None,
             fractional_scale_object: None,
             tearing_control_object: None,
+            content_type_object: None,
+            committed_content_type: ContentType::None,
             fifo_object: None,
             commit_timer_object: None,
             alpha_modifier_object: None,
@@ -959,6 +968,10 @@ impl WlSurface {
 
         if self.tearing_control_object.take().is_some() {
             self.pending.presentation_hint = PresentationHint::Vsync;
+        }
+
+        if self.content_type_object.take().is_some() {
+            self.pending.content_type = ContentType::None;
         }
 
         if self.alpha_modifier_object.take().is_some() {
@@ -1673,6 +1686,23 @@ impl WlSurface {
         self.tearing_control_object.is_some()
     }
 
+    /// The caller checked [`Self::has_content_type_object`] first.
+    pub(crate) fn set_content_type_object(&mut self, object: Resolved<WpContentTypeV1Id>) {
+        self.content_type_object = Some(object);
+    }
+
+    /// Destroying the object resets the pending type to `None` (double-buffered).
+    pub(crate) fn clear_content_type_object(&mut self, object: Resolved<WpContentTypeV1Id>) {
+        if self.content_type_object == Some(object) {
+            self.content_type_object = None;
+            self.pending.content_type = ContentType::None;
+        }
+    }
+
+    pub(crate) fn has_content_type_object(&self) -> bool {
+        self.content_type_object.is_some()
+    }
+
     pub(crate) fn set_fifo_object(&mut self, object: Resolved<WpFifoV1Id>) {
         self.fifo_object = Some(object);
     }
@@ -1905,6 +1935,19 @@ impl WlSurface {
 
     pub(crate) fn test_set_committed_presentation_hint(&mut self, hint: PresentationHint) {
         self.on_screen.presentation_hint = hint;
+    }
+
+    pub(crate) fn set_pending_content_type(&mut self, content_type: ContentType) {
+        self.pending.content_type = content_type;
+    }
+
+    pub(crate) fn committed_content_type(&self) -> ContentType {
+        self.committed_content_type
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_committed_content_type(&mut self, content_type: ContentType) {
+        self.committed_content_type = content_type;
     }
 
     fn send_syncobj_surface_error(
@@ -3022,6 +3065,7 @@ impl WlSurface {
         let this = client.resolve(self.id, state).unwrap();
         let set_barrier = update.fifo_set_barrier;
         self.apply_xwayland_serial(client, this, update.xwayland_serial, dispatcher);
+        self.committed_content_type = update.content_type;
         if let Some(pointer_constraint) = &update.pointer_constraint {
             apply_pointer_constraint_commit(
                 self,
@@ -3232,6 +3276,7 @@ impl WlSurface {
         update.fifo_set_barrier = std::mem::take(&mut self.pending.fifo_set_barrier);
         update.fifo_wait_barrier = std::mem::take(&mut self.pending.fifo_wait_barrier);
         update.commit_target = self.pending.commit_target.take();
+        update.content_type = self.pending.content_type;
         update.implicit_fences = content_update::implicit_fences(&update.payload);
         if update.xwayland_serial.is_some() {
             self.latest_xwayland_serial = update.xwayland_serial;
@@ -8923,6 +8968,26 @@ mod tests {
         ));
         let cached = surface.cached_update.as_ref().unwrap();
         assert_eq!((cached.first_seq, cached.last_seq), (1, 2));
+    }
+
+    #[test]
+    fn merged_cached_update_keeps_the_newest_content_type() {
+        use crate::wayland_objects::wp_content_type_v1::ContentType;
+        let mut surface = WlSurface::new(WlSurfaceId::from(1), ClientId::from_raw(1), 6);
+        let mut first =
+            ContentUpdate::test_new(WlSurface::test_payload(None), Vec::new(), Vec::new());
+        first.content_type = ContentType::Game;
+        surface.merge_cached_update(first);
+        let mut second =
+            ContentUpdate::new(2, 0, WlSurface::test_payload(None), Vec::new(), Vec::new());
+        second.content_type = ContentType::Video;
+        surface.merge_cached_update(second);
+        assert_eq!(surface.cached_update.as_ref().unwrap().content_type, ContentType::Video);
+        let mut third =
+            ContentUpdate::new(3, 0, WlSurface::test_payload(None), Vec::new(), Vec::new());
+        third.content_type = ContentType::None;
+        surface.merge_cached_update(third);
+        assert_eq!(surface.cached_update.as_ref().unwrap().content_type, ContentType::None);
     }
 
     #[test]
