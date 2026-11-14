@@ -105,6 +105,9 @@ pub mod zwlr_gamma_control_manager_v1;
 pub mod zwlr_gamma_control_v1;
 pub mod zwlr_layer_shell_v1;
 pub mod zwlr_layer_surface_v1;
+pub mod zwlr_output_head_v1;
+pub mod zwlr_output_manager_v1;
+pub mod zwlr_output_mode_v1;
 pub mod zwlr_output_power_manager_v1;
 pub mod zwlr_output_power_v1;
 pub mod zwlr_screencopy_frame_v1;
@@ -236,9 +239,6 @@ fake_obj! {
     { zwp_tablet_v2, ZwpTabletV2 },
     { zwp_tablet_tool_v2, ZwpTabletToolV2 },
     { zwp_tablet_seat_v2, ZwpTabletSeatV2 },
-    { zwlr_output_manager_v1, ZwlrOutputManagerV1 },
-    { zwlr_output_head_v1, ZwlrOutputHeadV1 },
-    { zwlr_output_mode_v1, ZwlrOutputModeV1 },
     { zwlr_output_configuration_v1, ZwlrOutputConfigurationV1 },
     { zwlr_output_configuration_head_v1, ZwlrOutputConfigurationHeadV1 },
 }

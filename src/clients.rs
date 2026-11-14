@@ -28,8 +28,8 @@ use crate::{
         WaylandId, WlCallbackId, WlDataOfferId, WlDataSourceId, WlOutputId, WlRegistryId,
         WlSurfaceId, WpPresentationFeedbackId, XdgPopupId, XdgToplevelId,
         ZwlrDataControlSourceV1Id, ZwlrGammaControlV1Id, ZwlrLayerSurfaceV1Id,
-        ZwpInputMethodKeyboardGrabV2Id, ZwpInputMethodV2Id, ZwpInputPopupSurfaceV2Id,
-        ZwpPrimarySelectionSourceV1Id, ZwpTextInputV3Id, ZxdgOutputV1Id,
+        ZwlrOutputManagerV1Id, ZwpInputMethodKeyboardGrabV2Id, ZwpInputMethodV2Id,
+        ZwpInputPopupSurfaceV2Id, ZwpPrimarySelectionSourceV1Id, ZwpTextInputV3Id, ZxdgOutputV1Id,
     },
     region::RectI,
     runner::{Dispatcher, Model, ModelInstanceId, Redispatcher},
@@ -2847,8 +2847,15 @@ impl Client {
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        // Phase 1b replaces this body; the manager object does not exist yet.
-        let _ = (state, dispatcher);
+        let managers = self
+            .iter_resolved_of::<ZwlrOutputManagerV1Id>(state)
+            .collect::<Vec<_>>();
+        for manager in managers {
+            let Some(mut manager) = manager.try_grab(state) else {
+                continue;
+            };
+            manager.sync(self, state, dispatcher, false);
+        }
     }
 
     pub(crate) fn replay_surface_output_for_output(
