@@ -4899,6 +4899,13 @@ impl State {
         true
     }
 
+    /// `zwlr_virtual_pointer_manager_v1` is advertised to every client that is
+    /// not sandboxed. The check stays in one place so a later privilege model
+    /// can make a client's virtual pointers inert.
+    pub fn client_allows_virtual_pointer(&self, _client: &crate::clients::Client) -> bool {
+        true
+    }
+
     pub fn gamma_control_owner(
         &self,
         output_id: OutputId,

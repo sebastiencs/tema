@@ -101,6 +101,8 @@ pub mod zwlr_layer_shell_v1;
 pub mod zwlr_layer_surface_v1;
 pub mod zwlr_screencopy_frame_v1;
 pub mod zwlr_screencopy_manager_v1;
+pub mod zwlr_virtual_pointer_manager_v1;
+pub mod zwlr_virtual_pointer_v1;
 pub mod zwp_confined_pointer_v1;
 pub mod zwp_idle_inhibit_manager_v1;
 pub mod zwp_idle_inhibitor_v1;
@@ -242,8 +244,6 @@ fake_obj! {
     { zwlr_output_configuration_head_v1, ZwlrOutputConfigurationHeadV1 },
     { zwlr_output_power_manager_v1, ZwlrOutputPowerManagerV1 },
     { zwlr_output_power_v1, ZwlrOutputPowerV1 },
-    { zwlr_virtual_pointer_manager_v1, ZwlrVirtualPointerManagerV1 },
-    { zwlr_virtual_pointer_v1, ZwlrVirtualPointerV1 },
 }
 
 pub mod xdg_wm_dialog_v1 {
