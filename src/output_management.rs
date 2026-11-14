@@ -228,9 +228,6 @@ pub(crate) fn plan_configuration(
 /// the function and its call.
 fn unsupported_change(state: &State, target: &HeadTarget) -> Option<&'static str> {
     let output = state.outputs.try_get(target.output_id)?;
-    if target.enabled != output.enabled {
-        return Some("enable/disable");
-    }
     if !target.enabled {
         return None;
     }
@@ -364,6 +361,75 @@ pub(crate) fn forget_config_overrides(
     Vec::new()
 }
 
+/// State side of a disable. Runs while the output is still enabled.
+pub(crate) fn disable_in_layout(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    output_id: OutputId,
+) {
+    state.detach_output_from_layout(output_id, dispatcher);
+    if let Some(output) = state.outputs.try_get_mut(output_id) {
+        output.management.disabled = true;
+        output.enabled = false;
+        // Exception to "only set_output_power writes powered" (it refuses disabled
+        // outputs): a re-enabled output must come back powered on.
+        output.powered = true;
+    }
+    crate::udev::withdraw_output_global(state, dispatcher, output_id);
+    // Also fails the output's power controls (handle_output_removed).
+    dispatcher.dispatch(crate::clients::ClientManagerAction::OutputRemoved { output_id });
+}
+
+/// State side of an enable.
+fn enable_in_layout(state: &mut State, dispatcher: &mut Dispatcher, output_id: OutputId) {
+    if let Some(output) = state.outputs.try_get_mut(output_id) {
+        output.management.disabled = false;
+        output.enabled = true;
+    }
+    // auto_scale returns 1 while disabled; recompute now that it is enabled.
+    state.refresh_output_from_backend(output_id);
+    if let Some(scale) = state
+        .outputs
+        .try_get(output_id)
+        .map(|output| output.effective_scale(&state.config))
+    {
+        if let Some(output) = state.outputs.try_get_mut(output_id) {
+            output.scale = scale;
+        }
+    }
+    state.create_workspace_group_for_output(output_id);
+    state.active_output.get_or_insert(output_id);
+    crate::udev::publish_output_global(state, dispatcher, output_id);
+}
+
+fn discard_all(state: &State, tested: &[(OutputId, u64)]) {
+    for (output_id, blob) in tested {
+        crate::drm::discard_reactivation(state, *output_id, *blob);
+    }
+}
+
+/// Relayout and pointer clamp after outputs left the layout (they are not in the
+/// `changed` list given to `publish_output_changes`).
+fn publish_layout_after_disable(state: &mut State, dispatcher: &mut Dispatcher) {
+    state.mark_all_workspaces_dirty();
+    crate::seat::clamp_pointer_to_outputs(state);
+    let all: Vec<OutputId> = state
+        .outputs
+        .iter()
+        .map(|(output_id, _)| output_id)
+        .collect();
+    crate::wayland_objects::ext_workspace_manager_v1::publish_workspace_state_changed(
+        state, dispatcher, all,
+    );
+}
+
+fn was_enabled(state: &State, output_id: OutputId) -> bool {
+    state
+        .outputs
+        .try_get(output_id)
+        .is_some_and(|output| output.enabled)
+}
+
 /// `apply` or `test` one configuration: all heads or none.
 pub(crate) fn apply_configuration(
     state: &mut State,
@@ -371,6 +437,7 @@ pub(crate) fn apply_configuration(
     requests: &[HeadRequest],
     kind: ApplyKind,
 ) -> Result<(), ConfigFailure> {
+    // (1) Plan.
     let targets = plan_configuration(state, requests)?;
     if let Some(what) = targets
         .iter()
@@ -378,10 +445,93 @@ pub(crate) fn apply_configuration(
     {
         return Err(ConfigFailure::NotSupportedYet(what));
     }
+    let enabling: Vec<OutputId> = targets
+        .iter()
+        .filter(|target| target.enabled && !was_enabled(state, target.output_id))
+        .map(|target| target.output_id)
+        .collect();
+    let disabling: Vec<OutputId> = targets
+        .iter()
+        .filter(|target| !target.enabled && was_enabled(state, target.output_id))
+        .map(|target| target.output_id)
+        .collect();
+
+    // (2) TEST_ONLY every re-enable; no side effects.
+    let mut tested: Vec<(OutputId, u64)> = Vec::new();
+    for output_id in &enabling {
+        match crate::drm::test_output_reactivation(state, *output_id) {
+            Ok(blob) => tested.push((*output_id, blob)),
+            Err(error) => {
+                discard_all(state, &tested);
+                return Err(ConfigFailure::Drm(error));
+            }
+        }
+    }
     if kind == ApplyKind::Test {
+        discard_all(state, &tested);
         return Ok(());
     }
-    let changed = commit_layout(state, &targets);
+
+    // (3) Real disables.
+    let mut turned_off: Vec<OutputId> = Vec::new();
+    for output_id in &disabling {
+        let result = crate::drm::deactivate_output(state, dispatcher, *output_id);
+        // Even a failed disable quiesced and disarmed the output.
+        turned_off.push(*output_id);
+        if let Err(error) = result {
+            for back in &turned_off {
+                crate::drm::relight_output(state, dispatcher, *back);
+            }
+            discard_all(state, &tested);
+            return Err(ConfigFailure::Drm(error));
+        }
+    }
+
+    // (4) Arm the re-enables.
+    let mut armed: Vec<OutputId> = Vec::new();
+    let mut pending = tested.into_iter();
+    while let Some((output_id, blob)) = pending.next() {
+        if let Err(error) = crate::drm::reactivate_output(state, dispatcher, output_id, blob) {
+            let rest: Vec<(OutputId, u64)> = pending.collect();
+            discard_all(state, &rest);
+            for back in &armed {
+                if let Err(error) = crate::drm::deactivate_output(state, dispatcher, *back) {
+                    log::warn!("output {back:?}: undo re-enable: {error}");
+                }
+            }
+            for back in &turned_off {
+                crate::drm::relight_output(state, dispatcher, *back);
+            }
+            return Err(ConfigFailure::Drm(error));
+        }
+        armed.push(output_id);
+    }
+
+    // (5) Infallible state updates. Enables first, so evacuated workspaces find a group.
+    for output_id in &enabling {
+        enable_in_layout(state, dispatcher, *output_id);
+    }
+    for output_id in &disabling {
+        disable_in_layout(state, dispatcher, *output_id);
+    }
+    let mut changed = commit_layout(state, &targets);
+    changed.extend(enabling.iter().copied());
+    changed.sort_unstable();
+    changed.dedup();
+
+    // (6) Publish.
+    if !enabling.is_empty() || !disabling.is_empty() {
+        crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::refresh_dmabuf_feedback(
+            state, dispatcher,
+        );
+        crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::reorder_surface_feedback(
+            state, dispatcher,
+        );
+        crate::udev::sync_color_control_globals(state, dispatcher);
+    }
+    if !disabling.is_empty() {
+        publish_layout_after_disable(state, dispatcher);
+    }
     publish_output_changes(state, dispatcher, &changed);
     Ok(())
 }
@@ -550,11 +700,12 @@ mod tests {
     #[test]
     fn a_real_change_is_not_supported_yet() {
         let (mut state, first, second) = two_outputs();
-        let requests = vec![head(first, false), head(second, true)];
+        let mut requests = both_enabled(first, second);
+        requests[0].settings.mode = Some(ModeRequest::Advertised(mode(1280, 720, 60_000)));
         let mut dispatcher = Dispatcher::default();
         assert_eq!(
             apply_configuration(&mut state, &mut dispatcher, &requests, ApplyKind::Apply),
-            Err(ConfigFailure::NotSupportedYet("enable/disable"))
+            Err(ConfigFailure::NotSupportedYet("mode"))
         );
     }
 
@@ -638,6 +789,108 @@ mod tests {
         }));
         assert!(!dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
             matches!(action, ClientManagerAction::OutputStateChanged { output_id } if *output_id == second)
+        }));
+    }
+
+    #[test]
+    fn disable_in_layout_moves_workspaces_and_withdraws_the_global() {
+        let (mut state, first, second) = real_outputs();
+        let global =
+            state.insert_global(crate::wayland_objects::wl_output::WlOutputGlobal::new(first));
+        state.outputs[first].global_name = Some(global);
+        let group = state.workspace_group_for_output(first).unwrap();
+        let moved = state
+            .workspace_groups
+            .try_get(group)
+            .unwrap()
+            .workspaces
+            .clone();
+        let mut dispatcher = Dispatcher::default();
+
+        disable_in_layout(&mut state, &mut dispatcher, first);
+
+        let output = &state.outputs[first];
+        assert!(!output.enabled);
+        assert!(output.management.disabled);
+        assert!(output.powered);
+        assert_eq!(output.global_name, None);
+        assert!(state.workspace_group_for_output(first).is_none());
+        for workspace in moved {
+            assert_eq!(state.workspace_output_id(workspace), Some(second));
+        }
+        assert!(dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
+            matches!(action, ClientManagerAction::OutputRemoved { output_id } if *output_id == first)
+        }));
+        assert!(dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
+            matches!(action, ClientManagerAction::RegistryGlobalRemoved { .. })
+        }));
+    }
+
+    #[test]
+    fn a_powered_off_output_comes_back_powered() {
+        let (mut state, first, _second) = real_outputs();
+        state.outputs[first].powered = false;
+        let mut dispatcher = Dispatcher::default();
+        disable_in_layout(&mut state, &mut dispatcher, first);
+        assert!(state.outputs[first].powered);
+    }
+
+    #[test]
+    fn enable_in_layout_creates_a_group_publishes_a_global_and_rescales() {
+        let xkb = crate::xkb::Xkb::new();
+        let config =
+            crate::config::RuntimeConfig::parse_for_test("[output.scales]\n\"DP-1\" = 2.0\n", &xkb)
+                .unwrap();
+        let mut state = crate::test_support::state_for_tests_with_config(config);
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let first = state.insert_output(test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
+        let mut dispatcher = Dispatcher::default();
+        disable_in_layout(&mut state, &mut dispatcher, first);
+        // A disabled output would have fallen back to scale 1.
+        state.outputs[first].scale = FractionalScale::ONE;
+
+        enable_in_layout(&mut state, &mut dispatcher, first);
+
+        let output = &state.outputs[first];
+        assert!(output.enabled);
+        assert_eq!(output.scale, FractionalScale::TWO);
+        assert!(output.global_name.is_some());
+        let group = state.workspace_group_for_output(first).unwrap();
+        // INITIAL_WORKSPACES_PER_OUTPUT in state.rs.
+        assert_eq!(
+            state
+                .workspace_groups
+                .try_get(group)
+                .unwrap()
+                .workspaces
+                .len(),
+            4
+        );
+        assert!(dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
+            matches!(action, ClientManagerAction::RegistryGlobalAdded { .. })
+        }));
+    }
+
+    #[test]
+    fn a_disabled_output_leaves_the_layout() {
+        let (mut state, first, _second) = real_outputs();
+        let mut dispatcher = Dispatcher::default();
+        disable_in_layout(&mut state, &mut dispatcher, first);
+        assert_eq!(state.output_bounds(first), None);
+    }
+
+    #[test]
+    fn a_disable_without_drm_fails_cleanly() {
+        let (mut state, first, second) = real_outputs();
+        let requests = vec![head(first, false), head(second, true)];
+        let mut dispatcher = Dispatcher::default();
+        assert!(matches!(
+            apply_configuration(&mut state, &mut dispatcher, &requests, ApplyKind::Apply),
+            Err(ConfigFailure::Drm(_))
+        ));
+        assert!(state.outputs[first].enabled);
+        assert!(!dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
+            matches!(action, ClientManagerAction::OutputRemoved { .. })
         }));
     }
 

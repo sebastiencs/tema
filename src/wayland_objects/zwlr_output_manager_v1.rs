@@ -535,6 +535,23 @@ mod tests {
     }
 
     #[test]
+    fn the_head_reports_a_disabled_output() {
+        let mut fixture = two_outputs();
+        bind(&mut fixture, 4);
+        let heads = head_ids(&fixture.dispatcher);
+        fixture.dispatcher = Dispatcher::default();
+        let first = fixture.first;
+        crate::output_management::disable_in_layout(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            first,
+        );
+        refresh(&mut fixture);
+        assert_eq!(args(&fixture.dispatcher, heads[0], 4), vec![0]);
+        assert_eq!(args(&fixture.dispatcher, 5, 1), vec![2]);
+    }
+
+    #[test]
     fn version_two_sends_make_and_serial_number() {
         let mut fixture = two_outputs();
         let first = fixture.first;
