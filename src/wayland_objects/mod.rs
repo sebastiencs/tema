@@ -74,6 +74,7 @@ pub mod xdg_activation_token_v1;
 pub mod xdg_activation_v1;
 pub mod xdg_dialog_v1;
 pub(crate) mod xdg_foreign;
+pub mod xdg_foreign_v1;
 pub mod xdg_foreign_v2;
 pub mod xdg_popup;
 pub mod xdg_positioner;
@@ -229,10 +230,6 @@ fake_obj! {
     { zwp_tablet_tool_v2, ZwpTabletToolV2 },
     { zwp_tablet_seat_v2, ZwpTabletSeatV2 },
     { wp_pointer_warp_v1, WpPointerWarpV1 },
-    { zxdg_exporter_v1, ZxdgExporterV1 },
-    { zxdg_importer_v1, ZxdgImporterV1 },
-    { zxdg_exported_v1, ZxdgExportedV1 },
-    { zxdg_imported_v1, ZxdgImportedV1 },
     { zwlr_output_manager_v1, ZwlrOutputManagerV1 },
     { zwlr_output_head_v1, ZwlrOutputHeadV1 },
     { zwlr_output_mode_v1, ZwlrOutputModeV1 },
@@ -259,4 +256,17 @@ pub mod zxdg_exported_v2 {
 }
 pub mod zxdg_imported_v2 {
     pub use super::xdg_foreign_v2::ZxdgImportedV2;
+}
+
+pub mod zxdg_exporter_v1 {
+    pub use super::xdg_foreign_v1::ZxdgExporterV1;
+}
+pub mod zxdg_importer_v1 {
+    pub use super::xdg_foreign_v1::ZxdgImporterV1;
+}
+pub mod zxdg_exported_v1 {
+    pub use super::xdg_foreign_v1::ZxdgExportedV1;
+}
+pub mod zxdg_imported_v1 {
+    pub use super::xdg_foreign_v1::ZxdgImportedV1;
 }

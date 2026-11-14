@@ -31,6 +31,7 @@ use crate::{
         wp_viewporter::WpViewporterGlobal,
         xdg_activation_v1::XdgActivationV1Global,
         xdg_dialog_v1::XdgWmDialogV1Global,
+        xdg_foreign_v1::{ZxdgExporterV1Global, ZxdgImporterV1Global},
         xdg_foreign_v2::{ZxdgExporterV2Global, ZxdgImporterV2Global},
         xdg_system_bell_v1::XdgSystemBellV1Global,
         xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1Global,
@@ -195,6 +196,8 @@ impl Globals {
             WpSecurityContextManagerV1Global::new,
             ZxdgExporterV2Global::new,
             ZxdgImporterV2Global::new,
+            ZxdgExporterV1Global::new,
+            ZxdgImporterV1Global::new,
         ] {
             self.insert(fun());
         }
