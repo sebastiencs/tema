@@ -31,7 +31,8 @@ send_content_type = true
 # Variable refresh rate on outputs that support it. "on" keeps it on, "off" never uses
 # it, "auto" uses it only while the output shows a fullscreen window whose content type
 # (wp_content_type_v1) is video or game. A per-output value under [output.vrr] replaces
-# this for that connector. Applies on reload.
+# this for that connector. Applies on reload. The value must be a quoted string:
+# "on", "off" or "auto".
 vrr = "on"
 
 # Tiling gaps (logical pixels). Outer gap shrinks the tiling region inside the usable area;

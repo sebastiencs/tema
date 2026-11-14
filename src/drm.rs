@@ -650,6 +650,15 @@ fn content_type_was_rejected(
     !content_type && einval_with_content_type == Some((damage, fence))
 }
 
+/// A landed EINVAL retry counts as a `content type` rejection only on a non-async
+/// commit: async commits never write `content type`.
+fn einval_counts_as_content_type_rejection(
+    content_type_landed: bool,
+    flags: control::AtomicCommitFlags,
+) -> bool {
+    content_type_landed && !flags.contains(control::AtomicCommitFlags::PAGE_FLIP_ASYNC)
+}
+
 /// Minimum time between two writes of `content type` on one output. Each write is a
 /// modeset-capable commit.
 const CONTENT_TYPE_WRITE_INTERVAL: Duration = Duration::from_secs(1);
@@ -3953,11 +3962,7 @@ impl Drm {
                         (use_damage_clips, use_in_fence, use_content_type),
                     );
                     self.finish_output_color_commit(drm_crtc_id, color_blobs);
-                    // An attempt that failed with EINVAL is a rejection only when it was not an
-                    // async flip: async commits never write `content type`.
-                    if content_type_landed
-                        && !commit_flags.contains(control::AtomicCommitFlags::PAGE_FLIP_ASYNC)
-                    {
+                    if einval_counts_as_content_type_rejection(content_type_landed, commit_flags) {
                         self.note_content_type_rejected(drm_crtc_id);
                     }
                     if want_damage_clips && !use_damage_clips {
@@ -12789,10 +12794,11 @@ mod presentation_timing_tests {
             cursor_render_sync_mode, cursor_target_damage, cursor_target_size_retained,
             cursor_theme_pixels, cursor_upload_reuses_cached, direct_scanout_blocked,
             dropped_in_fence_wait, effect_transition_requires_full_redraw,
-            find_cursor_slot_index_for_key, hdr_property_update, import_cursor_render_target,
-            log_async_flip_rejection, mode_blob_replaced, multiplier_hides_opaque_region,
-            optional_plane_attempts, pending_modeset_scope, primary_plane_geometry,
-            rejected_explicit_kms_sync, render_buffer_commit_flags, render_commit_attempts,
+            einval_counts_as_content_type_rejection, find_cursor_slot_index_for_key,
+            hdr_property_update, import_cursor_render_target, log_async_flip_rejection,
+            mode_blob_replaced, multiplier_hides_opaque_region, optional_plane_attempts,
+            pending_modeset_scope, primary_plane_geometry, rejected_explicit_kms_sync,
+            render_buffer_commit_flags, render_commit_attempts,
             render_planner::select_presentation_output_for_scene, request_output,
             request_outputs_for_rects, retired_mode_blob, rgba_to_drm_argb8888,
             scene_item_requires_compositor_compositing, select_cursor_upload_slot,
@@ -13326,6 +13332,15 @@ mod presentation_timing_tests {
     fn a_retry_with_other_plane_options_is_not_a_rejection() {
         assert!(!content_type_was_rejected(Some((true, true)), (false, true, false)));
         assert!(content_type_was_rejected(Some((false, true)), (false, true, false)));
+    }
+
+    #[test]
+    fn an_async_flip_einval_is_not_a_content_type_rejection() {
+        let async_flags = drm::control::AtomicCommitFlags::PAGE_FLIP_ASYNC;
+        let empty = drm::control::AtomicCommitFlags::empty();
+        assert!(!einval_counts_as_content_type_rejection(true, async_flags));
+        assert!(einval_counts_as_content_type_rejection(true, empty));
+        assert!(!einval_counts_as_content_type_rejection(false, empty));
     }
 
     #[test]

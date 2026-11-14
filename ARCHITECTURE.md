@@ -1828,8 +1828,8 @@ because amdgpu and i915 flag a mode change for it. `none` is "No Data", `photo`
 (reported as color). Writes are at most one per output per second; a change inside
 that second is written when it ends, woken by `ContentTypeTimer`
 (`src/content_type_timer.rs`), which calls `flush_deferred_content_types` and
-re-arms for the earliest write still deferred. A render commit that writes it and fails with
-EINVAL is retried at once without it; if that retry succeeds the output sets
+re-arms for the earliest write still deferred. A render commit that writes it and
+fails with EINVAL is retried at once without it; if that retry succeeds the output sets
 `content_type_rejected` and never writes it again. After a VT switch the
 programmed value is forgotten and written again.
 

@@ -3938,6 +3938,51 @@ mod tests {
     }
 
     #[test]
+    fn reload_requests_a_frame_when_general_vrr_changes_alone() {
+        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let path = temp_dir.to_path_buf().join("config.toml");
+        fs::write(&path, "[general]\nvrr = \"on\"\n").unwrap();
+
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
+        let mut state = state_for_tests_with_config(config);
+        state.config.path = path.clone();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, "DP-1"));
+        let mut dispatcher = Dispatcher::default();
+
+        fs::write(&path, "[general]\nvrr = \"auto\"\n").unwrap();
+
+        let changed =
+            reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
+
+        assert!(changed);
+        assert_eq!(state.config.general.vrr, VrrMode::Auto);
+        assert!(output_frame_requested(&dispatcher, output_id));
+    }
+
+    #[test]
+    fn reload_with_unchanged_vrr_requests_no_frame() {
+        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let path = temp_dir.to_path_buf().join("config.toml");
+        fs::write(&path, "[general]\nvrr = \"auto\"\n").unwrap();
+
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
+        let mut state = state_for_tests_with_config(config);
+        state.config.path = path.clone();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, "DP-1"));
+        let mut dispatcher = Dispatcher::default();
+
+        let changed =
+            reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
+
+        assert!(!changed);
+        assert!(!output_frame_requested(&dispatcher, output_id));
+    }
+
+    #[test]
     fn reload_dispatches_workspace_state_changed_when_config_changes() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.toml");
