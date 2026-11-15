@@ -6374,6 +6374,20 @@ pub fn request_active_output(state: &State, dispatcher: &mut Dispatcher) {
     request_output(state, output_id, dispatcher);
 }
 
+/// Redraw the output `seat` is acting on (its pointer, else its keyboard focus).
+pub fn request_active_output_for_seat(
+    state: &State,
+    seat: crate::seats::SeatId,
+    dispatcher: &mut Dispatcher,
+) {
+    let Some(output_id) = state.active_output_id_for_seat(seat) else {
+        log::warn!("request_active_output_for_seat: no active logical output");
+        return;
+    };
+
+    request_output(state, output_id, dispatcher);
+}
+
 fn dispatch_gamma_control_failed_if_pending(
     drm: &Drm,
     drm_crtc_id: u32,
@@ -13642,8 +13656,8 @@ mod presentation_timing_tests {
             mode_blob_replaced, multiplier_hides_opaque_region, optional_plane_attempts,
             pending_modeset_scope, primary_plane_geometry, rejected_explicit_kms_sync,
             render_buffer_commit_flags, render_commit_attempts,
-            render_planner::select_presentation_output_for_scene, request_output,
-            request_outputs_for_rects, retired_mode_blob, rgba_to_drm_argb8888,
+            render_planner::select_presentation_output_for_scene, request_active_output_for_seat,
+            request_output, request_outputs_for_rects, retired_mode_blob, rgba_to_drm_argb8888,
             scene_item_requires_compositor_compositing, select_cursor_upload_slot,
             submitted_frame_feedbacks_for_discard, surface_allows_direct_scanout, AsyncFencePlan,
             AsyncFlipBlock, AsyncFlipGate, AsyncFlipStep, CommittedCursor, ContentTypeWrite,
@@ -14784,6 +14798,34 @@ mod presentation_timing_tests {
                 OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage }
             )
         ));
+    }
+
+    #[test]
+    fn request_active_output_for_seat_targets_the_seats_output() {
+        let mut state = state_for_tests();
+        let drm_id = DrmId::from(0usize);
+        let backend = BackendOutputRef::new(drm_id);
+        let left = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, ""));
+        let right = state.insert_output(test_output(backend, 2, 100, 0, 100, 100, ""));
+        let seat1 = state.seats.insert_test_seat("seat1");
+        state.seats[seat1].pointer_pos = (150.0, 10.0);
+        let mut dispatcher = Dispatcher::default();
+
+        request_active_output_for_seat(&state, seat1, &mut dispatcher);
+
+        let damage = |output| {
+            dispatcher.test_has_queued_action_for::<OutputSchedulerAction, _>(
+                output_scheduler_id(output),
+                |action| {
+                    matches!(
+                        action,
+                        OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage }
+                    )
+                },
+            )
+        };
+        assert!(damage(right));
+        assert!(!damage(left));
     }
 
     #[test]

@@ -3,7 +3,10 @@ use std::collections::BTreeSet;
 use crate::{
     clients::{ClientAction, ClientId, ClientManagerAction, Resolved},
     cursor::CursorSourceRef,
-    drm::{request_active_output, request_outputs_for_points, request_outputs_for_rects},
+    drm::{
+        request_active_output, request_active_output_for_seat, request_outputs_for_points,
+        request_outputs_for_rects,
+    },
     protocol_generated::{xdg_toplevel::ResizeEdge, WlSurfaceId},
     region::RectI,
     root_geometry::{CommittedRootGeometry, WindowTargetGeometry},
@@ -256,7 +259,7 @@ pub(crate) fn apply_pointer_interactive_grab(
                     .into_iter()
                     .collect::<Vec<_>>();
                 dispatcher.dispatch(ClientManagerAction::TiledResizeStep { roots });
-                request_active_output(state, dispatcher);
+                request_active_output_for_seat(state, seat, dispatcher);
             }
         }
     }
@@ -725,7 +728,7 @@ pub(crate) fn tiled_drag_pickup(
             dispatcher,
         );
     } else {
-        request_active_output(state, dispatcher);
+        request_active_output_for_seat(state, seat, dispatcher);
     }
     Ok(origin)
 }
@@ -761,7 +764,7 @@ pub(crate) fn tiled_drag_motion(
         session.preview_size,
         session.frame_from_root,
     );
-    if place_grabbed_root(state, dispatcher, session.root_surface, root_pos) {
+    if place_grabbed_root_for_seat(state, dispatcher, seat, session.root_surface, root_pos) {
         Ok(())
     } else {
         Err(())
@@ -827,9 +830,10 @@ fn move_grabbed_root(
 ) {
     let dx = (state.seats[seat].pointer_pos.0 - initial_pointer_pos.0).round() as i32;
     let dy = (state.seats[seat].pointer_pos.1 - initial_pointer_pos.1).round() as i32;
-    if !place_grabbed_root(
+    if !place_grabbed_root_for_seat(
         state,
         dispatcher,
+        seat,
         root_surface,
         (initial_root_pos.0 + dx, initial_root_pos.1 + dy),
     ) {
@@ -844,6 +848,28 @@ fn move_grabbed_root(
 pub(crate) fn place_grabbed_root(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    root_surface: Resolved<WlSurfaceId>,
+    root_pos: (i32, i32),
+) -> bool {
+    place_root(state, dispatcher, None, root_surface, root_pos)
+}
+
+/// Like `place_grabbed_root`, redrawing `seat`'s output when the root has no
+/// bounds to damage.
+pub(crate) fn place_grabbed_root_for_seat(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+    root_surface: Resolved<WlSurfaceId>,
+    root_pos: (i32, i32),
+) -> bool {
+    place_root(state, dispatcher, Some(seat), root_surface, root_pos)
+}
+
+fn place_root(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: Option<crate::seats::SeatId>,
     root_surface: Resolved<WlSurfaceId>,
     root_pos: (i32, i32),
 ) -> bool {
@@ -866,7 +892,10 @@ pub(crate) fn place_grabbed_root(
         let rects = old_bounds.into_iter().chain(std::iter::once(new_bounds));
         request_outputs_for_rects(state, rects, dispatcher);
     } else {
-        request_active_output(state, dispatcher);
+        match seat {
+            Some(seat) => request_active_output_for_seat(state, seat, dispatcher),
+            None => request_active_output(state, dispatcher),
+        }
     }
     true
 }
@@ -1099,6 +1128,51 @@ mod tests {
     };
 
     use super::interactive_damage_rect;
+
+    #[test]
+    fn placing_a_root_without_bounds_redraws_the_acting_seats_output() {
+        use crate::{
+            scheduler::{output_scheduler_id, OutputSchedulerAction, RequestFrameReason},
+            state::{BackendOutputRef, DrmId},
+            test_support::test_output_with_crtc_name,
+        };
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let left = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 100, 100));
+        let right = state.insert_output(test_output_with_crtc_name(backend, 2, 100, 0, 100, 100));
+        let seat1 = state.seats.insert_test_seat("seat1");
+        state.seats[seat1].pointer_pos = (150.0, 10.0);
+        let root_surface_id = WlSurfaceId::from(71u32);
+        let root_object_id = state
+            .insert_object(WlSurface::new(root_surface_id, ClientId::from_raw(7), 6))
+            .1;
+        let root = Resolved::new(ClientId::from_raw(7), root_surface_id, root_object_id);
+        state.register_root_surface(root);
+        crate::test_support::insert_window(&mut state, root);
+        let mut dispatcher = crate::runner::Dispatcher::default();
+
+        assert!(super::place_grabbed_root_for_seat(
+            &mut state,
+            &mut dispatcher,
+            seat1,
+            root,
+            (5, 5)
+        ));
+
+        let damage = |output| {
+            dispatcher.test_has_queued_action_for::<OutputSchedulerAction, _>(
+                output_scheduler_id(output),
+                |action| {
+                    matches!(
+                        action,
+                        OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage }
+                    )
+                },
+            )
+        };
+        assert!(damage(right));
+        assert!(!damage(left));
+    }
 
     #[test]
     fn interactive_damage_rect_prefers_visual_outer_rect() {

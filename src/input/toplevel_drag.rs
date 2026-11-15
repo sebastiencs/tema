@@ -129,7 +129,7 @@ pub(crate) fn attach(
         let Some(pos) = root_for_pointer(state, root, state.seats[seat].pointer_pos, offset) else {
             return;
         };
-        let _ = crate::input::grab::place_grabbed_root(state, dispatcher, root, pos);
+        let _ = crate::input::grab::place_grabbed_root_for_seat(state, dispatcher, seat, root, pos);
     } else {
         state.set_window_floating(window, true);
     }
@@ -277,7 +277,9 @@ pub(crate) fn end(
             tiled_drag_settle(state, dispatcher, seat, tiled, origin, end);
         } else if let (ToplevelDragEnd::Cancelled, Some(pos)) = (how, attached.start_root_pos) {
             if let Some(root) = state.window_root_surface(attached.window) {
-                let _ = crate::input::grab::place_grabbed_root(state, dispatcher, root, pos);
+                let _ = crate::input::grab::place_grabbed_root_for_seat(
+                    state, dispatcher, seat, root, pos,
+                );
             }
         } else if matches!(how, ToplevelDragEnd::Dropped | ToplevelDragEnd::ReleasedWithoutTarget)
             && !attached.was_mapped_at_attach
@@ -344,7 +346,7 @@ pub(crate) fn motion(state: &mut State, dispatcher: &mut Dispatcher, seat: crate
     let Some(pos) = root_for_pointer(state, root, state.seats[seat].pointer_pos, offset) else {
         return;
     };
-    let _ = crate::input::grab::place_grabbed_root(state, dispatcher, root, pos);
+    let _ = crate::input::grab::place_grabbed_root_for_seat(state, dispatcher, seat, root, pos);
 }
 
 /// The attached window just mapped. Raise it and put it under the pointer.
@@ -377,7 +379,7 @@ pub(crate) fn on_mapped(
     let Some(pos) = root_for_pointer(state, root, state.seats[seat].pointer_pos, offset) else {
         return;
     };
-    let _ = crate::input::grab::place_grabbed_root(state, dispatcher, root, pos);
+    let _ = crate::input::grab::place_grabbed_root_for_seat(state, dispatcher, seat, root, pos);
 }
 
 /// Root of the window currently attached to the seat's toplevel drag.
