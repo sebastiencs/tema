@@ -26,9 +26,9 @@ pub(crate) use reaper::become_reaped;
 #[allow(unused_imports)]
 pub(crate) use sys::{
     close_range_from, count_threads, dup_above, dup_to, pidfd_open, pidfd_send_signal,
-    pipe_cloexec, recv_with_fds, reset_signals, send_now, send_with_fds, set_child_subreaper,
-    set_cloexec, set_pdeathsig, set_process_name, socketpair_dgram, socketpair_seqpacket,
-    socketpair_stream, waitid_pidfd, ChildExit, MAX_ATTACHED_FDS,
+    pipe_cloexec, raise_nofile_limit, recv_with_fds, reset_signals, send_now, send_with_fds,
+    set_child_subreaper, set_cloexec, set_pdeathsig, set_process_name, socketpair_dgram,
+    socketpair_seqpacket, socketpair_stream, waitid_pidfd, ChildExit, MAX_ATTACHED_FDS,
 };
 
 /// `WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP`, and `TEMA_SOCK`, shared by the

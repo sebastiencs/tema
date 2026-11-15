@@ -365,6 +365,33 @@ fn reset_unnamed_signal(signo: i32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The soft `RLIMIT_NOFILE` to ask for, given the current limits: the hard limit,
+/// capped when that is unlimited (the kernel refuses a soft limit above `nr_open`).
+/// `None` when the soft limit is already there.
+fn nofile_target(soft: libc::rlim_t, hard: libc::rlim_t) -> Option<libc::rlim_t> {
+    const UNLIMITED_CAP: libc::rlim_t = 1 << 20;
+    let target = if hard == libc::RLIM_INFINITY { UNLIMITED_CAP } else { hard };
+    (soft != libc::RLIM_INFINITY && soft < target).then_some(target)
+}
+
+/// Raise the soft `RLIMIT_NOFILE` to the hard limit and return the previous soft
+/// limit. Children inherit the limit of the process that forks them: the forker must
+/// already exist, so the programs it spawns keep the soft limit they would have had.
+pub(crate) fn raise_nofile_limit() -> std::io::Result<libc::rlim_t> {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(Error::last_os_error());
+    }
+    let previous = limit.rlim_cur;
+    if let Some(target) = nofile_target(limit.rlim_cur, limit.rlim_max) {
+        limit.rlim_cur = target;
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+            return Err(Error::last_os_error());
+        }
+    }
+    Ok(previous)
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::fd::{AsFd, AsRawFd, IntoRawFd};
@@ -518,5 +545,21 @@ mod tests {
     #[test]
     fn this_process_has_a_thread() {
         assert!(count_threads().unwrap() >= 1);
+    }
+
+    #[test]
+    fn the_soft_nofile_limit_goes_up_to_the_hard_one() {
+        assert_eq!(nofile_target(1024, 524_288), Some(524_288));
+        assert_eq!(nofile_target(524_288, 524_288), None);
+        assert_eq!(nofile_target(1024, libc::RLIM_INFINITY), Some(1 << 20));
+        assert_eq!(nofile_target(libc::RLIM_INFINITY, libc::RLIM_INFINITY), None);
+    }
+
+    #[test]
+    fn raising_the_nofile_limit_reaches_the_hard_limit() {
+        raise_nofile_limit().unwrap();
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+        assert_eq!(nofile_target(limit.rlim_cur, limit.rlim_max), None);
     }
 }

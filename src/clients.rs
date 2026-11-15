@@ -155,6 +155,9 @@ pub struct ClientManager {
     /// The Xwayland client, when one is adopted. `SetWireScale` goes only here.
     xwayland_client: Option<ClientId>,
     accept_op_id: Option<RingId>,
+    /// Accepting stopped on `EMFILE`/`ENFILE`: re-arming would fail again at once, so it
+    /// resumes when a client closes.
+    accept_paused: bool,
     accepting: bool,
     unlinked: bool,
     security_listeners: BTreeMap<SecurityListenerId, SecurityListener>,
@@ -208,7 +211,10 @@ impl std::error::Error for SocketBindError {
 #[derive(Debug)]
 pub enum ClientManagerAction {
     Start,
-    RearmAccept,
+    /// The accept on the main socket failed.
+    AcceptFailed {
+        errno: Option<i32>,
+    },
     NewClient {
         new_client: RawFd,
     },
@@ -326,6 +332,7 @@ impl ClientManager {
             closed: BTreeMap::new(),
             xwayland_client: None,
             accept_op_id: None,
+            accept_paused: false,
             accepting: true,
             unlinked: false,
             security_listeners: BTreeMap::new(),
@@ -341,7 +348,7 @@ impl ClientManager {
     }
 
     fn dispatch_accept(&mut self, dispatcher: &mut Dispatcher) {
-        if !self.accepting || self.accept_op_id.is_some() {
+        if !self.accepting || self.accept_paused || self.accept_op_id.is_some() {
             return;
         }
         let accept_op_id = RingId::fresh();
@@ -349,13 +356,12 @@ impl ClientManager {
         dispatcher.dispatch(IoUringAction::Accept {
             id: Some(accept_op_id),
             fd: self.fd.as_raw_fd(),
-            dispatch_to: Redispatcher::to::<Self>(|result| match result {
-                Ok(AcceptCompleted { fd: _, new_client }) => {
-                    ClientManagerAction::NewClient { new_client }
-                }
-                Err(e) => {
-                    log::error!("accept failed: {:?}", e);
-                    ClientManagerAction::RearmAccept
+            dispatch_to: Redispatcher::to::<Self>(|result: std::io::Result<AcceptCompleted>| {
+                match result {
+                    Ok(AcceptCompleted { fd: _, new_client }) => {
+                        ClientManagerAction::NewClient { new_client }
+                    }
+                    Err(e) => ClientManagerAction::AcceptFailed { errno: e.raw_os_error() },
                 }
             }),
         });
@@ -373,6 +379,9 @@ impl ClientManager {
             dispatcher.redispatch_to(closed, id);
         }
         self.security_client_closed(dispatcher, id);
+        if std::mem::take(&mut self.accept_paused) {
+            self.dispatch_accept(dispatcher);
+        }
     }
 
     fn unlink_socket(&mut self) {
@@ -565,9 +574,23 @@ impl Model for ClientManager {
                 dispatcher.start::<Dbus>();
                 dispatcher.start::<Udev>();
             }
-            RearmAccept => {
+            AcceptFailed { errno } => {
                 self.accept_op_id = None;
-                self.dispatch_accept(dispatcher);
+                match errno {
+                    Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP) => {
+                        // Re-arming would fail the same way for ever.
+                        log::error!("accept failed for good: errno {errno:?}");
+                    }
+                    Some(libc::EMFILE | libc::ENFILE) => {
+                        // Wait for a client to close, which also frees an fd.
+                        self.accept_paused = true;
+                        log::warn!("accept paused: errno {errno:?}");
+                    }
+                    _ => {
+                        log::error!("accept failed: errno {errno:?}");
+                        self.dispatch_accept(dispatcher);
+                    }
+                }
             }
             NewClient { new_client } => {
                 self.accept_op_id = None;
@@ -889,6 +912,11 @@ impl ProcessInfo {
 }
 
 const MIN_SERVER_ID: u32 = 0xff00_0000;
+
+/// The most file descriptors a client may have sent that no request consumed yet. One
+/// `sendmsg` carries at most 253 of them, so this admits a full batch; a client past it
+/// is not following the protocol and is disconnected.
+const MAX_PENDING_FDS: usize = 256;
 
 /// A server-allocated id may only disappear while its own destructor is the
 /// request being handled. Anything else leaves the client holding a proxy
@@ -4060,6 +4088,16 @@ impl Model for Client {
                 dispatcher.start_model(client_reader_id, client_reader);
             }
             FdsReceived { fds } => {
+                if self.pending_fds.len() + fds.len() > MAX_PENDING_FDS {
+                    // Dropping `fds` closes them; so does the disconnection for the rest.
+                    self.protocol_violation_disconnect(
+                        &mut dispatcher,
+                        WaylandId::from(1u32),
+                        wl_display::Error::NoMemory as u32,
+                        "too many file descriptors queued",
+                    );
+                    return Ok(());
+                }
                 self.pending_fds.extend(fds);
             }
             SeatEvent { seat, event } => {
@@ -5715,7 +5753,11 @@ mod socket_shutdown_tests {
             )
             .unwrap();
         manager
-            .process(&mut state, ClientManagerAction::RearmAccept, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientManagerAction::AcceptFailed { errno: Some(libc::ECONNABORTED) },
+                &mut dispatcher,
+            )
             .unwrap();
 
         let mut buffer = [0];
@@ -5727,6 +5769,49 @@ mod socket_shutdown_tests {
             }),
             accepts
         );
+    }
+
+    #[test]
+    fn accept_pauses_on_fd_exhaustion_until_a_client_closes() {
+        let (_dir, path) = temp_socket();
+        let mut manager = ClientManager::bind(&path).unwrap();
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let accepts = |dispatcher: &Dispatcher| {
+            dispatcher.test_count_queued_action(|action: &IoUringAction| {
+                matches!(action, IoUringAction::Accept { .. })
+            })
+        };
+        manager
+            .process(&mut state, ClientManagerAction::Start, &mut dispatcher)
+            .unwrap();
+        let armed = accepts(&dispatcher);
+        assert_eq!(armed, 1);
+
+        for errno in [libc::EMFILE, libc::ENFILE] {
+            manager
+                .process(
+                    &mut state,
+                    ClientManagerAction::AcceptFailed { errno: Some(errno) },
+                    &mut dispatcher,
+                )
+                .unwrap();
+            // Not re-armed: it would fail again at once.
+            assert_eq!(accepts(&dispatcher), armed);
+        }
+
+        let (server, _peer) = socket_pair();
+        manager
+            .process(
+                &mut state,
+                ClientManagerAction::NewClient { new_client: server },
+                &mut dispatcher,
+            )
+            .unwrap();
+        manager
+            .process(&mut state, ClientManagerAction::Close { id: ClientId(0) }, &mut dispatcher)
+            .unwrap();
+        assert_eq!(accepts(&dispatcher), armed + 1);
     }
 
     #[test]
@@ -7558,6 +7643,43 @@ mod type_index_tests {
             .process(&mut state, ClientAction::FdsReceived { fds: vec![fd] }, &mut dispatcher)
             .unwrap();
         assert!(client.pending_fds.is_empty());
+    }
+
+    #[test]
+    fn fds_no_request_consumes_are_capped_and_disconnect_the_client() {
+        use crate::{
+            clients::{ClientAction, ClientManagerAction},
+            runner::Model,
+        };
+
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        client.insert_object(&mut state, WlDisplay::default());
+        let batch = |count: usize| -> Vec<std::os::fd::OwnedFd> {
+            (0..count)
+                .map(|_| std::fs::File::open("/dev/null").unwrap().into())
+                .collect()
+        };
+        client
+            .process(
+                &mut state,
+                ClientAction::FdsReceived { fds: batch(super::MAX_PENDING_FDS) },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(client.pending_fds.len(), super::MAX_PENDING_FDS);
+        assert!(!was_disconnected(&dispatcher));
+
+        client
+            .process(&mut state, ClientAction::FdsReceived { fds: batch(1) }, &mut dispatcher)
+            .unwrap();
+        assert_eq!(client.pending_fds.len(), super::MAX_PENDING_FDS);
+        assert_eq!(
+            dispatcher.test_count_queued_action(|action: &ClientManagerAction| {
+                matches!(action, ClientManagerAction::Close { id } if *id == client.client_id())
+            }),
+            1
+        );
     }
 
     #[test]

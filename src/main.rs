@@ -268,6 +268,12 @@ fn main() -> std::process::ExitCode {
     if let Err(error) = &forker {
         log::error!("failed to start the forker: {error}");
     }
+    // After the forker exists: it, and the programs it spawns, keep the original soft
+    // limit, which is what they expect. Only the compositor needs the room.
+    match process::raise_nofile_limit() {
+        Ok(previous) => log::debug!("RLIMIT_NOFILE soft limit was {previous}"),
+        Err(error) => log::warn!("could not raise RLIMIT_NOFILE: {error}"),
+    }
     match start_compositor(forker.ok()) {
         Ok(outcome) => {
             log::info!("compositor stopped: {outcome}");
