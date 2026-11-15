@@ -23,8 +23,8 @@ use crate::{
     x11::{
         change_property_atoms, change_property_u32s, change_property_u8s, testing, Atom,
         ChangeWindowAttributes, ChangeWindowAttributesAux, ConvertSelection, CreateNotify,
-        DestroyNotify, Event, EventMask, GetAtomName, GetProperty, InternAtom, Property,
-        PropertyNotify, PropertyState, SelectionClear, SelectionEvent, SelectionNotify,
+        DeleteProperty, DestroyNotify, Event, EventMask, GetAtomName, GetProperty, InternAtom,
+        Property, PropertyNotify, PropertyState, SelectionClear, SelectionEvent, SelectionNotify,
         SelectionRequest, SendEvent, SetSelectionOwner, Window, XFixesSelectionNotify,
     },
     xwayland::XwaylandAction,
@@ -33,7 +33,7 @@ use crate::{
 use super::{
     focus_tests::{focus_root, focus_surface},
     manage_tests::{add_output, atoms, manage},
-    selection::SelectionKind,
+    selection::{SelectionKind, MAX_SELECTION_TARGETS},
     tests::{
         claim_requests, deliver, drive_prepared, expect_requests, handle_event, open_wm,
         take_writes,
@@ -313,7 +313,7 @@ fn targets_install_a_clipboard_source_while_an_x_window_is_focused() {
                 property: ready._WL_SELECTION,
                 r#type: Atom::Any,
                 long_offset: 0,
-                long_length: u32::MAX / 4,
+                long_length: MAX_SELECTION_TARGETS as u32,
             },
             0,
         )]
@@ -562,6 +562,40 @@ fn primary_targets_install_the_primary_slot() {
         Some(vec!["text/plain;charset=utf-8".to_string(), "text/plain".to_string()])
     );
     assert!(state.seats.seat0.selection_source().is_none());
+}
+
+#[test]
+fn an_oversized_targets_list_is_cut_and_names_are_asked_once() {
+    let (mut wm, mut state, mut dispatcher, surfaces) = focused_x_window();
+    let (window, selection) = clipboard_window(&wm);
+    let ready = atoms(&wm);
+    deliver(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        owner_notify(window, Window(0x70), selection, 9),
+    );
+    // Every atom is listed twice, and the list runs far past the bound.
+    let listed: Vec<Atom> = (0..4 * MAX_SELECTION_TARGETS as u32)
+        .map(|index| Atom(5000 + index / 2))
+        .collect();
+    let mut property = atom_list(&listed);
+    property.truncated = true;
+    let sent = handle_client(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        WmEvent::SelectionTargets { kind: SelectionKind::Clipboard, result: Ok(property) },
+    );
+    let mut expected =
+        vec![testing::encode(&DeleteProperty { window, property: ready._WL_SELECTION }, 0)];
+    expected.extend(
+        (0..MAX_SELECTION_TARGETS as u32 / 2)
+            .map(|index| testing::encode(&GetAtomName { atom: Atom(5000 + index) }, 0)),
+    );
+    assert_eq!(sent, expected);
 }
 
 #[test]

@@ -83,6 +83,20 @@ pub(crate) fn get_property_deleting(
     property: Atom,
     redispatch: Redispatcher<Result<Property, PropertyError>>,
 ) -> Result<u64, ConnectionError> {
+    get_property_deleting_up_to(connection, window, property, u32::MAX / 4, redispatch)
+}
+
+/// Like [`get_property_deleting`], but reads at most `long_length` 4-byte units.
+///
+/// The server only deletes a property that was read to its end. A `truncated`
+/// result means the property is still there.
+pub(crate) fn get_property_deleting_up_to(
+    connection: &mut XConnection,
+    window: Window,
+    property: Atom,
+    long_length: u32,
+    redispatch: Redispatcher<Result<Property, PropertyError>>,
+) -> Result<u64, ConnectionError> {
     let slot = Redispatcher::to_any(move |result| {
         let decoded = decode(Atom::Any, result);
         redispatch
@@ -97,7 +111,7 @@ pub(crate) fn get_property_deleting(
             property,
             r#type: Atom::Any,
             long_offset: 0,
-            long_length: u32::MAX / 4,
+            long_length,
         },
         slot,
     )
@@ -294,7 +308,8 @@ mod tests {
     use {
         super::{
             change_property_atoms, change_property_u32s, change_property_u8s, change_property_utf8,
-            delete_property, get_property, get_property_deleting, Property, PropertyError,
+            delete_property, get_property, get_property_deleting, get_property_deleting_up_to,
+            Property, PropertyError,
         },
         crate::{
             runner::{AnyAction, Dispatcher, Redispatcher},
@@ -494,6 +509,32 @@ mod tests {
         assert!(partial.truncated);
         assert_eq!(partial.as_latin1().unwrap(), "xy");
         assert_eq!(partial.data, b"xy");
+    }
+
+    #[test]
+    fn get_property_deleting_up_to_limits_the_length() {
+        let mut connection = ready();
+        let mut dispatcher = Dispatcher::default();
+        get_property_deleting_up_to(
+            &mut connection,
+            Window(7),
+            Atom::WM_NAME,
+            2,
+            Redispatcher::to_any(AnyAction::from),
+        )
+        .unwrap();
+        let outgoing = connection.take_outgoing();
+        let sent = requests(&outgoing);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0][0], 20);
+        assert_eq!(sent[0][1], 1);
+        assert_eq!(u32_at(sent[0], 20), 2);
+
+        let wire = reply(1, 32, Atom::ATOM, 4, &[0; 8]);
+        assert!(connection.on_read(&wire, &mut dispatcher).dead.is_none());
+        let property = results(&dispatcher).remove(0).unwrap();
+        assert_eq!(property.data.len(), 8);
+        assert!(property.truncated);
     }
 
     #[test]

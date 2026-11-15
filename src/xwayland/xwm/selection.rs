@@ -4,15 +4,18 @@
 //! the selection timestamp. A foreign owner is offered to Wayland after its
 //! `TARGETS` reply, and only while an X window has keyboard focus.
 
+use std::collections::BTreeSet;
+
 use crate::{
     runner::Redispatcher,
     seat::install_x_selection,
     state::{ObjectId, PrimarySelectionSourceState, SelectionSourceState, XSelectionSource},
     x11::{
-        change_property_atoms, change_property_u32s, event_bytes, get_property_deleting, Atom,
-        AtomInternEvent, Atoms, ConvertSelection, EventMask, GetAtomName, GetAtomNameReply,
-        InternAtomReply, Property, PropertyError, SelectionClear, SelectionNotify,
-        SelectionRequest, SendEvent, SetSelectionOwner, Window, XFixesSelectionNotify, XReplyError,
+        change_property_atoms, change_property_u32s, delete_property, event_bytes,
+        get_property_deleting_up_to, Atom, AtomInternEvent, Atoms, ConvertSelection, EventMask,
+        GetAtomName, GetAtomNameReply, InternAtomReply, Property, PropertyError, SelectionClear,
+        SelectionNotify, SelectionRequest, SendEvent, SetSelectionOwner, Window,
+        XFixesSelectionNotify, XReplyError,
     },
     xwayland::{XSelectionSourceObject, Xwayland, XwaylandAction},
 };
@@ -21,6 +24,10 @@ use super::{
     mime::{target_names_for_mimes, x_mime_types, TargetName},
     Wm, WmCtx, WmEvent, WmFailure, WmPhase,
 };
+
+/// The most `TARGETS` atoms accepted from an X selection owner. Real clients
+/// list tens. Atoms past this bound are ignored.
+pub(super) const MAX_SELECTION_TARGETS: usize = 256;
 
 /// Which selection a window and its transfers belong to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -189,7 +196,15 @@ impl Wm {
             run,
             event: WmEvent::SelectionTargets { kind, result },
         });
-        match get_property_deleting(&mut self.conn, window, property, redispatch) {
+        // The owner chooses the length of the list. Reading it whole would let
+        // one X client make the compositor fetch and walk megabytes of atoms.
+        match get_property_deleting_up_to(
+            &mut self.conn,
+            window,
+            property,
+            MAX_SELECTION_TARGETS as u32,
+            redispatch,
+        ) {
             Ok(_) => Ok(()),
             Err(error) => self.failed(error),
         }
@@ -209,15 +224,31 @@ impl Wm {
             log::debug!("X selection TARGETS reply is not an atom list");
             return Ok(());
         }
-        let Ok(listed) = property.as_atoms() else {
+        let Ok(mut listed) = property.as_atoms() else {
             log::debug!("X selection TARGETS atom list is truncated");
             return Ok(());
         };
+        if property.truncated {
+            // The server keeps a property that was not read to its end.
+            log::debug!("X selection TARGETS list is longer than {MAX_SELECTION_TARGETS} atoms");
+            let leftover = {
+                let WmPhase::Ready(ready) = &self.phase else { return Ok(()) };
+                side_for_kind(&ready.selections, kind)
+                    .map(|side| delete_property(side.window, ready.atoms._WL_SELECTION))
+            };
+            if let Some(request) = leftover {
+                if let Err(error) = self.conn.send_void(&request) {
+                    return self.failed(error);
+                }
+            }
+        }
+        listed.truncate(MAX_SELECTION_TARGETS);
         let (generation, missing) = {
             let WmPhase::Ready(ready) = &mut self.phase else { return Ok(()) };
+            let mut seen = BTreeSet::new();
             let mut missing = Vec::new();
             for atom in &listed {
-                if ready.atom_cache.name(*atom).is_none() && !missing.contains(atom) {
+                if ready.atom_cache.name(*atom).is_none() && seen.insert(atom.0) {
                     missing.push(*atom);
                 }
             }
