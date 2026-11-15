@@ -1,8 +1,9 @@
 //! One `ext_image_copy_capture_session_v1`. At most one frame exists at a time.
-//! SHM constraints are sent when the source size is known. `stopped` is sent once.
+//! SHM and dma-buf constraints are sent when the source size is known. `stopped` is sent once.
 
 use crate::{
     capture::CaptureTarget,
+    capture_dmabuf::CaptureDmabufConstraints,
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     object::{Object, Parser, RequestResult},
     protocol_generated::{
@@ -25,6 +26,7 @@ pub struct ExtImageCopyCaptureSessionV1 {
     frame: Option<Resolved<ExtImageCopyCaptureFrameV1Id>>,
     stopped: bool,
     advertised: Option<(i32, i32)>,
+    advertised_dmabuf: Option<CaptureDmabufConstraints>,
 }
 
 impl ExtImageCopyCaptureSessionV1 {
@@ -43,6 +45,7 @@ impl ExtImageCopyCaptureSessionV1 {
             frame: None,
             stopped: false,
             advertised: None,
+            advertised_dmabuf: None,
         }
     }
 
@@ -73,12 +76,17 @@ impl ExtImageCopyCaptureSessionV1 {
         self.advertised
     }
 
-    /// 8-bit SHM formats this compositor writes, then the source size, then `done`.
-    /// A 10-bit scanout is converted to those pixels. DMA-BUF stays deferred. A cursor
-    /// session with no cursor image waits for one.
+    pub(crate) fn advertised_dmabuf(&self) -> Option<CaptureDmabufConstraints> {
+        self.advertised_dmabuf.clone()
+    }
+
+    /// SHM formats, then the dma-buf device and formats when a device can draw this source,
+    /// then the source size and `done`. A cursor session gets SHM only. A cursor session with
+    /// no cursor image waits for one.
     pub(crate) fn send_constraints(
         &mut self,
         size: Option<(i32, i32)>,
+        dmabuf: Option<CaptureDmabufConstraints>,
         dispatcher: &mut ClientDispatcher,
     ) {
         let Some((width, height)) = size else {
@@ -100,12 +108,30 @@ impl ExtImageCopyCaptureSessionV1 {
                 dispatcher,
             );
         }
+        if let Some(constraints) = &dmabuf {
+            self.send_event(
+                ext_image_copy_capture_session_v1::Event::DmabufDevice {
+                    device: crate::capture_dmabuf::device_array(constraints.device),
+                },
+                dispatcher,
+            );
+            for format in &constraints.formats {
+                self.send_event(
+                    ext_image_copy_capture_session_v1::Event::DmabufFormat {
+                        format: format.fourcc as u32,
+                        modifiers: crate::capture_dmabuf::modifier_array(&format.modifiers),
+                    },
+                    dispatcher,
+                );
+            }
+        }
         self.send_event(
             ext_image_copy_capture_session_v1::Event::BufferSize { width, height },
             dispatcher,
         );
         self.send_event(ext_image_copy_capture_session_v1::Event::Done, dispatcher);
         self.advertised = Some((width as i32, height as i32));
+        self.advertised_dmabuf = dmabuf;
     }
 
     pub(crate) fn is_stopped(&self) -> bool {

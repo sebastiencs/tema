@@ -1,5 +1,6 @@
-//! One `ext_image_copy_capture_frame_v1`. Capture is accepted once after a buffer is attached.
-//! A stopped source fails an in-flight capture with `failure_reason.stopped`.
+//! One `ext_image_copy_capture_frame_v1`. Capture is accepted once after a SHM or
+//! dma-buf buffer is attached. A stopped source fails an in-flight capture with
+//! `failure_reason.stopped`.
 
 use crate::{
     capture::{self, CaptureCursor, CaptureQueueError, CaptureSample},
@@ -97,10 +98,13 @@ impl ExtImageCopyCaptureFrameV1 {
         let paint = session.paint_cursors();
         let cursor_session = session.cursor_session();
         let advertised = session.advertised_size();
+        let advertised_dmabuf = session.advertised_dmabuf();
         let size = capture::image_copy_buffer_size(state, target, cursor_capture);
-        if advertised != size {
+        let dmabuf =
+            crate::capture_dmabuf::session_dmabuf_constraints(state, target, cursor_capture);
+        if advertised != size || advertised_dmabuf != dmabuf {
             if let Some(session) = self.session.try_ref_mut(state) {
-                session.send_constraints(size, dispatcher);
+                session.send_constraints(size, dmabuf.clone(), dispatcher);
             }
         }
         let Some((width, height)) = size else {
@@ -124,8 +128,21 @@ impl ExtImageCopyCaptureFrameV1 {
             );
             return;
         };
-        let matches = {
-            match buffer_ref.content().begin_capture_write(width, height) {
+        let content = buffer_ref.content().clone();
+        let matches = if content.dmabuf().is_some() {
+            !cursor_capture
+                && dmabuf.as_ref().is_some_and(|constraints| {
+                    crate::capture_dmabuf::validate_capture_dmabuf(
+                        &content,
+                        width,
+                        height,
+                        constraints,
+                        true,
+                    )
+                    .is_ok()
+                })
+        } else {
+            match content.begin_capture_write(width, height) {
                 Ok(write) => write.stride_bytes() == (width as usize).saturating_mul(4),
                 Err(_) => false,
             }

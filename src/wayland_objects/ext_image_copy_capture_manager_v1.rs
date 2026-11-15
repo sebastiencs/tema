@@ -124,8 +124,10 @@ impl Object for ExtImageCopyCaptureManagerV1 {
                 );
                 state.capture.track_session(resolved, target, None);
                 let size = capture::image_copy_buffer_size(state, target, false);
+                let dmabuf =
+                    crate::capture_dmabuf::session_dmabuf_constraints(state, target, false);
                 if let Some(session) = resolved.try_ref_mut(state) {
-                    session.send_constraints(size, dispatcher);
+                    session.send_constraints(size, dmabuf, dispatcher);
                 }
             }
             CreatePointerCursorSession { session, source, pointer } => {

@@ -133,7 +133,7 @@ impl Object for ExtImageCopyCaptureCursorSessionV1 {
                 let placement = capture::cursor_placement(state, target);
                 if let Some(session) = resolved.try_ref_mut(state) {
                     session.set_cursor_session(cursor_session);
-                    session.send_constraints(size, dispatcher);
+                    session.send_constraints(size, None, dispatcher);
                 }
                 if let Some(placement) = placement {
                     if placement.inside {
