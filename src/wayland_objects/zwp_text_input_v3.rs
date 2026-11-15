@@ -1,7 +1,9 @@
 //! `zwp_text_input_v3`.
 //!
 //! Requests double-buffer until `commit`. `done.serial` is how many commits this
-//! object has applied. Leaving keyboard focus does not clear `enabled`.
+//! object has received. `leave` resets the object to its initial state, and a
+//! `commit` while the object has no `enter` only counts: the spec says requests
+//! after `leave` are ignored until the next `enter`.
 
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawEvent, RawRequest, Resolved},
@@ -76,6 +78,22 @@ impl ZwpTextInputV3 {
 
     pub(crate) fn set_entered(&mut self, entered: Option<Resolved<WlSurfaceId>>) {
         self.entered = entered;
+    }
+
+    /// `leave` was queued for this object: back to the initial state. The commit
+    /// count is kept, since `done` carries the number of commits ever received.
+    pub(crate) fn reset_for_leave(&mut self) {
+        self.discard_pending();
+        self.current = TextInputState::default();
+        self.entered = None;
+    }
+
+    fn discard_pending(&mut self) {
+        self.pending = TextInputState::default();
+        self.enable_requested = false;
+        self.surrounding_set = false;
+        self.cause_set = false;
+        self.content_type_set = false;
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -274,6 +292,15 @@ impl ZwpTextInputV3 {
     ) {
         let was_enabled = self.current.enabled;
         self.commit_count = self.commit_count.wrapping_add(1);
+        if self.entered.is_none() {
+            log::debug!(
+                "text-input ignored commit without enter id={} count={}",
+                u32::from(WaylandId::from(self.id)),
+                self.commit_count
+            );
+            self.discard_pending();
+            return;
+        }
         self.current = self.pending.clone();
         let enable_requested = self.enable_requested;
         let changes = TextInputRelayChanges {
@@ -671,7 +698,7 @@ mod tests {
         assert_eq!(&left[left.len() - 2..], &[1, 5]);
         assert_eq!(opcodes(&fixture, 30), vec![0, 5]);
         assert!(fixture.state.seat.ime.active_text_input().is_none());
-        assert!(text_input(&fixture, 20).rref(&fixture.state).is_enabled());
+        assert!(!text_input(&fixture, 20).rref(&fixture.state).is_enabled());
         assert_eq!(
             other_client
                 .resolve(ZwpTextInputV3Id::from(30), &fixture.state)
@@ -710,6 +737,51 @@ mod tests {
             .client
             .resolve(ZwpTextInputV3Id::from(7), &fixture.state)
             .is_none());
+    }
+
+    #[test]
+    fn a_commit_without_enter_counts_but_is_ignored() {
+        let mut fixture = new_fixture();
+        get_text_input(&mut fixture, 7).unwrap();
+        enable(&mut fixture, 7);
+        set_surrounding(&mut fixture, 7, "x", 0, 0);
+        commit(&mut fixture, 7);
+
+        let text_input = text_input(&fixture, 7);
+        assert_eq!(text_input.rref(&fixture.state).commit_count(), 1);
+        assert!(!text_input.rref(&fixture.state).is_enabled());
+        assert!(text_input.rref(&fixture.state).surrounding().is_none());
+        assert!(fixture.state.seat.ime.active_text_input().is_none());
+
+        let surface = fixture.surface;
+        focus_surface(&mut fixture, surface);
+        assert!(crate::capture::test_sent_arg(&fixture.dispatcher, 7, 5, 1));
+        enable(&mut fixture, 7);
+        commit(&mut fixture, 7);
+        assert_eq!(fixture.state.seat.ime.active_text_input(), Some(text_input));
+    }
+
+    #[test]
+    fn leave_resets_the_state_and_the_next_enable_is_an_edge() {
+        let mut fixture = new_fixture();
+        let first = fixture.surface;
+        let other = insert_surface(&mut fixture.client, &mut fixture.state, 9);
+        focus_surface(&mut fixture, first);
+        get_text_input(&mut fixture, 7).unwrap();
+        enable(&mut fixture, 7);
+        set_surrounding(&mut fixture, 7, "abc", 1, 1);
+        commit(&mut fixture, 7);
+
+        focus_surface(&mut fixture, other);
+        let text_input = text_input(&fixture, 7);
+        assert!(!text_input.rref(&fixture.state).is_enabled());
+        assert!(text_input.rref(&fixture.state).surrounding().is_none());
+        assert_eq!(text_input.rref(&fixture.state).entered(), Some(other));
+        assert_eq!(text_input.rref(&fixture.state).commit_count(), 1);
+
+        enable(&mut fixture, 7);
+        commit(&mut fixture, 7);
+        assert_eq!(fixture.state.seat.ime.active_text_input(), Some(text_input));
     }
 
     #[test]

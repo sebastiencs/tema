@@ -496,9 +496,10 @@ pub(crate) fn clear_active_preedit(
 /// Keyboard focus moved. Clear the active text input, `leave` objects entered
 /// on the old surface, then `enter` every text input of the newly focused client.
 ///
-/// `enabled` is left alone. The client sends `disable` or `enable` itself.
-/// Requests after `leave` are still applied: the client's `disable` has to land,
-/// or the next `enable` would not be an edge.
+/// `leave` resets each left object to its initial state (disabled, no
+/// surrounding text, content type or cursor rectangle). Commits that arrive
+/// before the next `enter` are counted and otherwise ignored, so the client's
+/// next committed `enable` is always an `Enable` edge.
 pub(crate) fn keyboard_focus_changed(
     state: &mut State,
     dispatcher: &mut Dispatcher,
@@ -543,7 +544,7 @@ fn leave_text_inputs(state: &mut State, dispatcher: &mut Dispatcher, focus: Surf
             if object.entered() != Some(focus.surface) {
                 false
             } else {
-                object.set_entered(None);
+                object.reset_for_leave();
                 true
             }
         };
