@@ -978,7 +978,7 @@ pub(crate) fn refresh_drag_focus(
         state,
         seat,
         state.seats[seat].pointer_position(),
-        crate::input::toplevel_drag::dragged_root(state),
+        crate::input::toplevel_drag::dragged_root(state, seat),
     );
     let mut new_target = hit.map(|focus| DragTargetState { surface: focus.target.surface });
     if active_drag.source.object_id().is_none()

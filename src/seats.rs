@@ -9,10 +9,10 @@ use std::{
 };
 
 use crate::{
-    clients::Resolved,
-    protocol_generated::{WlKeyboardId, WlPointerId, WlSeatId},
+    clients::{ClientId, Resolved},
+    protocol_generated::{WlDataOfferId, WlKeyboardId, WlPointerId, WlSeatId, XdgToplevelDragV1Id},
     seat::SeatState,
-    state::State,
+    state::{ObjectId, State},
 };
 
 /// Name of the default seat. Devices no `[[seat]]` rule matches go here.
@@ -223,6 +223,41 @@ pub(crate) fn seat_of_wl_keyboard(
 ) -> Option<SeatId> {
     let id = keyboard.try_ref(state)?.seat();
     state.seats.contains(id).then_some(id)
+}
+
+/// Seat whose active drag uses the data source with this object id.
+pub(crate) fn seat_with_drag_source(state: &State, source: ObjectId) -> Option<SeatId> {
+    state.seats.ids().into_iter().find(|seat| {
+        state.seats[*seat]
+            .active_drag()
+            .is_some_and(|drag| drag.source.object_id() == Some(source))
+    })
+}
+
+/// Seat whose active drag registered `offer` for `client_id`.
+pub(crate) fn seat_with_drag_offer(
+    state: &State,
+    client_id: ClientId,
+    offer: Resolved<WlDataOfferId>,
+) -> Option<SeatId> {
+    state
+        .seats
+        .ids()
+        .into_iter()
+        .find(|seat| state.seats[*seat].active_drag_contains_offer(client_id, offer))
+}
+
+/// Seat whose toplevel drag is `drag`.
+pub(crate) fn seat_with_toplevel_drag(
+    state: &State,
+    drag: Resolved<XdgToplevelDragV1Id>,
+) -> Option<SeatId> {
+    state.seats.ids().into_iter().find(|seat| {
+        state.seats[*seat]
+            .toplevel_drag
+            .as_ref()
+            .is_some_and(|session| session.drag == drag)
+    })
 }
 
 #[cfg(test)]

@@ -263,13 +263,8 @@ fn clear_selection_source(
             .publish_clipboard_selection(dispatcher, skip_client);
     }
 
-    if state
-        .seats
-        .seat0
-        .active_drag()
-        .is_some_and(|drag| drag.source.object_id() == Some(source.object_id()))
-    {
-        seat::cancel_active_drag(state, dispatcher, Some(source));
+    if let Some(seat) = crate::seats::seat_with_drag_source(state, source.object_id()) {
+        seat::cancel_active_drag(state, dispatcher, seat, Some(source));
     }
 
     Ok(())

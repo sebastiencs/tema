@@ -332,7 +332,12 @@ impl Object for XdgPopup {
                         return Ok(());
                     }
                 }
-                let _seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
+                let seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
+                // Keep a removed seat's id: request_popup_grab rejects it (failure path).
+                let seat = seat
+                    .try_ref(state)
+                    .map(|seat| seat.seat())
+                    .unwrap_or(crate::seats::SeatId::TOMBSTONE);
                 let parent_wl_surface = match self.parent {
                     PopupParent::XdgSurface(parent_surface_id) => {
                         parent_surface_id.rref(state).wl_surface()
@@ -356,6 +361,7 @@ impl Object for XdgPopup {
                 dispatcher.dispatch_post_action(PostXdgPopup::RequestPopupGrab {
                     popup,
                     client_id: client.client_id(),
+                    seat,
                     parent_wl_surface,
                     serial,
                     popup_surface,
@@ -394,6 +400,7 @@ enum PostXdgPopup {
     RequestPopupGrab {
         popup: Resolved<XdgPopupId>,
         client_id: crate::clients::ClientId,
+        seat: crate::seats::SeatId,
         parent_wl_surface: Resolved<WlSurfaceId>,
         serial: u32,
         popup_surface: Resolved<WlSurfaceId>,
@@ -426,6 +433,7 @@ impl PostAction for PostXdgPopup {
             PostXdgPopup::RequestPopupGrab {
                 popup,
                 client_id,
+                seat,
                 parent_wl_surface,
                 serial,
                 popup_surface,
@@ -440,7 +448,7 @@ impl PostAction for PostXdgPopup {
                 if crate::seat::request_popup_grab(
                     state,
                     dispatcher,
-                    crate::seats::SeatId::SEAT0,
+                    seat,
                     client_id,
                     parent_wl_surface,
                     serial,

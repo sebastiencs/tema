@@ -1107,9 +1107,15 @@ mod tests {
         });
         assert!(crate::input::apply_pointer_interactive_grab(
             &mut shell.state,
-            &mut shell.dispatcher
+            &mut shell.dispatcher,
+            crate::seats::SeatId::SEAT0
         ));
-        crate::input::finish_pointer_interactive_grab(&mut shell.state, &mut shell.dispatcher, 0);
+        crate::input::finish_pointer_interactive_grab(
+            &mut shell.state,
+            &mut shell.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0,
+        );
 
         let after = shell
             .state

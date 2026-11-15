@@ -733,6 +733,7 @@ mod tests {
         assert!(crate::input::apply_interaction_intent(
             &mut setup.state,
             &mut setup.dispatcher,
+            crate::seats::SeatId::SEAT0,
             crate::input::InteractionIntent::StartMove(crate::input::WindowTarget {
                 root_surface: setup.surface,
                 role: crate::input::WindowRoleSnapshot::Unsupported,

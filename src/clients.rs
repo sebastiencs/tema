@@ -2056,6 +2056,7 @@ impl Client {
         &mut self,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
+        seat: crate::seats::SeatId,
         device_id: crate::protocol_generated::WlDataDeviceId,
         source: Resolved<WlDataSourceId>,
         role: DataOfferRole,
@@ -2067,9 +2068,7 @@ impl Client {
             let device = self.ref_object(device_id, state);
             (
                 device.version(),
-                state
-                    .seats
-                    .seat0
+                state.seats[seat]
                     .active_drag()
                     .map(|drag| drag.negotiation.chosen_action)
                     .unwrap_or(0),
@@ -2362,6 +2361,7 @@ impl Client {
                 self.create_data_offer_for_device(
                     state,
                     dispatcher,
+                    seat,
                     data_device.wayland_id(),
                     source,
                     DataOfferRole::Drag,
@@ -3197,23 +3197,25 @@ impl Client {
         let Some(root) = state.root_surface_for_surface(wl_surface) else {
             return;
         };
-        if let Some(crate::input::types::ActiveGrab::Resize {
-            window: grab_window,
-            last_size,
-            ..
-        }) = state.seats.seat0.pointer_interactive_grab
-        {
-            if grab_window == window {
-                dispatcher.dispatch_to(
-                    self.id,
-                    ClientAction::InteractiveResizeConfigure {
-                        xdg_toplevel,
-                        width: last_size.0,
-                        height: last_size.1,
-                        resizing: true,
-                    },
-                );
-                return;
+        for seat in state.seats.ids() {
+            if let Some(crate::input::types::ActiveGrab::Resize {
+                window: grab_window,
+                last_size,
+                ..
+            }) = state.seats[seat].pointer_interactive_grab
+            {
+                if grab_window == window {
+                    dispatcher.dispatch_to(
+                        self.id,
+                        ClientAction::InteractiveResizeConfigure {
+                            xdg_toplevel,
+                            width: last_size.0,
+                            height: last_size.1,
+                            resizing: true,
+                        },
+                    );
+                    return;
+                }
             }
         }
         if state.tiled_window_geometry(window).is_some() {
@@ -4311,6 +4313,7 @@ impl Model for Client {
                         crate::seat::recover_pointer_after_interactive_grab_loss(
                             state,
                             &mut dispatcher,
+                            seat,
                             0,
                         );
                     }
@@ -4318,7 +4321,7 @@ impl Model for Client {
                         .active_drag()
                         .is_some_and(|drag| drag.phase == crate::state::DragPhase::Cancelled)
                     {
-                        crate::seat::cancel_active_drag(state, &mut dispatcher, None);
+                        crate::seat::cancel_active_drag(state, &mut dispatcher, seat, None);
                     }
                     if seat_removal.keyboard_focus_cleared {
                         crate::seat::focus_after_client_disconnect(state, &mut dispatcher, seat);

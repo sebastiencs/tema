@@ -2591,7 +2591,10 @@ pub mod xdg_toplevel {
                     log::debug!("xdg_toplevel.show_window_menu is not integrated yet");
                 }
                 Move { seat, serial } => {
-                    let _seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
+                    let seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
+                    let Some(seat) = crate::seats::seat_of_wl_seat(state, seat) else {
+                        return Ok(());
+                    };
                     let xdg_surface = self.xdg_surface.rref(state);
                     let surface = xdg_surface.wl_surface();
                     let Some(surface_ref) = surface.try_ref(state) else {
@@ -2604,6 +2607,7 @@ pub mod xdg_toplevel {
                     if !crate::input::request_toplevel_move(
                         state,
                         dispatcher,
+                        seat,
                         client.client_id(),
                         surface,
                         serial,
@@ -2638,7 +2642,10 @@ pub mod xdg_toplevel {
                         );
                         return Ok(());
                     }
-                    let _seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
+                    let seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
+                    let Some(seat) = crate::seats::seat_of_wl_seat(state, seat) else {
+                        return Ok(());
+                    };
                     let xdg_surface = self.xdg_surface.rref(state);
                     let surface = xdg_surface.wl_surface();
                     let Some(surface_ref) = surface.try_ref(state) else {
@@ -2655,6 +2662,7 @@ pub mod xdg_toplevel {
 
                     dispatcher.dispatch_post_action(PostXdgToplevel::RequestResize {
                         client_id: client.client_id(),
+                        seat,
                         surface,
                         serial,
                         root_surface,
@@ -2787,6 +2795,7 @@ pub mod xdg_toplevel {
     enum PostXdgToplevel {
         RequestResize {
             client_id: ClientId,
+            seat: crate::seats::SeatId,
             surface: Resolved<WlSurfaceId>,
             serial: u32,
             root_surface: Resolved<WlSurfaceId>,
@@ -2809,6 +2818,7 @@ pub mod xdg_toplevel {
             match *self {
                 PostXdgToplevel::RequestResize {
                     client_id,
+                    seat,
                     surface,
                     serial,
                     root_surface,
@@ -2822,6 +2832,7 @@ pub mod xdg_toplevel {
                     if !crate::input::request_toplevel_resize(
                         state,
                         dispatcher,
+                        seat,
                         client_id,
                         surface,
                         serial,

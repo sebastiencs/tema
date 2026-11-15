@@ -1557,20 +1557,25 @@ fn tiled_resize_snap_windows(state: &State) -> BTreeSet<WindowId> {
     if !SNAP_TILED_RESIZE {
         return BTreeSet::new();
     }
-    let mut windows = state.seats.seat0.tiled_resize_snap_windows.clone();
+    let mut windows = BTreeSet::new();
+    for seat in state.seats.ids() {
+        windows.extend(state.seats[seat].tiled_resize_snap_windows.iter().copied());
+    }
     windows.extend(active_split_resize_windows(state));
     windows
 }
 
 pub(crate) fn active_split_resize_windows(state: &State) -> BTreeSet<WindowId> {
-    let Some((workspace_id, drags)) = state.seats.seat0.active_tiled_resize() else {
-        return BTreeSet::new();
-    };
-    state
-        .workspaces
-        .try_get(workspace_id)
-        .map(|workspace| workspace.layout.split_drags_affected_windows(&drags))
-        .unwrap_or_default()
+    let mut windows = BTreeSet::new();
+    for seat in state.seats.ids() {
+        let Some((workspace_id, drags)) = state.seats[seat].active_tiled_resize() else {
+            continue;
+        };
+        if let Some(workspace) = state.workspaces.try_get(workspace_id) {
+            windows.extend(workspace.layout.split_drags_affected_windows(&drags));
+        }
+    }
+    windows
 }
 
 fn workspace_usable_bounds(state: &State, workspace_id: WorkspaceId) -> Option<RectI> {
@@ -3941,7 +3946,12 @@ mod tests {
         );
 
         let mut dispatcher = Dispatcher::default();
-        crate::input::finish_pointer_interactive_grab(&mut state, &mut dispatcher, 0);
+        crate::input::finish_pointer_interactive_grab(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0,
+        );
         assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         assert!(!state.seats.seat0.tiled_resize_snap_windows.is_empty());
         state.relayout_dirty_workspaces();
@@ -4053,7 +4063,11 @@ mod tests {
         state.note_floating_resize_anchor(window, EDGE_LEFT);
         state.seats.seat0.pointer_pos = (70.0, 90.0);
         let mut dispatcher = Dispatcher::default();
-        assert!(crate::input::apply_pointer_interactive_grab(&mut state, &mut dispatcher));
+        assert!(crate::input::apply_pointer_interactive_grab(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0
+        ));
         assert_eq!(surface.try_ref(&state).unwrap().root_position(), (40, 50));
 
         {

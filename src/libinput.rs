@@ -464,12 +464,17 @@ impl Model for Libinput {
                 dispatcher.dispatch(LibinputAction::CloseSessionFds);
                 crate::input::pointer_lock::release_active_pointer_lock(state, dispatcher);
                 crate::input::pointer_confine::release_active_pointer_confine(state, dispatcher);
-                crate::input::abort_pointer_interactive_grab(state, dispatcher, 0);
-                crate::input::toplevel_drag::end(
-                    state,
-                    dispatcher,
-                    crate::input::ToplevelDragEnd::Cancelled,
-                );
+                for seat in state.seats.ids() {
+                    crate::input::abort_pointer_interactive_grab(state, dispatcher, seat, 0);
+                }
+                for seat in state.seats.ids() {
+                    crate::input::toplevel_drag::end(
+                        state,
+                        dispatcher,
+                        seat,
+                        crate::input::ToplevelDragEnd::Cancelled,
+                    );
+                }
                 crate::input::gesture::abort_owned_swipe(state, dispatcher);
                 state.seats.seat0.clear_device_state();
             }

@@ -1830,7 +1830,7 @@ pub fn handle_pointer_motion(
         time
     );
     if !state.session_lock.input_gated() {
-        crate::input::toplevel_drag::motion(state, dispatcher);
+        crate::input::toplevel_drag::motion(state, dispatcher, seat);
     }
     if !state.session_lock.input_gated() && refresh_drag_focus(state, dispatcher, seat, time, true)
     {
@@ -1843,7 +1843,8 @@ pub fn handle_pointer_motion(
         }
         return;
     }
-    if !state.session_lock.input_gated() && apply_pointer_interactive_grab(state, dispatcher) {
+    if !state.session_lock.input_gated() && apply_pointer_interactive_grab(state, dispatcher, seat)
+    {
         return;
     }
     refresh_pointer_focus_at(state, dispatcher, seat, input_time, true);
@@ -1921,7 +1922,7 @@ pub fn handle_pointer_button_at(
     }
 
     if button_state != 1 && state.seats[seat].take_intercepted_pointer_button(button) {
-        finish_pointer_interactive_grab(state, dispatcher, time);
+        finish_pointer_interactive_grab(state, dispatcher, seat, time);
         return;
     }
 
@@ -1930,14 +1931,14 @@ pub fn handle_pointer_button_at(
             && button_state != 1
             && state.seats[seat].pointer_button_count == 0
         {
-            complete_drag_drop(state, dispatcher);
+            complete_drag_drop(state, dispatcher, seat);
         }
         return;
     }
 
     if interactive_grab_active {
         if button_state != 1 && state.seats[seat].pointer_button_count == 0 {
-            finish_pointer_interactive_grab(state, dispatcher, time);
+            finish_pointer_interactive_grab(state, dispatcher, seat, time);
         }
         return;
     }
@@ -1975,7 +1976,7 @@ pub fn handle_pointer_button_at(
 
     let Some(pointer_focus) = state.seats[seat].pointer_focus else {
         if button_state != 1 {
-            finish_pointer_interactive_grab(state, dispatcher, time);
+            finish_pointer_interactive_grab(state, dispatcher, seat, time);
         }
         return;
     };
@@ -1994,7 +1995,7 @@ pub fn handle_pointer_button_at(
     );
 
     if button_state != 1 {
-        finish_pointer_interactive_grab(state, dispatcher, time);
+        finish_pointer_interactive_grab(state, dispatcher, seat, time);
     }
 }
 
@@ -2056,7 +2057,7 @@ pub fn handle_pointer_motion_absolute_at(
     //     time
     // );
     if !state.session_lock.input_gated() {
-        crate::input::toplevel_drag::motion(state, dispatcher);
+        crate::input::toplevel_drag::motion(state, dispatcher, seat);
     }
     if !state.session_lock.input_gated() && refresh_drag_focus(state, dispatcher, seat, time, true)
     {
@@ -2069,7 +2070,8 @@ pub fn handle_pointer_motion_absolute_at(
         }
         return;
     }
-    if !state.session_lock.input_gated() && apply_pointer_interactive_grab(state, dispatcher) {
+    if !state.session_lock.input_gated() && apply_pointer_interactive_grab(state, dispatcher, seat)
+    {
         return;
     }
     refresh_pointer_focus_at(state, dispatcher, seat, input_time, true);
@@ -2095,14 +2097,14 @@ pub(crate) fn release_seat_input(
     seat: crate::seats::SeatId,
 ) {
     crate::input::gesture::abort_owned_swipe(state, dispatcher);
-    cancel_active_drag(state, dispatcher, None);
+    cancel_active_drag(state, dispatcher, seat, None);
     if let Some((client_id, popups)) = state.seats[seat].dismiss_popup_grab() {
         dispatcher.dispatch_to(client_id, ClientAction::DismissPopupGrab { popups });
     }
     let now = InputTime::now();
     let time = now.msec();
     if state.seats[seat].pointer_interactive_grab.is_some() {
-        abort_pointer_interactive_grab(state, dispatcher, time);
+        abort_pointer_interactive_grab(state, dispatcher, seat, time);
     }
     let keys = state.seats[seat].keyboard.pressed_keys().to_u32s();
     let buttons: Vec<u32> = state.seats[seat].pressed_buttons.keys().copied().collect();
@@ -2132,11 +2134,11 @@ fn quiesce_seat_for_session_pause(
 ) {
     crate::input::gesture::abort_owned_swipe(state, dispatcher);
     // Cancel before replaying buttons. A release would otherwise complete a drop.
-    cancel_active_drag(state, dispatcher, None);
+    cancel_active_drag(state, dispatcher, seat, None);
     let now = InputTime::now();
     let time = now.msec();
     if state.seats[seat].pointer_interactive_grab.is_some() {
-        abort_pointer_interactive_grab(state, dispatcher, time);
+        abort_pointer_interactive_grab(state, dispatcher, seat, time);
     }
     let keys = state.seats[seat].keyboard.pressed_keys().to_u32s();
     let buttons: Vec<u32> = state.seats[seat].pressed_buttons.keys().copied().collect();
@@ -2474,25 +2476,27 @@ pub(crate) fn record_real_input(
     crate::wayland_objects::ext_idle_notification_v1::on_activity(state, dispatcher, now);
 }
 
-pub fn finish_active_drag(state: &mut State, dispatcher: &mut Dispatcher) {
-    crate::input::toplevel_drag::end(state, dispatcher, ToplevelDragEnd::Cancelled);
-    let Some(drag) = state.seats.seat0.clear_active_drag() else {
+pub fn finish_active_drag(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) {
+    crate::input::toplevel_drag::end(state, dispatcher, seat, ToplevelDragEnd::Cancelled);
+    let Some(drag) = state.seats[seat].clear_active_drag() else {
         return;
     };
-    state.seats.seat0.clear_dnd_icon_outputs_hint();
+    state.seats[seat].clear_dnd_icon_outputs_hint();
     if drag.icon_surface.is_some() {
         dispatch_client_action(
             dispatcher,
             drag.source.initiator_client_id(),
             ClientAction::RefreshSurfaceOutputs,
         );
-        request_outputs_for_points(state, [state.seats.seat0.pointer_position()], dispatcher);
+        request_outputs_for_points(state, [state.seats[seat].pointer_position()], dispatcher);
     }
     if let Some(target) = drag.target {
-        dispatcher.dispatch_to(
-            target.client_id(),
-            ClientAction::DataDeviceDragLeave { seat: crate::seats::SeatId::SEAT0 },
-        );
+        dispatcher
+            .dispatch_to(target.client_id(), ClientAction::DataDeviceDragLeave { seat: seat });
     }
     crate::input::pointer_lock::recheck_pointer_capture(state, dispatcher);
 }
@@ -2500,26 +2504,25 @@ pub fn finish_active_drag(state: &mut State, dispatcher: &mut Dispatcher) {
 pub fn cancel_active_drag(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     source: Option<Resolved<WlDataSourceId>>,
 ) {
-    crate::input::toplevel_drag::end(state, dispatcher, ToplevelDragEnd::Cancelled);
-    let Some(drag) = state.seats.seat0.clear_active_drag() else {
+    crate::input::toplevel_drag::end(state, dispatcher, seat, ToplevelDragEnd::Cancelled);
+    let Some(drag) = state.seats[seat].clear_active_drag() else {
         return;
     };
-    state.seats.seat0.clear_dnd_icon_outputs_hint();
+    state.seats[seat].clear_dnd_icon_outputs_hint();
     if drag.icon_surface.is_some() {
         dispatch_client_action(
             dispatcher,
             drag.source.initiator_client_id(),
             ClientAction::RefreshSurfaceOutputs,
         );
-        request_outputs_for_points(state, [state.seats.seat0.pointer_position()], dispatcher);
+        request_outputs_for_points(state, [state.seats[seat].pointer_position()], dispatcher);
     }
     if let Some(target) = drag.target {
-        dispatcher.dispatch_to(
-            target.client_id(),
-            ClientAction::DataDeviceDragLeave { seat: crate::seats::SeatId::SEAT0 },
-        );
+        dispatcher
+            .dispatch_to(target.client_id(), ClientAction::DataDeviceDragLeave { seat: seat });
     }
     let source = source.or(drag.source.resolved());
     if let Some(source) = source {
@@ -2534,20 +2537,30 @@ pub fn cancel_active_drag(
     crate::input::pointer_lock::recheck_pointer_capture(state, dispatcher);
 }
 
-fn apply_pointer_interactive_grab(state: &mut State, dispatcher: &mut Dispatcher) -> bool {
-    crate::input::apply_pointer_interactive_grab(state, dispatcher)
+fn apply_pointer_interactive_grab(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) -> bool {
+    crate::input::apply_pointer_interactive_grab(state, dispatcher, seat)
 }
 
-fn finish_pointer_interactive_grab(state: &mut State, dispatcher: &mut Dispatcher, time: u32) {
-    crate::input::finish_pointer_interactive_grab(state, dispatcher, time);
+fn finish_pointer_interactive_grab(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+    time: u32,
+) {
+    crate::input::finish_pointer_interactive_grab(state, dispatcher, seat, time);
 }
 
 pub(crate) fn abort_pointer_interactive_grab(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     time: u32,
 ) -> bool {
-    crate::input::abort_pointer_interactive_grab(state, dispatcher, time)
+    crate::input::abort_pointer_interactive_grab(state, dispatcher, seat, time)
 }
 
 pub(crate) fn tiled_resize_active_root_surfaces(
@@ -2559,9 +2572,10 @@ pub(crate) fn tiled_resize_active_root_surfaces(
 pub(crate) fn recover_pointer_after_interactive_grab_loss(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     time: u32,
 ) {
-    crate::input::recover_pointer_after_interactive_grab_loss(state, dispatcher, time);
+    crate::input::recover_pointer_after_interactive_grab_loss(state, dispatcher, seat, time);
 }
 
 fn begin_pointer_binding(
@@ -2706,18 +2720,19 @@ fn output_bounds(state: &State) -> Option<crate::region::RectI> {
     state.output_layout_bounds()
 }
 
-pub(crate) fn complete_drag_drop(state: &mut State, dispatcher: &mut Dispatcher) {
-    let Some(drag) = state.seats.seat0.active_drag() else {
+pub(crate) fn complete_drag_drop(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) {
+    let Some(drag) = state.seats[seat].active_drag() else {
         return;
     };
-    if state.seats.seat0.active_drag_can_drop() {
+    if state.seats[seat].active_drag_can_drop() {
         let target = drag.target.expect("validated active drag target");
-        state.seats.seat0.set_active_drag_phase(DragPhase::DropSent);
-        crate::input::toplevel_drag::end(state, dispatcher, ToplevelDragEnd::Dropped);
-        dispatcher.dispatch_to(
-            target.client_id(),
-            ClientAction::DataDeviceDragDrop { seat: crate::seats::SeatId::SEAT0 },
-        );
+        state.seats[seat].set_active_drag_phase(DragPhase::DropSent);
+        crate::input::toplevel_drag::end(state, dispatcher, seat, ToplevelDragEnd::Dropped);
+        dispatcher.dispatch_to(target.client_id(), ClientAction::DataDeviceDragDrop { seat: seat });
         if let Some(source) = drag.source.resolved() {
             dispatcher.dispatch_to(
                 source.client_id(),
@@ -2727,11 +2742,16 @@ pub(crate) fn complete_drag_drop(state: &mut State, dispatcher: &mut Dispatcher)
                 },
             );
         } else {
-            finish_active_drag(state, dispatcher);
+            finish_active_drag(state, dispatcher, seat);
         }
     } else {
-        crate::input::toplevel_drag::end(state, dispatcher, ToplevelDragEnd::ReleasedWithoutTarget);
-        cancel_active_drag(state, dispatcher, None);
+        crate::input::toplevel_drag::end(
+            state,
+            dispatcher,
+            seat,
+            ToplevelDragEnd::ReleasedWithoutTarget,
+        );
+        cancel_active_drag(state, dispatcher, seat, None);
     }
 }
 
@@ -2853,6 +2873,9 @@ pub fn request_popup_grab(
     popup: Resolved<XdgPopupId>,
     popup_surface: Resolved<WlSurfaceId>,
 ) -> bool {
+    if !state.seats.contains(seat) {
+        return false;
+    }
     if state.session_lock.input_gated() {
         return false;
     }
@@ -2900,6 +2923,7 @@ pub fn remove_popup_grab(
 pub fn request_toplevel_move(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     client_id: ClientId,
     surface: Resolved<WlSurfaceId>,
     serial: u32,
@@ -2912,6 +2936,7 @@ pub fn request_toplevel_move(
     crate::input::request_toplevel_move(
         state,
         dispatcher,
+        seat,
         client_id,
         surface,
         serial,
@@ -2926,6 +2951,7 @@ pub fn request_toplevel_move(
 pub fn request_toplevel_resize(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     client_id: ClientId,
     surface: Resolved<WlSurfaceId>,
     serial: u32,
@@ -2940,6 +2966,7 @@ pub fn request_toplevel_resize(
     crate::input::request_toplevel_resize(
         state,
         dispatcher,
+        seat,
         client_id,
         surface,
         serial,
@@ -5287,6 +5314,7 @@ mod xdg_seat_tests {
                         crate::input::abort_pointer_interactive_grab(
                             &mut state,
                             &mut dispatcher,
+                            crate::seats::SeatId::SEAT0,
                             0,
                         );
                     }
@@ -5616,7 +5644,12 @@ mod xdg_seat_tests {
             state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::ResizeSplit { origin_window: None, .. })
         ));
-        crate::input::abort_pointer_interactive_grab(&mut state, &mut dispatcher, 0);
+        crate::input::abort_pointer_interactive_grab(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0,
+        );
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
 
         let floating = map_toplevel_on_active_output(
@@ -6730,7 +6763,12 @@ mod xdg_seat_tests {
         let before = layout_rect(&state, stayed).width;
         press_tiled_window(&mut state, &mut dispatcher, dragged);
         assert!(layout_rect(&state, stayed).width > before);
-        super::abort_pointer_interactive_grab(&mut state, &mut dispatcher, 190);
+        super::abort_pointer_interactive_grab(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            190,
+        );
 
         assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         assert!(state.seats.seat0.tiled_drag_origin.is_none());
@@ -6907,7 +6945,12 @@ mod xdg_seat_tests {
         let now = Instant::now();
         state.advance_visual_animations(now);
         state.advance_visual_animations(now + Duration::from_millis(100));
-        super::abort_pointer_interactive_grab(&mut state, &mut dispatcher, 190);
+        super::abort_pointer_interactive_grab(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            190,
+        );
         state.advance_visual_animations(Instant::now());
 
         assert_eq!(layout_rect(&state, stayed).width, before.width);
@@ -7413,6 +7456,111 @@ mod xdg_seat_tests {
     }
 
     #[test]
+    fn an_interactive_move_on_one_seat_ignores_the_other_seats_pointer() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(7);
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        let wl_surface_object_id = map_toplevel_on_active_output(
+            &mut state,
+            &mut client,
+            &mut client_dispatcher,
+            WlSurfaceId::from(267),
+            XdgSurfaceId::from(277),
+            XdgToplevelId::from(287),
+            910,
+            0,
+            0,
+            100,
+            80,
+        );
+        assert!(state.set_root_surface_floating(root(&state, wl_surface_object_id), true));
+        state.set_root_surface_position(root(&state, wl_surface_object_id), (40, 50));
+        state.mark_root_geometry_dirty(root(&state, wl_surface_object_id));
+        let _ = state.committed_root_geometry(root(&state, wl_surface_object_id));
+        enable_move_window_binding(&mut state);
+        let seat1 = state.seats.insert_test_seat("seat1");
+        state.seats[seat1].keyboard.update_key(125, true);
+        state.seats[seat1].pointer_pos = (50.0, 60.0);
+        state.seats.seat0.pointer_pos = (300.0, 300.0);
+
+        handle_pointer_button(&mut state, &mut dispatcher, seat1, 0x110, 1, 100);
+        assert!(matches!(
+            state.seats[seat1].pointer_interactive_grab,
+            Some(super::PointerInteractiveGrab::Move { .. })
+        ));
+        assert!(state.seats.seat0.pointer_interactive_grab.is_none());
+
+        handle_pointer_motion(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            12.0,
+            -4.0,
+            12.0,
+            -4.0,
+            110,
+            110_000,
+        );
+        {
+            let surface = state
+                .objects
+                .try_ref_object::<WlSurface>(wl_surface_object_id)
+                .unwrap();
+            assert_eq!(surface.root_position(), (40, 50));
+        }
+
+        handle_pointer_motion(
+            &mut state,
+            &mut dispatcher,
+            seat1,
+            12.0,
+            -4.0,
+            12.0,
+            -4.0,
+            111,
+            111_000,
+        );
+        handle_pointer_button(&mut state, &mut dispatcher, seat1, 0x110, 0, 120);
+
+        assert!(state.seats[seat1].pointer_interactive_grab.is_none());
+        let surface = state
+            .objects
+            .try_ref_object::<WlSurface>(wl_surface_object_id)
+            .unwrap();
+        assert_eq!(surface.root_position(), (52, 46));
+    }
+
+    #[test]
+    fn a_drag_on_seat1_does_not_end_on_seat0_release() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(7);
+        let seat1 = state.seats.insert_test_seat("seat1");
+        let client_id = client.client_id();
+        let object_id = insert_surface(&mut state, &mut client, WlSurfaceId::from(170));
+        let origin = root(&state, object_id);
+        state.seats[seat1].set_active_drag(DragState {
+            source: DragSource::None { initiator_client_id: client_id },
+            origin_surface: origin,
+            icon_surface: None,
+            target: None,
+            negotiation: Default::default(),
+            phase: DragPhase::Dragging,
+        });
+        state.seats.seat0.pointer_pos = (300.0, 300.0);
+
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            0,
+            120,
+        );
+
+        assert!(state.seats[seat1].active_drag().is_some());
+    }
+
+    #[test]
     fn floating_move_keeps_its_size_and_follows_the_pointer() {
         let mut state = state_for_tests();
         let (mut client, mut dispatcher) = test_client_and_dispatcher(7);
@@ -7860,7 +8008,12 @@ mod xdg_seat_tests {
         assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         assert!(state.seats.seat0.intercepted_pointer_buttons.is_empty());
 
-        recover_pointer_after_interactive_grab_loss(&mut state, &mut dispatcher, 0);
+        recover_pointer_after_interactive_grab_loss(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0,
+        );
 
         assert!(matches!(
             state.seats.seat0.visible_cursor_source(),
@@ -7908,7 +8061,12 @@ mod xdg_seat_tests {
                 origin_window: Some(crate::window::WindowId::for_tests(1)),
             });
 
-        finish_pointer_interactive_grab(&mut state, &mut dispatcher, 0);
+        finish_pointer_interactive_grab(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0,
+        );
 
         assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         assert!(dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
@@ -9049,7 +9207,7 @@ mod xdg_seat_tests {
             phase: DragPhase::Dragging,
         });
 
-        complete_drag_drop(&mut state, &mut dispatcher);
+        complete_drag_drop(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0);
 
         assert!(state.seats.seat0.active_drag().is_none());
         assert!(dispatcher
@@ -9091,7 +9249,7 @@ mod xdg_seat_tests {
             phase: DragPhase::Dragging,
         });
 
-        complete_drag_drop(&mut state, &mut dispatcher);
+        complete_drag_drop(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0);
 
         assert!(state.seats.seat0.active_drag().is_none());
         assert!(dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
@@ -9131,7 +9289,7 @@ mod xdg_seat_tests {
             phase: DragPhase::Dragging,
         });
 
-        cancel_active_drag(&mut state, &mut dispatcher, None);
+        cancel_active_drag(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, None);
 
         assert!(state.seats.seat0.active_drag().is_none());
         assert!(dispatcher
@@ -9273,7 +9431,7 @@ mod xdg_seat_tests {
         );
         assert!(tree_refresh_queued(&dispatcher, source_client_id, icon));
 
-        cancel_active_drag(&mut state, &mut dispatcher, None);
+        cancel_active_drag(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, None);
         drag_with_icon(&mut state, source_client_id, icon);
         state.seats.seat0.clear_dnd_icon_outputs_hint();
 

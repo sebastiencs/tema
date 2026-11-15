@@ -1960,7 +1960,11 @@ fn a_resize_grab_on_a_floating_x_window_configures_the_new_size() {
         grab_geometry(root, 10, 12),
     );
     state.seats.seat0.pointer_pos = (140.0, 100.0);
-    assert!(crate::input::apply_pointer_interactive_grab(&mut state, &mut dispatcher));
+    assert!(crate::input::apply_pointer_interactive_grab(
+        &mut state,
+        &mut dispatcher,
+        crate::seats::SeatId::SEAT0
+    ));
     let queued = dispatcher
         .test_take_queued_actions::<crate::xwayland::XwaylandAction>()
         .into_iter()
@@ -2003,7 +2007,11 @@ fn a_floating_move_sends_the_new_position() {
         grab_geometry(root, 10, 12),
     );
     state.seats.seat0.pointer_pos = (25.0, -10.0);
-    assert!(crate::input::apply_pointer_interactive_grab(&mut state, &mut dispatcher));
+    assert!(crate::input::apply_pointer_interactive_grab(
+        &mut state,
+        &mut dispatcher,
+        crate::seats::SeatId::SEAT0
+    ));
     let queued = dispatcher
         .test_take_queued_actions::<crate::xwayland::XwaylandAction>()
         .into_iter()

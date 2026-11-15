@@ -2757,7 +2757,12 @@ impl State {
         let Some(window) = self.window_for_root(root) else {
             return;
         };
-        if self.seats.seat0.resize_grab_window() == Some(window) {
+        if self
+            .seats
+            .ids()
+            .into_iter()
+            .any(|seat| self.seats[seat].resize_grab_window() == Some(window))
+        {
             return;
         }
         let configure_outstanding = root
@@ -3566,17 +3571,17 @@ impl State {
         // next layout change animates again.
         let finished_snap = self
             .seats
-            .seat0
-            .tiled_resize_snap_windows
             .iter()
-            .copied()
+            .flat_map(|(_, seat)| seat.tiled_resize_snap_windows.iter().copied())
             .filter(|window| {
                 self.window_root_surface(*window)
                     .is_none_or(|surface| advanced_surfaces.contains(&surface))
             })
             .collect::<Vec<_>>();
         for window in finished_snap {
-            self.seats.seat0.tiled_resize_snap_windows.remove(&window);
+            for seat in self.seats.ids() {
+                self.seats[seat].tiled_resize_snap_windows.remove(&window);
+            }
         }
         VisualAnimationAdvance {
             damaged_rects,

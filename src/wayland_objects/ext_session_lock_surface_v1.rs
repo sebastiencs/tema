@@ -843,6 +843,7 @@ mod tests {
         assert!(!crate::seat::request_toplevel_move(
             &mut fixture.state,
             &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
             other.client_id(),
             other_surface,
             1,

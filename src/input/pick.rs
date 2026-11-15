@@ -1223,6 +1223,7 @@ mod tests {
         crate::input::apply_interaction_intent(
             &mut state,
             &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
             crate::input::InteractionIntent::StartMove(target),
             crate::input::PROTOCOL_INTERACTION_START_OPTIONS,
         );

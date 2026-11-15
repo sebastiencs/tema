@@ -6,6 +6,7 @@ use crate::{
         wl_data_device_manager, wl_display, Constants, NewId, WaylandId, WlDataDeviceId,
         WlDataDeviceManagerId,
     },
+    seats::SeatId,
     state::{GrabbedObject, State},
     wayland_objects::{
         wl_data_device::WlDataDevice, wl_data_source::WlDataSource, wl_display::WlDisplay,
@@ -65,22 +66,24 @@ impl Object for WlDataDeviceManager {
                     .insert_object(state, WlDataSource::new(id, client.client_id(), self.version));
             }
             GetDataDevice { id, seat } => {
-                client.resolve_or_disconnect(seat, state, dispatcher)?;
-                let _ = client.insert_object(
-                    state,
-                    WlDataDevice::new(WlDataDeviceId::from(id), seat, self.version),
-                );
+                let resolved_seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
+                let seat_id = crate::seats::seat_of_wl_seat(state, resolved_seat);
+                let device = WlDataDevice::new(WlDataDeviceId::from(id), seat, self.version)
+                    .on_seat(seat_id.unwrap_or(SeatId::SEAT0));
+                let _ = client.insert_object(state, device);
                 let data_device_id = WlDataDeviceId::from(id);
                 let data_device = client.resolve(data_device_id, state).unwrap();
-                state.seats.seat0.register_data_device(data_device);
-                if state
-                    .seats
-                    .seat0
-                    .keyboard_focus()
-                    .is_some_and(|focus| focus.client_id() == client.client_id())
-                {
-                    dispatcher
-                        .dispatch_to(client.client_id(), ClientAction::RefreshDataDeviceSelection);
+                if let Some(seat_id) = seat_id {
+                    state.seats[seat_id].register_data_device(data_device);
+                    if state.seats[seat_id]
+                        .keyboard_focus()
+                        .is_some_and(|focus| focus.client_id() == client.client_id())
+                    {
+                        dispatcher.dispatch_to(
+                            client.client_id(),
+                            ClientAction::RefreshDataDeviceSelection,
+                        );
+                    }
                 }
             }
             Release => {

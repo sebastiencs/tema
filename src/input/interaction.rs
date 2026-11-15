@@ -36,7 +36,7 @@ pub(crate) fn begin_pointer_binding(
     let Some(intent) = interaction_intent_for_pointer_binding(action, &hit) else {
         return false;
     };
-    apply_interaction_intent(state, dispatcher, intent, POINTER_INTERACTION_START_OPTIONS)
+    apply_interaction_intent(state, dispatcher, seat, intent, POINTER_INTERACTION_START_OPTIONS)
 }
 
 /// Keyboard focus for a pointer press.
@@ -57,6 +57,7 @@ pub(crate) fn apply_pointer_press_keyboard_focus(
             apply_interaction_intent(
                 state,
                 dispatcher,
+                seat,
                 InteractionIntent::FocusSurface(focus),
                 POINTER_INTERACTION_START_OPTIONS,
             );
@@ -82,7 +83,7 @@ pub(crate) fn apply_pointer_press_keyboard_focus(
     } else {
         InteractionIntent::FocusSurface(focus)
     };
-    apply_interaction_intent(state, dispatcher, intent, POINTER_INTERACTION_START_OPTIONS);
+    apply_interaction_intent(state, dispatcher, seat, intent, POINTER_INTERACTION_START_OPTIONS);
 }
 
 /// An unmanaged X root keeps the current focus when that focus already belongs to an X
@@ -126,7 +127,7 @@ pub(crate) fn begin_decoration_pointer_action(
     let Some(intent) = window_interaction_intent_at(state, pointer_pos) else {
         return false;
     };
-    apply_interaction_intent(state, dispatcher, intent, POINTER_INTERACTION_START_OPTIONS)
+    apply_interaction_intent(state, dispatcher, seat, intent, POINTER_INTERACTION_START_OPTIONS)
 }
 
 pub(crate) fn window_hit_at(state: &State, pointer_pos: (f64, f64)) -> Option<WindowHit> {
@@ -155,6 +156,7 @@ pub(crate) fn decoration_hover_cursor_icon_names(
 pub(crate) fn request_toplevel_move(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     client_id: crate::clients::ClientId,
     surface: Resolved<WlSurfaceId>,
     serial: u32,
@@ -164,14 +166,13 @@ pub(crate) fn request_toplevel_move(
     is_maximized: bool,
     is_fullscreen: bool,
 ) -> bool {
+    if !state.seats.contains(seat) {
+        return false;
+    }
     if state.session_lock.input_gated() {
         return false;
     }
-    if !state
-        .seats
-        .seat0
-        .validate_implicit_grab_serial(client_id, surface, serial)
-    {
+    if !state.seats[seat].validate_implicit_grab_serial(client_id, surface, serial) {
         return false;
     }
     let Some(window) = state.window_for_root(root_surface) else {
@@ -199,6 +200,7 @@ pub(crate) fn request_toplevel_move(
     apply_interaction_intent(
         state,
         dispatcher,
+        seat,
         InteractionIntent::StartMove(target),
         PROTOCOL_INTERACTION_START_OPTIONS,
     )
@@ -207,6 +209,7 @@ pub(crate) fn request_toplevel_move(
 pub(crate) fn request_toplevel_resize(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     client_id: crate::clients::ClientId,
     surface: Resolved<WlSurfaceId>,
     serial: u32,
@@ -218,14 +221,13 @@ pub(crate) fn request_toplevel_resize(
     is_fullscreen: bool,
     edges: u32,
 ) -> bool {
+    if !state.seats.contains(seat) {
+        return false;
+    }
     if state.session_lock.input_gated() {
         return false;
     }
-    if !state
-        .seats
-        .seat0
-        .validate_implicit_grab_serial(client_id, surface, serial)
-    {
+    if !state.seats[seat].validate_implicit_grab_serial(client_id, surface, serial) {
         return false;
     }
     let Some(window) = state.window_for_root(root_surface) else {
@@ -253,6 +255,7 @@ pub(crate) fn request_toplevel_resize(
     apply_interaction_intent(
         state,
         dispatcher,
+        seat,
         InteractionIntent::StartResize(target, edges),
         PROTOCOL_INTERACTION_START_OPTIONS,
     )

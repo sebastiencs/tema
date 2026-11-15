@@ -157,13 +157,15 @@ impl PostAction for PostWlSurface {
                 crate::input::focus::refocus_after_focused_window_unmap(state, dispatcher, close);
             }
             PostWlSurface::CancelTiledDrag { root } => {
-                let interactive = matches!(
-                    state.seats.seat0.pointer_interactive_grab,
-                    Some(crate::input::ActiveGrabState::MoveTiled(session))
-                        if session.root_surface == root
-                );
-                if interactive {
-                    crate::input::abort_pointer_interactive_grab(state, dispatcher, 0);
+                for seat in state.seats.ids() {
+                    let interactive = matches!(
+                        state.seats[seat].pointer_interactive_grab,
+                        Some(crate::input::ActiveGrabState::MoveTiled(session))
+                            if session.root_surface == root
+                    );
+                    if interactive {
+                        crate::input::abort_pointer_interactive_grab(state, dispatcher, seat, 0);
+                    }
                 }
             }
             PostWlSurface::DetachToplevelDrag { root } => {
@@ -6589,7 +6591,11 @@ mod tests {
         let _ = dispatcher.test_take_queued_actions::<ClientManagerAction>();
 
         state.seats.seat0.pointer_pos = (110.0, 50.0);
-        assert!(crate::input::apply_pointer_interactive_grab(&mut state, &mut dispatcher));
+        assert!(crate::input::apply_pointer_interactive_grab(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0
+        ));
         let actions = dispatcher.test_take_queued_actions::<ClientManagerAction>();
         let mut stepped = actions.iter().filter_map(|action| match action {
             ClientManagerAction::TiledResizeStep { roots } => Some(roots.clone()),
@@ -6608,7 +6614,11 @@ mod tests {
             .iter()
             .any(|action| matches!(action, ClientManagerAction::WorkspaceStateChanged)));
 
-        assert!(crate::input::apply_pointer_interactive_grab(&mut state, &mut dispatcher));
+        assert!(crate::input::apply_pointer_interactive_grab(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0
+        ));
         assert!(dispatcher
             .test_take_queued_actions::<ClientManagerAction>()
             .is_empty());

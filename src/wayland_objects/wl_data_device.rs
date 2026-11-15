@@ -6,6 +6,7 @@ use crate::{
         WlSurfaceId,
     },
     seat,
+    seats::SeatId,
     state::{GrabbedObject, SelectionSourceState, State},
     wayland_objects::{
         wl_data_offer::WlDataOffer, wl_data_source::SourceUse, wl_display::WlDisplay,
@@ -19,6 +20,8 @@ use crate::clients::{ClientAction, DataSourceClientEvent, EventWriter};
 pub struct WlDataDevice {
     id: WlDataDeviceId,
     seat_id: WlSeatId,
+    /// Seat of the `wl_seat` this device was created from (`get_data_device`).
+    seat: SeatId,
     version: u32,
     selection_offer: Option<Resolved<WlDataOfferId>>,
     drag_offer: Option<Resolved<WlDataOfferId>>,
@@ -29,10 +32,20 @@ impl WlDataDevice {
         Self {
             id,
             seat_id,
+            seat: SeatId::SEAT0,
             version,
             selection_offer: None,
             drag_offer: None,
         }
+    }
+
+    pub(crate) fn on_seat(mut self, seat: SeatId) -> Self {
+        self.seat = seat;
+        self
+    }
+
+    pub(crate) fn seat(&self) -> SeatId {
+        self.seat
     }
 
     pub fn version(&self) -> u32 {
@@ -250,16 +263,17 @@ fn start_drag(
 ) -> RequestResult {
     use crate::state::{DragPhase, DragSource, DragState};
 
+    let seat = data_device.seat();
+    if !state.seats.contains(seat) {
+        return Ok(());
+    }
+
     if state.session_lock.input_gated() {
         return Ok(());
     }
 
     let origin = client.resolve_or_disconnect(origin, state, dispatcher)?;
-    if !state
-        .seats
-        .seat0
-        .validate_data_transfer_serial(origin, serial)
-    {
+    if !state.seats[seat].validate_data_transfer_serial(origin, serial) {
         return Ok(());
     }
 
@@ -294,14 +308,14 @@ fn start_drag(
         }
     };
 
-    if state.seats.seat0.active_drag().is_some() {
-        seat::cancel_active_drag(state, dispatcher, None);
+    if state.seats[seat].active_drag().is_some() {
+        seat::cancel_active_drag(state, dispatcher, seat, None);
     }
 
     crate::input::pointer_lock::release_pointer_capture(state, dispatcher);
     let client_id = client.client_id();
-    state.seats.seat0.clear_dnd_icon_outputs_hint();
-    state.seats.seat0.set_active_drag(DragState {
+    state.seats[seat].clear_dnd_icon_outputs_hint();
+    state.seats[seat].set_active_drag(DragState {
         source: source
             .map(|source| DragSource::DataSource { source })
             .unwrap_or(DragSource::None { initiator_client_id: client_id }),
@@ -312,13 +326,13 @@ fn start_drag(
         phase: DragPhase::Dragging,
     });
     if let Some(source) = source {
-        crate::input::toplevel_drag::begin(state, dispatcher, source, origin);
+        crate::input::toplevel_drag::begin(state, dispatcher, seat, source, origin);
     }
     if icon.is_some() {
         dispatcher.dispatch_to(client_id, ClientAction::RefreshSurfaceOutputs);
         crate::drm::request_active_output(state, dispatcher);
     }
-    seat::refresh_active_drag_focus(state, dispatcher, crate::seats::SeatId::SEAT0, 0);
+    seat::refresh_active_drag_focus(state, dispatcher, seat, 0);
 
     Ok(())
 }

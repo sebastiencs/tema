@@ -1035,6 +1035,7 @@ mod tests {
         assert!(crate::input::apply_interaction_intent(
             &mut setup.state,
             &mut setup.dispatcher,
+            crate::seats::SeatId::SEAT0,
             crate::input::InteractionIntent::StartMove(move_target(setup.surface)),
             crate::input::PROTOCOL_INTERACTION_START_OPTIONS,
         ));
@@ -1053,7 +1054,12 @@ mod tests {
             40,
         );
         assert_eq!(setup.state.seats.seat0.pointer_pos.0, 18.0);
-        crate::input::finish_pointer_interactive_grab(&mut setup.state, &mut setup.dispatcher, 50);
+        crate::input::finish_pointer_interactive_grab(
+            &mut setup.state,
+            &mut setup.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            50,
+        );
         handle_pointer_motion(
             &mut setup.state,
             &mut setup.dispatcher,
