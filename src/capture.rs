@@ -4128,6 +4128,370 @@ mod tests {
         assert_eq!(test_sent_opcodes(&dispatcher, 9), vec![0, 0, 6]);
     }
 
+    fn sent_args(dispatcher: &Dispatcher, object: u32, opcode: u32) -> Vec<Vec<u32>> {
+        use crate::io_uring::model::IoUringAction;
+        let mut found = Vec::new();
+        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
+            let IoUringAction::Sendmsg { buffer, .. } = action else {
+                return;
+            };
+            if buffer.len() < 8 {
+                return;
+            }
+            let header = u32::from_ne_bytes(buffer[4..8].try_into().unwrap());
+            if u32::from_ne_bytes(buffer[0..4].try_into().unwrap()) != object
+                || header & 0xffff != opcode
+            {
+                return;
+            }
+            let end = ((header >> 16) as usize).min(buffer.len());
+            found.push(
+                buffer[8..end]
+                    .chunks_exact(4)
+                    .map(|word| u32::from_ne_bytes(word.try_into().unwrap()))
+                    .collect(),
+            );
+        });
+        found
+    }
+
+    /// Manager 8 at version 3 and frame 9 over the whole 640x480 output (`capture_output`).
+    fn screencopy_full_output_frame(
+        client: &mut crate::clients::Client,
+        state: &mut State,
+        dispatcher: &mut Dispatcher,
+        overlay_cursor: i32,
+    ) {
+        client.insert_object(
+            state,
+            ZwlrScreencopyManagerV1::new(ZwlrScreencopyManagerV1Id::from(8), 3),
+        );
+        let mut event = test_request(8, 0, 3);
+        event.id(ZwlrScreencopyFrameV1Id::from(9));
+        event.int(overlay_cursor);
+        event.id(WlOutputId::from(OUTPUT_OBJECT));
+        test_dispatch(client, state, dispatcher, ZwlrScreencopyManagerV1Id::from(8), event);
+    }
+
+    /// Frame 9 `copy` (opcode 0) or `copy_with_damage` (opcode 2) of wl_buffer `buffer`.
+    fn screencopy_copy_request(
+        client: &mut crate::clients::Client,
+        state: &mut State,
+        dispatcher: &mut Dispatcher,
+        opcode: u16,
+        buffer: u32,
+    ) {
+        test_dispatch(
+            client,
+            state,
+            dispatcher,
+            ZwlrScreencopyFrameV1Id::from(9),
+            with_id(test_request(9, opcode, 1), WlBufferId::from(buffer)),
+        );
+    }
+
+    /// Whether a dma-buf copy of the given size and format closes the client.
+    fn screencopy_dmabuf_copy_closes(
+        device: bool,
+        width: i32,
+        height: i32,
+        format: &'static crate::drm::Format,
+    ) -> bool {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        insert_output(&mut client, &mut state);
+        if device {
+            screencopy_device(&mut state, xrgb_constraints(&[0]));
+        }
+        screencopy_full_output_frame(&mut client, &mut state, &mut dispatcher, 0);
+        insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            width,
+            height,
+            format,
+            crate::drm::Modifier::LINEAR,
+        );
+        screencopy_copy_request(&mut client, &mut state, &mut dispatcher, 0, 40);
+        test_closed(&dispatcher, &client)
+    }
+
+    #[test]
+    fn screencopy_copies_into_a_dmabuf_with_the_cursor_overlay() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        screencopy_device(&mut state, xrgb_constraints(&[0]));
+        screencopy_full_output_frame(&mut client, &mut state, &mut dispatcher, 1);
+        insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        screencopy_copy_request(&mut client, &mut state, &mut dispatcher, 0, 40);
+        assert!(!test_closed(&dispatcher, &client));
+        assert!(output_copy_specs(&state.capture, &state.objects, output_id).is_empty());
+        let jobs = output_dmabuf_jobs(&state.capture, &state.objects, output_id);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].cursor, CaptureCursor::Painted);
+        assert_eq!(jobs[0].rect, CapturePixelRect { x: 0, y: 0, width: 640, height: 480 });
+        apply_dmabuf_output_copies(
+            &mut state.capture,
+            output_id,
+            640,
+            480,
+            crate::state::FractionalScale::ONE,
+            0,
+            &[],
+            vec![DmabufCopyResult { job_id: jobs[0].job_id, result: Ok(None) }],
+            CaptureTimestamp { sec: 5, nsec: 7 },
+        );
+        publish_screencopy(&mut state, &mut dispatcher);
+        test_deliver(&mut client, &mut state, &mut dispatcher);
+        assert!(test_sent_arg(&dispatcher, 9, 1, 0));
+        assert!(test_sent(&dispatcher, 9, 2));
+        assert!(!test_sent(&dispatcher, 9, 4));
+    }
+
+    #[test]
+    fn screencopy_dmabuf_ready_waits_for_the_copy_fence() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        screencopy_device(&mut state, xrgb_constraints(&[0]));
+        screencopy_full_output_frame(&mut client, &mut state, &mut dispatcher, 0);
+        insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        screencopy_copy_request(&mut client, &mut state, &mut dispatcher, 0, 40);
+        let jobs = output_dmabuf_jobs(&state.capture, &state.objects, output_id);
+        let (read, _write) = pipe_pair();
+        apply_dmabuf_output_copies(
+            &mut state.capture,
+            output_id,
+            640,
+            480,
+            crate::state::FractionalScale::ONE,
+            0,
+            &[],
+            vec![DmabufCopyResult { job_id: jobs[0].job_id, result: Ok(Some(read)) }],
+            CaptureTimestamp { sec: 5, nsec: 7 },
+        );
+        publish_screencopy(&mut state, &mut dispatcher);
+        test_deliver(&mut client, &mut state, &mut dispatcher);
+        assert!(!test_sent(&dispatcher, 9, 2));
+        finish_dmabuf_capture(&mut state, &mut dispatcher, jobs[0].job_id, true);
+        test_deliver(&mut client, &mut state, &mut dispatcher);
+        assert!(test_sent(&dispatcher, 9, 2));
+    }
+
+    #[test]
+    fn screencopy_copy_with_damage_on_a_dmabuf_reports_full_damage_first() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        screencopy_device(&mut state, xrgb_constraints(&[0]));
+        screencopy_full_output_frame(&mut client, &mut state, &mut dispatcher, 0);
+        insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        screencopy_copy_request(&mut client, &mut state, &mut dispatcher, 2, 40);
+        let jobs = output_dmabuf_jobs(&state.capture, &state.objects, output_id);
+        apply_dmabuf_output_copies(
+            &mut state.capture,
+            output_id,
+            640,
+            480,
+            crate::state::FractionalScale::ONE,
+            0,
+            &[CapturePixelRect { x: 0, y: 0, width: 640, height: 480 }],
+            vec![DmabufCopyResult { job_id: jobs[0].job_id, result: Ok(None) }],
+            CaptureTimestamp { sec: 5, nsec: 7 },
+        );
+        publish_screencopy(&mut state, &mut dispatcher);
+        test_deliver(&mut client, &mut state, &mut dispatcher);
+        assert_eq!(sent_args(&dispatcher, 9, 4), vec![vec![0, 0, 640, 480]]);
+        assert!(test_sent(&dispatcher, 9, 2));
+    }
+
+    #[test]
+    fn screencopy_accepts_any_capture_format_and_modifier() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        screencopy_device(
+            &mut state,
+            crate::capture_dmabuf::test_constraints(&[
+                (drm::buffer::DrmFourcc::Argb8888, &[0]),
+                (drm::buffer::DrmFourcc::Xrgb8888, &[0]),
+            ]),
+        );
+        screencopy_full_output_frame(&mut client, &mut state, &mut dispatcher, 0);
+        insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::ARGB8888,
+            crate::drm::Modifier(0x0100_0000_0000_0001),
+        );
+        screencopy_copy_request(&mut client, &mut state, &mut dispatcher, 0, 40);
+        assert!(!test_closed(&dispatcher, &client));
+        let jobs = output_dmabuf_jobs(&state.capture, &state.objects, output_id);
+        assert_eq!(jobs.len(), 1);
+        apply_dmabuf_output_copies(
+            &mut state.capture,
+            output_id,
+            640,
+            480,
+            crate::state::FractionalScale::ONE,
+            0,
+            &[],
+            vec![DmabufCopyResult {
+                job_id: jobs[0].job_id,
+                result: Err(crate::render::RendererError::ImportFailed),
+            }],
+            CaptureTimestamp { sec: 5, nsec: 7 },
+        );
+        publish_screencopy(&mut state, &mut dispatcher);
+        test_deliver(&mut client, &mut state, &mut dispatcher);
+        assert!(test_sent(&dispatcher, 9, 3));
+        assert!(!test_closed(&dispatcher, &client));
+    }
+
+    #[test]
+    fn screencopy_accepts_a_dmabuf_without_a_modifier() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        screencopy_device(&mut state, xrgb_constraints(&[0]));
+        screencopy_full_output_frame(&mut client, &mut state, &mut dispatcher, 0);
+        insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::INVALID,
+        );
+        screencopy_copy_request(&mut client, &mut state, &mut dispatcher, 0, 40);
+        assert!(!test_closed(&dispatcher, &client));
+        assert_eq!(output_dmabuf_jobs(&state.capture, &state.objects, output_id).len(), 1);
+    }
+
+    #[test]
+    fn screencopy_fails_a_rejected_dmabuf_without_disconnecting() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        screencopy_device(&mut state, xrgb_constraints(&[0]));
+        screencopy_full_output_frame(&mut client, &mut state, &mut dispatcher, 0);
+        let fd = std::os::fd::OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let dmabuf = crate::dmabuf::DmaBuf {
+            id: crate::dmabuf::DmaBufId::next(),
+            width: 640,
+            height: 480,
+            format: crate::drm::XRGB8888,
+            modifier: crate::drm::Modifier::LINEAR,
+            planes: Box::new([crate::dmabuf::DmaBufPlane { offset: 0, stride: 640 * 4, fd }]),
+            sampling_device: None,
+        };
+        client.insert_object(
+            &mut state,
+            WlBuffer::new_dmabuf(crate::wayland_objects::wl_buffer::NewDmabufWlBufferParams {
+                id: WlBufferId::from(40),
+                dmabuf,
+                y_inverted: false,
+                import_rejected: true,
+            })
+            .unwrap(),
+        );
+        screencopy_copy_request(&mut client, &mut state, &mut dispatcher, 0, 40);
+        assert!(test_sent(&dispatcher, 9, 3));
+        assert!(!test_closed(&dispatcher, &client));
+        assert!(output_dmabuf_jobs(&state.capture, &state.objects, output_id).is_empty());
+    }
+
+    #[test]
+    fn screencopy_rejects_a_dmabuf_of_the_wrong_size_or_format() {
+        // Wrong size, format outside the constraints, and no linux-dmabuf at all.
+        assert!(screencopy_dmabuf_copy_closes(true, 320, 240, crate::drm::XRGB8888));
+        assert!(screencopy_dmabuf_copy_closes(true, 640, 480, crate::drm::ARGB2101010));
+        assert!(screencopy_dmabuf_copy_closes(false, 640, 480, crate::drm::XRGB8888));
+    }
+
+    #[test]
+    fn screencopy_rejects_a_dmabuf_for_an_output_on_another_gpu() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        insert_output(&mut client, &mut state);
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        state.dmabuf_main_device_override = Some(0x1234);
+        screencopy_full_output_frame(&mut client, &mut state, &mut dispatcher, 0);
+        insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        screencopy_copy_request(&mut client, &mut state, &mut dispatcher, 0, 40);
+        assert!(test_closed(&dispatcher, &client));
+    }
+
+    #[test]
+    fn a_region_screencopy_into_a_dmabuf_uses_the_region_size() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        screencopy_device(&mut state, xrgb_constraints(&[0]));
+        client.insert_object(
+            &mut state,
+            ZwlrScreencopyManagerV1::new(ZwlrScreencopyManagerV1Id::from(8), 3),
+        );
+        let mut event = test_request(8, 1, 7);
+        event.id(ZwlrScreencopyFrameV1Id::from(9));
+        event.int(0);
+        event.id(WlOutputId::from(OUTPUT_OBJECT));
+        event.int(0);
+        event.int(0);
+        event.int(2);
+        event.int(2);
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ZwlrScreencopyManagerV1Id::from(8),
+            event,
+        );
+        insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            2,
+            2,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        screencopy_copy_request(&mut client, &mut state, &mut dispatcher, 0, 40);
+        assert!(!test_closed(&dispatcher, &client));
+        let jobs = output_dmabuf_jobs(&state.capture, &state.objects, output_id);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].rect, CapturePixelRect { x: 0, y: 0, width: 2, height: 2 });
+    }
+
     #[test]
     fn screencopy_advertises_shm_and_completes_in_protocol_order() {
         let (mut client, mut dispatcher, mut state) = client_state();

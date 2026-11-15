@@ -202,16 +202,35 @@ impl ZwlrScreencopyFrameV1 {
             );
             return;
         };
-        let stride_matches = {
-            match buffer_ref
-                .content()
-                .begin_capture_write(rect.width, rect.height)
-            {
+        let content = buffer_ref.content().clone();
+        if content.dmabuf().is_some() && content.import_rejected() {
+            self.used = true;
+            self.fail(dispatcher);
+            return;
+        }
+        let buffer_matches = if content.dmabuf().is_some() {
+            crate::capture_dmabuf::screencopy_dmabuf_format(state, self.output_id).is_some()
+                && crate::capture_dmabuf::dmabuf_constraints(
+                    state,
+                    capture::CaptureTarget::Output(self.output_id),
+                )
+                .is_some_and(|constraints| {
+                    crate::capture_dmabuf::validate_capture_dmabuf(
+                        &content,
+                        rect.width,
+                        rect.height,
+                        &constraints,
+                        false,
+                    )
+                    .is_ok()
+                })
+        } else {
+            match content.begin_capture_write(rect.width, rect.height) {
                 Ok(write) => write.stride_bytes() == rect.width as usize * 4,
                 Err(_) => false,
             }
         };
-        if !stride_matches {
+        if !buffer_matches {
             client.protocol_violation_disconnect(
                 dispatcher,
                 self.id.into(),
@@ -235,6 +254,11 @@ impl ZwlrScreencopyFrameV1 {
                 self.used = true;
                 self.buffer = Some(buffer);
                 state.capture.bind_screencopy_job(self.id, job);
+            }
+            // Defensive: `copy` checked the constraints above, in this same request.
+            Err(CaptureQueueError::Dmabuf(crate::capture_dmabuf::CaptureDmabufError::NoDevice)) => {
+                self.used = true;
+                self.fail(dispatcher);
             }
             Err(
                 CaptureQueueError::Buffer(_)
