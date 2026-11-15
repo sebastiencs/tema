@@ -201,7 +201,7 @@ pub fn resolve_committed_root_geometry_with_overrides(
             state,
             surface_object_id,
             surface,
-            crate::tiling::layout_allocation_for_surface(state, surface_object_id),
+            crate::tiling::layout_allocation_for_surface(state, surface_object_id, surface),
             overrides,
         )
     })

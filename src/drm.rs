@@ -9935,10 +9935,7 @@ pub(crate) fn begin_managed_toplevel_close_id(
     >,
     dispatcher: &mut Dispatcher,
 ) {
-    let Some(surface) = state
-        .objects
-        .try_grab_object::<WlSurface>(surface_id.object_id())
-    else {
+    let Some(surface) = surface_id.try_ref(state) else {
         return;
     };
     let Some(peek) = ClosingRootPeek::from_surface(&surface) else {
@@ -9949,7 +9946,6 @@ pub(crate) fn begin_managed_toplevel_close_id(
     }
     state.refresh_root_geometry_for_closing(surface_id, &surface, decoration_mode);
     let peek = ClosingRootPeek::from_surface(&surface);
-    drop(surface);
     let Some(peek) = peek else {
         return;
     };

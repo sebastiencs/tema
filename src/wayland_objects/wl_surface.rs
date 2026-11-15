@@ -6986,6 +6986,29 @@ mod tests {
     }
 
     #[test]
+    fn client_disconnect_captures_a_fullscreen_toplevel_with_stale_geometry() {
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(5usize));
+        let _output_id =
+            state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        let surface_object_id =
+            map_closing_candidate(&mut state, &mut client, &mut dispatcher, 232);
+        let root_surface = root(&state, surface_object_id);
+        let window = state.window_for_root(root_surface).expect("window");
+        assert!(state.set_window_fullscreen(window, true));
+        // The close capture refreshes stale geometry, and a fullscreen window's
+        // allocation reads the layer-shell usable bounds while the surface is grabbed.
+        state.mark_root_geometry_dirty(root_surface);
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
+            surface.on_client_disconnect(&mut client, &mut state, &mut client_dispatcher);
+        }
+        assert_eq!(state.closing_snapshots.len(), 1);
+    }
+
+    #[test]
     fn client_disconnect_captures_the_keyboard_focused_toplevel() {
         let mut state = state_for_tests();
         let backend = BackendOutputRef::new(DrmId::from(5usize));

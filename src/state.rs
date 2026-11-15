@@ -2991,7 +2991,7 @@ impl State {
         surface_ref: &WlSurface,
         overrides: root_geometry::GeometryBuildOverrides,
     ) -> Option<CommittedRootGeometry> {
-        let layout_allocation = tiling::layout_allocation_for_surface(self, surface);
+        let layout_allocation = tiling::layout_allocation_for_surface(self, surface, surface_ref);
         root_geometry::build_committed_root_geometry(
             self,
             surface,

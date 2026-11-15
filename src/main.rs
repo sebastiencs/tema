@@ -246,6 +246,9 @@ fn make_timer(duration: Duration) -> TimerFd {
 }
 
 fn main() -> std::process::ExitCode {
+    if std::env::var_os("RUST_BACKTRACE").is_none() {
+        std::env::set_var("RUST_BACKTRACE", "1");
+    }
     let reaper = process::become_reaped();
     match process::count_threads() {
         Ok(1) => {}

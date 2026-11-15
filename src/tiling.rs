@@ -10,7 +10,7 @@ use crate::{
     visual_animation::WindowGeometryMotion,
     wayland_objects::{
         wl_surface::{Role, WlSurface},
-        zwlr_layer_surface_v1::output_usable_bounds,
+        zwlr_layer_surface_v1::{output_usable_bounds_with_snapshot, LayerLayoutObjectSnapshot},
     },
     window::{ToplevelDecorationMode, WindowId},
 };
@@ -1223,7 +1223,7 @@ pub fn initial_root_geometry_for_surface(
             .is_some_and(|managed| managed.fullscreen && candidate_set.contains(object_id))
             .then_some(*object_id)
     });
-    let fullscreen_bounds = workspace_usable_bounds(state, workspace_id).map(|bounds| {
+    let fullscreen_bounds = workspace_usable_bounds(state, workspace_id, None).map(|bounds| {
         let (width, height) = configure_bounds.unwrap_or((bounds.width, bounds.height));
         RectI { x: bounds.x, y: bounds.y, width, height }
     })?;
@@ -1295,19 +1295,23 @@ pub fn initial_root_geometry_for_surface(
     ))
 }
 
+/// `surface` is `surface_object_id`'s object. The caller may hold it grabbed,
+/// so the layer layout reads it from here rather than from the object map.
 pub fn layout_allocation_for_surface(
     state: &State,
     surface_object_id: Resolved<WlSurfaceId>,
+    surface: &WlSurface,
 ) -> Option<LayoutAllocation> {
     let window = state.window_for_root(surface_object_id)?;
     let workspace_id = state.root_surface_workspace(surface_object_id)?;
     let workspace = state.workspaces.try_get(workspace_id)?;
+    let snapshot = LayerLayoutObjectSnapshot::for_surface(surface_object_id).with_surface(surface);
     if let Some(frame_rect) = workspace
         .layout
         .fullscreen
         .as_ref()
         .is_some_and(|fullscreen| fullscreen.window == window)
-        .then(|| workspace_usable_bounds(state, workspace_id))
+        .then(|| workspace_usable_bounds(state, workspace_id, Some(snapshot)))
         .flatten()
     {
         return Some(LayoutAllocation {
@@ -1447,7 +1451,7 @@ pub fn relayout_dirty_workspaces_with_motion(
                 (managed.workspace_id == workspace_id).then_some(surface)
             })
             .collect::<Vec<_>>();
-        let Some(fullscreen_bounds) = workspace_usable_bounds(state, workspace_id) else {
+        let Some(fullscreen_bounds) = workspace_usable_bounds(state, workspace_id, None) else {
             continue;
         };
         let tiling_bounds = workspace_tiling_bounds(state, workspace_id, fullscreen_bounds);
@@ -1578,9 +1582,14 @@ pub(crate) fn active_split_resize_windows(state: &State) -> BTreeSet<WindowId> {
     windows
 }
 
-fn workspace_usable_bounds(state: &State, workspace_id: WorkspaceId) -> Option<RectI> {
+fn workspace_usable_bounds(
+    state: &State,
+    workspace_id: WorkspaceId,
+    snapshot: Option<LayerLayoutObjectSnapshot<'_>>,
+) -> Option<RectI> {
     let output_id = state.workspace_output_id(workspace_id)?;
-    output_usable_bounds(state, output_id).or_else(|| state.output_bounds(output_id))
+    output_usable_bounds_with_snapshot(state, output_id, snapshot)
+        .or_else(|| state.output_bounds(output_id))
 }
 
 fn workspace_gap_policy(state: &State, _workspace_id: WorkspaceId) -> GapPolicy {

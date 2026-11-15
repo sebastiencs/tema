@@ -229,6 +229,9 @@ struct ComputedLayerLayout {
 #[derive(Clone, Copy, Debug)]
 pub struct LayerLayoutObjectSnapshot<'a> {
     pub root_surface: Resolved<WlSurfaceId>,
+    /// `root_surface`'s object, for a caller that holds it grabbed: the layout
+    /// reads this instead of looking the root up in the object map.
+    pub surface: Option<&'a WlSurface>,
     pub resolved_layer_surface: Option<Resolved<ZwlrLayerSurfaceV1Id>>,
     pub layer_surface: Option<&'a ZwlrLayerSurfaceV1>,
 }
@@ -237,6 +240,7 @@ impl LayerLayoutObjectSnapshot<'static> {
     pub fn for_surface(root_surface: Resolved<WlSurfaceId>) -> Self {
         Self {
             root_surface,
+            surface: None,
             resolved_layer_surface: None,
             layer_surface: None,
         }
@@ -244,13 +248,29 @@ impl LayerLayoutObjectSnapshot<'static> {
 }
 
 impl<'a> LayerLayoutObjectSnapshot<'a> {
+    pub fn with_surface<'b>(self, surface: &'b WlSurface) -> LayerLayoutObjectSnapshot<'b>
+    where
+        'a: 'b,
+    {
+        LayerLayoutObjectSnapshot {
+            root_surface: self.root_surface,
+            surface: Some(surface),
+            resolved_layer_surface: self.resolved_layer_surface,
+            layer_surface: self.layer_surface,
+        }
+    }
+
     pub fn with_layer_surface<'b>(
         self,
         resolved_layer_surface: Resolved<ZwlrLayerSurfaceV1Id>,
         layer_surface: &'b ZwlrLayerSurfaceV1,
-    ) -> LayerLayoutObjectSnapshot<'b> {
+    ) -> LayerLayoutObjectSnapshot<'b>
+    where
+        'a: 'b,
+    {
         LayerLayoutObjectSnapshot {
             root_surface: self.root_surface,
+            surface: self.surface,
             resolved_layer_surface: Some(resolved_layer_surface),
             layer_surface: Some(layer_surface),
         }
@@ -1095,9 +1115,13 @@ fn compute_output_layout(
 
 fn lookup_snapshot_surface<'a>(
     state: &'a State,
+    snapshot: Option<LayerLayoutObjectSnapshot<'a>>,
     root_surface: Resolved<WlSurfaceId>,
 ) -> Option<&'a WlSurface> {
-    root_surface.try_ref(state)
+    snapshot
+        .filter(|snapshot| snapshot.root_surface == root_surface)
+        .and_then(|snapshot| snapshot.surface)
+        .or_else(|| root_surface.try_ref(state))
 }
 
 fn snapshot_layer_surface<'a>(
@@ -1128,7 +1152,7 @@ fn compute_layer_layout(
     let mut snapshots_by_output = BTreeMap::<OutputId, Vec<LayerSnapshot>>::new();
 
     for root_surface in live_root_ids.iter().copied() {
-        let Some(surface) = lookup_snapshot_surface(state, root_surface) else {
+        let Some(surface) = lookup_snapshot_surface(state, snapshot, root_surface) else {
             continue;
         };
         let Some(layer_surface_id) = surface.layer_surface() else {
@@ -1230,7 +1254,7 @@ pub fn layer_surface_keyboard_focus_with_snapshot(
     root_surface: Resolved<WlSurfaceId>,
     snapshot: Option<LayerLayoutObjectSnapshot<'_>>,
 ) -> Option<LayerKeyboardFocus> {
-    let surface = lookup_snapshot_surface(state, root_surface)?;
+    let surface = lookup_snapshot_surface(state, snapshot, root_surface)?;
     let Some(layer_surface_id) = surface.layer_surface() else {
         return popup_parent_layer_surface_keyboard_focus(state, surface);
     };
