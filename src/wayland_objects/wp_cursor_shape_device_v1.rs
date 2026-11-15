@@ -63,10 +63,10 @@ impl Object for WpCursorShapeDeviceV1 {
                 if pointer.try_ref(state).is_none() {
                     return Ok(());
                 }
-                if !state
-                    .seat
-                    .pointer_cursor_request_allowed(client.client_id(), serial)
-                {
+                let Some(seat) = crate::seats::seat_of_wl_pointer(state, pointer) else {
+                    return Ok(());
+                };
+                if !state.seats[seat].pointer_cursor_request_allowed(client.client_id(), serial) {
                     return Ok(());
                 }
                 let Some(icon_names) = cursor_icon_names(shape, self.version) else {
@@ -78,12 +78,12 @@ impl Object for WpCursorShapeDeviceV1 {
                     );
                     return Ok(());
                 };
-                if state.seat.set_named_cursor(client.client_id(), icon_names) {
+                if state.seats[seat].set_named_cursor(client.client_id(), icon_names) {
                     dispatcher.dispatch_to(
                         client.client_id(),
                         crate::clients::ClientAction::RefreshSurfaceOutputs,
                     );
-                    let pointer_pos = state.seat.pointer_position();
+                    let pointer_pos = state.seats[seat].pointer_position();
                     crate::drm::request_outputs_for_points(state, [pointer_pos], dispatcher);
                 }
             }
@@ -172,5 +172,48 @@ mod tests {
     fn version_two_accepts_v2_only_shapes() {
         assert!(cursor_icon_names(Shape::DndAsk as u32, 2).is_some());
         assert!(cursor_icon_names(Shape::AllResize as u32, 2).is_some());
+    }
+
+    #[test]
+    fn set_shape_on_a_removed_seat_is_ignored() {
+        use std::collections::VecDeque;
+
+        use {
+            super::WpCursorShapeDeviceV1,
+            crate::{
+                clients::{Arguments, Client, ClientId, RawRequest},
+                object::Object,
+                protocol_generated::{WlPointerId, WpCursorShapeDeviceV1Id},
+                runner::Dispatcher,
+                seats::SeatId,
+                test_support::state_for_tests,
+                wayland_objects::wl_pointer::WlPointer,
+            },
+        };
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let (pointer, _) = client.insert_object(
+            &mut state,
+            WlPointer::new(WlPointerId::from(5), 9).on_seat(SeatId::TOMBSTONE),
+        );
+        let (device, _) = client.insert_object(
+            &mut state,
+            WpCursorShapeDeviceV1::new_pointer(WpCursorShapeDeviceV1Id::from(6), pointer, 2),
+        );
+        let mut dispatcher = Dispatcher::default();
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        client_dispatcher.set_requester_object_id_for_tests(6.into());
+        let request = RawRequest {
+            object_id: 6,
+            request_id: 1,
+            arguments: Arguments::from_words(VecDeque::from([1, 1])),
+            fds: None,
+        };
+        state
+            .objects
+            .grab(device.object_id())
+            .on(&mut client, &mut state, request, &mut client_dispatcher)
+            .unwrap();
+        assert!(state.seats.tombstone_is_pristine());
     }
 }

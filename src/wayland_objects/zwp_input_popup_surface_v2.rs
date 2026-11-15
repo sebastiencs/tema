@@ -50,7 +50,8 @@ impl ZwpInputPopupSurfaceV2 {
         let Some(popup) = client.resolve(self.id, state) else {
             return;
         };
-        let record = state.seat.ime.take_popup(popup);
+        let record = crate::seats::seat_with_input_popup(state, popup)
+            .and_then(|seat| state.seats[seat].ime.take_popup(popup));
         if let Some(mut surface) = self.surface.try_ref_mut(state) {
             surface.clear_input_popup_role();
         }
@@ -187,7 +188,7 @@ mod tests {
         let mut state = state_for_tests();
         output(&mut state, output_size.0, output_size.1);
         let focus = map_surface(&mut state, 5, focus_at.0, focus_at.1, 80, 40);
-        state.seat.keyboard_focus = Some(SurfaceFocus::new(focus));
+        state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(focus));
         if cursor.is_some() {
             let (_, object_id) =
                 state.insert_object(ZwpTextInputV3::new(ZwpTextInputV3Id::from(9), 1));
@@ -198,7 +199,7 @@ mod tests {
                 text_input.set_entered(Some(focus));
                 text_input.set_cursor_rect_for_tests(cursor);
             }
-            state.seat.ime.note_commit(
+            state.seats.seat0.ime.note_commit(
                 text_input,
                 ime::TextInputCommitKind::Enable,
                 Some(focus),
@@ -226,6 +227,7 @@ mod tests {
         let popup =
             Resolved::new(ClientId::from_raw(1), ZwpInputPopupSurfaceV2Id::from(8), object_id);
         popup_surface.ref_mut(&mut state).assign_input_popup(popup);
+        state.seats.seat0.ime.add_popup(popup, popup_surface);
         Placement { state, focus, popup }
     }
 
@@ -234,7 +236,8 @@ mod tests {
         let cursor = RectI::new(10, 20, 8, 16).unwrap();
         let fixture = placement_fixture((100, 100), (40, 30), (1920, 1080), Some(cursor));
         let (global, cursor_in_popup) =
-            ime::popup_placement(&fixture.state, fixture.popup).expect("placement");
+            ime::popup_placement(&fixture.state, crate::seats::SeatId::SEAT0, fixture.popup)
+                .expect("placement");
         assert_eq!(global, RectI { x: 110, y: 136, width: 40, height: 30 });
         assert_eq!(cursor_in_popup, RectI { x: 0, y: -16, width: 8, height: 16 });
     }
@@ -244,7 +247,8 @@ mod tests {
         let cursor = RectI::new(0, 0, 10, 20).unwrap();
         let fixture = placement_fixture((100, 1000), (40, 100), (1920, 1080), Some(cursor));
         let (global, cursor_in_popup) =
-            ime::popup_placement(&fixture.state, fixture.popup).expect("placement");
+            ime::popup_placement(&fixture.state, crate::seats::SeatId::SEAT0, fixture.popup)
+                .expect("placement");
         assert_eq!(global, RectI { x: 100, y: 900, width: 40, height: 100 });
         assert_eq!(cursor_in_popup, RectI { x: 0, y: 100, width: 10, height: 20 });
     }
@@ -254,7 +258,8 @@ mod tests {
         let cursor = RectI::new(0, 0, 10, 10).unwrap();
         let fixture = placement_fixture((1900, 100), (200, 40), (1920, 1080), Some(cursor));
         let (global, cursor_in_popup) =
-            ime::popup_placement(&fixture.state, fixture.popup).expect("placement");
+            ime::popup_placement(&fixture.state, crate::seats::SeatId::SEAT0, fixture.popup)
+                .expect("placement");
         assert_eq!(global, RectI { x: 1720, y: 110, width: 200, height: 40 });
         assert_eq!(cursor_in_popup, RectI { x: 180, y: -10, width: 10, height: 10 });
     }
@@ -263,7 +268,8 @@ mod tests {
     fn a_missing_cursor_rectangle_anchors_at_the_surface_origin() {
         let fixture = placement_fixture((50, 60), (20, 20), (800, 600), None);
         let (global, cursor_in_popup) =
-            ime::popup_placement(&fixture.state, fixture.popup).expect("placement");
+            ime::popup_placement(&fixture.state, crate::seats::SeatId::SEAT0, fixture.popup)
+                .expect("placement");
         assert_eq!(global, RectI { x: 50, y: 60, width: 20, height: 20 });
         assert_eq!(cursor_in_popup, RectI { x: 0, y: 0, width: 0, height: 0 });
     }
@@ -280,8 +286,10 @@ mod tests {
         child
             .ref_mut(&mut fixture.state)
             .test_mark_subsurface_at(fixture.focus, (5, 7));
-        fixture.state.seat.keyboard_focus = Some(SurfaceFocus::new(child));
-        let (global, _) = ime::popup_placement(&fixture.state, fixture.popup).expect("placement");
+        fixture.state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(child));
+        let (global, _) =
+            ime::popup_placement(&fixture.state, crate::seats::SeatId::SEAT0, fixture.popup)
+                .expect("placement");
         assert_eq!(global.x, 105);
         assert_eq!(global.y, 107);
     }
@@ -300,7 +308,7 @@ mod tests {
         ));
         let input_method =
             Resolved::new(ClientId::from_raw(1), ZwpInputMethodV2Id::from(40), object_id);
-        fixture.state.seat.ime.set_input_method(input_method);
+        fixture.state.seats.seat0.ime.set_input_method(input_method);
         assert!(ime::input_popup_visible(&fixture.state, popup_surface));
 
         popup_surface
@@ -322,8 +330,8 @@ mod tests {
             .set_phase_for_tests(SessionLockPhase::Unlocked);
         assert!(ime::input_popup_visible(&fixture.state, popup_surface));
 
-        let active = fixture.state.seat.ime.active_text_input().unwrap();
-        fixture.state.seat.ime.note_commit(
+        let active = fixture.state.seats.seat0.ime.active_text_input().unwrap();
+        fixture.state.seats.seat0.ime.note_commit(
             active,
             ime::TextInputCommitKind::Disable,
             Some(fixture.focus),
@@ -379,6 +387,7 @@ mod tests {
         crate::input::set_keyboard_focus(
             &mut fixture.state,
             &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(SurfaceFocus::new(surface)),
         );
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
@@ -423,7 +432,7 @@ mod tests {
             dispatcher.test_take_actions_for::<ClientAction, ClientId>(client.client_id());
         for action in actions {
             match &action {
-                ClientAction::SeatEvent { .. }
+                ClientAction::SeatEvent { seat: _, .. }
                 | ClientAction::InputMethodEvent { .. }
                 | ClientAction::InputPopupEvent { .. }
                 | ClientAction::TextInputEvent { .. }
@@ -486,6 +495,28 @@ mod tests {
         surface
     }
 
+    /// Popup 70 on IME surface 7 (40x30), text input 9 enabled on app surface 5
+    /// with cursor (10, 20, 8, 16). The popup ends at (110, 236).
+    fn popup_setup(fixture: &mut Fixture) -> Resolved<WlSurfaceId> {
+        let popup = popup_surface(fixture, 7);
+        call(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher, 40, 4, &[70, 7])
+            .unwrap();
+        popup
+            .ref_mut(&mut fixture.state)
+            .test_map(ObjectId::from(7usize), 0, 0, 40, 30);
+        call(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher, 3, 1, &[9, 4]).unwrap();
+        call(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher, 9, 1, &[]).unwrap();
+        call(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher, 9, 6, &[10, 20, 8, 16])
+            .unwrap();
+        call(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher, 9, 7, &[]).unwrap();
+        drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
+        assert_eq!(
+            fixture.state.seats.seat0.ime.popup_global(popup),
+            Some(RectI { x: 110, y: 236, width: 40, height: 30 })
+        );
+        popup
+    }
+
     fn role_error(fixture: &Fixture) -> (u32, u32) {
         let (_, args) = events(&fixture.dispatcher, 1)
             .into_iter()
@@ -541,7 +572,7 @@ mod tests {
         drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
         assert_eq!(rectangles(&fixture.dispatcher, 70), vec![(0, -16, 8, 16)]);
         assert_eq!(
-            fixture.state.seat.ime.popup_global(popup),
+            fixture.state.seats.seat0.ime.popup_global(popup),
             Some(RectI { x: 110, y: 236, width: 40, height: 30 })
         );
         assert_eq!(
@@ -563,7 +594,65 @@ mod tests {
         drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
         assert_eq!(rectangles(&fixture.dispatcher, 70).last().copied(), Some((0, -4, 4, 4)));
 
-        crate::input::set_keyboard_focus(&mut fixture.state, &mut fixture.dispatcher, None);
-        assert_eq!(fixture.state.seat.ime.popup_global(popup), None);
+        crate::input::set_keyboard_focus(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            None,
+        );
+        assert_eq!(fixture.state.seats.seat0.ime.popup_global(popup), None);
+    }
+
+    #[test]
+    fn destroying_the_active_text_input_hides_the_popup() {
+        let mut fixture = new_fixture();
+        let popup = popup_setup(&mut fixture);
+        call(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher, 9, 0, &[]).unwrap();
+        assert_eq!(fixture.state.seats.seat0.ime.popup_global(popup), None);
+    }
+
+    #[test]
+    fn a_commit_of_the_focused_surface_moves_the_popup() {
+        let mut fixture = new_fixture();
+        let popup = popup_setup(&mut fixture);
+        let surface = fixture.surface;
+        surface
+            .ref_mut(&mut fixture.state)
+            .test_map(ObjectId::from(5usize), 300, 200, 80, 40);
+        // Nothing repositioned yet: the popup is still at the old caret.
+        assert_eq!(
+            fixture.state.seats.seat0.ime.popup_global(popup),
+            Some(RectI { x: 110, y: 236, width: 40, height: 30 })
+        );
+        call(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher, 5, 6, &[]).unwrap();
+        assert_eq!(
+            fixture.state.seats.seat0.ime.popup_global(popup),
+            Some(RectI { x: 310, y: 236, width: 40, height: 30 })
+        );
+        assert_eq!(rectangles(&fixture.dispatcher, 70).len(), 1);
+    }
+
+    #[test]
+    fn a_commit_of_another_surface_does_not_move_the_popup() {
+        let mut fixture = new_fixture();
+        let popup = popup_setup(&mut fixture);
+        let (other, _) = fixture.app.insert_object(
+            &mut fixture.state,
+            WlSurface::new(WlSurfaceId::from(8), fixture.app.client_id(), 6),
+        );
+        fixture.state.register_root_surface(other);
+        other
+            .ref_mut(&mut fixture.state)
+            .test_map(ObjectId::from(8usize), 0, 0, 10, 10);
+        let surface = fixture.surface;
+        surface
+            .ref_mut(&mut fixture.state)
+            .test_map(ObjectId::from(5usize), 300, 200, 80, 40);
+        call(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher, 8, 6, &[]).unwrap();
+        // Surface 8 is not the keyboard focus: the popup stays where it was.
+        assert_eq!(
+            fixture.state.seats.seat0.ime.popup_global(popup),
+            Some(RectI { x: 110, y: 236, width: 40, height: 30 })
+        );
     }
 }

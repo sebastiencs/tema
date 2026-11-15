@@ -9,6 +9,7 @@ use crate::{
         ext_image_copy_capture_cursor_session_v1, ExtImageCopyCaptureCursorSessionV1Id,
         ExtImageCopyCaptureSessionV1Id, WaylandId, WlPointerId,
     },
+    seats::SeatId,
     state::{GrabbedObject, State},
     wayland_objects::{
         ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, wl_display::WlDisplay,
@@ -129,11 +130,16 @@ impl Object for ExtImageCopyCaptureCursorSessionV1 {
                 self.session = Some(resolved);
                 state.capture.track_session(resolved, target, Some(pointer));
                 let cursor_session = client.resolve_this(&self, state);
-                let size = capture::image_copy_buffer_size(state, target, true);
-                let placement = capture::cursor_placement(state, target);
+                let seat = self
+                    .pointer
+                    .try_ref(state)
+                    .map(|pointer| pointer.seat())
+                    .unwrap_or(SeatId::TOMBSTONE);
+                let size = capture::image_copy_buffer_size(state, target, Some(seat));
+                let placement = capture::cursor_placement(state, seat, target);
                 if let Some(session) = resolved.try_ref_mut(state) {
                     session.set_cursor_session(cursor_session);
-                    session.send_constraints(size, dispatcher);
+                    session.send_constraints(size, None, dispatcher);
                 }
                 if let Some(placement) = placement {
                     if placement.inside {

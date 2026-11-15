@@ -2,11 +2,13 @@
 ## Input methods
 
 Tema speaks `text-input-v3`, `input-method-v2`, and `virtual-keyboard-v1`.
-One input method can own the seat. A second one is told `unavailable`, so
+Each seat has one input method; a second one for the same seat is told `unavailable`, so
 fcitx5, ibus, squeekboard, and `wvkbd --auto` are alternatives, not a stack.
 `wtype` and `wvkbd` without `--auto` only inject keys, and can run beside an
 input method. See [ARCHITECTURE.md](ARCHITECTURE.md) for the relay, keymap
 switch, and keyboard grab.
+
+Devices are assigned to seats by `[[seat]]` rules (see `config.toml.example`) or `temactl move-device`; unmatched devices go to seat0.
 
 ### fcitx5 and ibus
 

@@ -1305,7 +1305,7 @@ mod tests {
         );
         assert!(udev.retained_inputs.contains_key(&input_devnum));
 
-        state.keyboard.update_key(30, true);
+        state.seats.seat0.keyboard.update_key(30, true);
         udev.process(
             &mut state,
             super::UdevAction::PauseDevice {
@@ -1317,7 +1317,7 @@ mod tests {
         .expect("pause input");
         assert!(udev.parked.get(&input_devnum).unwrap().fd.is_none());
         assert!(udev.retained_inputs.contains_key(&input_devnum));
-        assert!(state.keyboard.pressed_keys().0.is_empty());
+        assert!(state.seats.seat0.keyboard.pressed_keys().0.is_empty());
         assert!(dispatcher.test_has_queued_action(|action: &LibinputAction| {
             matches!(action, LibinputAction::Quiesce { devnum } if *devnum == input_devnum as u64)
         }));

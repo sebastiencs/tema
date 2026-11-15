@@ -2591,7 +2591,10 @@ pub mod xdg_toplevel {
                     log::debug!("xdg_toplevel.show_window_menu is not integrated yet");
                 }
                 Move { seat, serial } => {
-                    let _seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
+                    let seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
+                    let Some(seat) = crate::seats::seat_of_wl_seat(state, seat) else {
+                        return Ok(());
+                    };
                     let xdg_surface = self.xdg_surface.rref(state);
                     let surface = xdg_surface.wl_surface();
                     let Some(surface_ref) = surface.try_ref(state) else {
@@ -2604,6 +2607,7 @@ pub mod xdg_toplevel {
                     if !crate::input::request_toplevel_move(
                         state,
                         dispatcher,
+                        seat,
                         client.client_id(),
                         surface,
                         serial,
@@ -2638,7 +2642,10 @@ pub mod xdg_toplevel {
                         );
                         return Ok(());
                     }
-                    let _seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
+                    let seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
+                    let Some(seat) = crate::seats::seat_of_wl_seat(state, seat) else {
+                        return Ok(());
+                    };
                     let xdg_surface = self.xdg_surface.rref(state);
                     let surface = xdg_surface.wl_surface();
                     let Some(surface_ref) = surface.try_ref(state) else {
@@ -2655,6 +2662,7 @@ pub mod xdg_toplevel {
 
                     dispatcher.dispatch_post_action(PostXdgToplevel::RequestResize {
                         client_id: client.client_id(),
+                        seat,
                         surface,
                         serial,
                         root_surface,
@@ -2721,7 +2729,11 @@ pub mod xdg_toplevel {
                         if !affected_outputs.is_empty() {
                             request_outputs(state, affected_outputs.into_iter(), dispatcher);
                         }
-                        crate::input::focus::refresh_pointer_focus_only(state, dispatcher);
+                        for seat in state.seats.ids() {
+                            crate::input::focus::refresh_pointer_focus_only(
+                                state, dispatcher, seat,
+                            );
+                        }
                         dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
                         dispatcher.dispatch_post_action(
                             crate::input::focus::FocusFullscreenWindow { window },
@@ -2745,7 +2757,11 @@ pub mod xdg_toplevel {
                         if !affected_outputs.is_empty() {
                             request_outputs(state, affected_outputs.into_iter(), dispatcher);
                         }
-                        crate::input::focus::refresh_pointer_focus_only(state, dispatcher);
+                        for seat in state.seats.ids() {
+                            crate::input::focus::refresh_pointer_focus_only(
+                                state, dispatcher, seat,
+                            );
+                        }
                         dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
                     }
                 }
@@ -2779,6 +2795,7 @@ pub mod xdg_toplevel {
     enum PostXdgToplevel {
         RequestResize {
             client_id: ClientId,
+            seat: crate::seats::SeatId,
             surface: Resolved<WlSurfaceId>,
             serial: u32,
             root_surface: Resolved<WlSurfaceId>,
@@ -2801,6 +2818,7 @@ pub mod xdg_toplevel {
             match *self {
                 PostXdgToplevel::RequestResize {
                     client_id,
+                    seat,
                     surface,
                     serial,
                     root_surface,
@@ -2814,6 +2832,7 @@ pub mod xdg_toplevel {
                     if !crate::input::request_toplevel_resize(
                         state,
                         dispatcher,
+                        seat,
                         client_id,
                         surface,
                         serial,
@@ -4436,16 +4455,18 @@ mod tests {
         crate::input::focus::set_keyboard_focus(
             &mut state,
             &mut client_dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(crate::input::SurfaceFocus::new(sibling)),
         );
         crate::input::focus::set_keyboard_focus(
             &mut state,
             &mut client_dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(crate::input::SurfaceFocus::new(surface_resolved)),
         );
         // The pointer sits in the corner the closed window used to occupy, so the
         // successor comes from focus history rather than a hit-test.
-        state.seat.pointer_pos = (119.0, 79.0);
+        state.seats.seat0.pointer_pos = (119.0, 79.0);
 
         let destroy_request: RawRequest<'static> = (&*RawEvent::new(toplevel_id.into(), 0, 0)
             .into_bytes())
@@ -4457,7 +4478,14 @@ mod tests {
                 .on(&mut client, &mut state, destroy_request, &mut client_dispatcher)
                 .unwrap();
         }
-        assert_eq!(state.seat.keyboard_focus().map(|focus| focus.surface), Some(surface_resolved));
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(surface_resolved)
+        );
 
         let destroy_surface: RawRequest<'static> = (&*RawEvent::new(wl_surface_id.into(), 0, 0)
             .into_bytes())
@@ -4471,7 +4499,14 @@ mod tests {
         }
         client_dispatcher.drain_post_actions(&mut client, &mut state);
 
-        assert_eq!(state.seat.keyboard_focus().map(|focus| focus.surface), Some(sibling));
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(sibling)
+        );
     }
 
     #[test]
@@ -4851,5 +4886,52 @@ mod tests {
 
         assert!(!wl_surface.rref(&state).test_latest_buffer_is_some());
         assert_eq!(xdg_surface.rref(&state).pending_window_geometry, Some(geometry));
+    }
+
+    #[test]
+    fn move_on_a_removed_seat_is_ignored() {
+        use std::collections::VecDeque;
+
+        use crate::{
+            clients::{Arguments, RawRequest},
+            protocol_generated::{WlSeatId, XdgSurfaceId as SurfaceId},
+            seats::SeatId,
+            wayland_objects::wl_seat::WlSeat,
+        };
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+        let (_, xdg_surface) = insert_test_xdg_surface(
+            &mut state,
+            client.client_id(),
+            WlSurfaceId::from(10),
+            SurfaceId::from(11),
+        );
+        let _ =
+            client.insert_object(&mut state, WlSeat::new_on(WlSeatId::from(4), SeatId::TOMBSTONE));
+        let (toplevel, _) = client.insert_object(
+            &mut state,
+            XdgToplevel::new(
+                XdgToplevelId::from(12),
+                xdg_surface,
+                7,
+                crate::window::WindowId::for_tests(1),
+            ),
+        );
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        client_dispatcher.set_requester_object_id_for_tests(12.into());
+        let request = RawRequest {
+            object_id: 12,
+            request_id: 5,
+            arguments: Arguments::from_words(VecDeque::from([4, 1])),
+            fds: None,
+        };
+        state
+            .objects
+            .grab(toplevel.object_id())
+            .on(&mut client, &mut state, request, &mut client_dispatcher)
+            .unwrap();
+        assert!(state.seats.seat0.pointer_interactive_grab.is_none());
+        assert!(state.seats.tombstone_is_pristine());
     }
 }

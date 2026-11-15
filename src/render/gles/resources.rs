@@ -13,7 +13,7 @@ use {
     },
     crate::{
         drm::Format,
-        render::{color_pipeline::TexturePipelineKey, RenderDeviceId},
+        render::{color_pipeline::TexturePipelineKey, RenderDeviceId, RendererError},
     },
 };
 
@@ -35,10 +35,12 @@ impl Drop for EglRenderBuffer {
 }
 
 impl EglRenderBuffer {
-    pub(super) fn make_framebuffer(self, programs: Rc<GlesPrograms>) -> EglFrameBuffer {
+    pub(super) fn make_framebuffer(
+        self,
+        programs: Rc<GlesPrograms>,
+    ) -> Result<EglFrameBuffer, RendererError> {
         let mut framebuffer_object = 0;
-
-        unsafe {
+        let status = unsafe {
             gl::GenFramebuffers(1, &mut framebuffer_object);
             gl::BindFramebuffer(gl::FRAMEBUFFER as _, framebuffer_object);
             gl::FramebufferRenderbuffer(
@@ -48,11 +50,17 @@ impl EglRenderBuffer {
                 self.renderbuffer_object,
             );
             let status = gl::CheckFramebufferStatus(gl::FRAMEBUFFER as _);
-            assert_eq!(status, gl::FRAMEBUFFER_COMPLETE as gl::Enum);
             gl::BindFramebuffer(gl::FRAMEBUFFER as _, 0);
+            status
+        };
+        if status != gl::FRAMEBUFFER_COMPLETE as gl::Enum {
+            log::warn!("GLES framebuffer of an imported buffer is incomplete: {status:#x}");
+            unsafe { gl::DeleteFramebuffers(1, &framebuffer_object) };
+            // `self` is dropped on return and deletes the renderbuffer.
+            return Err(RendererError::TargetFailed);
         }
 
-        EglFrameBuffer {
+        Ok(EglFrameBuffer {
             egl: self.egl.clone(),
             display: self.display,
             width: self.width,
@@ -63,7 +71,7 @@ impl EglRenderBuffer {
             programs,
             linear_blend: RefCell::new(None),
             imported_image: None,
-        }
+        })
     }
 }
 

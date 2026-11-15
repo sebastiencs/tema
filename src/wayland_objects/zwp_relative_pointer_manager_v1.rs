@@ -71,7 +71,9 @@ impl Object for ZwpRelativePointerManagerV1 {
                     client.resolve_or_disconnect(WlPointerId::from(pointer), state, dispatcher)?;
                 let (relative, _) =
                     client.insert_object(state, ZwpRelativePointerV1::new(id, pointer));
-                state.seat.register_relative_pointer(pointer, relative);
+                if let Some(seat) = crate::seats::seat_of_wl_pointer(state, pointer) {
+                    state.seats[seat].register_relative_pointer(pointer, relative);
+                }
             }
         }
         Ok(())
@@ -119,7 +121,7 @@ mod tests {
         let relative = client
             .resolve(ZwpRelativePointerV1Id::from(7), &state)
             .expect("relative pointer");
-        assert_eq!(state.seat.relative_pointers(pointer), &[relative]);
+        assert_eq!(state.seats.seat0.relative_pointers(pointer), &[relative]);
 
         let destroy = RawRequest {
             object_id: 7,
@@ -132,6 +134,36 @@ mod tests {
             .grab(relative.object_id())
             .on(&mut client, &mut state, destroy, &mut client_dispatcher)
             .unwrap();
-        assert!(state.seat.relative_pointers(pointer).is_empty());
+        assert!(state.seats.seat0.relative_pointers(pointer).is_empty());
+    }
+
+    #[test]
+    fn get_relative_pointer_on_a_removed_seat_is_ignored() {
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let (pointer, _) = client.insert_object(
+            &mut state,
+            WlPointer::new(WlPointerId::from(5), 9).on_seat(crate::seats::SeatId::TOMBSTONE),
+        );
+        let (manager, _) = client.insert_object(
+            &mut state,
+            ZwpRelativePointerManagerV1 { id: ZwpRelativePointerManagerV1Id::from(6) },
+        );
+        let mut dispatcher = Dispatcher::default();
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        client_dispatcher.set_requester_object_id_for_tests(6.into());
+        let request = RawRequest {
+            object_id: 6,
+            request_id: 1,
+            arguments: Arguments::from_words(VecDeque::from([7, 5])),
+            fds: None,
+        };
+        state
+            .objects
+            .grab(manager.object_id())
+            .on(&mut client, &mut state, request, &mut client_dispatcher)
+            .unwrap();
+        assert!(state.seats.seat0.relative_pointers(pointer).is_empty());
+        assert!(state.seats.tombstone_is_pristine());
     }
 }

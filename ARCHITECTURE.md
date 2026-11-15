@@ -163,19 +163,21 @@ The lower graphics layers take over after that.
 
 Text entry is three protocols, all advertised to every client:
 
-- `zwp_text_input_v3` is the application's side. Tema advertises it at version 1. A client enables it on the focused surface and sends the surrounding text, the content type, and the cursor rectangle. `done.serial` counts that object's commits.
-- `zwp_input_method_v2` is the input method's side. One live input method per seat. A second `get_input_method` is created inert and sent `unavailable` immediately.
+- `zwp_text_input_v3` is the application's side. Tema advertises it at version 1. Version 2 requests are `wl_display.invalid_method`. A client enables it on the focused surface and sends the surrounding text, the content type, and the cursor rectangle. `done.serial` counts that object's commits.
+- `zwp_input_method_v2` is the input method's side. One live input method per seat. A second `get_input_method` is created inert and sent `unavailable` immediately. Requests on it are ignored, `grab_keyboard` included.
 - `zwp_virtual_keyboard_v1` injects keys. `wtype`, fcitx5, and on-screen keyboards use it for keysyms the hardware keymap does not have. Those keys do not enter the hardware key path, so they cannot loop back into the input-method grab.
 
-The relay lives in `src/input/ime.rs`. An enable on the focused surface sends `activate`, the current state, and `done` to the input method. Later commits send only the fields that changed. The input method's `commit` must echo the last `done` serial; a mismatch drops the pending strings. A match is forwarded to the active text input as delete, preedit, commit string, then `done`. A focus change clears the preedit, deactivates the input method, leaves the old client's text inputs, and enters every text input of the new client. Requests the client sends after `leave` are still applied, so its following `disable` is a real edge.
+The relay lives in `src/input/ime.rs`. One text input per seat is active. A committed `enable` on the focused surface takes that slot when it is free and sends `activate`, the current state, and `done` to the input method; an `enable` while another text input holds the slot is ignored, as the spec requires. Every committed `enable` resets the state: on an object that already holds the slot it sends `deactivate`, `activate`, the state, and `done`. Later commits send only the fields that changed, and no `done` when nothing the input method sees changed (a cursor rectangle alone). The input method's `commit` is forwarded when its serial is at or after the `done` that completed the last `activate` or `deactivate`, even if it missed later state updates; an older serial drops the pending strings. `activate` also drops strings queued before it. A forwarded commit reaches the active text input as delete, preedit, commit string, then `done`. A focus change clears the preedit, deactivates the input method, leaves the old client's text inputs, and enters every text input of the new client. `leave` resets a text input to its initial state, and its commits are counted but ignored until the next `enter`, so the client's next `enable` is a real edge.
 
 Each client has its own keymap. The hardware keymap is id 0. A virtual keyboard compiles the keymap string it sends and switches the focused client to that blob: if keys are held, the client gets `leave`, the new keymap, `enter` with those keys, then modifiers. The next hardware key or focus change switches back to the hardware keymap. Replacing or destroying a virtual keyboard releases the keys it still has down.
 
 VT switching (section 5.2) runs first. `zwp_input_method_keyboard_grab_v2` is consulted after compositor key bindings and before the focused client. A press goes to the grab and is recorded. Its release stays with the grab, and is swallowed if the grab has already gone. Presses that happened before the grab, or while the session is locked, still reach the client. The lock screen bypasses the grab, and input-method popups are not drawn on it.
 
-`zwp_input_popup_surface_v2` is the candidate window. It is placed below the cursor rectangle on the output that contains the caret, flipped above when it would leave that output, then clamped inside it. `text_input_rectangle` tells the input method where the caret sits in popup-local coordinates. The popup is not a pointer target and never takes keyboard focus.
+`zwp_input_popup_surface_v2` is the candidate window. It is placed below the cursor rectangle on the output that contains the caret, flipped above when it would leave that output, then clamped inside it. `text_input_rectangle` tells the input method where the caret sits in popup-local coordinates. The popup is not a pointer target and never takes keyboard focus. It is recomputed when the text input commits, when the popup commits, when keyboard focus changes, when the keyboard-focused surface commits, and when the active text input is destroyed.
 
 An on-screen keyboard is a layer-shell surface, usually with `keyboard_interactivity = none`, plus a virtual keyboard. A click on that layer leaves keyboard focus where it is, so the tap does not deactivate the input method. `on_demand` and `exclusive` layers still take focus. Other focus requests, including an explicit `set_keyboard_focus` of a `none` layer, still go through the normal focus normalization.
+
+A text input belongs to the seat named in `get_text_input` and follows that seat's keyboard focus.
 
 ## 5.2 VT switching
 
@@ -196,6 +198,8 @@ If the pointer stays on the focus surface, the client gets `wl_pointer.warp` (`m
 `zwlr_virtual_pointer_v1` lets wayvnc, KDE Connect and `wlrctl` drive the pointer. It is hidden from sandboxed clients, like the virtual keyboard. Unlike virtual keys, its requests enter the same seat functions as libinput (`handle_pointer_motion`, `handle_pointer_motion_absolute`, `handle_pointer_button`, `handle_pointer_scroll`), so bindings, title-bar clicks, grabs, drags, pointer constraints and the lock gate treat it as a mouse. Accepted input restarts idle timers. Nothing is delivered while the session is paused.
 
 Motion and buttons apply at once; scroll requests wait for `frame` and become one scroll frame. Absolute motion spans the output given to `create_virtual_pointer_with_output`, or the whole layout when there is none or it is gone. Client timestamps are replaced by the compositor clock. Each virtual pointer remembers the buttons it pressed; a press of a button the seat already holds is dropped, and destroy or disconnect releases what is still held.
+
+A virtual pointer drives the seat named in `create_virtual_pointer` (seat0 when the seat argument is null).
 
 ## 5.5 Output power
 
@@ -250,6 +254,128 @@ Manual check: `wlr-randr`; `wlr-randr --output DP-1 --pos 1920,0 --scale 1.5`;
 `--off`/`--on`; `--mode 1280x720`; `--adaptive-sync disabled`; kanshi with two profiles.
 
 Known limitation: a DRM device that is re-taken (`Udev::on_drm_taken`) builds new `Output` values, so a client-disabled output on it comes back enabled. Clients see it reappear and may disable it again.
+
+## 5.7 Input timestamps
+
+`zwp_input_timestamps_manager_v1` (v1) gives a client the full-precision time of its pointer and keyboard events. Sandboxed (security-context) clients get it too: it only gives finer timing for events they already receive while they have pointer or keyboard focus, and reveals nothing else. Input times are `seat::InputTime`: CLOCK_MONOTONIC microseconds. libinput supplies microseconds; `msec()` truncates to the 32-bit `time` exactly like libinput, so the wire `time` is unchanged. Compositor-made events (focus refreshes, constraint warps, synthetic releases on pause or lock) use `InputTime::now()`, and `seat::monotonic_time_msec` wraps like libinput. Virtual keyboards pass the client's millisecond time and virtual pointers the compositor's millisecond clock, as `InputTime::from_msec`.
+
+Subscriptions live in `SeatState::input_timestamps` (`src/input/timestamps.rs`), keyed by the `wl_keyboard` or `wl_pointer`. `Client::handle_seat_event` sends one `timestamp` on each subscription of that very object right before every `wl_pointer.motion` (including the `motion` that replaces `warp` before version 11), `button`, `axis`, `axis_stop` and `wl_keyboard.key`; a frame with two axes gets two. `warp`, enter/leave, frame, modifiers and gesture or relative-pointer events get none. Releasing the `wl_keyboard`/`wl_pointer` forgets its subscriptions and leaves the objects inert. `get_touch_timestamps` creates a valid object that never sends, because `wl_touch` is inert.
+
+## 5.8 DMA-BUF capture
+
+Both capture protocols share `capture.rs`. A job's destination is SHM (CPU readback, as before) or a client dma-buf (`CaptureBufferKind::Dmabuf`). `capture_dmabuf::dmabuf_constraints` decides what a dma-buf destination may be: the device that draws the source (the output's DRM device; for a toplevel, the device of its primary output) advertised by its render node like linux-dmabuf `main_device`, and ARGB8888 and XRGB8888, plus XRGB2101010 and XBGR2101010 when the output renders 10-bit and is not PQ, each with the modifiers the renderer can both render and sample. An output whose render buffer cannot be sampled (probed once per buffer) stays SHM-only. ext-image-copy sends the constraints as `dmabuf_device` / `dmabuf_format` and checks size, format and modifier (`buffer_constraints` otherwise); a change is resent on the next capture. Cursor sessions stay SHM.
+
+An output copy runs right after `render_output`: the output's render buffer is imported once as a texture (`RenderBuffer::capture_source`), the renderer waits on the frame's render fence and on the client buffer's earlier users, and one render draws the requested rect, then the painted cursor (rotated by `oriented_cursor_pixels`), into the client buffer imported as a render target (`import_output_target`; GLES EGLImage + FBO, Vulkan VkImage on imported memory). A toplevel copy draws the toplevel's recipe straight into the client buffer on a powered output of its device, with the output size as blur reference like the SHM path. The pixels are the output's encoding, as with SHM: a PQ output yields PQ-encoded pixels. Imported targets live in `Drm::capture_targets`, at most 16 per device, pruned at the end of every frame once their `wl_buffer` content is gone and their last fence signaled (a Vulkan target's drop waits for the device to be idle).
+
+With an explicit render fence the job is `Rendering`: the fence is attached to the client buffer as an implicit write fence and `CaptureFenceWaiter` polls it; `ready` is sent when it signals. Without one the render blocked and the frame is published at once. Damage, presentation time and transform follow the SHM rules. A job and its sample are forgotten once the frame got `ready` or `failed`. An import failure reports `buffer_constraints`, any other GPU failure `unknown`. There is no GPU-reset handling: a fence signaled with an error still yields `ready`.
+
+The painted cursor of output and toplevel captures is seat0's (multi-seat Decision 5), from `drm::capture_cursor_overlay` (outputs) and from `toplevel_cursor_image` through `cursor_snapshot_for_seat(SEAT0)` (toplevels); neither paints it while seat0 has no pointer (`drm::seat0_draws_cursor`). Cursor sessions follow their pointer's seat through `cursor_placement`. Other seats' cursors are composited into the frame, so every output capture contains them.
+
+wlr-screencopy v3 sends one `linux_dmabuf` per frame, after the SHM `buffer` events and before `buffer_done`: XRGB8888 when the output's device renders it, else the first capture format, at the frame's buffer size. It is only sent when the output's device is the linux-dmabuf main device, because the protocol names no device. There is no modifier list, so `copy` checks size and format only; a wrong size, or a format outside the output's capture formats, is `invalid_buffer` as for SHM, while a modifier the GPU cannot use (or a buffer linux-dmabuf rejected) fails the frame. `flags` stays 0 (rows are written top first) and `overlay_cursor` draws the cursor on the GPU.
+
+## 5.9 Seats
+
+`State.seats` (`src/seats.rs`) holds every seat. `seat0` always exists; other
+seats come from `[[seat]]` config tables, the IPC `move_device` request or
+ext-transient-seat. Each `SeatState` (`src/seat.rs`) owns its keyboard state
+(xkb modifiers and pressed keys), pointer position and cursor, keyboard and
+pointer focus with focus history, popup grab, interactive grab, drag-and-drop
+and toplevel drag, pointer lock and confine, gestures, input method and text
+inputs, clipboard and primary selection, and the per-client resources made
+from its `wl_seat` global. All seats share the keymap, the windows and the
+workspaces.
+
+A `SeatId` travels with everything per seat: libinput devices
+(`Input::seat`, chosen by the `[[seat]]` rules), `wl_seat`, `wl_pointer`,
+`wl_keyboard` and the device objects created from them, and the client
+actions that write seat events (`ClientAction::SeatEvent { seat, .. }`).
+Functions that act on one seat take `seat: SeatId` right after the
+dispatcher; functions reacting to a global change (a surface destroyed, a
+workspace switch, a lock) loop over `state.seats.ids()`.
+
+Rules: a window is xdg-activated while any seat focuses it; borders, opacity
+and the IPC focused window follow seat0. Xwayland may bind every `wl_seat`
+and receives each seat's pointer and keyboard events for X11 windows, but
+tema's X window manager drives X keyboard focus, `_NET_ACTIVE_WINDOW`, the X
+selections and the X cursor from seat0 only: an X11 app used from another
+seat gets that seat's input, yet does not appear focused or active to X and
+only shares seat0's clipboard. Bindings act on the seat that triggered them,
+on that seat's output. Serials come from one counter shared by every seat. seat0's cursor may use the
+hardware cursor plane; other seats' cursors are composited.
+
+A newly mapped toplevel takes keyboard focus only for the seats whose current
+output (`active_output_id_for_seat`) is any output of the window's workspace
+group and that either
+have no focus or focus a window on the window's workspace. With one seat the
+output test is skipped, so a lone seat keeps the workspace-only rule.
+
+A pointer lock, a pointer confine and a keyboard shortcuts inhibitor belong to
+a surface and a seat: the surface keeps one of each per `SeatId`, so two seats
+can lock or inhibit the same surface. `already_constrained` and
+`already_inhibited` fire only when the same seat already holds one. A
+committed region or cursor hint applies to the constraint it was set on,
+under the seat the constraint was created for (stored at creation, so it still
+works after `wl_pointer.release` or after the seat is removed), and toggling
+shortcuts back on records the denial for that seat only. Constraints and
+inhibitors of a removed seat are inert and share the tombstone key, so they
+never trigger `already_constrained` or `already_inhibited`.
+
+When the last pointer device or virtual pointer of a seat other than seat0
+goes away, that seat's pointer focus is cleared (the client gets
+`wl_pointer.leave`) and stays clear on later refreshes until the seat has a
+pointer again. seat0 keeps its pointer focus when its last device goes away,
+as a single-seat setup (or a test) may run without one.
+
+An exclusive layer surface takes keyboard focus on every seat.
+
+`create_seat` advertises a new `wl_seat` global. `remove_seat` moves the
+seat's devices to seat0, releases its keys, buttons, grabs, drags and focus,
+cancels its selections, finishes its data-control devices, withdraws its
+global, and keeps its state in `Seats::retired` until the client events
+queued before the removal are written (`ClientManagerAction::PurgeRetiredSeats`).
+
+Device assignment: `[[seat]]` rules, first match wins, else seat0. An IPC move is remembered per (sysname, name) across device re-open and reloads; a change to `[[seat]]` clears it and the rules win.
+
+IPC: `{"request":"seats"}` lists seats, their focused window and devices;
+`{"request":"move_device","device":"event7","seat":"seat1"}` moves a device
+(an unknown seat is created); `{"request":"focused_window","seat":"seat1"}`
+reports one seat (no `seat` means seat0). `temactl seats`,
+`temactl move-device DEVICE SEAT`, `temactl focused-window --seat NAME`.
+
+## 5.10 Transient seats
+
+`ext_transient_seat_manager_v1` lets a remote-desktop server such as wayvnc
+give each remote user a seat of their own. The manager and the `wl_seat` of
+every transient seat are hidden from sandboxed clients (`Global::sandbox_hidden`);
+Xwayland and other clients see them. `create` calls
+`seats::create_transient_seat`, which makes a seat named `transient-<n>` (`n`
+is never reused) with origin `Transient`. The `transient-` prefix is reserved:
+`[[seat]]` tables and IPC `move_device` reject it. A client may hold 8 live
+transient seats, and all clients together 32. Past either limit, when
+`State::client_allows_transient_seat` refuses, or when `create_seat` fails,
+the object gets `denied` and stays inert.
+
+The client's own registries receive the new `wl_seat` global
+(`Client::announce_global_now`) before `ready(global_name)`, so a roundtrip
+after `create` finds it. Every other client gets the global from the normal
+broadcast. A registry never hears of the same global twice.
+
+A transient seat starts with no device and no focus. Its pointer starts at the
+center of seat0's output. tema advertises pointer and keyboard capabilities
+from the start, although the spec says only virtual devices add them. The
+client binds the new `wl_seat` and creates `zwp_virtual_keyboard_v1` and
+`zwlr_virtual_pointer_v1` on it. Their input then reaches that seat only. The
+seat's cursor is drawn while it has a virtual pointer, and its keyboard focus
+follows its own clicks. Input on it also counts as activity on seat0, so
+idle clients bound to seat0 (swayidle) do not lock or blank under a remote
+user. Focus, the lock gate, clipboard and bindings follow the rules of 5.9;
+X focus stays seat0's. A newly mapped window does not give keyboard focus to a transient seat that has none yet, so a fresh remote seat does not grab every new window on seat0's output; once the seat has focus the normal rule applies. Exclusive layer surfaces (launchers) take a transient seat's keyboard too, as for every seat. libinput devices never join a transient seat:
+`seat_for_device`, `apply_seat_config` and `move_input_to_seat` skip it, and
+a config reload leaves it alone.
+
+Destroying the `ext_transient_seat_v1`, or the client disconnecting, calls
+`remove_seat`. Destroying the manager keeps its seats. A virtual device left
+on a removed seat goes inert. IPC `seats` shows `"origin":"transient"`.
 
 ## 6. Linux Graphics Stack: The Lower Half
 
@@ -1406,11 +1532,11 @@ Run a normal session from a terminal, with `RUST_LOG=debug`. Note `:N` in `Alloc
 
 ## 22. X focus
 
-Keyboard focus on a managed X window is X input focus. The code is `src/xwayland/xwm/focus.rs`. One `Wm.focus` follows the seat. Timestamps are `CurrentTime`, which is 0.
+Keyboard focus on a managed X window is X input focus. The code is `src/xwayland/xwm/focus.rs`. One `Wm.focus` follows seat0. Timestamps are `CurrentTime`, which is 0. X focus follows seat0's keyboard focus only; other seats never change it.
 
 ### The trigger
 
-`set_keyboard_focus_with_snapshot` stores the new focus and then dispatches `XwaylandAction::KeyboardFocus`. An unchanged focus dispatches nothing. The WM reads the seat when it handles the event, so an action that has been overtaken describes the focus that exists now.
+`set_keyboard_focus_with_snapshot` stores the new focus and then dispatches `XwaylandAction::KeyboardFocus`. An unchanged focus dispatches nothing. The WM reads seat0 when it handles the event, so an action that has been overtaken describes the focus that exists now.
 
 ### The target
 
@@ -1521,7 +1647,7 @@ Run a normal session from a terminal. The display number is in section 20.
 
 ## 24. Clipboard and primary selection
 
-`CLIPBOARD` and `PRIMARY` move both ways between X clients and Wayland clients. The clipboard is `wl_data_device`. The primary selection is `zwp_primary_selection_v1`. Data-control devices receive the same offers. The windows and the owner tracking live in `src/xwayland/xwm/selection.rs`. The bytes live in `src/xwayland/xwm/transfer.rs`. MIME names live in `src/xwayland/xwm/mime.rs`.
+`CLIPBOARD` and `PRIMARY` move both ways between X clients and Wayland clients. The clipboard and primary selection are per seat (`SeatState`); Xwayland stays on seat0's. The clipboard is `wl_data_device`. The primary selection is `zwp_primary_selection_v1`. Data-control devices receive the same offers. The windows and the owner tracking live in `src/xwayland/xwm/selection.rs`. The bytes live in `src/xwayland/xwm/transfer.rs`. MIME names live in `src/xwayland/xwm/mime.rs`.
 
 ### The two windows
 
@@ -1531,7 +1657,7 @@ The claim in section 20 creates one `InputOnly` 10×10 window for `CLIPBOARD` an
 
 An `XFixesSelectionNotify` whose owner is that selection's own window stores `own_timestamp` from `selection_timestamp`. A foreign owner, including owner `None`, drops the Wayland source this bridge had published for that selection. A real foreign window then receives `ConvertSelection` of `TARGETS`. The property is `_WL_SELECTION` on that selection's window, and the time is the notify's `timestamp`.
 
-A Wayland clipboard or primary change whose seat slot already holds the source this bridge published leaves the X owner in place. `become_ready` runs both changes after the claim, so a selection that is already on the seat is owned on X for the new run.
+A Wayland clipboard or primary change whose seat0 slot already holds the source this bridge published leaves the X owner in place. `become_ready` runs both changes after the claim, so a selection that is already on seat0 is owned on X for the new run.
 
 ### Focus and ownership
 
@@ -1565,7 +1691,7 @@ The chunk is `min(65536, maximum_request_length * 4 - 24)` bytes. When the buffe
 
 `src/xwayland/xwm/timer.rs` keeps one timerfd. Every transfer step, in both directions and including an `INCR` wait, sets a 5 second deadline. A transfer runs to any size, and a step that stays idle expires. An incoming timeout drops that receive and starts the next queued one. An outgoing timeout before `SelectionNotify` refuses the request. After `SelectionNotify`, it cancels the read and drops the transfer.
 
-`Wm::stop` cancels every pipe read and write, drops those fds, removes the `XSelectionSourceObject`s, and clears a clipboard or primary slot that still holds one. That clear publishes `selection(null)` to the focused data device. The transfer timer then stops, and `release_managed` from section 20 runs. The next run starts with empty selection windows and takes ownership of the Wayland selection that is on the seat.
+`Wm::stop` cancels every pipe read and write, drops those fds, removes the `XSelectionSourceObject`s, and clears a clipboard or primary slot that still holds one. That clear publishes `selection(null)` to the focused data device. The transfer timer then stops, and `release_managed` from section 20 runs. The next run starts with empty selection windows and takes ownership of the Wayland selection that is on seat0.
 
 ### Manual check
 
@@ -1650,7 +1776,7 @@ Run tema on a 2× output, or set `[output.scales]` for that output's name to 2. 
 
 ## 26. IPC
 
-Clients that need compositor state Wayland does not expose use a Unix socket. The code is `src/ipc/`. `proto.rs` is the newline-delimited JSON protocol, version 1. `temactl` compiles that file by path and does not link the compositor. `snapshot.rs` copies `&State` into the protocol objects. It does no I/O and does not use the dispatcher.
+Clients that need compositor state Wayland does not expose use a Unix socket. `seats`, `move_device` and `focused_window` with `seat` are described in 5.9. `focused_window` with a seat uses `focused_window_on`, and `seats` is answered from `snapshot::seats`. `move_device` is checked in `answer` with `check_move_device` and applied through `IpcServerAction::MoveDevice`; `temactl seats` and `temactl move-device DEVICE SEAT` wrap them. The code is `src/ipc/`. `proto.rs` is the newline-delimited JSON protocol, version 1. `temactl` compiles that file by path and does not link the compositor. `snapshot.rs` copies `&State` into the protocol objects. It does no I/O and does not use the dispatcher.
 
 `IpcServer` is one runner model. It binds `$XDG_RUNTIME_DIR/tema-0.ipc.sock`, or `/tmp/tema-0.ipc.sock` when `XDG_RUNTIME_DIR` is unset, removes a stale file at that path, and sets the mode to `0600`. It ignores `TEMA_SOCK`. That variable is how a client finds the socket. `session_variables` in `src/process/mod.rs` puts the bound path into the forker environment and into the activation environment from section 16. A bind failure is logged and startup continues with `state.ipc_enabled` false. `Stop` unlinks the socket.
 

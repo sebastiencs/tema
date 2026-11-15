@@ -71,11 +71,16 @@ impl Object for XdgActivationV1 {
             }
             Activate { token, surface } => {
                 let surface = client.resolve_or_disconnect(surface, state, dispatcher)?;
-                let Some(_) = state.activation_tokens.consume(&token) else {
+                let Some(token_data) = state.activation_tokens.consume(&token) else {
                     log::debug!(
                         "ignoring activation request with unknown or expired token from client {:?}",
                         client.client_id()
                     );
+                    return Ok(());
+                };
+                // A tracked token always names a seat. Its seat may be gone: ignore it.
+                let Some(seat) = token_data.seat.filter(|seat| state.seats.contains(*seat)) else {
+                    log::debug!("ignoring activation: the token's seat is gone");
                     return Ok(());
                 };
                 let Some(focus) = resolve_activation_target(state, surface) else {
@@ -101,7 +106,7 @@ impl Object for XdgActivationV1 {
                 if !raised && !state.raise_root_surface(focus.surface) {
                     return Ok(());
                 }
-                set_keyboard_focus_from_surface(state, dispatcher, Some(focus));
+                set_keyboard_focus_from_surface(state, dispatcher, seat, Some(focus));
                 if let Some(bounds) = state
                     .root_surface_for_surface(focus.surface)
                     .and_then(|root_surface| state.root_surface_surface_bounds_global(root_surface))
@@ -244,10 +249,11 @@ mod tests {
         set_keyboard_focus_from_surface(
             state,
             &mut client_dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(focus_for_surface(client.client_id(), surface_id, object_id)),
         );
-        handle_keyboard_key(state, &mut client_dispatcher, 30, 1, 100);
-        state.seat.last_keyboard_trigger_serial().unwrap()
+        handle_keyboard_key(state, &mut client_dispatcher, crate::seats::SeatId::SEAT0, 30, 1, 100);
+        state.seats.seat0.last_keyboard_trigger_serial().unwrap()
     }
 
     fn issue_token(
@@ -373,15 +379,23 @@ mod tests {
             set_keyboard_focus_from_surface(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(focus_for_surface(
                     client.client_id(),
                     requester_surface_id,
                     requester_object_id,
                 )),
             );
-            handle_keyboard_key(&mut state, &mut client_dispatcher, 30, 1, 100);
+            handle_keyboard_key(
+                &mut state,
+                &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
+                30,
+                1,
+                100,
+            );
         }
-        let serial = state.seat.last_keyboard_trigger_serial().unwrap();
+        let serial = state.seats.seat0.last_keyboard_trigger_serial().unwrap();
 
         {
             let mut manager = state
@@ -457,7 +471,7 @@ mod tests {
             vec![requester_object_id, target_object_id]
         );
         assert_eq!(
-            state.seat.keyboard_focus(),
+            state.seats.seat0.keyboard_focus(),
             Some(focus_for_surface(client.client_id(), target_surface_id, target_object_id,))
         );
     }
@@ -544,15 +558,23 @@ mod tests {
             set_keyboard_focus_from_surface(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(focus_for_surface(
                     client.client_id(),
                     surface_id,
                     client.object_id(surface_id),
                 )),
             );
-            handle_keyboard_key(&mut state, &mut client_dispatcher, 30, 1, 100);
+            handle_keyboard_key(
+                &mut state,
+                &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
+                30,
+                1,
+                100,
+            );
         }
-        let serial = state.seat.last_keyboard_trigger_serial().unwrap();
+        let serial = state.seats.seat0.last_keyboard_trigger_serial().unwrap();
 
         {
             let mut manager = state
@@ -637,15 +659,23 @@ mod tests {
             set_keyboard_focus_from_surface(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(focus_for_surface(
                     client.client_id(),
                     requester_surface_id,
                     requester_object_id,
                 )),
             );
-            handle_keyboard_key(&mut state, &mut client_dispatcher, 30, 1, 100);
+            handle_keyboard_key(
+                &mut state,
+                &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
+                30,
+                1,
+                100,
+            );
         }
-        let serial = state.seat.last_keyboard_trigger_serial().unwrap();
+        let serial = state.seats.seat0.last_keyboard_trigger_serial().unwrap();
 
         {
             let mut manager = state
@@ -721,7 +751,7 @@ mod tests {
             vec![requester_object_id, target_object_id]
         );
         assert_eq!(
-            state.seat.keyboard_focus(),
+            state.seats.seat0.keyboard_focus(),
             Some(focus_for_surface(client.client_id(), requester_surface_id, requester_object_id,))
         );
     }
@@ -744,6 +774,7 @@ mod tests {
             set_keyboard_focus_from_surface(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(focus_for_surface(
                     client.client_id(),
                     requester_surface_id,
@@ -773,9 +804,57 @@ mod tests {
             vec![requester_object_id, target_object_id]
         );
         assert_eq!(
-            state.seat.keyboard_focus(),
+            state.seats.seat0.keyboard_focus(),
             Some(focus_for_surface(client.client_id(), requester_surface_id, requester_object_id,))
         );
+    }
+
+    #[test]
+    fn activation_focuses_the_tokens_seat() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
+        let target_surface_id = WlSurfaceId::from(11u32);
+        let target_object_id =
+            insert_mapped_surface(&mut state, &mut client, target_surface_id, 101);
+        let manager_id = XdgActivationV1Id::from(20u32);
+        insert_manager(&mut state, &mut client, manager_id);
+        let seat1 = state.seats.insert_test_seat("seat1");
+        let token = state.activation_tokens.issue_tracked(
+            client.client_id(),
+            Some(seat1),
+            Some(1),
+            None,
+            None,
+        );
+
+        activate(&mut state, &mut client, &mut dispatcher, manager_id, &token, target_surface_id);
+
+        assert_eq!(
+            state.seats[seat1].keyboard_focus(),
+            Some(focus_for_surface(client.client_id(), target_surface_id, target_object_id))
+        );
+        assert_eq!(state.seats.seat0.keyboard_focus(), None);
+    }
+
+    #[test]
+    fn activation_with_a_dead_seat_is_ignored() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
+        let target_surface_id = WlSurfaceId::from(11u32);
+        insert_mapped_surface(&mut state, &mut client, target_surface_id, 101);
+        let manager_id = XdgActivationV1Id::from(20u32);
+        insert_manager(&mut state, &mut client, manager_id);
+        let token = state.activation_tokens.issue_tracked(
+            client.client_id(),
+            Some(crate::seats::SeatId::TOMBSTONE),
+            Some(1),
+            None,
+            None,
+        );
+
+        activate(&mut state, &mut client, &mut dispatcher, manager_id, &token, target_surface_id);
+
+        assert_eq!(state.seats.seat0.keyboard_focus(), None);
     }
 
     #[test]
@@ -840,7 +919,7 @@ mod tests {
         assert!(state.managed_window_state(window).unwrap().urgent);
         assert!(state.workspace_is_urgent(inactive));
         assert!(!state.workspace_is_active(inactive));
-        assert_eq!(state.seat.keyboard_focus(), Some(focus));
+        assert_eq!(state.seats.seat0.keyboard_focus(), Some(focus));
         assert_eq!(workspace_state_changed(&dispatcher), 1);
         sync_workspaces(&mut state, &mut client, &mut dispatcher, workspace_manager_id);
         let urgent = ext_workspace_handle_v1::State::Urgent as u32;
@@ -854,6 +933,7 @@ mod tests {
         set_keyboard_focus_from_surface(
             &mut state,
             &mut client.test_dispatcher(&mut dispatcher),
+            crate::seats::SeatId::SEAT0,
             Some(focus_for_surface(client.client_id(), target_surface_id, target_object_id)),
         );
         assert!(!state.managed_window_state(window).unwrap().urgent);
@@ -917,7 +997,7 @@ mod tests {
         assert!(!state.workspace_is_urgent(active));
         assert_eq!(workspace_state_changed(&dispatcher), 0);
         assert_eq!(
-            state.seat.keyboard_focus(),
+            state.seats.seat0.keyboard_focus(),
             Some(focus_for_surface(client.client_id(), target_surface_id, target_object_id))
         );
     }

@@ -6,6 +6,7 @@ use crate::{
     object::{Object, Parser, RequestResult},
     protocol_generated::{wl_keyboard, Array, WaylandId, WlKeyboardId, WlSurfaceId},
     seat::empty_keys,
+    seats::SeatId,
     state::{GrabbedObject, State},
     wayland_objects::wl_display::WlDisplay,
     xkb::{KeymapBlob, Xkb},
@@ -14,11 +15,22 @@ use crate::{
 #[derive(Debug)]
 pub struct WlKeyboard {
     id: WlKeyboardId,
+    /// Seat of the `wl_seat` this keyboard was created from.
+    seat: SeatId,
 }
 
 impl WlKeyboard {
     pub fn new(id: WlKeyboardId) -> Self {
-        Self { id }
+        Self { id, seat: SeatId::SEAT0 }
+    }
+
+    pub(crate) fn on_seat(mut self, seat: SeatId) -> Self {
+        self.seat = seat;
+        self
+    }
+
+    pub(crate) fn seat(&self) -> SeatId {
+        self.seat
     }
 }
 
@@ -39,7 +51,9 @@ impl Object for WlKeyboard {
         match client.parse::<Self>(req, dispatcher)? {
             Release => {
                 if let Some(keyboard) = client.resolve(self.id, state) {
-                    state.seat.unregister_keyboard(keyboard);
+                    if state.seats.contains(self.seat) {
+                        state.seats[self.seat].unregister_keyboard(keyboard);
+                    }
                 }
                 client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
             }

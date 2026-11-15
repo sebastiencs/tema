@@ -64,6 +64,7 @@ use crate::{
         output_scheduler_id, FrameCompletionOutcome, OutputScheduler, OutputSchedulerAction,
         PresentationSubsystem, RequestFrameReason,
     },
+    seats::SeatId,
 };
 
 pub(crate) mod edid_cta;
@@ -503,6 +504,13 @@ pub struct Drm {
     /// 1x1 textures of single-pixel buffers. Declared before `renderer` so the
     /// textures drop first, while `Drm::drop` keeps the context current.
     single_pixel_textures: crate::render::single_pixel::SinglePixelTextures,
+    /// Named-cursor textures of seats other than seat0, by (seat id, output
+    /// scale in 1/120). The scale is in the key so two outputs of one GPU with
+    /// different scales do not re-upload every frame.
+    seat_cursor_textures:
+        BTreeMap<(u32, u32), (crate::cursor::CursorImageContentKey, Rc<dyn Texture>)>,
+    /// Client capture dma-bufs imported as render targets. Dropped before `renderer`.
+    capture_targets: crate::capture_dmabuf::CaptureTargetCache,
     renderer: Box<dyn Renderer>,
     gbm: GbmDevice,
     driver: Driver,
@@ -535,6 +543,7 @@ impl Drop for Drm {
             let _ = self.fd.destroy_property_blob(blob_id);
         }
         self.renderer.make_current();
+        self.capture_targets.clear_blocking();
         self.outputs.clear();
     }
 }
@@ -774,6 +783,9 @@ type SurfaceKey = Resolved<WlSurfaceId>;
 enum SceneItemKey {
     Surface(SurfaceKey),
     Cursor,
+    /// A cursor of a seat other than seat0: the seat id's `as_u32()` and the
+    /// item's index among that seat's cursor items.
+    SeatCursor(u32, u32),
     ClosingSnapshot(u64),
     LockBlank,
 }
@@ -1652,6 +1664,7 @@ fn scene_blocks_tearing(
 ) -> bool {
     scene.iter().any(|item| match item.key {
         SceneItemKey::Cursor => false,
+        SceneItemKey::SeatCursor(..) => true,
         SceneItemKey::ClosingSnapshot(_) | SceneItemKey::LockBlank => true,
         SceneItemKey::Surface(_) => {
             item.surface_key
@@ -2367,6 +2380,17 @@ impl Drm {
         self.renderer.make_current();
     }
 
+    pub(crate) fn forget_seat_cursor(&mut self, seat: SeatId) {
+        if !seat_cursor_cache_has_seat(&self.seat_cursor_textures, seat) {
+            return;
+        }
+        // A GLES texture must be deleted with this device's context current
+        // (`requires_device_context_on_drop`); this runs from IPC, reload or a
+        // binding, where no context is current.
+        self.bind_context();
+        seat_cursor_cache_drop_seat(&mut self.seat_cursor_textures, seat);
+    }
+
     fn output(&self, drm_crtc_id: u32) -> Option<&DrmOutput> {
         self.outputs.get(&drm_crtc_id)
     }
@@ -2907,6 +2931,8 @@ impl Drm {
             resources,
             outputs,
             single_pixel_textures: Default::default(),
+            seat_cursor_textures: BTreeMap::new(),
+            capture_targets: Default::default(),
             renderer,
             gbm,
             driver,
@@ -3604,6 +3630,41 @@ impl Drm {
                 Some((mapped, modifiers))
             })
             .collect()
+    }
+
+    /// Formats and modifiers this device's renderer can draw into. Capture destinations use them.
+    pub(crate) fn capture_render_formats(&self) -> &[crate::render::FormatSupport] {
+        &self.renderer.capabilities().render_formats
+    }
+
+    /// Formats and modifiers this device's renderer can sample. A client capture buffer must
+    /// also pass linux-dmabuf's sampling test, so constraints intersect with these.
+    pub(crate) fn capture_sample_formats(&self) -> &[crate::render::FormatSupport] {
+        self.renderer.sampleable_formats()
+    }
+
+    /// Format of the buffer this output renders into now. `None` for an unknown CRTC.
+    pub(crate) fn output_render_format(&self, drm_crtc_id: u32) -> Option<&'static Format> {
+        self.output(drm_crtc_id)?
+            .render_buffer()
+            .bo
+            .dmabuf()
+            .map(|dmabuf| dmabuf.format)
+    }
+
+    /// The output's current render buffer can be sampled as a texture (probed at creation).
+    pub(crate) fn output_buffer_sampleable(&self, drm_crtc_id: u32) -> bool {
+        self.output(drm_crtc_id)
+            .is_some_and(|output| output.render_buffer().capture_sampleable)
+    }
+
+    /// Drop imported capture targets whose buffer is gone and whose last copy finished.
+    pub(crate) fn prune_capture_targets(&mut self) {
+        if self.capture_targets.is_empty() {
+            return;
+        }
+        self.renderer.make_current();
+        self.capture_targets.prune();
     }
 
     fn render_output(
@@ -5361,10 +5422,14 @@ impl Drm {
         let target = renderer.import_output_target(dmabuf).map_err(|error| {
             std::io::Error::other(format!("renderer output import failed: {error}"))
         })?;
+        let capture_sampleable =
+            !is_cursor && crate::capture_dmabuf::probe_capture_sampleable(renderer, dmabuf);
 
         Ok(RenderBuffer {
+            capture_source: None,
             width,
             height,
+            capture_sampleable,
             target: ManuallyDrop::new(target),
             drm_fb: ManuallyDrop::new(drm_fb),
             bo: ManuallyDrop::new(bo),
@@ -5919,8 +5984,12 @@ mod gem_import_tests {
 /// One scanout buffer. Drop deletes the GPU target, then the DRM framebuffer, then the GBM BO.
 #[derive(Debug)]
 struct RenderBuffer {
+    /// This buffer imported as a texture for capture copies. Dropped first.
+    capture_source: Option<Rc<dyn Texture>>,
     width: i32,
     height: i32,
+    /// This buffer imports as a sampled texture, so dma-buf captures can copy from it.
+    capture_sampleable: bool,
     target: ManuallyDrop<Box<dyn RenderTarget>>,
     drm_fb: ManuallyDrop<DrmFrameBuffer>,
     bo: ManuallyDrop<BufferObject>,
@@ -5938,6 +6007,7 @@ impl RenderBuffer {
 
 impl Drop for RenderBuffer {
     fn drop(&mut self) {
+        self.capture_source = None;
         unsafe {
             ManuallyDrop::drop(&mut self.target);
             ManuallyDrop::drop(&mut self.drm_fb);
@@ -6346,6 +6416,20 @@ pub(crate) fn flush_deferred_content_types(
 pub fn request_active_output(state: &State, dispatcher: &mut Dispatcher) {
     let Some(output_id) = state.active_output_id() else {
         log::warn!("request_active_output: no active logical output");
+        return;
+    };
+
+    request_output(state, output_id, dispatcher);
+}
+
+/// Redraw the output `seat` is acting on (its pointer, else its keyboard focus).
+pub fn request_active_output_for_seat(
+    state: &State,
+    seat: crate::seats::SeatId,
+    dispatcher: &mut Dispatcher,
+) {
+    let Some(output_id) = state.active_output_id_for_seat(seat) else {
+        log::warn!("request_active_output_for_seat: no active logical output");
         return;
     };
 
@@ -6781,6 +6865,73 @@ fn read_output_capture_copies(
         .collect()
 }
 
+/// Texture view of an output render buffer, imported once. Capture copies sample it.
+fn render_buffer_capture_source(
+    renderer: &mut dyn Renderer,
+    buffer: &mut RenderBuffer,
+) -> Result<Rc<dyn Texture>, crate::render::RendererError> {
+    if let Some(texture) = &buffer.capture_source {
+        return Ok(Rc::clone(texture));
+    }
+    let Some(dmabuf) = buffer.bo.dmabuf() else {
+        return Err(crate::render::RendererError::ImportFailed);
+    };
+    let texture = renderer.import_dmabuf(dmabuf)?;
+    buffer.capture_source = Some(Rc::clone(&texture));
+    Ok(texture)
+}
+
+/// GPU copies of this frame into client dma-bufs, one result per job.
+fn copy_output_capture_dmabufs(
+    drm: &mut Drm,
+    drm_crtc_id: u32,
+    output_fence: Option<&std::os::fd::OwnedFd>,
+    jobs: Vec<crate::capture::DmabufCopyJob>,
+    cursor: Option<&crate::capture::CaptureCursorImage>,
+) -> Vec<crate::capture::DmabufCopyResult> {
+    let sync_mode = crate::capture_dmabuf::capture_sync_mode(&*drm.renderer);
+    let Drm { renderer, outputs, capture_targets, .. } = drm;
+    let renderer: &mut dyn Renderer = &mut **renderer;
+    let source = match outputs.get_mut(&drm_crtc_id) {
+        Some(output) => {
+            let buffer = output.pipeline.render_buffer_mut();
+            let size = (buffer.width, buffer.height);
+            render_buffer_capture_source(&mut *renderer, buffer).map(|texture| (texture, size))
+        }
+        None => Err(crate::render::RendererError::RenderFailed),
+    };
+    if let Err(error) = &source {
+        log::warn!("output buffer cannot be sampled for a dma-buf capture: {error}");
+    }
+    jobs.into_iter()
+        .map(|job| {
+            // A source failure is not the client's buffer: report `unknown`.
+            let result = match &source {
+                Ok((texture, size)) => {
+                    let cursor = if job.cursor == crate::capture::CaptureCursor::Painted {
+                        cursor
+                    } else {
+                        None
+                    };
+                    crate::capture_dmabuf::copy_output_to_dmabuf(
+                        &mut *renderer,
+                        &mut *capture_targets,
+                        Rc::clone(texture),
+                        *size,
+                        &job.content,
+                        job.rect,
+                        cursor,
+                        sync_mode,
+                        output_fence,
+                    )
+                }
+                Err(_) => Err(crate::render::RendererError::RenderFailed),
+            };
+            crate::capture::DmabufCopyResult { job_id: job.job_id, result }
+        })
+        .collect()
+}
+
 struct PreparedToplevelCapture {
     job_id: crate::capture::CaptureJobId,
     key: crate::capture::ToplevelKey,
@@ -6790,6 +6941,10 @@ struct PreparedToplevelCapture {
     scale: crate::state::FractionalScale,
     snapshots: Vec<crate::wayland_objects::wl_surface::SurfaceRenderState>,
     visual: Option<RootSurfaceVisualState>,
+    /// Client dma-buf of a dma-buf job. `None` for SHM.
+    dmabuf: Option<Rc<crate::buffer_content::BufferContent>>,
+    /// Painted cursor for a dma-buf job. SHM jobs blend it on the CPU later.
+    cursor: Option<crate::capture::CaptureCursorImage>,
 }
 
 struct RenderedToplevelCapture {
@@ -6798,6 +6953,8 @@ struct RenderedToplevelCapture {
     bounds_height: i32,
     damage: Vec<crate::capture::CapturePixelRect>,
     copy: crate::capture::RenderedOutputCopy,
+    /// Result of a GPU copy into a client dma-buf. `None` for the SHM readback path.
+    gpu: Option<Result<Option<std::os::fd::OwnedFd>, crate::render::RendererError>>,
 }
 
 fn sample_pending_toplevel_captures(
@@ -6828,6 +6985,15 @@ fn sample_pending_toplevel_captures(
         let snapshots = crate::capture::peek_toplevel_snapshots(state, key);
         let visual = crate::capture::toplevel_root_surface(state, key)
             .and_then(|root| state.root_surface_visual_state(root));
+        let dmabuf = crate::capture::job_dmabuf_content(state, job_id);
+        let cursor = if dmabuf.is_some()
+            && crate::capture::capture_job_cursor(state, job_id)
+                == Some(crate::capture::CaptureCursor::Painted)
+        {
+            crate::capture::toplevel_cursor_image(state, key)
+        } else {
+            None
+        };
         prepared.push(PreparedToplevelCapture {
             job_id,
             key,
@@ -6837,6 +7003,8 @@ fn sample_pending_toplevel_captures(
             scale,
             snapshots,
             visual,
+            dmabuf,
+            cursor,
         });
     }
     let rendered = {
@@ -6846,6 +7014,19 @@ fn sample_pending_toplevel_captures(
     };
     let timestamp = crate::capture::capture_timestamp_now();
     for mut item in rendered {
+        if let Some(gpu) = item.gpu.take() {
+            crate::capture::apply_dmabuf_toplevel(
+                &mut state.capture,
+                item.key,
+                item.bounds_width,
+                item.bounds_height,
+                &item.damage,
+                item.copy.job_id,
+                gpu,
+                timestamp,
+            );
+            continue;
+        }
         if crate::capture::capture_job_cursor(state, item.copy.job_id)
             == Some(crate::capture::CaptureCursor::Painted)
         {
@@ -6867,6 +7048,27 @@ fn sample_pending_toplevel_captures(
             timestamp,
         );
     }
+}
+
+/// Snapshot damage of a toplevel in its capture buffer pixels.
+fn toplevel_snapshot_damage(
+    snapshots: &[crate::wayland_objects::wl_surface::SurfaceRenderState],
+    bounds: RectI,
+    scale: crate::state::FractionalScale,
+) -> Vec<crate::capture::CapturePixelRect> {
+    snapshots
+        .iter()
+        .flat_map(|snapshot| snapshot.damage.rects().iter().copied())
+        .filter_map(|rect| {
+            let physical = rect.translate(-bounds.x, -bounds.y).scaled_out(scale)?;
+            Some(crate::capture::CapturePixelRect {
+                x: physical.x,
+                y: physical.y,
+                width: physical.width,
+                height: physical.height,
+            })
+        })
+        .collect()
 }
 
 fn render_prepared_toplevels(
@@ -6891,6 +7093,7 @@ fn render_prepared_toplevels(
                     stride: 0,
                     read_ok: false,
                 },
+                gpu: None,
             };
             let Some(bounds) = item.bounds else {
                 return failed(0, 0);
@@ -6958,6 +7161,32 @@ fn render_prepared_toplevels(
                     (buffer.width, buffer.height)
                 })
                 .unwrap_or((pixel_width, pixel_height));
+            if let Some(content) = item.dmabuf.as_ref() {
+                let sync_mode = crate::capture_dmabuf::capture_sync_mode(&*drm.renderer);
+                let Drm { renderer, capture_targets, .. } = &mut *drm;
+                let gpu = crate::capture_dmabuf::render_toplevel_to_dmabuf(
+                    &mut **renderer,
+                    &mut *capture_targets,
+                    content,
+                    recipe,
+                    item.cursor.as_ref(),
+                    sync_mode,
+                    (reference_width, reference_height),
+                );
+                return RenderedToplevelCapture {
+                    key: item.key,
+                    bounds_width: pixel_width,
+                    bounds_height: pixel_height,
+                    damage: toplevel_snapshot_damage(&item.snapshots, bounds, item.scale),
+                    copy: crate::capture::RenderedOutputCopy {
+                        job_id: item.job_id,
+                        bytes: Vec::new(),
+                        stride: 0,
+                        read_ok: gpu.is_ok(),
+                    },
+                    gpu: Some(gpu),
+                };
+            }
             let mut target = match drm
                 .renderer
                 .create_offscreen_target(pixel_width, pixel_height)
@@ -6994,22 +7223,7 @@ fn render_prepared_toplevels(
                 .renderer
                 .readback(&*target, capture_rect, stride, &mut bytes)
                 .is_ok();
-            let damage = item
-                .snapshots
-                .iter()
-                .flat_map(|snapshot| snapshot.damage.rects().iter().copied())
-                .filter_map(|rect| {
-                    let physical = rect
-                        .translate(-bounds.x, -bounds.y)
-                        .scaled_out(item.scale)?;
-                    Some(crate::capture::CapturePixelRect {
-                        x: physical.x,
-                        y: physical.y,
-                        width: physical.width,
-                        height: physical.height,
-                    })
-                })
-                .collect();
+            let damage = toplevel_snapshot_damage(&item.snapshots, bounds, item.scale);
             RenderedToplevelCapture {
                 key: item.key,
                 bounds_width: pixel_width,
@@ -7021,6 +7235,7 @@ fn render_prepared_toplevels(
                     stride,
                     read_ok,
                 },
+                gpu: None,
             }
         })
         .collect()
@@ -7279,6 +7494,12 @@ impl DrmOutputModel {
                             drm_crtc_id,
                             self.output_id,
                         );
+                        crate::capture::start_capture_fence_waiters(state, dispatcher);
+                        crate::capture::publish_screencopy(state, dispatcher);
+                        crate::capture::publish_ext_frames(state, dispatcher);
+                        if !crate::capture::dmabuf_jobs_pending(&state.capture, self.drm_id) {
+                            state.drm.get_mut(self.drm_id).prune_capture_targets();
+                        }
                         return;
                     }
                     Err(error) => {
@@ -7401,6 +7622,34 @@ impl DrmOutputModel {
                         transform,
                         &frame_damage,
                         copies,
+                        crate::capture::capture_timestamp_now(),
+                    );
+                    let dmabuf_jobs = crate::capture::output_dmabuf_jobs(
+                        &state.capture,
+                        &state.objects,
+                        self.output_id,
+                    );
+                    let results = if dmabuf_jobs.is_empty() {
+                        Vec::new()
+                    } else {
+                        copy_output_capture_dmabufs(
+                            drm,
+                            drm_crtc_id,
+                            render_completion.in_fence_fd.as_ref(),
+                            dmabuf_jobs,
+                            capture_cursor.as_ref(),
+                        )
+                    };
+                    // Always run: a queued dma-buf job whose buffer is gone is skipped by output_dmabuf_jobs and must still be failed here.
+                    crate::capture::apply_dmabuf_output_copies(
+                        &mut state.capture,
+                        self.output_id,
+                        mode_width,
+                        mode_height,
+                        scale,
+                        transform,
+                        &frame_damage,
+                        results,
                         crate::capture::capture_timestamp_now(),
                     );
                 }
@@ -7719,8 +7968,12 @@ impl DrmOutputModel {
             }
         }
         sample_pending_toplevel_captures(state, self.drm_id, drm_crtc_id, self.output_id);
+        crate::capture::start_capture_fence_waiters(state, dispatcher);
         crate::capture::publish_screencopy(state, dispatcher);
         crate::capture::publish_ext_frames(state, dispatcher);
+        if !crate::capture::dmabuf_jobs_pending(&state.capture, self.drm_id) {
+            state.drm.get_mut(self.drm_id).prune_capture_targets();
+        }
     }
 
     fn handle_flip_complete(
@@ -8623,14 +8876,15 @@ fn effect_transition_requires_full_redraw(has_effects: bool, had_effects_last_fr
 
 fn collect_named_cursor_render_item(
     state: &mut crate::state::State,
+    seat: crate::seats::SeatId,
     drm_id: DrmId,
     output_bounds: RectI,
     output_scale: crate::state::FractionalScale,
     now_msec: u32,
 ) -> Option<(SceneItem, Option<u32>)> {
-    let (pointer_x, pointer_y) = state.seat.pointer_position();
-    let pixels = cursor_theme_pixels(state.seat.theme_cursor_size(), output_scale);
-    match state.seat.named_cursor_frame_at(pixels, now_msec) {
+    let (pointer_x, pointer_y) = state.seats[seat].pointer_position();
+    let pixels = cursor_theme_pixels(state.seats[seat].theme_cursor_size(), output_scale);
+    match state.seats[seat].named_cursor_frame_at(pixels, now_msec) {
         Some((image, next_frame_in_msec)) => {
             let hotspot_x = logical_from_pixels(output_scale, image.hotspot_x);
             let hotspot_y = logical_from_pixels(output_scale, image.hotspot_y);
@@ -8648,12 +8902,27 @@ fn collect_named_cursor_render_item(
                 return None;
             }
 
-            let texture = state
-                .drm
-                .get_mut(drm_id)
-                .renderer
-                .upload_rgba(&image.pixels_rgba, image.width, image.height)
-                .ok()?;
+            let content_key = image.content_key();
+            let drm = state.drm.get_mut(drm_id);
+            let cache_key = seat_cursor_cache_key(seat, output_scale);
+            let cached = cache_key
+                .and_then(|key| drm.seat_cursor_textures.get(&key))
+                .filter(|(key, _)| *key == content_key)
+                .map(|(_, texture)| Rc::clone(texture));
+            let texture = match cached {
+                Some(texture) => texture,
+                None => {
+                    let texture = drm
+                        .renderer
+                        .upload_rgba(&image.pixels_rgba, image.width, image.height)
+                        .ok()?;
+                    if let Some(key) = cache_key {
+                        drm.seat_cursor_textures
+                            .insert(key, (content_key, Rc::clone(&texture)));
+                    }
+                    texture
+                }
+            };
             Some((
                 SceneItem {
                     state: SceneItemState {
@@ -8728,11 +8997,119 @@ fn collect_submission_metadata(
     (scene, frame_callback_surfaces, presentation_feedbacks)
 }
 
+/// Seats whose cursor is composited into frames (never on the cursor plane):
+/// every live seat except seat0 that has a pointer device or a virtual
+/// pointer and a visible cursor.
+pub(crate) fn secondary_cursor_seats(state: &crate::state::State) -> Vec<SeatId> {
+    state
+        .seats
+        .iter()
+        .filter(|(seat, seat_state)| {
+            *seat != SeatId::SEAT0 && seat_state.has_pointer() && seat_state.cursor_is_visible()
+        })
+        .map(|(seat, _)| seat)
+        .collect()
+}
+
+/// seat0 draws its cursor (plane or software) unless it has neither a
+/// pointer device nor a virtual pointer while some libinput pointer device
+/// exists (all mice were moved to other seats). With no pointer device at
+/// all (nested sessions, tests) it draws as today.
+pub(crate) fn seat0_draws_cursor(state: &crate::state::State) -> bool {
+    state.seats[SeatId::SEAT0].has_pointer()
+        || !state.inputs.iter().any(|(_, input)| input.has_pointer())
+}
+
+/// Give every item of a secondary seat's cursor that seat's key, indexed so
+/// that keys stay unique across seats and across subsurfaces.
+fn assign_seat_cursor_keys(seat: SeatId, items: &mut [SceneItem]) {
+    for (index, item) in items.iter_mut().enumerate() {
+        item.state.key = SceneItemKey::SeatCursor(seat.as_u32(), index as u32);
+    }
+}
+
+/// Cache key of a secondary seat's named-cursor texture, or `None` for seat0,
+/// which bypasses the cache.
+fn seat_cursor_cache_key(seat: SeatId, scale: crate::state::FractionalScale) -> Option<(u32, u32)> {
+    (seat != SeatId::SEAT0).then(|| (seat.as_u32(), scale.as_v120()))
+}
+
+/// Whether the cache holds any entry of `seat`.
+fn seat_cursor_cache_has_seat<V>(cache: &BTreeMap<(u32, u32), V>, seat: SeatId) -> bool {
+    cache.keys().any(|(id, _)| *id == seat.as_u32())
+}
+
+/// Drop every cache entry of `seat`, keeping the other seats' entries.
+fn seat_cursor_cache_drop_seat<V>(cache: &mut BTreeMap<(u32, u32), V>, seat: SeatId) {
+    cache.retain(|(id, _), _| *id != seat.as_u32());
+}
+
+/// The seat0 cursor plane request for an output, `None` while seat0 does not
+/// draw a cursor (see `seat0_draws_cursor`).
+fn seat0_cursor_plane_request(
+    state: &mut crate::state::State,
+    output_id: OutputId,
+    frame_time_msec: u32,
+) -> Option<CursorPlaneRequest> {
+    if !seat0_draws_cursor(state) {
+        return None;
+    }
+    build_cursor_plane_request(state, SeatId::SEAT0, output_id, frame_time_msec)
+}
+
+/// Cursors of seats other than seat0, composited as overlay items.
+///
+/// Consequences: on an output showing another seat's cursor, tearing is off
+/// and direct scanout is not used (an overlay item sits above the content),
+/// and a cursor appearing or disappearing changes the scene's key order,
+/// which `scene_change_damage` treats as a full redraw of that output.
+/// Their items are not drawn on the protected lock-blank frame, because that
+/// path does not call the output-view function.
+fn append_secondary_seat_cursors(
+    state: &mut crate::state::State,
+    drm_id: DrmId,
+    drm_crtc_id: u32,
+    output_bounds: RectI,
+    frame_time_msec: u32,
+    output_scale: crate::state::FractionalScale,
+    output_color: &ImageDescription,
+    items: &mut Vec<SceneItem>,
+    frame_elements: &mut Vec<RecordedFrameElement>,
+    retired_candidates: &mut Vec<RetiredBufferCandidate>,
+) -> Option<u32> {
+    let mut next_frame_in_msec: Option<u32> = None;
+    for seat in secondary_cursor_seats(state) {
+        let (mut seat_items, delay) = collect_software_cursor_items(
+            state,
+            seat,
+            drm_id,
+            drm_crtc_id,
+            output_bounds,
+            frame_time_msec,
+            output_scale,
+            output_color,
+            retired_candidates,
+        );
+        // Every item of another seat's cursor gets that seat's key: a named
+        // cursor (key `Cursor`) and a client cursor surface (key
+        // `Surface(..)`) alike, so two seats showing the same cursor
+        // `wl_surface` never produce duplicate keys.
+        // The index keeps keys unique when a cursor surface has subsurfaces.
+        assign_seat_cursor_keys(seat, &mut seat_items);
+        append_overlay_items(items, frame_elements, |items| items.extend(seat_items));
+        next_frame_in_msec = match (next_frame_in_msec, delay) {
+            (Some(current), Some(delay)) => Some(current.min(delay)),
+            (current, delay) => current.or(delay),
+        };
+    }
+    next_frame_in_msec
+}
+
 fn capture_cursor_overlay(
     state: &mut crate::state::State,
     output_id: OutputId,
 ) -> Option<crate::capture::CaptureCursorImage> {
-    let request = build_cursor_plane_request(state, output_id, monotonic_time_msec())?;
+    let request = seat0_cursor_plane_request(state, output_id, monotonic_time_msec())?;
     let output = state.outputs.try_get(output_id)?;
     let (argb, stride, pixel_width, pixel_height) = match &request.upload {
         CursorPlaneUploadSource::Named { image } => {
@@ -9215,10 +9592,12 @@ fn append_overlay_items(
 
 fn collect_cursor_surface_snapshots(
     state: &mut crate::state::State,
+    seat: crate::seats::SeatId,
     retired_candidates: &mut Vec<RetiredBufferCandidate>,
 ) -> Vec<crate::wayland_objects::wl_surface::SurfaceRenderState> {
-    let (pointer_x, pointer_y) = state.seat.pointer_position();
-    let Some(CursorSourceRef::Surface { cursor, .. }) = state.seat.visible_cursor_source() else {
+    let (pointer_x, pointer_y) = state.seats[seat].pointer_position();
+    let Some(CursorSourceRef::Surface { cursor, .. }) = state.seats[seat].visible_cursor_source()
+    else {
         return Vec::new();
     };
     let Some(surface) = state
@@ -9245,6 +9624,7 @@ fn collect_cursor_surface_snapshots(
 
 fn collect_software_cursor_items(
     state: &mut crate::state::State,
+    seat: crate::seats::SeatId,
     drm_id: DrmId,
     drm_crtc_id: u32,
     output_bounds: RectI,
@@ -9255,6 +9635,7 @@ fn collect_software_cursor_items(
 ) -> (Vec<SceneItem>, Option<u32>) {
     if let Some((item, next_frame_in_msec)) = collect_named_cursor_render_item(
         state,
+        seat,
         drm_id,
         output_bounds,
         output_scale,
@@ -9262,10 +9643,10 @@ fn collect_software_cursor_items(
     ) {
         return (vec![item], next_frame_in_msec);
     }
-    if !matches!(state.seat.visible_cursor_source(), Some(CursorSourceRef::Surface { .. })) {
+    if !matches!(state.seats[seat].visible_cursor_source(), Some(CursorSourceRef::Surface { .. })) {
         return (Vec::new(), None);
     }
-    let cursor_snapshots = collect_cursor_surface_snapshots(state, retired_candidates);
+    let cursor_snapshots = collect_cursor_surface_snapshots(state, seat, retired_candidates);
     let (objects, drm_map) = (&mut state.objects, &mut state.drm);
     let drm = drm_map.get_mut(drm_id);
     let drm_fd = drm.fd();
@@ -9327,13 +9708,14 @@ fn build_named_cursor_plane_request(
 
 fn build_surface_cursor_plane_request(
     state: &crate::state::State,
+    seat: crate::seats::SeatId,
     cursor: &crate::cursor::CursorSurface,
     output_origin: (i32, i32),
     output_bounds: RectI,
     scale: crate::state::FractionalScale,
     output_color: &ImageDescription,
 ) -> Option<CursorPlaneRequest> {
-    let (pointer_x, pointer_y) = state.seat.pointer_position();
+    let (pointer_x, pointer_y) = state.seats[seat].pointer_position();
     let surface = state
         .objects
         .try_ref_object::<WlSurface>(cursor.surface.object_id())?;
@@ -9400,6 +9782,7 @@ fn build_surface_cursor_plane_request(
 
 fn build_cursor_plane_request(
     state: &mut crate::state::State,
+    seat: crate::seats::SeatId,
     output_id: OutputId,
     frame_time_msec: u32,
 ) -> Option<CursorPlaneRequest> {
@@ -9413,27 +9796,28 @@ fn build_cursor_plane_request(
         )
     };
     let named = matches!(
-        state.seat.visible_cursor_source_at(frame_time_msec),
+        state.seats[seat].visible_cursor_source_at(frame_time_msec),
         Some(CursorSourceRef::Named { .. })
     );
     if named {
-        let pixels = cursor_theme_pixels(state.seat.theme_cursor_size(), scale);
+        let pixels = cursor_theme_pixels(state.seats[seat].theme_cursor_size(), scale);
         let (image, next_frame_in_msec) =
-            state.seat.named_cursor_frame_at(pixels, frame_time_msec)?;
+            state.seats[seat].named_cursor_frame_at(pixels, frame_time_msec)?;
         return Some(build_named_cursor_plane_request(
-            state.seat.pointer_position(),
+            state.seats[seat].pointer_position(),
             output_origin,
             scale,
             image,
             next_frame_in_msec,
         ));
     }
-    let cursor = match state.seat.visible_cursor_source_at(frame_time_msec)? {
+    let cursor = match state.seats[seat].visible_cursor_source_at(frame_time_msec)? {
         CursorSourceRef::Surface { cursor } => cursor.clone(),
         CursorSourceRef::Named { .. } => return None,
     };
     build_surface_cursor_plane_request(
         state,
+        seat,
         &cursor,
         output_origin,
         output_bounds,
@@ -10233,9 +10617,23 @@ fn collect_render_items_for_output_view(
         &mut frame_elements,
         &mut retired_candidates,
     );
+    let secondary_cursor_delay_msec = append_secondary_seat_cursors(
+        state,
+        drm_id,
+        drm_crtc_id,
+        output_bounds,
+        frame_time_msec,
+        output_scale,
+        &output_color,
+        &mut items,
+        &mut frame_elements,
+        &mut retired_candidates,
+    );
 
+    // seat0 draws its cursor only while it has a pointer (see `seat0_draws_cursor`).
+    let seat0_cursor = seat0_draws_cursor(state);
     let cursor_plane = {
-        let cursor_request = build_cursor_plane_request(state, output_id, frame_time_msec);
+        let cursor_request = seat0_cursor_plane_request(state, output_id, frame_time_msec);
         let allow_cursor_plane = {
             let drm = state.drm.get_mut(drm_id);
             cursor_request.is_some()
@@ -10257,9 +10655,10 @@ fn collect_render_items_for_output_view(
             None
         }
     };
-    let (software_cursor_items, software_cursor_animation_delay_msec) =
+    let (software_cursor_items, software_cursor_animation_delay_msec) = if seat0_cursor {
         collect_software_cursor_items(
             state,
+            SeatId::SEAT0,
             drm_id,
             drm_crtc_id,
             output_bounds,
@@ -10267,10 +10666,17 @@ fn collect_render_items_for_output_view(
             output_scale,
             &output_color,
             &mut retired_candidates,
-        );
+        )
+    } else {
+        (Vec::new(), None)
+    };
     if cursor_animation_delay_msec.is_none() {
         cursor_animation_delay_msec = software_cursor_animation_delay_msec;
     }
+    cursor_animation_delay_msec = match (cursor_animation_delay_msec, secondary_cursor_delay_msec) {
+        (Some(current), Some(delay)) => Some(current.min(delay)),
+        (current, delay) => current.or(delay),
+    };
 
     for retired in retired_candidates {
         deferred_releases.push(DeferredRelease::from_candidate(retired));
@@ -10314,15 +10720,18 @@ fn collect_overlay_render_items(
             items,
             retired_candidates,
         );
-        collect_dnd_render_items(
-            state,
-            drm_id,
-            drm_crtc_id,
-            output_id,
-            output_bounds,
-            items,
-            retired_candidates,
-        );
+        for seat in state.seats.ids() {
+            collect_dnd_render_items(
+                state,
+                seat,
+                drm_id,
+                drm_crtc_id,
+                output_id,
+                output_bounds,
+                items,
+                retired_candidates,
+            );
+        }
     });
 }
 
@@ -10335,7 +10744,11 @@ fn collect_input_popup_render_items(
     items: &mut Vec<SceneItem>,
     retired_candidates: &mut Vec<RetiredBufferCandidate>,
 ) {
-    let popups = state.seat.ime.input_popups().to_vec();
+    let popups: Vec<_> = state
+        .seats
+        .iter()
+        .flat_map(|(_, seat)| seat.ime.input_popups().iter().copied())
+        .collect();
     let output_color = output_color_description(state, output_id);
     for popup in popups {
         let Some(global) = popup.global else {
@@ -10391,6 +10804,7 @@ fn collect_input_popup_render_items(
 
 fn collect_dnd_render_items(
     state: &mut State,
+    seat: crate::seats::SeatId,
     drm_id: DrmId,
     drm_crtc_id: u32,
     output_id: OutputId,
@@ -10398,7 +10812,7 @@ fn collect_dnd_render_items(
     items: &mut Vec<SceneItem>,
     retired_candidates: &mut Vec<RetiredBufferCandidate>,
 ) {
-    let Some(drag) = state.seat.active_drag() else {
+    let Some(drag) = state.seats[seat].active_drag() else {
         return;
     };
     let Some(root_surface) = drag.icon_surface else {
@@ -10407,7 +10821,7 @@ fn collect_dnd_render_items(
     let Some(surface) = root_surface.try_ref(state) else {
         return;
     };
-    let (pointer_x, pointer_y) = state.seat.pointer_position();
+    let (pointer_x, pointer_y) = state.seats[seat].pointer_position();
     let (root_x, root_y) = surface.root_position();
     let base_x = pointer_x.round() as i32 - root_x;
     let base_y = pointer_y.round() as i32 - root_y;
@@ -10423,7 +10837,7 @@ fn collect_dnd_render_items(
         if owns_output != output_id && !bounds.intersects(output_bounds) {
             return;
         }
-    } else if state.active_output_id() != Some(output_id) {
+    } else if state.active_output_id_for_seat(seat) != Some(output_id) {
         return;
     }
     let mut snapshots = Vec::new();
@@ -11224,7 +11638,7 @@ mod window_animation_tests {
     fn unchanged_focus_start_schedules_a_wakeup_without_damage() {
         let mut state = state_for_tests();
         let (output_id, surface) = mapped_focus_target(&mut state);
-        state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
 
         let mut manager = VisualAnimationPump::new();
         let mut dispatcher = Dispatcher::default();
@@ -11238,7 +11652,7 @@ mod window_animation_tests {
     fn changed_focus_sample_damages_the_output() {
         let mut state = state_for_tests();
         let (output_id, surface) = mapped_focus_target(&mut state);
-        state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
         let now = Instant::now();
         let mut manager = VisualAnimationPump::new();
         let mut dispatcher = Dispatcher::default();
@@ -11256,7 +11670,7 @@ mod window_animation_tests {
     fn settled_focus_track_stops_scheduling() {
         let mut state = state_for_tests();
         let (output_id, surface) = mapped_focus_target(&mut state);
-        state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
         state.config.animations.set_focus_duration_msec(0);
         let mut manager = VisualAnimationPump::new();
         let mut dispatcher = Dispatcher::default();
@@ -11274,7 +11688,7 @@ mod window_animation_tests {
     fn repeated_output_sampling_follows_elapsed_time() {
         let mut state = state_for_tests();
         let (output_id, surface) = mapped_focus_target(&mut state);
-        state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
         let now = Instant::now();
         let mut manager = VisualAnimationPump::new();
         let mut dispatcher = Dispatcher::default();
@@ -11595,6 +12009,7 @@ mod window_animation_tests {
         crate::config::execute_action(
             &mut state,
             &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
             crate::config::CompositorAction::WorkspaceNext,
         );
         assert!(state.workspace_is_active(workspaces[1]));
@@ -11608,6 +12023,7 @@ mod window_animation_tests {
         crate::config::execute_action(
             &mut state,
             &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
             crate::config::CompositorAction::WorkspacePrevious,
         );
         assert!(state.workspace_is_active(workspaces[0]));
@@ -11615,6 +12031,7 @@ mod window_animation_tests {
         assert!(state.activate_workspace(workspaces[3]));
         assert_eq!(
             state.activate_adjacent_workspace(
+                crate::seats::SeatId::SEAT0,
                 crate::visual_animation::WorkspaceTransitionDirection::Next
             ),
             Some(group_id)
@@ -11622,6 +12039,7 @@ mod window_animation_tests {
         assert!(state.workspace_is_active(workspaces[0]));
         assert_eq!(
             state.activate_adjacent_workspace(
+                crate::seats::SeatId::SEAT0,
                 crate::visual_animation::WorkspaceTransitionDirection::Previous
             ),
             Some(group_id)
@@ -13455,8 +13873,8 @@ mod presentation_timing_tests {
             mode_blob_replaced, multiplier_hides_opaque_region, optional_plane_attempts,
             pending_modeset_scope, primary_plane_geometry, rejected_explicit_kms_sync,
             render_buffer_commit_flags, render_commit_attempts,
-            render_planner::select_presentation_output_for_scene, request_output,
-            request_outputs_for_rects, retired_mode_blob, rgba_to_drm_argb8888,
+            render_planner::select_presentation_output_for_scene, request_active_output_for_seat,
+            request_output, request_outputs_for_rects, retired_mode_blob, rgba_to_drm_argb8888,
             scene_item_requires_compositor_compositing, select_cursor_upload_slot,
             submitted_frame_feedbacks_for_discard, surface_allows_direct_scanout, AsyncFencePlan,
             AsyncFlipBlock, AsyncFlipGate, AsyncFlipStep, CommittedCursor, ContentTypeWrite,
@@ -14202,6 +14620,7 @@ mod presentation_timing_tests {
         let output_color = state.color_manager.srgb_gamma22();
         let request = build_surface_cursor_plane_request(
             &state,
+            crate::seats::SeatId::SEAT0,
             &CursorSurface {
                 surface: crate::clients::Resolved::new(
                     ClientId::from_raw(1),
@@ -14283,6 +14702,7 @@ mod presentation_timing_tests {
         };
         assert!(build_surface_cursor_plane_request(
             &state,
+            crate::seats::SeatId::SEAT0,
             &cursor,
             (0, 0),
             RectI::new(0, 0, 100, 100).unwrap(),
@@ -14301,6 +14721,7 @@ mod presentation_timing_tests {
         }
         assert!(build_surface_cursor_plane_request(
             &state,
+            crate::seats::SeatId::SEAT0,
             &cursor,
             (0, 0),
             RectI::new(0, 0, 100, 100).unwrap(),
@@ -14371,6 +14792,7 @@ mod presentation_timing_tests {
         let output_color = state.color_manager.srgb_gamma22();
         let request = build_surface_cursor_plane_request(
             &state,
+            crate::seats::SeatId::SEAT0,
             &CursorSurface {
                 surface: crate::clients::Resolved::new(
                     ClientId::from_raw(1),
@@ -14593,6 +15015,34 @@ mod presentation_timing_tests {
                 OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage }
             )
         ));
+    }
+
+    #[test]
+    fn request_active_output_for_seat_targets_the_seats_output() {
+        let mut state = state_for_tests();
+        let drm_id = DrmId::from(0usize);
+        let backend = BackendOutputRef::new(drm_id);
+        let left = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, ""));
+        let right = state.insert_output(test_output(backend, 2, 100, 0, 100, 100, ""));
+        let seat1 = state.seats.insert_test_seat("seat1");
+        state.seats[seat1].pointer_pos = (150.0, 10.0);
+        let mut dispatcher = Dispatcher::default();
+
+        request_active_output_for_seat(&state, seat1, &mut dispatcher);
+
+        let damage = |output| {
+            dispatcher.test_has_queued_action_for::<OutputSchedulerAction, _>(
+                output_scheduler_id(output),
+                |action| {
+                    matches!(
+                        action,
+                        OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage }
+                    )
+                },
+            )
+        };
+        assert!(damage(right));
+        assert!(!damage(left));
     }
 
     #[test]
@@ -14985,7 +15435,7 @@ mod surface_tree_render_tests {
             assert!(root_surface.apply_pending_tree_state(&mut state));
         }
 
-        state.seat.set_cursor_surface(
+        state.seats.seat0.set_cursor_surface(
             crate::clients::Resolved::new(
                 ClientId::from_raw(1),
                 WlSurfaceId::from(1),
@@ -14994,7 +15444,11 @@ mod surface_tree_render_tests {
             3,
             4,
         );
-        let snapshots = collect_cursor_surface_snapshots(&mut state, &mut Vec::new());
+        let snapshots = collect_cursor_surface_snapshots(
+            &mut state,
+            crate::seats::SeatId::SEAT0,
+            &mut Vec::new(),
+        );
 
         let ids: Vec<_> = snapshots
             .iter()
@@ -15293,6 +15747,46 @@ mod tearing_policy_tests {
     }
 
     #[test]
+    fn a_secondary_seat_cursor_blocks_tearing_but_the_seat0_cursor_does_not() {
+        let mut state = state_for_tests();
+        let (output_id, surface) = async_fullscreen(&mut state);
+        let mut secondary = cursor_item();
+        secondary.key = SceneItemKey::SeatCursor(1, 0);
+        assert!(!super::scene_blocks_tearing(&state, surface, &[cursor_item()]));
+        assert!(super::scene_blocks_tearing(&state, surface, &[secondary.clone()]));
+        assert!(!super::scene_blocks_tearing(
+            &state,
+            surface,
+            &[surface_item(surface), cursor_item()]
+        ));
+        assert!(super::scene_blocks_tearing(
+            &state,
+            surface,
+            &[surface_item(surface), secondary.clone()]
+        ));
+        assert!(frame_tearing_decision(
+            &state,
+            output_id,
+            &[surface_item(surface), cursor_item()],
+            &[],
+            false,
+            false
+        )
+        .is_ok());
+        assert_eq!(
+            frame_tearing_decision(
+                &state,
+                output_id,
+                &[surface_item(surface), secondary],
+                &[],
+                false,
+                false
+            ),
+            Err(TearingStopReason::CompositedContent)
+        );
+    }
+
+    #[test]
     fn an_async_hint_without_fullscreen_does_not_tear() {
         let mut state = state_for_tests();
         let (output_id, surface) = mapped_root(&mut state, 41);
@@ -15444,6 +15938,60 @@ mod overlay_tests {
             transform,
         },
     };
+
+    #[test]
+    fn secondary_seat_cursor_items_get_unique_per_seat_keys() {
+        let mut one = vec![scene_item(1), scene_item(2)];
+        let mut two = vec![scene_item(1), scene_item(2)];
+        for item in one.iter_mut().chain(two.iter_mut()) {
+            item.state.key = SceneItemKey::Cursor;
+        }
+        super::assign_seat_cursor_keys(crate::seats::SeatId::from_raw(1), &mut one);
+        super::assign_seat_cursor_keys(crate::seats::SeatId::from_raw(2), &mut two);
+        let keys: Vec<_> = one
+            .iter()
+            .chain(two.iter())
+            .map(|item| item.state.key)
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                SceneItemKey::SeatCursor(1, 0),
+                SceneItemKey::SeatCursor(1, 1),
+                SceneItemKey::SeatCursor(2, 0),
+                SceneItemKey::SeatCursor(2, 1),
+            ]
+        );
+        let unique: std::collections::BTreeSet<_> = keys.iter().collect();
+        assert_eq!(unique.len(), keys.len());
+    }
+
+    #[test]
+    fn seat_cursor_cache_bypasses_seat0_and_keys_by_seat_and_scale() {
+        use crate::{seats::SeatId, state::FractionalScale};
+        let scale = FractionalScale::from_v120(180);
+        assert_eq!(super::seat_cursor_cache_key(SeatId::SEAT0, scale), None);
+        assert_eq!(
+            super::seat_cursor_cache_key(SeatId::from_raw(2), scale),
+            Some((2, scale.as_v120()))
+        );
+    }
+
+    #[test]
+    fn forgetting_a_seat_drops_only_its_cache_entries() {
+        use crate::seats::SeatId;
+        let mut cache = std::collections::BTreeMap::new();
+        for key in [(1, 120), (1, 180), (2, 120), (3, 120)] {
+            cache.insert(key, ());
+        }
+        assert!(super::seat_cursor_cache_has_seat(&cache, SeatId::from_raw(1)));
+        assert!(!super::seat_cursor_cache_has_seat(&cache, SeatId::from_raw(4)));
+        super::seat_cursor_cache_drop_seat(&mut cache, SeatId::from_raw(1));
+        assert!(!super::seat_cursor_cache_has_seat(&cache, SeatId::from_raw(1)));
+        assert_eq!(cache.keys().copied().collect::<Vec<_>>(), vec![(2, 120), (3, 120)]);
+        super::seat_cursor_cache_drop_seat(&mut cache, SeatId::from_raw(4));
+        assert_eq!(cache.len(), 2);
+    }
 
     fn scene_item(surface_id: u32) -> SceneItem {
         let bounds = RectI::new(0, 0, 10, 10).unwrap();
@@ -15635,6 +16183,104 @@ mod overlay_tests {
             painted_item_keys(&items, &frame_elements),
             vec![content_key, ime_key, icon_key, SceneItemKey::Cursor]
         );
+    }
+
+    #[test]
+    fn seat0_and_secondary_cursors_paint_in_order() {
+        let content_bounds = RectI::new(0, 0, 200, 100).unwrap();
+        let content = place(scene_item(1), content_bounds);
+        let content_key = content.state.key;
+        let mut items = vec![content];
+        let mut frame_elements =
+            vec![RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 0 }];
+        let mut secondary = place(scene_item(2), RectI::new(40, 40, 24, 24).unwrap());
+        secondary.state.key = SceneItemKey::SeatCursor(1, 0);
+        append_overlay_items(&mut items, &mut frame_elements, |items| items.push(secondary));
+        let mut software_cursor_items = vec![cursor_item(RectI::new(12, 18, 24, 24).unwrap())];
+
+        super::render_planner::incorporate_software_cursor(
+            &mut items,
+            &mut software_cursor_items,
+            &mut frame_elements,
+            false,
+        );
+
+        assert_eq!(
+            painted_item_keys(&items, &frame_elements),
+            vec![content_key, SceneItemKey::SeatCursor(1, 0), SceneItemKey::Cursor]
+        );
+    }
+
+    #[test]
+    fn secondary_cursor_seats_lists_seats_with_a_pointer() {
+        let mut state = crate::test_support::state_for_tests();
+        let seat1 = state.seats.insert_test_seat("seat1");
+        let seat2 = state.seats.insert_test_seat("seat2");
+        state.seats[seat1].virtual_pointers = 1;
+        for seat in [seat1, seat2] {
+            state.seats[seat].set_cursor_surface(
+                crate::clients::Resolved::new(
+                    crate::clients::ClientId::from_raw(1),
+                    crate::protocol_generated::WlSurfaceId::from(1),
+                    crate::state::ObjectId::from(1usize),
+                ),
+                0,
+                0,
+            );
+        }
+
+        assert_eq!(super::secondary_cursor_seats(&state), vec![seat1]);
+    }
+
+    #[test]
+    fn seat0_draws_cursor_follows_pointer_devices() {
+        let mut state = crate::test_support::state_for_tests();
+        assert!(super::seat0_draws_cursor(&state));
+
+        let seat1 = state.seats.insert_test_seat("seat1");
+        state.inputs.insert(crate::libinput::Input::test_new(
+            crate::config::InputDeviceInfo {
+                name: "Mouse".into(),
+                sysname: "event3".into(),
+                id_path: None,
+            },
+            true,
+            false,
+            seat1,
+        ));
+        assert!(!super::seat0_draws_cursor(&state));
+
+        state.seats.seat0.virtual_pointers = 1;
+        assert!(super::seat0_draws_cursor(&state));
+    }
+
+    #[test]
+    fn seat0_cursor_plane_request_is_withheld_while_seat0_has_no_pointer() {
+        let mut state = crate::test_support::state_for_tests();
+        let output_id = state.insert_output(crate::test_support::test_output_drm0_wh(100, 100));
+        assert!(state.seats.seat0.test_install_default_cursor());
+        // Ungated: the request exists, so the gate below is what removes it.
+        assert!(super::seat0_draws_cursor(&state));
+        assert!(super::seat0_cursor_plane_request(&mut state, output_id, 0).is_some());
+
+        let seat1 = state.seats.insert_test_seat("seat1");
+        state.inputs.insert(crate::libinput::Input::test_new(
+            crate::config::InputDeviceInfo {
+                name: "Mouse".into(),
+                sysname: "event3".into(),
+                id_path: None,
+            },
+            true,
+            false,
+            seat1,
+        ));
+        assert!(!super::seat0_draws_cursor(&state));
+        assert!(super::seat0_cursor_plane_request(&mut state, output_id, 0).is_none());
+        // capture_cursor_overlay goes through the same gate.
+        assert!(super::capture_cursor_overlay(&mut state, output_id).is_none());
+
+        state.seats.seat0.virtual_pointers = 1;
+        assert!(super::capture_cursor_overlay(&mut state, output_id).is_some());
     }
 
     #[test]

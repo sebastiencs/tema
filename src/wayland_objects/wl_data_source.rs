@@ -247,25 +247,19 @@ fn clear_selection_source(
         }
     }
 
-    if state
-        .seat
-        .selection_source()
-        .is_some_and(|selection| selection.object_id() == source.object_id())
-    {
-        state
-            .seat
-            .replace_selection_source(None, state.seat.selection_serial());
-        state
-            .seat
-            .publish_clipboard_selection(dispatcher, skip_client);
+    for seat in state.seats.ids() {
+        if state.seats[seat]
+            .selection_source()
+            .is_some_and(|selection| selection.object_id() == source.object_id())
+        {
+            let serial = state.seats[seat].selection_serial();
+            state.seats[seat].replace_selection_source(None, serial);
+            state.seats[seat].publish_clipboard_selection(dispatcher, skip_client);
+        }
     }
 
-    if state
-        .seat
-        .active_drag()
-        .is_some_and(|drag| drag.source.object_id() == Some(source.object_id()))
-    {
-        seat::cancel_active_drag(state, dispatcher, Some(source));
+    if let Some(seat) = crate::seats::seat_with_drag_source(state, source.object_id()) {
+        seat::cancel_active_drag(state, dispatcher, seat, Some(source));
     }
 
     Ok(())
@@ -412,6 +406,7 @@ mod tests {
             set_keyboard_focus_from_surface(
                 &mut state,
                 &mut setup_client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(SurfaceFocus::new(Resolved::new(
                     focused_client_id,
                     55u32.into(),
@@ -419,7 +414,7 @@ mod tests {
                 ))),
             );
         }
-        state.seat.replace_selection_source(
+        state.seats.seat0.replace_selection_source(
             Some(SelectionSourceState::WlData(Resolved::new(
                 owner_client_id,
                 source_id,
@@ -432,11 +427,16 @@ mod tests {
         let mut client_dispatcher = owner.test_dispatcher(&mut dispatcher);
         destroy_source(&mut owner, &mut state, &mut client_dispatcher, source_id);
 
-        assert!(state.seat.selection_source().is_none());
-        assert!(dispatcher
-            .test_has_queued_action_for::<ClientAction, ClientId>(focused_client_id, |action| {
-                matches!(action, ClientAction::RefreshDataDeviceSelection)
-            }));
+        assert!(state.seats.seat0.selection_source().is_none());
+        assert!(dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
+            focused_client_id,
+            |action| {
+                matches!(
+                    action,
+                    ClientAction::RefreshDataDeviceSelection { seat: crate::seats::SeatId::SEAT0 }
+                )
+            }
+        ));
     }
 
     #[test]
@@ -450,7 +450,7 @@ mod tests {
             owner.insert_object(&mut state, WlDataSource::new(source_id, owner_client_id, 3));
         let source_object_id = source_resolved.object_id();
 
-        state.seat.set_active_drag(DragState {
+        state.seats.seat0.set_active_drag(DragState {
             source: DragSource::DataSource {
                 source: Resolved::new(owner.client_id(), source_id, source_object_id),
             },
@@ -471,10 +471,10 @@ mod tests {
         let mut client_dispatcher = owner.test_dispatcher(&mut dispatcher);
         destroy_source(&mut owner, &mut state, &mut client_dispatcher, source_id);
 
-        assert!(state.seat.active_drag().is_none());
+        assert!(state.seats.seat0.active_drag().is_none());
         assert!(dispatcher
             .test_has_queued_action_for::<ClientAction, ClientId>(target_client_id, |action| {
-                matches!(action, ClientAction::DataDeviceDragLeave)
+                matches!(action, ClientAction::DataDeviceDragLeave { .. })
             }));
         assert!(dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
             owner_client_id,

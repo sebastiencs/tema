@@ -332,7 +332,12 @@ impl Object for XdgPopup {
                         return Ok(());
                     }
                 }
-                let _seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
+                let seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
+                // Keep a removed seat's id: request_popup_grab rejects it (failure path).
+                let seat = seat
+                    .try_ref(state)
+                    .map(|seat| seat.seat())
+                    .unwrap_or(crate::seats::SeatId::TOMBSTONE);
                 let parent_wl_surface = match self.parent {
                     PopupParent::XdgSurface(parent_surface_id) => {
                         parent_surface_id.rref(state).wl_surface()
@@ -356,6 +361,7 @@ impl Object for XdgPopup {
                 dispatcher.dispatch_post_action(PostXdgPopup::RequestPopupGrab {
                     popup,
                     client_id: client.client_id(),
+                    seat,
                     parent_wl_surface,
                     serial,
                     popup_surface,
@@ -394,6 +400,7 @@ enum PostXdgPopup {
     RequestPopupGrab {
         popup: Resolved<XdgPopupId>,
         client_id: crate::clients::ClientId,
+        seat: crate::seats::SeatId,
         parent_wl_surface: Resolved<WlSurfaceId>,
         serial: u32,
         popup_surface: Resolved<WlSurfaceId>,
@@ -426,6 +433,7 @@ impl PostAction for PostXdgPopup {
             PostXdgPopup::RequestPopupGrab {
                 popup,
                 client_id,
+                seat,
                 parent_wl_surface,
                 serial,
                 popup_surface,
@@ -440,6 +448,7 @@ impl PostAction for PostXdgPopup {
                 if crate::seat::request_popup_grab(
                     state,
                     dispatcher,
+                    seat,
                     client_id,
                     parent_wl_surface,
                     serial,
@@ -472,5 +481,44 @@ impl PostAction for PostXdgPopup {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        clients::{ClientId, Resolved},
+        protocol_generated::{WlSurfaceId, XdgPopupId},
+        runner::Dispatcher,
+        seats::SeatId,
+        state::ObjectId,
+        test_support::state_for_tests,
+    };
+
+    #[test]
+    fn grab_on_a_removed_seat_is_ignored() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let client_id = ClientId::from_raw(1);
+        let parent = Resolved::new(client_id, WlSurfaceId::from(2), ObjectId::from(2usize));
+        let popup = Resolved::new(client_id, XdgPopupId::from(3), ObjectId::from(3usize));
+        // A real surface of the requesting client: only the seat guard stops the grab.
+        let (_, popup_object) = state.insert_object(
+            crate::wayland_objects::wl_surface::WlSurface::new(WlSurfaceId::from(4), client_id, 6),
+        );
+        let popup_surface = Resolved::new(client_id, WlSurfaceId::from(4), popup_object);
+        let granted = crate::seat::request_popup_grab(
+            &mut state,
+            &mut dispatcher,
+            SeatId::TOMBSTONE,
+            client_id,
+            parent,
+            1,
+            popup,
+            popup_surface,
+        );
+        assert!(!granted);
+        assert!(state.seats.seat0.popup_grab_client().is_none());
+        assert!(state.seats.tombstone_is_pristine());
     }
 }

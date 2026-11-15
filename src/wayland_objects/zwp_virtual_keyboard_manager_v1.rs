@@ -10,6 +10,7 @@ use crate::{
     protocol_generated::{
         zwp_virtual_keyboard_manager_v1, Constants, NewId, WaylandId, ZwpVirtualKeyboardManagerV1Id,
     },
+    seats::SeatId,
     state::{GrabbedObject, State},
     wayland_objects::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
 };
@@ -83,8 +84,15 @@ impl Object for ZwpVirtualKeyboardManagerV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             CreateVirtualKeyboard { seat, id } => {
-                client.resolve_or_disconnect(seat, state, dispatcher)?;
-                client.insert_object(state, ZwpVirtualKeyboardV1::new(id, self.version));
+                let seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
+                let seat = seat
+                    .try_ref(state)
+                    .map(|seat| seat.seat())
+                    .unwrap_or(SeatId::TOMBSTONE);
+                client.insert_object(
+                    state,
+                    ZwpVirtualKeyboardV1::new(id, self.version).on_seat(seat),
+                );
             }
         }
         Ok(())

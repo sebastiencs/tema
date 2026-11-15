@@ -8,6 +8,7 @@ pub(crate) mod pointer_confine;
 pub(crate) mod pointer_lock;
 pub(crate) mod pointer_warp;
 pub(crate) mod resize_zone;
+pub(crate) mod timestamps;
 pub(crate) mod toplevel_drag;
 pub(crate) mod types;
 
@@ -18,7 +19,7 @@ pub(crate) use {
     focus::{
         focus_after_client_disconnect, maybe_dismiss_popup_grab_on_button, popup_keyboard_focus,
         refresh_active_drag_focus, refresh_drag_focus, refresh_keyboard_focus,
-        refresh_keyboard_focus_with_snapshot, refresh_pointer_focus, resolve_activation_target,
+        refresh_keyboard_focus_with_snapshot, refresh_pointer_focus_at, resolve_activation_target,
         set_keyboard_focus, set_keyboard_focus_from_surface, validate_activation_serial,
     },
     grab::{

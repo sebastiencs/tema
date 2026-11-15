@@ -1,4 +1,4 @@
-//! One `zwlr_screencopy_frame_v1`. Copy is accepted once and queued on the shared capture backend.
+//! One `zwlr_screencopy_frame_v1`. Copy (SHM or dma-buf) is accepted once and queued on the shared capture backend.
 //! Losing the output fails the frame, as wlroots does in `wlr_screencopy_v1`.
 
 use crate::{
@@ -21,6 +21,8 @@ pub struct ZwlrScreencopyFrameV1 {
     region: Option<(i32, i32, i32, i32)>,
     used: bool,
     finished: bool,
+    /// Whether `advertise` sent a `linux_dmabuf` event for this frame.
+    advertised_dmabuf: bool,
     buffer: Option<Resolved<WlBufferId>>,
 }
 
@@ -40,6 +42,7 @@ impl ZwlrScreencopyFrameV1 {
             region,
             used: false,
             finished: false,
+            advertised_dmabuf: false,
             buffer: None,
         }
     }
@@ -65,9 +68,16 @@ impl ZwlrScreencopyFrameV1 {
     }
 
     /// wlroots sends one preferred SHM format. The 8-bit formats this compositor writes are
-    /// advertised, ARGB8888 first, and `buffer_done` follows at version 3. A 10-bit scanout is
-    /// converted to those pixels. DMA-BUF stays deferred.
-    pub(crate) fn advertise(&mut self, width: i32, height: i32, dispatcher: &mut ClientDispatcher) {
+    /// advertised, ARGB8888 first. At version 3 one `linux_dmabuf` follows when the output's
+    /// device can draw the copy (`capture_dmabuf::screencopy_dmabuf_format`), then
+    /// `buffer_done`. A 10-bit scanout is converted to the SHM pixels.
+    pub(crate) fn advertise(
+        &mut self,
+        width: i32,
+        height: i32,
+        dmabuf_format: Option<u32>,
+        dispatcher: &mut ClientDispatcher,
+    ) {
         let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
             self.fail(dispatcher);
             return;
@@ -76,6 +86,15 @@ impl ZwlrScreencopyFrameV1 {
         for format in crate::drm::shm_capture_formats().filter_map(|format| format.wayland_shm_id) {
             self.send_event(
                 zwlr_screencopy_frame_v1::Event::Buffer { format, width, height, stride },
+                dispatcher,
+            );
+        }
+        let dmabuf_format =
+            dmabuf_format.filter(|_| self.version >= zwlr_screencopy_frame_v1::LINUX_DMABUF_SINCE);
+        if let Some(format) = dmabuf_format {
+            self.advertised_dmabuf = true;
+            self.send_event(
+                zwlr_screencopy_frame_v1::Event::LinuxDmabuf { format, width, height },
                 dispatcher,
             );
         }
@@ -187,16 +206,55 @@ impl ZwlrScreencopyFrameV1 {
             );
             return;
         };
-        let stride_matches = {
-            match buffer_ref
-                .content()
-                .begin_capture_write(rect.width, rect.height)
-            {
+        let content = buffer_ref.content().clone();
+        if content.dmabuf().is_some() && content.import_rejected() {
+            self.used = true;
+            self.fail(dispatcher);
+            return;
+        }
+        let dmabuf_constraints = content
+            .dmabuf()
+            .is_some()
+            .then(|| {
+                crate::capture_dmabuf::dmabuf_constraints(
+                    state,
+                    capture::CaptureTarget::Output(self.output_id),
+                )
+            })
+            .flatten();
+        let content_size_matches = content
+            .dmabuf()
+            .is_some_and(|dmabuf| dmabuf.width == rect.width && dmabuf.height == rect.height);
+        if self.advertised_dmabuf
+            && content.dmabuf().is_some()
+            && content_size_matches
+            && (crate::capture_dmabuf::screencopy_dmabuf_format(state, self.output_id).is_none()
+                || dmabuf_constraints.is_none())
+        {
+            // The output stopped offering dma-buf after the frame was advertised; not the client's fault.
+            self.used = true;
+            self.fail(dispatcher);
+            return;
+        }
+        let buffer_matches = if content.dmabuf().is_some() {
+            crate::capture_dmabuf::screencopy_dmabuf_format(state, self.output_id).is_some()
+                && dmabuf_constraints.is_some_and(|constraints| {
+                    crate::capture_dmabuf::validate_capture_dmabuf(
+                        &content,
+                        rect.width,
+                        rect.height,
+                        &constraints,
+                        false,
+                    )
+                    .is_ok()
+                })
+        } else {
+            match content.begin_capture_write(rect.width, rect.height) {
                 Ok(write) => write.stride_bytes() == rect.width as usize * 4,
                 Err(_) => false,
             }
         };
-        if !stride_matches {
+        if !buffer_matches {
             client.protocol_violation_disconnect(
                 dispatcher,
                 self.id.into(),
@@ -221,7 +279,16 @@ impl ZwlrScreencopyFrameV1 {
                 self.buffer = Some(buffer);
                 state.capture.bind_screencopy_job(self.id, job);
             }
-            Err(CaptureQueueError::Buffer(_) | CaptureQueueError::BufferGone) => {
+            // Defensive: `copy` checked the constraints above, in this same request.
+            Err(CaptureQueueError::Dmabuf(crate::capture_dmabuf::CaptureDmabufError::NoDevice)) => {
+                self.used = true;
+                self.fail(dispatcher);
+            }
+            Err(
+                CaptureQueueError::Buffer(_)
+                | CaptureQueueError::BufferGone
+                | CaptureQueueError::Dmabuf(_),
+            ) => {
                 client.protocol_violation_disconnect(
                     dispatcher,
                     self.id.into(),

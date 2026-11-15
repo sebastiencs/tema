@@ -7,6 +7,7 @@ use crate::{
         ext_session_lock_v1, Constants, ExtSessionLockSurfaceV1Id, ExtSessionLockV1Id, WaylandId,
         WlOutputId, WlSurfaceId,
     },
+    seats::SeatId,
     session_lock::{PreLockFocus, SessionLockPhase},
     state::{GrabbedObject, State},
     wayland_objects::{
@@ -226,8 +227,18 @@ fn release_lock(
         crate::input::focus::restore_keyboard_focus_after_unlock(
             state,
             dispatcher,
+            SeatId::SEAT0,
             saved_focus.keyboard,
         );
+        for seat in state.seats.ids() {
+            if seat == SeatId::SEAT0 {
+                continue;
+            }
+            let saved = state.seats[seat].pre_lock_keyboard_focus.take();
+            crate::input::focus::restore_keyboard_focus_after_unlock(
+                state, dispatcher, seat, saved,
+            );
+        }
     } else {
         state.session_lock.cancel_pending();
     }
@@ -330,7 +341,7 @@ fn create_lock_surface(
         .unwrap_or((0, 0));
     let width = u32::try_from(width).unwrap_or(0);
     let height = u32::try_from(height).unwrap_or(0);
-    let serial = state.seat.next_serial();
+    let serial = state.seats.next_serial();
     if !surface.ref_mut(state).assign_lock_surface_role() {
         client.protocol_violation_disconnect(
             dispatcher,
@@ -366,8 +377,8 @@ fn create_lock_surface(
 
 pub(crate) fn capture_focus(state: &State) -> PreLockFocus {
     PreLockFocus {
-        keyboard: state.seat.keyboard_focus(),
-        pointer: state.seat.pointer_focus.map(|focus| focus.target),
+        keyboard: state.seats.seat0.keyboard_focus(),
+        pointer: state.seats.seat0.pointer_focus.map(|focus| focus.target),
     }
 }
 
@@ -438,6 +449,13 @@ pub(crate) fn accept_lock(
     state
         .session_lock
         .install(client_id, lock, keep_focus, focus, outputs);
+    if !keep_focus {
+        for seat in state.seats.ids() {
+            if seat != SeatId::SEAT0 {
+                state.seats[seat].pre_lock_keyboard_focus = state.seats[seat].keyboard_focus();
+            }
+        }
+    }
     for output_id in unpowered {
         state.session_lock.release_unpowered_output(output_id);
     }

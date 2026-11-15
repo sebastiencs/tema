@@ -77,6 +77,7 @@ pub(crate) enum IpcServerAction {
     Refresh,
     Bell { window: Option<u64> },
     SetOutputPower { output: Option<String>, on: bool },
+    MoveDevice { device: String, seat: String },
     Stop,
 }
 
@@ -242,6 +243,13 @@ impl Model for IpcServer {
                     for output_id in output_ids {
                         crate::output_power::set_output_power(state, dispatcher, output_id, on);
                     }
+                }
+            }
+            IpcServerAction::MoveDevice { device, seat } => {
+                if let Err(error) =
+                    crate::seats::move_device_by_name(state, dispatcher, &device, &seat)
+                {
+                    log::warn!("ipc move_device: {error}");
                 }
             }
             IpcServerAction::Stop => {
@@ -429,7 +437,7 @@ mod tests {
         let mut server = IpcServer::bind(dir.path.join("sock")).unwrap();
         let mut fixture = open_toplevel();
         capture::map_window(&mut fixture.state, &mut fixture.dispatcher, fixture.window);
-        fixture.state.seat.keyboard_focus = Some(SurfaceFocus::new(fixture.root));
+        fixture.state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(fixture.root));
         let id = IpcConnectionId::from(1);
         server.connections.insert(id);
         server.subscribers.insert(id, BTreeSet::new());
@@ -504,6 +512,7 @@ mod tests {
         crate::input::set_keyboard_focus(
             &mut fixture.state,
             &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(SurfaceFocus::new(fixture.root)),
         );
         drain(&mut fixture.state, &mut fixture.dispatcher, &mut server, &mut manager);

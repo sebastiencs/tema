@@ -16,6 +16,7 @@ use crate::{
         ZwlrForeignToplevelHandleV1Id, ZwlrForeignToplevelManagerV1Id,
     },
     seat::{resolve_activation_target, set_keyboard_focus_from_surface},
+    seats::SeatId,
     state::{GrabbedObject, State},
     wayland_objects::wl_display::WlDisplay,
     window::Toplevel,
@@ -141,13 +142,17 @@ impl ZwlrForeignToplevelHandleV1 {
         client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
     }
 
-    fn activate(&self, state: &mut State, dispatcher: &mut ClientDispatcher) {
+    fn activate(&self, state: &mut State, dispatcher: &mut ClientDispatcher, seat: SeatId) {
+        // A dead seat activates nothing.
+        if !state.seats.contains(seat) {
+            return;
+        }
         let Some(root) = crate::capture::root_surface_for_toplevel_key(state, self.key) else {
             return;
         };
         if let Some(workspace_id) = state.root_surface_workspace(root) {
             if state.activate_workspace(workspace_id) {
-                crate::input::pointer_lock::release_pointer_capture(state, dispatcher);
+                crate::input::pointer_lock::release_pointer_capture(state, dispatcher, seat);
                 let outputs = state.workspace_output_ids(workspace_id);
                 crate::wayland_objects::ext_workspace_manager_v1::publish_workspace_state_changed(
                     state, dispatcher, outputs,
@@ -163,7 +168,7 @@ impl ZwlrForeignToplevelHandleV1 {
         if !raised && !state.raise_root_surface(focus.surface) {
             return;
         }
-        set_keyboard_focus_from_surface(state, dispatcher, Some(focus));
+        set_keyboard_focus_from_surface(state, dispatcher, seat, Some(focus));
         if let Some(bounds) = state
             .root_surface_for_surface(focus.surface)
             .and_then(|root_surface| state.root_surface_surface_bounds_global(root_surface))
@@ -201,7 +206,9 @@ impl ZwlrForeignToplevelHandleV1 {
             if !affected_outputs.is_empty() {
                 request_outputs(state, affected_outputs.into_iter(), dispatcher);
             }
-            crate::input::focus::refresh_pointer_focus_only(state, dispatcher);
+            for seat in state.seats.ids() {
+                crate::input::focus::refresh_pointer_focus_only(state, dispatcher, seat);
+            }
             dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
             if fullscreen {
                 dispatcher
@@ -257,13 +264,14 @@ impl Object for ZwlrForeignToplevelHandleV1 {
             // set_rectangle is checked and then discarded.
             SetMaximized | UnsetMaximized | SetMinimized | UnsetMinimized => {}
             Activate { seat } => {
-                if client
-                    .resolve_or_disconnect(seat, state, dispatcher)
-                    .is_err()
-                {
+                let Ok(seat) = client.resolve_or_disconnect(seat, state, dispatcher) else {
                     return Ok(());
-                }
-                self.activate(state, dispatcher);
+                };
+                let seat = seat
+                    .try_ref(state)
+                    .map(|seat| seat.seat())
+                    .unwrap_or(SeatId::TOMBSTONE);
+                self.activate(state, dispatcher, seat);
             }
             Close => self.close(state, dispatcher),
             SetRectangle { surface, x: _, y: _, width, height } => {

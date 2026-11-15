@@ -460,7 +460,12 @@ mod tests {
         assert!(aware.deadline().is_none());
 
         let during = now + Duration::from_secs(4);
-        ext_idle_notification_v1::on_activity(&mut fixture.state, &mut fixture.dispatcher, during);
+        ext_idle_notification_v1::on_activity(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            during,
+        );
         let aware = fixture
             .client
             .resolve(crate::protocol_generated::ExtIdleNotificationV1Id::from(7), &fixture.state)

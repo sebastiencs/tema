@@ -101,7 +101,7 @@ mod tests {
             state,
             WlDataDevice::new(WlDataDeviceId::from(50), WlSeatId::from(10), 3),
         );
-        state.seat.register_data_device(Resolved::new(
+        state.seats.seat0.register_data_device(Resolved::new(
             client.client_id(),
             WlDataDeviceId::from(50),
             client.object_id(WlDataDeviceId::from(50)),
@@ -111,6 +111,7 @@ mod tests {
         set_keyboard_focus_from_surface(
             state,
             &mut setup_dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(SurfaceFocus::new(Resolved::new(
                 client.client_id(),
                 WlSurfaceId::from(40),
@@ -150,7 +151,11 @@ mod tests {
             );
         }
         focused
-            .process(&mut state, ClientAction::RefreshDataDeviceSelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshDataDeviceSelection { seat: crate::seats::SeatId::SEAT0 },
+                &mut dispatcher,
+            )
             .unwrap();
         assert!(capture::test_sent(&dispatcher, 50, 0));
         assert!(capture::test_sent(&dispatcher, 50, 5));
@@ -176,7 +181,11 @@ mod tests {
             );
         }
         focused
-            .process(&mut state, ClientAction::RefreshDataDeviceSelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshDataDeviceSelection { seat: crate::seats::SeatId::SEAT0 },
+                &mut dispatcher,
+            )
             .unwrap();
         let offer = focused
             .resolve(WlDataDeviceId::from(50), &state)
@@ -226,8 +235,11 @@ mod tests {
         }
         let source_id = WlDataSourceId::from(61);
         focused.insert_object(&mut state, WlDataSource::new(source_id, focused.client_id(), 3));
-        let serial = state.seat.selection_serial().wrapping_add(1);
-        state.seat.record_client_serial(focused.client_id(), serial);
+        let serial = state.seats.seat0.selection_serial().wrapping_add(1);
+        state
+            .seats
+            .seat0
+            .record_client_serial(focused.client_id(), serial);
         let mut event = RawEvent::new(WlDataDeviceId::from(50).into(), 1, 2);
         event.uint(source_id.into());
         event.uint(serial);
@@ -240,7 +252,10 @@ mod tests {
                 .on(&mut focused, &mut state, request, &mut client_dispatcher)
                 .unwrap();
         }
-        assert!(matches!(state.seat.selection_source(), Some(SelectionSourceState::WlData(_))));
+        assert!(matches!(
+            state.seats.seat0.selection_source(),
+            Some(SelectionSourceState::WlData(_))
+        ));
         assert!(dispatcher
             .test_take_queued_actions::<XwaylandAction>()
             .into_iter()
@@ -269,11 +284,14 @@ mod tests {
                 2,
             ),
         );
-        state.seat.register_data_control_device(Resolved::new(
-            clipboard.client_id(),
-            ZwlrDataControlDeviceV1Id::from(30),
-            clipboard.object_id(ZwlrDataControlDeviceV1Id::from(30)),
-        ));
+        state
+            .seats
+            .seat0
+            .register_data_control_device(Resolved::new(
+                clipboard.client_id(),
+                ZwlrDataControlDeviceV1Id::from(30),
+                clipboard.object_id(ZwlrDataControlDeviceV1Id::from(30)),
+            ));
         let xwayland = ClientId::from_raw(4);
         let clip = source(&mut state, xwayland, SelectionKind::Clipboard, &["text/plain"]);
         let primary = source(&mut state, xwayland, SelectionKind::Primary, &["image/png"]);
@@ -294,10 +312,20 @@ mod tests {
             );
         }
         clipboard
-            .process(&mut state, ClientAction::RefreshDataControlSelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshDataControlSelection { seat: crate::seats::SeatId::SEAT0 },
+                &mut dispatcher,
+            )
             .unwrap();
         clipboard
-            .process(&mut state, ClientAction::RefreshDataControlPrimarySelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshDataControlPrimarySelection {
+                    seat: crate::seats::SeatId::SEAT0,
+                },
+                &mut dispatcher,
+            )
             .unwrap();
         assert!(capture::test_sent(&dispatcher, 30, 1));
         assert!(!capture::test_sent_arg(&dispatcher, 30, 1, 0));
@@ -330,23 +358,24 @@ mod tests {
                 Some(primary),
             );
         }
-        let removal = state.seat.remove_client(xwayland);
+        let removal = state.seats.seat0.remove_client(xwayland);
         assert!(removal.selection_cleared);
         assert!(removal.primary_selection_cleared);
-        assert!(state.seat.selection_source().is_none());
-        assert!(state.seat.primary_selection_source().is_none());
+        assert!(state.seats.seat0.selection_source().is_none());
+        assert!(state.seats.seat0.primary_selection_source().is_none());
 
         let mut app = Client::new_for_tests(ClientId::from_raw(8));
         let source_id = WlDataSourceId::from(70);
         app.insert_object(&mut state, WlDataSource::new(source_id, app.client_id(), 3));
         let resolved = app.resolve(source_id, &state).unwrap();
-        let serial = state.seat.next_serial();
+        let serial = state.seats.seat0.next_serial();
         state
-            .seat
+            .seats
+            .seat0
             .replace_selection_source(Some(SelectionSourceState::WlData(resolved)), serial);
-        let removal = state.seat.remove_client(app.client_id());
+        let removal = state.seats.seat0.remove_client(app.client_id());
         assert!(!removal.selection_cleared);
-        assert!(state.seat.selection_source().is_none());
+        assert!(state.seats.seat0.selection_source().is_none());
     }
 
     #[test]
@@ -370,10 +399,13 @@ mod tests {
         xwayland
             .process(&mut state, ClientAction::Close, &mut dispatcher)
             .unwrap();
-        assert!(state.seat.selection_source().is_none());
+        assert!(state.seats.seat0.selection_source().is_none());
         assert!(dispatcher.test_has_queued_action_for(
             focused.client_id(),
-            |action: &ClientAction| matches!(action, ClientAction::RefreshDataDeviceSelection)
+            |action: &ClientAction| matches!(
+                action,
+                ClientAction::RefreshDataDeviceSelection { seat: crate::seats::SeatId::SEAT0 }
+            )
         ));
     }
 

@@ -26,8 +26,8 @@ use crate::{
     },
     runner::{Dispatcher, Model, ModelFailure, Redispatcher, ShutdownReason},
     seat::{
-        self, record_real_input, PointerAxisChange, PointerScrollDirection, PointerScrollFrame,
-        PointerScrollSource,
+        self, record_real_input, InputTime, PointerAxisChange, PointerScrollDirection,
+        PointerScrollFrame, PointerScrollSource,
     },
     state::{InputId, State},
     udev::UdevAction,
@@ -104,6 +104,22 @@ impl Libinput {
         self.libinput.next()
     }
 
+    /// Seat of the device that produced `event`; seat0 when unknown.
+    fn seat_for_event(&self, state: &State, event: &input::Event) -> crate::seats::SeatId {
+        let device = event.device();
+        self.inputs
+            .iter()
+            .find_map(|input_id| {
+                state
+                    .inputs
+                    .try_get(*input_id)
+                    .filter(|input| input.device.as_ref() == Some(&device))
+                    .map(|input| input.seat)
+            })
+            .filter(|seat| state.seats.contains(*seat))
+            .unwrap_or(crate::seats::SeatId::SEAT0)
+    }
+
     fn dispatch_poll_libinput(&mut self, dispatcher: &mut Dispatcher) {
         let poll_op_id = RingId::fresh();
         self.poll_op_id = Some(poll_op_id);
@@ -128,7 +144,7 @@ impl Libinput {
         while self.next_event().is_some() {}
     }
 
-    fn quiesce_device(&mut self, state: &mut State, devnum: u64) {
+    fn quiesce_device(&mut self, state: &mut State, dispatcher: &mut Dispatcher, devnum: u64) {
         let input_ids: Vec<_> = self
             .inputs
             .iter()
@@ -145,7 +161,16 @@ impl Libinput {
             let Some(input) = state.inputs.remove(input_id) else {
                 continue;
             };
-            self.libinput.path_remove_device(input.device);
+            if input.pointer && state.seats.contains(input.seat) {
+                if crate::seats::pointer_device_removed(state, dispatcher, input.seat) {
+                    // Its cursor disappears (Phase 12 stops drawing it): repaint there.
+                    let position = state.seats[input.seat].pointer_position();
+                    crate::drm::request_outputs_for_points(state, [position], dispatcher);
+                }
+            }
+            if let Some(device) = input.device {
+                self.libinput.path_remove_device(device);
+            }
         }
         self.drain_events();
         self.pending_open.remove(&devnum);
@@ -173,7 +198,42 @@ impl Libinput {
                 return;
             }
         };
-        let input_id = state.inputs.insert(Input { device, devnum });
+        let info = crate::config::InputDeviceInfo {
+            name: device.name().to_string(),
+            sysname: device.sysname().to_string(),
+            id_path: udev::Device::from_devnum(udev::DeviceType::Character, devnum as libc::dev_t)
+                .ok()
+                .and_then(|udev_device| {
+                    udev_device
+                        .property_value("ID_PATH")
+                        .and_then(|value| value.to_str())
+                        .map(str::to_string)
+                }),
+        };
+        let pointer = device.has_capability(input::DeviceCapability::Pointer);
+        let keyboard = device.has_capability(input::DeviceCapability::Keyboard);
+        let seat = crate::seats::seat_for_device(state, dispatcher, &info);
+        log::info!(
+            "input device {:?} ({}) on seat {}",
+            info.name,
+            info.sysname,
+            state.seats[seat].name()
+        );
+        if pointer {
+            state.seats[seat].pointer_devices += 1;
+            if state.seats[seat].pointer_devices == 1 {
+                let position = state.seats[seat].pointer_position();
+                crate::drm::request_outputs_for_points(state, [position], dispatcher);
+            }
+        }
+        let input_id = state.inputs.insert(Input {
+            device: Some(device),
+            devnum,
+            info,
+            pointer,
+            keyboard,
+            seat,
+        });
         self.inputs.insert(input_id);
     }
 }
@@ -229,6 +289,7 @@ impl Model for Libinput {
 
         match action {
             Start => {
+                crate::seats::apply_seat_config(state, dispatcher, false);
                 self.dispatch_poll_libinput(dispatcher);
             }
             Event => {
@@ -248,10 +309,11 @@ impl Model for Libinput {
                     return Ok(());
                 }
                 while let Some(event) = self.next_event() {
+                    let seat = self.seat_for_event(state, &event);
                     match event {
                         input::Event::Pointer(pointer) => match pointer {
                             PointerEvent::Motion(motion) => {
-                                record_real_input(state, dispatcher);
+                                record_real_input(state, dispatcher, seat);
                                 crate::output_power::wake_on_input(state, dispatcher);
                                 log::debug!(
                                     "libinput pointer motion dx={} dy={} time={}",
@@ -262,6 +324,7 @@ impl Model for Libinput {
                                 seat::handle_pointer_motion(
                                     state,
                                     dispatcher,
+                                    seat,
                                     motion.dx(),
                                     motion.dy(),
                                     motion.dx_unaccelerated(),
@@ -271,7 +334,7 @@ impl Model for Libinput {
                                 )
                             }
                             PointerEvent::MotionAbsolute(motion) => {
-                                record_real_input(state, dispatcher);
+                                record_real_input(state, dispatcher, seat);
                                 crate::output_power::wake_on_input(state, dispatcher);
                                 let Some(bounds) = current_output_layout_bounds(state) else {
                                     continue;
@@ -293,16 +356,17 @@ impl Model for Libinput {
                                 //     y,
                                 //     motion.time()
                                 // );
-                                seat::handle_pointer_motion_absolute(
+                                seat::handle_pointer_motion_absolute_at(
                                     state,
                                     dispatcher,
+                                    seat,
                                     x,
                                     y,
-                                    motion.time(),
+                                    InputTime::from_usec(motion.time_usec()),
                                 );
                             }
                             PointerEvent::Button(button) => {
-                                record_real_input(state, dispatcher);
+                                record_real_input(state, dispatcher, seat);
                                 let button_state = match button.button_state() {
                                     ButtonState::Pressed => 1,
                                     ButtonState::Released => 0,
@@ -316,35 +380,38 @@ impl Model for Libinput {
                                     button_state,
                                     button.time()
                                 );
-                                seat::handle_pointer_button(
+                                seat::handle_pointer_button_at(
                                     state,
                                     dispatcher,
+                                    seat,
                                     button.button(),
                                     button_state,
-                                    button.time(),
+                                    InputTime::from_usec(button.time_usec()),
                                 );
                             }
                             PointerEvent::ScrollWheel(wheel) => {
-                                record_real_input(state, dispatcher);
+                                record_real_input(state, dispatcher, seat);
                                 crate::output_power::wake_on_input(state, dispatcher);
-                                deliver_wheel_scroll(state, dispatcher, &wheel)
+                                deliver_wheel_scroll(state, dispatcher, seat, &wheel)
                             }
                             PointerEvent::ScrollFinger(finger) => {
-                                record_real_input(state, dispatcher);
+                                record_real_input(state, dispatcher, seat);
                                 crate::output_power::wake_on_input(state, dispatcher);
                                 deliver_smooth_scroll(
                                     state,
                                     dispatcher,
+                                    seat,
                                     PointerScrollSource::Finger,
                                     &finger,
                                 );
                             }
                             PointerEvent::ScrollContinuous(continuous) => {
-                                record_real_input(state, dispatcher);
+                                record_real_input(state, dispatcher, seat);
                                 crate::output_power::wake_on_input(state, dispatcher);
                                 deliver_smooth_scroll(
                                     state,
                                     dispatcher,
+                                    seat,
                                     PointerScrollSource::Continuous,
                                     &continuous,
                                 );
@@ -357,7 +424,7 @@ impl Model for Libinput {
                         },
                         input::Event::Keyboard(keyboard) => match keyboard {
                             KeyboardEvent::Key(key) => {
-                                record_real_input(state, dispatcher);
+                                record_real_input(state, dispatcher, seat);
                                 let key_state = match key.key_state() {
                                     KeyState::Pressed => 1,
                                     KeyState::Released => 0,
@@ -371,20 +438,21 @@ impl Model for Libinput {
                                     key_state,
                                     key.time()
                                 );
-                                seat::handle_keyboard_key(
+                                seat::handle_keyboard_key_at(
                                     state,
                                     dispatcher,
+                                    seat,
                                     key.key(),
                                     key_state,
-                                    key.time(),
+                                    InputTime::from_usec(key.time_usec()),
                                 );
                             }
                             _ => {}
                         },
                         input::Event::Gesture(gesture) => {
-                            record_real_input(state, dispatcher);
+                            record_real_input(state, dispatcher, seat);
                             crate::output_power::wake_on_input(state, dispatcher);
-                            deliver_gesture(state, dispatcher, gesture);
+                            deliver_gesture(state, dispatcher, seat, gesture);
                         }
                         // Not routed to clients yet; they still mean the user is back.
                         input::Event::Touch(input::event::TouchEvent::Down(_))
@@ -411,13 +479,18 @@ impl Model for Libinput {
                 self.add_device(state, dispatcher, devnode, devnum);
             }
             Quiesce { devnum } => {
-                crate::input::gesture::abort_owned_swipe(state, dispatcher);
-                crate::input::gesture::cancel_pointer_gesture(
-                    state,
-                    dispatcher,
-                    crate::seat::monotonic_time_msec(),
-                );
-                self.quiesce_device(state, devnum);
+                for seat in state.seats.ids() {
+                    crate::input::gesture::abort_owned_swipe(state, dispatcher, seat);
+                }
+                for seat in state.seats.ids() {
+                    crate::input::gesture::cancel_pointer_gesture(
+                        state,
+                        dispatcher,
+                        seat,
+                        crate::seat::monotonic_time_msec(),
+                    );
+                }
+                self.quiesce_device(state, dispatcher, devnum);
             }
             SessionActive => {
                 if dispatcher.shutdown_requested() || !state.session_active {
@@ -452,22 +525,43 @@ impl Model for Libinput {
                     let Some(input) = state.inputs.remove(input_id) else {
                         continue;
                     };
-                    self.libinput.path_remove_device(input.device);
+                    if input.pointer && state.seats.contains(input.seat) {
+                        let seat_state = &mut state.seats[input.seat];
+                        seat_state.pointer_devices = seat_state.pointer_devices.saturating_sub(1);
+                    }
+                    if let Some(device) = input.device {
+                        self.libinput.path_remove_device(device);
+                    }
                     dispatcher.dispatch(DbusAction::ReleaseDevice { devnum: input.devnum });
                 }
                 // Close the cached session fds only after ReleaseDevice is queued,
                 // so logind still sees an open fd when the release is written.
                 dispatcher.dispatch(LibinputAction::CloseSessionFds);
-                crate::input::pointer_lock::release_active_pointer_lock(state, dispatcher);
-                crate::input::pointer_confine::release_active_pointer_confine(state, dispatcher);
-                crate::input::abort_pointer_interactive_grab(state, dispatcher, 0);
-                crate::input::toplevel_drag::end(
-                    state,
-                    dispatcher,
-                    crate::input::ToplevelDragEnd::Cancelled,
-                );
-                crate::input::gesture::abort_owned_swipe(state, dispatcher);
-                state.seat.clear_device_state();
+                for seat in state.seats.ids() {
+                    crate::input::pointer_lock::release_active_pointer_lock(
+                        state, dispatcher, seat,
+                    );
+                    crate::input::pointer_confine::release_active_pointer_confine(
+                        state, dispatcher, seat,
+                    );
+                }
+                for seat in state.seats.ids() {
+                    crate::input::abort_pointer_interactive_grab(state, dispatcher, seat, 0);
+                }
+                for seat in state.seats.ids() {
+                    crate::input::toplevel_drag::end(
+                        state,
+                        dispatcher,
+                        seat,
+                        crate::input::ToplevelDragEnd::Cancelled,
+                    );
+                }
+                for seat in state.seats.ids() {
+                    crate::input::gesture::abort_owned_swipe(state, dispatcher, seat);
+                }
+                for seat in state.seats.ids() {
+                    state.seats[seat].clear_device_state();
+                }
             }
             CloseSessionFds => {
                 self.dev_to_fd.lock().unwrap().clear();
@@ -478,8 +572,45 @@ impl Model for Libinput {
 }
 
 pub struct Input {
-    device: input::Device,
+    /// `None` only for inputs built by `Input::test_new`.
+    device: Option<input::Device>,
     devnum: u64,
+    info: crate::config::InputDeviceInfo,
+    pointer: bool,
+    keyboard: bool,
+    seat: crate::seats::SeatId,
+}
+
+impl Input {
+    pub(crate) fn info(&self) -> &crate::config::InputDeviceInfo {
+        &self.info
+    }
+
+    pub(crate) fn has_pointer(&self) -> bool {
+        self.pointer
+    }
+
+    pub(crate) fn has_keyboard(&self) -> bool {
+        self.keyboard
+    }
+
+    pub(crate) fn seat(&self) -> crate::seats::SeatId {
+        self.seat
+    }
+
+    pub(crate) fn set_seat(&mut self, seat: crate::seats::SeatId) {
+        self.seat = seat;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_new(
+        info: crate::config::InputDeviceInfo,
+        pointer: bool,
+        keyboard: bool,
+        seat: crate::seats::SeatId,
+    ) -> Self {
+        Self { device: None, devnum: 0, info, pointer, keyboard, seat }
+    }
 }
 
 fn current_output_layout_bounds(state: &State) -> Option<crate::region::RectI> {
@@ -544,7 +675,7 @@ struct LibinputScrollAxis {
 /// Relative direction follows the device natural-scroll setting, which both wlroots and
 /// Jay report, because libinput has already applied that transform to the values.
 fn pointer_scroll_frame(
-    time: u32,
+    time: InputTime,
     source: PointerScrollSource,
     natural_scroll: bool,
     vertical: Option<LibinputScrollAxis>,
@@ -589,7 +720,12 @@ fn gesture_fingers(count: i32) -> u32 {
     u32::try_from(count).unwrap_or(0)
 }
 
-fn deliver_gesture(state: &mut State, dispatcher: &mut Dispatcher, event: GestureEvent) {
+fn deliver_gesture(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+    event: GestureEvent,
+) {
     use crate::input::gesture::{
         handle_pointer_gesture_begin, handle_pointer_gesture_end,
         handle_pointer_gesture_pinch_update, handle_pointer_gesture_swipe_update,
@@ -600,6 +736,7 @@ fn deliver_gesture(state: &mut State, dispatcher: &mut Dispatcher, event: Gestur
             GestureSwipeEvent::Begin(begin) => handle_pointer_gesture_begin(
                 state,
                 dispatcher,
+                seat,
                 Swipe,
                 begin.time(),
                 gesture_fingers(begin.finger_count()),
@@ -607,19 +744,26 @@ fn deliver_gesture(state: &mut State, dispatcher: &mut Dispatcher, event: Gestur
             GestureSwipeEvent::Update(update) => handle_pointer_gesture_swipe_update(
                 state,
                 dispatcher,
+                seat,
                 update.time(),
                 update.dx(),
                 update.dy(),
             ),
-            GestureSwipeEvent::End(end) => {
-                handle_pointer_gesture_end(state, dispatcher, Swipe, end.time(), end.cancelled())
-            }
+            GestureSwipeEvent::End(end) => handle_pointer_gesture_end(
+                state,
+                dispatcher,
+                seat,
+                Swipe,
+                end.time(),
+                end.cancelled(),
+            ),
             _ => {}
         },
         GestureEvent::Pinch(pinch) => match pinch {
             GesturePinchEvent::Begin(begin) => handle_pointer_gesture_begin(
                 state,
                 dispatcher,
+                seat,
                 Pinch,
                 begin.time(),
                 gesture_fingers(begin.finger_count()),
@@ -627,28 +771,40 @@ fn deliver_gesture(state: &mut State, dispatcher: &mut Dispatcher, event: Gestur
             GesturePinchEvent::Update(update) => handle_pointer_gesture_pinch_update(
                 state,
                 dispatcher,
+                seat,
                 update.time(),
                 update.dx(),
                 update.dy(),
                 update.scale(),
                 update.angle_delta(),
             ),
-            GesturePinchEvent::End(end) => {
-                handle_pointer_gesture_end(state, dispatcher, Pinch, end.time(), end.cancelled())
-            }
+            GesturePinchEvent::End(end) => handle_pointer_gesture_end(
+                state,
+                dispatcher,
+                seat,
+                Pinch,
+                end.time(),
+                end.cancelled(),
+            ),
             _ => {}
         },
         GestureEvent::Hold(hold) => match hold {
             GestureHoldEvent::Begin(begin) => handle_pointer_gesture_begin(
                 state,
                 dispatcher,
+                seat,
                 Hold,
                 begin.time(),
                 gesture_fingers(begin.finger_count()),
             ),
-            GestureHoldEvent::End(end) => {
-                handle_pointer_gesture_end(state, dispatcher, Hold, end.time(), end.cancelled())
-            }
+            GestureHoldEvent::End(end) => handle_pointer_gesture_end(
+                state,
+                dispatcher,
+                seat,
+                Hold,
+                end.time(),
+                end.cancelled(),
+            ),
             _ => {}
         },
         _ => {}
@@ -658,12 +814,14 @@ fn deliver_gesture(state: &mut State, dispatcher: &mut Dispatcher, event: Gestur
 fn deliver_wheel_scroll(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     event: &input::event::pointer::PointerScrollWheelEvent,
 ) {
     deliver_pointer_scroll(
         state,
         dispatcher,
-        event.time(),
+        seat,
+        InputTime::from_usec(event.time_usec()),
         PointerScrollSource::Wheel,
         event.device().config_scroll_natural_scroll_enabled(),
         wheel_axis(event, Axis::Vertical),
@@ -674,6 +832,7 @@ fn deliver_wheel_scroll(
 fn deliver_smooth_scroll<E>(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     source: PointerScrollSource,
     event: &E,
 ) where
@@ -682,7 +841,8 @@ fn deliver_smooth_scroll<E>(
     deliver_pointer_scroll(
         state,
         dispatcher,
-        event.time(),
+        seat,
+        InputTime::from_usec(event.time_usec()),
         source,
         event.device().config_scroll_natural_scroll_enabled(),
         smooth_axis(event, Axis::Vertical),
@@ -693,7 +853,8 @@ fn deliver_smooth_scroll<E>(
 fn deliver_pointer_scroll(
     state: &mut State,
     dispatcher: &mut Dispatcher,
-    time: u32,
+    seat: crate::seats::SeatId,
+    time: InputTime,
     source: PointerScrollSource,
     natural_scroll: bool,
     vertical: Option<LibinputScrollAxis>,
@@ -708,9 +869,9 @@ fn deliver_pointer_scroll(
         frame.source,
         frame.vertical,
         frame.horizontal,
-        frame.time
+        frame.time.msec()
     );
-    seat::handle_pointer_scroll(state, dispatcher, frame);
+    seat::handle_pointer_scroll(state, dispatcher, seat, frame);
 }
 
 fn wheel_axis(
@@ -767,7 +928,13 @@ mod tests {
         vertical: Option<LibinputScrollAxis>,
         horizontal: Option<LibinputScrollAxis>,
     ) -> Option<PointerScrollFrame> {
-        pointer_scroll_frame(12, source, natural_scroll, vertical, horizontal)
+        pointer_scroll_frame(
+            crate::seat::InputTime::from_msec(12),
+            source,
+            natural_scroll,
+            vertical,
+            horizontal,
+        )
     }
 
     #[test]
@@ -872,7 +1039,7 @@ mod device_stop_tests {
         let fd: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
         libinput.dev_to_fd.lock().unwrap().insert(7, fd);
         let mut state = crate::test_support::state_for_tests();
-        state.seat.pointer_button_count = 2;
+        state.seats.seat0.pointer_button_count = 2;
         let mut dispatcher = Dispatcher::default();
 
         libinput
@@ -882,7 +1049,7 @@ mod device_stop_tests {
         assert!(dispatcher.test_has_queued_action(|action: &LibinputAction| {
             matches!(action, LibinputAction::CloseSessionFds)
         }));
-        assert_eq!(state.seat.pointer_button_count, 0);
+        assert_eq!(state.seats.seat0.pointer_button_count, 0);
         assert_eq!(libinput.dev_to_fd.lock().unwrap().len(), 1);
 
         libinput

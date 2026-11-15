@@ -1,5 +1,6 @@
-//! One `ext_image_copy_capture_frame_v1`. Capture is accepted once after a buffer is attached.
-//! A stopped source fails an in-flight capture with `failure_reason.stopped`.
+//! One `ext_image_copy_capture_frame_v1`. Capture is accepted once after a SHM or
+//! dma-buf buffer is attached. A stopped source fails an in-flight capture with
+//! `failure_reason.stopped`.
 
 use crate::{
     capture::{self, CaptureCursor, CaptureQueueError, CaptureSample},
@@ -9,6 +10,7 @@ use crate::{
         ext_image_copy_capture_frame_v1, wl_display, ExtImageCopyCaptureFrameV1Id,
         ExtImageCopyCaptureSessionV1Id, WaylandId, WlBufferId,
     },
+    seats::SeatId,
     state::{GrabbedObject, State},
     wayland_objects::wl_display::WlDisplay,
 };
@@ -93,14 +95,25 @@ impl ExtImageCopyCaptureFrameV1 {
             return;
         };
         let target = session.target();
-        let cursor_capture = session.pointer().is_some();
+        let pointer = session.pointer();
         let paint = session.paint_cursors();
         let cursor_session = session.cursor_session();
         let advertised = session.advertised_size();
-        let size = capture::image_copy_buffer_size(state, target, cursor_capture);
-        if advertised != size {
+        // A pointer cursor session follows its pointer's seat.
+        let cursor_seat = pointer.map(|pointer| {
+            pointer
+                .try_ref(state)
+                .map(|pointer| pointer.seat())
+                .unwrap_or(SeatId::TOMBSTONE)
+        });
+        let cursor_capture = cursor_seat.is_some();
+        let advertised_dmabuf = session.advertised_dmabuf();
+        let size = capture::image_copy_buffer_size(state, target, cursor_seat);
+        let dmabuf =
+            crate::capture_dmabuf::session_dmabuf_constraints(state, target, cursor_capture);
+        if advertised != size || advertised_dmabuf != dmabuf {
             if let Some(session) = self.session.try_ref_mut(state) {
-                session.send_constraints(size, dispatcher);
+                session.send_constraints(size, dmabuf.clone(), dispatcher);
             }
         }
         let Some((width, height)) = size else {
@@ -124,8 +137,21 @@ impl ExtImageCopyCaptureFrameV1 {
             );
             return;
         };
-        let matches = {
-            match buffer_ref.content().begin_capture_write(width, height) {
+        let content = buffer_ref.content().clone();
+        let matches = if content.dmabuf().is_some() {
+            !cursor_capture
+                && dmabuf.as_ref().is_some_and(|constraints| {
+                    crate::capture_dmabuf::validate_capture_dmabuf(
+                        &content,
+                        width,
+                        height,
+                        constraints,
+                        true,
+                    )
+                    .is_ok()
+                })
+        } else {
+            match content.begin_capture_write(width, height) {
                 Ok(write) => write.stride_bytes() == (width as usize).saturating_mul(4),
                 Err(_) => false,
             }
@@ -137,8 +163,17 @@ impl ExtImageCopyCaptureFrameV1 {
             );
             return;
         }
-        if cursor_capture {
-            self.capture_cursor(state, dispatcher, target, cursor_session, buffer, width, height);
+        if let Some(seat) = cursor_seat {
+            self.capture_cursor(
+                state,
+                dispatcher,
+                target,
+                seat,
+                cursor_session,
+                buffer,
+                width,
+                height,
+            );
             return;
         }
         let cursor = if paint { CaptureCursor::Painted } else { CaptureCursor::Hidden };
@@ -158,7 +193,8 @@ impl ExtImageCopyCaptureFrameV1 {
             Err(
                 CaptureQueueError::Buffer(_)
                 | CaptureQueueError::BufferGone
-                | CaptureQueueError::EmptyRegion,
+                | CaptureQueueError::EmptyRegion
+                | CaptureQueueError::Dmabuf(_),
             ) => {
                 self.fail_reason(
                     ext_image_copy_capture_frame_v1::FailureReason::BufferConstraints as u32,
@@ -179,6 +215,7 @@ impl ExtImageCopyCaptureFrameV1 {
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         target: capture::CaptureTarget,
+        seat: SeatId,
         cursor_session: Option<
             Resolved<crate::protocol_generated::ExtImageCopyCaptureCursorSessionV1Id>,
         >,
@@ -186,7 +223,7 @@ impl ExtImageCopyCaptureFrameV1 {
         width: i32,
         height: i32,
     ) {
-        let Some(placement) = capture::cursor_placement(state, target) else {
+        let Some(placement) = capture::cursor_placement(state, seat, target) else {
             if let Some(cursor) = cursor_session.and_then(|cursor| cursor.try_ref_mut(state)) {
                 cursor.note_left(dispatcher);
             }

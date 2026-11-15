@@ -1,4 +1,5 @@
-//! Shared lifecycle and SHM capture queue for both screenshot protocols.
+//! Shared lifecycle and capture queue (SHM readback or GPU copy into a dma-buf) for both
+//! screenshot protocols. The dma-buf side is in `capture_dmabuf` (ARCHITECTURE.md 5.8).
 //!
 //! Output and toplevel copies record pixels, damage, and completion here. Screencopy and
 //! ext-image-copy-capture copy the output framebuffer in the output's encoding and do not
@@ -8,7 +9,11 @@
 //! queued copy once. The five capture globals are advertised at their implemented versions. Hyprland's screencopy
 //! permission prompt is intentionally not copied.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    os::fd::OwnedFd,
+    rc::Rc,
+};
 
 use crate::{
     clients::{Client, ClientAction, ClientDispatcher, ClientId, Resolved},
@@ -19,7 +24,8 @@ use crate::{
     },
     region::RectI,
     runner::Dispatcher,
-    state::{OutputId, State},
+    seats::SeatId,
+    state::{DrmId, OutputId, State},
     wayland_objects::{
         ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
         zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1,
@@ -94,8 +100,19 @@ pub struct CaptureJobRequest {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CaptureJobStatus {
     Queued,
+    /// A dma-buf copy is on the GPU. `CaptureJob::fence` signals when it is done.
+    Rendering,
     Written,
     Failed,
+}
+
+/// Where a job's pixels go.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CaptureBufferKind {
+    /// Written on the CPU from a readback.
+    Shm,
+    /// Drawn on the GPU by the device that advertised the constraints.
+    Dmabuf { device: DrmId },
 }
 
 #[derive(Clone, Debug)]
@@ -111,6 +128,12 @@ struct CaptureJob {
     pixel_rect: Option<CapturePixelRect>,
     logical_region: Option<(i32, i32, i32, i32)>,
     with_damage: bool,
+    kind: CaptureBufferKind,
+    /// Fence of a dma-buf copy still on the GPU. `start_capture_fence_waiters` takes it.
+    fence: Option<Rc<OwnedFd>>,
+    /// The dma-buf could not be used as a render target: ext-image-copy reports
+    /// `buffer_constraints`.
+    buffer_rejected: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -386,11 +409,41 @@ impl CaptureRegistry {
     }
 
     pub(crate) fn forget_ext_frame(&mut self, frame: Resolved<ExtImageCopyCaptureFrameV1Id>) {
+        let finished: Vec<CaptureJobId> = self
+            .ext_frames
+            .iter()
+            .filter(|slot| slot.frame == frame)
+            .filter_map(|slot| slot.job)
+            .filter(|job| {
+                self.jobs.get(job).is_some_and(|job| {
+                    !matches!(job.status, CaptureJobStatus::Queued | CaptureJobStatus::Rendering)
+                })
+            })
+            .collect();
+        for job in finished {
+            self.jobs.remove(&job);
+            self.samples.remove(&job);
+        }
         self.ext_frames.retain(|slot| slot.frame != frame);
         self.retain_pending(|item| !matches!(item, Pending::FailExtFrame(id) if *id == frame));
     }
 
     pub(crate) fn forget_screencopy(&mut self, frame: Resolved<ZwlrScreencopyFrameV1Id>) {
+        let finished: Vec<CaptureJobId> = self
+            .screencopy
+            .iter()
+            .filter(|slot| slot.frame == frame)
+            .filter_map(|slot| slot.job)
+            .filter(|job| {
+                self.jobs.get(job).is_some_and(|job| {
+                    !matches!(job.status, CaptureJobStatus::Queued | CaptureJobStatus::Rendering)
+                })
+            })
+            .collect();
+        for job in finished {
+            self.jobs.remove(&job);
+            self.samples.remove(&job);
+        }
         self.screencopy.retain(|slot| slot.frame != frame);
         self.retain_pending(|item| !matches!(item, Pending::FailScreencopy(id) if *id == frame));
     }
@@ -498,6 +551,8 @@ pub enum CaptureQueueError {
     EmptyRegion,
     /// The session is protected, so a toplevel image would expose the hidden desktop.
     Protected,
+    /// The dma-buf does not fit this source's constraints, or no device can draw it.
+    Dmabuf(crate::capture_dmabuf::CaptureDmabufError),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -519,22 +574,50 @@ pub(crate) fn submit_capture(
     if !target_is_live(state, request.target) {
         return Err(CaptureQueueError::SourceGone);
     }
-    if state
-        .capture
-        .jobs
-        .values()
-        .any(|job| job.status == CaptureJobStatus::Queued && job.buffer == request.buffer)
-    {
+    if state.capture.jobs.values().any(|job| {
+        matches!(job.status, CaptureJobStatus::Queued | CaptureJobStatus::Rendering)
+            && job.buffer == request.buffer
+    }) {
         return Err(CaptureQueueError::BufferBusy);
     }
     let Some(buffer) = request.buffer.try_ref(state) else {
         return Err(CaptureQueueError::BufferGone);
     };
-    buffer
-        .content()
-        .begin_capture_write(request.width, request.height)
-        .map_err(CaptureQueueError::Buffer)?;
-    let outputs = schedule_capture(state, dispatcher, request.target);
+    let content = buffer.content().clone();
+    let kind = if content.dmabuf().is_some() {
+        let Some(constraints) = crate::capture_dmabuf::dmabuf_constraints(state, request.target)
+        else {
+            return Err(CaptureQueueError::Dmabuf(
+                crate::capture_dmabuf::CaptureDmabufError::NoDevice,
+            ));
+        };
+        crate::capture_dmabuf::validate_capture_dmabuf(
+            &content,
+            request.width,
+            request.height,
+            &constraints,
+            false,
+        )
+        .map_err(CaptureQueueError::Dmabuf)?;
+        CaptureBufferKind::Dmabuf { device: constraints.drm_id }
+    } else {
+        content
+            .begin_capture_write(request.width, request.height)
+            .map_err(CaptureQueueError::Buffer)?;
+        CaptureBufferKind::Shm
+    };
+    let outputs = match (kind, request.target) {
+        (CaptureBufferKind::Dmabuf { device }, CaptureTarget::Toplevel(key)) => {
+            let Some(output_id) = toplevel_dmabuf_render_output(state, key, device) else {
+                return Err(CaptureQueueError::Dmabuf(
+                    crate::capture_dmabuf::CaptureDmabufError::NoDevice,
+                ));
+            };
+            crate::drm::request_outputs(state, [output_id], dispatcher);
+            vec![output_id]
+        }
+        _ => schedule_capture(state, dispatcher, request.target),
+    };
     state.capture.next_job = state.capture.next_job.saturating_add(1);
     let id = CaptureJobId(state.capture.next_job);
     state.capture.jobs.insert(
@@ -550,6 +633,9 @@ pub(crate) fn submit_capture(
             pixel_rect: None,
             logical_region: None,
             with_damage: false,
+            kind,
+            fence: None,
+            buffer_rejected: false,
         },
     );
     Ok(id)
@@ -621,6 +707,57 @@ pub(crate) fn fail_capture(state: &mut State, job_id: CaptureJobId) -> CaptureFi
     CaptureFinish::Failed
 }
 
+/// A dma-buf copy's fence signaled (`ok`) or could not be waited on. Publishes the frame.
+pub(crate) fn finish_dmabuf_capture(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    job_id: CaptureJobId,
+    ok: bool,
+) {
+    let Some(job) = state.capture.jobs.get_mut(&job_id) else {
+        return;
+    };
+    if job.status != CaptureJobStatus::Rendering {
+        return;
+    }
+    job.status = if ok { CaptureJobStatus::Written } else { CaptureJobStatus::Failed };
+    job.fence = None;
+    publish_screencopy(state, dispatcher);
+    publish_ext_frames(state, dispatcher);
+}
+
+/// Start one fence waiter for every dma-buf copy whose fence nobody polls yet.
+pub(crate) fn start_capture_fence_waiters(state: &mut State, dispatcher: &mut Dispatcher) {
+    let mut waits = Vec::new();
+    for (job_id, job) in state.capture.jobs.iter_mut() {
+        if job.status != CaptureJobStatus::Rendering {
+            continue;
+        }
+        let Some(fence) = job.fence.take() else {
+            continue;
+        };
+        match fence.try_clone() {
+            Ok(fence) => waits.push((*job_id, fence)),
+            Err(error) => {
+                log::warn!("capture fence dup failed ({error}); waiting on the CPU");
+                if let Err(error) =
+                    crate::sync::wait_sync_file_cpu(std::os::fd::AsFd::as_fd(&*fence))
+                {
+                    log::warn!("capture fence CPU wait failed: {error}");
+                }
+                job.status = CaptureJobStatus::Written;
+            }
+        }
+    }
+    for (job_id, fence) in waits {
+        let waiter_id = crate::capture_dmabuf::fresh_fence_waiter_id();
+        dispatcher.start_model(
+            waiter_id,
+            crate::capture_dmabuf::CaptureFenceWaiter::new(waiter_id, job_id, fence),
+        );
+    }
+}
+
 fn fail_queued_jobs(state: &mut State, target: CaptureTarget) {
     for job in state.capture.jobs.values_mut() {
         if job.status == CaptureJobStatus::Queued && job.target == target {
@@ -674,6 +811,32 @@ fn outputs_for_toplevel(state: &State, key: ToplevelKey) -> Vec<OutputId> {
         return Vec::new();
     };
     state.outputs_intersecting_rect(bounds)
+}
+
+/// Output that renders a dma-buf toplevel copy: one the toplevel is on, of `device`, else
+/// any enabled and powered output of `device`. Its scanout is never sampled; only the
+/// device matters. Powered matters: `render_frame` does nothing for an unlit output.
+pub(crate) fn toplevel_dmabuf_render_output(
+    state: &State,
+    key: ToplevelKey,
+    device: DrmId,
+) -> Option<OutputId> {
+    outputs_for_toplevel(state, key)
+        .into_iter()
+        .find(|output_id| {
+            state.outputs.try_get(*output_id).is_some_and(|output| {
+                output.enabled && output.powered && output.backend.drm_id == device
+            })
+        })
+        .or_else(|| {
+            state
+                .outputs
+                .iter()
+                .find(|(_, output)| {
+                    output.enabled && output.powered && output.backend.drm_id == device
+                })
+                .map(|(output_id, _)| output_id)
+        })
 }
 
 pub(crate) fn output_sample_pending(capture: &CaptureRegistry, output_id: OutputId) -> bool {
@@ -745,7 +908,7 @@ pub(crate) fn publish_screencopy(state: &mut State, dispatcher: &mut Dispatcher)
             }
             let job = slot.job?;
             let status = state.capture.jobs.get(&job)?.status;
-            if status == CaptureJobStatus::Queued {
+            if matches!(status, CaptureJobStatus::Queued | CaptureJobStatus::Rendering) {
                 return None;
             }
             Some((slot.frame, job))
@@ -782,7 +945,7 @@ pub(crate) fn publish_ext_frames(state: &mut State, dispatcher: &mut Dispatcher)
             }
             let job = slot.job?;
             let status = state.capture.jobs.get(&job)?.status;
-            if status == CaptureJobStatus::Queued {
+            if matches!(status, CaptureJobStatus::Queued | CaptureJobStatus::Rendering) {
                 return None;
             }
             Some((slot.frame, job))
@@ -813,6 +976,9 @@ fn ext_failure_reason(state: &State, job_id: CaptureJobId) -> u32 {
     let Some(job) = state.capture.jobs.get(&job_id) else {
         return FailureReason::Unknown as u32;
     };
+    if job.buffer_rejected {
+        return FailureReason::BufferConstraints as u32;
+    }
     if !target_is_live(state, job.target) {
         return FailureReason::Stopped as u32;
     }
@@ -849,10 +1015,10 @@ pub(crate) fn source_pixel_size(state: &State, target: CaptureTarget) -> Option<
 pub(crate) fn image_copy_buffer_size(
     state: &mut State,
     target: CaptureTarget,
-    cursor: bool,
+    cursor: Option<crate::seats::SeatId>,
 ) -> Option<(i32, i32)> {
-    if cursor {
-        let placement = cursor_placement(state, target)?;
+    if let Some(seat) = cursor {
+        let placement = cursor_placement(state, seat, target)?;
         return Some((placement.image.width, placement.image.height));
     }
     source_pixel_size(state, target)
@@ -898,6 +1064,7 @@ pub(crate) struct CursorPlacement {
 
 pub(crate) fn cursor_placement(
     state: &mut State,
+    seat: crate::seats::SeatId,
     target: CaptureTarget,
 ) -> Option<CursorPlacement> {
     if state.session_lock.input_gated() {
@@ -910,35 +1077,28 @@ pub(crate) fn cursor_placement(
             toplevel_capture_scale(state, bounds)
         }
     };
-    let image = cursor_snapshot(state, scale)?;
-    let position = cursor_hotspot_position(state, target, &image)?;
+    let image = cursor_snapshot_for_seat(state, seat, scale)?;
+    let position = cursor_hotspot_position(state, seat, target, &image)?;
     let cursor_rect =
         RectI::new(image.origin_x, image.origin_y, image.logical_width, image.logical_height)?;
     let inside = source_bounds(state, target).is_some_and(|bounds| cursor_rect.intersects(bounds));
     Some(CursorPlacement { image, inside, position })
 }
 
-/// Blend a painted cursor into a toplevel capture. The desktop frame is not modified.
-pub(crate) fn paint_toplevel_cursor(
+/// The cursor over a toplevel capture, in toplevel buffer pixels: seat0's cursor.
+pub(crate) fn toplevel_cursor_image(
     state: &mut State,
     key: ToplevelKey,
-    bytes: &mut [u8],
-    stride: usize,
-) {
-    if state.session_lock.input_gated() {
-        return;
+) -> Option<CaptureCursorImage> {
+    if state.session_lock.input_gated() || !crate::drm::seat0_draws_cursor(state) {
+        return None;
     }
-    let Some(bounds) = toplevel_rendered_bounds(state, key) else {
-        return;
-    };
+    let bounds = toplevel_rendered_bounds(state, key)?;
     let scale = toplevel_capture_scale(state, bounds);
-    let Some((pixel_width, pixel_height)) = bounds.capture_pixel_size(scale) else {
-        return;
-    };
-    let Some(image) = cursor_snapshot(state, scale) else {
-        return;
-    };
-    let cursor = CaptureCursorImage {
+    let (pixel_width, pixel_height) = bounds.capture_pixel_size(scale)?;
+    // Painted toplevel captures use seat0's cursor (multi-seat Decision 5).
+    let image = cursor_snapshot_for_seat(state, SeatId::SEAT0, scale)?;
+    Some(CaptureCursorImage {
         local_x: image.origin_x.saturating_sub(bounds.x),
         local_y: image.origin_y.saturating_sub(bounds.y),
         width: image.logical_width,
@@ -951,35 +1111,54 @@ pub(crate) fn paint_toplevel_cursor(
         mode_height: pixel_height,
         scale,
         transform: 0,
+    })
+}
+
+/// Blend a painted cursor into a toplevel capture. The desktop frame is not modified.
+pub(crate) fn paint_toplevel_cursor(
+    state: &mut State,
+    key: ToplevelKey,
+    bytes: &mut [u8],
+    stride: usize,
+) {
+    let Some(cursor) = toplevel_cursor_image(state, key) else {
+        return;
     };
     blend_cursor_into_copy(
         bytes,
         stride,
-        CapturePixelRect { x: 0, y: 0, width: pixel_width, height: pixel_height },
+        CapturePixelRect {
+            x: 0,
+            y: 0,
+            width: cursor.mode_width,
+            height: cursor.mode_height,
+        },
         &cursor,
     );
 }
 
-fn cursor_snapshot(
+fn cursor_snapshot_for_seat(
     state: &mut State,
+    seat: crate::seats::SeatId,
     scale: crate::state::FractionalScale,
 ) -> Option<CursorSnapshot> {
-    let (pointer_x, pointer_y) = state.seat.pointer_position();
+    if !state.seats.contains(seat) {
+        return None;
+    }
+    let (pointer_x, pointer_y) = state.seats[seat].pointer_position();
     let pointer_x = pointer_x.round() as i32;
     let pointer_y = pointer_y.round() as i32;
     let named = matches!(
-        state.seat.visible_cursor_source(),
+        state.seats[seat].visible_cursor_source(),
         Some(crate::cursor::CursorSourceRef::Named { .. })
     );
     if named {
         let pixels = if scale.is_one() {
-            state.seat.theme_cursor_size()
+            state.seats[seat].theme_cursor_size()
         } else {
-            crate::drm::cursor_theme_pixels(state.seat.theme_cursor_size(), scale)
+            crate::drm::cursor_theme_pixels(state.seats[seat].theme_cursor_size(), scale)
         };
-        let (image, _) = state
-            .seat
-            .named_cursor_frame_at(pixels, monotonic_millis())?;
+        let (image, _) = state.seats[seat].named_cursor_frame_at(pixels, monotonic_millis())?;
         if image.width <= 0 || image.height <= 0 {
             return None;
         }
@@ -998,7 +1177,7 @@ fn cursor_snapshot(
             origin_y: pointer_y.saturating_sub(logical_hotspot_y),
         });
     }
-    match state.seat.visible_cursor_source()? {
+    match state.seats[seat].visible_cursor_source()? {
         crate::cursor::CursorSourceRef::Named { .. } => None,
         crate::cursor::CursorSourceRef::Surface { cursor } => {
             let surface = cursor.surface.try_ref(state)?;
@@ -1029,6 +1208,7 @@ fn cursor_snapshot(
 
 fn cursor_hotspot_position(
     state: &State,
+    seat: crate::seats::SeatId,
     target: CaptureTarget,
     image: &CursorSnapshot,
 ) -> Option<(i32, i32)> {
@@ -1038,7 +1218,7 @@ fn cursor_hotspot_position(
         CaptureTarget::Toplevel(key) => {
             let bounds = toplevel_rendered_bounds(state, key)?;
             let scale = toplevel_capture_scale(state, bounds);
-            let (pointer_x, pointer_y) = state.seat.pointer_position();
+            let (pointer_x, pointer_y) = state.seats[seat].pointer_position();
             Some((
                 scale.scale_edge(pointer_x.round() as i32 - bounds.x),
                 scale.scale_edge(pointer_y.round() as i32 - bounds.y),
@@ -1206,6 +1386,31 @@ fn orient_cursor(cursor: &CaptureCursorImage) -> Option<OrientedCursor> {
     })
 }
 
+/// The cursor rotated into the capture's buffer orientation, and where it lands in buffer
+/// pixels. `argb` is premultiplied DRM `ARGB8888` bytes.
+pub(crate) struct OrientedCursorPixels {
+    pub place: CapturePixelRect,
+    pub width: i32,
+    pub height: i32,
+    pub stride: usize,
+    pub argb: Vec<u8>,
+}
+
+pub(crate) fn oriented_cursor_pixels(cursor: &CaptureCursorImage) -> Option<OrientedCursorPixels> {
+    let oriented = orient_cursor(cursor)?;
+    let place = cursor_buffer_rect(cursor)?;
+    if place.width <= 0 || place.height <= 0 {
+        return None;
+    }
+    Some(OrientedCursorPixels {
+        place,
+        width: oriented.width,
+        height: oriented.height,
+        stride: oriented.stride,
+        argb: oriented.argb,
+    })
+}
+
 fn cursor_buffer_rect(cursor: &CaptureCursorImage) -> Option<CapturePixelRect> {
     if cursor.mode_width <= 0 || cursor.mode_height <= 0 {
         return None;
@@ -1285,7 +1490,9 @@ pub(crate) fn output_copy_specs(
 ) -> Vec<OutputCopySpec> {
     let mut specs = Vec::new();
     for (job_id, job) in &capture.jobs {
-        if job.status != CaptureJobStatus::Queued || job.target != CaptureTarget::Output(output_id)
+        if job.status != CaptureJobStatus::Queued
+            || job.target != CaptureTarget::Output(output_id)
+            || job.kind != CaptureBufferKind::Shm
         {
             continue;
         }
@@ -1320,6 +1527,23 @@ pub(crate) struct RenderedOutputCopy {
     pub read_ok: bool,
 }
 
+/// One queued dma-buf output job for the GPU copy.
+#[derive(Clone, Debug)]
+pub(crate) struct DmabufCopyJob {
+    pub job_id: CaptureJobId,
+    /// Render-buffer pixels to copy; also the destination size.
+    pub rect: CapturePixelRect,
+    pub cursor: CaptureCursor,
+    pub content: Rc<crate::buffer_content::BufferContent>,
+}
+
+/// What the GPU copy did for one job: `Ok(Some(fence))` still on the GPU.
+#[derive(Debug)]
+pub(crate) struct DmabufCopyResult {
+    pub job_id: CaptureJobId,
+    pub result: Result<Option<OwnedFd>, crate::render::RendererError>,
+}
+
 /// Write copies taken from the composed framebuffer. Each job finishes once.
 pub(crate) fn apply_rendered_output(
     capture: &mut CaptureRegistry,
@@ -1338,7 +1562,9 @@ pub(crate) fn apply_rendered_output(
         let Some(job) = capture.jobs.get(&copy.job_id) else {
             continue;
         };
-        if job.status != CaptureJobStatus::Queued || job.target != CaptureTarget::Output(output_id)
+        if job.status != CaptureJobStatus::Queued
+            || job.target != CaptureTarget::Output(output_id)
+            || job.kind != CaptureBufferKind::Shm
         {
             continue;
         }
@@ -1410,6 +1636,7 @@ pub(crate) fn apply_rendered_output(
                 && job.status == CaptureJobStatus::Queued
                 && job.target == CaptureTarget::Output(output_id)
                 && job.pixel_rect.is_some()
+                && job.kind == CaptureBufferKind::Shm
         })
         .map(|(id, _)| *id)
         .collect();
@@ -1417,6 +1644,165 @@ pub(crate) fn apply_rendered_output(
         if let Some(job) = capture.jobs.get_mut(&job_id) {
             job.status = CaptureJobStatus::Failed;
         }
+    }
+}
+
+/// Dma-buf jobs this output's frame must copy on the GPU. A job whose `wl_buffer` is gone
+/// is skipped and fails as a leftover in `apply_dmabuf_output_copies`.
+pub(crate) fn output_dmabuf_jobs(
+    capture: &CaptureRegistry,
+    objects: &crate::indexmap::IndexMap<crate::state::ObjectId, Box<dyn crate::object::Object>>,
+    output_id: OutputId,
+) -> Vec<DmabufCopyJob> {
+    let mut jobs = Vec::new();
+    for (job_id, job) in &capture.jobs {
+        if job.status != CaptureJobStatus::Queued
+            || job.target != CaptureTarget::Output(output_id)
+            || !matches!(job.kind, CaptureBufferKind::Dmabuf { .. })
+        {
+            continue;
+        }
+        let Some(rect) = job.pixel_rect else {
+            continue;
+        };
+        let Some(buffer) = objects
+            .try_ref_object::<crate::wayland_objects::wl_buffer::WlBuffer>(job.buffer.object_id())
+        else {
+            continue;
+        };
+        let content = buffer.content().clone();
+        if content.dmabuf().is_none() {
+            continue;
+        }
+        jobs.push(DmabufCopyJob { job_id: *job_id, rect, cursor: job.cursor, content });
+    }
+    jobs
+}
+
+/// A dma-buf job of `device` is queued or on the GPU. Target pruning waits until there
+/// is none, so a recording never pays a Vulkan `device_wait_idle` in the middle.
+pub(crate) fn dmabuf_jobs_pending(capture: &CaptureRegistry, device: DrmId) -> bool {
+    capture.jobs.values().any(|job| {
+        matches!(job.status, CaptureJobStatus::Queued | CaptureJobStatus::Rendering)
+            && job.kind == CaptureBufferKind::Dmabuf { device }
+    })
+}
+
+fn rejects_buffer(error: &crate::render::RendererError) -> bool {
+    matches!(
+        error,
+        crate::render::RendererError::ImportFailed
+            | crate::render::RendererError::UnsupportedFormat
+            | crate::render::RendererError::TargetFailed
+    )
+}
+
+fn mark_failed(capture: &mut CaptureRegistry, job_id: CaptureJobId, buffer_rejected: bool) {
+    if let Some(job) = capture.jobs.get_mut(&job_id) {
+        job.status = CaptureJobStatus::Failed;
+        job.buffer_rejected = buffer_rejected;
+    }
+}
+
+/// Record the sample, then mark the job written, or rendering while its fence is pending.
+fn finish_gpu_job(
+    capture: &mut CaptureRegistry,
+    job_id: CaptureJobId,
+    rect: CapturePixelRect,
+    damage: Vec<CapturePixelRect>,
+    fence: Option<OwnedFd>,
+    timestamp: CaptureTimestamp,
+) {
+    capture.samples.insert(
+        job_id,
+        CaptureSample {
+            rect,
+            stride: 0,
+            flags: 0,
+            tv_sec_hi: (timestamp.sec >> 32) as u32,
+            tv_sec_lo: timestamp.sec as u32,
+            tv_nsec: timestamp.nsec,
+            damage,
+        },
+    );
+    if let Some(job) = capture.jobs.get_mut(&job_id) {
+        match fence {
+            Some(fence) => {
+                job.status = CaptureJobStatus::Rendering;
+                job.fence = Some(Rc::new(fence));
+            }
+            None => job.status = CaptureJobStatus::Written,
+        }
+    }
+}
+
+/// Record GPU copies of this output's frame. Same rect and damage rules as
+/// `apply_rendered_output`. Untouched dma-buf jobs of this output fail.
+pub(crate) fn apply_dmabuf_output_copies(
+    capture: &mut CaptureRegistry,
+    output_id: OutputId,
+    mode_width: i32,
+    mode_height: i32,
+    scale: crate::state::FractionalScale,
+    transform: i32,
+    frame_damage: &[CapturePixelRect],
+    results: Vec<DmabufCopyResult>,
+    timestamp: CaptureTimestamp,
+) {
+    let touched: BTreeSet<_> = results.iter().map(|copy| copy.job_id).collect();
+    for DmabufCopyResult { job_id, result } in results {
+        let Some(job) = capture.jobs.get(&job_id) else {
+            continue;
+        };
+        if job.status != CaptureJobStatus::Queued
+            || job.target != CaptureTarget::Output(output_id)
+            || job.kind == CaptureBufferKind::Shm
+        {
+            continue;
+        }
+        let Some(stored) = job.pixel_rect else {
+            continue;
+        };
+        let region = job.logical_region;
+        let with_damage = job.with_damage;
+        let cursor = job.cursor;
+        let client_id = job.buffer.client_id();
+        if output_capture_rect(mode_width, mode_height, scale, transform, region) != Some(stored) {
+            mark_failed(capture, job_id, false);
+            continue;
+        }
+        let fence = match result {
+            Ok(fence) => fence,
+            Err(error) => {
+                mark_failed(capture, job_id, rejects_buffer(&error));
+                continue;
+            }
+        };
+        let damage = take_capture_damage(
+            capture,
+            client_id,
+            output_id,
+            cursor,
+            stored,
+            with_damage,
+            frame_damage,
+        );
+        finish_gpu_job(capture, job_id, stored, damage, fence, timestamp);
+    }
+    let leftovers: Vec<_> = capture
+        .jobs
+        .iter()
+        .filter(|(id, job)| {
+            !touched.contains(id)
+                && job.status == CaptureJobStatus::Queued
+                && job.target == CaptureTarget::Output(output_id)
+                && job.pixel_rect.is_some()
+                && job.kind != CaptureBufferKind::Shm
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    for job_id in leftovers {
+        mark_failed(capture, job_id, false);
     }
 }
 
@@ -1611,6 +1997,20 @@ pub(crate) fn queued_toplevel_job(
         return None;
     }
     Some((key, job.width, job.height))
+}
+
+/// The client dma-buf of a dma-buf job, while its `wl_buffer` lives.
+pub(crate) fn job_dmabuf_content(
+    state: &State,
+    job_id: CaptureJobId,
+) -> Option<Rc<crate::buffer_content::BufferContent>> {
+    let job = state.capture.jobs.get(&job_id)?;
+    if job.kind == CaptureBufferKind::Shm {
+        return None;
+    }
+    let content = job.buffer.try_ref(state)?.content().clone();
+    content.dmabuf()?;
+    Some(content)
 }
 
 pub(crate) fn toplevel_jobs_for_output(
@@ -1910,6 +2310,45 @@ pub(crate) fn apply_rendered_toplevel(
             damage,
         },
     );
+}
+
+/// Record a GPU toplevel copy. Same size and damage rules as `apply_rendered_toplevel`.
+pub(crate) fn apply_dmabuf_toplevel(
+    capture: &mut CaptureRegistry,
+    key: ToplevelKey,
+    bounds_width: i32,
+    bounds_height: i32,
+    frame_damage: &[CapturePixelRect],
+    job_id: CaptureJobId,
+    result: Result<Option<OwnedFd>, crate::render::RendererError>,
+    timestamp: CaptureTimestamp,
+) {
+    let Some(job) = capture.jobs.get(&job_id) else {
+        return;
+    };
+    if job.status != CaptureJobStatus::Queued || job.target != CaptureTarget::Toplevel(key) {
+        return;
+    }
+    let cursor = job.cursor;
+    let with_damage = job.with_damage;
+    let client_id = job.buffer.client_id();
+    let Some(stored) = job.pixel_rect else {
+        return;
+    };
+    if bounds_width != stored.width || bounds_height != stored.height {
+        mark_failed(capture, job_id, false);
+        return;
+    }
+    let fence = match result {
+        Ok(fence) => fence,
+        Err(error) => {
+            mark_failed(capture, job_id, rejects_buffer(&error));
+            return;
+        }
+    };
+    let damage =
+        take_toplevel_damage(capture, client_id, key, cursor, stored, with_damage, frame_damage);
+    finish_gpu_job(capture, job_id, stored, damage, fence, timestamp);
 }
 
 fn take_toplevel_damage(
@@ -2382,17 +2821,18 @@ fn adopt_children_of(
 }
 
 pub(crate) fn sync_activated_from_keyboard_focus(state: &mut State, dispatcher: &mut Dispatcher) {
-    apply_activated(state, dispatcher, keyboard_activated_toplevel(state));
+    let active = keyboard_activated_toplevels(state);
+    apply_activated(state, dispatcher, &active);
 }
 
-fn apply_activated(state: &mut State, dispatcher: &mut Dispatcher, active: Option<ToplevelKey>) {
+fn apply_activated(state: &mut State, dispatcher: &mut Dispatcher, active: &[ToplevelKey]) {
     let changes: Vec<(ToplevelKey, bool)> = state
         .capture
         .toplevels
         .iter()
         .filter(|(_, record)| !record.closed)
         .filter_map(|(key, record)| {
-            let activated = Some(*key) == active;
+            let activated = active.contains(key);
             (record.activated != activated).then_some((*key, activated))
         })
         .collect();
@@ -2416,13 +2856,21 @@ fn apply_activated(state: &mut State, dispatcher: &mut Dispatcher, active: Optio
     }
 }
 
-fn keyboard_activated_toplevel(state: &State) -> Option<ToplevelKey> {
-    let focus = state.seat.keyboard_focus()?;
-    let root = state
-        .root_surface_for_surface(focus.surface)
-        .unwrap_or(focus.surface);
-    let window = state.window_for_root(root)?;
-    state.capture.by_window.get(&window).copied()
+/// Toplevels any live seat's keyboard focus is on.
+fn keyboard_activated_toplevels(state: &State) -> Vec<ToplevelKey> {
+    state
+        .seats
+        .ids()
+        .into_iter()
+        .filter_map(|seat| {
+            let focus = state.seats[seat].keyboard_focus()?;
+            let root = state
+                .root_surface_for_surface(focus.surface)
+                .unwrap_or(focus.surface);
+            let window = state.window_for_root(root)?;
+            state.capture.by_window.get(&window).copied()
+        })
+        .collect()
 }
 
 /// Copy the window root's `wl_surface` output membership.
@@ -2514,6 +2962,8 @@ pub fn deliver(client: &mut Client, state: &mut State, dispatcher: &mut ClientDi
                         frame.fail_reason(reason, dispatcher);
                     }
                 }
+                state.capture.jobs.remove(&job);
+                state.capture.samples.remove(&job);
             }
             Pending::CursorLeft(cursor) => {
                 if let Some(cursor) = cursor.try_ref_mut(state) {
@@ -2535,6 +2985,8 @@ pub fn deliver(client: &mut Client, state: &mut State, dispatcher: &mut ClientDi
                         frame.fail(dispatcher);
                     }
                 }
+                state.capture.jobs.remove(&job);
+                state.capture.samples.remove(&job);
             }
             Pending::CloseHandle(handle) => {
                 if let Some(handle) = handle.try_ref_mut(state) {
@@ -3607,6 +4059,476 @@ mod tests {
     }
 
     #[test]
+    fn screencopy_v3_offers_one_linux_dmabuf_before_buffer_done() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        insert_output(&mut client, &mut state);
+        screencopy_device(&mut state, xrgb_constraints(&[0]));
+        client.insert_object(
+            &mut state,
+            ZwlrScreencopyManagerV1::new(ZwlrScreencopyManagerV1Id::from(8), 3),
+        );
+        let mut event = test_request(8, 1, 7);
+        event.id(ZwlrScreencopyFrameV1Id::from(9));
+        event.int(0);
+        event.id(WlOutputId::from(OUTPUT_OBJECT));
+        event.int(0);
+        event.int(0);
+        event.int(2);
+        event.int(2);
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ZwlrScreencopyManagerV1Id::from(8),
+            event,
+        );
+        assert_eq!(test_sent_opcodes(&dispatcher, 9), vec![0, 0, 5, 6]);
+        assert!(test_sent_arg(&dispatcher, 9, 5, drm::buffer::DrmFourcc::Xrgb8888 as u32));
+    }
+
+    #[test]
+    fn screencopy_v2_never_offers_linux_dmabuf() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        insert_output(&mut client, &mut state);
+        screencopy_device(&mut state, xrgb_constraints(&[0]));
+        client.insert_object(
+            &mut state,
+            ZwlrScreencopyManagerV1::new(ZwlrScreencopyManagerV1Id::from(8), 2),
+        );
+        let mut event = test_request(8, 1, 7);
+        event.id(ZwlrScreencopyFrameV1Id::from(9));
+        event.int(0);
+        event.id(WlOutputId::from(OUTPUT_OBJECT));
+        event.int(0);
+        event.int(0);
+        event.int(2);
+        event.int(2);
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ZwlrScreencopyManagerV1Id::from(8),
+            event,
+        );
+        assert_eq!(test_sent_opcodes(&dispatcher, 9), vec![0, 0]);
+    }
+
+    #[test]
+    fn screencopy_for_an_output_on_another_gpu_stays_shm() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        insert_output(&mut client, &mut state);
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        state.dmabuf_main_device_override = Some(0x1234);
+        client.insert_object(
+            &mut state,
+            ZwlrScreencopyManagerV1::new(ZwlrScreencopyManagerV1Id::from(8), 3),
+        );
+        let mut event = test_request(8, 1, 7);
+        event.id(ZwlrScreencopyFrameV1Id::from(9));
+        event.int(0);
+        event.id(WlOutputId::from(OUTPUT_OBJECT));
+        event.int(0);
+        event.int(0);
+        event.int(2);
+        event.int(2);
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ZwlrScreencopyManagerV1Id::from(8),
+            event,
+        );
+        assert_eq!(test_sent_opcodes(&dispatcher, 9), vec![0, 0, 6]);
+    }
+
+    fn sent_args(dispatcher: &Dispatcher, object: u32, opcode: u32) -> Vec<Vec<u32>> {
+        use crate::io_uring::model::IoUringAction;
+        let mut found = Vec::new();
+        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
+            let IoUringAction::Sendmsg { buffer, .. } = action else {
+                return;
+            };
+            if buffer.len() < 8 {
+                return;
+            }
+            let header = u32::from_ne_bytes(buffer[4..8].try_into().unwrap());
+            if u32::from_ne_bytes(buffer[0..4].try_into().unwrap()) != object
+                || header & 0xffff != opcode
+            {
+                return;
+            }
+            let end = ((header >> 16) as usize).min(buffer.len());
+            found.push(
+                buffer[8..end]
+                    .chunks_exact(4)
+                    .map(|word| u32::from_ne_bytes(word.try_into().unwrap()))
+                    .collect(),
+            );
+        });
+        found
+    }
+
+    /// Manager 8 at version 3 and frame 9 over the whole 640x480 output (`capture_output`).
+    fn screencopy_full_output_frame(
+        client: &mut crate::clients::Client,
+        state: &mut State,
+        dispatcher: &mut Dispatcher,
+        overlay_cursor: i32,
+    ) {
+        client.insert_object(
+            state,
+            ZwlrScreencopyManagerV1::new(ZwlrScreencopyManagerV1Id::from(8), 3),
+        );
+        let mut event = test_request(8, 0, 3);
+        event.id(ZwlrScreencopyFrameV1Id::from(9));
+        event.int(overlay_cursor);
+        event.id(WlOutputId::from(OUTPUT_OBJECT));
+        test_dispatch(client, state, dispatcher, ZwlrScreencopyManagerV1Id::from(8), event);
+    }
+
+    /// Frame 9 `copy` (opcode 0) or `copy_with_damage` (opcode 2) of wl_buffer `buffer`.
+    fn screencopy_copy_request(
+        client: &mut crate::clients::Client,
+        state: &mut State,
+        dispatcher: &mut Dispatcher,
+        opcode: u16,
+        buffer: u32,
+    ) {
+        test_dispatch(
+            client,
+            state,
+            dispatcher,
+            ZwlrScreencopyFrameV1Id::from(9),
+            with_id(test_request(9, opcode, 1), WlBufferId::from(buffer)),
+        );
+    }
+
+    /// Whether a dma-buf copy of the given size and format closes the client.
+    fn screencopy_dmabuf_copy_closes(
+        device: bool,
+        width: i32,
+        height: i32,
+        format: &'static crate::drm::Format,
+    ) -> bool {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        insert_output(&mut client, &mut state);
+        if device {
+            screencopy_device(&mut state, xrgb_constraints(&[0]));
+        }
+        screencopy_full_output_frame(&mut client, &mut state, &mut dispatcher, 0);
+        insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            width,
+            height,
+            format,
+            crate::drm::Modifier::LINEAR,
+        );
+        screencopy_copy_request(&mut client, &mut state, &mut dispatcher, 0, 40);
+        test_closed(&dispatcher, &client)
+    }
+
+    #[test]
+    fn screencopy_copies_into_a_dmabuf_with_the_cursor_overlay() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        screencopy_device(&mut state, xrgb_constraints(&[0]));
+        screencopy_full_output_frame(&mut client, &mut state, &mut dispatcher, 1);
+        insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        screencopy_copy_request(&mut client, &mut state, &mut dispatcher, 0, 40);
+        assert!(!test_closed(&dispatcher, &client));
+        assert!(output_copy_specs(&state.capture, &state.objects, output_id).is_empty());
+        let jobs = output_dmabuf_jobs(&state.capture, &state.objects, output_id);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].cursor, CaptureCursor::Painted);
+        assert_eq!(jobs[0].rect, CapturePixelRect { x: 0, y: 0, width: 640, height: 480 });
+        apply_dmabuf_output_copies(
+            &mut state.capture,
+            output_id,
+            640,
+            480,
+            crate::state::FractionalScale::ONE,
+            0,
+            &[],
+            vec![DmabufCopyResult { job_id: jobs[0].job_id, result: Ok(None) }],
+            CaptureTimestamp { sec: 5, nsec: 7 },
+        );
+        publish_screencopy(&mut state, &mut dispatcher);
+        test_deliver(&mut client, &mut state, &mut dispatcher);
+        assert!(test_sent_arg(&dispatcher, 9, 1, 0));
+        assert!(test_sent(&dispatcher, 9, 2));
+        assert!(!test_sent(&dispatcher, 9, 4));
+    }
+
+    #[test]
+    fn screencopy_dmabuf_ready_waits_for_the_copy_fence() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        screencopy_device(&mut state, xrgb_constraints(&[0]));
+        screencopy_full_output_frame(&mut client, &mut state, &mut dispatcher, 0);
+        insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        screencopy_copy_request(&mut client, &mut state, &mut dispatcher, 0, 40);
+        let jobs = output_dmabuf_jobs(&state.capture, &state.objects, output_id);
+        let (read, _write) = pipe_pair();
+        apply_dmabuf_output_copies(
+            &mut state.capture,
+            output_id,
+            640,
+            480,
+            crate::state::FractionalScale::ONE,
+            0,
+            &[],
+            vec![DmabufCopyResult { job_id: jobs[0].job_id, result: Ok(Some(read)) }],
+            CaptureTimestamp { sec: 5, nsec: 7 },
+        );
+        publish_screencopy(&mut state, &mut dispatcher);
+        test_deliver(&mut client, &mut state, &mut dispatcher);
+        assert!(!test_sent(&dispatcher, 9, 2));
+        finish_dmabuf_capture(&mut state, &mut dispatcher, jobs[0].job_id, true);
+        test_deliver(&mut client, &mut state, &mut dispatcher);
+        assert!(test_sent(&dispatcher, 9, 2));
+    }
+
+    #[test]
+    fn screencopy_copy_with_damage_on_a_dmabuf_reports_full_damage_first() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        screencopy_device(&mut state, xrgb_constraints(&[0]));
+        screencopy_full_output_frame(&mut client, &mut state, &mut dispatcher, 0);
+        insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        screencopy_copy_request(&mut client, &mut state, &mut dispatcher, 2, 40);
+        let jobs = output_dmabuf_jobs(&state.capture, &state.objects, output_id);
+        apply_dmabuf_output_copies(
+            &mut state.capture,
+            output_id,
+            640,
+            480,
+            crate::state::FractionalScale::ONE,
+            0,
+            &[CapturePixelRect { x: 0, y: 0, width: 640, height: 480 }],
+            vec![DmabufCopyResult { job_id: jobs[0].job_id, result: Ok(None) }],
+            CaptureTimestamp { sec: 5, nsec: 7 },
+        );
+        publish_screencopy(&mut state, &mut dispatcher);
+        test_deliver(&mut client, &mut state, &mut dispatcher);
+        assert_eq!(sent_args(&dispatcher, 9, 4), vec![vec![0, 0, 640, 480]]);
+        assert!(test_sent(&dispatcher, 9, 2));
+    }
+
+    #[test]
+    fn screencopy_accepts_any_capture_format_and_modifier() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        screencopy_device(
+            &mut state,
+            crate::capture_dmabuf::test_constraints(&[
+                (drm::buffer::DrmFourcc::Argb8888, &[0]),
+                (drm::buffer::DrmFourcc::Xrgb8888, &[0]),
+            ]),
+        );
+        screencopy_full_output_frame(&mut client, &mut state, &mut dispatcher, 0);
+        insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::ARGB8888,
+            crate::drm::Modifier(0x0100_0000_0000_0001),
+        );
+        screencopy_copy_request(&mut client, &mut state, &mut dispatcher, 0, 40);
+        assert!(!test_closed(&dispatcher, &client));
+        let jobs = output_dmabuf_jobs(&state.capture, &state.objects, output_id);
+        assert_eq!(jobs.len(), 1);
+        apply_dmabuf_output_copies(
+            &mut state.capture,
+            output_id,
+            640,
+            480,
+            crate::state::FractionalScale::ONE,
+            0,
+            &[],
+            vec![DmabufCopyResult {
+                job_id: jobs[0].job_id,
+                result: Err(crate::render::RendererError::ImportFailed),
+            }],
+            CaptureTimestamp { sec: 5, nsec: 7 },
+        );
+        publish_screencopy(&mut state, &mut dispatcher);
+        test_deliver(&mut client, &mut state, &mut dispatcher);
+        assert!(test_sent(&dispatcher, 9, 3));
+        assert!(!test_closed(&dispatcher, &client));
+    }
+
+    #[test]
+    fn screencopy_accepts_a_dmabuf_without_a_modifier() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        screencopy_device(&mut state, xrgb_constraints(&[0]));
+        screencopy_full_output_frame(&mut client, &mut state, &mut dispatcher, 0);
+        insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::INVALID,
+        );
+        screencopy_copy_request(&mut client, &mut state, &mut dispatcher, 0, 40);
+        assert!(!test_closed(&dispatcher, &client));
+        assert_eq!(output_dmabuf_jobs(&state.capture, &state.objects, output_id).len(), 1);
+    }
+
+    #[test]
+    fn screencopy_fails_a_rejected_dmabuf_without_disconnecting() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        screencopy_device(&mut state, xrgb_constraints(&[0]));
+        screencopy_full_output_frame(&mut client, &mut state, &mut dispatcher, 0);
+        let fd = std::os::fd::OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let dmabuf = crate::dmabuf::DmaBuf {
+            id: crate::dmabuf::DmaBufId::next(),
+            width: 640,
+            height: 480,
+            format: crate::drm::XRGB8888,
+            modifier: crate::drm::Modifier::LINEAR,
+            planes: Box::new([crate::dmabuf::DmaBufPlane { offset: 0, stride: 640 * 4, fd }]),
+            sampling_device: None,
+        };
+        client.insert_object(
+            &mut state,
+            WlBuffer::new_dmabuf(crate::wayland_objects::wl_buffer::NewDmabufWlBufferParams {
+                id: WlBufferId::from(40),
+                dmabuf,
+                y_inverted: false,
+                import_rejected: true,
+            })
+            .unwrap(),
+        );
+        screencopy_copy_request(&mut client, &mut state, &mut dispatcher, 0, 40);
+        assert!(test_sent(&dispatcher, 9, 3));
+        assert!(!test_closed(&dispatcher, &client));
+        assert!(output_dmabuf_jobs(&state.capture, &state.objects, output_id).is_empty());
+    }
+
+    #[test]
+    fn screencopy_fails_a_correctly_sized_dmabuf_once_dmabuf_is_withdrawn() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        screencopy_device(&mut state, xrgb_constraints(&[0]));
+        screencopy_full_output_frame(&mut client, &mut state, &mut dispatcher, 0);
+        // The output stops offering dma-buf between `linux_dmabuf` and `copy`.
+        state.capture_dmabuf_override = None;
+        insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        screencopy_copy_request(&mut client, &mut state, &mut dispatcher, 0, 40);
+        assert!(test_sent(&dispatcher, 9, 3));
+        assert!(!test_closed(&dispatcher, &client));
+        assert!(output_dmabuf_jobs(&state.capture, &state.objects, output_id).is_empty());
+    }
+
+    #[test]
+    fn screencopy_rejects_a_dmabuf_of_the_wrong_size_or_format() {
+        // Wrong size, format outside the constraints, and no linux-dmabuf at all.
+        assert!(screencopy_dmabuf_copy_closes(true, 320, 240, crate::drm::XRGB8888));
+        assert!(screencopy_dmabuf_copy_closes(true, 640, 480, crate::drm::ARGB2101010));
+        assert!(screencopy_dmabuf_copy_closes(false, 640, 480, crate::drm::XRGB8888));
+    }
+
+    #[test]
+    fn screencopy_rejects_a_dmabuf_for_an_output_on_another_gpu() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        insert_output(&mut client, &mut state);
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        state.dmabuf_main_device_override = Some(0x1234);
+        screencopy_full_output_frame(&mut client, &mut state, &mut dispatcher, 0);
+        insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        screencopy_copy_request(&mut client, &mut state, &mut dispatcher, 0, 40);
+        assert!(test_closed(&dispatcher, &client));
+    }
+
+    #[test]
+    fn a_region_screencopy_into_a_dmabuf_uses_the_region_size() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        screencopy_device(&mut state, xrgb_constraints(&[0]));
+        client.insert_object(
+            &mut state,
+            ZwlrScreencopyManagerV1::new(ZwlrScreencopyManagerV1Id::from(8), 3),
+        );
+        let mut event = test_request(8, 1, 7);
+        event.id(ZwlrScreencopyFrameV1Id::from(9));
+        event.int(0);
+        event.id(WlOutputId::from(OUTPUT_OBJECT));
+        event.int(0);
+        event.int(0);
+        event.int(2);
+        event.int(2);
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ZwlrScreencopyManagerV1Id::from(8),
+            event,
+        );
+        insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            2,
+            2,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        screencopy_copy_request(&mut client, &mut state, &mut dispatcher, 0, 40);
+        assert!(!test_closed(&dispatcher, &client));
+        let jobs = output_dmabuf_jobs(&state.capture, &state.objects, output_id);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].rect, CapturePixelRect { x: 0, y: 0, width: 2, height: 2 });
+    }
+
+    #[test]
     fn screencopy_advertises_shm_and_completes_in_protocol_order() {
         let (mut client, mut dispatcher, mut state) = client_state();
         let output_id = insert_output(&mut client, &mut state);
@@ -3666,6 +4588,8 @@ mod tests {
         );
         publish_screencopy(&mut state, &mut dispatcher);
         test_deliver(&mut client, &mut state, &mut dispatcher);
+        assert!(state.capture.jobs.is_empty());
+        assert!(state.capture.samples.is_empty());
         assert!(test_sent_arg(&dispatcher, 9, 1, 0));
         assert!(test_sent_arg(&dispatcher, 9, 4, 0));
         assert!(test_sent(&dispatcher, 9, 2));
@@ -4338,6 +5262,8 @@ mod tests {
             .begin_capture_write(2, 2)
             .unwrap();
         assert_eq!(stored.as_slice()[..4], [4, 5, 6, 7]);
+        assert!(state.capture.jobs.is_empty());
+        assert!(state.capture.samples.is_empty());
     }
 
     #[test]
@@ -4388,6 +5314,305 @@ mod tests {
         assert!(test_sent_arg(&dispatcher, 34, 4, 1));
     }
 
+    /// The 2x2 output, its source, the copy manager and a session that paints cursors (object 33),
+    /// set up as in `an_ext_session_advertises_shm_constraints_and_completes_a_frame`.
+    fn ext_session_2x2(
+        client: &mut crate::clients::Client,
+        state: &mut State,
+        dispatcher: &mut Dispatcher,
+    ) -> OutputId {
+        let output_id = state.insert_output(test_output_drm1(0, 0, 2, 2));
+        client.insert_object(state, WlOutput::new(WlOutputId::from(OUTPUT_OBJECT), output_id, 4));
+        client.insert_object(
+            state,
+            ExtOutputImageCaptureSourceManagerV1::new(
+                ExtOutputImageCaptureSourceManagerV1Id::from(30),
+            ),
+        );
+        let mut event = test_request(30, 0, 2);
+        event.id(ExtImageCaptureSourceV1Id::from(31));
+        event.id(WlOutputId::from(OUTPUT_OBJECT));
+        test_dispatch(
+            client,
+            state,
+            dispatcher,
+            ExtOutputImageCaptureSourceManagerV1Id::from(30),
+            event,
+        );
+        client.insert_object(
+            state,
+            ExtImageCopyCaptureManagerV1::new(ExtImageCopyCaptureManagerV1Id::from(32)),
+        );
+        let mut event = test_request(32, 0, 3);
+        event.id(ExtImageCopyCaptureSessionV1Id::from(33));
+        event.id(ExtImageCaptureSourceV1Id::from(31));
+        event.uint(1);
+        test_dispatch(client, state, dispatcher, ExtImageCopyCaptureManagerV1Id::from(32), event);
+        output_id
+    }
+
+    /// Frame 34 on session 33 with the `wl_buffer` BUFFER attached, then a capture request.
+    fn ext_capture_frame(
+        client: &mut crate::clients::Client,
+        state: &mut State,
+        dispatcher: &mut Dispatcher,
+    ) {
+        let mut frame = test_request(33, 0, 1);
+        frame.id(ExtImageCopyCaptureFrameV1Id::from(34));
+        test_dispatch(client, state, dispatcher, ExtImageCopyCaptureSessionV1Id::from(33), frame);
+        let attach = with_id(test_request(34, 1, 1), WlBufferId::from(BUFFER));
+        test_dispatch(client, state, dispatcher, ExtImageCopyCaptureFrameV1Id::from(34), attach);
+        test_dispatch(
+            client,
+            state,
+            dispatcher,
+            ExtImageCopyCaptureFrameV1Id::from(34),
+            test_request(34, 3, 0),
+        );
+    }
+
+    /// A 2x2 XRGB8888 LINEAR dma-buf captured into frame 34 on a session whose dma-buf
+    /// constraints are `xrgb_constraints(&[0])`.
+    fn matching_dmabuf_capture() -> (crate::clients::Client, Dispatcher, State, OutputId) {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let output_id = ext_session_2x2(&mut client, &mut state, &mut dispatcher);
+        insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            BUFFER,
+            2,
+            2,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        ext_capture_frame(&mut client, &mut state, &mut dispatcher);
+        (client, dispatcher, state, output_id)
+    }
+
+    /// Like `matching_dmabuf_capture`, but with the given constraints and dma-buf.
+    fn ext_dmabuf_frame_attempt(
+        constraints: Option<crate::capture_dmabuf::CaptureDmabufConstraints>,
+        width: i32,
+        height: i32,
+        format: &'static crate::drm::Format,
+        modifier: crate::drm::Modifier,
+    ) -> (crate::clients::Client, Dispatcher, State) {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        state.capture_dmabuf_override = constraints;
+        ext_session_2x2(&mut client, &mut state, &mut dispatcher);
+        insert_dmabuf_buffer(&mut client, &mut state, BUFFER, width, height, format, modifier);
+        ext_capture_frame(&mut client, &mut state, &mut dispatcher);
+        (client, dispatcher, state)
+    }
+
+    #[test]
+    fn an_ext_session_advertises_dmabuf_constraints_in_order() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        ext_session_2x2(&mut client, &mut state, &mut dispatcher);
+        assert_eq!(test_sent_opcodes(&dispatcher, 33), vec![1, 1, 2, 3, 0, 4]);
+        assert!(test_sent_arg(&dispatcher, 33, 2, 8));
+        assert!(test_sent_arg(&dispatcher, 33, 3, drm::buffer::DrmFourcc::Xrgb8888 as u32));
+    }
+
+    #[test]
+    fn an_ext_frame_copies_into_a_matching_dmabuf() {
+        let (mut client, mut dispatcher, mut state, output_id) = matching_dmabuf_capture();
+        assert!(!test_closed(&dispatcher, &client));
+        assert!(!test_sent(&dispatcher, 34, 4));
+        let jobs = output_dmabuf_jobs(&state.capture, &state.objects, output_id);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].cursor, CaptureCursor::Painted);
+        apply_dmabuf_output_copies(
+            &mut state.capture,
+            output_id,
+            2,
+            2,
+            crate::state::FractionalScale::ONE,
+            0,
+            &[CapturePixelRect { x: 0, y: 0, width: 2, height: 2 }],
+            vec![DmabufCopyResult { job_id: jobs[0].job_id, result: Ok(None) }],
+            CaptureTimestamp { sec: 9, nsec: 8 },
+        );
+        publish_ext_frames(&mut state, &mut dispatcher);
+        test_deliver(&mut client, &mut state, &mut dispatcher);
+        assert!(test_sent_arg(&dispatcher, 34, 0, 0));
+        assert!(test_sent_arg(&dispatcher, 34, 1, 0));
+        assert!(test_sent(&dispatcher, 34, 2));
+        assert!(test_sent(&dispatcher, 34, 3));
+    }
+
+    #[test]
+    fn an_ext_frame_is_ready_only_after_the_copy_fence() {
+        let (mut client, mut dispatcher, mut state, output_id) = matching_dmabuf_capture();
+        let jobs = output_dmabuf_jobs(&state.capture, &state.objects, output_id);
+        let (fence, _write) = pipe_pair();
+        apply_dmabuf_output_copies(
+            &mut state.capture,
+            output_id,
+            2,
+            2,
+            crate::state::FractionalScale::ONE,
+            0,
+            &[CapturePixelRect { x: 0, y: 0, width: 2, height: 2 }],
+            vec![DmabufCopyResult { job_id: jobs[0].job_id, result: Ok(Some(fence)) }],
+            CaptureTimestamp { sec: 9, nsec: 8 },
+        );
+        publish_ext_frames(&mut state, &mut dispatcher);
+        test_deliver(&mut client, &mut state, &mut dispatcher);
+        assert!(!test_sent(&dispatcher, 34, 3));
+        finish_dmabuf_capture(&mut state, &mut dispatcher, jobs[0].job_id, true);
+        test_deliver(&mut client, &mut state, &mut dispatcher);
+        assert!(test_sent(&dispatcher, 34, 3));
+    }
+
+    #[test]
+    fn an_ext_frame_fails_a_dmabuf_outside_the_constraints() {
+        let xrgb = || Some(xrgb_constraints(&[0]));
+        for (constraints, width, height, format, modifier) in [
+            (xrgb(), 2, 2, crate::drm::XRGB8888, crate::drm::Modifier(0x0100_0000_0000_0001)),
+            (xrgb(), 3, 2, crate::drm::XRGB8888, crate::drm::Modifier::LINEAR),
+            (xrgb(), 2, 2, crate::drm::ARGB8888, crate::drm::Modifier::LINEAR),
+            (None, 2, 2, crate::drm::XRGB8888, crate::drm::Modifier::LINEAR),
+        ] {
+            let (client, dispatcher, _state) =
+                ext_dmabuf_frame_attempt(constraints, width, height, format, modifier);
+            assert!(!test_closed(&dispatcher, &client));
+            assert!(test_sent_arg(&dispatcher, 34, 4, 1));
+        }
+    }
+
+    #[test]
+    fn an_ext_frame_whose_dmabuf_import_fails_reports_buffer_constraints() {
+        for (error, reason) in [
+            (crate::render::RendererError::ImportFailed, 1),
+            (crate::render::RendererError::RenderFailed, 0),
+        ] {
+            let (mut client, mut dispatcher, mut state, output_id) = matching_dmabuf_capture();
+            let jobs = output_dmabuf_jobs(&state.capture, &state.objects, output_id);
+            apply_dmabuf_output_copies(
+                &mut state.capture,
+                output_id,
+                2,
+                2,
+                crate::state::FractionalScale::ONE,
+                0,
+                &[CapturePixelRect { x: 0, y: 0, width: 2, height: 2 }],
+                vec![DmabufCopyResult { job_id: jobs[0].job_id, result: Err(error) }],
+                CaptureTimestamp { sec: 9, nsec: 8 },
+            );
+            publish_ext_frames(&mut state, &mut dispatcher);
+            test_deliver(&mut client, &mut state, &mut dispatcher);
+            assert!(test_sent_arg(&dispatcher, 34, 4, reason));
+        }
+    }
+
+    #[test]
+    fn a_cursor_session_never_advertises_or_accepts_a_dmabuf() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        output_source(&mut client, &mut state, &mut dispatcher);
+        let pixels = vec![10, 20, 30, 255];
+        let (cursor_buffer, _) = client.insert_object(
+            &mut state,
+            WlBuffer::new(NewWlBufferParams {
+                id: WlBufferId::from(70),
+                offset: 0,
+                width: 1,
+                height: 1,
+                stride: 4,
+                format: &crate::drm::ARGB8888,
+                mem: crate::wayland_objects::wl_shm_pool::shared_memory_from_bytes(&pixels),
+            })
+            .unwrap(),
+        );
+        let shown = crate::buffer_content::AttachedBuffer::resolve(&state, cursor_buffer).unwrap();
+        let surface = {
+            let (resolved, surface) = client.insert_object(
+                &mut state,
+                crate::wayland_objects::wl_surface::WlSurface::new(
+                    crate::protocol_generated::WlSurfaceId::from(72),
+                    client.client_id(),
+                    6,
+                ),
+            );
+            surface.test_map(cursor_buffer.object_id(), 0, 0, 1, 1);
+            surface.test_show_buffer(shown);
+            resolved
+        };
+        state.seats.seat0.set_cursor_surface(surface, 0, 0);
+        state.seats.seat0.pointer_pos = (10.0, 20.0);
+        client.insert_object(&mut state, WlPointer::new(WlPointerId::from(40), 3));
+        client.insert_object(
+            &mut state,
+            ExtImageCopyCaptureManagerV1::new(ExtImageCopyCaptureManagerV1Id::from(32)),
+        );
+        let mut event = test_request(32, 1, 3);
+        event.id(ExtImageCopyCaptureCursorSessionV1Id::from(41));
+        event.id(ExtImageCaptureSourceV1Id::from(31));
+        event.id(WlPointerId::from(40));
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ExtImageCopyCaptureManagerV1Id::from(32),
+            event,
+        );
+        let mut event = test_request(41, 1, 1);
+        event.id(ExtImageCopyCaptureSessionV1Id::from(33));
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ExtImageCopyCaptureCursorSessionV1Id::from(41),
+            event,
+        );
+        assert!(test_sent(&dispatcher, 33, 4));
+        assert!(!test_sent(&dispatcher, 33, 2));
+        assert!(!test_sent(&dispatcher, 33, 3));
+        insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            BUFFER,
+            1,
+            1,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        ext_capture_frame(&mut client, &mut state, &mut dispatcher);
+        assert!(!test_sent(&dispatcher, 33, 2));
+        assert!(!test_sent(&dispatcher, 33, 3));
+        assert!(test_sent_arg(&dispatcher, 34, 4, 1));
+    }
+
+    #[test]
+    fn changed_constraints_are_resent_on_the_next_capture() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        ext_session_2x2(&mut client, &mut state, &mut dispatcher);
+        state.capture_dmabuf_override = Some(crate::capture_dmabuf::test_constraints(&[(
+            drm::buffer::DrmFourcc::Argb8888,
+            &[0],
+        )]));
+        insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            BUFFER,
+            2,
+            2,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        ext_capture_frame(&mut client, &mut state, &mut dispatcher);
+        let dmabuf_devices = test_sent_opcodes(&dispatcher, 33)
+            .iter()
+            .filter(|opcode| **opcode == 2)
+            .count();
+        assert_eq!(dmabuf_devices, 2);
+        assert!(test_sent_arg(&dispatcher, 34, 4, 1));
+    }
+
     #[test]
     fn a_pointer_cursor_session_copies_the_cursor_image() {
         let (mut client, mut dispatcher, mut state) = client_state();
@@ -4420,8 +5645,8 @@ mod tests {
             surface.test_show_buffer(shown);
             resolved
         };
-        state.seat.set_cursor_surface(surface, 0, 0);
-        state.seat.pointer_pos = (10.0, 20.0);
+        state.seats.seat0.set_cursor_surface(surface, 0, 0);
+        state.seats.seat0.pointer_pos = (10.0, 20.0);
         client.insert_object(&mut state, WlPointer::new(WlPointerId::from(40), 3));
         client.insert_object(
             &mut state,
@@ -4881,6 +6106,741 @@ mod tests {
                 .unwrap(),
             )
             .0
+    }
+
+    fn insert_dmabuf_buffer(
+        client: &mut crate::clients::Client,
+        state: &mut State,
+        id: u32,
+        width: i32,
+        height: i32,
+        format: &'static crate::drm::Format,
+        modifier: crate::drm::Modifier,
+    ) -> Resolved<WlBufferId> {
+        let fd = std::os::fd::OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let dmabuf = crate::dmabuf::DmaBuf {
+            id: crate::dmabuf::DmaBufId::next(),
+            width,
+            height,
+            format,
+            modifier,
+            planes: Box::new([crate::dmabuf::DmaBufPlane {
+                offset: 0,
+                stride: (width as u32) * 4,
+                fd,
+            }]),
+            sampling_device: None,
+        };
+        client
+            .insert_object(
+                state,
+                WlBuffer::new_dmabuf(crate::wayland_objects::wl_buffer::NewDmabufWlBufferParams {
+                    id: WlBufferId::from(id),
+                    dmabuf,
+                    y_inverted: false,
+                    import_rejected: false,
+                })
+                .unwrap(),
+            )
+            .0
+    }
+
+    fn pipe_pair() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        unsafe {
+            (std::os::fd::OwnedFd::from_raw_fd(fds[0]), std::os::fd::OwnedFd::from_raw_fd(fds[1]))
+        }
+    }
+
+    fn xrgb_constraints(modifiers: &[u64]) -> crate::capture_dmabuf::CaptureDmabufConstraints {
+        crate::capture_dmabuf::test_constraints(&[(drm::buffer::DrmFourcc::Xrgb8888, modifiers)])
+    }
+
+    fn screencopy_device(
+        state: &mut State,
+        constraints: crate::capture_dmabuf::CaptureDmabufConstraints,
+    ) {
+        state.dmabuf_main_device_override = Some(constraints.device);
+        state.capture_dmabuf_override = Some(constraints);
+    }
+
+    #[test]
+    fn submit_capture_checks_a_dmabuf_against_the_device() {
+        use crate::capture_dmabuf::CaptureDmabufError;
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        let buffer = insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        let request = CaptureJobRequest {
+            target: CaptureTarget::Output(output_id),
+            buffer,
+            width: 640,
+            height: 480,
+            cursor: CaptureCursor::Hidden,
+        };
+        assert_eq!(
+            submit_capture(&mut state, &mut dispatcher, request),
+            Err(CaptureQueueError::Dmabuf(CaptureDmabufError::NoDevice))
+        );
+        state.capture_dmabuf_override = Some(crate::capture_dmabuf::test_constraints(&[(
+            drm::buffer::DrmFourcc::Argb8888,
+            &[0],
+        )]));
+        assert_eq!(
+            submit_capture(&mut state, &mut dispatcher, request),
+            Err(CaptureQueueError::Dmabuf(CaptureDmabufError::Format))
+        );
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let small = CaptureJobRequest { width: 320, ..request };
+        assert_eq!(
+            submit_capture(&mut state, &mut dispatcher, small),
+            Err(CaptureQueueError::Dmabuf(CaptureDmabufError::Size))
+        );
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0x0100_0000_0000_0001]));
+        let job = submit_capture(&mut state, &mut dispatcher, request).unwrap();
+        assert_eq!(
+            state.capture.jobs[&job].kind,
+            CaptureBufferKind::Dmabuf { device: DrmId::from(1usize) }
+        );
+        assert_eq!(
+            submit_capture(&mut state, &mut dispatcher, request),
+            Err(CaptureQueueError::BufferBusy)
+        );
+    }
+
+    #[test]
+    fn a_rendering_dmabuf_job_is_busy_unpublished_and_finished_by_its_fence() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        let buffer = insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let request = CaptureJobRequest {
+            target: CaptureTarget::Output(output_id),
+            buffer,
+            width: 640,
+            height: 480,
+            cursor: CaptureCursor::Hidden,
+        };
+        let job = submit_capture(&mut state, &mut dispatcher, request).unwrap();
+        let (read, _write) = pipe_pair();
+        {
+            let entry = state.capture.jobs.get_mut(&job).unwrap();
+            entry.status = CaptureJobStatus::Rendering;
+            entry.fence = Some(Rc::new(read));
+        }
+        assert_eq!(
+            submit_capture(&mut state, &mut dispatcher, request),
+            Err(CaptureQueueError::BufferBusy)
+        );
+        start_capture_fence_waiters(&mut state, &mut dispatcher);
+        assert!(dispatcher
+            .test_has_queued_action::<crate::capture_dmabuf::CaptureFenceWaiterAction>(
+                |action| matches!(action, crate::capture_dmabuf::CaptureFenceWaiterAction::Start)
+            ));
+        assert!(state.capture.jobs[&job].fence.is_none());
+        start_capture_fence_waiters(&mut state, &mut dispatcher);
+        assert_eq!(
+            dispatcher.test_count_queued_action::<crate::capture_dmabuf::CaptureFenceWaiterAction>(
+                |action| matches!(action, crate::capture_dmabuf::CaptureFenceWaiterAction::Start)
+            ),
+            1
+        );
+        finish_dmabuf_capture(&mut state, &mut dispatcher, job, true);
+        assert_eq!(state.capture.jobs[&job].status, CaptureJobStatus::Written);
+        finish_dmabuf_capture(&mut state, &mut dispatcher, job, false);
+        assert_eq!(state.capture.jobs[&job].status, CaptureJobStatus::Written);
+    }
+
+    #[test]
+    fn the_shm_pass_leaves_dmabuf_jobs_to_the_gpu_copy() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        let buffer = insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let job = submit_output_capture(
+            &mut state,
+            &mut dispatcher,
+            output_id,
+            buffer,
+            CaptureCursor::Painted,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(output_copy_specs(&state.capture, &state.objects, output_id).is_empty());
+        apply_rendered_output(
+            &mut state.capture,
+            &state.objects,
+            output_id,
+            640,
+            480,
+            crate::state::FractionalScale::ONE,
+            0,
+            &[],
+            vec![],
+            CaptureTimestamp { sec: 1, nsec: 0 },
+        );
+        assert_eq!(state.capture.jobs[&job].status, CaptureJobStatus::Queued);
+        let jobs = output_dmabuf_jobs(&state.capture, &state.objects, output_id);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].job_id, job);
+        assert_eq!(jobs[0].rect, CapturePixelRect { x: 0, y: 0, width: 640, height: 480 });
+        assert_eq!(jobs[0].cursor, CaptureCursor::Painted);
+    }
+
+    #[test]
+    fn a_queued_dmabuf_job_with_a_destroyed_buffer_fails() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let buffer = insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        let job = submit_output_capture(
+            &mut state,
+            &mut dispatcher,
+            output_id,
+            buffer,
+            CaptureCursor::Hidden,
+            None,
+            true,
+        )
+        .unwrap();
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            WlBufferId::from(40),
+            test_request(40, 0, 0),
+        );
+        assert!(output_dmabuf_jobs(&state.capture, &state.objects, output_id).is_empty());
+        assert_eq!(state.capture.jobs[&job].status, CaptureJobStatus::Queued);
+        apply_dmabuf_output_copies(
+            &mut state.capture,
+            output_id,
+            640,
+            480,
+            crate::state::FractionalScale::ONE,
+            0,
+            &[],
+            vec![],
+            CaptureTimestamp { sec: 1, nsec: 0 },
+        );
+        assert_eq!(state.capture.jobs[&job].status, CaptureJobStatus::Failed);
+    }
+
+    #[test]
+    fn gpu_copy_results_finish_wait_or_fail_their_jobs() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let mut jobs = Vec::new();
+        for id in [40, 41, 42, 43] {
+            let buffer = insert_dmabuf_buffer(
+                &mut client,
+                &mut state,
+                id,
+                640,
+                480,
+                crate::drm::XRGB8888,
+                crate::drm::Modifier::LINEAR,
+            );
+            jobs.push(
+                submit_output_capture(
+                    &mut state,
+                    &mut dispatcher,
+                    output_id,
+                    buffer,
+                    CaptureCursor::Hidden,
+                    None,
+                    true,
+                )
+                .unwrap(),
+            );
+        }
+        let (a, b, c, d) = (jobs[0], jobs[1], jobs[2], jobs[3]);
+        let (read, _write) = pipe_pair();
+        let full = CapturePixelRect { x: 0, y: 0, width: 640, height: 480 };
+        apply_dmabuf_output_copies(
+            &mut state.capture,
+            output_id,
+            640,
+            480,
+            crate::state::FractionalScale::ONE,
+            0,
+            &[full],
+            vec![
+                DmabufCopyResult { job_id: a, result: Ok(None) },
+                DmabufCopyResult { job_id: b, result: Ok(Some(read)) },
+                DmabufCopyResult {
+                    job_id: c,
+                    result: Err(crate::render::RendererError::ImportFailed),
+                },
+            ],
+            CaptureTimestamp { sec: 3, nsec: 4 },
+        );
+        assert_eq!(state.capture.jobs[&a].status, CaptureJobStatus::Written);
+        let sample = &state.capture.samples[&a];
+        assert_eq!(sample.damage, vec![full]);
+        assert_eq!(sample.tv_sec_lo, 3);
+        assert_eq!(state.capture.jobs[&b].status, CaptureJobStatus::Rendering);
+        assert!(state.capture.jobs[&b].fence.is_some());
+        assert!(state.capture.samples.contains_key(&b));
+        assert_eq!(state.capture.jobs[&c].status, CaptureJobStatus::Failed);
+        assert!(state.capture.jobs[&c].buffer_rejected);
+        assert_eq!(state.capture.jobs[&d].status, CaptureJobStatus::Failed);
+        assert!(!state.capture.jobs[&d].buffer_rejected);
+        start_capture_fence_waiters(&mut state, &mut dispatcher);
+        assert_eq!(
+            dispatcher.test_count_queued_action::<crate::capture_dmabuf::CaptureFenceWaiterAction>(
+                |action| matches!(action, crate::capture_dmabuf::CaptureFenceWaiterAction::Start)
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn dmabuf_jobs_pending_follows_the_device() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        let buffer = insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let job = submit_output_capture(
+            &mut state,
+            &mut dispatcher,
+            output_id,
+            buffer,
+            CaptureCursor::Hidden,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(dmabuf_jobs_pending(&state.capture, DrmId::from(1usize)));
+        assert!(!dmabuf_jobs_pending(&state.capture, DrmId::from(2usize)));
+        let full = CapturePixelRect { x: 0, y: 0, width: 640, height: 480 };
+        apply_dmabuf_output_copies(
+            &mut state.capture,
+            output_id,
+            640,
+            480,
+            crate::state::FractionalScale::ONE,
+            0,
+            &[full],
+            vec![DmabufCopyResult { job_id: job, result: Ok(None) }],
+            CaptureTimestamp { sec: 1, nsec: 0 },
+        );
+        assert!(!dmabuf_jobs_pending(&state.capture, DrmId::from(1usize)));
+        assert!(!dmabuf_jobs_pending(&state.capture, DrmId::from(2usize)));
+    }
+
+    #[test]
+    fn a_gpu_copy_for_a_resized_output_fails() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        let buffer = insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let job = submit_output_capture(
+            &mut state,
+            &mut dispatcher,
+            output_id,
+            buffer,
+            CaptureCursor::Hidden,
+            None,
+            true,
+        )
+        .unwrap();
+        let full = CapturePixelRect { x: 0, y: 0, width: 640, height: 480 };
+        apply_dmabuf_output_copies(
+            &mut state.capture,
+            output_id,
+            320,
+            240,
+            crate::state::FractionalScale::ONE,
+            0,
+            &[full],
+            vec![DmabufCopyResult { job_id: job, result: Ok(None) }],
+            CaptureTimestamp { sec: 1, nsec: 0 },
+        );
+        assert_eq!(state.capture.jobs[&job].status, CaptureJobStatus::Failed);
+        assert!(!state.capture.samples.contains_key(&job));
+    }
+
+    #[test]
+    fn a_capture_fence_waiter_polls_and_fails_its_job_on_error() {
+        use crate::capture_dmabuf::{
+            CaptureFenceWaiter, CaptureFenceWaiterAction, CaptureFenceWaiterId,
+        };
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        let buffer = insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let request = CaptureJobRequest {
+            target: CaptureTarget::Output(output_id),
+            buffer,
+            width: 640,
+            height: 480,
+            cursor: CaptureCursor::Hidden,
+        };
+        let job = submit_capture(&mut state, &mut dispatcher, request).unwrap();
+        let (read, _write) = pipe_pair();
+        state.capture.jobs.get_mut(&job).unwrap().status = CaptureJobStatus::Rendering;
+        let id = CaptureFenceWaiterId::from(9u64);
+        let mut waiter = CaptureFenceWaiter::new(id, job, read);
+        waiter
+            .process(&mut state, CaptureFenceWaiterAction::Start, &mut dispatcher)
+            .unwrap();
+        assert!(dispatcher.test_has_queued_action::<crate::io_uring::model::IoUringAction>(
+            |action| matches!(action, crate::io_uring::model::IoUringAction::Poll { .. })
+        ));
+        waiter
+            .process(&mut state, CaptureFenceWaiterAction::Failed, &mut dispatcher)
+            .unwrap();
+        assert_eq!(state.capture.jobs[&job].status, CaptureJobStatus::Failed);
+        assert!(dispatcher.test_stop_queued(id));
+
+        let second = submit_capture(&mut state, &mut dispatcher, request).unwrap();
+        state.capture.jobs.get_mut(&second).unwrap().status = CaptureJobStatus::Rendering;
+        let (read, _write) = pipe_pair();
+        let second_id = CaptureFenceWaiterId::from(10u64);
+        let mut waiter = CaptureFenceWaiter::new(second_id, second, read);
+        waiter
+            .process(&mut state, CaptureFenceWaiterAction::Start, &mut dispatcher)
+            .unwrap();
+        waiter
+            .process(&mut state, CaptureFenceWaiterAction::Ready, &mut dispatcher)
+            .unwrap();
+        assert!(dispatcher.test_has_queued_action::<crate::io_uring::model::IoUringAction>(
+            |action| matches!(action, crate::io_uring::model::IoUringAction::PollRemove { .. })
+        ));
+        assert_eq!(state.capture.jobs[&second].status, CaptureJobStatus::Written);
+    }
+
+    #[test]
+    fn destroying_a_finished_frame_drops_its_job() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = state.insert_output(test_output_drm1(0, 0, 2, 2));
+        client.insert_object(
+            &mut state,
+            WlOutput::new(WlOutputId::from(OUTPUT_OBJECT), output_id, 4),
+        );
+        client.insert_object(
+            &mut state,
+            ExtOutputImageCaptureSourceManagerV1::new(
+                ExtOutputImageCaptureSourceManagerV1Id::from(30),
+            ),
+        );
+        let mut event = test_request(30, 0, 2);
+        event.id(ExtImageCaptureSourceV1Id::from(31));
+        event.id(WlOutputId::from(OUTPUT_OBJECT));
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ExtOutputImageCaptureSourceManagerV1Id::from(30),
+            event,
+        );
+        insert_buffer(&mut client, &mut state);
+        client.insert_object(
+            &mut state,
+            ExtImageCopyCaptureManagerV1::new(ExtImageCopyCaptureManagerV1Id::from(32)),
+        );
+        let mut event = test_request(32, 0, 3);
+        event.id(ExtImageCopyCaptureSessionV1Id::from(33));
+        event.id(ExtImageCaptureSourceV1Id::from(31));
+        event.uint(1);
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ExtImageCopyCaptureManagerV1Id::from(32),
+            event,
+        );
+        let mut frame = test_request(33, 0, 1);
+        frame.id(ExtImageCopyCaptureFrameV1Id::from(34));
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ExtImageCopyCaptureSessionV1Id::from(33),
+            frame,
+        );
+        let attach = with_id(test_request(34, 1, 1), WlBufferId::from(BUFFER));
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ExtImageCopyCaptureFrameV1Id::from(34),
+            attach,
+        );
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ExtImageCopyCaptureFrameV1Id::from(34),
+            test_request(34, 3, 0),
+        );
+        let specs = output_copy_specs(&state.capture, &state.objects, output_id);
+        assert_eq!(specs.len(), 1);
+        apply_rendered_output(
+            &mut state.capture,
+            &state.objects,
+            output_id,
+            2,
+            2,
+            crate::state::FractionalScale::ONE,
+            0,
+            &[CapturePixelRect { x: 0, y: 0, width: 2, height: 2 }],
+            vec![RenderedOutputCopy {
+                job_id: specs[0].job_id,
+                bytes: vec![4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7],
+                stride: specs[0].stride,
+                read_ok: true,
+            }],
+            CaptureTimestamp { sec: 9, nsec: 8 },
+        );
+        assert!(!state.capture.jobs.is_empty());
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ExtImageCopyCaptureFrameV1Id::from(34),
+            test_request(34, 0, 0),
+        );
+        assert!(state.capture.jobs.is_empty());
+        assert!(state.capture.samples.is_empty());
+    }
+
+    #[test]
+    fn a_rejected_dmabuf_reports_buffer_constraints() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        let buffer = insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let job = submit_capture(
+            &mut state,
+            &mut dispatcher,
+            CaptureJobRequest {
+                target: CaptureTarget::Output(output_id),
+                buffer,
+                width: 640,
+                height: 480,
+                cursor: CaptureCursor::Hidden,
+            },
+        )
+        .unwrap();
+        let entry = state.capture.jobs.get_mut(&job).unwrap();
+        entry.status = CaptureJobStatus::Failed;
+        entry.buffer_rejected = true;
+        assert_eq!(
+            ext_failure_reason(&state, job),
+            crate::protocol_generated::ext_image_copy_capture_frame_v1::FailureReason::BufferConstraints
+                as u32
+        );
+    }
+
+    #[test]
+    fn a_dmabuf_toplevel_job_renders_on_an_output_of_its_device() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        let key = announce_toplevel(&mut state, &mut dispatcher, "Terminal", "app");
+        let buffer = insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            41,
+            1,
+            1,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        let request = CaptureJobRequest {
+            target: CaptureTarget::Toplevel(key),
+            buffer,
+            width: 1,
+            height: 1,
+            cursor: CaptureCursor::Hidden,
+        };
+        state.capture_dmabuf_override = Some(crate::capture_dmabuf::CaptureDmabufConstraints {
+            drm_id: DrmId::from(2usize),
+            ..xrgb_constraints(&[0])
+        });
+        assert_eq!(
+            submit_capture(&mut state, &mut dispatcher, request),
+            Err(CaptureQueueError::Dmabuf(crate::capture_dmabuf::CaptureDmabufError::NoDevice))
+        );
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let job = submit_capture(&mut state, &mut dispatcher, request).unwrap();
+        assert_eq!(state.capture.jobs[&job].outputs, vec![output_id]);
+    }
+
+    #[test]
+    fn a_toplevel_dmabuf_copy_checks_its_size_and_records_the_sample() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let _output_id = insert_output(&mut client, &mut state);
+        let key = announce_toplevel(&mut state, &mut dispatcher, "Terminal", "app");
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let mut jobs = Vec::new();
+        for id in [41, 42, 43] {
+            let buffer = insert_dmabuf_buffer(
+                &mut client,
+                &mut state,
+                id,
+                1,
+                1,
+                crate::drm::XRGB8888,
+                crate::drm::Modifier::LINEAR,
+            );
+            let job = submit_capture(
+                &mut state,
+                &mut dispatcher,
+                CaptureJobRequest {
+                    target: CaptureTarget::Toplevel(key),
+                    buffer,
+                    width: 1,
+                    height: 1,
+                    cursor: CaptureCursor::Hidden,
+                },
+            )
+            .unwrap();
+            state.capture.jobs.get_mut(&job).unwrap().pixel_rect =
+                Some(CapturePixelRect { x: 0, y: 0, width: 1, height: 1 });
+            jobs.push(job);
+        }
+        let (a, b, c) = (jobs[0], jobs[1], jobs[2]);
+        let timestamp = CaptureTimestamp { sec: 1, nsec: 0 };
+        apply_dmabuf_toplevel(&mut state.capture, key, 2, 2, &[], a, Ok(None), timestamp);
+        assert_eq!(state.capture.jobs[&a].status, CaptureJobStatus::Failed);
+        apply_dmabuf_toplevel(&mut state.capture, key, 1, 1, &[], b, Ok(None), timestamp);
+        assert_eq!(state.capture.jobs[&b].status, CaptureJobStatus::Written);
+        assert!(state.capture.samples[&b].damage.is_empty());
+        apply_dmabuf_toplevel(
+            &mut state.capture,
+            key,
+            1,
+            1,
+            &[],
+            c,
+            Err(crate::render::RendererError::TargetFailed),
+            timestamp,
+        );
+        assert_eq!(state.capture.jobs[&c].status, CaptureJobStatus::Failed);
+        assert!(state.capture.jobs[&c].buffer_rejected);
+    }
+
+    #[test]
+    fn job_dmabuf_content_is_only_for_dmabuf_jobs() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let _output_id = insert_output(&mut client, &mut state);
+        let key = announce_toplevel(&mut state, &mut dispatcher, "Terminal", "app");
+        let shm = shm_capture_buffer(
+            &mut client,
+            &mut state,
+            44,
+            1,
+            1,
+            4,
+            vec![0; 4],
+            crate::drm::ARGB8888,
+        );
+        let shm_job = submit_capture(
+            &mut state,
+            &mut dispatcher,
+            CaptureJobRequest {
+                target: CaptureTarget::Toplevel(key),
+                buffer: shm,
+                width: 1,
+                height: 1,
+                cursor: CaptureCursor::Hidden,
+            },
+        )
+        .unwrap();
+        assert!(job_dmabuf_content(&state, shm_job).is_none());
+
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let buffer = insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            45,
+            1,
+            1,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        let dmabuf_job = submit_capture(
+            &mut state,
+            &mut dispatcher,
+            CaptureJobRequest {
+                target: CaptureTarget::Toplevel(key),
+                buffer,
+                width: 1,
+                height: 1,
+                cursor: CaptureCursor::Hidden,
+            },
+        )
+        .unwrap();
+        assert!(job_dmabuf_content(&state, dmabuf_job).is_some());
     }
 
     #[test]
@@ -5694,9 +7654,9 @@ mod tests {
         assert!(!state.capture.toplevels[&key].maximized);
         assert!(state.capture.toplevels[&key].fullscreen);
 
-        apply_activated(&mut state, &mut dispatcher, Some(key));
+        apply_activated(&mut state, &mut dispatcher, &[key]);
         assert!(state.capture.toplevels[&key].activated);
-        apply_activated(&mut state, &mut dispatcher, None);
+        apply_activated(&mut state, &mut dispatcher, &[]);
         assert!(!state.capture.toplevels[&key].activated);
 
         let parent = announce_toplevel(&mut state, &mut dispatcher, "Parent", "parent");
@@ -5959,7 +7919,8 @@ mod tests {
         test_dispatch(&mut client, &mut state, &mut dispatcher, handle.wayland_id(), activate);
         assert_eq!(
             state
-                .seat
+                .seats
+                .seat0
                 .keyboard_focus
                 .map(|focus| u32::from(focus.surface.wayland_id())),
             Some(80)
@@ -6041,5 +8002,13 @@ mod tests {
         assert!(!dispatcher.test_has_queued_action::<ClientAction>(|action| {
             matches!(action, ClientAction::RequestToplevelClose { .. })
         }));
+    }
+
+    #[test]
+    fn a_removed_seat_has_no_cursor_snapshot() {
+        let mut state = state_for_tests();
+        let scale = crate::state::FractionalScale::from_v120(120);
+        assert!(cursor_snapshot_for_seat(&mut state, SeatId::TOMBSTONE, scale).is_none());
+        assert!(state.seats.tombstone_is_pristine());
     }
 }

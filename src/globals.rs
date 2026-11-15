@@ -11,6 +11,7 @@ use crate::{
         ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1Global,
         ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1Global,
         ext_session_lock_manager_v1::ExtSessionLockManagerV1Global,
+        ext_transient_seat_manager_v1::ExtTransientSeatManagerV1Global,
         ext_workspace_manager_v1::ExtWorkspaceManagerV1Global,
         wl_compositor::WlCompositorGlobal,
         wl_data_device_manager::WlDataDeviceManagerGlobal,
@@ -51,6 +52,7 @@ use crate::{
         zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1Global,
         zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1Global,
         zwp_input_method_manager_v2::ZwpInputMethodManagerV2Global,
+        zwp_input_timestamps_manager_v1::ZwpInputTimestampsManagerV1Global,
         zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1Global,
         zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1Global,
         zwp_pointer_constraints_v1::ZwpPointerConstraintsV1Global,
@@ -110,6 +112,11 @@ pub trait Global {
     fn xwayland_only(&self) -> bool {
         false
     }
+    /// Sandboxed (security-context) clients may not see or bind this global,
+    /// whatever its interface. The `wl_seat` of a transient seat uses it.
+    fn sandbox_hidden(&self) -> bool {
+        false
+    }
     fn bind(
         &mut self,
         client: &mut Client,
@@ -132,7 +139,9 @@ pub struct ClientClass {
 impl ClientClass {
     pub fn may_see(self, global: &dyn Global) -> bool {
         (self.xwayland || !global.xwayland_only())
-            && (!self.sandboxed || crate::security_context::sandbox_may_see(global.interface().0))
+            && (!self.sandboxed
+                || (!global.sandbox_hidden()
+                    && crate::security_context::sandbox_may_see(global.interface().0)))
     }
 }
 
@@ -210,6 +219,8 @@ impl Globals {
             ZxdgImporterV1Global::new,
             WpSinglePixelBufferManagerV1Global::new,
             WpContentTypeManagerV1Global::new,
+            ZwpInputTimestampsManagerV1Global::new,
+            ExtTransientSeatManagerV1Global::new,
         ] {
             self.insert(fun());
         }
@@ -232,6 +243,11 @@ impl Globals {
     ) -> impl Iterator<Item = (GlobalName, &Box<dyn Global>)> {
         self.iter()
             .filter(move |(_, global)| class.may_see(&***global))
+    }
+
+    /// Known and not withdrawn.
+    pub fn is_live(&self, name: GlobalName) -> bool {
+        self.slots_by_name.contains_key(&name) && !self.removed.contains(&name)
     }
 
     /// `true` when `name` is a known global this client class may not see.

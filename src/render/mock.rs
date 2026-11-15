@@ -82,6 +82,9 @@ pub(crate) struct MockRenderer {
     fail_output_import_at: Option<usize>,
     fail_dmabuf_import: bool,
     target_size_override: Option<(i32, i32)>,
+    explicit_fences: bool,
+    fail_render: bool,
+    rendered_elements: RefCell<Vec<usize>>,
 }
 
 impl Default for MockRenderer {
@@ -98,6 +101,9 @@ impl Default for MockRenderer {
             fail_output_import_at: None,
             fail_dmabuf_import: false,
             target_size_override: None,
+            explicit_fences: false,
+            fail_render: false,
+            rendered_elements: RefCell::new(Vec::new()),
         }
     }
 }
@@ -141,6 +147,27 @@ impl MockRenderer {
 
     pub(crate) fn live_targets(&self) -> usize {
         self.live_targets.get()
+    }
+
+    pub(crate) fn return_explicit_fences(&mut self) {
+        self.explicit_fences = true;
+    }
+
+    pub(crate) fn fail_render(&mut self) {
+        self.fail_render = true;
+    }
+
+    /// Element count of each recipe passed to `render`, in call order.
+    pub(crate) fn rendered_element_counts(&self) -> Vec<usize> {
+        self.rendered_elements.borrow().clone()
+    }
+
+    pub(crate) fn wait_acquire_count(&self) -> usize {
+        self.calls
+            .borrow()
+            .iter()
+            .filter(|call| **call == Call::WaitAcquire)
+            .count()
     }
 
     pub(crate) fn made_current(&self) -> bool {
@@ -214,9 +241,19 @@ impl Renderer for MockRenderer {
     fn render(
         &mut self,
         _target: &mut dyn RenderTarget,
-        _frame: RenderFrame<'_>,
+        frame: RenderFrame<'_>,
     ) -> Result<RenderCompletion, RendererError> {
         self.record(Call::Render);
+        self.rendered_elements
+            .borrow_mut()
+            .push(frame.recipe.elements.len());
+        if self.fail_render {
+            return Err(RendererError::RenderFailed);
+        }
+        if self.explicit_fences {
+            let fence = OwnedFd::from(std::fs::File::open("/dev/null").expect("dev null"));
+            return Ok(RenderCompletion::explicit(fence));
+        }
         Ok(RenderCompletion::blocking_fallback())
     }
 

@@ -138,7 +138,8 @@ impl WlDataOffer {
         client_id: ClientId,
         offer: Resolved<WlDataOfferId>,
     ) -> bool {
-        self.role == DataOfferRole::Drag && state.seat.active_drag_contains_offer(client_id, offer)
+        self.role == DataOfferRole::Drag
+            && crate::seats::seat_with_drag_offer(state, client_id, offer).is_some()
     }
 
     fn log_ignored(&self, client: &Client, request: &str) {
@@ -157,15 +158,17 @@ impl WlDataOffer {
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        if self.role != DataOfferRole::Drag
-            || !state
-                .seat
-                .unregister_active_drag_offer(owner_client_id, offer)
-            || self.finished
+        if self.role != DataOfferRole::Drag {
+            return;
+        }
+        let Some(seat) = crate::seats::seat_with_drag_offer(state, owner_client_id, offer) else {
+            return;
+        };
+        if !state.seats[seat].unregister_active_drag_offer(owner_client_id, offer) || self.finished
         {
             return;
         }
-        if let Some(drag) = state.seat.active_drag() {
+        if let Some(drag) = state.seats[seat].active_drag() {
             if drag.negotiation.offer_ids.is_empty() {
                 if drag.phase == DragPhase::DropSent && !drag.negotiation.has_finish_capable_offer {
                     self.finished = true;
@@ -189,9 +192,9 @@ impl WlDataOffer {
                             },
                         );
                     }
-                    seat::finish_active_drag(state, dispatcher);
+                    seat::finish_active_drag(state, dispatcher, seat);
                 } else {
-                    seat::cancel_active_drag(state, dispatcher, None);
+                    seat::cancel_active_drag(state, dispatcher, seat, None);
                 }
             }
         }
@@ -264,7 +267,13 @@ impl Object for WlDataOffer {
                         self.log_ignored(client, "wl_data_offer.accept");
                         return Ok(());
                     }
-                    let mime_changed = state.seat.set_active_drag_accepted_mime(
+                    let Some(seat) =
+                        crate::seats::seat_with_drag_offer(state, client.client_id(), offer)
+                    else {
+                        self.log_ignored(client, "wl_data_offer.accept");
+                        return Ok(());
+                    };
+                    let mime_changed = state.seats[seat].set_active_drag_accepted_mime(
                         client.client_id(),
                         offer,
                         accepted_mime.clone(),
@@ -343,7 +352,13 @@ impl Object for WlDataOffer {
                     self.log_ignored(client, "wl_data_offer.finish");
                     return Ok(());
                 }
-                let Some(drag) = state.seat.active_drag() else {
+                let Some(seat) =
+                    crate::seats::seat_with_drag_offer(state, client.client_id(), offer)
+                else {
+                    self.log_ignored(client, "wl_data_offer.finish");
+                    return Ok(());
+                };
+                let Some(drag) = state.seats[seat].active_drag() else {
                     return Ok(());
                 };
                 if drag.negotiation.accepted_mime.is_none() || drag.negotiation.chosen_action == 0 {
@@ -374,9 +389,7 @@ impl Object for WlDataOffer {
                     return Ok(());
                 }
                 self.finished = true;
-                let _ = state
-                    .seat
-                    .set_active_drag_finished(client.client_id(), offer, true);
+                let _ = state.seats[seat].set_active_drag_finished(client.client_id(), offer, true);
                 if let Some(source) = self.source() {
                     dispatcher.dispatch_to(
                         source.client_id(),
@@ -395,7 +408,7 @@ impl Object for WlDataOffer {
                         },
                     );
                 }
-                seat::finish_active_drag(state, dispatcher);
+                seat::finish_active_drag(state, dispatcher, seat);
             }
             SetActions { dnd_actions, preferred_action } => {
                 if self.finished {
@@ -423,6 +436,12 @@ impl Object for WlDataOffer {
                     self.log_ignored(client, "wl_data_offer.set_actions");
                     return Ok(());
                 }
+                let Some(seat) =
+                    crate::seats::seat_with_drag_offer(state, client.client_id(), offer)
+                else {
+                    self.log_ignored(client, "wl_data_offer.set_actions");
+                    return Ok(());
+                };
                 const VALID_MASK: u32 = wl_data_device_manager::DndAction::Copy as u32
                     | wl_data_device_manager::DndAction::Move as u32
                     | wl_data_device_manager::DndAction::Ask as u32;
@@ -458,8 +477,7 @@ impl Object for WlDataOffer {
                     })
                     .map(|source| source.effective_dnd_actions())
                     .unwrap_or(0);
-                let compositor_action = state
-                    .seat
+                let compositor_action = state.seats[seat]
                     .active_drag()
                     .map(|drag| drag.negotiation.compositor_action)
                     .unwrap_or(0);
@@ -469,11 +487,10 @@ impl Object for WlDataOffer {
                     preferred_action,
                     compositor_action,
                 );
-                let previous_chosen = state
-                    .seat
+                let previous_chosen = state.seats[seat]
                     .active_drag()
                     .map(|drag| drag.negotiation.chosen_action);
-                let _ = state.seat.set_active_drag_negotiation_actions(
+                let _ = state.seats[seat].set_active_drag_negotiation_actions(
                     client.client_id(),
                     offer,
                     dnd_actions,
@@ -482,7 +499,7 @@ impl Object for WlDataOffer {
                 );
                 let chosen_changed = previous_chosen != Some(chosen_action);
                 self.send_action(chosen_action, dispatcher);
-                for other_offer in state.seat.active_drag_offer_ids(client.client_id()) {
+                for other_offer in state.seats[seat].active_drag_offer_ids(client.client_id()) {
                     if other_offer == offer || !other_offer.exists(state) {
                         continue;
                     }
@@ -614,7 +631,7 @@ pub(crate) mod tests {
         );
         let offer_object_id = offer_resolved.object_id();
 
-        state.seat.set_active_drag(DragState {
+        state.seats.seat0.set_active_drag(DragState {
             source: DragSource::DataSource {
                 source: Resolved::new(source_client_id, source_id, ObjectId::from(0usize)),
             },
@@ -641,7 +658,7 @@ pub(crate) mod tests {
         let offer = state.objects.grab_object::<WlDataOffer>(offer_object_id);
         offer.on(&mut target, &mut state, destroy_request(offer_id), &mut client_dispatcher);
 
-        assert!(state.seat.active_drag().is_none());
+        assert!(state.seats.seat0.active_drag().is_none());
         assert!(dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
             source_client_id,
             |action| {
@@ -676,7 +693,7 @@ pub(crate) mod tests {
         let (offer_resolved, _) = client
             .insert_object(&mut state, WlDataOffer::new(offer_id, 3, DataOfferRole::Drag, None));
         let offer_object_id = offer_resolved.object_id();
-        state.seat.set_active_drag(DragState {
+        state.seats.seat0.set_active_drag(DragState {
             source: DragSource::None { initiator_client_id: ClientId::from_raw(9) },
             origin_surface: test_resolved_wl_surface(
                 ClientId::from_raw(9),
@@ -754,7 +771,7 @@ pub(crate) mod tests {
             ),
         );
         let offer_b_object_id = offer_b_resolved.object_id();
-        state.seat.set_active_drag(DragState {
+        state.seats.seat0.set_active_drag(DragState {
             source: DragSource::DataSource {
                 source: Resolved::new(
                     source_client_id,
@@ -788,7 +805,11 @@ pub(crate) mod tests {
         let mut offer = state.objects.grab_object::<WlDataOffer>(offer_a_object_id);
         offer.on(&mut target, &mut state, destroy_request(offer_a_id), &mut client_dispatcher);
 
-        let drag = state.seat.active_drag().expect("drag should stay active");
+        let drag = state
+            .seats
+            .seat0
+            .active_drag()
+            .expect("drag should stay active");
         assert_eq!(
             drag.negotiation.offer_ids,
             vec![fake_offer(target.client_id(), offer_b_id, offer_b_object_id)]
@@ -813,7 +834,7 @@ pub(crate) mod tests {
             WlDataOffer::new(stale_offer_id, 3, DataOfferRole::Drag, None),
         );
         let stale_offer_object_id = stale_offer_resolved.object_id();
-        state.seat.set_active_drag(DragState {
+        state.seats.seat0.set_active_drag(DragState {
             source: DragSource::None { initiator_client_id: ClientId::from_raw(9) },
             origin_surface: test_resolved_wl_surface(
                 ClientId::from_raw(9),
@@ -849,7 +870,8 @@ pub(crate) mod tests {
         offer.on(&mut client, &mut state, finish_request(stale_offer_id), &mut client_dispatcher);
 
         let drag = state
-            .seat
+            .seats
+            .seat0
             .active_drag()
             .expect("stale finish should be ignored");
         assert_eq!(
@@ -880,7 +902,7 @@ pub(crate) mod tests {
             ),
         );
         let selection_offer_object_id = selection_offer_resolved.object_id();
-        state.seat.set_active_drag(DragState {
+        state.seats.seat0.set_active_drag(DragState {
             source: DragSource::DataSource {
                 source: Resolved::new(
                     ClientId::from_raw(9),
@@ -935,7 +957,11 @@ pub(crate) mod tests {
             &mut client_dispatcher,
         );
 
-        let drag = state.seat.active_drag().expect("drag should remain active");
+        let drag = state
+            .seats
+            .seat0
+            .active_drag()
+            .expect("drag should remain active");
         assert!(drag.negotiation.accepted_mime.is_none());
     }
 
@@ -956,7 +982,7 @@ pub(crate) mod tests {
         );
         let offer_object_id = offer_resolved.object_id();
 
-        state.seat.set_active_drag(DragState {
+        state.seats.seat0.set_active_drag(DragState {
             source: DragSource::DataSource {
                 source: Resolved::new(ClientId::from_raw(9), source_id, ObjectId::from(0usize)),
             },
@@ -1042,7 +1068,7 @@ pub(crate) mod tests {
             ),
         );
         let offer_object_id = offer_resolved.object_id();
-        state.seat.set_active_drag(DragState {
+        state.seats.seat0.set_active_drag(DragState {
             source: DragSource::DataSource {
                 source: Resolved::new(source_client_id, source_id, ObjectId::from(0usize)),
             },
@@ -1087,7 +1113,11 @@ pub(crate) mod tests {
                 )
             }
         ));
-        let drag = state.seat.active_drag().expect("drag should stay active");
+        let drag = state
+            .seats
+            .seat0
+            .active_drag()
+            .expect("drag should stay active");
         assert_eq!(drag.negotiation.accepted_mime.as_deref(), Some("application/x-unadvertised"));
     }
 
@@ -1108,7 +1138,7 @@ pub(crate) mod tests {
             ),
         );
         let offer_object_id = offer_resolved.object_id();
-        state.seat.set_active_drag(DragState {
+        state.seats.seat0.set_active_drag(DragState {
             source: DragSource::DataSource {
                 source: Resolved::new(source_client_id, source_id, ObjectId::from(0usize)),
             },
@@ -1189,7 +1219,7 @@ pub(crate) mod tests {
         offers: Vec<Resolved<WlDataOfferId>>,
         phase: DragPhase,
     ) {
-        state.seat.set_active_drag(DragState {
+        state.seats.seat0.set_active_drag(DragState {
             source: DragSource::DataSource {
                 source: Resolved::new(source_client_id, source_id, ObjectId::from(0usize)),
             },
@@ -1252,7 +1282,8 @@ pub(crate) mod tests {
         assert!(detached.is_detached());
         assert!(detached.source().is_none());
         let drag = state
-            .seat
+            .seats
+            .seat0
             .active_drag()
             .expect("sibling offer keeps the drag");
         assert_eq!(drag.negotiation.offer_ids, vec![sibling]);
@@ -1586,14 +1617,24 @@ pub(crate) mod tests {
         assert!(queued_source_actions(&dispatcher, source_client_id).is_empty());
         assert_eq!(
             state
-                .seat
+                .seats
+                .seat0
                 .active_drag()
                 .unwrap()
                 .negotiation
                 .destination_actions,
             move_action
         );
-        assert_eq!(state.seat.active_drag().unwrap().negotiation.chosen_action, move_action);
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .active_drag()
+                .unwrap()
+                .negotiation
+                .chosen_action,
+            move_action
+        );
     }
 
     fn queued_offer_actions(dispatcher: &Dispatcher, offer_id: WlDataOfferId) -> Vec<u32> {

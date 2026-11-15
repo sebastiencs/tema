@@ -177,23 +177,23 @@ mod tests {
             .insert_object(&mut state, WlSurface::new(WlSurfaceId::from(20), client.client_id(), 6))
             .0;
         let focus = SurfaceFocus::new(surface);
-        state.seat.keyboard_focus = Some(focus);
-        state.seat.remember_keyboard_focus(focus);
-        handle_keyboard_key(&mut state, &mut dispatcher, 30, 1, 0);
-        assert!(state.seat.last_keyboard_trigger_serial().is_some());
+        state.seats.seat0.keyboard_focus = Some(focus);
+        state.seats.seat0.remember_keyboard_focus(focus);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 30, 1, 0);
+        assert!(state.seats.seat0.last_keyboard_trigger_serial().is_some());
 
         let keysym = xkb::Keysym::from(xkb::keysyms::KEY_a);
-        assert_eq!(state.keyboard.key_get_one_sym(30), keysym);
+        assert_eq!(state.seats.seat0.keyboard.key_get_one_sym(30), keysym);
         state.config.bindings.push(Binding {
             trigger: KeyBinding { description: "quit".into(), keysym, modifiers: 0 },
             action: CompositorAction::Quit,
         });
         lock(&mut client, &mut state, &mut dispatcher, LOCK_ID);
 
-        assert!(state.seat.keyboard_focus().is_none());
-        assert!(state.seat.last_keyboard_trigger_serial().is_none());
-        assert_eq!(state.seat.keyboard_focus_history(), vec![focus]);
-        handle_keyboard_key(&mut state, &mut dispatcher, 30, 1, 0);
+        assert!(state.seats.seat0.keyboard_focus().is_none());
+        assert!(state.seats.seat0.last_keyboard_trigger_serial().is_none());
+        assert_eq!(state.seats.seat0.keyboard_focus_history(), vec![focus]);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 30, 1, 0);
         assert!(!dispatcher.shutdown_requested());
     }
 
@@ -221,12 +221,12 @@ mod tests {
         let surface = client
             .insert_object(&mut state, WlSurface::new(WlSurfaceId::from(20), client.client_id(), 6))
             .0;
-        state.seat.keyboard_focus = Some(SurfaceFocus::new(surface));
+        state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(surface));
 
         lock(&mut client, &mut state, &mut dispatcher, LOCK_ID);
         assert_eq!(state.session_lock.phase(), SessionLockPhase::Locking);
         assert!(!state.session_lock.locked_sent());
-        assert!(state.seat.keyboard_focus().is_none());
+        assert!(state.seats.seat0.keyboard_focus().is_none());
         assert_eq!(state.session_lock.pre_lock_focus().keyboard, Some(SurfaceFocus::new(surface)));
         assert!(!dispatcher.test_has_queued_action::<ClientAction>(|action| {
             matches!(action, ClientAction::SendSessionLockLocked)
@@ -368,10 +368,10 @@ mod tests {
             .ref_mut(&mut state)
             .test_map(ObjectId::from(40usize), 0, 0, 20, 20);
         let focus = SurfaceFocus::new(surface);
-        state.seat.keyboard_focus = Some(focus);
+        state.seats.seat0.keyboard_focus = Some(focus);
 
         lock(&mut client, &mut state, &mut dispatcher, LOCK_ID);
-        assert!(state.seat.keyboard_focus().is_none());
+        assert!(state.seats.seat0.keyboard_focus().is_none());
         assert_eq!(locked_hints(&dispatcher, true), 1);
         state.session_lock.consume_full_damage(output);
         state.session_lock.consume_full_damage(output);
@@ -392,7 +392,7 @@ mod tests {
             request(LOCK_ID, 2, 0),
         );
         assert_eq!(state.session_lock.phase(), SessionLockPhase::Unlocked);
-        assert_eq!(state.seat.keyboard_focus(), Some(focus));
+        assert_eq!(state.seats.seat0.keyboard_focus(), Some(focus));
         assert_eq!(locked_hints(&dispatcher, false), 1);
     }
 

@@ -71,18 +71,20 @@ impl Object for ZwpPointerGesturesV1 {
                     client.resolve_or_disconnect(WlPointerId::from(pointer), state, dispatcher)?;
                 let (swipe, _) =
                     client.insert_object(state, ZwpPointerGestureSwipeV1::new(id, pointer));
-                state
-                    .seat
-                    .register_pointer_gesture(pointer, PointerGestureResource::Swipe(swipe));
+                if let Some(seat) = crate::seats::seat_of_wl_pointer(state, pointer) {
+                    state.seats[seat]
+                        .register_pointer_gesture(pointer, PointerGestureResource::Swipe(swipe));
+                }
             }
             GetPinchGesture { id, pointer } => {
                 let pointer =
                     client.resolve_or_disconnect(WlPointerId::from(pointer), state, dispatcher)?;
                 let (pinch, _) =
                     client.insert_object(state, ZwpPointerGesturePinchV1::new(id, pointer));
-                state
-                    .seat
-                    .register_pointer_gesture(pointer, PointerGestureResource::Pinch(pinch));
+                if let Some(seat) = crate::seats::seat_of_wl_pointer(state, pointer) {
+                    state.seats[seat]
+                        .register_pointer_gesture(pointer, PointerGestureResource::Pinch(pinch));
+                }
             }
             Release => {
                 if self.version < zwp_pointer_gestures_v1::RELEASE_SINCE {
@@ -110,9 +112,10 @@ impl Object for ZwpPointerGesturesV1 {
                     client.resolve_or_disconnect(WlPointerId::from(pointer), state, dispatcher)?;
                 let (hold, _) =
                     client.insert_object(state, ZwpPointerGestureHoldV1::new(id, pointer));
-                state
-                    .seat
-                    .register_pointer_gesture(pointer, PointerGestureResource::Hold(hold));
+                if let Some(seat) = crate::seats::seat_of_wl_pointer(state, pointer) {
+                    state.seats[seat]
+                        .register_pointer_gesture(pointer, PointerGestureResource::Hold(hold));
+                }
             }
         }
         Ok(())
@@ -169,7 +172,7 @@ mod tests {
         let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
         let (pointer, _) =
             client.insert_object(&mut state, WlPointer::new(WlPointerId::from(5), 9));
-        state.seat.register_pointer(pointer);
+        state.seats.seat0.register_pointer(pointer);
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             ZwpPointerGesturesV1Global.bind(
@@ -257,7 +260,7 @@ mod tests {
             .resolve(ZwpPointerGestureHoldV1Id::from(9), &fixture.state)
             .unwrap();
         assert_eq!(
-            fixture.state.seat.pointer_gestures(fixture.pointer),
+            fixture.state.seats.seat0.pointer_gestures(fixture.pointer),
             &[
                 PointerGestureResource::Swipe(swipe),
                 PointerGestureResource::Pinch(pinch),
@@ -283,7 +286,7 @@ mod tests {
         dispatch(&mut fixture, swipe.object_id(), 7, 0, &[]).unwrap();
 
         assert_eq!(
-            fixture.state.seat.pointer_gestures(fixture.pointer),
+            fixture.state.seats.seat0.pointer_gestures(fixture.pointer),
             &[PointerGestureResource::Pinch(pinch)]
         );
         assert!(!fixture
@@ -309,7 +312,7 @@ mod tests {
             .client
             .contains_object(ZwpPointerGestureSwipeV1Id::from(7), &fixture.state));
         assert_eq!(
-            fixture.state.seat.pointer_gestures(fixture.pointer),
+            fixture.state.seats.seat0.pointer_gestures(fixture.pointer),
             &[PointerGestureResource::Swipe(swipe)]
         );
         assert!(!closed(&fixture));
@@ -336,21 +339,39 @@ mod tests {
     fn releasing_the_wl_pointer_or_disconnecting_forgets_its_gestures() {
         let mut fixture = fixture(3);
         manager_request(&mut fixture, 0, &[7, 5]).unwrap();
-        fixture.state.seat.unregister_pointer(fixture.pointer);
+        fixture
+            .state
+            .seats
+            .seat0
+            .unregister_pointer(fixture.pointer);
         assert!(fixture
             .state
-            .seat
+            .seats
+            .seat0
             .pointer_gestures(fixture.pointer)
             .is_empty());
 
-        fixture.state.seat.register_pointer(fixture.pointer);
+        fixture.state.seats.seat0.register_pointer(fixture.pointer);
         manager_request(&mut fixture, 1, &[8, 5]).unwrap();
-        assert_eq!(fixture.state.seat.pointer_gestures(fixture.pointer).len(), 1);
+        assert_eq!(
+            fixture
+                .state
+                .seats
+                .seat0
+                .pointer_gestures(fixture.pointer)
+                .len(),
+            1
+        );
 
-        fixture.state.seat.remove_client(ClientId::from_raw(1));
+        fixture
+            .state
+            .seats
+            .seat0
+            .remove_client(ClientId::from_raw(1));
         assert!(fixture
             .state
-            .seat
+            .seats
+            .seat0
             .pointer_gestures(fixture.pointer)
             .is_empty());
     }
@@ -373,7 +394,7 @@ mod tests {
         );
         let (pointer, _) =
             client.insert_object(&mut state, WlPointer::new(WlPointerId::from(5), 9));
-        state.seat.register_pointer(pointer);
+        state.seats.seat0.register_pointer(pointer);
         let (swipe, _) = client.insert_object(
             &mut state,
             ZwpPointerGestureSwipeV1::new(ZwpPointerGestureSwipeV1Id::from(7), pointer),
@@ -387,23 +408,27 @@ mod tests {
             ZwpPointerGestureHoldV1::new(ZwpPointerGestureHoldV1Id::from(9), pointer),
         );
         state
-            .seat
+            .seats
+            .seat0
             .register_pointer_gesture(pointer, PointerGestureResource::Swipe(swipe));
         state
-            .seat
+            .seats
+            .seat0
             .register_pointer_gesture(pointer, PointerGestureResource::Pinch(pinch));
         state
-            .seat
+            .seats
+            .seat0
             .register_pointer_gesture(pointer, PointerGestureResource::Hold(hold));
 
         let (other, _) = client.insert_object(&mut state, WlPointer::new(WlPointerId::from(10), 9));
-        state.seat.register_pointer(other);
+        state.seats.seat0.register_pointer(other);
         let (other_swipe, _) = client.insert_object(
             &mut state,
             ZwpPointerGestureSwipeV1::new(ZwpPointerGestureSwipeV1Id::from(11), other),
         );
         state
-            .seat
+            .seats
+            .seat0
             .register_pointer_gesture(other, PointerGestureResource::Swipe(other_swipe));
 
         WriterFixture { state, client, dispatcher, surface }
@@ -423,7 +448,11 @@ mod tests {
     fn send(fixture: &mut WriterFixture, event: SeatClientEvent) {
         fixture
             .client
-            .process(&mut fixture.state, ClientAction::SeatEvent { event }, &mut fixture.dispatcher)
+            .process(
+                &mut fixture.state,
+                ClientAction::SeatEvent { seat: crate::seats::SeatId::SEAT0, event },
+                &mut fixture.dispatcher,
+            )
             .unwrap();
     }
 

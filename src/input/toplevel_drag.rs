@@ -53,6 +53,7 @@ pub(crate) struct ToplevelDragState {
 pub(crate) fn begin(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     source: Resolved<WlDataSourceId>,
     origin: Resolved<WlSurfaceId>,
 ) {
@@ -71,10 +72,10 @@ pub(crate) fn begin(
             .is_some_and(|managed| managed.mode == crate::state::ManagedWindowMode::Floating)
     });
     let pending = drag.try_ref_mut(state).and_then(|drag| drag.activate());
-    state.seat.toplevel_drag =
+    state.seats[seat].toplevel_drag =
         Some(ToplevelDragState { drag, source, source_window_floating, attached: None });
     if let Some((toplevel, offset)) = pending {
-        attach(state, dispatcher, toplevel, offset);
+        attach(state, dispatcher, seat, toplevel, offset);
     }
 }
 
@@ -82,10 +83,11 @@ pub(crate) fn begin(
 pub(crate) fn attach(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     toplevel: Resolved<XdgToplevelId>,
     offset: (i32, i32),
 ) {
-    if state.seat.toplevel_drag.is_none() {
+    if state.seats[seat].toplevel_drag.is_none() {
         return;
     }
     let Some(window) = toplevel.try_ref(state).map(|toplevel| toplevel.window()) else {
@@ -102,7 +104,7 @@ pub(crate) fn attach(
     let start_root_pos = (was_mapped_at_attach && floating)
         .then(|| root.and_then(|root| root.try_ref(state).map(|surface| surface.root_position())))
         .flatten();
-    let Some(session) = state.seat.toplevel_drag.as_mut() else {
+    let Some(session) = state.seats[seat].toplevel_drag.as_mut() else {
         return;
     };
     session.attached = Some(AttachedToplevel {
@@ -115,19 +117,19 @@ pub(crate) fn attach(
         tiled_origin: None,
     });
     if was_mapped_at_attach && state.window_is_tiled(window) {
-        if !pickup_tiled(state, dispatcher, window, root) {
+        if !pickup_tiled(state, dispatcher, seat, window, root) {
             log::debug!("xdg toplevel drag could not pick up a tiled window");
-            forget_attached(state);
+            forget_attached(state, seat);
         }
     } else if was_mapped_at_attach {
         state.raise_window(window);
         let Some(root) = root else {
             return;
         };
-        let Some(pos) = root_for_pointer(state, root, state.seat.pointer_pos, offset) else {
+        let Some(pos) = root_for_pointer(state, root, state.seats[seat].pointer_pos, offset) else {
             return;
         };
-        let _ = crate::input::grab::place_grabbed_root(state, dispatcher, root, pos);
+        let _ = crate::input::grab::place_grabbed_root_for_seat(state, dispatcher, seat, root, pos);
     } else {
         state.set_window_floating(window, true);
     }
@@ -137,6 +139,7 @@ pub(crate) fn attach(
 fn pickup_tiled(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     window: WindowId,
     root: Option<Resolved<WlSurfaceId>>,
 ) -> bool {
@@ -153,12 +156,19 @@ fn pickup_tiled(
     else {
         return false;
     };
-    let mut session =
-        tiled_drag_session_new(state, window, root, size_constraints, decoration_mode, geometry, 0);
-    match tiled_drag_pickup(state, dispatcher, &mut session) {
+    let mut session = tiled_drag_session_new(
+        state,
+        seat,
+        window,
+        root,
+        size_constraints,
+        decoration_mode,
+        geometry,
+        0,
+    );
+    match tiled_drag_pickup(state, dispatcher, seat, &mut session) {
         Ok(origin) => {
-            if let Some(attached) = state
-                .seat
+            if let Some(attached) = state.seats[seat]
                 .toplevel_drag
                 .as_mut()
                 .and_then(|drag| drag.attached.as_mut())
@@ -186,13 +196,14 @@ fn window_is_mapped(state: &State, window: WindowId) -> bool {
 fn follow_source_window(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     window: WindowId,
     source_floating: bool,
 ) {
-    let (px, py) = state.seat.pointer_pos;
+    let (px, py) = state.seats[seat].pointer_pos;
     let Some(output) = state
         .output_at_point(px.round() as i32, py.round() as i32)
-        .or(state.active_output_id())
+        .or(state.active_output_id_for_seat(seat))
     else {
         return;
     };
@@ -226,9 +237,8 @@ fn follow_source_window(
     dispatcher.dispatch(crate::clients::ClientManagerAction::WorkspaceStateChanged);
 }
 
-fn forget_attached(state: &mut State) {
-    let Some(attached) = state
-        .seat
+fn forget_attached(state: &mut State, seat: crate::seats::SeatId) {
+    let Some(attached) = state.seats[seat]
         .toplevel_drag
         .as_mut()
         .and_then(|drag| drag.attached.take())
@@ -246,8 +256,13 @@ fn forget_attached(state: &mut State) {
 /// window that mapped during the drag. Cancelling puts a mapped floating window back.
 /// Does not clear `active_drag`. `cancel_active_drag` and `finish_active_drag` call this,
 /// so it must not call them back.
-pub(crate) fn end(state: &mut State, dispatcher: &mut Dispatcher, how: ToplevelDragEnd) {
-    let Some(session) = state.seat.toplevel_drag.take() else {
+pub(crate) fn end(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+    how: ToplevelDragEnd,
+) {
+    let Some(session) = state.seats[seat].toplevel_drag.take() else {
         return;
     };
     if let Some(mut attached) = session.attached {
@@ -259,10 +274,12 @@ pub(crate) fn end(state: &mut State, dispatcher: &mut Dispatcher, how: ToplevelD
                 }
                 ToplevelDragEnd::Cancelled => TiledDragEnd::Cancel,
             };
-            tiled_drag_settle(state, dispatcher, tiled, origin, end);
+            tiled_drag_settle(state, dispatcher, seat, tiled, origin, end);
         } else if let (ToplevelDragEnd::Cancelled, Some(pos)) = (how, attached.start_root_pos) {
             if let Some(root) = state.window_root_surface(attached.window) {
-                let _ = crate::input::grab::place_grabbed_root(state, dispatcher, root, pos);
+                let _ = crate::input::grab::place_grabbed_root_for_seat(
+                    state, dispatcher, seat, root, pos,
+                );
             }
         } else if matches!(how, ToplevelDragEnd::Dropped | ToplevelDragEnd::ReleasedWithoutTarget)
             && !attached.was_mapped_at_attach
@@ -271,6 +288,7 @@ pub(crate) fn end(state: &mut State, dispatcher: &mut Dispatcher, how: ToplevelD
             follow_source_window(
                 state,
                 dispatcher,
+                seat,
                 attached.window,
                 session.source_window_floating,
             );
@@ -287,9 +305,8 @@ pub(crate) fn end(state: &mut State, dispatcher: &mut Dispatcher, how: ToplevelD
 }
 
 /// Keep an attached mapped window under the pointer. A failed grab does not abort anything else.
-pub(crate) fn motion(state: &mut State, dispatcher: &mut Dispatcher) {
-    let Some(mut attached) = state
-        .seat
+pub(crate) fn motion(state: &mut State, dispatcher: &mut Dispatcher, seat: crate::seats::SeatId) {
+    let Some(mut attached) = state.seats[seat]
         .toplevel_drag
         .as_mut()
         .and_then(|drag| drag.attached.take())
@@ -298,23 +315,23 @@ pub(crate) fn motion(state: &mut State, dispatcher: &mut Dispatcher) {
     };
     if let Some(mut session) = attached.tiled.take() {
         let mut origin = attached.tiled_origin.take();
-        match tiled_drag_motion(state, dispatcher, &mut session, &mut origin) {
+        match tiled_drag_motion(state, dispatcher, seat, &mut session, &mut origin) {
             Ok(()) => {
                 attached.tiled = Some(session);
                 attached.tiled_origin = origin;
             }
             Err(()) => {
-                tiled_drag_settle(state, dispatcher, session, origin, TiledDragEnd::Cancel);
+                tiled_drag_settle(state, dispatcher, seat, session, origin, TiledDragEnd::Cancel);
             }
         }
-        if let Some(drag) = state.seat.toplevel_drag.as_mut() {
+        if let Some(drag) = state.seats[seat].toplevel_drag.as_mut() {
             drag.attached = Some(attached);
         }
         return;
     }
     let window = attached.window;
     let offset = attached.offset;
-    if let Some(drag) = state.seat.toplevel_drag.as_mut() {
+    if let Some(drag) = state.seats[seat].toplevel_drag.as_mut() {
         drag.attached = Some(attached);
     }
     let Some(root) = state.window_root_surface(window) else {
@@ -326,10 +343,10 @@ pub(crate) fn motion(state: &mut State, dispatcher: &mut Dispatcher) {
     if !mapped {
         return;
     }
-    let Some(pos) = root_for_pointer(state, root, state.seat.pointer_pos, offset) else {
+    let Some(pos) = root_for_pointer(state, root, state.seats[seat].pointer_pos, offset) else {
         return;
     };
-    let _ = crate::input::grab::place_grabbed_root(state, dispatcher, root, pos);
+    let _ = crate::input::grab::place_grabbed_root_for_seat(state, dispatcher, seat, root, pos);
 }
 
 /// The attached window just mapped. Raise it and put it under the pointer.
@@ -338,28 +355,39 @@ pub(crate) fn on_mapped(
     dispatcher: &mut Dispatcher,
     root: Resolved<WlSurfaceId>,
 ) {
-    if !tracks_root(state, root) {
+    let Some(seat) = state
+        .seats
+        .ids()
+        .into_iter()
+        .find(|seat| tracks_root_on(state, *seat, root))
+    else {
         return;
-    }
-    let Some((window, offset)) = state.seat.toplevel_drag.as_ref().and_then(|session| {
-        session
-            .attached
-            .as_ref()
-            .map(|attached| (attached.window, attached.offset))
-    }) else {
+    };
+    let Some((window, offset)) = state.seats[seat]
+        .toplevel_drag
+        .as_ref()
+        .and_then(|session| {
+            session
+                .attached
+                .as_ref()
+                .map(|attached| (attached.window, attached.offset))
+        })
+    else {
         return;
     };
     state.raise_window(window);
-    let Some(pos) = root_for_pointer(state, root, state.seat.pointer_pos, offset) else {
+    let Some(pos) = root_for_pointer(state, root, state.seats[seat].pointer_pos, offset) else {
         return;
     };
-    let _ = crate::input::grab::place_grabbed_root(state, dispatcher, root, pos);
+    let _ = crate::input::grab::place_grabbed_root_for_seat(state, dispatcher, seat, root, pos);
 }
 
 /// Root of the window currently attached to the seat's toplevel drag.
-pub(crate) fn dragged_root(state: &State) -> Option<Resolved<WlSurfaceId>> {
-    let window = state
-        .seat
+pub(crate) fn dragged_root(
+    state: &State,
+    seat: crate::seats::SeatId,
+) -> Option<Resolved<WlSurfaceId>> {
+    let window = state.seats[seat]
         .toplevel_drag
         .as_ref()
         .and_then(|session| session.attached.as_ref().map(|attached| attached.window))?;
@@ -386,9 +414,9 @@ fn root_for_pointer(
     ))
 }
 
-pub(crate) fn tracks_root(state: &State, root: Resolved<WlSurfaceId>) -> bool {
-    let Some(window) = state
-        .seat
+/// Whether the toplevel drag of `seat` tracks `root`.
+fn tracks_root_on(state: &State, seat: crate::seats::SeatId, root: Resolved<WlSurfaceId>) -> bool {
+    let Some(window) = state.seats[seat]
         .toplevel_drag
         .as_ref()
         .and_then(|session| session.attached.as_ref().map(|attached| attached.window))
@@ -398,47 +426,62 @@ pub(crate) fn tracks_root(state: &State, root: Resolved<WlSurfaceId>) -> bool {
     state.window_root_surface(window) == Some(root)
 }
 
+pub(crate) fn tracks_root(state: &State, root: Resolved<WlSurfaceId>) -> bool {
+    state
+        .seats
+        .ids()
+        .into_iter()
+        .any(|seat| tracks_root_on(state, seat, root))
+}
+
 /// The attached toplevel unmapped. The drag-and-drop keeps running.
 ///
 /// A tiled preview is cancelled first. That restore only runs while the window is still mapped.
 pub(crate) fn detach(state: &mut State, dispatcher: &mut Dispatcher, root: Resolved<WlSurfaceId>) {
-    let Some(mut attached) = state
-        .seat
-        .toplevel_drag
-        .as_mut()
-        .and_then(|session| session.attached.take())
-    else {
-        return;
-    };
-    if state.window_root_surface(attached.window) != Some(root) {
-        if let Some(session) = state.seat.toplevel_drag.as_mut() {
-            session.attached = Some(attached);
+    for seat in state.seats.ids() {
+        let Some(mut attached) = state.seats[seat]
+            .toplevel_drag
+            .as_mut()
+            .and_then(|session| session.attached.take())
+        else {
+            continue;
+        };
+        if state.window_root_surface(attached.window) != Some(root) {
+            if let Some(session) = state.seats[seat].toplevel_drag.as_mut() {
+                session.attached = Some(attached);
+            }
+            continue;
         }
-        return;
-    }
-    if let Some(tiled) = attached.tiled.take() {
-        let origin = attached.tiled_origin.take();
-        tiled_drag_settle(state, dispatcher, tiled, origin, TiledDragEnd::Cancel);
-    }
-    if let Some(toplevel) = attached.toplevel.try_ref_mut(state) {
-        toplevel.set_toplevel_drag(None);
+        if let Some(tiled) = attached.tiled.take() {
+            let origin = attached.tiled_origin.take();
+            tiled_drag_settle(state, dispatcher, seat, tiled, origin, TiledDragEnd::Cancel);
+        }
+        if let Some(toplevel) = attached.toplevel.try_ref_mut(state) {
+            toplevel.set_toplevel_drag(None);
+        }
     }
 }
 
 /// The drag object is going away. Drop its attachment without ending the drag-and-drop.
 pub(crate) fn clear_attached_for_drag(state: &mut State, drag: Resolved<XdgToplevelDragV1Id>) {
-    let attached = state.seat.toplevel_drag.as_ref().and_then(|session| {
-        (session.drag == drag).then(|| session.attached.as_ref().map(|attached| attached.toplevel))
-    });
-    let Some(Some(toplevel)) = attached else {
-        return;
-    };
-    if let Some(session) = state.seat.toplevel_drag.as_mut() {
-        session.attached = None;
-    }
-    if let Some(toplevel) = toplevel.try_ref_mut(state) {
-        if toplevel.toplevel_drag() == Some(drag) {
-            toplevel.set_toplevel_drag(None);
+    for seat in state.seats.ids() {
+        let attached = state.seats[seat]
+            .toplevel_drag
+            .as_ref()
+            .and_then(|session| {
+                (session.drag == drag)
+                    .then(|| session.attached.as_ref().map(|attached| attached.toplevel))
+            });
+        let Some(Some(toplevel)) = attached else {
+            continue;
+        };
+        if let Some(session) = state.seats[seat].toplevel_drag.as_mut() {
+            session.attached = None;
+        }
+        if let Some(toplevel) = toplevel.try_ref_mut(state) {
+            if toplevel.toplevel_drag() == Some(drag) {
+                toplevel.set_toplevel_drag(None);
+            }
         }
     }
 }
@@ -449,15 +492,21 @@ pub(crate) fn clear_attached_toplevel(
     toplevel: XdgToplevelId,
     client_id: ClientId,
 ) {
-    let matches = state.seat.toplevel_drag.as_ref().is_some_and(|session| {
-        session.attached.as_ref().is_some_and(|attached| {
-            attached.toplevel.wayland_id() == toplevel && attached.toplevel.client_id() == client_id
-        })
-    });
-    if !matches {
-        return;
-    }
-    if let Some(session) = state.seat.toplevel_drag.as_mut() {
-        session.attached = None;
+    for seat in state.seats.ids() {
+        let matches = state.seats[seat]
+            .toplevel_drag
+            .as_ref()
+            .is_some_and(|session| {
+                session.attached.as_ref().is_some_and(|attached| {
+                    attached.toplevel.wayland_id() == toplevel
+                        && attached.toplevel.client_id() == client_id
+                })
+            });
+        if !matches {
+            continue;
+        }
+        if let Some(session) = state.seats[seat].toplevel_drag.as_mut() {
+            session.attached = None;
+        }
     }
 }

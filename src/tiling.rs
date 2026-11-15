@@ -1557,20 +1557,25 @@ fn tiled_resize_snap_windows(state: &State) -> BTreeSet<WindowId> {
     if !SNAP_TILED_RESIZE {
         return BTreeSet::new();
     }
-    let mut windows = state.seat.tiled_resize_snap_windows.clone();
+    let mut windows = BTreeSet::new();
+    for (_, seat_state) in state.seats.iter() {
+        windows.extend(seat_state.tiled_resize_snap_windows.iter().copied());
+    }
     windows.extend(active_split_resize_windows(state));
     windows
 }
 
 pub(crate) fn active_split_resize_windows(state: &State) -> BTreeSet<WindowId> {
-    let Some((workspace_id, drags)) = state.seat.active_tiled_resize() else {
-        return BTreeSet::new();
-    };
-    state
-        .workspaces
-        .try_get(workspace_id)
-        .map(|workspace| workspace.layout.split_drags_affected_windows(&drags))
-        .unwrap_or_default()
+    let mut windows = BTreeSet::new();
+    for (_, seat_state) in state.seats.iter() {
+        let Some((workspace_id, drags)) = seat_state.active_tiled_resize() else {
+            continue;
+        };
+        if let Some(workspace) = state.workspaces.try_get(workspace_id) {
+            windows.extend(workspace.layout.split_drags_affected_windows(&drags));
+        }
+    }
+    windows
 }
 
 fn workspace_usable_bounds(state: &State, workspace_id: WorkspaceId) -> Option<RectI> {
@@ -3911,7 +3916,7 @@ mod tests {
             .begin_window_edge_drags(left_window, EDGE_RIGHT)
             .expect("left leaf should support right-edge resize");
         let now = Instant::now();
-        state.seat.pointer_interactive_grab =
+        state.seats.seat0.pointer_interactive_grab =
             Some(crate::input::PointerInteractiveGrab::ResizeSplit {
                 workspace,
                 drags,
@@ -3941,14 +3946,19 @@ mod tests {
         );
 
         let mut dispatcher = Dispatcher::default();
-        crate::input::finish_pointer_interactive_grab(&mut state, &mut dispatcher, 0);
-        assert!(state.seat.pointer_interactive_grab.is_none());
-        assert!(!state.seat.tiled_resize_snap_windows.is_empty());
+        crate::input::finish_pointer_interactive_grab(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0,
+        );
+        assert!(state.seats.seat0.pointer_interactive_grab.is_none());
+        assert!(!state.seats.seat0.tiled_resize_snap_windows.is_empty());
         state.relayout_dirty_workspaces();
         state.advance_visual_animations(now);
         assert_geometry_snapped(&state, left);
         assert_geometry_snapped(&state, right);
-        assert!(state.seat.tiled_resize_snap_windows.is_empty());
+        assert!(state.seats.seat0.tiled_resize_snap_windows.is_empty());
     }
 
     #[test]
@@ -3992,7 +4002,7 @@ mod tests {
         let (workspace, drags) = state
             .begin_window_edge_drags(top_window, EDGE_BOTTOM)
             .expect("nested pair should support a bottom-edge resize");
-        state.seat.pointer_interactive_grab =
+        state.seats.seat0.pointer_interactive_grab =
             Some(crate::input::PointerInteractiveGrab::ResizeSplit {
                 workspace,
                 drags,
@@ -4041,8 +4051,8 @@ mod tests {
         assert_eq!(target.root_pos, (40, 50));
         assert!(target.resize_size.0 > 40);
 
-        state.seat.pointer_pos = (40.0, 90.0);
-        state.seat.start_toplevel_resize(
+        state.seats.seat0.pointer_pos = (40.0, 90.0);
+        state.seats.seat0.start_toplevel_resize(
             ClientId::from_raw(4),
             window,
             surface,
@@ -4051,9 +4061,13 @@ mod tests {
             target,
         );
         state.note_floating_resize_anchor(window, EDGE_LEFT);
-        state.seat.pointer_pos = (70.0, 90.0);
+        state.seats.seat0.pointer_pos = (70.0, 90.0);
         let mut dispatcher = Dispatcher::default();
-        assert!(crate::input::apply_pointer_interactive_grab(&mut state, &mut dispatcher));
+        assert!(crate::input::apply_pointer_interactive_grab(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0
+        ));
         assert_eq!(surface.try_ref(&state).unwrap().root_position(), (40, 50));
 
         {
@@ -4081,7 +4095,7 @@ mod tests {
             .resize_anchor
             .is_some());
 
-        state.seat.clear_pointer_interactive_grab();
+        state.seats.seat0.clear_pointer_interactive_grab();
         state.clear_resize_anchor_if_idle(surface);
         assert!(state
             .managed_window(surface)

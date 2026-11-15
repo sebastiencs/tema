@@ -352,24 +352,26 @@ fn pointer_output(state: &State, pointer_pos: (f64, f64)) -> Option<crate::state
         .filter(|output_id| state.output_bounds(*output_id).is_some())
 }
 
-pub(crate) fn scene_pick_for_pointer(state: &State) -> ScenePick {
-    scene_pick_at(state, state.seat.pointer_position())
+pub(crate) fn scene_pick_for_pointer(state: &State, seat: crate::seats::SeatId) -> ScenePick {
+    scene_pick_at(state, state.seats[seat].pointer_position())
 }
 
 pub(crate) fn surface_focus_pick_at(
     state: &State,
+    seat: crate::seats::SeatId,
     pointer_pos: (f64, f64),
 ) -> Option<SurfaceFocusPick> {
-    surface_focus_pick_at_excluding(state, pointer_pos, None)
+    surface_focus_pick_at_excluding(state, seat, pointer_pos, None)
 }
 
 pub(crate) fn surface_focus_pick_at_excluding(
     state: &State,
+    seat: crate::seats::SeatId,
     pointer_pos: (f64, f64),
     excluded: Option<Resolved<WlSurfaceId>>,
 ) -> Option<SurfaceFocusPick> {
     let mut focus = scene_pick_at_excluding(state, pointer_pos, excluded).surface_focus;
-    if let Some(grab_client_id) = state.seat.popup_grab_client() {
+    if let Some(grab_client_id) = state.seats[seat].popup_grab_client() {
         if focus.is_some_and(|pick| pick.target.client_id() != grab_client_id) {
             focus = None;
         }
@@ -1215,12 +1217,13 @@ mod tests {
         let visual = RectI::new(100, 0, 100, 80).unwrap();
         let (_, surface) =
             floating_visual_root(&mut state, RectI::new(0, 0, 300, 100).unwrap(), logical, visual);
-        state.seat.pointer_pos = (150.0, 40.0);
+        state.seats.seat0.pointer_pos = (150.0, 40.0);
         let target = super::build_window_target(&state, surface).unwrap();
         let mut dispatcher = crate::runner::Dispatcher::default();
         crate::input::apply_interaction_intent(
             &mut state,
             &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
             crate::input::InteractionIntent::StartMove(target),
             crate::input::PROTOCOL_INTERACTION_START_OPTIONS,
         );

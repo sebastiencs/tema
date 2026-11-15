@@ -287,7 +287,11 @@ pub(crate) fn wait_sync_file_cpu(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<
             }
             return Err(error);
         }
-        if (pfd.revents & libc::POLLIN) != 0 {
+        if (pfd.revents & libc::POLLNVAL) != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
+        // An errored fence reports POLLERR/POLLHUP: it is signaled and will never set POLLIN.
+        if (pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
             return Ok(());
         }
     }

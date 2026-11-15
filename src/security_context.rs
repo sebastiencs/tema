@@ -66,6 +66,7 @@ pub(crate) const SANDBOX_ALLOWED_INTERFACES: &[&str] = &[
     "zwp_keyboard_shortcuts_inhibit_manager_v1",
     "zwp_text_input_manager_v3",
     "zwp_idle_inhibit_manager_v1",
+    "zwp_input_timestamps_manager_v1",
 ];
 
 /// `true` only when a sandboxed client may see a global with this interface.
@@ -159,6 +160,7 @@ mod tests {
             <crate::wayland_objects::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1 as Constants>::INTERFACE_NAME,
             <crate::wayland_objects::zwp_text_input_manager_v3::ZwpTextInputManagerV3 as Constants>::INTERFACE_NAME,
             <crate::wayland_objects::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1 as Constants>::INTERFACE_NAME,
+            <crate::wayland_objects::zwp_input_timestamps_manager_v1::ZwpInputTimestampsManagerV1 as Constants>::INTERFACE_NAME,
         ];
         assert_eq!(generated, SANDBOX_ALLOWED_INTERFACES);
     }
@@ -179,6 +181,7 @@ mod tests {
             "ext_data_control_manager_v1",
             "zwp_virtual_keyboard_manager_v1",
             "zwlr_virtual_pointer_manager_v1",
+            "ext_transient_seat_manager_v1",
             "zwlr_output_power_manager_v1",
             "wp_pointer_warp_v1",
             "zwp_input_method_manager_v2",
@@ -213,5 +216,6 @@ mod tests {
         assert!(sandbox_may_see("zxdg_importer_v1"));
         assert!(sandbox_may_see("wp_single_pixel_buffer_manager_v1"));
         assert!(sandbox_may_see("wp_content_type_manager_v1"));
+        assert!(sandbox_may_see("zwp_input_timestamps_manager_v1"));
     }
 }

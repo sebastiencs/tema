@@ -18,9 +18,9 @@ impl ZwpRelativePointerV1 {
     }
 
     fn unregister(&self, state: &mut State) {
-        state
-            .seat
-            .unregister_relative_pointer(self.pointer, self.id);
+        for seat in state.seats.ids() {
+            state.seats[seat].unregister_relative_pointer(self.pointer, self.id);
+        }
     }
 
     pub(crate) fn send_relative_motion(
@@ -117,8 +117,8 @@ mod tests {
             &mut state,
             ZwpRelativePointerV1::new(ZwpRelativePointerV1Id::from(8), pointer),
         );
-        state.seat.register_relative_pointer(pointer, first);
-        state.seat.register_relative_pointer(pointer, second);
+        state.seats.seat0.register_relative_pointer(pointer, first);
+        state.seats.seat0.register_relative_pointer(pointer, second);
 
         let motion = || SeatClientEvent::RelativePointerMotion {
             utime_hi: 1,
@@ -129,7 +129,11 @@ mod tests {
             dy_unaccel: -0.5,
         };
         client
-            .process(&mut state, ClientAction::SeatEvent { event: motion() }, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::SeatEvent { seat: crate::seats::SeatId::SEAT0, event: motion() },
+                &mut dispatcher,
+            )
             .unwrap();
 
         let expected = |object_id: u32, buffer: &[u8]| {
@@ -175,7 +179,11 @@ mod tests {
 
         let mut dispatcher = crate::runner::Dispatcher::default();
         client
-            .process(&mut state, ClientAction::SeatEvent { event: motion() }, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::SeatEvent { seat: crate::seats::SeatId::SEAT0, event: motion() },
+                &mut dispatcher,
+            )
             .unwrap();
         assert_eq!(
             dispatcher.test_count_queued_action::<IoUringAction>(|action| matches!(

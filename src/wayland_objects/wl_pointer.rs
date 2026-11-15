@@ -6,6 +6,7 @@ use crate::{
         pointer_scroll_protocol_events, PointerScrollAxis, PointerScrollDirection,
         PointerScrollFrame, PointerScrollSource, PointerScrollWireEvent,
     },
+    seats::SeatId,
     state::{GrabbedObject, State},
     wayland_objects::wl_display::WlDisplay,
 };
@@ -15,11 +16,22 @@ pub struct WlPointer {
     id: WlPointerId,
     /// `wl_seat` version the client used when creating this object (`get_pointer`).
     version: u32,
+    /// Seat of the `wl_seat` this pointer was created from.
+    seat: SeatId,
 }
 
 impl WlPointer {
     pub fn new(id: WlPointerId, version: u32) -> Self {
-        Self { id, version }
+        Self { id, version, seat: SeatId::SEAT0 }
+    }
+
+    pub(crate) fn on_seat(mut self, seat: SeatId) -> Self {
+        self.seat = seat;
+        self
+    }
+
+    pub(crate) fn seat(&self) -> SeatId {
+        self.seat
     }
 
     pub fn send_enter(
@@ -85,8 +97,16 @@ impl WlPointer {
 
     pub fn send_scroll(&self, frame: &PointerScrollFrame, dispatcher: &mut ClientDispatcher) {
         for event in pointer_scroll_protocol_events(self.version, frame) {
-            self.send_event(scroll_wire_event(event), dispatcher);
+            self.send_scroll_wire_event(event, dispatcher);
         }
+    }
+
+    pub(crate) fn send_scroll_wire_event(
+        &self,
+        event: PointerScrollWireEvent,
+        dispatcher: &mut ClientDispatcher,
+    ) {
+        self.send_event(scroll_wire_event(event), dispatcher);
     }
 }
 
@@ -158,20 +178,22 @@ impl Object for WlPointer {
 
         match client.parse::<Self>(req, dispatcher)? {
             SetCursor { serial, surface, hotspot_x, hotspot_y } => {
+                if !state.seats.contains(self.seat) {
+                    return Ok(());
+                }
                 let surface = match surface.to_opt() {
                     Some(surface) => {
                         Some(client.resolve_or_disconnect(surface, state, dispatcher)?)
                     }
                     None => None,
                 };
-                if !state
-                    .seat
+                if !state.seats[self.seat]
                     .pointer_cursor_request_allowed(client.client_id(), serial)
                 {
                     return Ok(());
                 }
                 let cursor_changed = match surface {
-                    None => state.seat.clear_cursor_for_client(client.client_id()),
+                    None => state.seats[self.seat].clear_cursor_for_client(client.client_id()),
                     Some(surface) => {
                         {
                             let mut surface_object = surface.ref_mut(state);
@@ -183,7 +205,7 @@ impl Object for WlPointer {
                         // cursor surface's attach offset is already logical:
                         // its commit divided that offset by S.
                         let scale = dispatcher.wire_scale();
-                        state.seat.set_cursor_surface(
+                        state.seats[self.seat].set_cursor_surface(
                             surface,
                             scale.pos_to_logical(hotspot_x),
                             scale.pos_to_logical(hotspot_y),
@@ -195,13 +217,15 @@ impl Object for WlPointer {
                         client.client_id(),
                         crate::clients::ClientAction::RefreshSurfaceOutputs,
                     );
-                    let pointer_pos = state.seat.pointer_position();
+                    let pointer_pos = state.seats[self.seat].pointer_position();
                     crate::drm::request_outputs_for_points(state, [pointer_pos], dispatcher);
                 }
             }
             Release => {
                 if let Some(pointer) = client.resolve(self.id, state) {
-                    state.seat.unregister_pointer(pointer);
+                    if state.seats.contains(self.seat) {
+                        state.seats[self.seat].unregister_pointer(pointer);
+                    }
                     crate::capture::pointer_released(state, dispatcher, pointer);
                 }
                 client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
@@ -239,11 +263,14 @@ mod tests {
         );
         let (pointer, _) =
             client.insert_object(&mut state, WlPointer::new(WlPointerId::from(5), 9));
-        state.seat.pointer_focus = Some(SurfaceFocusPick {
+        state.seats.seat0.pointer_focus = Some(SurfaceFocusPick {
             target: SurfaceFocus::new(surface),
             rect: SurfaceRect { x: 0, y: 0, width: 10, height: 10 },
         });
-        state.seat.record_pointer_enter(client.client_id(), 7);
+        state
+            .seats
+            .seat0
+            .record_pointer_enter(client.client_id(), 7);
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(pointer.wayland_id().into());
         state
@@ -264,7 +291,7 @@ mod tests {
             )
             .unwrap();
         drop(client_dispatcher);
-        match state.seat.visible_cursor_source() {
+        match state.seats.seat0.visible_cursor_source() {
             Some(CursorSourceRef::Surface { cursor }) => (cursor.hotspot_x, cursor.hotspot_y),
             other => panic!("cursor was not the surface: {other:?}"),
         }

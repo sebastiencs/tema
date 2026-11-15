@@ -291,6 +291,8 @@ pub enum ClientManagerAction {
     /// Recompute the wire scale and update the Xwayland client when it changes.
     #[cfg_attr(not(test), allow(dead_code))]
     XwaylandWireScaleChanged,
+    /// Drop the retired seats whose queued client events are written.
+    PurgeRetiredSeats,
     Stop,
 }
 
@@ -810,6 +812,7 @@ impl Model for ClientManager {
                 self.queue_xwayland_wire_scale(state, dispatcher);
             }
             Close { id } => self.close_client(dispatcher, id),
+            PurgeRetiredSeats => state.seats.purge_retired(),
             Stop => self.stop(dispatcher),
         }
         Ok(())
@@ -913,6 +916,7 @@ pub enum ClientAction {
         fds: Vec<OwnedFd>,
     },
     SeatEvent {
+        seat: crate::seats::SeatId,
         event: SeatClientEvent,
     },
     TextInputEvent {
@@ -923,6 +927,14 @@ pub enum ClientAction {
     InputMethodEvent {
         input_method: Resolved<ZwpInputMethodV2Id>,
         events: Vec<ImEvent>,
+    },
+    /// The seat of this input method was removed: `unavailable`, then inert.
+    InputMethodUnavailable {
+        input_method: Resolved<ZwpInputMethodV2Id>,
+    },
+    /// The seat of these data-control devices was removed: `finished`, offers inert.
+    FinishSeatDataControlDevices {
+        seat: crate::seats::SeatId,
     },
     KeyboardGrabEvent {
         grab: Resolved<ZwpInputMethodKeyboardGrabV2Id>,
@@ -935,26 +947,44 @@ pub enum ClientAction {
     RequestToplevelClose {
         toplevel: Resolved<crate::protocol_generated::XdgToplevelId>,
     },
-    RefreshDataDeviceSelection,
-    RefreshDataControlSelection,
-    RefreshDataControlPrimarySelection,
-    RefreshExtDataControlSelection,
-    RefreshExtDataControlPrimarySelection,
-    RefreshPrimarySelection,
+    RefreshDataDeviceSelection {
+        seat: crate::seats::SeatId,
+    },
+    RefreshDataControlSelection {
+        seat: crate::seats::SeatId,
+    },
+    RefreshDataControlPrimarySelection {
+        seat: crate::seats::SeatId,
+    },
+    RefreshExtDataControlSelection {
+        seat: crate::seats::SeatId,
+    },
+    RefreshExtDataControlPrimarySelection {
+        seat: crate::seats::SeatId,
+    },
+    RefreshPrimarySelection {
+        seat: crate::seats::SeatId,
+    },
     DataDeviceDragEnter {
+        seat: crate::seats::SeatId,
         serial: u32,
         surface: Resolved<WlSurfaceId>,
         x: f32,
         y: f32,
         source: Option<Resolved<WlDataSourceId>>,
     },
-    DataDeviceDragLeave,
+    DataDeviceDragLeave {
+        seat: crate::seats::SeatId,
+    },
     DataDeviceDragMotion {
+        seat: crate::seats::SeatId,
         time: u32,
         x: f32,
         y: f32,
     },
-    DataDeviceDragDrop,
+    DataDeviceDragDrop {
+        seat: crate::seats::SeatId,
+    },
     DataControlSourceEvent {
         source: Resolved<ZwlrDataControlSourceV1Id>,
         event: DataControlSourceEvent,
@@ -1700,8 +1730,12 @@ impl Client {
         &mut self,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
+        seat: crate::seats::SeatId,
         event: SeatClientEvent,
     ) {
+        if state.seats.get(seat).is_none() {
+            return;
+        }
         if crate::logger::ENABLE_NOISY_LOG {
             log::debug!("client {:?} seat event {:?}", self.id, event);
         }
@@ -1714,11 +1748,11 @@ impl Client {
         match event {
             SeatClientEvent::PointerEnter { serial, surface, x, y } => {
                 let (x, y) = Self::wire_point(scale, x, y);
-                for pointer in state.seat.pointer_resources(self.id) {
+                for pointer in state.seats[seat].pointer_resources(self.id) {
                     if !pointer.exists(state) {
                         continue;
                     }
-                    state.seat.record_client_serial(self.id, serial);
+                    state.seats[seat].record_client_serial(self.id, serial);
                     pointer
                         .ref_mut(state)
                         .send_enter(serial, surface, x, y, dispatcher);
@@ -1726,11 +1760,11 @@ impl Client {
             }
             SeatClientEvent::PointerLeave { serial, surface } => {
                 if surface.exists(state) {
-                    for pointer in state.seat.pointer_resources(self.id) {
+                    for pointer in state.seats[seat].pointer_resources(self.id) {
                         if !pointer.exists(state) {
                             continue;
                         }
-                        state.seat.record_client_serial(self.id, serial);
+                        state.seats[seat].record_client_serial(self.id, serial);
                         pointer
                             .ref_mut(state)
                             .send_leave(serial, surface, dispatcher);
@@ -1739,36 +1773,49 @@ impl Client {
             }
             SeatClientEvent::PointerMotion { time, x, y } => {
                 let (x, y) = Self::wire_point(scale, x, y);
-                for pointer in state.seat.pointer_resources(self.id) {
+                for pointer in state.seats[seat].pointer_resources(self.id) {
                     if !pointer.exists(state) {
                         continue;
                     }
-                    pointer.ref_mut(state).send_motion(time, x, y, dispatcher);
+                    crate::input::timestamps::send_pointer_timestamps(
+                        state, seat, pointer, time, dispatcher,
+                    );
+                    pointer
+                        .ref_mut(state)
+                        .send_motion(time.msec(), x, y, dispatcher);
                 }
             }
             SeatClientEvent::PointerWarp { time, x, y } => {
                 let (x, y) = Self::wire_point(scale, x, y);
-                for pointer in state.seat.pointer_resources(self.id) {
+                for pointer in state.seats[seat].pointer_resources(self.id) {
                     if !pointer.exists(state) {
                         continue;
                     }
-                    let pointer = pointer.ref_mut(state);
-                    if pointer.version() >= wl_pointer::WARP_SINCE {
-                        pointer.send_warp(x, y, dispatcher);
+                    if pointer.rref(state).version() >= wl_pointer::WARP_SINCE {
+                        // `warp` carries no time, so it gets no timestamp.
+                        pointer.rref(state).send_warp(x, y, dispatcher);
                     } else {
-                        pointer.send_motion(time, x, y, dispatcher);
+                        crate::input::timestamps::send_pointer_timestamps(
+                            state, seat, pointer, time, dispatcher,
+                        );
+                        pointer
+                            .rref(state)
+                            .send_motion(time.msec(), x, y, dispatcher);
                     }
                 }
             }
             SeatClientEvent::PointerButton { serial, time, button, state: button_state } => {
-                for pointer in state.seat.pointer_resources(self.id) {
+                for pointer in state.seats[seat].pointer_resources(self.id) {
                     if !pointer.exists(state) {
                         continue;
                     }
-                    state.seat.record_client_serial(self.id, serial);
+                    state.seats[seat].record_client_serial(self.id, serial);
+                    crate::input::timestamps::send_pointer_timestamps(
+                        state, seat, pointer, time, dispatcher,
+                    );
                     pointer.ref_mut(state).send_button(
                         serial,
-                        time,
+                        time.msec(),
                         button,
                         button_state,
                         dispatcher,
@@ -1796,7 +1843,7 @@ impl Client {
                 }
             }
             SeatClientEvent::PointerFrame => {
-                for pointer in state.seat.pointer_resources(self.id) {
+                for pointer in state.seats[seat].pointer_resources(self.id) {
                     if !pointer.exists(state) {
                         continue;
                     }
@@ -1813,7 +1860,7 @@ impl Client {
             } => {
                 let (dx, dy) = Self::wire_point(scale, dx, dy);
                 let (dx_unaccel, dy_unaccel) = Self::wire_point(scale, dx_unaccel, dy_unaccel);
-                for relative in state.seat.relative_pointers_for_client(self.id) {
+                for relative in state.seats[seat].relative_pointers_for_client(self.id) {
                     if !relative.exists(state) {
                         continue;
                     }
@@ -1824,9 +1871,9 @@ impl Client {
             }
             SeatClientEvent::PointerGestureBegin { kind, serial, time, surface, fingers } => {
                 if surface.exists(state) {
-                    let gestures = state.seat.pointer_gestures_for_client(self.id, kind);
+                    let gestures = state.seats[seat].pointer_gestures_for_client(self.id, kind);
                     if !gestures.is_empty() {
-                        state.seat.record_client_serial(self.id, serial);
+                        state.seats[seat].record_client_serial(self.id, serial);
                     }
                     for gesture in gestures {
                         gesture.send_begin(state, serial, time, surface, fingers, dispatcher);
@@ -1835,7 +1882,7 @@ impl Client {
             }
             SeatClientEvent::PointerGestureSwipeUpdate { time, dx, dy } => {
                 let (dx, dy) = Self::wire_point(scale, dx, dy);
-                for gesture in state.seat.pointer_gestures_for_client(
+                for gesture in state.seats[seat].pointer_gestures_for_client(
                     self.id,
                     crate::input::gesture::PointerGestureKind::Swipe,
                 ) {
@@ -1854,7 +1901,7 @@ impl Client {
                 rotation,
             } => {
                 let (dx, dy) = Self::wire_point(scale, dx, dy);
-                for gesture in state.seat.pointer_gestures_for_client(
+                for gesture in state.seats[seat].pointer_gestures_for_client(
                     self.id,
                     crate::input::gesture::PointerGestureKind::Pinch,
                 ) {
@@ -1866,9 +1913,9 @@ impl Client {
                 }
             }
             SeatClientEvent::PointerGestureEnd { kind, serial, time, cancelled } => {
-                let gestures = state.seat.pointer_gestures_for_client(self.id, kind);
+                let gestures = state.seats[seat].pointer_gestures_for_client(self.id, kind);
                 if !gestures.is_empty() {
-                    state.seat.record_client_serial(self.id, serial);
+                    state.seats[seat].record_client_serial(self.id, serial);
                 }
                 for gesture in gestures {
                     gesture.send_end(state, serial, time, cancelled, dispatcher);
@@ -1876,19 +1923,33 @@ impl Client {
             }
             SeatClientEvent::PointerScroll(frame) => {
                 let frame = Self::wire_scroll_frame(scale, frame);
-                for pointer in state.seat.pointer_resources(self.id) {
+                for pointer in state.seats[seat].pointer_resources(self.id) {
                     if !pointer.exists(state) {
                         continue;
                     }
-                    pointer.ref_mut(state).send_scroll(&frame, dispatcher);
+                    let version = pointer.rref(state).version();
+                    for event in crate::seat::pointer_scroll_protocol_events(version, &frame) {
+                        if matches!(
+                            event,
+                            crate::seat::PointerScrollWireEvent::Axis { .. }
+                                | crate::seat::PointerScrollWireEvent::Stop { .. }
+                        ) {
+                            crate::input::timestamps::send_pointer_timestamps(
+                                state, seat, pointer, frame.time, dispatcher,
+                            );
+                        }
+                        pointer
+                            .rref(state)
+                            .send_scroll_wire_event(event, dispatcher);
+                    }
                 }
             }
             SeatClientEvent::KeyboardEnter { serial, surface, keys } => {
-                for keyboard in state.seat.keyboard_resources(self.id) {
+                for keyboard in state.seats[seat].keyboard_resources(self.id) {
                     if !keyboard.exists(state) {
                         continue;
                     }
-                    state.seat.record_client_serial(self.id, serial);
+                    state.seats[seat].record_client_serial(self.id, serial);
                     keyboard
                         .ref_mut(state)
                         .send_enter(serial, surface, keys.clone(), dispatcher);
@@ -1896,11 +1957,11 @@ impl Client {
             }
             SeatClientEvent::KeyboardLeave { serial, surface } => {
                 if surface.exists(state) {
-                    for keyboard in state.seat.keyboard_resources(self.id) {
+                    for keyboard in state.seats[seat].keyboard_resources(self.id) {
                         if !keyboard.exists(state) {
                             continue;
                         }
-                        state.seat.record_client_serial(self.id, serial);
+                        state.seats[seat].record_client_serial(self.id, serial);
                         keyboard
                             .ref_mut(state)
                             .send_leave(serial, surface, dispatcher);
@@ -1908,14 +1969,21 @@ impl Client {
                 }
             }
             SeatClientEvent::KeyboardKey { serial, time, key, state: key_state } => {
-                for keyboard in state.seat.keyboard_resources(self.id) {
+                for keyboard in state.seats[seat].keyboard_resources(self.id) {
                     if !keyboard.exists(state) {
                         continue;
                     }
-                    state.seat.record_client_serial(self.id, serial);
-                    keyboard
-                        .ref_mut(state)
-                        .send_key(serial, time, key, key_state, dispatcher);
+                    state.seats[seat].record_client_serial(self.id, serial);
+                    crate::input::timestamps::send_keyboard_timestamps(
+                        state, seat, keyboard, time, dispatcher,
+                    );
+                    keyboard.ref_mut(state).send_key(
+                        serial,
+                        time.msec(),
+                        key,
+                        key_state,
+                        dispatcher,
+                    );
                 }
             }
             SeatClientEvent::KeyboardKeymap {
@@ -1929,11 +1997,11 @@ impl Client {
                 group,
             } => {
                 let held = !keys.0.is_empty() && surface.exists(state);
-                for keyboard in state.seat.keyboard_resources(self.id) {
+                for keyboard in state.seats[seat].keyboard_resources(self.id) {
                     if !keyboard.exists(state) {
                         continue;
                     }
-                    state.seat.record_client_serial(self.id, serial);
+                    state.seats[seat].record_client_serial(self.id, serial);
                     let keyboard = keyboard.ref_mut(state);
                     if held {
                         keyboard.send_leave(serial, surface, dispatcher);
@@ -1959,11 +2027,11 @@ impl Client {
                 mods_locked,
                 group,
             } => {
-                for keyboard in state.seat.keyboard_resources(self.id) {
+                for keyboard in state.seats[seat].keyboard_resources(self.id) {
                     if !keyboard.exists(state) {
                         continue;
                     }
-                    state.seat.record_client_serial(self.id, serial);
+                    state.seats[seat].record_client_serial(self.id, serial);
                     keyboard.ref_mut(state).send_modifiers(
                         serial,
                         mods_depressed,
@@ -2011,6 +2079,7 @@ impl Client {
         &mut self,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
+        seat: crate::seats::SeatId,
         device_id: crate::protocol_generated::WlDataDeviceId,
         source: Resolved<WlDataSourceId>,
         role: DataOfferRole,
@@ -2022,8 +2091,7 @@ impl Client {
             let device = self.ref_object(device_id, state);
             (
                 device.version(),
-                state
-                    .seat
+                state.seats[seat]
                     .active_drag()
                     .map(|drag| drag.negotiation.chosen_action)
                     .unwrap_or(0),
@@ -2071,16 +2139,19 @@ impl Client {
         &mut self,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
+        seat: crate::seats::SeatId,
     ) {
-        let has_keyboard_focus = state
-            .seat
+        if state.seats.get(seat).is_none() {
+            return;
+        }
+        let has_keyboard_focus = state.seats[seat]
             .keyboard_focus()
             .is_some_and(|focus| focus.client_id() == self.id);
         let selection_source = has_keyboard_focus
-            .then(|| state.seat.selection_source())
+            .then(|| state.seats[seat].selection_source())
             .flatten();
 
-        for data_device in state.seat.data_device_resources(self.id) {
+        for data_device in state.seats[seat].data_device_resources(self.id) {
             if !data_device.exists(state) {
                 continue;
             }
@@ -2139,9 +2210,13 @@ impl Client {
         &mut self,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
+        seat: crate::seats::SeatId,
     ) {
-        let selection = state.seat.selection_source();
-        for device in state.seat.data_control_devices(self.id) {
+        if state.seats.get(seat).is_none() {
+            return;
+        }
+        let selection = state.seats[seat].selection_source();
+        for device in state.seats[seat].data_control_devices(self.id) {
             if !device.exists(state) || device.rref(state).is_inert() {
                 continue;
             }
@@ -2162,9 +2237,13 @@ impl Client {
         &mut self,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
+        seat: crate::seats::SeatId,
     ) {
-        let selection = state.seat.primary_selection_source();
-        for device in state.seat.data_control_devices(self.id) {
+        if state.seats.get(seat).is_none() {
+            return;
+        }
+        let selection = state.seats[seat].primary_selection_source();
+        for device in state.seats[seat].data_control_devices(self.id) {
             if !device.exists(state) || device.rref(state).is_inert() {
                 continue;
             }
@@ -2190,9 +2269,13 @@ impl Client {
         &mut self,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
+        seat: crate::seats::SeatId,
     ) {
-        let selection = state.seat.selection_source();
-        for device in state.seat.ext_data_control_devices(self.id) {
+        if state.seats.get(seat).is_none() {
+            return;
+        }
+        let selection = state.seats[seat].selection_source();
+        for device in state.seats[seat].ext_data_control_devices(self.id) {
             if !device.exists(state) || device.rref(state).is_inert() {
                 continue;
             }
@@ -2213,9 +2296,13 @@ impl Client {
         &mut self,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
+        seat: crate::seats::SeatId,
     ) {
-        let selection = state.seat.primary_selection_source();
-        for device in state.seat.ext_data_control_devices(self.id) {
+        if state.seats.get(seat).is_none() {
+            return;
+        }
+        let selection = state.seats[seat].primary_selection_source();
+        for device in state.seats[seat].ext_data_control_devices(self.id) {
             if !device.exists(state) || device.rref(state).is_inert() {
                 continue;
             }
@@ -2232,16 +2319,23 @@ impl Client {
         }
     }
 
-    fn refresh_primary_selection(&mut self, state: &mut State, dispatcher: &mut ClientDispatcher) {
-        let has_keyboard_focus = state
-            .seat
+    fn refresh_primary_selection(
+        &mut self,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+        seat: crate::seats::SeatId,
+    ) {
+        if state.seats.get(seat).is_none() {
+            return;
+        }
+        let has_keyboard_focus = state.seats[seat]
             .keyboard_focus()
             .is_some_and(|focus| focus.client_id() == self.id);
         let selection = has_keyboard_focus
-            .then(|| state.seat.primary_selection_source())
+            .then(|| state.seats[seat].primary_selection_source())
             .flatten();
 
-        for device in state.seat.primary_selection_devices(self.id) {
+        for device in state.seats[seat].primary_selection_devices(self.id) {
             if !device.exists(state) {
                 continue;
             }
@@ -2262,14 +2356,17 @@ impl Client {
         &mut self,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
+        seat: crate::seats::SeatId,
         serial: u32,
         surface: Resolved<WlSurfaceId>,
         x: f32,
         y: f32,
         source: Option<Resolved<WlDataSourceId>>,
     ) {
-        let has_legacy_device = state
-            .seat
+        if state.seats.get(seat).is_none() {
+            return;
+        }
+        let has_legacy_device = state.seats[seat]
             .data_device_resources(self.id)
             .into_iter()
             .filter(|data_device| data_device.exists(state))
@@ -2277,8 +2374,7 @@ impl Client {
                 data_device.rref(state).version() < wl_data_offer::SOURCE_ACTIONS_SINCE
             });
         if has_legacy_device
-            && state
-                .seat
+            && state.seats[seat]
                 .active_drag()
                 .is_some_and(|drag| drag.negotiation.chosen_action == 0)
         {
@@ -2290,12 +2386,11 @@ impl Client {
                 })
                 .unwrap_or(0);
             if source_actions & DndAction::Copy as u32 != 0 {
-                let _ = state
-                    .seat
+                let _ = state.seats[seat]
                     .set_active_drag_chosen_action(self.id, DndAction::Copy as u32);
             }
         }
-        for data_device in state.seat.data_device_resources(self.id) {
+        for data_device in state.seats[seat].data_device_resources(self.id) {
             if !data_device.exists(state) {
                 continue;
             }
@@ -2313,13 +2408,14 @@ impl Client {
                 self.create_data_offer_for_device(
                     state,
                     dispatcher,
+                    seat,
                     data_device.wayland_id(),
                     source,
                     DataOfferRole::Drag,
                 )
             });
             if let Some(offer) = offer {
-                let _ = state.seat.register_active_drag_offer(
+                let _ = state.seats[seat].register_active_drag_offer(
                     self.id,
                     offer,
                     device_version >= wl_data_offer::ACTION_SINCE,
@@ -2336,8 +2432,12 @@ impl Client {
         &mut self,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
+        seat: crate::seats::SeatId,
     ) {
-        for data_device in state.seat.data_device_resources(self.id) {
+        if state.seats.get(seat).is_none() {
+            return;
+        }
+        for data_device in state.seats[seat].data_device_resources(self.id) {
             if !data_device.exists(state) {
                 continue;
             }
@@ -2356,11 +2456,15 @@ impl Client {
         &mut self,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
+        seat: crate::seats::SeatId,
         time: u32,
         x: f32,
         y: f32,
     ) {
-        for data_device in state.seat.data_device_resources(self.id) {
+        if state.seats.get(seat).is_none() {
+            return;
+        }
+        for data_device in state.seats[seat].data_device_resources(self.id) {
             if !data_device.exists(state) {
                 continue;
             }
@@ -2372,15 +2476,19 @@ impl Client {
         &mut self,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
+        seat: crate::seats::SeatId,
     ) {
-        for data_device in state.seat.data_device_resources(self.id) {
+        if state.seats.get(seat).is_none() {
+            return;
+        }
+        for data_device in state.seats[seat].data_device_resources(self.id) {
             if !data_device.exists(state) {
                 continue;
             }
             data_device.rref(state).send_drop(dispatcher);
         }
 
-        if let Some(drag) = state.seat.active_drag() {
+        if let Some(drag) = state.seats[seat].active_drag() {
             if drag
                 .target
                 .is_some_and(|target| target.client_id() == self.id)
@@ -2706,6 +2814,69 @@ impl Client {
         }
     }
 
+    /// The seat of these devices was removed: `finished`, offers inert.
+    fn finish_seat_data_control_devices(
+        &mut self,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+        seat: crate::seats::SeatId,
+    ) {
+        use crate::wayland_objects::{
+            ext_data_control_offer_v1::inert_ext_data_control_offer,
+            zwlr_data_control_offer_v1::inert_data_control_offer,
+        };
+        let devices: Vec<_> = self
+            .iter_resolved_of::<crate::protocol_generated::ZwlrDataControlDeviceV1Id>(state)
+            .collect();
+        for device in devices {
+            let finish = device
+                .try_ref(state)
+                .is_some_and(|device| device.seat() == seat && !device.is_inert());
+            if !finish {
+                continue;
+            }
+            let (offer, primary_offer) = {
+                let device = device.ref_mut(state);
+                device.finish(dispatcher);
+                (device.take_selection_offer(), device.take_primary_offer())
+            };
+            if let Some(seat_state) = state.seats.get_mut(seat) {
+                seat_state.unregister_data_control_device(device);
+            }
+            if let Some(offer) = offer {
+                inert_data_control_offer(offer, state);
+            }
+            if let Some(offer) = primary_offer {
+                inert_data_control_offer(offer, state);
+            }
+        }
+        let devices: Vec<_> = self
+            .iter_resolved_of::<crate::protocol_generated::ExtDataControlDeviceV1Id>(state)
+            .collect();
+        for device in devices {
+            let finish = device
+                .try_ref(state)
+                .is_some_and(|device| device.seat() == seat && !device.is_inert());
+            if !finish {
+                continue;
+            }
+            let (offer, primary_offer) = {
+                let device = device.ref_mut(state);
+                device.finish(dispatcher);
+                (device.take_selection_offer(), device.take_primary_offer())
+            };
+            if let Some(seat_state) = state.seats.get_mut(seat) {
+                seat_state.unregister_ext_data_control_device(device);
+            }
+            if let Some(offer) = offer {
+                inert_ext_data_control_offer(offer, state);
+            }
+            if let Some(offer) = primary_offer {
+                inert_ext_data_control_offer(offer, state);
+            }
+        }
+    }
+
     fn handle_registry_global_added(
         &self,
         state: &mut State,
@@ -2715,6 +2886,10 @@ impl Client {
         version: u32,
     ) {
         let global_name = crate::globals::GlobalName::from_raw(name);
+        if !state.globals.is_live(global_name) {
+            // Withdrawn before this broadcast reached the client: never announce it.
+            return;
+        }
         let class = self.global_class();
         if state.globals.is_hidden_from(global_name, class)
             || (class.sandboxed && !crate::security_context::sandbox_may_see(&interface))
@@ -2725,6 +2900,11 @@ impl Client {
             .iter_resolved_of::<WlRegistryId>(state)
             .collect::<Vec<_>>();
         for registry in registries {
+            // A registry hears of a global once: its initial listing or
+            // `announce_global_now` may already have sent it.
+            if state.globals.was_offered(global_name, registry) {
+                continue;
+            }
             registry
                 .rref(state)
                 .send_global(dispatcher, name, interface.clone(), version);
@@ -2732,6 +2912,30 @@ impl Client {
                 .globals
                 .note_offer(crate::globals::GlobalName::from_raw(name), registry);
         }
+    }
+
+    /// Announce global `name` to this client's registries now, instead of
+    /// waiting for the `ClientAction::RegistryGlobalAdded` broadcast (which
+    /// then skips these registries). Used when the next event names the
+    /// global, like `ext_transient_seat_v1.ready`.
+    pub(crate) fn announce_global_now(
+        &self,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+        name: crate::globals::GlobalName,
+    ) {
+        let Some((interface, version)) = state
+            .globals
+            .iter()
+            .find(|(global_name, _)| *global_name == name)
+            .map(|(_, global)| {
+                let (interface, version) = crate::globals::Global::interface(&**global);
+                (interface.to_string(), version)
+            })
+        else {
+            return;
+        };
+        self.handle_registry_global_added(state, dispatcher, name.as_u32(), interface, version);
     }
 
     fn handle_registry_global_removed(
@@ -2890,16 +3094,16 @@ impl Client {
         dispatcher: &mut ClientDispatcher,
     ) {
         let root_surface_ids = state.root_surfaces();
-        let active_cursor_surface = active_cursor_surface_refresh_params(state, self.id);
-        let active_dnd_icon_surface = active_dnd_icon_surface_refresh_params(state, self.id);
+        let active_cursor_surfaces = all_active_cursor_surfaces(state, self.id);
+        let active_dnd_icon_surfaces = all_active_dnd_icon_surfaces(state, self.id);
         log::debug!("refresh_surface_outputs client={:?} roots={:?}", self.id, root_surface_ids);
         for root_surface in root_surface_ids {
             self.refresh_root_surface_outputs(
                 state,
                 dispatcher,
                 root_surface,
-                active_cursor_surface,
-                active_dnd_icon_surface,
+                &active_cursor_surfaces,
+                &active_dnd_icon_surfaces,
             );
         }
     }
@@ -2909,8 +3113,8 @@ impl Client {
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         root_surface: Resolved<WlSurfaceId>,
-        active_cursor_surface: Option<(Resolved<WlSurfaceId>, i32, i32)>,
-        active_dnd_icon_surface: Option<(Resolved<WlSurfaceId>, i32, i32)>,
+        active_cursor_surfaces: &[(Resolved<WlSurfaceId>, i32, i32)],
+        active_dnd_icon_surfaces: &[(Resolved<WlSurfaceId>, i32, i32)],
     ) {
         let Some(surface) = root_surface.try_ref(state) else {
             return;
@@ -2928,19 +3132,11 @@ impl Client {
             return;
         }
         if surface.has_cursor_role() {
-            if let Some((active_surface, base_x, base_y)) = active_cursor_surface {
-                if active_surface == root_surface {
-                    refresh_surface_tree_outputs(
-                        self,
-                        state,
-                        dispatcher,
-                        root_surface,
-                        base_x,
-                        base_y,
-                    );
-                } else {
-                    clear_surface_tree_outputs(self, state, dispatcher, root_surface);
-                }
+            if let Some(&(_, base_x, base_y)) = active_cursor_surfaces
+                .iter()
+                .find(|(active_surface, _, _)| *active_surface == root_surface)
+            {
+                refresh_surface_tree_outputs(self, state, dispatcher, root_surface, base_x, base_y);
             } else {
                 clear_surface_tree_outputs(self, state, dispatcher, root_surface);
             }
@@ -2957,19 +3153,11 @@ impl Client {
             return;
         }
         if surface.has_dnd_icon_role() {
-            if let Some((active_surface, base_x, base_y)) = active_dnd_icon_surface {
-                if active_surface == root_surface {
-                    refresh_surface_tree_outputs(
-                        self,
-                        state,
-                        dispatcher,
-                        root_surface,
-                        base_x,
-                        base_y,
-                    );
-                } else {
-                    clear_surface_tree_outputs(self, state, dispatcher, root_surface);
-                }
+            if let Some(&(_, base_x, base_y)) = active_dnd_icon_surfaces
+                .iter()
+                .find(|(active_surface, _, _)| *active_surface == root_surface)
+            {
+                refresh_surface_tree_outputs(self, state, dispatcher, root_surface, base_x, base_y);
             } else {
                 clear_surface_tree_outputs(self, state, dispatcher, root_surface);
             }
@@ -2991,9 +3179,9 @@ impl Client {
         if root.client_id() != self.id || !root.exists(state) {
             return;
         }
-        let cursor = active_cursor_surface_refresh_params(state, self.id);
-        let dnd_icon = active_dnd_icon_surface_refresh_params(state, self.id);
-        self.refresh_root_surface_outputs(state, dispatcher, root, cursor, dnd_icon);
+        let cursors = all_active_cursor_surfaces(state, self.id);
+        let dnd_icons = all_active_dnd_icon_surfaces(state, self.id);
+        self.refresh_root_surface_outputs(state, dispatcher, root, &cursors, &dnd_icons);
     }
 
     fn reconfigure_mapped_toplevels(
@@ -3036,7 +3224,7 @@ impl Client {
             return;
         }
         let window = toplevel_ref.window();
-        let activated = state.focused_window() == Some(window);
+        let activated = state.window_focused_by_any_seat(window);
         let tiled_geometry = state.tiled_window_geometry(window);
         let resizing = tiled_resize_surfaces.contains(&root_surface);
         let surface_configure_bounds = state.configure_bounds_for_surface(wl_surface, None);
@@ -3136,23 +3324,25 @@ impl Client {
         let Some(root) = state.root_surface_for_surface(wl_surface) else {
             return;
         };
-        if let Some(crate::input::types::ActiveGrab::Resize {
-            window: grab_window,
-            last_size,
-            ..
-        }) = state.seat.pointer_interactive_grab
-        {
-            if grab_window == window {
-                dispatcher.dispatch_to(
-                    self.id,
-                    ClientAction::InteractiveResizeConfigure {
-                        xdg_toplevel,
-                        width: last_size.0,
-                        height: last_size.1,
-                        resizing: true,
-                    },
-                );
-                return;
+        for seat in state.seats.ids() {
+            if let Some(crate::input::types::ActiveGrab::Resize {
+                window: grab_window,
+                last_size,
+                ..
+            }) = state.seats[seat].pointer_interactive_grab
+            {
+                if grab_window == window {
+                    dispatcher.dispatch_to(
+                        self.id,
+                        ClientAction::InteractiveResizeConfigure {
+                            xdg_toplevel,
+                            width: last_size.0,
+                            height: last_size.1,
+                            resizing: true,
+                        },
+                    );
+                    return;
+                }
             }
         }
         if state.tiled_window_geometry(window).is_some() {
@@ -3587,10 +3777,12 @@ pub(crate) fn root_surface_outputs_at(
 
 pub(crate) fn active_cursor_surface_refresh_params(
     state: &State,
+    seat: crate::seats::SeatId,
     client_id: ClientId,
 ) -> Option<(Resolved<WlSurfaceId>, i32, i32)> {
-    let (pointer_x, pointer_y) = state.seat.pointer_position();
-    let crate::cursor::CursorSourceRef::Surface { cursor } = state.seat.visible_cursor_source()?
+    let (pointer_x, pointer_y) = state.seats[seat].pointer_position();
+    let crate::cursor::CursorSourceRef::Surface { cursor } =
+        state.seats[seat].visible_cursor_source()?
     else {
         return None;
     };
@@ -3606,17 +3798,42 @@ pub(crate) fn active_cursor_surface_refresh_params(
 
 pub(crate) fn active_dnd_icon_surface_refresh_params(
     state: &State,
+    seat: crate::seats::SeatId,
     client_id: ClientId,
 ) -> Option<(Resolved<WlSurfaceId>, i32, i32)> {
-    let drag = state.seat.active_drag()?;
+    let drag = state.seats[seat].active_drag()?;
     if drag.source.initiator_client_id() != client_id {
         return None;
     }
     let icon_surface = drag.icon_surface?;
     let surface = icon_surface.try_ref(state)?;
-    let (pointer_x, pointer_y) = state.seat.pointer_position();
+    let (pointer_x, pointer_y) = state.seats[seat].pointer_position();
     let (root_x, root_y) = surface.root_position();
     Some((icon_surface, pointer_x.round() as i32 - root_x, pointer_y.round() as i32 - root_y))
+}
+
+/// Cursor surfaces of `client_id` shown by any live seat.
+pub(crate) fn all_active_cursor_surfaces(
+    state: &State,
+    client_id: ClientId,
+) -> Vec<(Resolved<WlSurfaceId>, i32, i32)> {
+    state
+        .seats
+        .iter()
+        .filter_map(|(seat, _)| active_cursor_surface_refresh_params(state, seat, client_id))
+        .collect()
+}
+
+/// Drag icons of `client_id` shown by any live seat.
+pub(crate) fn all_active_dnd_icon_surfaces(
+    state: &State,
+    client_id: ClientId,
+) -> Vec<(Resolved<WlSurfaceId>, i32, i32)> {
+    state
+        .seats
+        .iter()
+        .filter_map(|(seat, _)| active_dnd_icon_surface_refresh_params(state, seat, client_id))
+        .collect()
 }
 
 /// A specialized `Dispatcher`
@@ -3777,8 +3994,8 @@ impl Model for Client {
             FdsReceived { fds } => {
                 self.pending_fds.extend(fds);
             }
-            SeatEvent { event } => {
-                self.handle_seat_event(state, &mut dispatcher, event);
+            SeatEvent { seat, event } => {
+                self.handle_seat_event(state, &mut dispatcher, seat, event);
             }
             TextInputEvent { text_input, event } => {
                 crate::input::ime::deliver_text_input_event(
@@ -3795,6 +4012,15 @@ impl Model for Client {
                     input_method,
                     events,
                 );
+            }
+            InputMethodUnavailable { input_method } => {
+                if let Some(object) = input_method.try_ref_mut(state) {
+                    object.make_inert();
+                    object.send_unavailable(&mut dispatcher);
+                }
+            }
+            FinishSeatDataControlDevices { seat } => {
+                self.finish_seat_data_control_devices(state, &mut dispatcher, seat);
             }
             KeyboardGrabEvent { grab, event } => {
                 crate::wayland_objects::zwp_input_method_keyboard_grab_v2::deliver_keyboard_grab_event(
@@ -3817,20 +4043,20 @@ impl Model for Client {
                     toplevel.send_close(&mut dispatcher);
                 }
             }
-            RefreshDataDeviceSelection => {
-                self.refresh_data_device_selection(state, &mut dispatcher);
+            RefreshDataDeviceSelection { seat } => {
+                self.refresh_data_device_selection(state, &mut dispatcher, seat);
             }
-            RefreshDataControlSelection => {
-                self.refresh_data_control_selection(state, &mut dispatcher);
+            RefreshDataControlSelection { seat } => {
+                self.refresh_data_control_selection(state, &mut dispatcher, seat);
             }
-            RefreshDataControlPrimarySelection => {
-                self.refresh_data_control_primary_selection(state, &mut dispatcher);
+            RefreshDataControlPrimarySelection { seat } => {
+                self.refresh_data_control_primary_selection(state, &mut dispatcher, seat);
             }
-            RefreshExtDataControlSelection => {
-                self.refresh_ext_data_control_selection(state, &mut dispatcher);
+            RefreshExtDataControlSelection { seat } => {
+                self.refresh_ext_data_control_selection(state, &mut dispatcher, seat);
             }
-            RefreshExtDataControlPrimarySelection => {
-                self.refresh_ext_data_control_primary_selection(state, &mut dispatcher);
+            RefreshExtDataControlPrimarySelection { seat } => {
+                self.refresh_ext_data_control_primary_selection(state, &mut dispatcher, seat);
             }
             DataControlSourceEvent { source, event } => {
                 self.handle_data_control_source_event(state, &mut dispatcher, source, event);
@@ -3838,16 +4064,17 @@ impl Model for Client {
             ExtDataControlSourceEvent { source, event } => {
                 self.handle_ext_data_control_source_event(state, &mut dispatcher, source, event);
             }
-            RefreshPrimarySelection => {
-                self.refresh_primary_selection(state, &mut dispatcher);
+            RefreshPrimarySelection { seat } => {
+                self.refresh_primary_selection(state, &mut dispatcher, seat);
             }
             PrimarySelectionSourceEvent { source, event } => {
                 self.handle_primary_selection_source_event(state, &mut dispatcher, source, event);
             }
-            DataDeviceDragEnter { serial, surface, x, y, source } => {
+            DataDeviceDragEnter { seat, serial, surface, x, y, source } => {
                 self.handle_data_device_drag_enter(
                     state,
                     &mut dispatcher,
+                    seat,
                     serial,
                     surface,
                     x,
@@ -3855,14 +4082,14 @@ impl Model for Client {
                     source,
                 );
             }
-            DataDeviceDragLeave => {
-                self.handle_data_device_drag_leave(state, &mut dispatcher);
+            DataDeviceDragLeave { seat } => {
+                self.handle_data_device_drag_leave(state, &mut dispatcher, seat);
             }
-            DataDeviceDragMotion { time, x, y } => {
-                self.handle_data_device_drag_motion(state, &mut dispatcher, time, x, y);
+            DataDeviceDragMotion { seat, time, x, y } => {
+                self.handle_data_device_drag_motion(state, &mut dispatcher, seat, time, x, y);
             }
-            DataDeviceDragDrop => {
-                self.handle_data_device_drag_drop(state, &mut dispatcher);
+            DataDeviceDragDrop { seat } => {
+                self.handle_data_device_drag_drop(state, &mut dispatcher, seat);
             }
             DataSourceEvent { source, event } => {
                 self.handle_data_source_event(state, &mut dispatcher, source, event);
@@ -3966,7 +4193,7 @@ impl Model for Client {
                 };
                 let width = u32::try_from(width).unwrap_or(0);
                 let height = u32::try_from(height).unwrap_or(0);
-                let serial = state.seat.next_serial();
+                let serial = state.seats.next_serial();
                 let Some(surface) = surface_id.try_ref_mut(state) else {
                     return Ok(());
                 };
@@ -4225,40 +4452,46 @@ impl Model for Client {
                     self.objects.remove(&wid);
                     let _ = state.remove_object(object_id);
                 }
-                let seat_removal = state.seat.remove_client(self.id);
-                if seat_removal.selection_cleared {
+                let removals: Vec<(crate::seats::SeatId, crate::seat::SeatClientRemovalResult)> =
                     state
-                        .seat
-                        .publish_clipboard_selection(&mut dispatcher, Some(self.id));
-                }
-                if seat_removal.primary_selection_cleared {
-                    state
-                        .seat
-                        .publish_primary_selection(&mut dispatcher, Some(self.id));
-                }
-                if seat_removal.interactive_grab_cleared {
-                    crate::seat::recover_pointer_after_interactive_grab_loss(
-                        state,
-                        &mut dispatcher,
-                        0,
-                    );
-                }
-                if state
-                    .seat
-                    .active_drag()
-                    .is_some_and(|drag| drag.phase == crate::state::DragPhase::Cancelled)
-                {
-                    crate::seat::cancel_active_drag(state, &mut dispatcher, None);
-                }
-                if seat_removal.keyboard_focus_cleared {
-                    crate::seat::focus_after_client_disconnect(state, &mut dispatcher);
+                        .seats
+                        .ids()
+                        .into_iter()
+                        .map(|seat| (seat, state.seats[seat].remove_client(self.id)))
+                        .collect();
+                let mut cursor_changed = false;
+                let mut interactive_grab_cleared = false;
+                for (seat, seat_removal) in removals {
+                    cursor_changed |= seat_removal.cursor_changed;
+                    interactive_grab_cleared |= seat_removal.interactive_grab_cleared;
+                    if seat_removal.selection_cleared {
+                        state.seats[seat]
+                            .publish_clipboard_selection(&mut dispatcher, Some(self.id));
+                    }
+                    if seat_removal.primary_selection_cleared {
+                        state.seats[seat].publish_primary_selection(&mut dispatcher, Some(self.id));
+                    }
+                    if seat_removal.interactive_grab_cleared {
+                        crate::seat::recover_pointer_after_interactive_grab_loss(
+                            state,
+                            &mut dispatcher,
+                            seat,
+                            0,
+                        );
+                    }
+                    if state.seats[seat]
+                        .active_drag()
+                        .is_some_and(|drag| drag.phase == crate::state::DragPhase::Cancelled)
+                    {
+                        crate::seat::cancel_active_drag(state, &mut dispatcher, seat, None);
+                    }
+                    if seat_removal.keyboard_focus_cleared {
+                        crate::seat::focus_after_client_disconnect(state, &mut dispatcher, seat);
+                    }
                 }
                 crate::idle_inhibit::refresh(state, &mut dispatcher, std::time::Instant::now());
                 self.pending_fds.clear();
-                if seat_removal.cursor_changed
-                    || seat_removal.interactive_grab_cleared
-                    || had_client_objects
-                {
+                if cursor_changed || interactive_grab_cleared || had_client_objects {
                     request_active_output(state, &mut dispatcher);
                 }
                 if had_client_objects {
@@ -6395,7 +6628,9 @@ mod pointer_wire_scale_tests {
         io_uring::model::IoUringAction,
         protocol_generated::{WlPointerId, WlSurfaceId, ZwpRelativePointerV1Id},
         runner::{Dispatcher, Model},
-        seat::{PointerAxisChange, PointerScrollFrame, PointerScrollSource, SeatClientEvent},
+        seat::{
+            InputTime, PointerAxisChange, PointerScrollFrame, PointerScrollSource, SeatClientEvent,
+        },
         state::ObjectId,
         test_support::test_client_and_dispatcher,
         wayland_objects::{wl_pointer::WlPointer, zwp_relative_pointer_v1::ZwpRelativePointerV1},
@@ -6431,21 +6666,25 @@ mod pointer_wire_scale_tests {
             client.insert_object(&mut state, WlPointer::new(WlPointerId::from(7), 7));
         let (value120, _) =
             client.insert_object(&mut state, WlPointer::new(WlPointerId::from(8), 8));
-        state.seat.register_pointer(warp);
-        state.seat.register_pointer(discrete);
-        state.seat.register_pointer(value120);
+        state.seats.seat0.register_pointer(warp);
+        state.seats.seat0.register_pointer(discrete);
+        state.seats.seat0.register_pointer(value120);
         let (relative, _) = client.insert_object(
             &mut state,
             ZwpRelativePointerV1::new(ZwpRelativePointerV1Id::from(12), warp),
         );
-        state.seat.register_relative_pointer(warp, relative);
+        state.seats.seat0.register_relative_pointer(warp, relative);
         let surface =
             Resolved::new(client.client_id(), WlSurfaceId::from(8), ObjectId::from(1usize));
 
         let send =
             |client: &mut Client, state: &mut crate::State, dispatcher: &mut Dispatcher, event| {
                 client
-                    .process(state, ClientAction::SeatEvent { event }, dispatcher)
+                    .process(
+                        state,
+                        ClientAction::SeatEvent { seat: crate::seats::SeatId::SEAT0, event },
+                        dispatcher,
+                    )
                     .unwrap();
             };
         send(
@@ -6458,20 +6697,20 @@ mod pointer_wire_scale_tests {
             &mut client,
             &mut state,
             &mut dispatcher,
-            SeatClientEvent::PointerMotion { time: 9, x: 10.5, y: 20.0 },
+            SeatClientEvent::PointerMotion { time: InputTime::from_msec(9), x: 10.5, y: 20.0 },
         );
         send(
             &mut client,
             &mut state,
             &mut dispatcher,
-            SeatClientEvent::PointerWarp { time: 9, x: 10.5, y: 20.0 },
+            SeatClientEvent::PointerWarp { time: InputTime::from_msec(9), x: 10.5, y: 20.0 },
         );
         send(
             &mut client,
             &mut state,
             &mut dispatcher,
             SeatClientEvent::PointerScroll(PointerScrollFrame {
-                time: 40,
+                time: InputTime::from_msec(40),
                 source: PointerScrollSource::Wheel,
                 vertical: Some(PointerAxisChange::Scroll {
                     value: 1.5,
@@ -6611,7 +6850,7 @@ mod drag_offer_lifetime_tests {
         let data_device_id = WlDataDeviceId::from(2);
         let (data_device, _) = client
             .insert_object(&mut state, WlDataDevice::new(data_device_id, WlSeatId::from(2), 3));
-        state.seat.register_data_device(data_device);
+        state.seats.seat0.register_data_device(data_device);
         let (offer, _) = client.insert_object(
             &mut state,
             WlDataOffer::new(
@@ -6622,7 +6861,7 @@ mod drag_offer_lifetime_tests {
             ),
         );
         data_device.ref_mut(&mut state).set_drag_offer(Some(offer));
-        state.seat.set_active_drag(DragState {
+        state.seats.seat0.set_active_drag(DragState {
             source: DragSource::DataSource {
                 source: Resolved::new(source_client_id, source_id, ObjectId::from(0usize)),
             },
@@ -6654,9 +6893,11 @@ mod drag_offer_lifetime_tests {
 
     fn leave(fixture: &mut DragFixture, dispatcher: &mut Dispatcher) {
         let mut client_dispatcher = fixture.client.test_dispatcher(dispatcher);
-        fixture
-            .client
-            .handle_data_device_drag_leave(&mut fixture.state, &mut client_dispatcher);
+        fixture.client.handle_data_device_drag_leave(
+            &mut fixture.state,
+            &mut client_dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
     }
 
     #[test]
@@ -6753,7 +6994,7 @@ mod drag_offer_lifetime_tests {
                 )
                 .unwrap();
         }
-        assert!(fixture.state.seat.active_drag().is_none());
+        assert!(fixture.state.seats.seat0.active_drag().is_none());
         assert!(!client_closed(&dispatcher, client_id));
 
         leave(&mut fixture, &mut dispatcher);
@@ -6804,6 +7045,7 @@ mod drag_offer_lifetime_tests {
             fixture.client.handle_data_device_drag_enter(
                 &mut fixture.state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 1,
                 test_resolved_wl_surface(client_id, 31, ObjectId::from(0usize)),
                 1.0,
@@ -6862,5 +7104,37 @@ mod drag_offer_lifetime_tests {
         let id = WaylandId::from(0xff00_0000);
         assert!(super::is_server_side_removal_of_server_id(id, None));
         assert!(super::is_server_side_removal_of_server_id(id, Some(WaylandId::from(1))));
+    }
+}
+
+#[cfg(test)]
+mod seat_event_tests {
+    use crate::{
+        clients::ClientAction,
+        io_uring::model::IoUringAction,
+        runner::Model,
+        seat::SeatClientEvent,
+        seats::SeatId,
+        test_support::{state_for_tests, test_client_and_dispatcher},
+    };
+
+    #[test]
+    fn a_seat_event_for_an_unknown_seat_is_dropped() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
+        client
+            .process(
+                &mut state,
+                ClientAction::SeatEvent {
+                    seat: SeatId::from_raw(7),
+                    event: SeatClientEvent::PointerFrame,
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(!dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(
+            action,
+            IoUringAction::Sendmsg { .. }
+        )));
     }
 }

@@ -5,6 +5,7 @@
 use crate::{
     capture,
     state::{ManagedWindowMode, OutputId, State, WorkspaceGroupId, WorkspaceId},
+    window::WindowId,
 };
 
 use super::proto;
@@ -39,7 +40,56 @@ pub(crate) fn topic(snapshot: &IpcSnapshot, topic: proto::Topic) -> Option<proto
 
 /// `None` when nothing has keyboard focus, or the focused window has no open toplevel record.
 fn focused_window(state: &State) -> Option<proto::Window> {
-    let window = state.focused_window()?;
+    window_info(state, state.focused_window()?)
+}
+
+/// `focused_window` request with a seat name. `Err` for an unknown seat.
+pub(crate) fn focused_window_on(
+    state: &State,
+    seat: &str,
+) -> Result<Option<proto::Window>, String> {
+    let seat = state
+        .seats
+        .by_name(seat)
+        .ok_or_else(|| format!("unknown seat `{seat}`"))?;
+    Ok(state
+        .focused_window_for_seat(seat)
+        .and_then(|window| window_info(state, window)))
+}
+
+pub(crate) fn seats(state: &State) -> Vec<proto::Seat> {
+    state
+        .seats
+        .ids()
+        .into_iter()
+        .map(|seat| proto::Seat {
+            name: state.seats[seat].name().to_string(),
+            origin: match state.seats[seat].origin() {
+                crate::seats::SeatOrigin::Default => proto::SeatOrigin::Default,
+                crate::seats::SeatOrigin::Config => proto::SeatOrigin::Config,
+                crate::seats::SeatOrigin::Ipc => proto::SeatOrigin::Ipc,
+                crate::seats::SeatOrigin::Transient => proto::SeatOrigin::Transient,
+            },
+            focused_window: state
+                .focused_window_for_seat(seat)
+                .map(|window| window.as_u64()),
+            devices: state
+                .inputs
+                .iter()
+                .filter(|(_, input)| input.seat() == seat)
+                .map(|(_, input)| proto::InputDevice {
+                    name: input.info().name.clone(),
+                    sysname: input.info().sysname.clone(),
+                    id_path: input.info().id_path.clone(),
+                    pointer: input.has_pointer(),
+                    keyboard: input.has_keyboard(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+fn window_info(state: &State, window: WindowId) -> Option<proto::Window> {
     let info = capture::toplevel_info(state, window)?;
     let managed = state.managed_window_state(window);
     let workspace_id = managed.map(|managed| managed.workspace_id);
@@ -555,7 +605,7 @@ mod tests {
             (window, root)
         };
         capture::map_window(&mut state, &mut dispatcher, window);
-        state.seat.keyboard_focus = Some(SurfaceFocus::new(root));
+        state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(root));
         assert_eq!(state.focused_window(), Some(window));
         Fixture { state, dispatcher, window, _client: client }
     }
@@ -673,5 +723,39 @@ mod tests {
             listed.sizes,
             vec![proto::IconSize { size: 1, scale: 1 }, proto::IconSize { size: 4, scale: 1 }]
         );
+    }
+
+    #[test]
+    fn seats_lists_devices_on_their_seat() {
+        let mut state = state_for_tests();
+        let seat1 = state.seats.insert_test_seat("seat1");
+        state.inputs.insert(crate::libinput::Input::test_new(
+            crate::config::InputDeviceInfo {
+                name: "Mouse".into(),
+                sysname: "event3".into(),
+                id_path: None,
+            },
+            true,
+            false,
+            seat1,
+        ));
+        let listed = seats(&state);
+        let seat = listed
+            .iter()
+            .find(|seat| seat.name == "seat1")
+            .expect("seat1 is listed");
+        assert_eq!(
+            seat.devices,
+            vec![proto::InputDevice {
+                name: "Mouse".into(),
+                sysname: "event3".into(),
+                id_path: None,
+                pointer: true,
+                keyboard: false,
+            }]
+        );
+        assert!(listed
+            .iter()
+            .any(|seat| seat.name == "seat0" && seat.devices.is_empty()));
     }
 }

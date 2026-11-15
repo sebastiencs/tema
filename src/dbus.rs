@@ -724,7 +724,9 @@ impl Dbus {
                     .map(|(output_id, _)| output_id)
                     .collect::<Vec<_>>();
                 crate::drm::request_outputs(state, outputs, dispatcher);
-                crate::seat::refresh_scene_focus(state, dispatcher);
+                for seat in state.seats.ids() {
+                    crate::seat::refresh_scene_focus(state, dispatcher, seat);
+                }
             }
             dispatcher.dispatch(UdevAction::SessionActive);
             dispatcher.dispatch(crate::libinput::LibinputAction::SessionActive);
@@ -1994,7 +1996,7 @@ mod session_release_tests {
         ));
         let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
         let mut dispatcher = crate::runner::Dispatcher::default();
-        state.keyboard.update_key(30, true);
+        state.seats.seat0.keyboard.update_key(30, true);
 
         deliver_pause(&mut session, "pause", &mut dispatcher);
         assert_eq!(pause_routes(&dispatcher), 1);
@@ -2008,7 +2010,7 @@ mod session_release_tests {
         input
             .process(&mut state, LibinputAction::Quiesce { devnum: devnum as u64 }, &mut dispatcher)
             .expect("quiesce input");
-        assert!(state.keyboard.pressed_keys().0.is_empty());
+        assert!(state.seats.seat0.keyboard.pressed_keys().0.is_empty());
         assert!(udev.test_has_retained_input(devnum));
         session
             .process(&mut state, super::DbusAction::DevicePauseQuiesced { devnum }, &mut dispatcher)

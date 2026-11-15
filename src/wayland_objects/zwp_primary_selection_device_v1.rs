@@ -11,6 +11,7 @@ use crate::{
         zwp_primary_selection_device_v1, WaylandId, ZwpPrimarySelectionDeviceV1Id,
         ZwpPrimarySelectionOfferV1Id, ZwpPrimarySelectionSourceV1Id,
     },
+    seats::SeatId,
     state::{GrabbedObject, PrimarySelectionSourceState, State},
     wayland_objects::{
         wl_display::WlDisplay, zwp_primary_selection_offer_v1::inert_primary_selection_offer,
@@ -23,6 +24,8 @@ pub struct ZwpPrimarySelectionDeviceV1 {
     seat_id: crate::protocol_generated::WlSeatId,
     version: u32,
     selection_offer: Option<Resolved<ZwpPrimarySelectionOfferV1Id>>,
+    /// Seat of the `wl_seat` this device was created for.
+    seat: SeatId,
 }
 
 impl ZwpPrimarySelectionDeviceV1 {
@@ -31,7 +34,22 @@ impl ZwpPrimarySelectionDeviceV1 {
         seat_id: crate::protocol_generated::WlSeatId,
         version: u32,
     ) -> Self {
-        Self { id, seat_id, version, selection_offer: None }
+        Self {
+            id,
+            seat_id,
+            version,
+            selection_offer: None,
+            seat: SeatId::SEAT0,
+        }
+    }
+
+    pub(crate) fn on_seat(mut self, seat: SeatId) -> Self {
+        self.seat = seat;
+        self
+    }
+
+    pub(crate) fn seat(&self) -> SeatId {
+        self.seat
     }
 
     pub fn version(&self) -> u32 {
@@ -101,10 +119,13 @@ impl Object for ZwpPrimarySelectionDeviceV1 {
             }
             Destroy => {
                 let device_id = self.id;
+                let seat = self.seat;
                 let offer = self.selection_offer.take();
                 drop(self);
                 if let Some(device) = client.resolve(device_id, state) {
-                    state.seat.unregister_primary_selection_device(device);
+                    if let Some(seat_state) = state.seats.get_mut(seat) {
+                        seat_state.unregister_primary_selection_device(device);
+                    }
                 }
                 if let Some(offer) = offer {
                     inert_primary_selection_offer(offer, state);
@@ -122,23 +143,27 @@ impl Object for ZwpPrimarySelectionDeviceV1 {
         _dispatcher: &mut ClientDispatcher,
     ) {
         if let Some(device) = client.resolve(self.id, state) {
-            state.seat.unregister_primary_selection_device(device);
+            if let Some(seat_state) = state.seats.get_mut(self.seat) {
+                seat_state.unregister_primary_selection_device(device);
+            }
         }
     }
 }
 
 fn set_selection(
-    _device: &mut GrabbedObject<ZwpPrimarySelectionDeviceV1>,
+    device: &mut GrabbedObject<ZwpPrimarySelectionDeviceV1>,
     client: &mut Client,
     state: &mut State,
     dispatcher: &mut ClientDispatcher,
     source: ZwpPrimarySelectionSourceV1Id,
     serial: u32,
 ) -> RequestResult {
-    if !state.seat.validate_primary_selection_serial(serial)
-        || !state
-            .seat
-            .validate_client_serial(client.client_id(), serial)
+    let seat = device.seat();
+    if !state.seats.contains(seat) {
+        return Ok(());
+    }
+    if !state.seats[seat].validate_primary_selection_serial(serial)
+        || !state.seats[seat].validate_client_serial(client.client_id(), serial)
     {
         return Ok(());
     }
@@ -150,18 +175,18 @@ fn set_selection(
             Some(PrimarySelectionSourceState::Zwp(source))
         }
     };
-    if let (Some(next), Some(current)) = (next, state.seat.primary_selection_source()) {
+    if let (Some(next), Some(current)) = (next, state.seats[seat].primary_selection_source()) {
         if next.object_id() == current.object_id() {
-            state.seat.set_primary_selection_serial(serial);
+            state.seats[seat].set_primary_selection_serial(serial);
             return Ok(());
         }
     }
 
-    let previous = state.seat.replace_primary_selection_source(next, serial);
+    let previous = state.seats[seat].replace_primary_selection_source(next, serial);
     if let Some(previous) = previous {
         previous.cancelled(dispatcher);
     }
-    state.seat.publish_primary_selection(dispatcher, None);
+    state.seats[seat].publish_primary_selection(dispatcher, None);
     Ok(())
 }
 
@@ -211,6 +236,7 @@ mod tests {
         set_keyboard_focus_from_surface(
             state,
             &mut client_dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(SurfaceFocus::new(Resolved::new(
                 client.client_id(),
                 surface,
@@ -235,11 +261,14 @@ mod tests {
                 1,
             ),
         );
-        state.seat.register_primary_selection_device(Resolved::new(
-            client.client_id(),
-            ZwpPrimarySelectionDeviceV1Id::from(30),
-            client.object_id(ZwpPrimarySelectionDeviceV1Id::from(30)),
-        ));
+        state
+            .seats
+            .seat0
+            .register_primary_selection_device(Resolved::new(
+                client.client_id(),
+                ZwpPrimarySelectionDeviceV1Id::from(30),
+                client.object_id(ZwpPrimarySelectionDeviceV1Id::from(30)),
+            ));
     }
 
     #[test]
@@ -251,7 +280,10 @@ mod tests {
         insert_device(&mut setter, &mut state);
         insert_device(&mut focused, &mut state);
         focus(&mut focused, &mut state, WlSurfaceId::from(40));
-        state.seat.record_client_serial(setter.client_id(), 10);
+        state
+            .seats
+            .seat0
+            .record_client_serial(setter.client_id(), 10);
         let mut dispatcher = Dispatcher::default();
         {
             let mut client_dispatcher = setter.test_dispatcher(&mut dispatcher);
@@ -276,14 +308,24 @@ mod tests {
         }
         assert!(dispatcher.test_has_queued_action_for(
             focused.client_id(),
-            |action: &ClientAction| matches!(action, ClientAction::RefreshPrimarySelection)
+            |action: &ClientAction| matches!(
+                action,
+                ClientAction::RefreshPrimarySelection { seat: crate::seats::SeatId::SEAT0 }
+            )
         ));
         assert!(!dispatcher.test_has_queued_action_for(
             setter.client_id(),
-            |action: &ClientAction| matches!(action, ClientAction::RefreshPrimarySelection)
+            |action: &ClientAction| matches!(
+                action,
+                ClientAction::RefreshPrimarySelection { seat: crate::seats::SeatId::SEAT0 }
+            )
         ));
         focused
-            .process(&mut state, ClientAction::RefreshPrimarySelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshPrimarySelection { seat: crate::seats::SeatId::SEAT0 },
+                &mut dispatcher,
+            )
             .unwrap();
         let device_id = u32::from(ZwpPrimarySelectionDeviceV1Id::from(30));
         assert!(capture::test_sent(&dispatcher, device_id, 0));
@@ -316,7 +358,7 @@ mod tests {
                 &mut client_dispatcher,
             )
             .unwrap();
-        assert!(state.seat.primary_selection_source().is_none());
+        assert!(state.seats.seat0.primary_selection_source().is_none());
     }
 
     #[test]
@@ -325,8 +367,14 @@ mod tests {
         let mut client = Client::new_for_tests(ClientId::from_raw(1));
         insert_source(&mut client, &mut state);
         insert_device(&mut client, &mut state);
-        state.seat.record_client_serial(client.client_id(), 10);
-        state.seat.record_client_serial(client.client_id(), 11);
+        state
+            .seats
+            .seat0
+            .record_client_serial(client.client_id(), 10);
+        state
+            .seats
+            .seat0
+            .record_client_serial(client.client_id(), 11);
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client
@@ -347,7 +395,7 @@ mod tests {
                 &mut client_dispatcher,
             )
             .unwrap();
-        assert_eq!(state.seat.primary_selection_serial(), 11);
+        assert_eq!(state.seats.seat0.primary_selection_serial(), 11);
         assert!(!dispatcher.test_has_queued_action_for(
             client.client_id(),
             |action: &ClientAction| matches!(
@@ -370,8 +418,14 @@ mod tests {
             ZwpPrimarySelectionSourceV1::new(ZwpPrimarySelectionSourceV1Id::from(61), 1),
         );
         insert_device(&mut client, &mut state);
-        state.seat.record_client_serial(client.client_id(), 10);
-        state.seat.record_client_serial(client.client_id(), 11);
+        state
+            .seats
+            .seat0
+            .record_client_serial(client.client_id(), 10);
+        state
+            .seats
+            .seat0
+            .record_client_serial(client.client_id(), 11);
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client
@@ -410,7 +464,10 @@ mod tests {
         let mut client = Client::new_for_tests(ClientId::from_raw(1));
         insert_source(&mut client, &mut state);
         insert_device(&mut client, &mut state);
-        state.seat.record_client_serial(client.client_id(), 10);
+        state
+            .seats
+            .seat0
+            .record_client_serial(client.client_id(), 10);
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         let source = ZwpPrimarySelectionSourceV1Id::from(60);
@@ -464,7 +521,11 @@ mod tests {
             .unwrap();
         drop(client_dispatcher);
         client
-            .process(&mut state, ClientAction::RefreshPrimarySelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshPrimarySelection { seat: crate::seats::SeatId::SEAT0 },
+                &mut dispatcher,
+            )
             .unwrap();
         let device_id = u32::from(ZwpPrimarySelectionDeviceV1Id::from(30));
         assert!(capture::test_sent(&dispatcher, device_id, 1));
@@ -481,7 +542,10 @@ mod tests {
         insert_device(&mut setter, &mut state);
         insert_device(&mut focused, &mut state);
         focus(&mut focused, &mut state, WlSurfaceId::from(40));
-        state.seat.record_client_serial(setter.client_id(), 10);
+        state
+            .seats
+            .seat0
+            .record_client_serial(setter.client_id(), 10);
         let mut dispatcher = Dispatcher::default();
         {
             let mut client_dispatcher = setter.test_dispatcher(&mut dispatcher);
@@ -505,11 +569,19 @@ mod tests {
                 .unwrap();
         }
         focused
-            .process(&mut state, ClientAction::RefreshPrimarySelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshPrimarySelection { seat: crate::seats::SeatId::SEAT0 },
+                &mut dispatcher,
+            )
             .unwrap();
         focus(&mut other, &mut state, WlSurfaceId::from(41));
         focused
-            .process(&mut state, ClientAction::RefreshPrimarySelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshPrimarySelection { seat: crate::seats::SeatId::SEAT0 },
+                &mut dispatcher,
+            )
             .unwrap();
         assert!(focused
             .ref_object(ZwpPrimarySelectionDeviceV1Id::from(30), &state)
@@ -531,7 +603,10 @@ mod tests {
         insert_source(&mut setter, &mut state);
         insert_device(&mut setter, &mut state);
         focus(&mut focused, &mut state, WlSurfaceId::from(40));
-        state.seat.record_client_serial(setter.client_id(), 10);
+        state
+            .seats
+            .seat0
+            .record_client_serial(setter.client_id(), 10);
         let mut dispatcher = Dispatcher::default();
         {
             let mut client_dispatcher = setter.test_dispatcher(&mut dispatcher);
@@ -554,10 +629,13 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert!(state.seat.primary_selection_source().is_none());
+        assert!(state.seats.seat0.primary_selection_source().is_none());
         assert!(dispatcher.test_has_queued_action_for(
             focused.client_id(),
-            |action: &ClientAction| matches!(action, ClientAction::RefreshPrimarySelection)
+            |action: &ClientAction| matches!(
+                action,
+                ClientAction::RefreshPrimarySelection { seat: crate::seats::SeatId::SEAT0 }
+            )
         ));
         assert!(!dispatcher.test_has_queued_action_for(
             setter.client_id(),
@@ -582,8 +660,14 @@ mod tests {
             ZwpPrimarySelectionSourceV1::new(ZwpPrimarySelectionSourceV1Id::from(61), 1),
         );
         focus(&mut client, &mut state, WlSurfaceId::from(40));
-        state.seat.record_client_serial(client.client_id(), 10);
-        state.seat.record_client_serial(client.client_id(), 11);
+        state
+            .seats
+            .seat0
+            .record_client_serial(client.client_id(), 10);
+        state
+            .seats
+            .seat0
+            .record_client_serial(client.client_id(), 11);
         let mut dispatcher = Dispatcher::default();
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
@@ -625,14 +709,22 @@ mod tests {
                 .unwrap();
         }
         client
-            .process(&mut state, ClientAction::RefreshPrimarySelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshPrimarySelection { seat: crate::seats::SeatId::SEAT0 },
+                &mut dispatcher,
+            )
             .unwrap();
         let previous_offer = client
             .ref_object(ZwpPrimarySelectionDeviceV1Id::from(30), &state)
             .selection_offer()
             .unwrap();
         client
-            .process(&mut state, ClientAction::RefreshPrimarySelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshPrimarySelection { seat: crate::seats::SeatId::SEAT0 },
+                &mut dispatcher,
+            )
             .unwrap();
         let current_offer = client
             .ref_object(ZwpPrimarySelectionDeviceV1Id::from(30), &state)
@@ -655,5 +747,34 @@ mod tests {
         // The offer object is gone, and server-created ids never get a delete_id.
         assert!(!client.contains_object(previous_offer.wayland_id(), &state));
         assert!(!capture::test_sent_arg(&dispatcher, 1, 1, u32::from(previous_offer.wayland_id())));
+    }
+
+    #[test]
+    fn set_selection_on_a_removed_seat_is_ignored() {
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        insert_source(&mut client, &mut state);
+        client.insert_object(
+            &mut state,
+            ZwpPrimarySelectionDeviceV1::new(
+                ZwpPrimarySelectionDeviceV1Id::from(30),
+                WlSeatId::from(10),
+                1,
+            )
+            .on_seat(crate::seats::SeatId::TOMBSTONE),
+        );
+        let mut dispatcher = Dispatcher::default();
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        client
+            .grab_object(ZwpPrimarySelectionDeviceV1Id::from(30), &mut state)
+            .on(
+                &mut client,
+                &mut state,
+                request(ZwpPrimarySelectionDeviceV1Id::from(30), 0, &[60, 10]),
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        assert!(state.seats.seat0.primary_selection_source().is_none());
+        assert!(state.seats.tombstone_is_pristine());
     }
 }

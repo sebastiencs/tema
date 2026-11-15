@@ -11,7 +11,7 @@ use crate::{
     object::Object,
     protocol_generated::{
         ExtIdleNotificationV1Id, HyprlandCtmControlManagerV1Id, WaylandId, WlDataOfferId,
-        WlDataSourceId, WlSeatId, WlSurfaceId, ZwlrGammaControlV1Id, ZwlrLayerSurfaceV1Id,
+        WlDataSourceId, WlSurfaceId, ZwlrGammaControlV1Id, ZwlrLayerSurfaceV1Id,
         ZwpIdleInhibitorV1Id,
     },
     region::{DamageRegion, RectI},
@@ -25,7 +25,7 @@ use crate::{
         frame_clock::VrrRange, output_scheduler::OutputSchedulerSnapshot,
         presentation::PresentationSubsystem,
     },
-    seat::SeatState,
+    seats::SeatId,
     tiling::{self, SplitDragPair, SplitPair, WorkspaceLayout},
     visual_animation::{
         lifecycle_pose, resolve_window_visual, FocusVisualAnimation, GeometryTiming,
@@ -918,7 +918,7 @@ const ACTIVATION_TOKEN_TTL_MSEC: u64 = 30_000;
 #[derive(Clone, Debug)]
 pub struct ActivationTokenData {
     pub client_id: ClientId,
-    pub seat: Option<Resolved<WlSeatId>>,
+    pub seat: Option<SeatId>,
     pub serial: Option<u32>,
     pub surface: Option<Resolved<WlSurfaceId>>,
     pub app_id: Option<String>,
@@ -971,7 +971,7 @@ impl ActivationTokenStore {
     pub fn issue_tracked(
         &mut self,
         client_id: ClientId,
-        seat: Option<Resolved<WlSeatId>>,
+        seat: Option<SeatId>,
         serial: Option<u32>,
         surface: Option<Resolved<WlSurfaceId>>,
         app_id: Option<String>,
@@ -1234,6 +1234,12 @@ pub struct State {
     /// Replaces `drm` for linux-dmabuf import tests. `None` uses the real devices.
     #[cfg(test)]
     pub(crate) dmabuf_importers: Option<Vec<crate::render::mock::MockDmabufImporter>>,
+    /// Replaces the DRM lookup of `capture_dmabuf::dmabuf_constraints` in capture tests.
+    #[cfg(test)]
+    pub(crate) capture_dmabuf_override: Option<crate::capture_dmabuf::CaptureDmabufConstraints>,
+    /// Replaces the linux-dmabuf main device lookup in capture tests.
+    #[cfg(test)]
+    pub(crate) dmabuf_main_device_override: Option<libc::dev_t>,
     /// Live `zwp_idle_inhibitor_v1` objects, including ones left inert after surface destruction.
     pub idle_inhibitors: Vec<Resolved<ZwpIdleInhibitorV1Id>>,
     /// Last result of the visibility policy. Inhibitor-aware notifications follow this bit.
@@ -1256,8 +1262,7 @@ pub struct State {
     pub config: RuntimeConfig,
     /// One integer scale for the Xwayland wire. `ONE` in `default` mode.
     pub(crate) xwayland_wire_scale: WireScale,
-    pub seat: SeatState,
-    pub keyboard: KeyboardState,
+    pub seats: crate::seats::Seats,
     pub xkb: Xkb,
     /// Set when a hook changed IPC state. Cleared when the IPC server handles `Refresh`.
     pub ipc_dirty: bool,
@@ -1394,6 +1399,10 @@ impl State {
             scanout_candidates: Default::default(),
             #[cfg(test)]
             dmabuf_importers: None,
+            #[cfg(test)]
+            capture_dmabuf_override: None,
+            #[cfg(test)]
+            dmabuf_main_device_override: None,
             idle_inhibitors: Vec::new(),
             idle_inhibitors_honored: false,
             session_lock: Default::default(),
@@ -1409,8 +1418,7 @@ impl State {
             xdg_foreign: Default::default(),
             config,
             xwayland_wire_scale: WireScale::ONE,
-            seat: SeatState::default(),
-            keyboard,
+            seats: crate::seats::Seats::new(keyboard, xkb.create_keyboard_state()),
             xkb,
             ipc_dirty: false,
             ipc_enabled: false,
@@ -1954,6 +1962,7 @@ impl State {
     /// A running non-tracking slide is snapped to its end first.
     pub(crate) fn begin_workspace_swipe(
         &mut self,
+        seat: crate::seats::SeatId,
         direction: WorkspaceTransitionDirection,
     ) -> Option<WorkspaceSwipeStart> {
         if self.session_lock.input_gated() {
@@ -1965,7 +1974,7 @@ impl State {
             return None;
         }
         let output_id = self
-            .active_output_id()
+            .active_output_id_for_seat(seat)
             .or_else(|| self.fallback_output_id())?;
         let group_id = self.workspace_group_for_output(output_id)?;
         let group = self.workspace_groups.try_get_mut(group_id)?;
@@ -2047,13 +2056,14 @@ impl State {
 
     pub fn activate_adjacent_workspace(
         &mut self,
+        seat: SeatId,
         direction: WorkspaceTransitionDirection,
     ) -> Option<WorkspaceGroupId> {
         if self.session_lock.input_gated() {
             return None;
         }
         let output_id = self
-            .active_output_id()
+            .active_output_id_for_seat(seat)
             .or_else(|| self.fallback_output_id())?;
         let group_id = self.workspace_group_for_output(output_id)?;
         let (index, len) = {
@@ -2360,8 +2370,8 @@ impl State {
     /// Clears urgency on the window that owns keyboard focus.
     ///
     /// Returns that window's workspace when the flag changed, so the caller can republish it.
-    pub fn clear_urgency_for_focused_window(&mut self) -> Option<WorkspaceId> {
-        let window = self.focused_window()?;
+    pub fn clear_urgency_for_focused_window(&mut self, seat: SeatId) -> Option<WorkspaceId> {
+        let window = self.focused_window_for_seat(seat)?;
         if !self.set_window_urgent(window, false) {
             return None;
         }
@@ -2370,14 +2380,19 @@ impl State {
     }
 
     fn clear_focused_window_urgency_on(&mut self, workspace_id: WorkspaceId) {
-        let Some(window) = self.focused_window() else {
-            return;
-        };
-        let on_workspace = self
-            .managed_window_state(window)
-            .is_some_and(|managed| managed.workspace_id == workspace_id);
-        if on_workspace {
-            let _ = self.set_window_urgent(window, false);
+        let windows: Vec<WindowId> = self
+            .seats
+            .ids()
+            .into_iter()
+            .filter_map(|seat| self.focused_window_for_seat(seat))
+            .collect();
+        for window in windows {
+            let on_workspace = self
+                .managed_window_state(window)
+                .is_some_and(|managed| managed.workspace_id == workspace_id);
+            if on_workspace {
+                let _ = self.set_window_urgent(window, false);
+            }
         }
     }
 
@@ -2754,7 +2769,12 @@ impl State {
         let Some(window) = self.window_for_root(root) else {
             return;
         };
-        if self.seat.resize_grab_window() == Some(window) {
+        if self
+            .seats
+            .ids()
+            .into_iter()
+            .any(|seat| self.seats[seat].resize_grab_window() == Some(window))
+        {
             return;
         }
         let configure_outstanding = root
@@ -3562,17 +3582,18 @@ impl State {
         // tile from the snap set once this pass has applied its goal, so the
         // next layout change animates again.
         let finished_snap = self
-            .seat
-            .tiled_resize_snap_windows
+            .seats
             .iter()
-            .copied()
+            .flat_map(|(_, seat)| seat.tiled_resize_snap_windows.iter().copied())
             .filter(|window| {
                 self.window_root_surface(*window)
                     .is_none_or(|surface| advanced_surfaces.contains(&surface))
             })
             .collect::<Vec<_>>();
         for window in finished_snap {
-            self.seat.tiled_resize_snap_windows.remove(&window);
+            for (_, seat_state) in self.seats.iter_mut() {
+                seat_state.tiled_resize_snap_windows.remove(&window);
+            }
         }
         VisualAnimationAdvance {
             damaged_rects,
@@ -3971,14 +3992,30 @@ impl State {
             .map(|bounds| bounds.translate(origin.0, origin.1))
     }
 
-    pub fn focused_root_surface(&self) -> Option<Resolved<WlSurfaceId>> {
-        let focus = self.seat.keyboard_focus()?;
+    pub fn focused_root_surface_for_seat(&self, seat: SeatId) -> Option<Resolved<WlSurfaceId>> {
+        let focus = self.seats.get(seat)?.keyboard_focus()?;
         focus.exists(self).then_some(())?;
         self.root_surface_for_surface(focus.surface)
     }
 
+    /// seat0's focused root: borders, opacity and IPC default to seat0.
+    pub fn focused_root_surface(&self) -> Option<Resolved<WlSurfaceId>> {
+        self.focused_root_surface_for_seat(SeatId::SEAT0)
+    }
+
+    pub fn focused_window_for_seat(&self, seat: SeatId) -> Option<WindowId> {
+        self.window_for_root(self.focused_root_surface_for_seat(seat)?)
+    }
+
     pub fn focused_window(&self) -> Option<WindowId> {
-        self.window_for_root(self.focused_root_surface()?)
+        self.focused_window_for_seat(SeatId::SEAT0)
+    }
+
+    /// xdg `activated`: any live seat's keyboard focus is on `window`.
+    pub fn window_focused_by_any_seat(&self, window: WindowId) -> bool {
+        self.seats
+            .iter()
+            .any(|(seat, _)| self.focused_window_for_seat(seat) == Some(window))
     }
 
     pub fn window_is_fullscreen(&self, window: WindowId) -> bool {
@@ -4926,21 +4963,37 @@ impl State {
         Some(removed)
     }
 
-    pub fn active_output_id(&self) -> Option<OutputId> {
-        let (pointer_x, pointer_y) = self.seat.pointer_position();
-        self.output_at_point(pointer_x.round() as i32, pointer_y.round() as i32)
-            .or_else(|| {
-                self.clamp_point_to_outputs(pointer_x.round() as i32, pointer_y.round() as i32)
-                    .and_then(|(x, y)| self.output_at_point(x, y))
+    /// The output under `seat`'s pointer, else under its keyboard focus, else the stored fallback.
+    pub fn active_output_id_for_seat(&self, seat: SeatId) -> Option<OutputId> {
+        let seat_state = &self.seats[seat];
+        let from_focus = || {
+            seat_state.keyboard_focus().and_then(|focus| {
+                focus
+                    .try_ref(self)
+                    .and_then(|surface| self.layout_output_id_for_surface(focus.surface, surface))
             })
-            .or_else(|| {
-                self.seat.keyboard_focus().and_then(|focus| {
-                    focus.try_ref(self).and_then(|surface| {
-                        self.layout_output_id_for_surface(focus.surface, surface)
-                    })
+        };
+        let (pointer_x, pointer_y) = seat_state.pointer_position();
+        let from_pointer = || {
+            self.output_at_point(pointer_x.round() as i32, pointer_y.round() as i32)
+                .or_else(|| {
+                    self.clamp_point_to_outputs(pointer_x.round() as i32, pointer_y.round() as i32)
+                        .and_then(|(x, y)| self.output_at_point(x, y))
                 })
-            })
-            .or_else(|| self.fallback_output_id())
+        };
+        if seat != SeatId::SEAT0 && !seat_state.has_pointer() {
+            from_focus()
+                .or_else(from_pointer)
+                .or_else(|| self.fallback_output_id())
+        } else {
+            from_pointer()
+                .or_else(from_focus)
+                .or_else(|| self.fallback_output_id())
+        }
+    }
+
+    pub fn active_output_id(&self) -> Option<OutputId> {
+        self.active_output_id_for_seat(SeatId::SEAT0)
     }
 
     pub fn output_layout(&self) -> OutputLayout {
@@ -5075,6 +5128,13 @@ impl State {
     /// not sandboxed. The check stays in one place so a later privilege model
     /// can make a client's virtual pointers inert.
     pub fn client_allows_virtual_pointer(&self, _client: &crate::clients::Client) -> bool {
+        true
+    }
+
+    /// `ext_transient_seat_manager_v1` is advertised to every client that is
+    /// not sandboxed. The check stays in one place so a later privilege model
+    /// can answer `create` with `denied`.
+    pub fn client_allows_transient_seat(&self, _client: &crate::clients::Client) -> bool {
         true
     }
 
@@ -5989,7 +6049,7 @@ mod tests {
         crate::test_support::insert_window(&mut state, managed_object_id);
         state.assign_root_surface_to_workspace(root(&state, object_id), workspace_id);
         let surface = root(&state, object_id);
-        state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
 
         let now = Instant::now();
         assert!(state.advance_visual_animations(now).has_active_animations);
@@ -6074,7 +6134,7 @@ mod tests {
         assert_eq!(inactive.effects.dim_alpha, 40);
         assert_eq!(inactive.border.unwrap().gradient.start_color, RgbaColor::new(9, 10, 11, 12));
 
-        state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
         let before_advance = state.root_surface_visual_state(surface).unwrap();
         assert_eq!(before_advance.effects.opacity_alpha, 100);
         assert_eq!(before_advance.effects.dim_alpha, 40);
@@ -6091,7 +6151,7 @@ mod tests {
         assert_eq!(focused.shadow_alpha, 255);
         assert_eq!(focused.border.unwrap().gradient.start_color, RgbaColor::new(1, 2, 3, 4));
 
-        state.seat.keyboard_focus = None;
+        state.seats.seat0.keyboard_focus = None;
         state.advance_visual_animations(now);
         let unfocused = state.root_surface_visual_state(surface).unwrap();
         assert_eq!(unfocused.effects.opacity_alpha, 100);
@@ -6124,7 +6184,7 @@ mod tests {
         assert_eq!(inactive.effects.dim_alpha, 30);
         assert!(!state.is_managed_window(surface));
 
-        state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
         let focused = state.root_surface_visual_state(surface).unwrap();
         assert_eq!(focused.effects.opacity_alpha, 255);
         assert_eq!(focused.effects.dim_alpha, 0);
@@ -6160,7 +6220,7 @@ mod tests {
         state.register_root_surface(surface);
         crate::test_support::insert_window(&mut state, surface);
         state.assign_root_surface_to_workspace(surface, workspace_id);
-        state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
         state
             .managed_window_mut(surface)
             .unwrap()
@@ -7854,7 +7914,7 @@ mod tests {
         assert!(state.assign_window_to_workspace(other, inactive));
         assert!(state.set_window_urgent(focused, true));
         assert!(state.set_window_urgent(other, true));
-        state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(focused_surface));
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(focused_surface));
 
         assert!(state.activate_workspace(inactive));
 
@@ -7873,7 +7933,7 @@ mod tests {
         assert!(state.assign_window_to_workspace(stayed, inactive));
         assert!(state.set_window_urgent(stayed, true));
         assert_eq!(state.managed_window_state(away).unwrap().workspace_id, active);
-        state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(away_surface));
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(away_surface));
 
         assert!(state.activate_workspace(inactive));
 

@@ -6,6 +6,7 @@ use crate::{
         wl_data_device_manager, wl_display, Constants, NewId, WaylandId, WlDataDeviceId,
         WlDataDeviceManagerId,
     },
+    seats::SeatId,
     state::{GrabbedObject, State},
     wayland_objects::{
         wl_data_device::WlDataDevice, wl_data_source::WlDataSource, wl_display::WlDisplay,
@@ -65,21 +66,29 @@ impl Object for WlDataDeviceManager {
                     .insert_object(state, WlDataSource::new(id, client.client_id(), self.version));
             }
             GetDataDevice { id, seat } => {
-                client.resolve_or_disconnect(seat, state, dispatcher)?;
+                let resolved_seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
+                let seat_id = resolved_seat
+                    .try_ref(state)
+                    .map(|seat| seat.seat())
+                    .unwrap_or(SeatId::TOMBSTONE);
                 let _ = client.insert_object(
                     state,
-                    WlDataDevice::new(WlDataDeviceId::from(id), seat, self.version),
+                    WlDataDevice::new(WlDataDeviceId::from(id), seat, self.version)
+                        .on_seat(seat_id),
                 );
-                let data_device_id = WlDataDeviceId::from(id);
-                let data_device = client.resolve(data_device_id, state).unwrap();
-                state.seat.register_data_device(data_device);
-                if state
-                    .seat
+                if !state.seats.contains(seat_id) {
+                    return Ok(()); // inert device: never registered, never refreshed
+                }
+                let data_device = client.resolve(WlDataDeviceId::from(id), state).unwrap();
+                state.seats[seat_id].register_data_device(data_device);
+                if state.seats[seat_id]
                     .keyboard_focus()
                     .is_some_and(|focus| focus.client_id() == client.client_id())
                 {
-                    dispatcher
-                        .dispatch_to(client.client_id(), ClientAction::RefreshDataDeviceSelection);
+                    dispatcher.dispatch_to(
+                        client.client_id(),
+                        ClientAction::RefreshDataDeviceSelection { seat: seat_id },
+                    );
                 }
             }
             Release => {
@@ -147,6 +156,7 @@ mod tests {
             set_keyboard_focus_from_surface(
                 &mut state,
                 &mut setup_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(SurfaceFocus::new(Resolved::new(
                     client.client_id(),
                     crate::protocol_generated::WlSurfaceId::from(99u32),
@@ -165,10 +175,71 @@ mod tests {
             &mut client_dispatcher,
         );
 
-        assert!(dispatcher
-            .test_has_queued_action_for::<ClientAction, ClientId>(client.client_id(), |action| {
-                matches!(action, ClientAction::RefreshDataDeviceSelection)
-            }));
+        assert!(dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
+            client.client_id(),
+            |action| {
+                matches!(
+                    action,
+                    ClientAction::RefreshDataDeviceSelection { seat: crate::seats::SeatId::SEAT0 }
+                )
+            }
+        ));
+    }
+
+    #[test]
+    fn get_data_device_on_seat1_registers_and_refreshes_seat1() {
+        let mut state = state_for_tests();
+        let seat1 = state.seats.insert_test_seat("seat1");
+        let mut client = Client::new_for_tests(ClientId::from_raw(7));
+        let mut dispatcher = Dispatcher::default();
+        let seat_id = WlSeatId::from(2);
+        let manager_id = WlDataDeviceManagerId::from(3);
+
+        client.insert_object(&mut state, WlSeat::new_on(seat_id, seat1));
+        insert_surface(&mut state, &mut client, 99);
+        {
+            let mut setup_dispatcher = client.test_dispatcher(&mut dispatcher);
+            set_keyboard_focus_from_surface(
+                &mut state,
+                &mut setup_dispatcher,
+                seat1,
+                Some(SurfaceFocus::new(Resolved::new(
+                    client.client_id(),
+                    crate::protocol_generated::WlSurfaceId::from(99u32),
+                    client.object_id(crate::protocol_generated::WlSurfaceId::from(99u32)),
+                ))),
+            );
+        }
+        let mut dispatcher = Dispatcher::default();
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+
+        client.insert_object(&mut state, WlDataDeviceManager { id: manager_id, version: 3 });
+        client.grab_object(manager_id, &mut state).on(
+            &mut client,
+            &mut state,
+            get_data_device_request(manager_id, WlDataDeviceId::from(4), seat_id),
+            &mut client_dispatcher,
+        );
+
+        assert!(dispatcher.test_has_queued_action::<ClientAction>(|action| {
+            matches!(action, ClientAction::RefreshDataDeviceSelection { seat } if *seat == seat1)
+        }));
+        assert!(!dispatcher.test_has_queued_action::<ClientAction>(|action| {
+            matches!(
+                action,
+                ClientAction::RefreshDataDeviceSelection { seat }
+                    if *seat == crate::seats::SeatId::SEAT0
+            )
+        }));
+        assert_eq!(
+            state.seats[seat1]
+                .data_device_resources(client.client_id())
+                .len(),
+            1
+        );
+        assert!(state.seats[crate::seats::SeatId::SEAT0]
+            .data_device_resources(client.client_id())
+            .is_empty());
     }
 
     #[test]

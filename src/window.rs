@@ -669,11 +669,12 @@ mod tests {
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         let opened = open_toplevel(&mut state, &mut client, &mut client_dispatcher, 20, 21, 22);
         drop(client_dispatcher);
-        state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(opened.root));
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(opened.root));
 
         crate::config::execute_action(
             &mut state,
             &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
             crate::config::CompositorAction::Close,
         );
 
@@ -708,11 +709,12 @@ mod tests {
         }
         drop(client_dispatcher);
         state.register_root_surface(root);
-        state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(root));
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(root));
 
         crate::config::execute_action(
             &mut state,
             &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
             crate::config::CompositorAction::Close,
         );
 
@@ -903,7 +905,7 @@ mod tests {
     fn window_queries_ignore_a_destroyed_window() {
         let mut state = state_for_tests();
         let (window, root, _) = destroyed_window(&mut state);
-        state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(root));
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(root));
         assert_eq!(state.focused_root_surface(), Some(root));
         assert!(state.focused_window().is_none());
         assert!(!state.window_is_mapped(window));

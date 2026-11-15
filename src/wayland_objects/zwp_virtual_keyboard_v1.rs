@@ -12,7 +12,8 @@ use crate::{
     protocol_generated::{
         wl_display, wl_keyboard, zwp_virtual_keyboard_v1, WaylandId, ZwpVirtualKeyboardV1Id,
     },
-    seat::{self, monotonic_time_msec},
+    seat,
+    seats::SeatId,
     state::{GrabbedObject, State},
     wayland_objects::wl_display::WlDisplay,
     xkb::{KeymapBlob, Xkb},
@@ -26,11 +27,24 @@ pub struct ZwpVirtualKeyboardV1 {
     version: u32,
     keymap: Option<Rc<KeymapBlob>>,
     pressed: BTreeSet<u32>,
+    /// Seat of the `wl_seat` this virtual keyboard was created for.
+    seat: SeatId,
 }
 
 impl ZwpVirtualKeyboardV1 {
     pub(crate) fn new(id: ZwpVirtualKeyboardV1Id, version: u32) -> Self {
-        Self { id, version, keymap: None, pressed: BTreeSet::new() }
+        Self {
+            id,
+            version,
+            keymap: None,
+            pressed: BTreeSet::new(),
+            seat: SeatId::SEAT0,
+        }
+    }
+
+    pub(crate) fn on_seat(mut self, seat: SeatId) -> Self {
+        self.seat = seat;
+        self
     }
 
     fn keymap_error(&self, client: &mut Client, dispatcher: &mut ClientDispatcher, message: &str) {
@@ -58,14 +72,18 @@ impl ZwpVirtualKeyboardV1 {
         }
         let keys: Vec<u32> = self.pressed.iter().copied().collect();
         self.pressed.clear();
-        let Some(focus) = state.seat.keyboard_focus() else {
+        if !state.seats.contains(self.seat) {
+            return;
+        }
+        let Some(focus) = state.seats[self.seat].keyboard_focus() else {
             return;
         };
-        let time = monotonic_time_msec();
+        let time = seat::InputTime::now();
         for key in keys {
-            let serial = state.seat.next_serial();
+            let serial = state.seats[self.seat].next_serial();
             seat::dispatch_client_event(
                 dispatcher,
+                self.seat,
                 focus.client_id(),
                 seat::SeatClientEvent::KeyboardKey { serial, time, key, state: 0 },
             );
@@ -154,23 +172,37 @@ impl Object for ZwpVirtualKeyboardV1 {
                 }
                 if pressed {
                     crate::output_power::wake_on_input(state, dispatcher);
+                    // Typing is user activity on this seat (and on seat0 for a
+                    // transient seat, see `seats::note_seat_activity`).
+                    seat::record_real_input(state, dispatcher, self.seat);
                 }
-                let Some(focus) = state.seat.keyboard_focus() else {
+                if !state.seats.contains(self.seat) {
+                    return Ok(());
+                }
+                let Some(focus) = state.seats[self.seat].keyboard_focus() else {
                     return Ok(());
                 };
-                let held = state.keyboard.pressed_keys();
-                let modifiers = state.keyboard.modifiers();
-                seat::ensure_client_keymap(state, dispatcher, focus, keymap, held, modifiers);
+                let held = state.seats[self.seat].keyboard.pressed_keys();
+                let modifiers = state.seats[self.seat].keyboard.modifiers();
+                seat::ensure_client_keymap(
+                    state, dispatcher, self.seat, focus, keymap, held, modifiers,
+                );
                 if pressed {
                     self.pressed.insert(key);
                 } else {
                     self.pressed.remove(&key);
                 }
-                let serial = state.seat.next_serial();
+                let serial = state.seats[self.seat].next_serial();
                 seat::dispatch_client_event(
                     dispatcher,
+                    self.seat,
                     focus.client_id(),
-                    seat::SeatClientEvent::KeyboardKey { serial, time, key, state: key_state },
+                    seat::SeatClientEvent::KeyboardKey {
+                        serial,
+                        time: seat::InputTime::from_msec(time),
+                        key,
+                        state: key_state,
+                    },
                 );
             }
             Modifiers { mods_depressed, mods_latched, mods_locked, group } => {
@@ -182,13 +214,17 @@ impl Object for ZwpVirtualKeyboardV1 {
                     );
                     return Ok(());
                 };
-                let Some(focus) = state.seat.keyboard_focus() else {
+                if !state.seats.contains(self.seat) {
+                    return Ok(());
+                }
+                let Some(focus) = state.seats[self.seat].keyboard_focus() else {
                     return Ok(());
                 };
-                let held = state.keyboard.pressed_keys();
+                let held = state.seats[self.seat].keyboard.pressed_keys();
                 seat::ensure_client_keymap(
                     state,
                     dispatcher,
+                    self.seat,
                     focus,
                     keymap,
                     held,
@@ -199,9 +235,10 @@ impl Object for ZwpVirtualKeyboardV1 {
                         group,
                     },
                 );
-                let serial = state.seat.next_serial();
+                let serial = state.seats[self.seat].next_serial();
                 seat::dispatch_client_event(
                     dispatcher,
+                    self.seat,
                     focus.client_id(),
                     seat::SeatClientEvent::KeyboardModifiers {
                         serial,
@@ -342,6 +379,7 @@ xkb_symbols "(unnamed)" {
         crate::input::set_keyboard_focus(
             &mut fixture.state,
             &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(SurfaceFocus::new(surface)),
         );
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
@@ -386,7 +424,7 @@ xkb_symbols "(unnamed)" {
         let actions =
             dispatcher.test_take_actions_for::<ClientAction, ClientId>(client.client_id());
         for action in actions {
-            if matches!(action, ClientAction::SeatEvent { .. }) {
+            if matches!(action, ClientAction::SeatEvent { seat: _, .. }) {
                 client.process(state, action, dispatcher).unwrap();
             }
         }
@@ -458,7 +496,8 @@ xkb_symbols "(unnamed)" {
     fn keymap_id(fixture: &Fixture) -> u64 {
         fixture
             .state
-            .seat
+            .seats
+            .seat0
             .client_keymap(fixture.app.client_id())
             .map(|keymap| keymap.id)
             .unwrap_or(0)
@@ -540,7 +579,14 @@ xkb_symbols "(unnamed)" {
             .collect();
         assert_eq!(switched, vec![0, 4, 3]);
         assert_ne!(keymap_id(&fixture), 0);
-        assert!(fixture.state.keyboard.pressed_keys().0.is_empty());
+        assert!(fixture
+            .state
+            .seats
+            .seat0
+            .keyboard
+            .pressed_keys()
+            .0
+            .is_empty());
 
         let before_mods = events(&fixture.dispatcher, 8).len();
         call(
@@ -560,7 +606,14 @@ xkb_symbols "(unnamed)" {
         assert_eq!(mods[0].1[1], 5);
 
         let before_hardware = events(&fixture.dispatcher, 8).len();
-        crate::seat::handle_keyboard_key(&mut fixture.state, &mut fixture.dispatcher, 30, 1, 20);
+        crate::seat::handle_keyboard_key(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            30,
+            1,
+            20,
+        );
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
         let back: Vec<u32> = events(&fixture.dispatcher, 8)[before_hardware..]
             .iter()
@@ -573,7 +626,14 @@ xkb_symbols "(unnamed)" {
     #[test]
     fn held_keys_wrap_the_keymap_in_leave_and_enter() {
         let mut fixture = new_fixture();
-        crate::seat::handle_keyboard_key(&mut fixture.state, &mut fixture.dispatcher, 30, 1, 5);
+        crate::seat::handle_keyboard_key(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            30,
+            1,
+            5,
+        );
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
         let before = events(&fixture.dispatcher, 8).len();
         send_keymap(&mut fixture, KEYMAP);
@@ -626,7 +686,12 @@ xkb_symbols "(unnamed)" {
     #[test]
     fn a_key_with_no_focus_is_dropped() {
         let mut fixture = new_fixture();
-        crate::input::set_keyboard_focus(&mut fixture.state, &mut fixture.dispatcher, None);
+        crate::input::set_keyboard_focus(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            None,
+        );
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
         send_keymap(&mut fixture, KEYMAP);
         let before = events(&fixture.dispatcher, 8).len();
@@ -644,7 +709,8 @@ xkb_symbols "(unnamed)" {
         assert_eq!(events(&fixture.dispatcher, 8).len(), before);
         let surface = fixture
             .state
-            .seat
+            .seats
+            .seat0
             .keyboard_focus_history()
             .last()
             .copied()
@@ -652,6 +718,7 @@ xkb_symbols "(unnamed)" {
         crate::input::set_keyboard_focus(
             &mut fixture.state,
             &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(surface),
         );
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
@@ -673,7 +740,8 @@ xkb_symbols "(unnamed)" {
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
         let current = fixture
             .state
-            .seat
+            .seats
+            .seat0
             .client_keymap(fixture.app.client_id())
             .expect("virtual keymap")
             .fd
@@ -739,5 +807,129 @@ xkb_symbols "(unnamed)" {
         )
         .unwrap();
         assert!(!fixture.state.output_powered(output));
+    }
+
+    #[test]
+    fn key_on_a_removed_seat_is_ignored() {
+        use {
+            super::ZwpVirtualKeyboardV1,
+            crate::{protocol_generated::ZwpVirtualKeyboardV1Id, seats::SeatId},
+        };
+        let mut fixture = new_fixture();
+        let mut keyboard = ZwpVirtualKeyboardV1::new(ZwpVirtualKeyboardV1Id::from(41), 1)
+            .on_seat(SeatId::TOMBSTONE);
+        // A key still held when its seat is gone: destroy must not release it
+        // through the dead seat.
+        keyboard.pressed.insert(30);
+        let _ = fixture.vk.insert_object(&mut fixture.state, keyboard).0;
+        let (fd, size) = text_fd(KEYMAP);
+        call(
+            &mut fixture.vk,
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            41,
+            0,
+            &[wl_keyboard::KeymapFormat::XkbV1 as u32, size],
+            Some(fd),
+        )
+        .unwrap();
+        let focus_before = fixture.state.seats.seat0.keyboard_focus().is_some();
+        call(
+            &mut fixture.vk,
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            41,
+            1,
+            &[4, 16, 1],
+            None,
+        )
+        .unwrap();
+        call(
+            &mut fixture.vk,
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            41,
+            2,
+            &[0, 0, 0, 0],
+            None,
+        )
+        .unwrap();
+        call(&mut fixture.vk, &mut fixture.state, &mut fixture.dispatcher, 41, 3, &[], None)
+            .unwrap();
+        drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
+        assert_eq!(fixture.state.seats.seat0.keyboard_focus().is_some(), focus_before);
+        assert!(fixture.state.seats.tombstone_is_pristine());
+    }
+
+    #[test]
+    fn a_virtual_key_on_a_transient_seat_is_activity_on_seat0_too() {
+        let mut fixture = new_fixture();
+        let transient = crate::seats::create_transient_seat(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            fixture.vk.client_id(),
+        )
+        .unwrap();
+        // wl_seat 41 is the transient seat; virtual keyboard 42 on it.
+        let _ = fixture
+            .vk
+            .insert_object(&mut fixture.state, WlSeat::new_on(WlSeatId::from(41), transient));
+        call(&mut fixture.vk, &mut fixture.state, &mut fixture.dispatcher, 6, 0, &[41, 42], None)
+            .unwrap();
+        let (fd, size) = text_fd(KEYMAP);
+        call(
+            &mut fixture.vk,
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            42,
+            0,
+            &[wl_keyboard::KeymapFormat::XkbV1 as u32, size],
+            Some(fd),
+        )
+        .unwrap();
+        let long_ago = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        fixture.state.seats.seat0.note_real_input(long_ago);
+        // key(time 10, key 1, pressed)
+        call(
+            &mut fixture.vk,
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            42,
+            1,
+            &[10, 1, 1],
+            None,
+        )
+        .unwrap();
+        assert!(fixture.state.seats[transient].last_real_input().is_some());
+        assert!(fixture.state.seats.seat0.last_real_input() > Some(long_ago));
+    }
+
+    #[test]
+    fn a_virtual_key_release_is_not_activity() {
+        let mut fixture = new_fixture();
+        send_keymap(&mut fixture, KEYMAP);
+        call(
+            &mut fixture.vk,
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            40,
+            1,
+            &[10, 1, 1],
+            None,
+        )
+        .unwrap();
+        let long_ago = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        fixture.state.seats.seat0.note_real_input(long_ago);
+        call(
+            &mut fixture.vk,
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            40,
+            1,
+            &[11, 1, 0],
+            None,
+        )
+        .unwrap();
+        assert_eq!(fixture.state.seats.seat0.last_real_input(), Some(long_ago));
     }
 }

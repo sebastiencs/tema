@@ -596,7 +596,7 @@ mod tests {
 
     /// The `modal` value of the window that `focus` gives keyboard focus to.
     fn focused_modal(fixture: &mut Fixture, focus: Resolved<WlSurfaceId>) -> Option<bool> {
-        fixture.state.seat.keyboard_focus = Some(SurfaceFocus::new(focus));
+        fixture.state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(focus));
         snapshot::build(&fixture.state)
             .focused_window
             .map(|window| window.modal)

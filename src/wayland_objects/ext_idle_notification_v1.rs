@@ -6,6 +6,8 @@
 //! here sends `idled` immediately. Activity restarts the full timeout from
 //! that event. `resumed` is sent only after `idled`, and never twice in a row.
 //!
+//! A notification belongs to the seat of its `wl_seat` argument; only activity on that seat restarts it.
+//!
 //! wlroots, Smithay, and Hyprland arm one timer per notification. Those
 //! deadlines share this compositor's single idle timerfd. When inhibitors are
 //! honored, an inhibitor-aware notification stays resumed with no deadline.
@@ -22,6 +24,7 @@ use crate::{
     protocol_generated::{ext_idle_notification_v1, ExtIdleNotificationV1Id, WaylandId, WlSeatId},
     runner::Dispatcher,
     scheduler::idle_scheduler::{IdleDeadlineId, IdleSchedulerAction},
+    seats::SeatId,
     state::{GrabbedObject, ObjectId, State},
     wayland_objects::wl_display::WlDisplay,
 };
@@ -40,6 +43,7 @@ pub struct ExtIdleNotificationV1 {
     client_id: ClientId,
     object_id: ObjectId,
     seat: Resolved<WlSeatId>,
+    seat_id: SeatId,
     timeout: Duration,
     obey_inhibitors: bool,
     idle: bool,
@@ -52,6 +56,7 @@ impl ExtIdleNotificationV1 {
         id: ExtIdleNotificationV1Id,
         client_id: ClientId,
         seat: Resolved<WlSeatId>,
+        seat_id: SeatId,
         timeout_msec: u32,
         obey_inhibitors: bool,
     ) -> Self {
@@ -60,6 +65,7 @@ impl ExtIdleNotificationV1 {
             client_id,
             object_id: ObjectId::invalid(),
             seat,
+            seat_id,
             timeout: Duration::from_millis(u64::from(timeout_msec)),
             obey_inhibitors,
             idle: false,
@@ -75,6 +81,10 @@ impl ExtIdleNotificationV1 {
 
     pub(crate) fn seat(&self) -> Resolved<WlSeatId> {
         self.seat
+    }
+
+    pub(crate) fn seat_id(&self) -> SeatId {
+        self.seat_id
     }
 
     pub(crate) fn obeys_inhibitors(&self) -> bool {
@@ -186,10 +196,15 @@ impl ExtIdleNotificationV1 {
     }
 }
 
-/// Real input on the compositor seat. Every live notification restarts from
-/// `now`. There is one seat, so a notification stays tied to the `wl_seat` it
-/// was created with without waiting for that resource to remain alive.
-pub(crate) fn on_activity(state: &mut State, dispatcher: &mut Dispatcher, now: Instant) {
+/// Real input on `seat`. Every live notification created for that seat restarts
+/// from `now`. A notification stays tied to the seat it was created on, so
+/// activity on another seat does not reset it.
+pub(crate) fn on_activity(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: SeatId,
+    now: Instant,
+) {
     let inhibited = state.idle_inhibitors_honored;
     let object_ids: Vec<ObjectId> = state
         .idle_notifications
@@ -203,8 +218,36 @@ pub(crate) fn on_activity(state: &mut State, dispatcher: &mut Dispatcher, now: I
         else {
             continue;
         };
+        if notification.seat_id() != seat {
+            continue;
+        }
         notification.handle_activity(dispatcher, now, inhibited);
     }
+}
+
+/// `seat` was removed: its notifications stop and are forgotten.
+pub(crate) fn retire_seat(state: &mut State, dispatcher: &mut Dispatcher, seat: SeatId) {
+    let object_ids: Vec<ObjectId> = state
+        .idle_notifications
+        .iter()
+        .map(|notification| notification.object_id())
+        .collect();
+    let mut retired = Vec::new();
+    for object_id in object_ids {
+        let Some(mut notification) = state
+            .objects
+            .try_grab_object::<ExtIdleNotificationV1>(object_id)
+        else {
+            continue;
+        };
+        if notification.seat_id() == seat {
+            notification.release_deadline(dispatcher);
+            retired.push(object_id);
+        }
+    }
+    state
+        .idle_notifications
+        .retain(|notification| !retired.contains(&notification.object_id()));
 }
 
 /// Send `idled` for notifications whose deadline is at or before `now`.
@@ -237,18 +280,34 @@ pub(crate) fn create_notification(
     now: Instant,
 ) -> RequestResult {
     let seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
+    let seat_id = seat
+        .try_ref(state)
+        .map(|seat| seat.seat())
+        .unwrap_or(SeatId::TOMBSTONE);
     let inhibited = obey_inhibitors && state.idle_inhibitors_honored;
+    let state_has_seat = state.seats.contains(seat_id);
     let resolved = {
         let (resolved, notification) = client.insert_object(
             state,
-            ExtIdleNotificationV1::new(id, client.client_id(), seat, timeout_msec, obey_inhibitors),
+            ExtIdleNotificationV1::new(
+                id,
+                client.client_id(),
+                seat,
+                seat_id,
+                timeout_msec,
+                obey_inhibitors,
+            ),
         );
         notification.attach(resolved.object_id());
-        if !inhibited {
+        if !inhibited && state_has_seat {
             notification.arm_from(dispatcher, now);
         }
         resolved
     };
+    // A notification whose seat is gone is created but never fires.
+    if !state_has_seat {
+        return Ok(());
+    }
     state.idle_notifications.push(resolved);
     Ok(())
 }

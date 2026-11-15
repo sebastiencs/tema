@@ -12,6 +12,7 @@ use crate::{
         ext_data_control_manager_v1, Constants, ExtDataControlDeviceV1Id,
         ExtDataControlManagerV1Id, ExtDataControlSourceV1Id, NewId, WaylandId,
     },
+    seats::SeatId,
     state::{GrabbedObject, State},
     wayland_objects::{
         ext_data_control_device_v1::ExtDataControlDeviceV1,
@@ -77,15 +78,26 @@ impl Object for ExtDataControlManagerV1 {
                 client.insert_object(state, ExtDataControlSourceV1::new(id, self.version.min(1)));
             }
             GetDataDevice { id, seat } => {
-                client.resolve_or_disconnect(seat, state, dispatcher)?;
-                let (device, _) = client
-                    .insert_object(state, ExtDataControlDeviceV1::new(id, seat, self.version));
-                state.seat.register_ext_data_control_device(device);
-                dispatcher
-                    .dispatch_to(client.client_id(), ClientAction::RefreshExtDataControlSelection);
+                let resolved_seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
+                let seat_id = resolved_seat
+                    .try_ref(state)
+                    .map(|seat| seat.seat())
+                    .unwrap_or(SeatId::TOMBSTONE);
+                let (device, _) = client.insert_object(
+                    state,
+                    ExtDataControlDeviceV1::new(id, seat, self.version).on_seat(seat_id),
+                );
+                if !state.seats.contains(seat_id) {
+                    return Ok(());
+                }
+                state.seats[seat_id].register_ext_data_control_device(device);
                 dispatcher.dispatch_to(
                     client.client_id(),
-                    ClientAction::RefreshExtDataControlPrimarySelection,
+                    ClientAction::RefreshExtDataControlSelection { seat: seat_id },
+                );
+                dispatcher.dispatch_to(
+                    client.client_id(),
+                    ClientAction::RefreshExtDataControlPrimarySelection { seat: seat_id },
                 );
             }
             Destroy => {

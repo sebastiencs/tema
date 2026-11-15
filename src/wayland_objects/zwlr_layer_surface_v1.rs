@@ -679,7 +679,14 @@ impl ZwlrLayerSurfaceV1 {
                         Resolved::new(self.client_id(), self.id, client.object_id(self.id)),
                         self,
                     );
-                refresh_keyboard_focus_with_snapshot(state, dispatcher, Some(layout_snapshot));
+                for seat in state.seats.ids() {
+                    refresh_keyboard_focus_with_snapshot(
+                        state,
+                        dispatcher,
+                        seat,
+                        Some(layout_snapshot),
+                    );
+                }
             }
             return;
         }
@@ -704,7 +711,14 @@ impl ZwlrLayerSurfaceV1 {
                     Resolved::new(self.client_id(), self.id, client.object_id(self.id)),
                     self,
                 );
-            refresh_keyboard_focus_with_snapshot(state, dispatcher, Some(layout_snapshot));
+            for seat in state.seats.ids() {
+                refresh_keyboard_focus_with_snapshot(
+                    state,
+                    dispatcher,
+                    seat,
+                    Some(layout_snapshot),
+                );
+            }
         }
     }
 
@@ -744,7 +758,9 @@ impl ZwlrLayerSurfaceV1 {
         self.unregister_from_manager(state);
         client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
         dispatcher.dispatch(crate::clients::ClientManagerAction::LayerShellLayoutChanged);
-        crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher);
+        for seat in state.seats.ids() {
+            crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher, seat);
+        }
     }
 
     fn apply_layout(
@@ -765,7 +781,9 @@ impl ZwlrLayerSurfaceV1 {
             }
             self.send_closed(dispatcher);
             dispatcher.dispatch(crate::clients::ClientManagerAction::LayerShellLayoutChanged);
-            crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher);
+            for seat in state.seats.ids() {
+                crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher, seat);
+            }
             return;
         }
 
@@ -1424,7 +1442,9 @@ impl Object for ZwlrLayerSurfaceV1 {
         state.unregister_layer_surface_object(this);
         self.unregister_from_manager(state);
         dispatcher.dispatch(crate::clients::ClientManagerAction::LayerShellLayoutChanged);
-        crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher);
+        for seat in state.seats.ids() {
+            crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher, seat);
+        }
     }
 }
 
@@ -1983,11 +2003,12 @@ mod tests {
         crate::input::refresh_keyboard_focus_with_snapshot(
             &mut state,
             &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(snapshot),
         );
 
         assert_eq!(
-            state.seat.keyboard_focus(),
+            state.seats.seat0.keyboard_focus(),
             Some(crate::input::SurfaceFocus::new(overlay_root))
         );
     }
@@ -2087,7 +2108,7 @@ mod tests {
             matches!(action, ClientManagerAction::Close { .. })
         }));
         assert_eq!(
-            state.seat.keyboard_focus(),
+            state.seats.seat0.keyboard_focus(),
             Some(crate::input::SurfaceFocus::new(surface_resolved))
         );
     }
@@ -2118,9 +2139,13 @@ mod tests {
         crate::input::focus::set_keyboard_focus(
             &mut state,
             &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(crate::input::SurfaceFocus::new(window_root)),
         );
-        assert_eq!(state.seat.keyboard_focus(), Some(crate::input::SurfaceFocus::new(window_root)));
+        assert_eq!(
+            state.seats.seat0.keyboard_focus(),
+            Some(crate::input::SurfaceFocus::new(window_root))
+        );
 
         let layer_surface_root_id = WlSurfaceId::from(21u32);
         let (layer_root, _) = client.insert_object(
@@ -2168,11 +2193,19 @@ mod tests {
         crate::input::focus::set_keyboard_focus(
             &mut state,
             &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(crate::input::SurfaceFocus::new(layer_root)),
         );
-        state.seat.pointer_pos = (900.0, 700.0);
-        crate::input::focus::refresh_pointer_focus_only(&mut state, &mut dispatcher);
-        assert_eq!(state.seat.keyboard_focus(), Some(crate::input::SurfaceFocus::new(layer_root)));
+        state.seats.seat0.pointer_pos = (900.0, 700.0);
+        crate::input::focus::refresh_pointer_focus_only(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
+        assert_eq!(
+            state.seats.seat0.keyboard_focus(),
+            Some(crate::input::SurfaceFocus::new(layer_root))
+        );
 
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
@@ -2184,7 +2217,10 @@ mod tests {
         }
 
         assert!(!client.contains_object(layer_id, &state));
-        assert_eq!(state.seat.keyboard_focus(), Some(crate::input::SurfaceFocus::new(window_root)));
+        assert_eq!(
+            state.seats.seat0.keyboard_focus(),
+            Some(crate::input::SurfaceFocus::new(window_root))
+        );
     }
 
     #[test]

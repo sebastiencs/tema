@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     rc::Rc,
     time::Instant,
 };
@@ -76,6 +76,7 @@ fn monotonic_time_msec() -> u32 {
 
 pub(crate) fn should_focus_new_toplevel_on_map(
     state: &State,
+    seat: crate::seats::SeatId,
     root_surface: Resolved<WlSurfaceId>,
 ) -> bool {
     if !root_surface.exists(state) {
@@ -84,18 +85,42 @@ pub(crate) fn should_focus_new_toplevel_on_map(
     if !root_participates_in_input(state, root_surface) {
         return false;
     }
-    if state.seat.popup_grab_client().is_some() {
+    if state.seats[seat].popup_grab_client().is_some() {
+        return false;
+    }
+    // A fresh transient seat (a remote user's) has no focus and its pointer starts on
+    // seat0's output: it must not grab every new window there.
+    if state.seats[seat].origin() == crate::seats::SeatOrigin::Transient
+        && state.seats[seat].keyboard_focus().is_none()
+    {
         return false;
     }
     let Some(new_workspace_id) = state.root_surface_workspace(root_surface) else {
         return false;
     };
     let focused_workspace_id = state
-        .focused_root_surface()
+        .focused_root_surface_for_seat(seat)
         .and_then(|focused_root| state.root_surface_workspace(focused_root));
-    focused_workspace_id
+    if !focused_workspace_id
         .map(|workspace_id| workspace_id == new_workspace_id)
         .unwrap_or(true)
+    {
+        return false;
+    }
+    // With several seats, only the seats working on the window's output take
+    // focus; a lone seat keeps the workspace-only rule.
+    if state.seats.len() > 1 {
+        // A workspace group may span several outputs: any of them qualifies.
+        let window_outputs = state.workspace_output_ids(new_workspace_id);
+        if !window_outputs.is_empty()
+            && !state
+                .active_output_id_for_seat(seat)
+                .is_some_and(|output| window_outputs.contains(&output))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 enum PostWlSurface {
@@ -104,7 +129,7 @@ enum PostWlSurface {
     },
     ClearFocusAfterDestroy {
         closed_window: Option<crate::input::focus::ClosedWindowFocus>,
-        released_keyboard: Option<crate::input::SurfaceFocus>,
+        released_keyboard: Vec<(crate::seats::SeatId, crate::input::SurfaceFocus)>,
     },
     FocusSuccessorAfterClose(crate::input::focus::ClosedWindowFocus),
     CancelTiledDrag {
@@ -133,12 +158,15 @@ impl PostAction for PostWlSurface {
     ) {
         match *self {
             PostWlSurface::FocusNewToplevel { root_surface } => {
-                if should_focus_new_toplevel_on_map(state, root_surface) {
-                    set_keyboard_focus_from_surface(
-                        state,
-                        dispatcher,
-                        Some(SurfaceFocus::new(root_surface)),
-                    );
+                for seat in state.seats.ids() {
+                    if should_focus_new_toplevel_on_map(state, seat, root_surface) {
+                        set_keyboard_focus_from_surface(
+                            state,
+                            dispatcher,
+                            seat,
+                            Some(SurfaceFocus::new(root_surface)),
+                        );
+                    }
                 }
             }
             PostWlSurface::ClearFocusAfterDestroy { closed_window, released_keyboard } => {
@@ -153,13 +181,15 @@ impl PostAction for PostWlSurface {
                 crate::input::focus::refocus_after_focused_window_unmap(state, dispatcher, close);
             }
             PostWlSurface::CancelTiledDrag { root } => {
-                let interactive = matches!(
-                    state.seat.pointer_interactive_grab,
-                    Some(crate::input::ActiveGrabState::MoveTiled(session))
-                        if session.root_surface == root
-                );
-                if interactive {
-                    crate::input::abort_pointer_interactive_grab(state, dispatcher, 0);
+                for seat in state.seats.ids() {
+                    let interactive = matches!(
+                        state.seats[seat].pointer_interactive_grab,
+                        Some(crate::input::ActiveGrabState::MoveTiled(session))
+                            if session.root_surface == root
+                    );
+                    if interactive {
+                        crate::input::abort_pointer_interactive_grab(state, dispatcher, seat, 0);
+                    }
                 }
             }
             PostWlSurface::DetachToplevelDrag { root } => {
@@ -344,12 +374,15 @@ pub struct WlSurface {
     preferred_fractional_scale_sent: Option<u32>,
     preferred_buffer_scale_sent: Option<i32>,
     preferred_buffer_transform_sent: Option<u32>,
-    pointer_constraint: Option<SurfacePointerConstraint>,
+    /// At most one lock or confine per seat.
+    pointer_constraints: BTreeMap<crate::seats::SeatId, SurfacePointerConstraint>,
     idle_inhibitors: Vec<Resolved<ZwpIdleInhibitorV1Id>>,
-    shortcuts_inhibitor: Option<Resolved<ZwpKeyboardShortcutsInhibitorV1Id>>,
-    /// The user toggled shortcuts back on for this surface; a re-created inhibitor
-    /// starts disabled until the user grants it again.
-    shortcuts_inhibit_denied: bool,
+    /// At most one inhibitor per seat.
+    shortcuts_inhibitors:
+        BTreeMap<crate::seats::SeatId, Resolved<ZwpKeyboardShortcutsInhibitorV1Id>>,
+    /// Seats whose user toggled shortcuts back on for this surface; a re-created
+    /// inhibitor of that seat starts disabled until the user grants it again.
+    shortcuts_inhibit_denied: BTreeSet<crate::seats::SeatId>,
     lock_surface: Option<Resolved<ExtSessionLockSurfaceV1Id>>,
     xwayland_surface_object: Option<Resolved<XwaylandSurfaceV1Id>>,
     /// Serial applied by a successful commit. `None` until then.
@@ -431,11 +464,12 @@ struct Pending {
     input_region: Option<RegionValue>,
     opaque_region: Option<RegionValue>,
     /// `None` means `set_region` was not called. `Some(None)` is a null region.
-    pointer_constraint_region: Option<Option<RegionValue>>,
+    /// Per seat. A missing entry means `set_region` was not called; `Some(None)` is a null region.
+    pointer_constraint_region: BTreeMap<crate::seats::SeatId, Option<RegionValue>>,
     /// `None` means this commit does not change the blur region.
     /// `Some(None)` removes it. `Some(Some(_))` sets the copied region.
     blur_region: Option<Option<RegionValue>>,
-    pointer_constraint_hint: Option<(f32, f32)>,
+    pointer_constraint_hint: BTreeMap<crate::seats::SeatId, (f32, f32)>,
     xwayland_serial: Option<u64>,
     /// `wp_fifo_v1.set_barrier` of this commit.
     fifo_set_barrier: bool,
@@ -463,8 +497,8 @@ impl Default for Pending {
             damage_buffer: Vec::new(),
             input_region: None,
             opaque_region: None,
-            pointer_constraint_region: None,
-            pointer_constraint_hint: None,
+            pointer_constraint_region: BTreeMap::new(),
+            pointer_constraint_hint: BTreeMap::new(),
             blur_region: None,
             xwayland_serial: None,
             fifo_set_barrier: false,
@@ -806,10 +840,10 @@ impl WlSurface {
             preferred_fractional_scale_sent: None,
             preferred_buffer_scale_sent: None,
             preferred_buffer_transform_sent: None,
-            pointer_constraint: None,
+            pointer_constraints: BTreeMap::new(),
             idle_inhibitors: Vec::new(),
-            shortcuts_inhibitor: None,
-            shortcuts_inhibit_denied: false,
+            shortcuts_inhibitors: BTreeMap::new(),
+            shortcuts_inhibit_denied: BTreeSet::new(),
             lock_surface: None,
             xwayland_surface_object: None,
             xwayland_serial: None,
@@ -845,26 +879,41 @@ impl WlSurface {
         detach_destroyed_surface(std::mem::take(&mut self.idle_inhibitors), state);
     }
 
+    /// The inhibitor `seat` holds on this surface.
     pub(crate) fn shortcuts_inhibitor(
         &self,
+        seat: crate::seats::SeatId,
     ) -> Option<Resolved<ZwpKeyboardShortcutsInhibitorV1Id>> {
-        self.shortcuts_inhibitor
+        self.shortcuts_inhibitors.get(&seat).copied()
     }
 
-    pub(crate) fn shortcuts_inhibit_denied(&self) -> bool {
-        self.shortcuts_inhibit_denied
+    pub(crate) fn shortcuts_inhibit_denied(&self, seat: crate::seats::SeatId) -> bool {
+        self.shortcuts_inhibit_denied.contains(&seat)
     }
 
-    pub(crate) fn set_shortcuts_inhibit_denied(&mut self, denied: bool) {
-        self.shortcuts_inhibit_denied = denied;
+    pub(crate) fn set_shortcuts_inhibit_denied(
+        &mut self,
+        seat: crate::seats::SeatId,
+        denied: bool,
+    ) {
+        if denied {
+            self.shortcuts_inhibit_denied.insert(seat);
+        } else {
+            self.shortcuts_inhibit_denied.remove(&seat);
+        }
     }
 
     pub(crate) fn set_shortcuts_inhibitor(
         &mut self,
+        seat: crate::seats::SeatId,
         inhibitor: Resolved<ZwpKeyboardShortcutsInhibitorV1Id>,
     ) {
-        debug_assert!(self.shortcuts_inhibitor.is_none());
-        self.shortcuts_inhibitor = Some(inhibitor);
+        // Inert inhibitors of removed seats share the tombstone key and may replace each other.
+        debug_assert!(
+            seat == crate::seats::SeatId::TOMBSTONE
+                || !self.shortcuts_inhibitors.contains_key(&seat)
+        );
+        self.shortcuts_inhibitors.insert(seat, inhibitor);
     }
 
     /// Only clears when `inhibitor` is the attached one.
@@ -872,40 +921,66 @@ impl WlSurface {
         &mut self,
         inhibitor: Resolved<ZwpKeyboardShortcutsInhibitorV1Id>,
     ) {
-        if self.shortcuts_inhibitor == Some(inhibitor) {
-            self.shortcuts_inhibitor = None;
-        }
+        self.shortcuts_inhibitors
+            .retain(|_, attached| *attached != inhibitor);
     }
 
     fn release_shortcuts_inhibitor(&mut self, state: &mut State) {
-        crate::wayland_objects::zwp_keyboard_shortcuts_inhibitor_v1::detach_destroyed_surface(
-            self.shortcuts_inhibitor.take(),
-            state,
-        );
-    }
-
-    pub(crate) fn pointer_constraint(&self) -> Option<SurfacePointerConstraint> {
-        self.pointer_constraint
-    }
-
-    pub(crate) fn set_pointer_constraint(&mut self, constraint: SurfacePointerConstraint) {
-        self.pointer_constraint = Some(constraint);
-    }
-
-    pub(crate) fn clear_pointer_constraint(&mut self, expected: SurfacePointerConstraint) {
-        if self.pointer_constraint == Some(expected) {
-            self.pointer_constraint = None;
-            self.pending.pointer_constraint_region = None;
-            self.pending.pointer_constraint_hint = None;
+        for inhibitor in std::mem::take(&mut self.shortcuts_inhibitors).into_values() {
+            crate::wayland_objects::zwp_keyboard_shortcuts_inhibitor_v1::detach_destroyed_surface(
+                Some(inhibitor),
+                state,
+            );
         }
     }
 
-    pub(crate) fn set_pending_pointer_constraint_region(&mut self, region: Option<RegionValue>) {
-        self.pending.pointer_constraint_region = Some(region);
+    /// The lock or confine `seat` holds on this surface.
+    pub(crate) fn pointer_constraint(
+        &self,
+        seat: crate::seats::SeatId,
+    ) -> Option<SurfacePointerConstraint> {
+        self.pointer_constraints.get(&seat).copied()
     }
 
-    pub(crate) fn set_pending_pointer_constraint_hint(&mut self, hint: (f32, f32)) {
-        self.pending.pointer_constraint_hint = Some(hint);
+    pub(crate) fn has_pointer_constraints(&self) -> bool {
+        !self.pointer_constraints.is_empty()
+    }
+
+    pub(crate) fn set_pointer_constraint(
+        &mut self,
+        seat: crate::seats::SeatId,
+        constraint: SurfacePointerConstraint,
+    ) {
+        self.pointer_constraints.insert(seat, constraint);
+    }
+
+    pub(crate) fn clear_pointer_constraint(&mut self, expected: SurfacePointerConstraint) {
+        let Some(seat) = self
+            .pointer_constraints
+            .iter()
+            .find_map(|(seat, constraint)| (*constraint == expected).then_some(*seat))
+        else {
+            return;
+        };
+        self.pointer_constraints.remove(&seat);
+        self.pending.pointer_constraint_region.remove(&seat);
+        self.pending.pointer_constraint_hint.remove(&seat);
+    }
+
+    pub(crate) fn set_pending_pointer_constraint_region(
+        &mut self,
+        seat: crate::seats::SeatId,
+        region: Option<RegionValue>,
+    ) {
+        self.pending.pointer_constraint_region.insert(seat, region);
+    }
+
+    pub(crate) fn set_pending_pointer_constraint_hint(
+        &mut self,
+        seat: crate::seats::SeatId,
+        hint: (f32, f32),
+    ) {
+        self.pending.pointer_constraint_hint.insert(seat, hint);
     }
 
     pub fn set_syncobj_surface_object(
@@ -3016,7 +3091,7 @@ impl WlSurface {
 
         Self::discard_feedbacks(client, state, dispatcher, previous_feedbacks);
 
-        if self.pointer_constraint().is_some() {
+        if self.has_pointer_constraints() {
             dispatcher.dispatch_post_action(crate::input::pointer_lock::RecheckPointerLock);
         }
 
@@ -3077,24 +3152,28 @@ impl WlSurface {
             self.committed_content_type = update.content_type;
             dispatcher.dispatch_post_action(PostWlSurface::ContentTypeChanged { surface: this });
         }
-        if let Some(pointer_constraint) = &update.pointer_constraint {
+        for pointer_constraint in &update.pointer_constraints {
             apply_pointer_constraint_commit(
                 self,
+                pointer_constraint.seat,
                 pointer_constraint.constraint,
                 state,
                 pointer_constraint.region.clone(),
                 pointer_constraint.hint,
             );
         }
-        if self.pointer_constraint().is_some() {
+        if self.has_pointer_constraints() {
             dispatcher.dispatch_post_action(crate::input::pointer_lock::RecheckPointerLock);
         }
         let last_seq = update.last_seq;
         let payload = update.payload;
         let mut changed = self.apply_surface_payload(client, state, dispatcher, &payload);
-        changed |= state
-            .seat
-            .apply_cursor_surface_offset(this, payload.offset.0, payload.offset.1);
+        let mut cursor_changed = false;
+        for (_, seat_state) in state.seats.iter_mut() {
+            cursor_changed |=
+                seat_state.apply_cursor_surface_offset(this, payload.offset.0, payload.offset.1);
+        }
+        changed |= cursor_changed;
         changed |= self.apply_tree(state, &update.tree);
         changed |= self.apply_children(client, state, dispatcher, update.children);
         let (discarded_feedbacks, needs_presentation_frame) =
@@ -3278,11 +3357,18 @@ impl WlSurface {
             std::mem::take(&mut self.pending_frame_callbacks),
             std::mem::take(&mut self.pending_presentation_feedbacks),
         );
-        let region = self.pending.pointer_constraint_region.take();
-        let hint = self.pending.pointer_constraint_hint.take();
-        update.pointer_constraint = self
-            .pointer_constraint()
-            .map(|constraint| PointerConstraintUpdate { constraint, region, hint });
+        let mut regions = std::mem::take(&mut self.pending.pointer_constraint_region);
+        let mut hints = std::mem::take(&mut self.pending.pointer_constraint_hint);
+        update.pointer_constraints = self
+            .pointer_constraints
+            .iter()
+            .map(|(seat, constraint)| PointerConstraintUpdate {
+                seat: *seat,
+                constraint: *constraint,
+                region: regions.remove(seat),
+                hint: hints.remove(seat),
+            })
+            .collect();
         update.xwayland_serial = self.pending.xwayland_serial.take();
         update.fifo_set_barrier = std::mem::take(&mut self.pending.fifo_set_barrier);
         update.fifo_wait_barrier = std::mem::take(&mut self.pending.fifo_wait_barrier);
@@ -3656,6 +3742,20 @@ impl WlSurface {
         }
 
         if this.role == Role::InputPopup {
+            dispatcher.dispatch_post_action(crate::input::ime::RepositionInputPopups);
+        } else if state.seats.iter().any(|(_, seat_state)| {
+            !seat_state.ime.input_popups().is_empty()
+                && seat_state.ime.active_text_input().is_some()
+                && seat_state
+                    .keyboard_focus()
+                    .is_some_and(|focus| focus.surface == resolved_surface)
+        }) {
+            // The surface with the caret moved or resized: keep the candidate
+            // window next to the cursor rectangle. Only while a text input is
+            // active, and only for the focused surface: `reposition_popups`
+            // always damages and refreshes outputs, and an input method such as
+            // fcitx5 keeps a popup object alive from startup, so a looser test
+            // would add that work to every commit of every surface.
             dispatcher.dispatch_post_action(crate::input::ime::RepositionInputPopups);
         }
 
@@ -4338,10 +4438,19 @@ impl WlSurface {
             begin_managed_toplevel_close_surface(state, window, object, self, dispatcher);
         }
         let scene_bounds = state.surface_scene_bounds_with_ref(object, self);
-        state.seat.clear_cursor_surface(object);
+        for seat in state.seats.ids() {
+            state.seats[seat].clear_cursor_surface(object);
+        }
         let geometry = self.pointer_lock_warp_geometry();
-        let constraint = self.pointer_constraint.take();
-        defunct_pointer_constraint(constraint, state, dispatcher, true, Some(geometry));
+        for constraint in std::mem::take(&mut self.pointer_constraints).into_values() {
+            defunct_pointer_constraint(
+                Some(constraint),
+                state,
+                dispatcher,
+                true,
+                Some(geometry.clone()),
+            );
+        }
         self.release_idle_inhibitors(state);
         self.release_shortcuts_inhibitor(state);
         crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::retire_surface(state, object);
@@ -4363,14 +4472,17 @@ impl WlSurface {
         // is the only one that still names the focused close. It is used only
         // while this surface still owns the keyboard.
         let remembered = self.closed_window_focus.take();
-        let closed_window = if let Some(close) = remembered {
-            // This surface is grabbed, and `destroy_window` already dropped the
-            // managed window, so resolving its root would try_ref a grabbed id.
-            let still_focused = state
-                .seat
-                .keyboard_focus()
-                .is_some_and(|focus| focus.surface == object);
-            still_focused.then_some(close)
+        let closed_window = if let Some(mut close) = remembered {
+            // This surface is grabbed and `destroy_window` already dropped the
+            // managed window, so keep only seats whose focus is still this surface.
+            close.seats.retain(|seat| {
+                state
+                    .seats
+                    .get(*seat)
+                    .and_then(|seat_state| seat_state.keyboard_focus())
+                    .is_some_and(|focus| focus.surface == object)
+            });
+            (!close.seats.is_empty()).then_some(close)
         } else {
             crate::input::focus::focused_window_close(state, object)
         };
@@ -4561,8 +4673,9 @@ impl Object for WlSurface {
                 begin_managed_toplevel_close_surface(state, window, resolved, self, dispatcher);
             }
         }
-        let constraint = self.pointer_constraint.take();
-        defunct_pointer_constraint(constraint, state, dispatcher, false, None);
+        for constraint in std::mem::take(&mut self.pointer_constraints).into_values() {
+            defunct_pointer_constraint(Some(constraint), state, dispatcher, false, None);
+        }
         self.release_idle_inhibitors(state);
         self.release_shortcuts_inhibitor(state);
         if let Some(waiter) = self.acquire_waiter.take() {
@@ -5212,27 +5325,36 @@ mod tests {
         );
 
         // Captured for lock A, applied after the surface switched to lock B.
+        surface.grab(&mut state).set_pointer_constraint(
+            crate::seats::SeatId::SEAT0,
+            SurfacePointerConstraint::Lock(lock_a),
+        );
         surface
             .grab(&mut state)
-            .set_pointer_constraint(SurfacePointerConstraint::Lock(lock_a));
-        surface
-            .grab(&mut state)
-            .set_pending_pointer_constraint_region(Some(region_value(1, 1, 5, 5)));
+            .set_pending_pointer_constraint_region(
+                crate::seats::SeatId::SEAT0,
+                Some(region_value(1, 1, 5, 5)),
+            );
         let update = capture_update(&mut client, &mut state, &mut dispatcher, surface);
-        surface
-            .grab(&mut state)
-            .set_pointer_constraint(SurfacePointerConstraint::Lock(lock_b));
+        surface.grab(&mut state).set_pointer_constraint(
+            crate::seats::SeatId::SEAT0,
+            SurfacePointerConstraint::Lock(lock_b),
+        );
         apply_captured(&mut client, &mut state, &mut dispatcher, surface, update);
         assert!(lock_a.try_ref(&state).unwrap().region().is_none());
         assert!(lock_b.try_ref(&state).unwrap().region().is_none());
 
         // The same constraint at apply time takes the region.
+        surface.grab(&mut state).set_pointer_constraint(
+            crate::seats::SeatId::SEAT0,
+            SurfacePointerConstraint::Lock(lock_b),
+        );
         surface
             .grab(&mut state)
-            .set_pointer_constraint(SurfacePointerConstraint::Lock(lock_b));
-        surface
-            .grab(&mut state)
-            .set_pending_pointer_constraint_region(Some(region_value(2, 2, 3, 3)));
+            .set_pending_pointer_constraint_region(
+                crate::seats::SeatId::SEAT0,
+                Some(region_value(2, 2, 3, 3)),
+            );
         let update = capture_update(&mut client, &mut state, &mut dispatcher, surface);
         apply_captured(&mut client, &mut state, &mut dispatcher, surface, update);
         assert!(lock_b.try_ref(&state).unwrap().region().is_some());
@@ -5268,12 +5390,16 @@ mod tests {
         parent.grab(&mut state).add_pending_child(child);
         child.grab(&mut state).assign_subsurface(subsurface, parent);
         child.grab(&mut state).set_subsurface_sync_mode(true);
+        child.grab(&mut state).set_pointer_constraint(
+            crate::seats::SeatId::SEAT0,
+            SurfacePointerConstraint::Lock(lock),
+        );
         child
             .grab(&mut state)
-            .set_pointer_constraint(SurfacePointerConstraint::Lock(lock));
-        child
-            .grab(&mut state)
-            .set_pending_pointer_constraint_region(Some(region_value(1, 1, 5, 5)));
+            .set_pending_pointer_constraint_region(
+                crate::seats::SeatId::SEAT0,
+                Some(region_value(1, 1, 5, 5)),
+            );
 
         // A synchronized child's commit is cached, so the lock is untouched.
         commit_surface(&mut client, &mut state, &mut dispatcher, child);
@@ -5442,13 +5568,13 @@ mod tests {
         state.register_root_surface(surface_resolved);
         let surface_id = WlSurfaceId::from(5);
 
-        assert!(state.seat.set_cursor_surface(
+        assert!(state.seats.seat0.set_cursor_surface(
             crate::clients::Resolved::new(client.client_id(), surface_id, object_id),
             1,
             2,
         ));
         assert!(matches!(
-            state.seat.visible_cursor_source(),
+            state.seats.seat0.visible_cursor_source(),
             Some(CursorSourceRef::Surface { cursor })
                 if cursor.surface.client_id() == client.client_id()
                     && cursor.surface.object_id() == object_id
@@ -5457,7 +5583,7 @@ mod tests {
         let mut surface = state.objects.grab_object::<WlSurface>(object_id);
         surface.delete_self(&mut client, &mut state, &mut client_dispatcher);
 
-        assert!(state.seat.visible_cursor_source().is_none());
+        assert!(state.seats.seat0.visible_cursor_source().is_none());
     }
 
     #[test]
@@ -6078,7 +6204,7 @@ mod tests {
         assert!(dispatcher.test_has_queued_action::<VisualAnimationPumpAction>(|action| {
             matches!(action, VisualAnimationPumpAction::Kick)
         }));
-        assert!(state.seat.keyboard_focus.is_none());
+        assert!(state.seats.seat0.keyboard_focus.is_none());
     }
 
     fn mapped_xdg_toplevel(
@@ -6325,7 +6451,12 @@ mod tests {
         }
         let before = pending_toplevel_configures(&state, &client, xdg_surface_id);
         let root_surface = root(&state, surface_object_id);
-        set_keyboard_focus(&mut state, &mut dispatcher, Some(SurfaceFocus::new(root_surface)));
+        set_keyboard_focus(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            Some(SurfaceFocus::new(root_surface)),
+        );
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             client.test_reconfigure_mapped_toplevels(&mut state, &mut client_dispatcher);
@@ -6547,11 +6678,11 @@ mod tests {
         let first_root = root(&state, first_surface);
         let second_root = root(&state, second_surface);
         let first_window = state.window_for_root(first_root).expect("first window");
-        state.seat.pointer_pos = (100.0, 50.0);
+        state.seats.seat0.pointer_pos = (100.0, 50.0);
         let (workspace, drags) = state
             .begin_window_edge_drags(first_window, crate::tiling::EDGE_RIGHT)
             .expect("left leaf should support right-edge resize");
-        state.seat.start_toplevel_tiled_resize(
+        state.seats.seat0.start_toplevel_tiled_resize(
             workspace,
             drags,
             crate::tiling::EDGE_RIGHT,
@@ -6559,8 +6690,12 @@ mod tests {
         );
         let _ = dispatcher.test_take_queued_actions::<ClientManagerAction>();
 
-        state.seat.pointer_pos = (110.0, 50.0);
-        assert!(crate::input::apply_pointer_interactive_grab(&mut state, &mut dispatcher));
+        state.seats.seat0.pointer_pos = (110.0, 50.0);
+        assert!(crate::input::apply_pointer_interactive_grab(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0
+        ));
         let actions = dispatcher.test_take_queued_actions::<ClientManagerAction>();
         let mut stepped = actions.iter().filter_map(|action| match action {
             ClientManagerAction::TiledResizeStep { roots } => Some(roots.clone()),
@@ -6579,7 +6714,11 @@ mod tests {
             .iter()
             .any(|action| matches!(action, ClientManagerAction::WorkspaceStateChanged)));
 
-        assert!(crate::input::apply_pointer_interactive_grab(&mut state, &mut dispatcher));
+        assert!(crate::input::apply_pointer_interactive_grab(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0
+        ));
         assert!(dispatcher
             .test_take_queued_actions::<ClientManagerAction>()
             .is_empty());
@@ -6856,7 +6995,7 @@ mod tests {
         let surface_object_id =
             map_closing_candidate(&mut state, &mut client, &mut dispatcher, 231);
         let focused = root(&state, surface_object_id);
-        state.seat.keyboard_focus =
+        state.seats.seat0.keyboard_focus =
             Some(focus_for_surface(focused.client_id(), focused.wayland_id(), surface_object_id));
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
@@ -6920,16 +7059,18 @@ mod tests {
             set_keyboard_focus(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(SurfaceFocus::new(remaining)),
             );
             set_keyboard_focus(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(SurfaceFocus::new(closing)),
             );
         }
         let (x, y) = surface_origin(&state, closing_id);
-        state.seat.pointer_pos = (x as f64 + 1.0, y as f64 + 1.0);
+        state.seats.seat0.pointer_pos = (x as f64 + 1.0, y as f64 + 1.0);
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             {
@@ -6938,7 +7079,14 @@ mod tests {
             }
             client_dispatcher.drain_post_actions(&mut client, &mut state);
         }
-        assert_eq!(state.seat.keyboard_focus().map(|focus| focus.surface), Some(remaining));
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(remaining)
+        );
     }
 
     #[test]
@@ -6954,26 +7102,28 @@ mod tests {
         let remaining = root(&state, remaining_id);
         let (keyboard, _) =
             client.insert_object(&mut state, WlKeyboard::new(WlKeyboardId::from(80)));
-        state.seat.register_keyboard(keyboard);
+        state.seats.seat0.register_keyboard(keyboard);
         let (pointer, _) =
             client.insert_object(&mut state, WlPointer::new(WlPointerId::from(81), 5));
-        state.seat.register_pointer(pointer);
+        state.seats.seat0.register_pointer(pointer);
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             set_keyboard_focus(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(SurfaceFocus::new(remaining)),
             );
             set_keyboard_focus(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(SurfaceFocus::new(closing)),
             );
         }
         let (x, y) = surface_origin(&state, closing_id);
-        state.seat.pointer_pos = (x as f64 + 1.0, y as f64 + 1.0);
-        state.seat.pointer_focus = Some(SurfaceFocusPick {
+        state.seats.seat0.pointer_pos = (x as f64 + 1.0, y as f64 + 1.0);
+        state.seats.seat0.pointer_focus = Some(SurfaceFocusPick {
             target: SurfaceFocus::new(closing),
             rect: SurfaceRect { x, y, width: 8, height: 8 },
         });
@@ -7019,8 +7169,22 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(state.seat.keyboard_focus().map(|focus| focus.surface), Some(remaining));
-        assert_ne!(state.seat.pointer_focus.map(|focus| focus.target.surface), Some(closing));
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(remaining)
+        );
+        assert_ne!(
+            state
+                .seats
+                .seat0
+                .pointer_focus
+                .map(|focus| focus.target.surface),
+            Some(closing)
+        );
     }
 
     #[test]
@@ -7034,12 +7198,13 @@ mod tests {
         let closing = root(&state, closing_id);
         let (keyboard, _) =
             client.insert_object(&mut state, WlKeyboard::new(WlKeyboardId::from(82)));
-        state.seat.register_keyboard(keyboard);
+        state.seats.seat0.register_keyboard(keyboard);
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             set_keyboard_focus(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(SurfaceFocus::new(closing)),
             );
         }
@@ -7060,7 +7225,7 @@ mod tests {
                 matches!(action, crate::xwayland::XwaylandAction::KeyboardFocus)
             });
         assert!(after > before);
-        assert!(state.seat.keyboard_focus().is_none());
+        assert!(state.seats.seat0.keyboard_focus().is_none());
     }
 
     #[test]
@@ -7078,11 +7243,12 @@ mod tests {
             set_keyboard_focus(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(SurfaceFocus::new(focused)),
             );
         }
         let (x, y) = surface_origin(&state, closing_id);
-        state.seat.pointer_pos = (x as f64 + 1.0, y as f64 + 1.0);
+        state.seats.seat0.pointer_pos = (x as f64 + 1.0, y as f64 + 1.0);
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             {
@@ -7091,7 +7257,14 @@ mod tests {
             }
             client_dispatcher.drain_post_actions(&mut client, &mut state);
         }
-        assert_eq!(state.seat.keyboard_focus().map(|focus| focus.surface), Some(focused));
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(focused)
+        );
     }
 
     #[test]
@@ -7110,11 +7283,13 @@ mod tests {
             set_keyboard_focus(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(SurfaceFocus::new(remaining)),
             );
             set_keyboard_focus(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(SurfaceFocus::new(closing)),
             );
         }
@@ -7134,7 +7309,14 @@ mod tests {
             }
             client_dispatcher.drain_post_actions(&mut client, &mut state);
         }
-        assert_eq!(state.seat.keyboard_focus().map(|focus| focus.surface), Some(remaining));
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(remaining)
+        );
     }
 
     #[test]
@@ -7286,7 +7468,7 @@ mod tests {
         assert!(dispatcher.test_has_queued_action::<VisualAnimationPumpAction>(|action| {
             matches!(action, VisualAnimationPumpAction::Kick)
         }));
-        assert!(state.seat.keyboard_focus.is_none());
+        assert!(state.seats.seat0.keyboard_focus.is_none());
     }
 
     #[test]
@@ -9347,9 +9529,181 @@ mod tests {
             .floating
             .stack = vec![window];
 
-        assert!(!super::should_focus_new_toplevel_on_map(&state, surface_resolved));
+        assert!(!super::should_focus_new_toplevel_on_map(
+            &state,
+            crate::seats::SeatId::SEAT0,
+            surface_resolved
+        ));
         state.managed_window_mut(surface_resolved).unwrap().mapped = true;
-        assert!(super::should_focus_new_toplevel_on_map(&state, surface_resolved));
+        assert!(super::should_focus_new_toplevel_on_map(
+            &state,
+            crate::seats::SeatId::SEAT0,
+            surface_resolved
+        ));
+    }
+
+    #[test]
+    fn focus_on_map_with_several_seats_follows_the_window_output() {
+        use crate::seats::SeatId;
+        let mut state = state_for_tests();
+        let backend_a = BackendOutputRef::new(DrmId::from(0usize));
+        let backend_b = BackendOutputRef::new(DrmId::from(1usize));
+        let out_a = state.insert_output(test_output_with_crtc_name(backend_a, 1, 0, 0, 100, 100));
+        let out_b = state.insert_output(test_output_with_crtc_name(backend_b, 2, 100, 0, 100, 100));
+        let ws_a = state.active_workspace_for_output(out_a).unwrap();
+        let ws_b = state.active_workspace_for_output(out_b).unwrap();
+        let mut make = |state: &mut State, id: u32, ws| {
+            let (surface, _) = Client::new_for_tests(ClientId::from_raw(4)).insert_object(
+                state,
+                WlSurface::new(WlSurfaceId::from(id), ClientId::from_raw(4), 6),
+            );
+            state.register_root_surface(surface);
+            crate::test_support::insert_window(state, surface);
+            let _ = state.assign_root_surface_to_workspace(surface, ws);
+            let window = state.window_for_root(surface).unwrap();
+            state
+                .workspaces
+                .try_get_mut(ws)
+                .unwrap()
+                .layout
+                .floating
+                .stack = vec![window];
+            state.managed_window_mut(surface).unwrap().mapped = true;
+            surface
+        };
+        let new_on_a = make(&mut state, 44, ws_a);
+        let other_on_b = make(&mut state, 45, ws_b);
+        let focus_of = |state: &mut State, seat, surface| {
+            let mut dispatcher = Dispatcher::default();
+            crate::input::set_keyboard_focus(
+                state,
+                &mut dispatcher,
+                seat,
+                Some(SurfaceFocus::new(surface)),
+            );
+        };
+        // One seat: unchanged, whatever its pointer says.
+        state.seats.seat0.pointer_pos = (150.0, 10.0);
+        assert!(super::should_focus_new_toplevel_on_map(&state, SeatId::SEAT0, new_on_a));
+
+        let seat1 = state.seats.insert_test_seat("seat1");
+        let seat2 = state.seats.insert_test_seat("seat2");
+        state.seats.seat0.pointer_pos = (10.0, 10.0);
+        state.seats[seat1].pointer_pos = (150.0, 10.0);
+        state.seats[seat2].pointer_pos = (10.0, 10.0);
+        focus_of(&mut state, seat1, other_on_b);
+
+        // seat0 (no focus, output A) takes it; seat1 (focus on B) does not.
+        assert!(super::should_focus_new_toplevel_on_map(&state, SeatId::SEAT0, new_on_a));
+        assert!(!super::should_focus_new_toplevel_on_map(&state, seat1, new_on_a));
+        // No focus but on the other output: does not take it.
+        let seat3 = state.seats.insert_test_seat("seat3");
+        state.seats[seat3].pointer_pos = (150.0, 10.0);
+        assert!(!super::should_focus_new_toplevel_on_map(&state, seat3, new_on_a));
+        // No focus on the same output: takes it.
+        assert!(super::should_focus_new_toplevel_on_map(&state, seat2, new_on_a));
+        // Focus on the same workspace and output: takes it.
+        let old_on_a = make(&mut state, 46, ws_a);
+        let seat4 = state.seats.insert_test_seat("seat4");
+        state.seats[seat4].pointer_pos = (10.0, 10.0);
+        focus_of(&mut state, seat4, old_on_a);
+        assert!(super::should_focus_new_toplevel_on_map(&state, seat4, new_on_a));
+    }
+
+    #[test]
+    fn a_seat_on_any_output_of_a_workspace_group_takes_focus_on_map() {
+        use crate::seats::SeatId;
+        let mut state = state_for_tests();
+        let backend_a = BackendOutputRef::new(DrmId::from(0usize));
+        let backend_b = BackendOutputRef::new(DrmId::from(1usize));
+        let backend_c = BackendOutputRef::new(DrmId::from(2usize));
+        let out_a = state.insert_output(test_output_with_crtc_name(backend_a, 1, 0, 0, 100, 100));
+        let out_b = state.insert_output(test_output_with_crtc_name(backend_b, 2, 100, 0, 100, 100));
+        state.insert_output(test_output_with_crtc_name(backend_c, 3, 200, 0, 100, 100));
+        let ws_a = state.active_workspace_for_output(out_a).unwrap();
+        // Output B joins A's workspace group (A stays the primary output).
+        let group = state.workspace_group_for_output(out_a).unwrap();
+        state
+            .workspace_groups
+            .try_get_mut(group)
+            .unwrap()
+            .outputs
+            .insert(out_b);
+        assert_eq!(state.workspace_output_ids(ws_a), vec![out_a, out_b]);
+        let (surface, _) = Client::new_for_tests(ClientId::from_raw(4)).insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(44), ClientId::from_raw(4), 6),
+        );
+        state.register_root_surface(surface);
+        crate::test_support::insert_window(&mut state, surface);
+        let _ = state.assign_root_surface_to_workspace(surface, ws_a);
+        let window = state.window_for_root(surface).unwrap();
+        state
+            .workspaces
+            .try_get_mut(ws_a)
+            .unwrap()
+            .layout
+            .floating
+            .stack = vec![window];
+        state.managed_window_mut(surface).unwrap().mapped = true;
+
+        let on_b = state.seats.insert_test_seat("on_b");
+        let on_c = state.seats.insert_test_seat("on_c");
+        state.seats.seat0.pointer_pos = (10.0, 10.0);
+        state.seats[on_b].pointer_pos = (150.0, 10.0);
+        state.seats[on_c].pointer_pos = (250.0, 10.0);
+        assert!(super::should_focus_new_toplevel_on_map(&state, SeatId::SEAT0, surface));
+        assert!(super::should_focus_new_toplevel_on_map(&state, on_b, surface));
+        assert!(!super::should_focus_new_toplevel_on_map(&state, on_c, surface));
+    }
+
+    #[test]
+    fn a_fresh_transient_seat_does_not_take_a_new_window() {
+        use crate::seats::SeatId;
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let out = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 100, 100));
+        let ws = state.active_workspace_for_output(out).unwrap();
+        let mut dispatcher = Dispatcher::default();
+        let mut make = |state: &mut State, id: u32| {
+            let (surface, _) = Client::new_for_tests(ClientId::from_raw(4)).insert_object(
+                state,
+                WlSurface::new(WlSurfaceId::from(id), ClientId::from_raw(4), 6),
+            );
+            state.register_root_surface(surface);
+            crate::test_support::insert_window(state, surface);
+            let _ = state.assign_root_surface_to_workspace(surface, ws);
+            let window = state.window_for_root(surface).unwrap();
+            state
+                .workspaces
+                .try_get_mut(ws)
+                .unwrap()
+                .layout
+                .floating
+                .stack = vec![window];
+            state.managed_window_mut(surface).unwrap().mapped = true;
+            surface
+        };
+        let new_window = make(&mut state, 44);
+        let transient =
+            crate::seats::create_transient_seat(&mut state, &mut dispatcher, ClientId::from_raw(9))
+                .unwrap();
+        let config = state.seats.insert_test_seat("desk");
+        state.seats[transient].pointer_pos = (10.0, 10.0);
+        state.seats[config].pointer_pos = (10.0, 10.0);
+        state.seats.seat0.pointer_pos = (10.0, 10.0);
+        assert!(super::should_focus_new_toplevel_on_map(&state, SeatId::SEAT0, new_window));
+        assert!(super::should_focus_new_toplevel_on_map(&state, config, new_window));
+        assert!(!super::should_focus_new_toplevel_on_map(&state, transient, new_window));
+        // Once it has focus, the normal rule applies.
+        let other = make(&mut state, 45);
+        crate::input::set_keyboard_focus(
+            &mut state,
+            &mut dispatcher,
+            transient,
+            Some(SurfaceFocus::new(other)),
+        );
+        assert!(super::should_focus_new_toplevel_on_map(&state, transient, new_window));
     }
 
     struct BufferLifetime {
@@ -11200,12 +11554,16 @@ mod tests {
 
         // Held for lock A: the region is taken at capture and applied at release.
         surface.grab(&mut state).test_hold_next_commit();
+        surface.grab(&mut state).set_pointer_constraint(
+            crate::seats::SeatId::SEAT0,
+            SurfacePointerConstraint::Lock(lock_a),
+        );
         surface
             .grab(&mut state)
-            .set_pointer_constraint(SurfacePointerConstraint::Lock(lock_a));
-        surface
-            .grab(&mut state)
-            .set_pending_pointer_constraint_region(Some(region_value(1, 1, 5, 5)));
+            .set_pending_pointer_constraint_region(
+                crate::seats::SeatId::SEAT0,
+                Some(region_value(1, 1, 5, 5)),
+            );
         commit_surface(&mut client, &mut state, &mut dispatcher, surface);
         assert!(lock_a.try_ref(&state).unwrap().region().is_none());
         release_held_head(&mut client, &mut state, &mut dispatcher, surface);
@@ -11215,11 +11573,15 @@ mod tests {
         surface.grab(&mut state).test_hold_next_commit();
         surface
             .grab(&mut state)
-            .set_pending_pointer_constraint_region(Some(region_value(2, 2, 3, 3)));
+            .set_pending_pointer_constraint_region(
+                crate::seats::SeatId::SEAT0,
+                Some(region_value(2, 2, 3, 3)),
+            );
         commit_surface(&mut client, &mut state, &mut dispatcher, surface);
-        surface
-            .grab(&mut state)
-            .set_pointer_constraint(SurfacePointerConstraint::Lock(lock_b));
+        surface.grab(&mut state).set_pointer_constraint(
+            crate::seats::SeatId::SEAT0,
+            SurfacePointerConstraint::Lock(lock_b),
+        );
         release_held_head(&mut client, &mut state, &mut dispatcher, surface);
         assert!(lock_b.try_ref(&state).unwrap().region().is_none());
     }

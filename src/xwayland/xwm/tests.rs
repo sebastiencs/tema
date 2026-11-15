@@ -1715,9 +1715,12 @@ pub(super) fn drive_prepared(
 ) -> (Wm, crate::State, Dispatcher, SurfaceSerials) {
     let fd = std::fs::File::open("/dev/null").unwrap();
     let mut state = state_for_tests();
-    state.seat.test_block_cursor_icons(&["default", "left_ptr"]);
+    state
+        .seats
+        .seat0
+        .test_block_cursor_icons(&["default", "left_ptr"]);
     if let Some(image) = cursor {
-        state.seat.test_cache_cursor_icon("default", image);
+        state.seats.seat0.test_cache_cursor_icon("default", image);
     }
     prepare(&mut state);
     let mut dispatcher = Dispatcher::default();

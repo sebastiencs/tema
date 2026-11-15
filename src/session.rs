@@ -1093,8 +1093,8 @@ mod tests {
             .clone()
             .unwrap();
 
-        shell.state.seat.pointer_pos = (40.0, 30.0);
-        shell.state.seat.pointer_interactive_grab = Some(ActiveGrabState::Move {
+        shell.state.seats.seat0.pointer_pos = (40.0, 30.0);
+        shell.state.seats.seat0.pointer_interactive_grab = Some(ActiveGrabState::Move {
             window: shell.window,
             root_surface: shell.surface,
             initial_pointer_pos: (0.0, 0.0),
@@ -1107,9 +1107,15 @@ mod tests {
         });
         assert!(crate::input::apply_pointer_interactive_grab(
             &mut shell.state,
-            &mut shell.dispatcher
+            &mut shell.dispatcher,
+            crate::seats::SeatId::SEAT0
         ));
-        crate::input::finish_pointer_interactive_grab(&mut shell.state, &mut shell.dispatcher, 0);
+        crate::input::finish_pointer_interactive_grab(
+            &mut shell.state,
+            &mut shell.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0,
+        );
 
         let after = shell
             .state

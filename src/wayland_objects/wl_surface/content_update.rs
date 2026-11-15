@@ -13,7 +13,7 @@ pub(crate) struct ContentUpdate {
     pub(super) payload: SurfaceCommitPayload,
     pub(super) frame_callbacks: Vec<Resolved<WlCallbackId>>,
     pub(super) presentation_feedbacks: Vec<SurfacePresentationFeedback>,
-    pub(super) pointer_constraint: Option<PointerConstraintUpdate>,
+    pub(super) pointer_constraints: Vec<PointerConstraintUpdate>,
     pub(super) xwayland_serial: Option<u64>,
     /// The acquire wait failed or could not be set up; apply without it.
     pub(super) acquire_forced: bool,
@@ -58,6 +58,7 @@ pub(crate) struct TreeUpdate {
 
 #[derive(Clone, Debug)]
 pub(crate) struct PointerConstraintUpdate {
+    pub(super) seat: crate::seats::SeatId,
     pub(super) constraint: SurfacePointerConstraint,
     pub(super) region: Option<Option<RegionValue>>,
     pub(super) hint: Option<(f32, f32)>,
@@ -93,7 +94,7 @@ impl ContentUpdate {
             payload,
             frame_callbacks,
             presentation_feedbacks,
-            pointer_constraint: None,
+            pointer_constraints: Vec::new(),
             xwayland_serial: None,
             acquire_forced: false,
             implicit_fences: Vec::new(),
@@ -169,13 +170,20 @@ impl ContentUpdate {
         if next.xwayland_serial.is_some() {
             self.xwayland_serial = next.xwayland_serial;
         }
-        if let Some(next_constraint) = next.pointer_constraint {
-            match self.pointer_constraint.as_mut() {
-                Some(current) if current.constraint == next_constraint.constraint => {
+        for next_constraint in next.pointer_constraints {
+            match self.pointer_constraints.iter_mut().find(|current| {
+                current.seat == next_constraint.seat
+                    && current.constraint == next_constraint.constraint
+            }) {
+                Some(current) => {
                     current.region = next_constraint.region.or(current.region.take());
                     current.hint = next_constraint.hint.or(current.hint);
                 }
-                _ => self.pointer_constraint = Some(next_constraint),
+                None => {
+                    self.pointer_constraints
+                        .retain(|current| current.seat != next_constraint.seat);
+                    self.pointer_constraints.push(next_constraint);
+                }
             }
         }
         self.acquire_forced |= next.acquire_forced;

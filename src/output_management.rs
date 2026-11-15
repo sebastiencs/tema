@@ -292,7 +292,9 @@ pub(crate) fn publish_output_changes(
         state.force_output_redraw(*output_id);
     }
     state.mark_all_workspaces_dirty();
-    crate::seat::clamp_pointer_to_outputs(state);
+    for seat in state.seats.ids() {
+        crate::seat::clamp_pointer_to_outputs(state, seat);
+    }
     let all: Vec<OutputId> = state
         .outputs
         .iter()
@@ -414,7 +416,9 @@ fn discard_all(state: &State, tested: &[(OutputId, u64)]) {
 /// `changed` list given to `publish_output_changes`).
 fn publish_layout_after_disable(state: &mut State, dispatcher: &mut Dispatcher) {
     state.mark_all_workspaces_dirty();
-    crate::seat::clamp_pointer_to_outputs(state);
+    for seat in state.seats.ids() {
+        crate::seat::clamp_pointer_to_outputs(state, seat);
+    }
     let all: Vec<OutputId> = state
         .outputs
         .iter()

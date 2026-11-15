@@ -126,29 +126,25 @@ pub(crate) fn destroy_ext_data_control_source(
             offer_obj.clear_source();
         }
     }
-    if state
-        .seat
-        .selection_source()
-        .is_some_and(|selection| selection.object_id() == source.object_id())
-    {
-        state
-            .seat
-            .replace_selection_source(None, state.seat.selection_serial());
-        state
-            .seat
-            .publish_clipboard_selection(dispatcher, skip_client);
+    for seat in state.seats.ids() {
+        if state.seats[seat]
+            .selection_source()
+            .is_some_and(|selection| selection.object_id() == source.object_id())
+        {
+            let serial = state.seats[seat].selection_serial();
+            state.seats[seat].replace_selection_source(None, serial);
+            state.seats[seat].publish_clipboard_selection(dispatcher, skip_client);
+        }
     }
-    if state
-        .seat
-        .primary_selection_source()
-        .is_some_and(|selection| selection.object_id() == source.object_id())
-    {
-        state
-            .seat
-            .replace_primary_selection_source(None, state.seat.primary_selection_serial());
-        state
-            .seat
-            .publish_primary_selection(dispatcher, skip_client);
+    for seat in state.seats.ids() {
+        if state.seats[seat]
+            .primary_selection_source()
+            .is_some_and(|selection| selection.object_id() == source.object_id())
+        {
+            let serial = state.seats[seat].primary_selection_serial();
+            state.seats[seat].replace_primary_selection_source(None, serial);
+            state.seats[seat].publish_primary_selection(dispatcher, skip_client);
+        }
     }
     Ok(())
 }

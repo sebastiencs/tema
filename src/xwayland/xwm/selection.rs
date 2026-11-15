@@ -368,12 +368,14 @@ impl Wm {
         match kind {
             SelectionKind::Clipboard => ctx
                 .state
-                .seat
+                .seats
+                .seat0
                 .selection_source()
                 .and_then(|source| source.mime_types(ctx.state)),
             SelectionKind::Primary => ctx
                 .state
-                .seat
+                .seats
+                .seat0
                 .primary_selection_source()
                 .and_then(|source| source.mime_types(ctx.state)),
         }
@@ -602,11 +604,11 @@ impl Wm {
 
     fn slot_holds(&self, kind: SelectionKind, object: ObjectId, ctx: &WmCtx<'_>) -> bool {
         match kind {
-            SelectionKind::Clipboard => ctx.state.seat.selection_source().is_some_and(|source| {
+            SelectionKind::Clipboard => ctx.state.seats.seat0.selection_source().is_some_and(|source| {
                 matches!(source, SelectionSourceState::Xwayland(source) if source.object == object)
             }),
             SelectionKind::Primary => {
-                ctx.state.seat.primary_selection_source().is_some_and(|source| {
+                ctx.state.seats.seat0.primary_selection_source().is_some_and(|source| {
                     matches!(
                         source,
                         PrimarySelectionSourceState::Xwayland(source) if source.object == object
@@ -619,10 +621,13 @@ impl Wm {
     fn slot_is_x_source(&self, kind: SelectionKind, ctx: &WmCtx<'_>) -> bool {
         match kind {
             SelectionKind::Clipboard => {
-                matches!(ctx.state.seat.selection_source(), Some(SelectionSourceState::Xwayland(_)))
+                matches!(
+                    ctx.state.seats.seat0.selection_source(),
+                    Some(SelectionSourceState::Xwayland(_))
+                )
             }
             SelectionKind::Primary => matches!(
-                ctx.state.seat.primary_selection_source(),
+                ctx.state.seats.seat0.primary_selection_source(),
                 Some(PrimarySelectionSourceState::Xwayland(_))
             ),
         }
@@ -864,11 +869,11 @@ fn side_for_window(selections: &Selections, window: Window) -> Option<&Selection
 
 fn published_x_object(kind: SelectionKind, ctx: &WmCtx<'_>) -> Option<ObjectId> {
     match kind {
-        SelectionKind::Clipboard => match ctx.state.seat.selection_source() {
+        SelectionKind::Clipboard => match ctx.state.seats.seat0.selection_source() {
             Some(SelectionSourceState::Xwayland(source)) => Some(source.object),
             _ => None,
         },
-        SelectionKind::Primary => match ctx.state.seat.primary_selection_source() {
+        SelectionKind::Primary => match ctx.state.seats.seat0.primary_selection_source() {
             Some(PrimarySelectionSourceState::Xwayland(source)) => Some(source.object),
             _ => None,
         },
@@ -876,7 +881,7 @@ fn published_x_object(kind: SelectionKind, ctx: &WmCtx<'_>) -> Option<ObjectId> 
 }
 
 fn x_keyboard_focus(state: &crate::State) -> bool {
-    let Some(focus) = state.seat.keyboard_focus() else {
+    let Some(focus) = state.seats.seat0.keyboard_focus() else {
         return false;
     };
     let root = state

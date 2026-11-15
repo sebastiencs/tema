@@ -13,6 +13,7 @@ use crate::{
         ZwpPrimarySelectionDeviceManagerV1Id, ZwpPrimarySelectionDeviceV1Id,
         ZwpPrimarySelectionSourceV1Id,
     },
+    seats::SeatId,
     state::{GrabbedObject, State},
     wayland_objects::{
         wl_display::WlDisplay, zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
@@ -84,17 +85,27 @@ impl Object for ZwpPrimarySelectionDeviceManagerV1 {
                 );
             }
             GetDevice { id, seat } => {
-                client.resolve_or_disconnect(seat, state, dispatcher)?;
-                let (device, _) = client
-                    .insert_object(state, ZwpPrimarySelectionDeviceV1::new(id, seat, self.version));
-                state.seat.register_primary_selection_device(device);
-                if state
-                    .seat
+                let resolved_seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
+                let seat_id = resolved_seat
+                    .try_ref(state)
+                    .map(|seat| seat.seat())
+                    .unwrap_or(SeatId::TOMBSTONE);
+                let (device, _) = client.insert_object(
+                    state,
+                    ZwpPrimarySelectionDeviceV1::new(id, seat, self.version).on_seat(seat_id),
+                );
+                if !state.seats.contains(seat_id) {
+                    return Ok(());
+                }
+                state.seats[seat_id].register_primary_selection_device(device);
+                if state.seats[seat_id]
                     .keyboard_focus()
                     .is_some_and(|focus| focus.client_id() == client.client_id())
                 {
-                    dispatcher
-                        .dispatch_to(client.client_id(), ClientAction::RefreshPrimarySelection);
+                    dispatcher.dispatch_to(
+                        client.client_id(),
+                        ClientAction::RefreshPrimarySelection { seat: seat_id },
+                    );
                 }
             }
             Destroy => {

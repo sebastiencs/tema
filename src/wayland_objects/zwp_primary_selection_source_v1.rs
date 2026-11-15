@@ -101,17 +101,15 @@ pub(crate) fn destroy_primary_selection_source(
     skip_client: Option<crate::clients::ClientId>,
 ) -> RequestResult {
     let source = client.resolve_or_disconnect(source_id, state, dispatcher)?;
-    if state
-        .seat
-        .primary_selection_source()
-        .is_some_and(|selection| selection.object_id() == source.object_id())
-    {
-        state
-            .seat
-            .replace_primary_selection_source(None, state.seat.primary_selection_serial());
-        state
-            .seat
-            .publish_primary_selection(dispatcher, skip_client);
+    for seat in state.seats.ids() {
+        if state.seats[seat]
+            .primary_selection_source()
+            .is_some_and(|selection| selection.object_id() == source.object_id())
+        {
+            let serial = state.seats[seat].primary_selection_serial();
+            state.seats[seat].replace_primary_selection_source(None, serial);
+            state.seats[seat].publish_primary_selection(dispatcher, skip_client);
+        }
     }
     Ok(())
 }

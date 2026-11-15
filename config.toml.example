@@ -251,3 +251,24 @@ style = "fade"
 # [output.vrr]
 # "DP-1" = "auto"
 # "eDP-1" = "off"
+
+# Seats. Every seat has its own wl_seat, cursor, keyboard focus, clipboard and
+# primary selection; all seats share the windows and workspaces. A device goes
+# to the first [[seat]] (in file order) with a matching rule, or to "seat0".
+# A rule matches when every key it names equals the device's value exactly:
+#   name    - libinput device name (`libinput list-devices`, `temactl seats`)
+#   sysname - kernel node name under /dev/input, for example "event7"
+#   id_path - udev ID_PATH (`udevadm info /dev/input/event7 | grep ID_PATH`)
+# A seat listed here exists even with no device. Removing it and reloading
+# removes it. `temactl move-device DEVICE SEAT` moves a device at runtime.
+# An IPC move is remembered per (sysname, name) across device re-open and
+# reloads; a change to [[seat]] clears it and the rules win.
+# Names: 1 to 32 characters from A-Z a-z 0-9 _ -.
+# Names starting with "transient-" are reserved for remote-desktop seats.
+# [[seat]]
+# name = "seat1"
+# devices = [
+#   { name = "Logitech USB Receiver" },
+#   { sysname = "event7" },
+#   { id_path = "pci-0000:00:14.0-usb-0:3:1.0" },
+# ]

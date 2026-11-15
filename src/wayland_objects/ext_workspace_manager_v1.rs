@@ -43,8 +43,10 @@ pub fn publish_workspace_state_changed(
     if !affected_outputs.is_empty() {
         request_outputs(state, affected_outputs.iter().copied(), dispatcher);
     }
-    crate::input::focus::refresh_pointer_focus_only(state, dispatcher);
-    crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher);
+    for seat in state.seats.ids() {
+        crate::input::focus::refresh_pointer_focus_only(state, dispatcher, seat);
+        crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher, seat);
+    }
     dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
 }
 

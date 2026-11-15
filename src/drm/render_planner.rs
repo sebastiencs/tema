@@ -507,6 +507,28 @@ mod tests {
     }
 
     #[test]
+    fn a_moving_secondary_cursor_damages_both_positions() {
+        let content_bounds = RectI::new(150, 150, 40, 40).unwrap();
+        let content =
+            || item(1, content_bounds, 255, super::super::SceneItemMask::None, content_bounds);
+        let secondary_cursor = |bounds: RectI| {
+            let mut items = [cursor_item(bounds, 7)];
+            super::super::assign_seat_cursor_keys(crate::seats::SeatId::from_raw(1), &mut items);
+            let [cursor] = items;
+            cursor
+        };
+        let first = vec![content(), secondary_cursor(RectI::new(10, 10, 24, 24).unwrap())];
+        let last_scene: Vec<_> = first.iter().map(|item| item.state.clone()).collect();
+        let current = vec![content(), secondary_cursor(RectI::new(100, 50, 24, 24).unwrap())];
+
+        let damage =
+            scene_change_damage(output_bounds(), &current, &last_scene, false, false, false);
+
+        assert!(damage.intersects_rect(RectI::new(10, 10, 24, 24).unwrap()));
+        assert!(damage.intersects_rect(RectI::new(100, 50, 24, 24).unwrap()));
+    }
+
+    #[test]
     fn alpha_only_change_damages_previous_and_current_bounds() {
         let bounds = RectI::new(10, 10, 40, 30).unwrap();
         let previous = item(

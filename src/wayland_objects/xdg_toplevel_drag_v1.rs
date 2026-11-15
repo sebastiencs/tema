@@ -97,11 +97,13 @@ impl XdgToplevelDragV1 {
     fn current_attachment(&self, state: &State) -> Option<Resolved<XdgToplevelId>> {
         match self.phase {
             DragObjPhase::NotStarted => self.pending.map(|(toplevel, _)| toplevel),
-            DragObjPhase::Active => state.seat.toplevel_drag.as_ref().and_then(|session| {
-                (session.drag == self.resolved())
-                    .then(|| session.attached.as_ref().map(|attached| attached.toplevel))
-                    .flatten()
-            }),
+            DragObjPhase::Active => {
+                let seat = crate::seats::seat_with_toplevel_drag(state, self.resolved())?;
+                state.seats[seat]
+                    .toplevel_drag
+                    .as_ref()
+                    .and_then(|session| session.attached.as_ref().map(|attached| attached.toplevel))
+            }
             DragObjPhase::Ended => None,
         }
     }
@@ -197,7 +199,13 @@ impl Object for XdgToplevelDragV1 {
                 match self.phase {
                     DragObjPhase::NotStarted => self.pending = Some((toplevel, offset)),
                     DragObjPhase::Active => {
-                        crate::input::toplevel_drag::attach(state, dispatcher, toplevel, offset);
+                        if let Some(seat) =
+                            crate::seats::seat_with_toplevel_drag(state, self.resolved())
+                        {
+                            crate::input::toplevel_drag::attach(
+                                state, dispatcher, seat, toplevel, offset,
+                            );
+                        }
                     }
                     DragObjPhase::Ended => {}
                 }
@@ -350,7 +358,8 @@ mod tests {
 
         fn arm(&mut self) -> u32 {
             self.state
-                .seat
+                .seats
+                .seat0
                 .test_arm_drag_serial(SurfaceFocus::new(self.surface))
         }
 
@@ -519,7 +528,8 @@ mod tests {
             .unwrap();
             let serial = self
                 .state
-                .seat
+                .seats
+                .seat0
                 .test_arm_drag_serial(SurfaceFocus::new(origin));
             self.dispatch(self.device, 14, start_request(14, 11, origin_wire, serial))
                 .unwrap();
@@ -731,10 +741,11 @@ mod tests {
         assert!(!closed(&fix.dispatcher));
         assert!(errors(&fix.dispatcher).is_empty());
         assert_eq!(fix.phase(20), DragObjPhase::Active);
-        assert!(fix.state.seat.active_drag().is_some());
+        assert!(fix.state.seats.seat0.active_drag().is_some());
         let attached = fix
             .state
-            .seat
+            .seats
+            .seat0
             .toplevel_drag
             .as_ref()
             .unwrap()
@@ -746,7 +757,8 @@ mod tests {
         assert!(attached.start_root_pos.is_none());
         assert!(
             !fix.state
-                .seat
+                .seats
+                .seat0
                 .toplevel_drag
                 .as_ref()
                 .unwrap()
@@ -775,7 +787,7 @@ mod tests {
         let serial = fix.arm();
         fix.start(11, serial).unwrap();
 
-        let session = fix.state.seat.toplevel_drag.as_ref().unwrap();
+        let session = fix.state.seats.seat0.toplevel_drag.as_ref().unwrap();
         assert!(session.source_window_floating);
         let attached = session.attached.as_ref().unwrap();
         assert!(attached.was_mapped_at_attach);
@@ -816,18 +828,20 @@ mod tests {
         crate::seat::set_keyboard_focus_from_surface(
             &mut fix.state,
             &mut setup,
+            crate::seats::SeatId::SEAT0,
             Some(SurfaceFocus::new(fix.surface)),
         );
         drop(setup);
         fix.state
-            .seat
+            .seats
+            .seat0
             .record_client_serial(fix.client.client_id(), 41);
         fix.dispatch(fix.device, 14, selection_request(14, 11, 41))
             .unwrap();
 
         assert_eq!(errors(&fix.dispatcher), vec![(11, 1)]);
         assert!(closed(&fix.dispatcher));
-        assert!(fix.state.seat.selection_source().is_none());
+        assert!(fix.state.seats.seat0.selection_source().is_none());
     }
 
     #[test]
@@ -1001,9 +1015,14 @@ mod tests {
         let serial = fix.arm();
         fix.start(11, serial).unwrap();
         fix.state
-            .seat
+            .seats
+            .seat0
             .set_active_drag(droppable(fix.surface, fix.source));
-        crate::seat::complete_drag_drop(&mut fix.state, &mut fix.dispatcher);
+        crate::seat::complete_drag_drop(
+            &mut fix.state,
+            &mut fix.dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
 
         assert_eq!(fix.phase(20), DragObjPhase::Ended);
         fix.dispatch(fix.drag(20).object_id(), 20, attach_request(20, 13, 9, 9))
@@ -1019,7 +1038,12 @@ mod tests {
         fix.get_drag(20).unwrap();
         let serial = fix.arm();
         fix.start(11, serial).unwrap();
-        crate::seat::cancel_active_drag(&mut fix.state, &mut fix.dispatcher, None);
+        crate::seat::cancel_active_drag(
+            &mut fix.state,
+            &mut fix.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            None,
+        );
         assert_eq!(fix.phase(20), DragObjPhase::Ended);
         fix.dispatch(fix.drag(20).object_id(), 20, empty_request(20, 0))
             .unwrap();
@@ -1039,7 +1063,11 @@ mod tests {
         fix.get_drag(20).unwrap();
         let serial = fix.arm();
         fix.start(11, serial).unwrap();
-        crate::seat::complete_drag_drop(&mut fix.state, &mut fix.dispatcher);
+        crate::seat::complete_drag_drop(
+            &mut fix.state,
+            &mut fix.dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
         assert_eq!(fix.phase(20), DragObjPhase::Ended);
         assert!(source_event(&fix.dispatcher, |event| matches!(
             event,
@@ -1102,16 +1130,24 @@ mod tests {
         let mut fix = Fixture::new();
         fix.get_drag(20).unwrap();
         fix.drag(20).try_ref_mut(&mut fix.state).unwrap().activate();
-        fix.state.seat.toplevel_drag = Some(crate::input::ToplevelDragState {
+        fix.state.seats.seat0.toplevel_drag = Some(crate::input::ToplevelDragState {
             drag: fix.drag(20),
             source: fix.source,
             source_window_floating: false,
             attached: None,
         });
         fix.state
-            .seat
+            .seats
+            .seat0
             .set_active_drag(droppable(fix.surface, fix.source));
-        crate::seat::handle_pointer_button(&mut fix.state, &mut fix.dispatcher, 0x110, 1, 0);
+        crate::seat::handle_pointer_button(
+            &mut fix.state,
+            &mut fix.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            0,
+        );
 
         crate::seat::quiesce_for_session_pause(&mut fix.state, &mut fix.dispatcher);
 
@@ -1143,7 +1179,8 @@ mod tests {
         fix.start(11, serial).unwrap();
         assert!(fix
             .state
-            .seat
+            .seats
+            .seat0
             .toplevel_drag
             .as_ref()
             .unwrap()
@@ -1176,13 +1213,14 @@ mod tests {
 
         assert!(fix
             .state
-            .seat
+            .seats
+            .seat0
             .toplevel_drag
             .as_ref()
             .unwrap()
             .attached
             .is_none());
-        assert!(fix.state.seat.active_drag().is_some());
+        assert!(fix.state.seats.seat0.active_drag().is_some());
         assert!(fix
             .toplevel
             .try_ref(&fix.state)
@@ -1202,10 +1240,11 @@ mod tests {
         fix.dispatch(fix.toplevel.object_id(), 13, empty_request(13, 0))
             .unwrap();
 
-        assert!(fix.state.seat.active_drag().is_some());
+        assert!(fix.state.seats.seat0.active_drag().is_some());
         assert!(fix
             .state
-            .seat
+            .seats
+            .seat0
             .toplevel_drag
             .as_ref()
             .unwrap()
@@ -1225,7 +1264,7 @@ mod tests {
             .try_ref_mut(&mut fix.state)
             .unwrap()
             .set_root_position(30, 40);
-        fix.state.seat.pointer_pos = (100.0, 200.0);
+        fix.state.seats.seat0.pointer_pos = (100.0, 200.0);
         fix.get_drag(20).unwrap();
         fix.dispatch(fix.drag(20).object_id(), 20, attach_request(20, 13, 4, 8))
             .unwrap();
@@ -1236,6 +1275,7 @@ mod tests {
         crate::seat::handle_pointer_motion(
             &mut fix.state,
             &mut fix.dispatcher,
+            crate::seats::SeatId::SEAT0,
             10.0,
             -5.0,
             10.0,
@@ -1265,7 +1305,7 @@ mod tests {
                 }));
             fix.state.config.decorations.border.size = border;
             fix.state.mark_root_geometry_dirty(fix.surface);
-            fix.state.seat.pointer_pos = (100.0, 200.0);
+            fix.state.seats.seat0.pointer_pos = (100.0, 200.0);
             fix.get_drag(20).unwrap();
             fix.dispatch(fix.drag(20).object_id(), 20, attach_request(20, 13, 4, 8))
                 .unwrap();
@@ -1284,7 +1324,7 @@ mod tests {
         let mut fix = Fixture::new();
         fix.bind_managed_window();
         fix.link_xdg();
-        fix.state.seat.pointer_pos = (100.0, 200.0);
+        fix.state.seats.seat0.pointer_pos = (100.0, 200.0);
         fix.get_drag(20).unwrap();
         fix.dispatch(fix.drag(20).object_id(), 20, attach_request(20, 13, 4, 8))
             .unwrap();
@@ -1381,7 +1421,7 @@ mod tests {
             .floating
             .stack = vec![lower_window, fix.window];
 
-        fix.state.seat.pointer_pos = (50.0, 50.0);
+        fix.state.seats.seat0.pointer_pos = (50.0, 50.0);
         assert_eq!(
             crate::input::scene_pick_at(&fix.state, (50.0, 50.0))
                 .surface_focus
@@ -1397,7 +1437,8 @@ mod tests {
 
         assert_eq!(
             fix.state
-                .seat
+                .seats
+                .seat0
                 .active_drag()
                 .unwrap()
                 .target
@@ -1416,14 +1457,19 @@ mod tests {
             .try_ref_mut(&mut fix.state)
             .unwrap()
             .set_root_position(30, 40);
-        fix.state.seat.pointer_pos = (100.0, 200.0);
+        fix.state.seats.seat0.pointer_pos = (100.0, 200.0);
         fix.get_drag(20).unwrap();
         fix.dispatch(fix.drag(20).object_id(), 20, attach_request(20, 13, 4, 8))
             .unwrap();
         let serial = fix.arm();
         fix.start(11, serial).unwrap();
         assert_eq!(fix.root_pos(), (96, 192));
-        crate::seat::cancel_active_drag(&mut fix.state, &mut fix.dispatcher, None);
+        crate::seat::cancel_active_drag(
+            &mut fix.state,
+            &mut fix.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            None,
+        );
         assert_eq!(fix.root_pos(), (30, 40));
 
         let mut fix = Fixture::new();
@@ -1434,7 +1480,7 @@ mod tests {
             .try_ref_mut(&mut fix.state)
             .unwrap()
             .set_root_position(30, 40);
-        fix.state.seat.pointer_pos = (100.0, 200.0);
+        fix.state.seats.seat0.pointer_pos = (100.0, 200.0);
         fix.get_drag(20).unwrap();
         fix.dispatch(fix.drag(20).object_id(), 20, attach_request(20, 13, 4, 8))
             .unwrap();
@@ -1443,6 +1489,7 @@ mod tests {
         crate::seat::handle_pointer_motion(
             &mut fix.state,
             &mut fix.dispatcher,
+            crate::seats::SeatId::SEAT0,
             10.0,
             -5.0,
             10.0,
@@ -1451,9 +1498,14 @@ mod tests {
             0,
         );
         fix.state
-            .seat
+            .seats
+            .seat0
             .set_active_drag(droppable(fix.surface, fix.source));
-        crate::seat::complete_drag_drop(&mut fix.state, &mut fix.dispatcher);
+        crate::seat::complete_drag_drop(
+            &mut fix.state,
+            &mut fix.dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
         assert_eq!(fix.root_pos(), (106, 187));
         assert_eq!(fix.phase(20), DragObjPhase::Ended);
     }
@@ -1464,12 +1516,12 @@ mod tests {
         let neighbor = fix.tile_with_neighbor();
         let tile = layout_rect(&fix.state, fix.surface);
         let pointer = (tile.x as f64 + 40.0, tile.y as f64 + 30.0);
-        fix.state.seat.pointer_pos = pointer;
+        fix.state.seats.seat0.pointer_pos = pointer;
         let focus = crate::input::SurfaceFocusPick {
             target: SurfaceFocus::new(neighbor),
             rect: crate::input::SurfaceRect { x: 1, y: 2, width: 3, height: 4 },
         };
-        fix.state.seat.pointer_focus = Some(focus);
+        fix.state.seats.seat0.pointer_focus = Some(focus);
         let cursor = cursor_name(&fix.state);
 
         fix.begin_attached(4, 8);
@@ -1479,7 +1531,8 @@ mod tests {
         assert_ne!(fix.root_pos(), (pointer.0.round() as i32 - 4, pointer.1.round() as i32 - 8));
         let attached = fix
             .state
-            .seat
+            .seats
+            .seat0
             .toplevel_drag
             .as_ref()
             .unwrap()
@@ -1488,9 +1541,9 @@ mod tests {
             .unwrap();
         assert!(attached.tiled.is_some_and(|session| session.picked_up));
         assert!(attached.start_root_pos.is_none());
-        assert!(fix.state.seat.tiled_drag_origin.is_none());
-        assert!(fix.state.seat.pointer_interactive_grab.is_none());
-        assert_eq!(fix.state.seat.pointer_focus, Some(focus));
+        assert!(fix.state.seats.seat0.tiled_drag_origin.is_none());
+        assert!(fix.state.seats.seat0.pointer_interactive_grab.is_none());
+        assert_eq!(fix.state.seats.seat0.pointer_focus, Some(focus));
         assert_eq!(cursor_name(&fix.state), cursor);
         assert!(fix.state.is_floating_root_surface(fix.surface));
         assert!(!fix.state.is_tiled_root_surface(fix.surface));
@@ -1498,6 +1551,7 @@ mod tests {
         crate::seat::handle_pointer_motion(
             &mut fix.state,
             &mut fix.dispatcher,
+            crate::seats::SeatId::SEAT0,
             30.0,
             -10.0,
             30.0,
@@ -1505,9 +1559,9 @@ mod tests {
             2,
             0,
         );
-        let moved = fix.state.seat.pointer_pos;
+        let moved = fix.state.seats.seat0.pointer_pos;
         assert_eq!(fix.root_pos(), preview_origin(moved, preview));
-        assert!(fix.state.seat.pointer_interactive_grab.is_none());
+        assert!(fix.state.seats.seat0.pointer_interactive_grab.is_none());
         assert_eq!(cursor_name(&fix.state), cursor);
     }
 
@@ -1516,13 +1570,17 @@ mod tests {
         let mut fix = Fixture::new();
         let neighbor = fix.tile_with_neighbor();
         let tile = layout_rect(&fix.state, fix.surface);
-        fix.state.seat.pointer_pos = (tile.x as f64 + 20.0, tile.y as f64 + 20.0);
+        fix.state.seats.seat0.pointer_pos = (tile.x as f64 + 20.0, tile.y as f64 + 20.0);
         fix.begin_attached(4, 8);
         fix.state.config.tiling.drag.precise_mouse_move = true;
         let stayed = layout_rect(&fix.state, neighbor);
         move_pointer(&mut fix, stayed.x as f64 + stayed.width as f64 / 2.0, stayed.y as f64 + 5.0);
 
-        crate::seat::complete_drag_drop(&mut fix.state, &mut fix.dispatcher);
+        crate::seat::complete_drag_drop(
+            &mut fix.state,
+            &mut fix.dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
 
         assert!(fix.state.is_tiled_root_surface(fix.surface));
         assert!(fix.state.is_tiled_root_surface(neighbor));
@@ -1530,7 +1588,7 @@ mod tests {
         assert_eq!(axis, crate::tiling::SplitAxis::Vertical);
         assert_eq!(children[0].0, fix.surface);
         assert_eq!(children[1].0, neighbor);
-        assert!(fix.state.seat.pointer_interactive_grab.is_none());
+        assert!(fix.state.seats.seat0.pointer_interactive_grab.is_none());
     }
 
     #[test]
@@ -1548,11 +1606,15 @@ mod tests {
         fix.refresh_geometry(fix.surface);
         fix.refresh_geometry(neighbor);
         let tile = layout_rect(&fix.state, fix.surface);
-        fix.state.seat.pointer_pos = (tile.x as f64 + 20.0, tile.y as f64 + 20.0);
+        fix.state.seats.seat0.pointer_pos = (tile.x as f64 + 20.0, tile.y as f64 + 20.0);
         fix.begin_attached(0, 0);
         move_pointer(&mut fix, 1.0, 1.0);
 
-        crate::seat::complete_drag_drop(&mut fix.state, &mut fix.dispatcher);
+        crate::seat::complete_drag_drop(
+            &mut fix.state,
+            &mut fix.dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
 
         assert!(fix.state.is_tiled_root_surface(fix.surface));
         let (axis, children) = tiled_split(&fix.state, fix.surface);
@@ -1567,14 +1629,14 @@ mod tests {
         let neighbor = fix.tile_with_neighbor();
         let before = layout_rect(&fix.state, neighbor).width;
         let tile = layout_rect(&fix.state, fix.surface);
-        fix.state.seat.pointer_pos = (tile.x as f64 + 20.0, tile.y as f64 + 20.0);
+        fix.state.seats.seat0.pointer_pos = (tile.x as f64 + 20.0, tile.y as f64 + 20.0);
         fix.begin_attached(4, 8);
         assert!(layout_rect(&fix.state, neighbor).width > before);
 
         crate::seat::gate_for_session_lock(&mut fix.state, &mut fix.dispatcher);
 
-        assert!(fix.state.seat.pointer_interactive_grab.is_none());
-        assert!(fix.state.seat.tiled_drag_origin.is_none());
+        assert!(fix.state.seats.seat0.pointer_interactive_grab.is_none());
+        assert!(fix.state.seats.seat0.tiled_drag_origin.is_none());
         assert_eq!(layout_rect(&fix.state, neighbor).width, before);
         assert!(fix.state.is_tiled_root_surface(fix.surface));
         assert!(fix.state.is_tiled_root_surface(neighbor));
@@ -1586,7 +1648,7 @@ mod tests {
         let neighbor = fix.tile_with_neighbor();
         let before = layout_rect(&fix.state, neighbor).width;
         let tile = layout_rect(&fix.state, fix.surface);
-        fix.state.seat.pointer_pos = (tile.x as f64 + 20.0, tile.y as f64 + 20.0);
+        fix.state.seats.seat0.pointer_pos = (tile.x as f64 + 20.0, tile.y as f64 + 20.0);
         fix.begin_attached(0, 0);
         let grown = layout_rect(&fix.state, neighbor).width;
         assert!(grown > before);
@@ -1617,7 +1679,8 @@ mod tests {
 
         assert!(fix
             .state
-            .seat
+            .seats
+            .seat0
             .toplevel_drag
             .as_ref()
             .unwrap()
@@ -1626,7 +1689,7 @@ mod tests {
         assert!(!fix.state.is_tiled_root_surface(fix.surface));
         assert!(fix.state.is_tiled_root_surface(neighbor));
         assert_eq!(layout_rect(&fix.state, neighbor).width, grown);
-        assert!(fix.state.seat.active_drag().is_some());
+        assert!(fix.state.seats.seat0.active_drag().is_some());
     }
 
     #[test]
@@ -1635,7 +1698,7 @@ mod tests {
         fix.prepare_unmapped_toplevel();
         let output_b = fix.add_output_beside();
         let (source, _) = fix.add_mapped_toplevel(40, 81, 41);
-        fix.state.seat.pointer_pos = (900.0, 300.0);
+        fix.state.seats.seat0.pointer_pos = (900.0, 300.0);
         let (destination, _) = fix.add_mapped_toplevel(42, 82, 43);
         let workspace_b = fix.state.active_workspace_for_output(output_b).unwrap();
         assert_eq!(
@@ -1647,12 +1710,17 @@ mod tests {
         );
         assert_eq!(fix.state.root_surface_workspace(destination).unwrap(), workspace_b);
         let tile = layout_rect(&fix.state, destination);
-        fix.state.seat.pointer_pos = (tile.x as f64 + tile.width as f64 / 2.0, tile.y as f64 + 5.0);
+        fix.state.seats.seat0.pointer_pos =
+            (tile.x as f64 + tile.width as f64 / 2.0, tile.y as f64 + 5.0);
         fix.state.config.tiling.drag.precise_mouse_move = true;
         fix.begin_from(source, 40, 4, 8);
         fix.map_during_drag();
 
-        crate::seat::complete_drag_drop(&mut fix.state, &mut fix.dispatcher);
+        crate::seat::complete_drag_drop(
+            &mut fix.state,
+            &mut fix.dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
 
         assert_eq!(
             fix.state
@@ -1675,11 +1743,15 @@ mod tests {
         fix.prepare_unmapped_toplevel();
         let (source, source_window) = fix.add_mapped_toplevel(40, 81, 41);
         fix.state.set_window_floating(source_window, true);
-        fix.state.seat.pointer_pos = (100.0, 200.0);
+        fix.state.seats.seat0.pointer_pos = (100.0, 200.0);
         fix.begin_from(source, 40, 4, 8);
         fix.map_during_drag();
 
-        crate::seat::complete_drag_drop(&mut fix.state, &mut fix.dispatcher);
+        crate::seat::complete_drag_drop(
+            &mut fix.state,
+            &mut fix.dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
 
         assert_eq!(fix.root_pos(), (96, 192));
         assert!(fix.state.is_floating_root_surface(fix.surface));
@@ -1701,12 +1773,14 @@ mod tests {
         );
         fix.state.register_root_surface(origin);
         let tile = layout_rect(&fix.state, destination);
-        fix.state.seat.pointer_pos = (tile.x as f64 + tile.width as f64 / 2.0, tile.y as f64 + 5.0);
+        fix.state.seats.seat0.pointer_pos =
+            (tile.x as f64 + tile.width as f64 / 2.0, tile.y as f64 + 5.0);
         fix.state.config.tiling.drag.precise_mouse_move = true;
         fix.begin_from(origin, 50, 0, 0);
         assert!(
             !fix.state
-                .seat
+                .seats
+                .seat0
                 .toplevel_drag
                 .as_ref()
                 .unwrap()
@@ -1714,7 +1788,11 @@ mod tests {
         );
         fix.map_during_drag();
 
-        crate::seat::complete_drag_drop(&mut fix.state, &mut fix.dispatcher);
+        crate::seat::complete_drag_drop(
+            &mut fix.state,
+            &mut fix.dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
 
         assert!(fix.state.is_tiled_root_surface(fix.surface));
         let (axis, children) = tiled_split(&fix.state, fix.surface);
@@ -1731,12 +1809,16 @@ mod tests {
         let (source, _) = fix.add_mapped_toplevel(40, 81, 41);
         let workspace_b = fix.state.active_workspace_for_output(output_b).unwrap();
         let bounds = fix.state.output_bounds(output_b).unwrap();
-        fix.state.seat.pointer_pos =
+        fix.state.seats.seat0.pointer_pos =
             (bounds.x as f64 + bounds.width as f64 / 2.0, bounds.y as f64 + 40.0);
         fix.begin_from(source, 40, 0, 0);
         fix.map_during_drag();
 
-        crate::seat::complete_drag_drop(&mut fix.state, &mut fix.dispatcher);
+        crate::seat::complete_drag_drop(
+            &mut fix.state,
+            &mut fix.dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
 
         assert_eq!(
             fix.state
@@ -1758,15 +1840,19 @@ mod tests {
         fix.prepare_unmapped_toplevel();
         let (source, source_window) = fix.add_mapped_toplevel(40, 81, 41);
         let before = layout_rect(&fix.state, source).width;
-        fix.state.seat.pointer_pos = (100.0, 200.0);
+        fix.state.seats.seat0.pointer_pos = (100.0, 200.0);
         fix.begin_from(source, 40, 0, 0);
         fix.map_during_drag();
         fix.dispatch(fix.toplevel.object_id(), 13, empty_request(13, 0))
             .unwrap();
 
-        crate::seat::complete_drag_drop(&mut fix.state, &mut fix.dispatcher);
+        crate::seat::complete_drag_drop(
+            &mut fix.state,
+            &mut fix.dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
 
-        assert!(fix.state.seat.toplevel_drag.is_none());
+        assert!(fix.state.seats.seat0.toplevel_drag.is_none());
         assert_eq!(layout_rect(&fix.state, source).width, before);
         assert!(fix.state.window_is_tiled(source_window));
         assert!(fix.state.window_for_root(fix.surface).is_none());
@@ -1777,12 +1863,17 @@ mod tests {
         let mut fix = Fixture::new();
         fix.prepare_unmapped_toplevel();
         let (source, _) = fix.add_mapped_toplevel(40, 81, 41);
-        fix.state.seat.pointer_pos = (100.0, 200.0);
+        fix.state.seats.seat0.pointer_pos = (100.0, 200.0);
         fix.begin_from(source, 40, 4, 8);
         fix.map_during_drag();
         assert_eq!(fix.root_pos(), (96, 192));
 
-        crate::seat::cancel_active_drag(&mut fix.state, &mut fix.dispatcher, None);
+        crate::seat::cancel_active_drag(
+            &mut fix.state,
+            &mut fix.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            None,
+        );
 
         assert_eq!(fix.root_pos(), (96, 192));
         assert_eq!(
@@ -1815,7 +1906,8 @@ mod tests {
 
     fn cursor_name(state: &crate::state::State) -> Option<String> {
         state
-            .seat
+            .seats
+            .seat0
             .visible_cursor_source()
             .map(|source| match source {
                 crate::cursor::CursorSourceRef::Named { name, .. } => name.to_string(),
@@ -1824,10 +1916,11 @@ mod tests {
     }
 
     fn move_pointer(fix: &mut Fixture, x: f64, y: f64) {
-        let current = fix.state.seat.pointer_pos;
+        let current = fix.state.seats.seat0.pointer_pos;
         crate::seat::handle_pointer_motion(
             &mut fix.state,
             &mut fix.dispatcher,
+            crate::seats::SeatId::SEAT0,
             x - current.0,
             y - current.1,
             x - current.0,
