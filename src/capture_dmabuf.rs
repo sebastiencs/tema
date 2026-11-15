@@ -420,7 +420,8 @@ fn fence_done(fence: Option<&OwnedFd>) -> bool {
     };
     let mut pfd = libc::pollfd { fd: fence.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
-    ready > 0 && (pfd.revents & libc::POLLIN) != 0
+    // An errored fence reports POLLERR or POLLHUP; it will never signal, so treat it as done.
+    ready > 0 && pfd.revents != 0
 }
 
 /// Explicit fence when the renderer can export one, else a blocking render.
