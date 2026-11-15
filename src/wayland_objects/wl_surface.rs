@@ -94,9 +94,21 @@ pub(crate) fn should_focus_new_toplevel_on_map(
     let focused_workspace_id = state
         .focused_root_surface_for_seat(seat)
         .and_then(|focused_root| state.root_surface_workspace(focused_root));
-    focused_workspace_id
+    if !focused_workspace_id
         .map(|workspace_id| workspace_id == new_workspace_id)
         .unwrap_or(true)
+    {
+        return false;
+    }
+    // With several seats, only the seats working on the window's output take
+    // focus; a lone seat keeps the workspace-only rule.
+    if state.seats.len() > 1 {
+        let window_output = state.workspace_output_id(new_workspace_id);
+        if window_output.is_some() && state.active_output_id_for_seat(seat) != window_output {
+            return false;
+        }
+    }
+    true
 }
 
 enum PostWlSurface {
@@ -9446,6 +9458,74 @@ mod tests {
             crate::seats::SeatId::SEAT0,
             surface_resolved
         ));
+    }
+
+    #[test]
+    fn focus_on_map_with_several_seats_follows_the_window_output() {
+        use crate::seats::SeatId;
+        let mut state = state_for_tests();
+        let backend_a = BackendOutputRef::new(DrmId::from(0usize));
+        let backend_b = BackendOutputRef::new(DrmId::from(1usize));
+        let out_a = state.insert_output(test_output_with_crtc_name(backend_a, 1, 0, 0, 100, 100));
+        let out_b = state.insert_output(test_output_with_crtc_name(backend_b, 2, 100, 0, 100, 100));
+        let ws_a = state.active_workspace_for_output(out_a).unwrap();
+        let ws_b = state.active_workspace_for_output(out_b).unwrap();
+        let mut make = |state: &mut State, id: u32, ws| {
+            let (surface, _) = Client::new_for_tests(ClientId::from_raw(4)).insert_object(
+                state,
+                WlSurface::new(WlSurfaceId::from(id), ClientId::from_raw(4), 6),
+            );
+            state.register_root_surface(surface);
+            crate::test_support::insert_window(state, surface);
+            let _ = state.assign_root_surface_to_workspace(surface, ws);
+            let window = state.window_for_root(surface).unwrap();
+            state
+                .workspaces
+                .try_get_mut(ws)
+                .unwrap()
+                .layout
+                .floating
+                .stack = vec![window];
+            state.managed_window_mut(surface).unwrap().mapped = true;
+            surface
+        };
+        let new_on_a = make(&mut state, 44, ws_a);
+        let other_on_b = make(&mut state, 45, ws_b);
+        let focus_of = |state: &mut State, seat, surface| {
+            let mut dispatcher = Dispatcher::default();
+            crate::input::set_keyboard_focus(
+                state,
+                &mut dispatcher,
+                seat,
+                Some(SurfaceFocus::new(surface)),
+            );
+        };
+        // One seat: unchanged, whatever its pointer says.
+        state.seats.seat0.pointer_pos = (150.0, 10.0);
+        assert!(super::should_focus_new_toplevel_on_map(&state, SeatId::SEAT0, new_on_a));
+
+        let seat1 = state.seats.insert_test_seat("seat1");
+        let seat2 = state.seats.insert_test_seat("seat2");
+        state.seats.seat0.pointer_pos = (10.0, 10.0);
+        state.seats[seat1].pointer_pos = (150.0, 10.0);
+        state.seats[seat2].pointer_pos = (10.0, 10.0);
+        focus_of(&mut state, seat1, other_on_b);
+
+        // seat0 (no focus, output A) takes it; seat1 (focus on B) does not.
+        assert!(super::should_focus_new_toplevel_on_map(&state, SeatId::SEAT0, new_on_a));
+        assert!(!super::should_focus_new_toplevel_on_map(&state, seat1, new_on_a));
+        // No focus but on the other output: does not take it.
+        let seat3 = state.seats.insert_test_seat("seat3");
+        state.seats[seat3].pointer_pos = (150.0, 10.0);
+        assert!(!super::should_focus_new_toplevel_on_map(&state, seat3, new_on_a));
+        // No focus on the same output: takes it.
+        assert!(super::should_focus_new_toplevel_on_map(&state, seat2, new_on_a));
+        // Focus on the same workspace and output: takes it.
+        let old_on_a = make(&mut state, 46, ws_a);
+        let seat4 = state.seats.insert_test_seat("seat4");
+        state.seats[seat4].pointer_pos = (10.0, 10.0);
+        focus_of(&mut state, seat4, old_on_a);
+        assert!(super::should_focus_new_toplevel_on_map(&state, seat4, new_on_a));
     }
 
     struct BufferLifetime {
