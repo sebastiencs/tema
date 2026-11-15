@@ -1,8 +1,13 @@
 //! `zwp_input_method_v2`.
 //!
-//! `commit` echoes the number of `done` events this object has sent. A
-//! different serial drops the pending batch. The keyboard grab routes hardware
-//! keys. Popup surfaces take the input-popup role and are placed in phase 5.
+//! `zwp_input_method_v2`.
+//!
+//! `done_count` is the number of `done` events sent. A `commit` is forwarded
+//! when its serial is at or after the `done` that completed the last
+//! `activate`/`deactivate`, even if later `done`s (state updates) were not seen
+//! yet. An older serial drops the pending batch. `activate` drops pending
+//! strings. The keyboard grab routes hardware keys. Popup surfaces take the
+//! input-popup role.
 
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
@@ -33,6 +38,10 @@ pub struct ZwpInputMethodV2 {
     inert: bool,
     active: bool,
     done_count: u32,
+    /// `done_count` after the `done` that applied the last activate/deactivate.
+    activation_serial: u32,
+    /// An activate/deactivate was sent and its `done` was not sent yet.
+    activation_pending: bool,
     pending: PendingText,
 }
 
@@ -44,6 +53,8 @@ impl ZwpInputMethodV2 {
             inert,
             active: false,
             done_count: 0,
+            activation_serial: 0,
+            activation_pending: false,
             pending: PendingText::default(),
         }
     }
@@ -54,6 +65,25 @@ impl ZwpInputMethodV2 {
 
     pub(crate) fn increment_done_count(&mut self) {
         self.done_count = self.done_count.wrapping_add(1);
+        if self.activation_pending {
+            self.activation_pending = false;
+            self.activation_serial = self.done_count;
+        }
+    }
+
+    /// An `activate` or `deactivate` was sent; the next `done` applies it.
+    pub(crate) fn note_activation_change(&mut self) {
+        self.activation_pending = true;
+    }
+
+    /// `activate` resets the pending commit string, preedit and delete.
+    pub(crate) fn reset_pending_text(&mut self) {
+        self.pending = PendingText::default();
+    }
+
+    /// `serial` is at or after the last activation change and not in the future.
+    fn commit_serial_current(&self, serial: u32) -> bool {
+        self.done_count.wrapping_sub(serial) <= self.done_count.wrapping_sub(self.activation_serial)
     }
 
     fn resolved(&self, client: &Client, state: &State) -> Option<Resolved<ZwpInputMethodV2Id>> {
@@ -157,14 +187,22 @@ impl Object for ZwpInputMethodV2 {
                 if !live {
                     return Ok(());
                 }
-                if serial != self.done_count {
+                if !self.commit_serial_current(serial) {
                     log::debug!(
-                        "input-method dropped commit serial={} done_count={}",
+                        "input-method dropped commit serial={} activation_serial={} done_count={}",
                         serial,
+                        self.activation_serial,
                         self.done_count
                     );
                     self.pending = PendingText::default();
                     return Ok(());
+                }
+                if serial != self.done_count {
+                    log::debug!(
+                        "input-method forwarded commit behind on state serial={} done_count={}",
+                        serial,
+                        self.done_count
+                    );
                 }
                 let pending = std::mem::take(&mut self.pending);
                 let Some(text_input) = state.seat.ime.active_text_input() else {
@@ -707,5 +745,78 @@ mod tests {
                 .map(|text_input| u32::from(text_input.wayland_id())),
             Some(20)
         );
+    }
+
+    #[test]
+    fn a_commit_behind_only_on_state_updates_is_forwarded() {
+        let mut fixture = new_fixture();
+        bind_input_method(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher, 40);
+        enable_with_state(&mut fixture);
+        app_request(&mut fixture, 20, 5, &[8, 3]);
+        app_request(&mut fixture, 20, 7, &[]);
+        drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
+        // Two dones sent; the input method answers the first one.
+        let text = string_words("yo");
+        ime_request(&mut fixture, 40, 0, &text);
+        ime_request(&mut fixture, 40, 3, &[1]);
+        drain(&mut fixture.app.client, &mut fixture.state, &mut fixture.dispatcher);
+        assert_eq!(first_args(&fixture.dispatcher, 20, 3), vec![3]);
+    }
+
+    #[test]
+    fn a_commit_from_before_a_reset_is_dropped() {
+        let mut fixture = new_fixture();
+        bind_input_method(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher, 40);
+        enable_with_state(&mut fixture);
+        app_request(&mut fixture, 20, 2, &[]);
+        app_request(&mut fixture, 20, 1, &[]);
+        app_request(&mut fixture, 20, 7, &[]);
+        drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
+        let text = string_words("yo");
+        ime_request(&mut fixture, 40, 0, &text);
+        ime_request(&mut fixture, 40, 3, &[1]);
+        drain(&mut fixture.app.client, &mut fixture.state, &mut fixture.dispatcher);
+        assert!(first_args(&fixture.dispatcher, 20, 3).is_empty());
+
+        let text = string_words("ok");
+        ime_request(&mut fixture, 40, 0, &text);
+        ime_request(&mut fixture, 40, 3, &[2]);
+        drain(&mut fixture.app.client, &mut fixture.state, &mut fixture.dispatcher);
+        assert_eq!(first_args(&fixture.dispatcher, 20, 3), vec![3]);
+    }
+
+    #[test]
+    fn a_cursor_rectangle_only_commit_sends_nothing_to_the_input_method() {
+        let mut fixture = new_fixture();
+        bind_input_method(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher, 40);
+        enable_with_state(&mut fixture);
+        drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
+        let before = opcodes(&fixture.dispatcher, 40).len();
+        app_request(&mut fixture, 20, 6, &[1, 2, 3, 4]);
+        app_request(&mut fixture, 20, 7, &[]);
+        drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
+        assert_eq!(opcodes(&fixture.dispatcher, 40).len(), before);
+    }
+
+    #[test]
+    fn activate_drops_strings_queued_while_inactive() {
+        let mut fixture = new_fixture();
+        bind_input_method(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher, 40);
+        let text = string_words("zz");
+        ime_request(&mut fixture, 40, 0, &text);
+        enable_with_state(&mut fixture);
+        drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
+        let dones = |dispatcher: &Dispatcher| {
+            opcodes(dispatcher, 20)
+                .into_iter()
+                .filter(|opcode| *opcode == 5)
+                .count()
+        };
+        let before = dones(&fixture.dispatcher);
+        ime_request(&mut fixture, 40, 3, &[1]);
+        drain(&mut fixture.app.client, &mut fixture.state, &mut fixture.dispatcher);
+        assert!(first_args(&fixture.dispatcher, 20, 3).is_empty());
+        // The empty commit still reaches the text input as a bare done.
+        assert_eq!(dones(&fixture.dispatcher), before + 1);
     }
 }

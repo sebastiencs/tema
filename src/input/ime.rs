@@ -302,8 +302,12 @@ pub(crate) fn relay_text_input_commit(
             events.push(ImEvent::Done);
         }
         TextInputCommitKind::Update if is_active => {
+            // A commit that changed nothing the input method sees (for example
+            // only the cursor rectangle) sends no `done`.
             push_state(&mut events, relay, changes);
-            events.push(ImEvent::Done);
+            if !events.is_empty() {
+                events.push(ImEvent::Done);
+            }
         }
         TextInputCommitKind::Enable
         | TextInputCommitKind::Disable
@@ -703,10 +707,13 @@ pub(crate) fn deliver_input_method_event(
         match event {
             ImEvent::Activate => {
                 object.set_active(true);
+                object.reset_pending_text();
+                object.note_activation_change();
                 object.send_activate(dispatcher);
             }
             ImEvent::Deactivate => {
                 object.set_active(false);
+                object.note_activation_change();
                 object.send_deactivate(dispatcher);
             }
             ImEvent::SurroundingText { text, cursor, anchor } => {
