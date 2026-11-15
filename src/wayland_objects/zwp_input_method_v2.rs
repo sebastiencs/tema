@@ -617,6 +617,14 @@ mod tests {
         );
         drain(&mut fixture.app.client, &mut fixture.state, &mut fixture.dispatcher);
         assert!(!opcodes(&fixture.dispatcher, 21).contains(&0));
+        crate::input::set_keyboard_focus(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            seat1,
+            Some(SurfaceFocus::new(fixture.app.surface)),
+        );
+        drain(&mut fixture.app.client, &mut fixture.state, &mut fixture.dispatcher);
+        assert!(opcodes(&fixture.dispatcher, 21).contains(&0));
     }
 
     #[test]
