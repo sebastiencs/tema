@@ -877,7 +877,12 @@ mod tests {
             .test_matching_actions_for::<crate::clients::ClientAction, _>(
                 fixture.client.client_id(),
                 |action| {
-                    if matches!(action, crate::clients::ClientAction::RefreshDataDeviceSelection) {
+                    if matches!(
+                        action,
+                        crate::clients::ClientAction::RefreshDataDeviceSelection {
+                            seat: crate::seats::SeatId::SEAT0
+                        }
+                    ) {
                         locker_offers += 1;
                     }
                 },

@@ -13,6 +13,7 @@ use crate::{
         ext_data_control_device_v1, ExtDataControlDeviceV1Id, ExtDataControlOfferV1Id,
         ExtDataControlSourceV1Id, WaylandId, WlSeatId,
     },
+    seats::SeatId,
     state::{GrabbedObject, PrimarySelectionSourceState, SelectionSourceState, State},
     wayland_objects::{
         ext_data_control_offer_v1::inert_ext_data_control_offer, wl_display::WlDisplay,
@@ -27,6 +28,8 @@ pub struct ExtDataControlDeviceV1 {
     selection_offer: Option<Resolved<ExtDataControlOfferV1Id>>,
     primary_offer: Option<Resolved<ExtDataControlOfferV1Id>>,
     inert: bool,
+    /// Seat of the `wl_seat` this device was created for.
+    seat: SeatId,
 }
 
 impl ExtDataControlDeviceV1 {
@@ -38,7 +41,17 @@ impl ExtDataControlDeviceV1 {
             selection_offer: None,
             primary_offer: None,
             inert: false,
+            seat: SeatId::SEAT0,
         }
+    }
+
+    pub(crate) fn on_seat(mut self, seat: SeatId) -> Self {
+        self.seat = seat;
+        self
+    }
+
+    pub(crate) fn seat(&self) -> SeatId {
+        self.seat
     }
 
     pub fn version(&self) -> u32 {
@@ -150,11 +163,14 @@ impl Object for ExtDataControlDeviceV1 {
             }
             Destroy => {
                 let device_id = self.id;
+                let seat = self.seat;
                 let offer = self.selection_offer.take();
                 let primary_offer = self.primary_offer.take();
                 drop(self);
                 if let Some(device) = client.resolve(device_id, state) {
-                    state.seats.seat0.unregister_ext_data_control_device(device);
+                    if let Some(seat_state) = state.seats.get_mut(seat) {
+                        seat_state.unregister_ext_data_control_device(device);
+                    }
                 }
                 if let Some(offer) = offer {
                     inert_ext_data_control_offer(offer, state);
@@ -181,7 +197,9 @@ impl Object for ExtDataControlDeviceV1 {
         _dispatcher: &mut ClientDispatcher,
     ) {
         if let Some(device) = client.resolve(self.id, state) {
-            state.seats.seat0.unregister_ext_data_control_device(device);
+            if let Some(seat_state) = state.seats.get_mut(self.seat) {
+                seat_state.unregister_ext_data_control_device(device);
+            }
         }
     }
 }
@@ -193,6 +211,10 @@ fn set_selection(
     dispatcher: &mut ClientDispatcher,
     source: ExtDataControlSourceV1Id,
 ) -> RequestResult {
+    let seat = device.seat();
+    if !state.seats.contains(seat) {
+        return Ok(());
+    }
     let next = if u32::from(source) == 0 {
         None
     } else {
@@ -212,15 +234,12 @@ fn set_selection(
         Some(SelectionSourceState::Ext(source))
     };
 
-    let serial = state.seats.seat0.next_serial();
-    let previous = state.seats.seat0.replace_selection_source(next, serial);
+    let serial = state.seats[seat].next_serial();
+    let previous = state.seats[seat].replace_selection_source(next, serial);
     if let Some(previous) = previous {
         previous.cancelled(dispatcher);
     }
-    state
-        .seats
-        .seat0
-        .publish_clipboard_selection(dispatcher, None);
+    state.seats[seat].publish_clipboard_selection(dispatcher, None);
     Ok(())
 }
 
@@ -231,6 +250,10 @@ fn set_primary_selection(
     dispatcher: &mut ClientDispatcher,
     source: ExtDataControlSourceV1Id,
 ) -> RequestResult {
+    let seat = device.seat();
+    if !state.seats.contains(seat) {
+        return Ok(());
+    }
     let next = if u32::from(source) == 0 {
         None
     } else {
@@ -250,18 +273,12 @@ fn set_primary_selection(
         Some(PrimarySelectionSourceState::Ext(source))
     };
 
-    let serial = state.seats.seat0.next_serial();
-    let previous = state
-        .seats
-        .seat0
-        .replace_primary_selection_source(next, serial);
+    let serial = state.seats[seat].next_serial();
+    let previous = state.seats[seat].replace_primary_selection_source(next, serial);
     if let Some(previous) = previous {
         previous.cancelled(dispatcher);
     }
-    state
-        .seats
-        .seat0
-        .publish_primary_selection(dispatcher, None);
+    state.seats[seat].publish_primary_selection(dispatcher, None);
     Ok(())
 }
 
@@ -338,12 +355,18 @@ mod tests {
                 .unwrap();
         }
         client
-            .process(&mut state, ClientAction::RefreshExtDataControlSelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshExtDataControlSelection { seat: crate::seats::SeatId::SEAT0 },
+                &mut dispatcher,
+            )
             .unwrap();
         client
             .process(
                 &mut state,
-                ClientAction::RefreshExtDataControlPrimarySelection,
+                ClientAction::RefreshExtDataControlPrimarySelection {
+                    seat: crate::seats::SeatId::SEAT0,
+                },
                 &mut dispatcher,
             )
             .unwrap();
@@ -393,7 +416,11 @@ mod tests {
                 .unwrap();
         }
         client
-            .process(&mut state, ClientAction::RefreshExtDataControlSelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshExtDataControlSelection { seat: crate::seats::SeatId::SEAT0 },
+                &mut dispatcher,
+            )
             .unwrap();
         let offer = client
             .ref_object(ExtDataControlDeviceV1Id::from(30), &state)
@@ -448,7 +475,9 @@ mod tests {
         client
             .process(
                 &mut state,
-                ClientAction::RefreshExtDataControlPrimarySelection,
+                ClientAction::RefreshExtDataControlPrimarySelection {
+                    seat: crate::seats::SeatId::SEAT0,
+                },
                 &mut dispatcher,
             )
             .unwrap();

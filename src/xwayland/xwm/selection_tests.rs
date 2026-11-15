@@ -2159,7 +2159,11 @@ fn stopping_clears_the_x_selection_and_drops_a_pending_receive() {
     assert!(state.objects.try_get(object).is_none());
     assert_eq!(Rc::strong_count(&watched), 1);
     client
-        .process(&mut state, ClientAction::RefreshDataDeviceSelection, &mut dispatcher)
+        .process(
+            &mut state,
+            ClientAction::RefreshDataDeviceSelection { seat: crate::seats::SeatId::SEAT0 },
+            &mut dispatcher,
+        )
         .unwrap();
     assert!(capture::test_sent_arg(&dispatcher, 50, 5, 0));
 }

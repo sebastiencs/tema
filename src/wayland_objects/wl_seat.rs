@@ -143,8 +143,8 @@ impl Object for WlSeat {
                 client.insert_object(state, WlTouch::new(id, version));
             }
             Release => {
-                finish_data_control_devices(client, state, dispatcher, self.id);
-                finish_ext_data_control_devices(client, state, dispatcher, self.id);
+                finish_data_control_devices(client, state, dispatcher, self.id, self.seat);
+                finish_ext_data_control_devices(client, state, dispatcher, self.id, self.seat);
                 client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
             }
         }
@@ -157,10 +157,16 @@ fn finish_data_control_devices(
     state: &mut State,
     dispatcher: &mut ClientDispatcher,
     seat_id: WlSeatId,
+    seat: SeatId,
 ) {
     use crate::wayland_objects::zwlr_data_control_offer_v1::inert_data_control_offer;
 
-    for device in state.seats.seat0.data_control_devices(client.client_id()) {
+    let devices = state
+        .seats
+        .get(seat)
+        .map(|seat| seat.data_control_devices(client.client_id()))
+        .unwrap_or_default();
+    for device in devices {
         let finish = device
             .try_ref(state)
             .is_some_and(|device_obj| device_obj.seat_id() == seat_id && !device_obj.is_inert());
@@ -172,7 +178,9 @@ fn finish_data_control_devices(
             device_obj.finish(dispatcher);
             (device_obj.take_selection_offer(), device_obj.take_primary_offer())
         };
-        state.seats.seat0.unregister_data_control_device(device);
+        if let Some(seat_state) = state.seats.get_mut(seat) {
+            seat_state.unregister_data_control_device(device);
+        }
         if let Some(offer) = offer {
             inert_data_control_offer(offer, state);
         }
@@ -187,14 +195,16 @@ fn finish_ext_data_control_devices(
     state: &mut State,
     dispatcher: &mut ClientDispatcher,
     seat_id: WlSeatId,
+    seat: SeatId,
 ) {
     use crate::wayland_objects::ext_data_control_offer_v1::inert_ext_data_control_offer;
 
-    for device in state
+    let devices = state
         .seats
-        .seat0
-        .ext_data_control_devices(client.client_id())
-    {
+        .get(seat)
+        .map(|seat| seat.ext_data_control_devices(client.client_id()))
+        .unwrap_or_default();
+    for device in devices {
         let finish = device
             .try_ref(state)
             .is_some_and(|device_obj| device_obj.seat_id() == seat_id && !device_obj.is_inert());
@@ -206,7 +216,9 @@ fn finish_ext_data_control_devices(
             device_obj.finish(dispatcher);
             (device_obj.take_selection_offer(), device_obj.take_primary_offer())
         };
-        state.seats.seat0.unregister_ext_data_control_device(device);
+        if let Some(seat_state) = state.seats.get_mut(seat) {
+            seat_state.unregister_ext_data_control_device(device);
+        }
         if let Some(offer) = offer {
             inert_ext_data_control_offer(offer, state);
         }

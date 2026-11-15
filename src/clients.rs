@@ -936,12 +936,24 @@ pub enum ClientAction {
     RequestToplevelClose {
         toplevel: Resolved<crate::protocol_generated::XdgToplevelId>,
     },
-    RefreshDataDeviceSelection,
-    RefreshDataControlSelection,
-    RefreshDataControlPrimarySelection,
-    RefreshExtDataControlSelection,
-    RefreshExtDataControlPrimarySelection,
-    RefreshPrimarySelection,
+    RefreshDataDeviceSelection {
+        seat: crate::seats::SeatId,
+    },
+    RefreshDataControlSelection {
+        seat: crate::seats::SeatId,
+    },
+    RefreshDataControlPrimarySelection {
+        seat: crate::seats::SeatId,
+    },
+    RefreshExtDataControlSelection {
+        seat: crate::seats::SeatId,
+    },
+    RefreshExtDataControlPrimarySelection {
+        seat: crate::seats::SeatId,
+    },
+    RefreshPrimarySelection {
+        seat: crate::seats::SeatId,
+    },
     DataDeviceDragEnter {
         seat: crate::seats::SeatId,
         serial: u32,
@@ -2116,17 +2128,19 @@ impl Client {
         &mut self,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
+        seat: crate::seats::SeatId,
     ) {
-        let has_keyboard_focus = state
-            .seats
-            .seat0
+        if state.seats.get(seat).is_none() {
+            return;
+        }
+        let has_keyboard_focus = state.seats[seat]
             .keyboard_focus()
             .is_some_and(|focus| focus.client_id() == self.id);
         let selection_source = has_keyboard_focus
-            .then(|| state.seats.seat0.selection_source())
+            .then(|| state.seats[seat].selection_source())
             .flatten();
 
-        for data_device in state.seats.seat0.data_device_resources(self.id) {
+        for data_device in state.seats[seat].data_device_resources(self.id) {
             if !data_device.exists(state) {
                 continue;
             }
@@ -2185,9 +2199,13 @@ impl Client {
         &mut self,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
+        seat: crate::seats::SeatId,
     ) {
-        let selection = state.seats.seat0.selection_source();
-        for device in state.seats.seat0.data_control_devices(self.id) {
+        if state.seats.get(seat).is_none() {
+            return;
+        }
+        let selection = state.seats[seat].selection_source();
+        for device in state.seats[seat].data_control_devices(self.id) {
             if !device.exists(state) || device.rref(state).is_inert() {
                 continue;
             }
@@ -2208,9 +2226,13 @@ impl Client {
         &mut self,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
+        seat: crate::seats::SeatId,
     ) {
-        let selection = state.seats.seat0.primary_selection_source();
-        for device in state.seats.seat0.data_control_devices(self.id) {
+        if state.seats.get(seat).is_none() {
+            return;
+        }
+        let selection = state.seats[seat].primary_selection_source();
+        for device in state.seats[seat].data_control_devices(self.id) {
             if !device.exists(state) || device.rref(state).is_inert() {
                 continue;
             }
@@ -2236,9 +2258,13 @@ impl Client {
         &mut self,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
+        seat: crate::seats::SeatId,
     ) {
-        let selection = state.seats.seat0.selection_source();
-        for device in state.seats.seat0.ext_data_control_devices(self.id) {
+        if state.seats.get(seat).is_none() {
+            return;
+        }
+        let selection = state.seats[seat].selection_source();
+        for device in state.seats[seat].ext_data_control_devices(self.id) {
             if !device.exists(state) || device.rref(state).is_inert() {
                 continue;
             }
@@ -2259,9 +2285,13 @@ impl Client {
         &mut self,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
+        seat: crate::seats::SeatId,
     ) {
-        let selection = state.seats.seat0.primary_selection_source();
-        for device in state.seats.seat0.ext_data_control_devices(self.id) {
+        if state.seats.get(seat).is_none() {
+            return;
+        }
+        let selection = state.seats[seat].primary_selection_source();
+        for device in state.seats[seat].ext_data_control_devices(self.id) {
             if !device.exists(state) || device.rref(state).is_inert() {
                 continue;
             }
@@ -2278,17 +2308,23 @@ impl Client {
         }
     }
 
-    fn refresh_primary_selection(&mut self, state: &mut State, dispatcher: &mut ClientDispatcher) {
-        let has_keyboard_focus = state
-            .seats
-            .seat0
+    fn refresh_primary_selection(
+        &mut self,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+        seat: crate::seats::SeatId,
+    ) {
+        if state.seats.get(seat).is_none() {
+            return;
+        }
+        let has_keyboard_focus = state.seats[seat]
             .keyboard_focus()
             .is_some_and(|focus| focus.client_id() == self.id);
         let selection = has_keyboard_focus
-            .then(|| state.seats.seat0.primary_selection_source())
+            .then(|| state.seats[seat].primary_selection_source())
             .flatten();
 
-        for device in state.seats.seat0.primary_selection_devices(self.id) {
+        for device in state.seats[seat].primary_selection_devices(self.id) {
             if !device.exists(state) {
                 continue;
             }
@@ -3881,20 +3917,20 @@ impl Model for Client {
                     toplevel.send_close(&mut dispatcher);
                 }
             }
-            RefreshDataDeviceSelection => {
-                self.refresh_data_device_selection(state, &mut dispatcher);
+            RefreshDataDeviceSelection { seat } => {
+                self.refresh_data_device_selection(state, &mut dispatcher, seat);
             }
-            RefreshDataControlSelection => {
-                self.refresh_data_control_selection(state, &mut dispatcher);
+            RefreshDataControlSelection { seat } => {
+                self.refresh_data_control_selection(state, &mut dispatcher, seat);
             }
-            RefreshDataControlPrimarySelection => {
-                self.refresh_data_control_primary_selection(state, &mut dispatcher);
+            RefreshDataControlPrimarySelection { seat } => {
+                self.refresh_data_control_primary_selection(state, &mut dispatcher, seat);
             }
-            RefreshExtDataControlSelection => {
-                self.refresh_ext_data_control_selection(state, &mut dispatcher);
+            RefreshExtDataControlSelection { seat } => {
+                self.refresh_ext_data_control_selection(state, &mut dispatcher, seat);
             }
-            RefreshExtDataControlPrimarySelection => {
-                self.refresh_ext_data_control_primary_selection(state, &mut dispatcher);
+            RefreshExtDataControlPrimarySelection { seat } => {
+                self.refresh_ext_data_control_primary_selection(state, &mut dispatcher, seat);
             }
             DataControlSourceEvent { source, event } => {
                 self.handle_data_control_source_event(state, &mut dispatcher, source, event);
@@ -3902,8 +3938,8 @@ impl Model for Client {
             ExtDataControlSourceEvent { source, event } => {
                 self.handle_ext_data_control_source_event(state, &mut dispatcher, source, event);
             }
-            RefreshPrimarySelection => {
-                self.refresh_primary_selection(state, &mut dispatcher);
+            RefreshPrimarySelection { seat } => {
+                self.refresh_primary_selection(state, &mut dispatcher, seat);
             }
             PrimarySelectionSourceEvent { source, event } => {
                 self.handle_primary_selection_source_event(state, &mut dispatcher, source, event);

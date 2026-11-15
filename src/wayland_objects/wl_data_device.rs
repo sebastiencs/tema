@@ -158,7 +158,9 @@ impl Object for WlDataDevice {
             }
             Release => {
                 if let Some(data_device) = client.resolve(self.id, state) {
-                    state.seats.seat0.unregister_data_device(data_device);
+                    if let Some(seat_state) = state.seats.get_mut(self.seat) {
+                        seat_state.unregister_data_device(data_device);
+                    }
                 }
                 if let Some(offer) = self.selection_offer.take() {
                     if offer.exists(state) {
@@ -185,22 +187,20 @@ fn set_selection(
     source: WlDataSourceId,
     serial: u32,
 ) -> RequestResult {
-    if !state
-        .seats
-        .seat0
+    let seat = data_device.seat();
+    if !state.seats.contains(seat) {
+        return Ok(());
+    }
+    if !state.seats[seat]
         .keyboard_focus()
         .is_some_and(|focus| focus.client_id() == client.client_id())
     {
         return Ok(());
     }
-    if !state.seats.seat0.validate_selection_serial(serial) {
+    if !state.seats[seat].validate_selection_serial(serial) {
         return Ok(());
     }
-    if !state
-        .seats
-        .seat0
-        .validate_client_serial(client.client_id(), serial)
-    {
+    if !state.seats[seat].validate_client_serial(client.client_id(), serial) {
         return Ok(());
     }
 
@@ -235,18 +235,12 @@ fn set_selection(
         }
     };
 
-    let previous = state
-        .seats
-        .seat0
-        .replace_selection_source(next_selection, serial);
+    let previous = state.seats[seat].replace_selection_source(next_selection, serial);
     if let Some(previous) = previous {
         previous.cancelled(dispatcher);
     }
 
-    state
-        .seats
-        .seat0
-        .publish_clipboard_selection(dispatcher, None);
+    state.seats[seat].publish_clipboard_selection(dispatcher, None);
 
     Ok(())
 }
@@ -398,6 +392,49 @@ mod tests {
             41,
         );
 
+        assert!(state.seats.seat0.selection_source().is_none());
+    }
+
+    #[test]
+    fn selections_are_per_seat() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
+        let seat1 = state.seats.insert_test_seat("seat1");
+        let origin_id = WlSurfaceId::from(10);
+        let (surface, _) =
+            client.insert_object(&mut state, WlSurface::new(origin_id, client.client_id(), 6));
+        let (device1, _) = client.insert_object(
+            &mut state,
+            WlDataDevice::new(WlDataDeviceId::from(3), WlSeatId::from(3), 3).on_seat(seat1),
+        );
+        state.seats[seat1].register_data_device(device1);
+        {
+            let mut setup_dispatcher = client.test_dispatcher(&mut dispatcher);
+            set_keyboard_focus_from_surface(
+                &mut state,
+                &mut setup_dispatcher,
+                seat1,
+                Some(SurfaceFocus::new(surface)),
+            );
+        }
+        let serial = state.seats[seat1].next_serial();
+        state.seats[seat1].record_client_serial(client.client_id(), serial);
+
+        let source_id = WlDataSourceId::from(4);
+        client.insert_object(&mut state, WlDataSource::new(source_id, client.client_id(), 3));
+        let mut data_device =
+            WlDataDevice::new(WlDataDeviceId::from(3), WlSeatId::from(3), 3).on_seat(seat1);
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        set_selection(
+            &mut data_device,
+            &mut client,
+            &mut state,
+            &mut client_dispatcher,
+            source_id,
+            serial,
+        );
+
+        assert!(state.seats[seat1].selection_source().is_some());
         assert!(state.seats.seat0.selection_source().is_none());
     }
 
@@ -717,14 +754,22 @@ mod tests {
                 .unwrap();
         }
         client
-            .process(&mut state, ClientAction::RefreshDataDeviceSelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshDataDeviceSelection { seat: crate::seats::SeatId::SEAT0 },
+                &mut dispatcher,
+            )
             .unwrap();
         let previous_offer = client
             .ref_object(data_device_id, &state)
             .selection_offer()
             .unwrap();
         client
-            .process(&mut state, ClientAction::RefreshDataDeviceSelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshDataDeviceSelection { seat: crate::seats::SeatId::SEAT0 },
+                &mut dispatcher,
+            )
             .unwrap();
         let current_offer = client
             .ref_object(data_device_id, &state)

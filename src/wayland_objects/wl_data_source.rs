@@ -247,20 +247,15 @@ fn clear_selection_source(
         }
     }
 
-    if state
-        .seats
-        .seat0
-        .selection_source()
-        .is_some_and(|selection| selection.object_id() == source.object_id())
-    {
-        state
-            .seats
-            .seat0
-            .replace_selection_source(None, state.seats.seat0.selection_serial());
-        state
-            .seats
-            .seat0
-            .publish_clipboard_selection(dispatcher, skip_client);
+    for seat in state.seats.ids() {
+        if state.seats[seat]
+            .selection_source()
+            .is_some_and(|selection| selection.object_id() == source.object_id())
+        {
+            let serial = state.seats[seat].selection_serial();
+            state.seats[seat].replace_selection_source(None, serial);
+            state.seats[seat].publish_clipboard_selection(dispatcher, skip_client);
+        }
     }
 
     if let Some(seat) = crate::seats::seat_with_drag_source(state, source.object_id()) {
@@ -433,10 +428,15 @@ mod tests {
         destroy_source(&mut owner, &mut state, &mut client_dispatcher, source_id);
 
         assert!(state.seats.seat0.selection_source().is_none());
-        assert!(dispatcher
-            .test_has_queued_action_for::<ClientAction, ClientId>(focused_client_id, |action| {
-                matches!(action, ClientAction::RefreshDataDeviceSelection)
-            }));
+        assert!(dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
+            focused_client_id,
+            |action| {
+                matches!(
+                    action,
+                    ClientAction::RefreshDataDeviceSelection { seat: crate::seats::SeatId::SEAT0 }
+                )
+            }
+        ));
     }
 
     #[test]

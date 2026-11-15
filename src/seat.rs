@@ -26,6 +26,7 @@ use crate::{
     },
     root_geometry::WindowTargetGeometry,
     runner::Dispatcher,
+    seats::SeatId,
     state::{
         DragNegotiationState, DragPhase, DragState, DragTargetState, OutputId,
         PrimarySelectionSourceState, SelectionSourceState, State, WorkspaceId,
@@ -836,24 +837,35 @@ impl SeatState {
     pub fn publish_clipboard_selection(&self, dispatcher: &mut Dispatcher, skip: Option<ClientId>) {
         if let Some(focus) = self.keyboard_focus() {
             if skip != Some(focus.client_id()) {
-                dispatcher.dispatch_to(focus.client_id(), ClientAction::RefreshDataDeviceSelection);
+                dispatcher.dispatch_to(
+                    focus.client_id(),
+                    ClientAction::RefreshDataDeviceSelection { seat: self.id },
+                );
             }
         }
         for client_id in self.data_control_client_ids() {
             if skip == Some(client_id) {
                 continue;
             }
-            dispatcher.dispatch_to(client_id, ClientAction::RefreshDataControlSelection);
+            dispatcher.dispatch_to(
+                client_id,
+                ClientAction::RefreshDataControlSelection { seat: self.id },
+            );
         }
         for client_id in self.ext_data_control_client_ids() {
             if skip == Some(client_id) {
                 continue;
             }
-            dispatcher.dispatch_to(client_id, ClientAction::RefreshExtDataControlSelection);
+            dispatcher.dispatch_to(
+                client_id,
+                ClientAction::RefreshExtDataControlSelection { seat: self.id },
+            );
         }
-        dispatcher.dispatch(crate::xwayland::XwaylandAction::SelectionChanged(
-            crate::xwayland::SelectionKind::Clipboard,
-        ));
+        if self.id == SeatId::SEAT0 {
+            dispatcher.dispatch(crate::xwayland::XwaylandAction::SelectionChanged(
+                crate::xwayland::SelectionKind::Clipboard,
+            ));
+        }
     }
 
     pub fn register_primary_selection_device(
@@ -894,24 +906,35 @@ impl SeatState {
     pub fn publish_primary_selection(&self, dispatcher: &mut Dispatcher, skip: Option<ClientId>) {
         if let Some(focus) = self.keyboard_focus() {
             if skip != Some(focus.client_id()) {
-                dispatcher.dispatch_to(focus.client_id(), ClientAction::RefreshPrimarySelection);
+                dispatcher.dispatch_to(
+                    focus.client_id(),
+                    ClientAction::RefreshPrimarySelection { seat: self.id },
+                );
             }
         }
         for client_id in self.data_control_client_ids() {
             if skip == Some(client_id) {
                 continue;
             }
-            dispatcher.dispatch_to(client_id, ClientAction::RefreshDataControlPrimarySelection);
+            dispatcher.dispatch_to(
+                client_id,
+                ClientAction::RefreshDataControlPrimarySelection { seat: self.id },
+            );
         }
         for client_id in self.ext_data_control_client_ids() {
             if skip == Some(client_id) {
                 continue;
             }
-            dispatcher.dispatch_to(client_id, ClientAction::RefreshExtDataControlPrimarySelection);
+            dispatcher.dispatch_to(
+                client_id,
+                ClientAction::RefreshExtDataControlPrimarySelection { seat: self.id },
+            );
         }
-        dispatcher.dispatch(crate::xwayland::XwaylandAction::SelectionChanged(
-            crate::xwayland::SelectionKind::Primary,
-        ));
+        if self.id == SeatId::SEAT0 {
+            dispatcher.dispatch(crate::xwayland::XwaylandAction::SelectionChanged(
+                crate::xwayland::SelectionKind::Primary,
+            ));
+        }
     }
 
     pub fn primary_selection_source(&self) -> Option<PrimarySelectionSourceState> {

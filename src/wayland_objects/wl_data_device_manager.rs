@@ -81,7 +81,9 @@ impl Object for WlDataDeviceManager {
                     {
                         dispatcher.dispatch_to(
                             client.client_id(),
-                            ClientAction::RefreshDataDeviceSelection,
+                            ClientAction::RefreshDataDeviceSelection {
+                                seat: crate::seats::SeatId::SEAT0,
+                            },
                         );
                     }
                 }
@@ -170,10 +172,15 @@ mod tests {
             &mut client_dispatcher,
         );
 
-        assert!(dispatcher
-            .test_has_queued_action_for::<ClientAction, ClientId>(client.client_id(), |action| {
-                matches!(action, ClientAction::RefreshDataDeviceSelection)
-            }));
+        assert!(dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
+            client.client_id(),
+            |action| {
+                matches!(
+                    action,
+                    ClientAction::RefreshDataDeviceSelection { seat: crate::seats::SeatId::SEAT0 }
+                )
+            }
+        ));
     }
 
     #[test]

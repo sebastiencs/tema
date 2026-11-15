@@ -13,6 +13,7 @@ use crate::{
         wl_display, zwlr_data_control_device_v1, WaylandId, WlSeatId, ZwlrDataControlDeviceV1Id,
         ZwlrDataControlOfferV1Id, ZwlrDataControlSourceV1Id,
     },
+    seats::SeatId,
     state::{GrabbedObject, PrimarySelectionSourceState, SelectionSourceState, State},
     wayland_objects::{
         wl_display::WlDisplay, zwlr_data_control_offer_v1::inert_data_control_offer,
@@ -27,6 +28,8 @@ pub struct ZwlrDataControlDeviceV1 {
     selection_offer: Option<Resolved<ZwlrDataControlOfferV1Id>>,
     primary_offer: Option<Resolved<ZwlrDataControlOfferV1Id>>,
     inert: bool,
+    /// Seat of the `wl_seat` this device was created for.
+    seat: SeatId,
 }
 
 impl ZwlrDataControlDeviceV1 {
@@ -38,7 +41,17 @@ impl ZwlrDataControlDeviceV1 {
             selection_offer: None,
             primary_offer: None,
             inert: false,
+            seat: SeatId::SEAT0,
         }
+    }
+
+    pub(crate) fn on_seat(mut self, seat: SeatId) -> Self {
+        self.seat = seat;
+        self
+    }
+
+    pub(crate) fn seat(&self) -> SeatId {
+        self.seat
     }
 
     pub fn version(&self) -> u32 {
@@ -150,11 +163,14 @@ impl Object for ZwlrDataControlDeviceV1 {
             }
             Destroy => {
                 let device_id = self.id;
+                let seat = self.seat;
                 let offer = self.selection_offer.take();
                 let primary_offer = self.primary_offer.take();
                 drop(self);
                 if let Some(device) = client.resolve(device_id, state) {
-                    state.seats.seat0.unregister_data_control_device(device);
+                    if let Some(seat_state) = state.seats.get_mut(seat) {
+                        seat_state.unregister_data_control_device(device);
+                    }
                 }
                 if let Some(offer) = offer {
                     inert_data_control_offer(offer, state);
@@ -190,7 +206,9 @@ impl Object for ZwlrDataControlDeviceV1 {
         _dispatcher: &mut ClientDispatcher,
     ) {
         if let Some(device) = client.resolve(self.id, state) {
-            state.seats.seat0.unregister_data_control_device(device);
+            if let Some(seat_state) = state.seats.get_mut(self.seat) {
+                seat_state.unregister_data_control_device(device);
+            }
         }
     }
 }
@@ -202,6 +220,10 @@ fn set_selection(
     dispatcher: &mut ClientDispatcher,
     source: ZwlrDataControlSourceV1Id,
 ) -> RequestResult {
+    let seat = device.seat();
+    if !state.seats.contains(seat) {
+        return Ok(());
+    }
     let next = if u32::from(source) == 0 {
         None
     } else {
@@ -221,15 +243,12 @@ fn set_selection(
         Some(SelectionSourceState::DataControl(source))
     };
 
-    let serial = state.seats.seat0.next_serial();
-    let previous = state.seats.seat0.replace_selection_source(next, serial);
+    let serial = state.seats[seat].next_serial();
+    let previous = state.seats[seat].replace_selection_source(next, serial);
     if let Some(previous) = previous {
         previous.cancelled(dispatcher);
     }
-    state
-        .seats
-        .seat0
-        .publish_clipboard_selection(dispatcher, None);
+    state.seats[seat].publish_clipboard_selection(dispatcher, None);
     Ok(())
 }
 
@@ -240,6 +259,10 @@ fn set_primary_selection(
     dispatcher: &mut ClientDispatcher,
     source: ZwlrDataControlSourceV1Id,
 ) -> RequestResult {
+    let seat = device.seat();
+    if !state.seats.contains(seat) {
+        return Ok(());
+    }
     let next = if u32::from(source) == 0 {
         None
     } else {
@@ -259,18 +282,12 @@ fn set_primary_selection(
         Some(PrimarySelectionSourceState::DataControl(source))
     };
 
-    let serial = state.seats.seat0.next_serial();
-    let previous = state
-        .seats
-        .seat0
-        .replace_primary_selection_source(next, serial);
+    let serial = state.seats[seat].next_serial();
+    let previous = state.seats[seat].replace_primary_selection_source(next, serial);
     if let Some(previous) = previous {
         previous.cancelled(dispatcher);
     }
-    state
-        .seats
-        .seat0
-        .publish_primary_selection(dispatcher, None);
+    state.seats[seat].publish_primary_selection(dispatcher, None);
     Ok(())
 }
 
@@ -379,18 +396,93 @@ mod tests {
         drop(client_dispatcher);
         assert!(dispatcher.test_has_queued_action_for(
             client.client_id(),
-            |action: &ClientAction| matches!(action, ClientAction::RefreshDataControlSelection)
+            |action: &ClientAction| matches!(
+                action,
+                ClientAction::RefreshDataControlSelection { seat: crate::seats::SeatId::SEAT0 }
+            )
         ));
         client
-            .process(&mut state, ClientAction::RefreshDataControlSelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshDataControlSelection { seat: crate::seats::SeatId::SEAT0 },
+                &mut dispatcher,
+            )
             .unwrap();
         let device_id = u32::from(ZwlrDataControlDeviceV1Id::from(30));
         assert!(capture::test_sent(&dispatcher, device_id, 1));
         assert!(capture::test_sent_arg(&dispatcher, device_id, 1, 0));
         client
-            .process(&mut state, ClientAction::RefreshDataControlPrimarySelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshDataControlPrimarySelection {
+                    seat: crate::seats::SeatId::SEAT0,
+                },
+                &mut dispatcher,
+            )
             .unwrap();
         assert!(!capture::test_sent(&dispatcher, device_id, 3));
+    }
+
+    #[test]
+    fn a_data_control_device_sees_only_its_seat() {
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        seat_and_manager(&mut client, &mut state);
+        let seat1 = state.seats.insert_test_seat("seat1");
+        client.insert_object(&mut state, WlSeat::new_on(WlSeatId::from(11), seat1));
+        let mut dispatcher = Dispatcher::default();
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        for (device, seat) in [(30, 10), (31, 11)] {
+            client
+                .grab_object(ZwlrDataControlManagerV1Id::from(20), &mut state)
+                .on(
+                    &mut client,
+                    &mut state,
+                    ids(ZwlrDataControlManagerV1Id::from(20), 1, &[device, seat]),
+                    &mut client_dispatcher,
+                )
+                .unwrap();
+        }
+        drop(client_dispatcher);
+        let setup = dispatcher.test_take_actions_for::<ClientAction, ClientId>(client.client_id());
+        for action in setup {
+            client.process(&mut state, action, &mut dispatcher).unwrap();
+        }
+
+        let source_id = ZwlrDataControlSourceV1Id::from(40);
+        client.insert_object(&mut state, ZwlrDataControlSourceV1::new(source_id, 2));
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        client
+            .grab_object(ZwlrDataControlDeviceV1Id::from(31), &mut state)
+            .on(
+                &mut client,
+                &mut state,
+                ids(ZwlrDataControlDeviceV1Id::from(31), 0, &[40]),
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        drop(client_dispatcher);
+
+        let actions =
+            dispatcher.test_take_actions_for::<ClientAction, ClientId>(client.client_id());
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            ClientAction::RefreshDataControlSelection { seat } if *seat == seat1
+        )));
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            ClientAction::RefreshDataControlSelection { seat }
+                if *seat == crate::seats::SeatId::SEAT0
+        )));
+        for action in actions {
+            client.process(&mut state, action, &mut dispatcher).unwrap();
+        }
+        assert!(capture::test_sent(&dispatcher, u32::from(ZwlrDataControlDeviceV1Id::from(31)), 0));
+        assert!(!capture::test_sent(
+            &dispatcher,
+            u32::from(ZwlrDataControlDeviceV1Id::from(30)),
+            0
+        ));
     }
 
     #[test]
@@ -463,13 +555,24 @@ mod tests {
         }
         assert!(dispatcher.test_has_queued_action_for(
             focused.client_id(),
-            |action: &ClientAction| matches!(action, ClientAction::RefreshDataDeviceSelection)
+            |action: &ClientAction| matches!(
+                action,
+                ClientAction::RefreshDataDeviceSelection { seat: crate::seats::SeatId::SEAT0 }
+            )
         ));
         clipboard
-            .process(&mut state, ClientAction::RefreshDataControlSelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshDataControlSelection { seat: crate::seats::SeatId::SEAT0 },
+                &mut dispatcher,
+            )
             .unwrap();
         focused
-            .process(&mut state, ClientAction::RefreshDataDeviceSelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshDataDeviceSelection { seat: crate::seats::SeatId::SEAT0 },
+                &mut dispatcher,
+            )
             .unwrap();
         let device = clipboard.ref_object(ZwlrDataControlDeviceV1Id::from(30), &state);
         let offer = device.selection_offer().unwrap();
@@ -667,10 +770,20 @@ mod tests {
                 .unwrap();
         }
         client
-            .process(&mut state, ClientAction::RefreshDataControlSelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshDataControlSelection { seat: crate::seats::SeatId::SEAT0 },
+                &mut dispatcher,
+            )
             .unwrap();
         client
-            .process(&mut state, ClientAction::RefreshDataControlPrimarySelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshDataControlPrimarySelection {
+                    seat: crate::seats::SeatId::SEAT0,
+                },
+                &mut dispatcher,
+            )
             .unwrap();
         let device_id = u32::from(ZwlrDataControlDeviceV1Id::from(30));
         assert!(capture::test_sent_arg(&dispatcher, device_id, 1, 0));
@@ -716,14 +829,16 @@ mod tests {
         clipboard
             .process(
                 &mut state,
-                ClientAction::RefreshDataControlSelection,
+                ClientAction::RefreshDataControlSelection { seat: crate::seats::SeatId::SEAT0 },
                 &mut Dispatcher::default(),
             )
             .unwrap();
         clipboard
             .process(
                 &mut state,
-                ClientAction::RefreshDataControlPrimarySelection,
+                ClientAction::RefreshDataControlPrimarySelection {
+                    seat: crate::seats::SeatId::SEAT0,
+                },
                 &mut Dispatcher::default(),
             )
             .unwrap();
@@ -776,10 +891,20 @@ mod tests {
         }
         assert_ne!(state.seats.seat0.primary_selection_serial(), 0);
         clipboard
-            .process(&mut state, ClientAction::RefreshDataControlPrimarySelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshDataControlPrimarySelection {
+                    seat: crate::seats::SeatId::SEAT0,
+                },
+                &mut dispatcher,
+            )
             .unwrap();
         focused
-            .process(&mut state, ClientAction::RefreshPrimarySelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshPrimarySelection { seat: crate::seats::SeatId::SEAT0 },
+                &mut dispatcher,
+            )
             .unwrap();
         let offer = clipboard
             .ref_object(ZwlrDataControlDeviceV1Id::from(30), &state)
@@ -1037,14 +1162,22 @@ mod tests {
                 .unwrap();
         }
         client
-            .process(&mut state, ClientAction::RefreshDataControlSelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshDataControlSelection { seat: crate::seats::SeatId::SEAT0 },
+                &mut dispatcher,
+            )
             .unwrap();
         let previous_offer = client
             .ref_object(ZwlrDataControlDeviceV1Id::from(30), &state)
             .selection_offer()
             .unwrap();
         client
-            .process(&mut state, ClientAction::RefreshDataControlSelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshDataControlSelection { seat: crate::seats::SeatId::SEAT0 },
+                &mut dispatcher,
+            )
             .unwrap();
         let current_offer = client
             .ref_object(ZwlrDataControlDeviceV1Id::from(30), &state)
@@ -1150,14 +1283,24 @@ mod tests {
         }
         assert!(dispatcher.test_has_queued_action_for(
             clipboard.client_id(),
-            |action: &ClientAction| matches!(action, ClientAction::RefreshDataControlSelection)
+            |action: &ClientAction| matches!(
+                action,
+                ClientAction::RefreshDataControlSelection { seat: crate::seats::SeatId::SEAT0 }
+            )
         ));
         assert!(!dispatcher.test_has_queued_action_for(
             unfocused.client_id(),
-            |action: &ClientAction| matches!(action, ClientAction::RefreshDataDeviceSelection)
+            |action: &ClientAction| matches!(
+                action,
+                ClientAction::RefreshDataDeviceSelection { seat: crate::seats::SeatId::SEAT0 }
+            )
         ));
         clipboard
-            .process(&mut state, ClientAction::RefreshDataControlSelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshDataControlSelection { seat: crate::seats::SeatId::SEAT0 },
+                &mut dispatcher,
+            )
             .unwrap();
         assert!(clipboard
             .ref_object(ZwlrDataControlDeviceV1Id::from(30), &state)
@@ -1321,7 +1464,13 @@ mod tests {
                 .unwrap();
         }
         version_one
-            .process(&mut state, ClientAction::RefreshDataControlPrimarySelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshDataControlPrimarySelection {
+                    seat: crate::seats::SeatId::SEAT0,
+                },
+                &mut dispatcher,
+            )
             .unwrap();
         assert!(!capture::test_sent(
             &dispatcher,
@@ -1329,7 +1478,13 @@ mod tests {
             3
         ));
         version_two
-            .process(&mut state, ClientAction::RefreshDataControlPrimarySelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshDataControlPrimarySelection {
+                    seat: crate::seats::SeatId::SEAT0,
+                },
+                &mut dispatcher,
+            )
             .unwrap();
         let offer = version_two
             .ref_object(ZwlrDataControlDeviceV1Id::from(30), &state)
@@ -1451,15 +1606,24 @@ mod tests {
         assert!(state.seats.seat0.selection_source().is_none());
         assert!(dispatcher.test_has_queued_action_for(
             watcher.client_id(),
-            |action: &ClientAction| matches!(action, ClientAction::RefreshDataControlSelection)
+            |action: &ClientAction| matches!(
+                action,
+                ClientAction::RefreshDataControlSelection { seat: crate::seats::SeatId::SEAT0 }
+            )
         ));
         assert!(dispatcher.test_has_queued_action_for(
             focused.client_id(),
-            |action: &ClientAction| matches!(action, ClientAction::RefreshDataDeviceSelection)
+            |action: &ClientAction| matches!(
+                action,
+                ClientAction::RefreshDataDeviceSelection { seat: crate::seats::SeatId::SEAT0 }
+            )
         ));
         assert!(!dispatcher.test_has_queued_action_for(
             owner.client_id(),
-            |action: &ClientAction| matches!(action, ClientAction::RefreshDataControlSelection)
+            |action: &ClientAction| matches!(
+                action,
+                ClientAction::RefreshDataControlSelection { seat: crate::seats::SeatId::SEAT0 }
+            )
         ));
     }
 
@@ -1529,20 +1693,27 @@ mod tests {
             watcher.client_id(),
             |action: &ClientAction| matches!(
                 action,
-                ClientAction::RefreshDataControlPrimarySelection
+                ClientAction::RefreshDataControlPrimarySelection {
+                    seat: crate::seats::SeatId::SEAT0
+                }
             )
         ));
         assert!(dispatcher.test_has_queued_action_for(
             focused.client_id(),
-            |action: &ClientAction| matches!(action, ClientAction::RefreshPrimarySelection)
+            |action: &ClientAction| matches!(
+                action,
+                ClientAction::RefreshPrimarySelection { seat: crate::seats::SeatId::SEAT0 }
+            )
         ));
         assert!(!dispatcher.test_has_queued_action_for(
             owner.client_id(),
             |action: &ClientAction| {
                 matches!(
                     action,
-                    ClientAction::RefreshPrimarySelection
-                        | ClientAction::RefreshDataControlPrimarySelection
+                    ClientAction::RefreshPrimarySelection { seat: crate::seats::SeatId::SEAT0 }
+                        | ClientAction::RefreshDataControlPrimarySelection {
+                            seat: crate::seats::SeatId::SEAT0
+                        }
                 )
             }
         ));

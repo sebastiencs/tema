@@ -151,7 +151,11 @@ mod tests {
             );
         }
         focused
-            .process(&mut state, ClientAction::RefreshDataDeviceSelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshDataDeviceSelection { seat: crate::seats::SeatId::SEAT0 },
+                &mut dispatcher,
+            )
             .unwrap();
         assert!(capture::test_sent(&dispatcher, 50, 0));
         assert!(capture::test_sent(&dispatcher, 50, 5));
@@ -177,7 +181,11 @@ mod tests {
             );
         }
         focused
-            .process(&mut state, ClientAction::RefreshDataDeviceSelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshDataDeviceSelection { seat: crate::seats::SeatId::SEAT0 },
+                &mut dispatcher,
+            )
             .unwrap();
         let offer = focused
             .resolve(WlDataDeviceId::from(50), &state)
@@ -304,10 +312,20 @@ mod tests {
             );
         }
         clipboard
-            .process(&mut state, ClientAction::RefreshDataControlSelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshDataControlSelection { seat: crate::seats::SeatId::SEAT0 },
+                &mut dispatcher,
+            )
             .unwrap();
         clipboard
-            .process(&mut state, ClientAction::RefreshDataControlPrimarySelection, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::RefreshDataControlPrimarySelection {
+                    seat: crate::seats::SeatId::SEAT0,
+                },
+                &mut dispatcher,
+            )
             .unwrap();
         assert!(capture::test_sent(&dispatcher, 30, 1));
         assert!(!capture::test_sent_arg(&dispatcher, 30, 1, 0));
@@ -384,7 +402,10 @@ mod tests {
         assert!(state.seats.seat0.selection_source().is_none());
         assert!(dispatcher.test_has_queued_action_for(
             focused.client_id(),
-            |action: &ClientAction| matches!(action, ClientAction::RefreshDataDeviceSelection)
+            |action: &ClientAction| matches!(
+                action,
+                ClientAction::RefreshDataDeviceSelection { seat: crate::seats::SeatId::SEAT0 }
+            )
         ));
     }
 

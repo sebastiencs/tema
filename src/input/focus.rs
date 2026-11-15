@@ -122,7 +122,7 @@ fn set_keyboard_focus_with_snapshot(
     });
     request_outputs_for_rects(state, affected_rects, dispatcher);
     kick_visual_animation_pump(dispatcher);
-    refresh_selection_focus_clients(dispatcher, old_focus, new_focus);
+    refresh_selection_focus_clients(dispatcher, seat, old_focus, new_focus);
     crate::capture::sync_activated_from_keyboard_focus(state, dispatcher);
     crate::input::pointer_lock::maybe_activate_pointer_lock(state, dispatcher, seat);
     crate::input::pointer_confine::maybe_activate_pointer_confine(state, dispatcher, seat);
@@ -614,14 +614,14 @@ fn finish_released_keyboard(
         if seat == SeatId::SEAT0 {
             dispatcher.dispatch(crate::xwayland::XwaylandAction::KeyboardFocus);
         }
-        refresh_selection_focus_clients(dispatcher, Some(old), None);
+        refresh_selection_focus_clients(dispatcher, seat, Some(old), None);
         crate::capture::sync_activated_from_keyboard_focus(state, dispatcher);
         crate::input::pointer_lock::maybe_activate_pointer_lock(state, dispatcher, seat);
         crate::input::pointer_confine::maybe_activate_pointer_confine(state, dispatcher, seat);
         return;
     }
     if new_focus.is_some_and(|focus| focus.client_id() != old.client_id()) {
-        refresh_selection_focus_clients(dispatcher, Some(old), new_focus);
+        refresh_selection_focus_clients(dispatcher, seat, Some(old), new_focus);
     }
 }
 
@@ -1078,6 +1078,7 @@ fn local_coords(
 
 fn refresh_selection_focus_clients(
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     old_focus: Option<SurfaceFocus>,
     new_focus: Option<SurfaceFocus>,
 ) {
@@ -1087,12 +1088,12 @@ fn refresh_selection_focus_clients(
         return;
     }
     if let Some(client_id) = old_client {
-        dispatcher.dispatch_to(client_id, ClientAction::RefreshDataDeviceSelection);
-        dispatcher.dispatch_to(client_id, ClientAction::RefreshPrimarySelection);
+        dispatcher.dispatch_to(client_id, ClientAction::RefreshDataDeviceSelection { seat });
+        dispatcher.dispatch_to(client_id, ClientAction::RefreshPrimarySelection { seat });
     }
     if let Some(client_id) = new_client {
-        dispatcher.dispatch_to(client_id, ClientAction::RefreshDataDeviceSelection);
-        dispatcher.dispatch_to(client_id, ClientAction::RefreshPrimarySelection);
+        dispatcher.dispatch_to(client_id, ClientAction::RefreshDataDeviceSelection { seat });
+        dispatcher.dispatch_to(client_id, ClientAction::RefreshPrimarySelection { seat });
     }
 }
 

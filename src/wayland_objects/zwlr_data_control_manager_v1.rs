@@ -11,6 +11,7 @@ use crate::{
         zwlr_data_control_manager_v1, Constants, NewId, WaylandId, ZwlrDataControlDeviceV1Id,
         ZwlrDataControlManagerV1Id, ZwlrDataControlSourceV1Id,
     },
+    seats::SeatId,
     state::{GrabbedObject, State},
     wayland_objects::{
         wl_display::WlDisplay, zwlr_data_control_device_v1::ZwlrDataControlDeviceV1,
@@ -80,15 +81,26 @@ impl Object for ZwlrDataControlManagerV1 {
                 client.insert_object(state, ZwlrDataControlSourceV1::new(id, self.version.min(1)));
             }
             GetDataDevice { id, seat } => {
-                client.resolve_or_disconnect(seat, state, dispatcher)?;
-                let (device, _) = client
-                    .insert_object(state, ZwlrDataControlDeviceV1::new(id, seat, self.version));
-                state.seats.seat0.register_data_control_device(device);
-                dispatcher
-                    .dispatch_to(client.client_id(), ClientAction::RefreshDataControlSelection);
+                let resolved_seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
+                let seat_id = resolved_seat
+                    .try_ref(state)
+                    .map(|seat| seat.seat())
+                    .unwrap_or(SeatId::TOMBSTONE);
+                let (device, _) = client.insert_object(
+                    state,
+                    ZwlrDataControlDeviceV1::new(id, seat, self.version).on_seat(seat_id),
+                );
+                if !state.seats.contains(seat_id) {
+                    return Ok(());
+                }
+                state.seats[seat_id].register_data_control_device(device);
                 dispatcher.dispatch_to(
                     client.client_id(),
-                    ClientAction::RefreshDataControlPrimarySelection,
+                    ClientAction::RefreshDataControlSelection { seat: seat_id },
+                );
+                dispatcher.dispatch_to(
+                    client.client_id(),
+                    ClientAction::RefreshDataControlPrimarySelection { seat: seat_id },
                 );
             }
             Destroy => {
