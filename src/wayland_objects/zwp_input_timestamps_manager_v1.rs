@@ -118,10 +118,10 @@ mod tests {
 
     use crate::{
         clients::{Arguments, Client, ClientId, ClientManagerAction, RawRequest, Resolved},
-        globals::Global,
+        globals::{Global, Globals},
         object::{Object, RequestResult},
         protocol_generated::{
-            NewId, WlKeyboardId, WlPointerId, WlTouchId, ZwpInputTimestampsManagerV1Id,
+            Constants, NewId, WlKeyboardId, WlPointerId, WlTouchId, ZwpInputTimestampsManagerV1Id,
             ZwpInputTimestampsV1Id,
         },
         runner::Dispatcher,
@@ -204,6 +204,14 @@ mod tests {
         fixture.dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
             matches!(action, ClientManagerAction::Close { id } if *id == ClientId::from_raw(1))
         })
+    }
+
+    #[test]
+    fn the_timestamps_global_is_advertised_at_version_one() {
+        let mut globals = Globals::new();
+        globals.initialize();
+        assert!(globals.contains_interface(ZwpInputTimestampsManagerV1::INTERFACE_NAME));
+        assert_eq!(ZwpInputTimestampsManagerV1::INTERFACE_VERSION, 1);
     }
 
     #[test]

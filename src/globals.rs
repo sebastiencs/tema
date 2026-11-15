@@ -51,6 +51,7 @@ use crate::{
         zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1Global,
         zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1Global,
         zwp_input_method_manager_v2::ZwpInputMethodManagerV2Global,
+        zwp_input_timestamps_manager_v1::ZwpInputTimestampsManagerV1Global,
         zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1Global,
         zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1Global,
         zwp_pointer_constraints_v1::ZwpPointerConstraintsV1Global,
@@ -210,6 +211,7 @@ impl Globals {
             ZxdgImporterV1Global::new,
             WpSinglePixelBufferManagerV1Global::new,
             WpContentTypeManagerV1Global::new,
+            ZwpInputTimestampsManagerV1Global::new,
         ] {
             self.insert(fun());
         }

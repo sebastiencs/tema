@@ -251,6 +251,12 @@ Manual check: `wlr-randr`; `wlr-randr --output DP-1 --pos 1920,0 --scale 1.5`;
 
 Known limitation: a DRM device that is re-taken (`Udev::on_drm_taken`) builds new `Output` values, so a client-disabled output on it comes back enabled. Clients see it reappear and may disable it again.
 
+## 5.7 Input timestamps
+
+`zwp_input_timestamps_manager_v1` (v1) gives a client the full-precision time of its pointer and keyboard events. Sandboxed (security-context) clients get it too: it only gives finer timing for events they already receive while they have pointer or keyboard focus, and reveals nothing else. Input times are `seat::InputTime`: CLOCK_MONOTONIC microseconds. libinput supplies microseconds; `msec()` truncates to the 32-bit `time` exactly like libinput, so the wire `time` is unchanged. Compositor-made events (focus refreshes, constraint warps, synthetic releases on pause or lock) use `InputTime::now()`, and `seat::monotonic_time_msec` wraps like libinput. Virtual keyboards pass the client's millisecond time and virtual pointers the compositor's millisecond clock, as `InputTime::from_msec`.
+
+Subscriptions live in `SeatState::input_timestamps` (`src/input/timestamps.rs`), keyed by the `wl_keyboard` or `wl_pointer`. `Client::handle_seat_event` sends one `timestamp` on each subscription of that very object right before every `wl_pointer.motion` (including the `motion` that replaces `warp` before version 11), `button`, `axis`, `axis_stop` and `wl_keyboard.key`; a frame with two axes gets two. `warp`, enter/leave, frame, modifiers and gesture or relative-pointer events get none. Releasing the `wl_keyboard`/`wl_pointer` forgets its subscriptions and leaves the objects inert. `get_touch_timestamps` creates a valid object that never sends, because `wl_touch` is inert.
+
 ## 6. Linux Graphics Stack: The Lower Half
 
 This is the part that usually feels like a wall of acronyms:
