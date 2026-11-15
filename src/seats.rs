@@ -1,0 +1,220 @@
+//! Seat ids and the seat container. `seat0` always exists; other seats are
+//! created by config, IPC or ext-transient-seat (see `MULTI_SEAT_PLAN.md`).
+
+use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    ops::{Index, IndexMut},
+    rc::Rc,
+};
+
+use crate::seat::SeatState;
+
+/// Name of the default seat. Devices no `[[seat]]` rule matches go here.
+pub const SEAT0_NAME: &str = "seat0";
+
+/// Stable id of one seat. Ids are never reused while the compositor runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SeatId(u32);
+
+impl SeatId {
+    pub const SEAT0: SeatId = SeatId(0);
+    /// Never live. `Seats` indexes it (and any other dead id) to an inert
+    /// seat, so a request on an object of a removed seat cannot panic.
+    pub const TOMBSTONE: SeatId = SeatId(u32::MAX);
+
+    pub fn as_u32(self) -> u32 {
+        self.0
+    }
+}
+
+pub struct Seats {
+    /// The default seat. Never removed. A plain field so that code which only
+    /// ever means seat0 (Xwayland, borders) can borrow it like any field.
+    pub seat0: SeatState,
+    others: BTreeMap<SeatId, SeatState>,
+    /// Removed seats whose queued client events are not written yet.
+    retired: BTreeMap<SeatId, SeatState>,
+    next_id: u32,
+    /// One serial counter for every seat: a serial never means two things.
+    serial: Rc<Cell<u32>>,
+    /// What `seats[id]` returns for an id that is neither live nor retired.
+    /// Never in `ids()`, never registered on purpose; whatever code writes
+    /// into it is ignored (no event is ever sent from it).
+    tombstone: SeatState,
+}
+
+impl Seats {
+    pub(crate) fn new() -> Self {
+        let serial = Rc::new(Cell::new(1));
+        let seat0 = SeatState::new(SeatId::SEAT0, SEAT0_NAME.to_string(), Rc::clone(&serial));
+        let tombstone =
+            SeatState::new(SeatId::TOMBSTONE, "(removed seat)".to_string(), Rc::clone(&serial));
+        Self {
+            seat0,
+            others: BTreeMap::new(),
+            retired: BTreeMap::new(),
+            next_id: 1,
+            serial,
+            tombstone,
+        }
+    }
+
+    /// A serial that belongs to no seat (configure serials of lock surfaces
+    /// and similar). Same counter as every seat.
+    pub(crate) fn next_serial(&self) -> u32 {
+        let serial = self.serial.get();
+        self.serial.set(serial.wrapping_add(1).max(1));
+        serial
+    }
+
+    /// Live seats without allocating: seat0 first, then by id.
+    pub fn iter(&self) -> impl Iterator<Item = (SeatId, &SeatState)> + '_ {
+        std::iter::once((SeatId::SEAT0, &self.seat0))
+            .chain(self.others.iter().map(|(id, seat)| (*id, seat)))
+    }
+
+    /// Live seats only.
+    pub fn contains(&self, id: SeatId) -> bool {
+        id == SeatId::SEAT0 || self.others.contains_key(&id)
+    }
+
+    /// Live or retired.
+    pub fn get(&self, id: SeatId) -> Option<&SeatState> {
+        if id == SeatId::SEAT0 {
+            return Some(&self.seat0);
+        }
+        self.others.get(&id).or_else(|| self.retired.get(&id))
+    }
+
+    /// Live or retired.
+    pub fn get_mut(&mut self, id: SeatId) -> Option<&mut SeatState> {
+        if id == SeatId::SEAT0 {
+            return Some(&mut self.seat0);
+        }
+        if let Some(seat) = self.others.get_mut(&id) {
+            return Some(seat);
+        }
+        self.retired.get_mut(&id)
+    }
+
+    /// Live seats: seat0 first, then by id.
+    pub fn ids(&self) -> Vec<SeatId> {
+        std::iter::once(SeatId::SEAT0)
+            .chain(self.others.keys().copied())
+            .collect()
+    }
+
+    pub fn by_name(&self, name: &str) -> Option<SeatId> {
+        if self.seat0.name() == name {
+            return Some(SeatId::SEAT0);
+        }
+        self.others
+            .iter()
+            .find(|(_, seat)| seat.name() == name)
+            .map(|(id, _)| *id)
+    }
+
+    /// Number of live seats.
+    pub fn len(&self) -> usize {
+        1 + self.others.len()
+    }
+
+    pub(crate) fn serial_counter(&self) -> Rc<Cell<u32>> {
+        Rc::clone(&self.serial)
+    }
+
+    /// The tombstone was never written. Tests of dead-seat paths assert it.
+    #[cfg(test)]
+    pub(crate) fn tombstone_is_pristine(&self) -> bool {
+        let seat = &self.tombstone;
+        seat.keyboard_focus().is_none()
+            && seat.pointer_focus.is_none()
+            && seat.pointer_position() == (0.0, 0.0)
+            && seat.selection_source().is_none()
+            && seat.primary_selection_source().is_none()
+            && seat.active_drag().is_none()
+            && seat.popup_grab_client().is_none()
+            && seat.pointer_interactive_grab.is_none()
+    }
+}
+
+/// Live or retired seat; any other id gives the inert tombstone seat
+/// (never panics).
+impl Index<SeatId> for Seats {
+    type Output = SeatState;
+
+    fn index(&self, id: SeatId) -> &SeatState {
+        match self.get(id) {
+            Some(seat) => seat,
+            None => {
+                log::trace!("seat {id:?} is gone; using the inert tombstone seat");
+                &self.tombstone
+            }
+        }
+    }
+}
+
+impl IndexMut<SeatId> for Seats {
+    fn index_mut(&mut self, id: SeatId) -> &mut SeatState {
+        if id == SeatId::SEAT0 {
+            return &mut self.seat0;
+        }
+        if self.others.contains_key(&id) {
+            return self.others.get_mut(&id).expect("checked");
+        }
+        if self.retired.contains_key(&id) {
+            return self.retired.get_mut(&id).expect("checked");
+        }
+        log::trace!("seat {id:?} is gone; using the inert tombstone seat");
+        &mut self.tombstone
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seat0_is_live_named_and_indexable() {
+        let seats = Seats::new();
+        assert!(seats.contains(SeatId::SEAT0));
+        assert_eq!(seats.ids(), vec![SeatId::SEAT0]);
+        assert_eq!(seats.len(), 1);
+        assert_eq!(seats[SeatId::SEAT0].name(), SEAT0_NAME);
+        assert_eq!(seats[SeatId::SEAT0].id(), SeatId::SEAT0);
+        assert_eq!(seats.by_name("seat0"), Some(SeatId::SEAT0));
+        assert_eq!(seats.by_name("seat1"), None);
+        assert!(!seats.contains(SeatId(7)));
+        assert!(seats.get(SeatId(7)).is_none());
+        assert_eq!(seats.iter().map(|(id, _)| id).collect::<Vec<_>>(), vec![SeatId::SEAT0]);
+    }
+
+    #[test]
+    fn a_dead_id_indexes_the_tombstone_instead_of_panicking() {
+        let seats = Seats::new();
+        assert_eq!(seats[SeatId(7)].id(), SeatId::TOMBSTONE);
+        assert!(seats.tombstone_is_pristine());
+        assert!(!seats.contains(SeatId::TOMBSTONE));
+        assert_eq!(seats.ids(), vec![SeatId::SEAT0]);
+    }
+
+    #[test]
+    fn the_seat_less_serial_uses_the_shared_counter() {
+        let mut seats = Seats::new();
+        let a = seats.seat0.next_serial();
+        let b = seats.next_serial();
+        let c = seats.seat0.next_serial();
+        assert!(a < b && b < c, "{a} {b} {c}");
+    }
+
+    #[test]
+    fn seats_sharing_the_counter_never_repeat_a_serial() {
+        let mut seats = Seats::new();
+        let mut other = SeatState::new(SeatId(1), "other".to_string(), seats.serial_counter());
+        let a = seats.seat0.next_serial();
+        let b = other.next_serial();
+        let c = seats.seat0.next_serial();
+        assert!(a < b && b < c, "{a} {b} {c}");
+    }
+}

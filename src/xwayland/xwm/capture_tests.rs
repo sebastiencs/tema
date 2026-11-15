@@ -741,7 +741,7 @@ fn focus_on_an_override_redirect_menu_activates_nothing() {
         Some(crate::input::SurfaceFocus::new(menu)),
     );
 
-    assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(menu));
+    assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(menu));
     assert!(
         !test_toplevel_for_window(&state, managed.window)
             .expect("announced")
@@ -833,7 +833,7 @@ fn activate_focuses_the_x_window_and_sends_active_window_and_input_focus() {
 
     dispatch_activate(&mut taskbar, &mut state, &mut dispatcher, handle, handle_id);
 
-    assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(managed.surface));
+    assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(managed.surface));
     assert!(dispatcher.test_has_queued_action::<XwaylandAction>(|action| {
         matches!(action, XwaylandAction::KeyboardFocus)
     }));
@@ -870,7 +870,7 @@ fn activate_on_a_hidden_workspace_shows_that_workspace() {
     dispatch_activate(&mut taskbar, &mut state, &mut dispatcher, handle, handle_id);
 
     assert_eq!(state.active_workspace_for_output(output), Some(hidden));
-    assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(managed.surface));
+    assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(managed.surface));
 }
 
 #[test]
@@ -1057,7 +1057,7 @@ fn a_request_on_an_unmapped_window_does_nothing() {
         }),
     );
     test_deliver(&mut taskbar, &mut state, &mut dispatcher);
-    let focus = state.seat.keyboard_focus;
+    let focus = state.seats.seat0.keyboard_focus;
     let _ = dispatcher.test_take_queued_actions::<XwaylandAction>();
 
     dispatch_activate(&mut taskbar, &mut state, &mut dispatcher, handle, handle_id);
@@ -1072,7 +1072,7 @@ fn a_request_on_an_unmapped_window_does_nothing() {
     fullscreen.id(0u32);
     dispatch_handle(&mut taskbar, &mut state, &mut dispatcher, handle, fullscreen);
 
-    assert_eq!(state.seat.keyboard_focus, focus);
+    assert_eq!(state.seats.seat0.keyboard_focus, focus);
     assert!(dispatcher
         .test_take_queued_actions::<XwaylandAction>()
         .is_empty());

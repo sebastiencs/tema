@@ -126,27 +126,33 @@ pub(crate) fn destroy_data_control_source(
         }
     }
     if state
-        .seat
+        .seats
+        .seat0
         .selection_source()
         .is_some_and(|selection| selection.object_id() == source.object_id())
     {
         state
-            .seat
-            .replace_selection_source(None, state.seat.selection_serial());
+            .seats
+            .seat0
+            .replace_selection_source(None, state.seats.seat0.selection_serial());
         state
-            .seat
+            .seats
+            .seat0
             .publish_clipboard_selection(dispatcher, skip_client);
     }
     if state
-        .seat
+        .seats
+        .seat0
         .primary_selection_source()
         .is_some_and(|selection| selection.object_id() == source.object_id())
     {
         state
-            .seat
-            .replace_primary_selection_source(None, state.seat.primary_selection_serial());
+            .seats
+            .seat0
+            .replace_primary_selection_source(None, state.seats.seat0.primary_selection_serial());
         state
-            .seat
+            .seats
+            .seat0
             .publish_primary_selection(dispatcher, skip_client);
     }
     Ok(())

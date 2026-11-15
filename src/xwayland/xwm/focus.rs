@@ -16,7 +16,7 @@ use super::{window::NORMAL, Wm, WmCtx, WmFailure, WmPhase};
 
 impl Wm {
     pub(super) fn on_keyboard_focus(&mut self, ctx: &mut WmCtx<'_>) -> Result<(), WmFailure> {
-        let Some(focus) = ctx.state.seat.keyboard_focus else {
+        let Some(focus) = ctx.state.seats.seat0.keyboard_focus else {
             return self.activate(None);
         };
         let root = ctx

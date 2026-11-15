@@ -71,7 +71,10 @@ impl Object for ZwpRelativePointerManagerV1 {
                     client.resolve_or_disconnect(WlPointerId::from(pointer), state, dispatcher)?;
                 let (relative, _) =
                     client.insert_object(state, ZwpRelativePointerV1::new(id, pointer));
-                state.seat.register_relative_pointer(pointer, relative);
+                state
+                    .seats
+                    .seat0
+                    .register_relative_pointer(pointer, relative);
             }
         }
         Ok(())
@@ -119,7 +122,7 @@ mod tests {
         let relative = client
             .resolve(ZwpRelativePointerV1Id::from(7), &state)
             .expect("relative pointer");
-        assert_eq!(state.seat.relative_pointers(pointer), &[relative]);
+        assert_eq!(state.seats.seat0.relative_pointers(pointer), &[relative]);
 
         let destroy = RawRequest {
             object_id: 7,
@@ -132,6 +135,6 @@ mod tests {
             .grab(relative.object_id())
             .on(&mut client, &mut state, destroy, &mut client_dispatcher)
             .unwrap();
-        assert!(state.seat.relative_pointers(pointer).is_empty());
+        assert!(state.seats.seat0.relative_pointers(pointer).is_empty());
     }
 }

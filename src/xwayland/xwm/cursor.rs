@@ -25,7 +25,7 @@ impl Wm {
             .general
             .cursor_size
             .saturating_mul(ctx.wire_scale().get());
-        let Some(image) = ctx.state.seat.default_cursor_image_at(pixels) else {
+        let Some(image) = ctx.state.seats.seat0.default_cursor_image_at(pixels) else {
             return Ok(());
         };
         let run = ctx.run;

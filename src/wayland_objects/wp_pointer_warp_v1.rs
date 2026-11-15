@@ -125,12 +125,15 @@ mod tests {
         let (manager, _) =
             client.insert_object(&mut state, WpPointerWarpV1 { id: WpPointerWarpV1Id::from(6) });
         client.insert_object(&mut state, WlPointer::new(WlPointerId::from(7), 9));
-        state.seat.pointer_pos = (10.0, 10.0);
+        state.seats.seat0.pointer_pos = (10.0, 10.0);
         let focus = crate::input::pick::surface_focus_pick_at(&state, (10.0, 10.0))
             .expect("a surface is under the pointer");
         assert_eq!(focus.target.surface, surface);
-        state.seat.pointer_focus = Some(focus);
-        state.seat.record_pointer_enter(client.client_id(), 11);
+        state.seats.seat0.pointer_focus = Some(focus);
+        state
+            .seats
+            .seat0
+            .record_pointer_enter(client.client_id(), 11);
         Fixture { state, client, dispatcher, manager, rect: focus.rect }
     }
 
@@ -197,7 +200,10 @@ mod tests {
         let mut fixture = new_fixture();
         let rect = fixture.rect;
         assert!(warp_request(&mut fixture, fixed(30), fixed(40), 11).is_ok());
-        assert_eq!(fixture.state.seat.pointer_pos, (rect.x as f64 + 30.0, rect.y as f64 + 40.0));
+        assert_eq!(
+            fixture.state.seats.seat0.pointer_pos,
+            (rect.x as f64 + 30.0, rect.y as f64 + 40.0)
+        );
         assert!(!closed(&fixture));
     }
 
@@ -209,14 +215,17 @@ mod tests {
             .client
             .set_wire_scale_for_tests(crate::wire_scale::WireScale::new(2));
         assert!(warp_request(&mut fixture, fixed(60), fixed(80), 11).is_ok());
-        assert_eq!(fixture.state.seat.pointer_pos, (rect.x as f64 + 30.0, rect.y as f64 + 40.0));
+        assert_eq!(
+            fixture.state.seats.seat0.pointer_pos,
+            (rect.x as f64 + 30.0, rect.y as f64 + 40.0)
+        );
     }
 
     #[test]
     fn a_refused_request_is_silent() {
         let mut fixture = new_fixture();
         assert!(warp_request(&mut fixture, fixed(30), fixed(40), 12).is_ok());
-        assert_eq!(fixture.state.seat.pointer_pos, (10.0, 10.0));
+        assert_eq!(fixture.state.seats.seat0.pointer_pos, (10.0, 10.0));
         assert!(!closed(&fixture));
         assert!(fixture
             .client
@@ -229,13 +238,13 @@ mod tests {
         let manager = fixture.manager.object_id();
         assert!(dispatch(&mut fixture, manager, 6, 1, &[99, 7, fixed(1), fixed(1), 11]).is_err());
         assert!(closed(&fixture));
-        assert_eq!(fixture.state.seat.pointer_pos, (10.0, 10.0));
+        assert_eq!(fixture.state.seats.seat0.pointer_pos, (10.0, 10.0));
 
         let mut fixture = new_fixture();
         let manager = fixture.manager.object_id();
         assert!(dispatch(&mut fixture, manager, 6, 1, &[5, 99, fixed(1), fixed(1), 11]).is_err());
         assert!(closed(&fixture));
-        assert_eq!(fixture.state.seat.pointer_pos, (10.0, 10.0));
+        assert_eq!(fixture.state.seats.seat0.pointer_pos, (10.0, 10.0));
     }
 
     #[test]

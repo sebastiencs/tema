@@ -4445,7 +4445,7 @@ mod tests {
         );
         // The pointer sits in the corner the closed window used to occupy, so the
         // successor comes from focus history rather than a hit-test.
-        state.seat.pointer_pos = (119.0, 79.0);
+        state.seats.seat0.pointer_pos = (119.0, 79.0);
 
         let destroy_request: RawRequest<'static> = (&*RawEvent::new(toplevel_id.into(), 0, 0)
             .into_bytes())
@@ -4457,7 +4457,14 @@ mod tests {
                 .on(&mut client, &mut state, destroy_request, &mut client_dispatcher)
                 .unwrap();
         }
-        assert_eq!(state.seat.keyboard_focus().map(|focus| focus.surface), Some(surface_resolved));
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(surface_resolved)
+        );
 
         let destroy_surface: RawRequest<'static> = (&*RawEvent::new(wl_surface_id.into(), 0, 0)
             .into_bytes())
@@ -4471,7 +4478,14 @@ mod tests {
         }
         client_dispatcher.drain_post_actions(&mut client, &mut state);
 
-        assert_eq!(state.seat.keyboard_focus().map(|focus| focus.surface), Some(sibling));
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(sibling)
+        );
     }
 
     #[test]

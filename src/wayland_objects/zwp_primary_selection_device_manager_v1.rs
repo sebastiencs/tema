@@ -87,9 +87,10 @@ impl Object for ZwpPrimarySelectionDeviceManagerV1 {
                 client.resolve_or_disconnect(seat, state, dispatcher)?;
                 let (device, _) = client
                     .insert_object(state, ZwpPrimarySelectionDeviceV1::new(id, seat, self.version));
-                state.seat.register_primary_selection_device(device);
+                state.seats.seat0.register_primary_selection_device(device);
                 if state
-                    .seat
+                    .seats
+                    .seat0
                     .keyboard_focus()
                     .is_some_and(|focus| focus.client_id() == client.client_id())
                 {

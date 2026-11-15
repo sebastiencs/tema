@@ -19,7 +19,8 @@ impl ZwpRelativePointerV1 {
 
     fn unregister(&self, state: &mut State) {
         state
-            .seat
+            .seats
+            .seat0
             .unregister_relative_pointer(self.pointer, self.id);
     }
 
@@ -117,8 +118,8 @@ mod tests {
             &mut state,
             ZwpRelativePointerV1::new(ZwpRelativePointerV1Id::from(8), pointer),
         );
-        state.seat.register_relative_pointer(pointer, first);
-        state.seat.register_relative_pointer(pointer, second);
+        state.seats.seat0.register_relative_pointer(pointer, first);
+        state.seats.seat0.register_relative_pointer(pointer, second);
 
         let motion = || SeatClientEvent::RelativePointerMotion {
             utime_hi: 1,

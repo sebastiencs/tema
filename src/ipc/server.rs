@@ -429,7 +429,7 @@ mod tests {
         let mut server = IpcServer::bind(dir.path.join("sock")).unwrap();
         let mut fixture = open_toplevel();
         capture::map_window(&mut fixture.state, &mut fixture.dispatcher, fixture.window);
-        fixture.state.seat.keyboard_focus = Some(SurfaceFocus::new(fixture.root));
+        fixture.state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(fixture.root));
         let id = IpcConnectionId::from(1);
         server.connections.insert(id);
         server.subscribers.insert(id, BTreeSet::new());

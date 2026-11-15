@@ -84,11 +84,13 @@ impl Object for ZwpTextInputManagerV3 {
                     .insert_object(state, ZwpTextInputV3::new(id, self.version))
                     .0;
                 state
-                    .seat
+                    .seats
+                    .seat0
                     .ime
                     .register_text_input(client.client_id(), text_input);
                 let focus = state
-                    .seat
+                    .seats
+                    .seat0
                     .keyboard_focus()
                     .filter(|focus| focus.client_id() == client.client_id());
                 if let Some(focus) = focus {

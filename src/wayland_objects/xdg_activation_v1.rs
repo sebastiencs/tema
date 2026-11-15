@@ -247,7 +247,7 @@ mod tests {
             Some(focus_for_surface(client.client_id(), surface_id, object_id)),
         );
         handle_keyboard_key(state, &mut client_dispatcher, 30, 1, 100);
-        state.seat.last_keyboard_trigger_serial().unwrap()
+        state.seats.seat0.last_keyboard_trigger_serial().unwrap()
     }
 
     fn issue_token(
@@ -381,7 +381,7 @@ mod tests {
             );
             handle_keyboard_key(&mut state, &mut client_dispatcher, 30, 1, 100);
         }
-        let serial = state.seat.last_keyboard_trigger_serial().unwrap();
+        let serial = state.seats.seat0.last_keyboard_trigger_serial().unwrap();
 
         {
             let mut manager = state
@@ -457,7 +457,7 @@ mod tests {
             vec![requester_object_id, target_object_id]
         );
         assert_eq!(
-            state.seat.keyboard_focus(),
+            state.seats.seat0.keyboard_focus(),
             Some(focus_for_surface(client.client_id(), target_surface_id, target_object_id,))
         );
     }
@@ -552,7 +552,7 @@ mod tests {
             );
             handle_keyboard_key(&mut state, &mut client_dispatcher, 30, 1, 100);
         }
-        let serial = state.seat.last_keyboard_trigger_serial().unwrap();
+        let serial = state.seats.seat0.last_keyboard_trigger_serial().unwrap();
 
         {
             let mut manager = state
@@ -645,7 +645,7 @@ mod tests {
             );
             handle_keyboard_key(&mut state, &mut client_dispatcher, 30, 1, 100);
         }
-        let serial = state.seat.last_keyboard_trigger_serial().unwrap();
+        let serial = state.seats.seat0.last_keyboard_trigger_serial().unwrap();
 
         {
             let mut manager = state
@@ -721,7 +721,7 @@ mod tests {
             vec![requester_object_id, target_object_id]
         );
         assert_eq!(
-            state.seat.keyboard_focus(),
+            state.seats.seat0.keyboard_focus(),
             Some(focus_for_surface(client.client_id(), requester_surface_id, requester_object_id,))
         );
     }
@@ -773,7 +773,7 @@ mod tests {
             vec![requester_object_id, target_object_id]
         );
         assert_eq!(
-            state.seat.keyboard_focus(),
+            state.seats.seat0.keyboard_focus(),
             Some(focus_for_surface(client.client_id(), requester_surface_id, requester_object_id,))
         );
     }
@@ -840,7 +840,7 @@ mod tests {
         assert!(state.managed_window_state(window).unwrap().urgent);
         assert!(state.workspace_is_urgent(inactive));
         assert!(!state.workspace_is_active(inactive));
-        assert_eq!(state.seat.keyboard_focus(), Some(focus));
+        assert_eq!(state.seats.seat0.keyboard_focus(), Some(focus));
         assert_eq!(workspace_state_changed(&dispatcher), 1);
         sync_workspaces(&mut state, &mut client, &mut dispatcher, workspace_manager_id);
         let urgent = ext_workspace_handle_v1::State::Urgent as u32;
@@ -917,7 +917,7 @@ mod tests {
         assert!(!state.workspace_is_urgent(active));
         assert_eq!(workspace_state_changed(&dispatcher), 0);
         assert_eq!(
-            state.seat.keyboard_focus(),
+            state.seats.seat0.keyboard_focus(),
             Some(focus_for_surface(client.client_id(), target_surface_id, target_object_id))
         );
     }

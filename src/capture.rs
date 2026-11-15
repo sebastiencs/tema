@@ -964,21 +964,22 @@ fn cursor_snapshot(
     state: &mut State,
     scale: crate::state::FractionalScale,
 ) -> Option<CursorSnapshot> {
-    let (pointer_x, pointer_y) = state.seat.pointer_position();
+    let (pointer_x, pointer_y) = state.seats.seat0.pointer_position();
     let pointer_x = pointer_x.round() as i32;
     let pointer_y = pointer_y.round() as i32;
     let named = matches!(
-        state.seat.visible_cursor_source(),
+        state.seats.seat0.visible_cursor_source(),
         Some(crate::cursor::CursorSourceRef::Named { .. })
     );
     if named {
         let pixels = if scale.is_one() {
-            state.seat.theme_cursor_size()
+            state.seats.seat0.theme_cursor_size()
         } else {
-            crate::drm::cursor_theme_pixels(state.seat.theme_cursor_size(), scale)
+            crate::drm::cursor_theme_pixels(state.seats.seat0.theme_cursor_size(), scale)
         };
         let (image, _) = state
-            .seat
+            .seats
+            .seat0
             .named_cursor_frame_at(pixels, monotonic_millis())?;
         if image.width <= 0 || image.height <= 0 {
             return None;
@@ -998,7 +999,7 @@ fn cursor_snapshot(
             origin_y: pointer_y.saturating_sub(logical_hotspot_y),
         });
     }
-    match state.seat.visible_cursor_source()? {
+    match state.seats.seat0.visible_cursor_source()? {
         crate::cursor::CursorSourceRef::Named { .. } => None,
         crate::cursor::CursorSourceRef::Surface { cursor } => {
             let surface = cursor.surface.try_ref(state)?;
@@ -1038,7 +1039,7 @@ fn cursor_hotspot_position(
         CaptureTarget::Toplevel(key) => {
             let bounds = toplevel_rendered_bounds(state, key)?;
             let scale = toplevel_capture_scale(state, bounds);
-            let (pointer_x, pointer_y) = state.seat.pointer_position();
+            let (pointer_x, pointer_y) = state.seats.seat0.pointer_position();
             Some((
                 scale.scale_edge(pointer_x.round() as i32 - bounds.x),
                 scale.scale_edge(pointer_y.round() as i32 - bounds.y),
@@ -2417,7 +2418,7 @@ fn apply_activated(state: &mut State, dispatcher: &mut Dispatcher, active: Optio
 }
 
 fn keyboard_activated_toplevel(state: &State) -> Option<ToplevelKey> {
-    let focus = state.seat.keyboard_focus()?;
+    let focus = state.seats.seat0.keyboard_focus()?;
     let root = state
         .root_surface_for_surface(focus.surface)
         .unwrap_or(focus.surface);
@@ -4420,8 +4421,8 @@ mod tests {
             surface.test_show_buffer(shown);
             resolved
         };
-        state.seat.set_cursor_surface(surface, 0, 0);
-        state.seat.pointer_pos = (10.0, 20.0);
+        state.seats.seat0.set_cursor_surface(surface, 0, 0);
+        state.seats.seat0.pointer_pos = (10.0, 20.0);
         client.insert_object(&mut state, WlPointer::new(WlPointerId::from(40), 3));
         client.insert_object(
             &mut state,
@@ -5959,7 +5960,8 @@ mod tests {
         test_dispatch(&mut client, &mut state, &mut dispatcher, handle.wayland_id(), activate);
         assert_eq!(
             state
-                .seat
+                .seats
+                .seat0
                 .keyboard_focus
                 .map(|focus| u32::from(focus.surface.wayland_id())),
             Some(80)

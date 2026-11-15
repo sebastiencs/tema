@@ -1987,7 +1987,7 @@ mod tests {
         );
 
         assert_eq!(
-            state.seat.keyboard_focus(),
+            state.seats.seat0.keyboard_focus(),
             Some(crate::input::SurfaceFocus::new(overlay_root))
         );
     }
@@ -2087,7 +2087,7 @@ mod tests {
             matches!(action, ClientManagerAction::Close { .. })
         }));
         assert_eq!(
-            state.seat.keyboard_focus(),
+            state.seats.seat0.keyboard_focus(),
             Some(crate::input::SurfaceFocus::new(surface_resolved))
         );
     }
@@ -2120,7 +2120,10 @@ mod tests {
             &mut dispatcher,
             Some(crate::input::SurfaceFocus::new(window_root)),
         );
-        assert_eq!(state.seat.keyboard_focus(), Some(crate::input::SurfaceFocus::new(window_root)));
+        assert_eq!(
+            state.seats.seat0.keyboard_focus(),
+            Some(crate::input::SurfaceFocus::new(window_root))
+        );
 
         let layer_surface_root_id = WlSurfaceId::from(21u32);
         let (layer_root, _) = client.insert_object(
@@ -2170,9 +2173,12 @@ mod tests {
             &mut dispatcher,
             Some(crate::input::SurfaceFocus::new(layer_root)),
         );
-        state.seat.pointer_pos = (900.0, 700.0);
+        state.seats.seat0.pointer_pos = (900.0, 700.0);
         crate::input::focus::refresh_pointer_focus_only(&mut state, &mut dispatcher);
-        assert_eq!(state.seat.keyboard_focus(), Some(crate::input::SurfaceFocus::new(layer_root)));
+        assert_eq!(
+            state.seats.seat0.keyboard_focus(),
+            Some(crate::input::SurfaceFocus::new(layer_root))
+        );
 
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
@@ -2184,7 +2190,10 @@ mod tests {
         }
 
         assert!(!client.contains_object(layer_id, &state));
-        assert_eq!(state.seat.keyboard_focus(), Some(crate::input::SurfaceFocus::new(window_root)));
+        assert_eq!(
+            state.seats.seat0.keyboard_focus(),
+            Some(crate::input::SurfaceFocus::new(window_root))
+        );
     }
 
     #[test]

@@ -154,7 +154,7 @@ impl Object for ExtDataControlDeviceV1 {
                 let primary_offer = self.primary_offer.take();
                 drop(self);
                 if let Some(device) = client.resolve(device_id, state) {
-                    state.seat.unregister_ext_data_control_device(device);
+                    state.seats.seat0.unregister_ext_data_control_device(device);
                 }
                 if let Some(offer) = offer {
                     inert_ext_data_control_offer(offer, state);
@@ -181,7 +181,7 @@ impl Object for ExtDataControlDeviceV1 {
         _dispatcher: &mut ClientDispatcher,
     ) {
         if let Some(device) = client.resolve(self.id, state) {
-            state.seat.unregister_ext_data_control_device(device);
+            state.seats.seat0.unregister_ext_data_control_device(device);
         }
     }
 }
@@ -212,12 +212,15 @@ fn set_selection(
         Some(SelectionSourceState::Ext(source))
     };
 
-    let serial = state.seat.next_serial();
-    let previous = state.seat.replace_selection_source(next, serial);
+    let serial = state.seats.seat0.next_serial();
+    let previous = state.seats.seat0.replace_selection_source(next, serial);
     if let Some(previous) = previous {
         previous.cancelled(dispatcher);
     }
-    state.seat.publish_clipboard_selection(dispatcher, None);
+    state
+        .seats
+        .seat0
+        .publish_clipboard_selection(dispatcher, None);
     Ok(())
 }
 
@@ -247,12 +250,18 @@ fn set_primary_selection(
         Some(PrimarySelectionSourceState::Ext(source))
     };
 
-    let serial = state.seat.next_serial();
-    let previous = state.seat.replace_primary_selection_source(next, serial);
+    let serial = state.seats.seat0.next_serial();
+    let previous = state
+        .seats
+        .seat0
+        .replace_primary_selection_source(next, serial);
     if let Some(previous) = previous {
         previous.cancelled(dispatcher);
     }
-    state.seat.publish_primary_selection(dispatcher, None);
+    state
+        .seats
+        .seat0
+        .publish_primary_selection(dispatcher, None);
     Ok(())
 }
 
@@ -627,6 +636,6 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert!(state.seat.selection_source().is_none());
+        assert!(state.seats.seat0.selection_source().is_none());
     }
 }

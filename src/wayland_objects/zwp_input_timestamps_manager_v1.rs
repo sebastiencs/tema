@@ -81,7 +81,11 @@ impl Object for ZwpInputTimestampsManagerV1 {
                         TimestampsTarget::Keyboard(keyboard),
                     ),
                 );
-                state.seat.input_timestamps.add_keyboard(keyboard, stamps);
+                state
+                    .seats
+                    .seat0
+                    .input_timestamps
+                    .add_keyboard(keyboard, stamps);
             }
             GetPointerTimestamps { id, pointer } => {
                 let pointer =
@@ -93,7 +97,11 @@ impl Object for ZwpInputTimestampsManagerV1 {
                         TimestampsTarget::Pointer(pointer),
                     ),
                 );
-                state.seat.input_timestamps.add_pointer(pointer, stamps);
+                state
+                    .seats
+                    .seat0
+                    .input_timestamps
+                    .add_pointer(pointer, stamps);
             }
             GetTouchTimestamps { id, touch } => {
                 // tema's wl_touch is inert: the object is valid and never sends.
@@ -155,8 +163,8 @@ mod tests {
         let (pointer, _) =
             client.insert_object(&mut state, WlPointer::new(WlPointerId::from(6), 9));
         client.insert_object(&mut state, WlTouch::new(WlTouchId::from(7), 9));
-        state.seat.register_keyboard(keyboard);
-        state.seat.register_pointer(pointer);
+        state.seats.seat0.register_keyboard(keyboard);
+        state.seats.seat0.register_pointer(pointer);
         let (manager, _) = client.insert_object(
             &mut state,
             ZwpInputTimestampsManagerV1 { id: ZwpInputTimestampsManagerV1Id::from(8) },
@@ -235,8 +243,15 @@ mod tests {
         subscribe(&mut f, 2, 21, 6).unwrap();
         subscribe(&mut f, 2, 22, 6).unwrap();
         let (s20, s21, s22) = (stamps(&f, 20), stamps(&f, 21), stamps(&f, 22));
-        assert_eq!(f.state.seat.input_timestamps.for_keyboard(f.keyboard), &[s20]);
-        assert_eq!(f.state.seat.input_timestamps.for_pointer(f.pointer), &[s21, s22]);
+        assert_eq!(
+            f.state
+                .seats
+                .seat0
+                .input_timestamps
+                .for_keyboard(f.keyboard),
+            &[s20]
+        );
+        assert_eq!(f.state.seats.seat0.input_timestamps.for_pointer(f.pointer), &[s21, s22]);
         assert_eq!(s20.rref(&f.state).target(), TimestampsTarget::Keyboard(f.keyboard));
         assert_eq!(s21.rref(&f.state).target(), TimestampsTarget::Pointer(f.pointer));
         assert!(!closed(&f));
@@ -247,7 +262,7 @@ mod tests {
         let mut f = new_fixture();
         subscribe(&mut f, 3, 22, 7).unwrap();
         assert_eq!(stamps(&f, 22).rref(&f.state).target(), TimestampsTarget::Touch);
-        assert!(f.state.seat.input_timestamps.is_empty());
+        assert!(f.state.seats.seat0.input_timestamps.is_empty());
         let object = stamps(&f, 22).object_id();
         dispatch(&mut f, object, 22, 0, &[]).unwrap();
         assert!(!f
@@ -264,7 +279,7 @@ mod tests {
             assert!(!f
                 .client
                 .contains_object(ZwpInputTimestampsV1Id::from(20), &f.state));
-            assert!(f.state.seat.input_timestamps.is_empty());
+            assert!(f.state.seats.seat0.input_timestamps.is_empty());
             assert!(closed(&f));
         }
     }
@@ -278,7 +293,7 @@ mod tests {
         assert!(!f
             .client
             .contains_object(ZwpInputTimestampsV1Id::from(21), &f.state));
-        assert!(f.state.seat.input_timestamps.is_empty());
+        assert!(f.state.seats.seat0.input_timestamps.is_empty());
         assert!(!closed(&f));
     }
 
@@ -291,7 +306,7 @@ mod tests {
         dispatch(&mut f, pointer, 6, 1, &[]).unwrap(); // wl_pointer.release
         let keyboard = f.keyboard.object_id();
         dispatch(&mut f, keyboard, 5, 0, &[]).unwrap(); // wl_keyboard.release
-        assert!(f.state.seat.input_timestamps.is_empty());
+        assert!(f.state.seats.seat0.input_timestamps.is_empty());
         assert!(f
             .client
             .contains_object(ZwpInputTimestampsV1Id::from(20), &f.state));
@@ -317,7 +332,15 @@ mod tests {
         assert!(!f
             .client
             .contains_object(ZwpInputTimestampsManagerV1Id::from(8), &f.state));
-        assert_eq!(f.state.seat.input_timestamps.for_pointer(f.pointer).len(), 1);
+        assert_eq!(
+            f.state
+                .seats
+                .seat0
+                .input_timestamps
+                .for_pointer(f.pointer)
+                .len(),
+            1
+        );
         assert!(!closed(&f));
     }
 
@@ -338,12 +361,21 @@ mod tests {
         }
         assert!(f
             .state
-            .seat
+            .seats
+            .seat0
             .input_timestamps
             .for_pointer(f.pointer)
             .is_empty());
-        assert_eq!(f.state.seat.input_timestamps.for_keyboard(f.keyboard).len(), 1);
-        let _ = f.state.seat.remove_client(ClientId::from_raw(1));
-        assert!(f.state.seat.input_timestamps.is_empty());
+        assert_eq!(
+            f.state
+                .seats
+                .seat0
+                .input_timestamps
+                .for_keyboard(f.keyboard)
+                .len(),
+            1
+        );
+        let _ = f.state.seats.seat0.remove_client(ClientId::from_raw(1));
+        assert!(f.state.seats.seat0.input_timestamps.is_empty());
     }
 }

@@ -402,7 +402,10 @@ const MAX_TRACKED_SERIAL_RANGES: usize = 32;
 const MAX_KEYBOARD_FOCUS_HISTORY: usize = 64;
 
 pub struct SeatState {
-    current_serial: u32,
+    id: crate::seats::SeatId,
+    name: String,
+    /// Shared with every other seat, see `Seats::serial_counter`.
+    serial: Rc<std::cell::Cell<u32>>,
     pub(crate) pointer_pos: (f64, f64),
     pub(crate) pointer_focus: Option<SurfaceFocusPick>,
     last_pointer_enter: Option<PointerEnterState>,
@@ -465,12 +468,18 @@ pub struct SeatState {
     dnd_icon_outputs_hint: Option<(Resolved<WlSurfaceId>, Vec<OutputId>)>,
 }
 
-impl Default for SeatState {
-    fn default() -> Self {
+impl SeatState {
+    pub(crate) fn new(
+        id: crate::seats::SeatId,
+        name: String,
+        serial: Rc<std::cell::Cell<u32>>,
+    ) -> Self {
         let mut cursor = CursorState::default();
         let _ = cursor.ensure_default_named_cursor();
         Self {
-            current_serial: 1,
+            id,
+            name,
+            serial,
             pointer_pos: (0.0, 0.0),
             pointer_focus: None,
             last_pointer_enter: None,
@@ -516,6 +525,17 @@ impl Default for SeatState {
     }
 }
 
+#[cfg(test)]
+impl Default for SeatState {
+    fn default() -> Self {
+        Self::new(
+            crate::seats::SeatId::SEAT0,
+            crate::seats::SEAT0_NAME.to_string(),
+            Rc::new(std::cell::Cell::new(1)),
+        )
+    }
+}
+
 /// Install or clear the compositor-owned source for one X selection.
 ///
 /// The seat serial advances, the previous source is cancelled, and the new
@@ -526,26 +546,33 @@ pub(crate) fn install_x_selection(
     kind: crate::xwayland::SelectionKind,
     source: Option<crate::state::XSelectionSource>,
 ) {
-    let serial = state.seat.next_serial();
+    let serial = state.seats.seat0.next_serial();
     match kind {
         crate::xwayland::SelectionKind::Clipboard => {
             let previous = state
-                .seat
+                .seats
+                .seat0
                 .replace_selection_source(source.map(SelectionSourceState::Xwayland), serial);
             if let Some(previous) = previous {
                 previous.cancelled(dispatcher);
             }
-            state.seat.publish_clipboard_selection(dispatcher, None);
+            state
+                .seats
+                .seat0
+                .publish_clipboard_selection(dispatcher, None);
         }
         crate::xwayland::SelectionKind::Primary => {
-            let previous = state.seat.replace_primary_selection_source(
+            let previous = state.seats.seat0.replace_primary_selection_source(
                 source.map(PrimarySelectionSourceState::Xwayland),
                 serial,
             );
             if let Some(previous) = previous {
                 previous.cancelled(dispatcher);
             }
-            state.seat.publish_primary_selection(dispatcher, None);
+            state
+                .seats
+                .seat0
+                .publish_primary_selection(dispatcher, None);
         }
     }
 }
@@ -1317,9 +1344,22 @@ impl SeatState {
     }
 
     pub(crate) fn next_serial(&mut self) -> u32 {
-        let serial = self.current_serial;
-        self.current_serial = self.current_serial.wrapping_add(1).max(1);
+        let serial = self.serial.get();
+        self.serial.set(serial.wrapping_add(1).max(1));
         serial
+    }
+
+    /// Next serial `next_serial` would return. For logs only.
+    pub(crate) fn current_serial(&self) -> u32 {
+        self.serial.get()
+    }
+
+    pub fn id(&self) -> crate::seats::SeatId {
+        self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     /// A pointer press `start_drag` will accept for `focus`.
@@ -1755,20 +1795,20 @@ pub fn handle_pointer_motion(
     let input_time = InputTime::from_msec_and_usec(time, time_usec);
     // The focused client receives the device delta before the pointer is clipped to an output.
     send_relative_pointer_motion(state, dispatcher, dx, dy, dx_unaccel, dy_unaccel, time_usec);
-    if state.seat.active_pointer_lock.is_some() {
+    if state.seats.seat0.active_pointer_lock.is_some() {
         return;
     }
-    let old_pointer_pos = state.seat.pointer_position();
-    let seat = &mut state.seat;
+    let old_pointer_pos = state.seats.seat0.pointer_position();
+    let seat = &mut state.seats.seat0;
     seat.pointer_pos.0 += dx;
     seat.pointer_pos.1 += dy;
     crate::input::pointer_confine::confine_pointer_motion(state, old_pointer_pos);
     clamp_pointer_to_outputs(state);
-    let new_pointer_pos = state.seat.pointer_position();
+    let new_pointer_pos = state.seats.seat0.pointer_position();
     log::debug!(
         "seat pointer motion pos=({:.1}, {:.1}) time={}",
-        state.seat.pointer_pos.0,
-        state.seat.pointer_pos.1,
+        state.seats.seat0.pointer_pos.0,
+        state.seats.seat0.pointer_pos.1,
         time
     );
     if !state.session_lock.input_gated() {
@@ -1777,7 +1817,7 @@ pub fn handle_pointer_motion(
     if !state.session_lock.input_gated() && refresh_drag_focus(state, dispatcher, time, true) {
         refresh_visible_cursor_surface_outputs(state, dispatcher);
         refresh_visible_dnd_icon_surface_outputs(state, dispatcher);
-        if state.seat.cursor_is_visible() || visible_dnd_icon_owner_client(state).is_some() {
+        if state.seats.seat0.cursor_is_visible() || visible_dnd_icon_owner_client(state).is_some() {
             request_outputs_for_points(state, [old_pointer_pos, new_pointer_pos], dispatcher);
         }
         return;
@@ -1788,7 +1828,7 @@ pub fn handle_pointer_motion(
     refresh_pointer_focus_at(state, dispatcher, input_time, true);
     refresh_visible_cursor_surface_outputs(state, dispatcher);
     refresh_visible_dnd_icon_surface_outputs(state, dispatcher);
-    if state.seat.cursor_is_visible() || visible_dnd_icon_owner_client(state).is_some() {
+    if state.seats.seat0.cursor_is_visible() || visible_dnd_icon_owner_client(state).is_some() {
         request_outputs_for_points(state, [old_pointer_pos, new_pointer_pos], dispatcher);
     }
 }
@@ -1817,11 +1857,11 @@ pub fn handle_pointer_button_at(
         }
     }
     let interactive_grab_active =
-        !state.session_lock.input_gated() && state.seat.pointer_interactive_grab.is_some();
+        !state.session_lock.input_gated() && state.seats.seat0.pointer_interactive_grab.is_some();
     if !interactive_grab_active {
         refresh_pointer_focus_at(state, dispatcher, input_time, false);
     }
-    let pointer_focus = state.seat.pointer_focus;
+    let pointer_focus = state.seats.seat0.pointer_focus;
     log::debug!(
         "seat pointer button button={} state={} time={} focus={:?}",
         button,
@@ -1830,34 +1870,34 @@ pub fn handle_pointer_button_at(
         pointer_focus.map(|focus| focus.target)
     );
 
-    let serial = state.seat.next_serial();
+    let serial = state.seats.seat0.next_serial();
     // A press of a button another device already holds is not a new press. It
     // must not add to the press count, so the one release that follows balances.
-    let duplicate_press = button_state == 1 && state.seat.pointer_button_pressed(button);
+    let duplicate_press = button_state == 1 && state.seats.seat0.pointer_button_pressed(button);
     if !duplicate_press {
-        state.seat.record_pointer_button(
+        state.seats.seat0.record_pointer_button(
             button_state,
             serial,
             pointer_focus.map(|focus| focus.target),
         );
         if button_state == 1 {
-            state.seat.button_press_epoch += 1;
-            let epoch = state.seat.button_press_epoch;
-            state.seat.pressed_buttons.insert(button, epoch);
+            state.seats.seat0.button_press_epoch += 1;
+            let epoch = state.seats.seat0.button_press_epoch;
+            state.seats.seat0.pressed_buttons.insert(button, epoch);
         } else {
-            state.seat.pressed_buttons.remove(&button);
+            state.seats.seat0.pressed_buttons.remove(&button);
         }
     }
 
-    if button_state != 1 && state.seat.take_intercepted_pointer_button(button) {
+    if button_state != 1 && state.seats.seat0.take_intercepted_pointer_button(button) {
         finish_pointer_interactive_grab(state, dispatcher, time);
         return;
     }
 
-    if let Some(drag) = state.seat.active_drag() {
+    if let Some(drag) = state.seats.seat0.active_drag() {
         if drag.phase == DragPhase::Dragging
             && button_state != 1
-            && state.seat.pointer_button_count == 0
+            && state.seats.seat0.pointer_button_count == 0
         {
             complete_drag_drop(state, dispatcher);
         }
@@ -1865,7 +1905,7 @@ pub fn handle_pointer_button_at(
     }
 
     if interactive_grab_active {
-        if button_state != 1 && state.seat.pointer_button_count == 0 {
+        if button_state != 1 && state.seats.seat0.pointer_button_count == 0 {
             finish_pointer_interactive_grab(state, dispatcher, time);
         }
         return;
@@ -1882,7 +1922,7 @@ pub fn handle_pointer_button_at(
         && button == 0x110
         && begin_decoration_pointer_action(state, dispatcher)
     {
-        state.seat.intercept_pointer_button(button);
+        state.seats.seat0.intercept_pointer_button(button);
         return;
     }
 
@@ -1896,13 +1936,13 @@ pub fn handle_pointer_button_at(
             .binding_for_pointer_button(&state.keyboard, button)
         {
             if begin_pointer_binding(state, dispatcher, action) {
-                state.seat.intercept_pointer_button(button);
+                state.seats.seat0.intercept_pointer_button(button);
                 return;
             }
         }
     }
 
-    let Some(pointer_focus) = state.seat.pointer_focus else {
+    let Some(pointer_focus) = state.seats.seat0.pointer_focus else {
         if button_state != 1 {
             finish_pointer_interactive_grab(state, dispatcher, time);
         }
@@ -1936,7 +1976,7 @@ pub fn handle_pointer_scroll(
     if frame.vertical.is_none() && frame.horizontal.is_none() {
         return;
     }
-    let Some(pointer_focus) = state.seat.pointer_focus else {
+    let Some(pointer_focus) = state.seats.seat0.pointer_focus else {
         return;
     };
     dispatch_client_event(
@@ -1964,18 +2004,18 @@ pub fn handle_pointer_motion_absolute_at(
     input_time: InputTime,
 ) {
     let time = input_time.msec();
-    if state.seat.active_pointer_lock.is_some() {
+    if state.seats.seat0.active_pointer_lock.is_some() {
         return;
     }
-    let old_pointer_pos = state.seat.pointer_position();
-    state.seat.pointer_pos = (x, y);
+    let old_pointer_pos = state.seats.seat0.pointer_position();
+    state.seats.seat0.pointer_pos = (x, y);
     crate::input::pointer_confine::confine_pointer_motion(state, old_pointer_pos);
     clamp_pointer_to_outputs(state);
-    let new_pointer_pos = state.seat.pointer_position();
+    let new_pointer_pos = state.seats.seat0.pointer_position();
     // log::debug!(
     //     "seat pointer motion absolute pos=({:.1}, {:.1}) time={}",
-    //     state.seat.pointer_pos.0,
-    //     state.seat.pointer_pos.1,
+    //     state.seats.seat0.pointer_pos.0,
+    //     state.seats.seat0.pointer_pos.1,
     //     time
     // );
     if !state.session_lock.input_gated() {
@@ -1984,7 +2024,7 @@ pub fn handle_pointer_motion_absolute_at(
     if !state.session_lock.input_gated() && refresh_drag_focus(state, dispatcher, time, true) {
         refresh_visible_cursor_surface_outputs(state, dispatcher);
         refresh_visible_dnd_icon_surface_outputs(state, dispatcher);
-        if state.seat.cursor_is_visible() || visible_dnd_icon_owner_client(state).is_some() {
+        if state.seats.seat0.cursor_is_visible() || visible_dnd_icon_owner_client(state).is_some() {
             request_outputs_for_points(state, [old_pointer_pos, new_pointer_pos], dispatcher);
         }
         return;
@@ -1995,7 +2035,7 @@ pub fn handle_pointer_motion_absolute_at(
     refresh_pointer_focus_at(state, dispatcher, input_time, true);
     refresh_visible_cursor_surface_outputs(state, dispatcher);
     refresh_visible_dnd_icon_surface_outputs(state, dispatcher);
-    if state.seat.cursor_is_visible() || visible_dnd_icon_owner_client(state).is_some() {
+    if state.seats.seat0.cursor_is_visible() || visible_dnd_icon_owner_client(state).is_some() {
         request_outputs_for_points(state, [old_pointer_pos, new_pointer_pos], dispatcher);
     }
 }
@@ -2004,16 +2044,16 @@ pub fn handle_pointer_motion_absolute_at(
 pub fn gate_for_session_lock(state: &mut State, dispatcher: &mut Dispatcher) {
     crate::input::gesture::abort_owned_swipe(state, dispatcher);
     cancel_active_drag(state, dispatcher, None);
-    if let Some((client_id, popups)) = state.seat.dismiss_popup_grab() {
+    if let Some((client_id, popups)) = state.seats.seat0.dismiss_popup_grab() {
         dispatcher.dispatch_to(client_id, ClientAction::DismissPopupGrab { popups });
     }
     let now = InputTime::now();
     let time = now.msec();
-    if state.seat.pointer_interactive_grab.is_some() {
+    if state.seats.seat0.pointer_interactive_grab.is_some() {
         abort_pointer_interactive_grab(state, dispatcher, time);
     }
     let keys = state.keyboard.pressed_keys().to_u32s();
-    let buttons: Vec<u32> = state.seat.pressed_buttons.keys().copied().collect();
+    let buttons: Vec<u32> = state.seats.seat0.pressed_buttons.keys().copied().collect();
     for key in keys {
         handle_keyboard_key_at(state, dispatcher, key, 0, now);
     }
@@ -2023,8 +2063,8 @@ pub fn gate_for_session_lock(state: &mut State, dispatcher: &mut Dispatcher) {
     crate::input::pointer_lock::release_pointer_capture(state, dispatcher);
     set_keyboard_focus(state, dispatcher, None);
     clear_pointer_focus(state, dispatcher);
-    state.seat.set_default_cursor();
-    state.seat.invalidate_implicit_grabs();
+    state.seats.seat0.set_default_cursor();
+    state.seats.seat0.invalidate_implicit_grabs();
 }
 
 pub fn quiesce_for_session_pause(state: &mut State, dispatcher: &mut Dispatcher) {
@@ -2033,48 +2073,48 @@ pub fn quiesce_for_session_pause(state: &mut State, dispatcher: &mut Dispatcher)
     cancel_active_drag(state, dispatcher, None);
     let now = InputTime::now();
     let time = now.msec();
-    if state.seat.pointer_interactive_grab.is_some() {
+    if state.seats.seat0.pointer_interactive_grab.is_some() {
         abort_pointer_interactive_grab(state, dispatcher, time);
     }
     let keys = state.keyboard.pressed_keys().to_u32s();
-    let buttons: Vec<u32> = state.seat.pressed_buttons.keys().copied().collect();
+    let buttons: Vec<u32> = state.seats.seat0.pressed_buttons.keys().copied().collect();
     for key in keys {
         handle_keyboard_key_at(state, dispatcher, key, 0, now);
     }
     for button in buttons {
         handle_pointer_button_at(state, dispatcher, button, 0, now);
     }
-    if let Some((client_id, popups)) = state.seat.dismiss_popup_grab() {
+    if let Some((client_id, popups)) = state.seats.seat0.dismiss_popup_grab() {
         dispatcher.dispatch_to(client_id, ClientAction::DismissPopupGrab { popups });
     }
     set_keyboard_focus(state, dispatcher, None);
     clear_pointer_focus(state, dispatcher);
-    if !state.seat.cursor_is_visible() {
-        state.seat.set_default_cursor();
+    if !state.seats.seat0.cursor_is_visible() {
+        state.seats.seat0.set_default_cursor();
     }
-    state.seat.pointer_button_count = 0;
-    state.seat.pressed_buttons.clear();
-    state.seat.last_pointer_press = None;
-    state.seat.intercepted_keyboard_keys.clear();
-    state.seat.intercepted_pointer_buttons.clear();
+    state.seats.seat0.pointer_button_count = 0;
+    state.seats.seat0.pressed_buttons.clear();
+    state.seats.seat0.last_pointer_press = None;
+    state.seats.seat0.intercepted_keyboard_keys.clear();
+    state.seats.seat0.intercepted_pointer_buttons.clear();
 }
 
 fn clear_pointer_focus(state: &mut State, dispatcher: &mut Dispatcher) {
     crate::input::gesture::cancel_pointer_gesture(state, dispatcher, monotonic_time_msec());
     crate::input::pointer_lock::release_pointer_lock_unless_surface(state, dispatcher, None);
     crate::input::pointer_confine::release_pointer_confine_unless_surface(state, dispatcher, None);
-    let Some(old_focus) = state.seat.pointer_focus.take() else {
-        state.seat.clear_pointer_enter();
+    let Some(old_focus) = state.seats.seat0.pointer_focus.take() else {
+        state.seats.seat0.clear_pointer_enter();
         return;
     };
-    let serial = state.seat.next_serial();
+    let serial = state.seats.seat0.next_serial();
     dispatch_client_event(
         dispatcher,
         old_focus.target.client_id(),
         SeatClientEvent::PointerLeave { serial, surface: old_focus.target.surface },
     );
     dispatch_client_event(dispatcher, old_focus.target.client_id(), SeatClientEvent::PointerFrame);
-    state.seat.clear_pointer_enter();
+    state.seats.seat0.clear_pointer_enter();
 }
 
 pub fn handle_keyboard_key(
@@ -2101,10 +2141,10 @@ pub fn handle_keyboard_key_at(
         key,
         key_state,
         time,
-        state.seat.keyboard_focus
+        state.seats.seat0.keyboard_focus
     );
 
-    if key_state == 0 && state.seat.take_intercepted_keyboard_key(key) {
+    if key_state == 0 && state.seats.seat0.take_intercepted_keyboard_key(key) {
         log::debug!("seat swallowed intercepted key release key={} time={}", key, time);
         return;
     }
@@ -2112,7 +2152,7 @@ pub fn handle_keyboard_key_at(
     if key_state == 1 && state.session_active {
         if let Some(vt) = state.keyboard.vt_for_key(key) {
             log::info!("seat VT switch key={} vt={}", key, vt);
-            state.seat.intercept_keyboard_key(key);
+            state.seats.seat0.intercept_keyboard_key(key);
             dispatcher.dispatch(crate::dbus::DbusAction::SwitchVt { vt });
             return;
         }
@@ -2134,7 +2174,7 @@ pub fn handle_keyboard_key_at(
                 );
             } else {
                 log::info!("seat executing compositor binding key={} action={:?}", key, action);
-                state.seat.intercept_keyboard_key(key);
+                state.seats.seat0.intercept_keyboard_key(key);
                 config::execute_action(state, dispatcher, action);
                 return;
             }
@@ -2155,16 +2195,21 @@ pub fn handle_keyboard_key_at(
     if state.session_lock.input_gated() {
         if key_state == 1 {
             let requested = state
-                .seat
+                .seats
+                .seat0
                 .keyboard_focus
-                .or_else(|| state.seat.pointer_focus.map(|focus| focus.target));
+                .or_else(|| state.seats.seat0.pointer_focus.map(|focus| focus.target));
             set_keyboard_focus(state, dispatcher, requested);
         }
-    } else if state.seat.keyboard_focus.is_none() {
-        set_keyboard_focus(state, dispatcher, state.seat.pointer_focus.map(|focus| focus.target));
+    } else if state.seats.seat0.keyboard_focus.is_none() {
+        set_keyboard_focus(
+            state,
+            dispatcher,
+            state.seats.seat0.pointer_focus.map(|focus| focus.target),
+        );
     }
 
-    let Some(focus) = state.seat.keyboard_focus else {
+    let Some(focus) = state.seats.seat0.keyboard_focus else {
         return;
     };
 
@@ -2177,8 +2222,8 @@ pub fn handle_keyboard_key_at(
     let held = Array::from_u32s(&held_keys);
     ensure_client_keymap(state, dispatcher, focus, keymap, held, modifiers);
 
-    let serial = state.seat.next_serial();
-    state.seat.record_keyboard_trigger(serial, focus);
+    let serial = state.seats.seat0.next_serial();
+    state.seats.seat0.record_keyboard_trigger(serial, focus);
     log::debug!(
         "seat dispatch keyboard key client={:?} serial={} key={} state={}",
         focus.client_id(),
@@ -2196,13 +2241,18 @@ pub fn handle_keyboard_key_at(
         log::debug!(
             "seat modifiers changed client={:?} serial={} depressed={} latched={} locked={} group={}",
             focus.client_id(),
-            state.seat.current_serial,
+            state.seats.seat0.current_serial(),
             modifiers.mods_depressed,
             modifiers.mods_latched,
             modifiers.mods_locked,
             modifiers.group
         );
-        dispatch_modifiers(dispatcher, focus.client_id(), state.seat.next_serial(), modifiers);
+        dispatch_modifiers(
+            dispatcher,
+            focus.client_id(),
+            state.seats.seat0.next_serial(),
+            modifiers,
+        );
     }
 }
 
@@ -2270,7 +2320,8 @@ pub(crate) fn ensure_client_keymap(
     modifiers: KeyboardModifiers,
 ) {
     let current = state
-        .seat
+        .seats
+        .seat0
         .client_keymap(focus.client_id())
         .map(|keymap| keymap.id)
         .unwrap_or(0);
@@ -2284,9 +2335,10 @@ pub(crate) fn ensure_client_keymap(
         keymap.id
     );
     state
-        .seat
+        .seats
+        .seat0
         .remember_client_keymap(focus.client_id(), Rc::clone(&keymap));
-    let serial = state.seat.next_serial();
+    let serial = state.seats.seat0.next_serial();
     dispatch_client_event(
         dispatcher,
         focus.client_id(),
@@ -2324,23 +2376,23 @@ pub(crate) fn monotonic_time_usec() -> u64 {
 /// destroyed virtual pointer) never call this.
 pub(crate) fn record_real_input(state: &mut State, dispatcher: &mut Dispatcher) {
     let now = Instant::now();
-    state.seat.note_real_input(now);
+    state.seats.seat0.note_real_input(now);
     crate::wayland_objects::ext_idle_notification_v1::on_activity(state, dispatcher, now);
 }
 
 pub fn finish_active_drag(state: &mut State, dispatcher: &mut Dispatcher) {
     crate::input::toplevel_drag::end(state, dispatcher, ToplevelDragEnd::Cancelled);
-    let Some(drag) = state.seat.clear_active_drag() else {
+    let Some(drag) = state.seats.seat0.clear_active_drag() else {
         return;
     };
-    state.seat.clear_dnd_icon_outputs_hint();
+    state.seats.seat0.clear_dnd_icon_outputs_hint();
     if drag.icon_surface.is_some() {
         dispatch_client_action(
             dispatcher,
             drag.source.initiator_client_id(),
             ClientAction::RefreshSurfaceOutputs,
         );
-        request_outputs_for_points(state, [state.seat.pointer_position()], dispatcher);
+        request_outputs_for_points(state, [state.seats.seat0.pointer_position()], dispatcher);
     }
     if let Some(target) = drag.target {
         dispatcher.dispatch_to(target.client_id(), ClientAction::DataDeviceDragLeave);
@@ -2354,17 +2406,17 @@ pub fn cancel_active_drag(
     source: Option<Resolved<WlDataSourceId>>,
 ) {
     crate::input::toplevel_drag::end(state, dispatcher, ToplevelDragEnd::Cancelled);
-    let Some(drag) = state.seat.clear_active_drag() else {
+    let Some(drag) = state.seats.seat0.clear_active_drag() else {
         return;
     };
-    state.seat.clear_dnd_icon_outputs_hint();
+    state.seats.seat0.clear_dnd_icon_outputs_hint();
     if drag.icon_surface.is_some() {
         dispatch_client_action(
             dispatcher,
             drag.source.initiator_client_id(),
             ClientAction::RefreshSurfaceOutputs,
         );
-        request_outputs_for_points(state, [state.seat.pointer_position()], dispatcher);
+        request_outputs_for_points(state, [state.seats.seat0.pointer_position()], dispatcher);
     }
     if let Some(target) = drag.target {
         dispatcher.dispatch_to(target.client_id(), ClientAction::DataDeviceDragLeave);
@@ -2437,15 +2489,15 @@ fn decoration_hover_cursor_icon_names(state: &State) -> Option<&'static [&'stati
 }
 
 fn update_idle_pointer_cursor(state: &mut State, dispatcher: &mut Dispatcher) {
-    if state.seat.pointer_focus.is_some() {
+    if state.seats.seat0.pointer_focus.is_some() {
         return;
     }
 
     let previous_cursor_owner = visible_cursor_owner_client(state);
     let changed = if let Some(icon_names) = decoration_hover_cursor_icon_names(state) {
-        state.seat.set_compositor_named_cursor(icon_names)
+        state.seats.seat0.set_compositor_named_cursor(icon_names)
     } else {
-        state.seat.set_default_cursor()
+        state.seats.seat0.set_default_cursor()
     };
     if !changed {
         return;
@@ -2454,7 +2506,7 @@ fn update_idle_pointer_cursor(state: &mut State, dispatcher: &mut Dispatcher) {
     if let Some(client_id) = previous_cursor_owner {
         dispatch_client_action(dispatcher, client_id, ClientAction::RefreshSurfaceOutputs);
     }
-    request_outputs_for_points(state, [state.seat.pointer_position()], dispatcher);
+    request_outputs_for_points(state, [state.seats.seat0.pointer_position()], dispatcher);
 }
 
 pub(crate) fn refresh_pointer_focus(
@@ -2485,12 +2537,13 @@ fn send_relative_pointer_motion(
     dy_unaccel: f64,
     time_usec: u64,
 ) {
-    let Some(focus) = state.seat.pointer_focus else {
+    let Some(focus) = state.seats.seat0.pointer_focus else {
         return;
     };
     let client_id = focus.target.client_id();
     if state
-        .seat
+        .seats
+        .seat0
         .relative_pointers_for_client(client_id)
         .is_empty()
     {
@@ -2511,13 +2564,13 @@ fn send_relative_pointer_motion(
 }
 
 pub(crate) fn clamp_pointer_to_outputs(state: &mut State) {
-    let x = state.seat.pointer_pos.0.round() as i32;
-    let y = state.seat.pointer_pos.1.round() as i32;
+    let x = state.seats.seat0.pointer_pos.0.round() as i32;
+    let y = state.seats.seat0.pointer_pos.1.round() as i32;
     let Some((clamped_x, clamped_y)) = state.clamp_point_to_outputs(x, y) else {
         return;
     };
-    state.seat.pointer_pos.0 = clamped_x as f64;
-    state.seat.pointer_pos.1 = clamped_y as f64;
+    state.seats.seat0.pointer_pos.0 = clamped_x as f64;
+    state.seats.seat0.pointer_pos.1 = clamped_y as f64;
 }
 
 /// Cursor bookkeeping after the compositor moved the pointer without device
@@ -2528,8 +2581,8 @@ pub(crate) fn after_pointer_warp(
     old_pointer_pos: (f64, f64),
 ) {
     refresh_visible_cursor_surface_outputs(state, dispatcher);
-    if state.seat.cursor_is_visible() {
-        let new_pointer_pos = state.seat.pointer_position();
+    if state.seats.seat0.cursor_is_visible() {
+        let new_pointer_pos = state.seats.seat0.pointer_position();
         request_outputs_for_points(state, [old_pointer_pos, new_pointer_pos], dispatcher);
     }
 }
@@ -2539,12 +2592,12 @@ fn output_bounds(state: &State) -> Option<crate::region::RectI> {
 }
 
 pub(crate) fn complete_drag_drop(state: &mut State, dispatcher: &mut Dispatcher) {
-    let Some(drag) = state.seat.active_drag() else {
+    let Some(drag) = state.seats.seat0.active_drag() else {
         return;
     };
-    if state.seat.active_drag_can_drop() {
+    if state.seats.seat0.active_drag_can_drop() {
         let target = drag.target.expect("validated active drag target");
-        state.seat.set_active_drag_phase(DragPhase::DropSent);
+        state.seats.seat0.set_active_drag_phase(DragPhase::DropSent);
         crate::input::toplevel_drag::end(state, dispatcher, ToplevelDragEnd::Dropped);
         dispatcher.dispatch_to(target.client_id(), ClientAction::DataDeviceDragDrop);
         if let Some(source) = drag.source.resolved() {
@@ -2581,7 +2634,7 @@ pub(crate) fn dispatch_client_action(
 }
 
 fn visible_cursor_owner_client(state: &State) -> Option<ClientId> {
-    match state.seat.visible_cursor_source()? {
+    match state.seats.seat0.visible_cursor_source()? {
         CursorSourceRef::Named { owner_client_id, .. } => owner_client_id,
         CursorSourceRef::Surface { cursor } => Some(cursor.surface.client_id()),
     }
@@ -2589,7 +2642,8 @@ fn visible_cursor_owner_client(state: &State) -> Option<ClientId> {
 
 fn visible_dnd_icon_owner_client(state: &State) -> Option<ClientId> {
     state
-        .seat
+        .seats
+        .seat0
         .active_drag()
         .and_then(|drag| drag.icon_surface.map(|_| drag.source.initiator_client_id()))
 }
@@ -2598,23 +2652,24 @@ fn visible_dnd_icon_owner_client(state: &State) -> Option<ClientId> {
 /// icon. A subsurface that sticks out of the icon or cursor can get `enter` /
 /// `leave` late, until its next commit. Commits already trigger a full refresh.
 fn refresh_visible_cursor_surface_outputs(state: &mut State, dispatcher: &mut Dispatcher) {
-    let cursor_surface = match state.seat.visible_cursor_source() {
+    let cursor_surface = match state.seats.seat0.visible_cursor_source() {
         Some(CursorSourceRef::Surface { cursor }) => Some(cursor.surface),
         _ => None,
     };
     let Some(cursor_surface) = cursor_surface else {
-        state.seat.replace_cursor_outputs_hint(None);
+        state.seats.seat0.replace_cursor_outputs_hint(None);
         return;
     };
     let Some((surface, base_x, base_y)) =
         active_cursor_surface_refresh_params(state, cursor_surface.client_id())
     else {
-        state.seat.replace_cursor_outputs_hint(None);
+        state.seats.seat0.replace_cursor_outputs_hint(None);
         return;
     };
     let outputs = root_surface_outputs_at(state, surface, base_x, base_y);
     if !state
-        .seat
+        .seats
+        .seat0
         .replace_cursor_outputs_hint(Some((surface, outputs)))
     {
         return;
@@ -2628,22 +2683,23 @@ fn refresh_visible_cursor_surface_outputs(state: &mut State, dispatcher: &mut Di
 
 /// See [`refresh_visible_cursor_surface_outputs`] for the root-bounds limitation.
 fn refresh_visible_dnd_icon_surface_outputs(state: &mut State, dispatcher: &mut Dispatcher) {
-    let icon_and_owner = state.seat.active_drag().and_then(|drag| {
+    let icon_and_owner = state.seats.seat0.active_drag().and_then(|drag| {
         drag.icon_surface
             .map(|icon| (icon, drag.source.initiator_client_id()))
     });
     let Some((icon, owner)) = icon_and_owner else {
-        state.seat.replace_dnd_icon_outputs_hint(None);
+        state.seats.seat0.replace_dnd_icon_outputs_hint(None);
         return;
     };
     let Some((surface, base_x, base_y)) = active_dnd_icon_surface_refresh_params(state, owner)
     else {
-        state.seat.replace_dnd_icon_outputs_hint(None);
+        state.seats.seat0.replace_dnd_icon_outputs_hint(None);
         return;
     };
     let outputs = root_surface_outputs_at(state, surface, base_x, base_y);
     if !state
-        .seat
+        .seats
+        .seat0
         .replace_dnd_icon_outputs_hint(Some((surface, outputs)))
     {
         return;
@@ -2663,7 +2719,10 @@ pub fn begin_popup_grab(
     popup_surface: Resolved<WlSurfaceId>,
 ) {
     crate::input::pointer_lock::release_pointer_capture(state, dispatcher);
-    state.seat.start_popup_grab(client_id, popup, popup_surface);
+    state
+        .seats
+        .seat0
+        .start_popup_grab(client_id, popup, popup_surface);
     if let Some(focus) = popup_keyboard_focus(state) {
         set_keyboard_focus(state, dispatcher, Some(focus));
     }
@@ -2694,14 +2753,14 @@ pub fn remove_popup_grab(
     popup: Resolved<XdgPopupId>,
     fallback_focus: Option<SurfaceFocus>,
 ) {
-    state.seat.remove_popup_grab(popup);
+    state.seats.seat0.remove_popup_grab(popup);
     if let Some(focus) = popup_keyboard_focus(state) {
         set_keyboard_focus(state, dispatcher, Some(focus));
-    } else if state.seat.popup_grab.is_none() {
+    } else if state.seats.seat0.popup_grab.is_none() {
         set_keyboard_focus(
             state,
             dispatcher,
-            fallback_focus.or_else(|| state.seat.pointer_focus.map(|focus| focus.target)),
+            fallback_focus.or_else(|| state.seats.seat0.pointer_focus.map(|focus| focus.target)),
         );
     }
     crate::input::pointer_lock::recheck_pointer_capture(state, dispatcher);
@@ -2782,11 +2841,11 @@ pub fn empty_keys() -> Array {
 }
 
 pub(crate) fn resend_keyboard_modifiers(state: &mut State, dispatcher: &mut Dispatcher) {
-    let Some(focus) = state.seat.keyboard_focus else {
+    let Some(focus) = state.seats.seat0.keyboard_focus else {
         return;
     };
     let modifiers = state.keyboard.modifiers();
-    dispatch_modifiers(dispatcher, focus.client_id(), state.seat.next_serial(), modifiers);
+    dispatch_modifiers(dispatcher, focus.client_id(), state.seats.seat0.next_serial(), modifiers);
 }
 
 fn dispatch_modifiers(
@@ -3335,7 +3394,7 @@ mod xdg_seat_tests {
             .unwrap();
         assert!(popup.has_explicit_grab());
         assert_eq!(
-            state.seat.popup_grab.as_ref().unwrap().popup_stack,
+            state.seats.seat0.popup_grab.as_ref().unwrap().popup_stack,
             vec![(
                 crate::clients::Resolved::new(
                     client.client_id(),
@@ -3350,7 +3409,7 @@ mod xdg_seat_tests {
             )]
         );
         assert_eq!(
-            state.seat.keyboard_focus,
+            state.seats.seat0.keyboard_focus,
             Some(focus_for_surface(
                 client.client_id(),
                 WlSurfaceId::from(11),
@@ -3415,8 +3474,11 @@ mod xdg_seat_tests {
             WlSurfaceId::from(10),
             parent_wl_surface_object_id,
         );
-        let serial = state.seat.next_serial();
-        state.seat.record_keyboard_trigger(serial, parent_focus);
+        let serial = state.seats.seat0.next_serial();
+        state
+            .seats
+            .seat0
+            .record_keyboard_trigger(serial, parent_focus);
 
         {
             let popup = state.objects.grab_object::<XdgPopup>(popup_object_id);
@@ -3436,7 +3498,7 @@ mod xdg_seat_tests {
             .unwrap();
         assert!(popup.has_explicit_grab());
         assert_eq!(
-            state.seat.popup_grab.as_ref().unwrap().popup_stack,
+            state.seats.seat0.popup_grab.as_ref().unwrap().popup_stack,
             vec![(
                 crate::clients::Resolved::new(
                     client.client_id(),
@@ -3451,7 +3513,7 @@ mod xdg_seat_tests {
             )]
         );
         assert_eq!(
-            state.seat.keyboard_focus,
+            state.seats.seat0.keyboard_focus,
             Some(focus_for_surface(
                 client.client_id(),
                 WlSurfaceId::from(11),
@@ -3611,13 +3673,13 @@ mod xdg_seat_tests {
             ),
             *popup_focus,
         );
-        state.seat.pointer_focus = Some(super::PointerFocus {
+        state.seats.seat0.pointer_focus = Some(super::PointerFocus {
             target: parent_focus,
             rect: super::SurfaceRect { x: 0, y: 0, width: 100, height: 100 },
         });
 
         assert!(super::maybe_dismiss_popup_grab_on_button(&mut state, &mut dispatcher, 1, 1000));
-        assert!(state.seat.popup_grab.is_none());
+        assert!(state.seats.seat0.popup_grab.is_none());
     }
 
     struct MappedPopup {
@@ -3730,14 +3792,15 @@ mod xdg_seat_tests {
         let parent_focus =
             focus_for_surface(client.client_id(), WlSurfaceId::from(170), mapped.parent_object_id);
         set_keyboard_focus(&mut state, &mut dispatcher, Some(parent_focus));
-        state.seat.pointer_pos = (120.0, 100.0);
+        state.seats.seat0.pointer_pos = (120.0, 100.0);
 
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
 
-        assert_eq!(state.seat.keyboard_focus, Some(parent_focus));
+        assert_eq!(state.seats.seat0.keyboard_focus, Some(parent_focus));
         assert_eq!(
             state
-                .seat
+                .seats
+                .seat0
                 .pointer_focus
                 .map(|focus| focus.target.surface_id()),
             Some(WlSurfaceId::from(171))
@@ -3807,16 +3870,17 @@ mod xdg_seat_tests {
 
         let layer_focus = focus_for_surface(osk.client_id(), WlSurfaceId::from(7), layer_object);
         set_keyboard_focus(&mut state, &mut dispatcher, Some(layer_focus));
-        assert_eq!(state.seat.keyboard_focus, None);
+        assert_eq!(state.seats.seat0.keyboard_focus, None);
         set_keyboard_focus(&mut state, &mut dispatcher, Some(window_focus));
 
-        state.seat.pointer_pos = (20.0, 90.0);
+        state.seats.seat0.pointer_pos = (20.0, 90.0);
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
 
-        assert_eq!(state.seat.keyboard_focus, Some(window_focus));
+        assert_eq!(state.seats.seat0.keyboard_focus, Some(window_focus));
         assert_eq!(
             state
-                .seat
+                .seats
+                .seat0
                 .pointer_focus
                 .map(|focus| focus.target.surface_id()),
             Some(WlSurfaceId::from(7))
@@ -3837,7 +3901,7 @@ mod xdg_seat_tests {
                 zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand as u32,
             );
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 120);
-        assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(layer_root));
+        assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(layer_root));
     }
 
     #[test]
@@ -3880,14 +3944,15 @@ mod xdg_seat_tests {
         let parent_focus =
             focus_for_surface(client.client_id(), WlSurfaceId::from(170), mapped.parent_object_id);
         set_keyboard_focus(&mut state, &mut dispatcher, Some(parent_focus));
-        state.seat.pointer_pos = (120.0, 100.0);
+        state.seats.seat0.pointer_pos = (120.0, 100.0);
 
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
 
-        assert_eq!(state.seat.keyboard_focus, Some(parent_focus));
+        assert_eq!(state.seats.seat0.keyboard_focus, Some(parent_focus));
         assert_eq!(
             state
-                .seat
+                .seats
+                .seat0
                 .pointer_focus
                 .map(|focus| focus.target.surface_id()),
             Some(WlSurfaceId::from(172))
@@ -3915,17 +3980,18 @@ mod xdg_seat_tests {
             mapped.popup_role,
             mapped.popup_surface,
         );
-        state.seat.pointer_pos = (120.0, 100.0);
+        state.seats.seat0.pointer_pos = (120.0, 100.0);
 
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
 
         assert_eq!(
-            state.seat.keyboard_focus.map(|focus| focus.surface),
+            state.seats.seat0.keyboard_focus.map(|focus| focus.surface),
             Some(mapped.popup_surface)
         );
         assert_eq!(
             state
-                .seat
+                .seats
+                .seat0
                 .pointer_focus
                 .map(|focus| focus.target.surface_id()),
             Some(WlSurfaceId::from(171))
@@ -3982,8 +4048,8 @@ mod xdg_seat_tests {
         )
         .unwrap();
         state.keyboard.update_key(125, true);
-        state.seat.pointer_pos = (70.0, 80.0);
-        assert!(state.seat.set_cursor_surface(
+        state.seats.seat0.pointer_pos = (70.0, 80.0);
+        assert!(state.seats.seat0.set_cursor_surface(
             crate::clients::Resolved::new(
                 client.client_id(),
                 WlSurfaceId::from(999),
@@ -3996,18 +4062,18 @@ mod xdg_seat_tests {
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
 
         assert!(matches!(
-            state.seat.pointer_interactive_grab,
+            state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::Move { .. })
         ));
         assert_eq!(
-            state.seat.keyboard_focus,
+            state.seats.seat0.keyboard_focus,
             Some(focus_for_surface(
                 client.client_id(),
                 WlSurfaceId::from(170),
                 wl_surface_object_id,
             ))
         );
-        assert!(state.seat.pointer_focus.is_none());
+        assert!(state.seats.seat0.pointer_focus.is_none());
         assert!(dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
             client.client_id(),
             |action| {
@@ -4020,7 +4086,7 @@ mod xdg_seat_tests {
             }
         ));
         assert!(!matches!(
-            state.seat.visible_cursor_source(),
+            state.seats.seat0.visible_cursor_source(),
             Some(CursorSourceRef::Surface { cursor })
                 if cursor.surface.client_id() == client.client_id()
         ));
@@ -4053,8 +4119,8 @@ mod xdg_seat_tests {
 
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 0, 110);
 
-        assert!(state.seat.pointer_interactive_grab.is_none());
-        assert!(state.seat.pointer_focus.is_some());
+        assert!(state.seats.seat0.pointer_interactive_grab.is_none());
+        assert!(state.seats.seat0.pointer_focus.is_some());
         assert!(!dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
             client.client_id(),
             |action| {
@@ -4108,20 +4174,28 @@ mod xdg_seat_tests {
         }
         ensure_test_root_geometry(&mut state, wl_surface_object_id);
 
-        state.seat.pointer_pos = (80.0, 44.0);
+        state.seats.seat0.pointer_pos = (80.0, 44.0);
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
 
         assert!(matches!(
-            state.seat.pointer_interactive_grab,
+            state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::Resize { edges, .. })
                 if edges == xdg_toplevel::ResizeEdge::Top as u32
         ));
         assert_eq!(
-            state.seat.keyboard_focus.map(|focus| focus.surface_id()),
+            state
+                .seats
+                .seat0
+                .keyboard_focus
+                .map(|focus| focus.surface_id()),
             Some(WlSurfaceId::from(171))
         );
-        assert!(state.seat.pointer_focus.is_none());
-        assert!(state.seat.intercepted_pointer_buttons.contains(&0x110));
+        assert!(state.seats.seat0.pointer_focus.is_none());
+        assert!(state
+            .seats
+            .seat0
+            .intercepted_pointer_buttons
+            .contains(&0x110));
     }
 
     #[test]
@@ -4165,12 +4239,12 @@ mod xdg_seat_tests {
         )
         .unwrap();
         state.keyboard.update_key(125, true);
-        state.seat.pointer_pos = (85.0, 50.0);
+        state.seats.seat0.pointer_pos = (85.0, 50.0);
 
         handle_pointer_button(&mut state, &mut dispatcher, 0x111, 1, 100);
 
         assert!(matches!(
-            state.seat.pointer_interactive_grab,
+            state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::Resize { edges, .. })
                 if edges == xdg_toplevel::ResizeEdge::Right as u32
         ));
@@ -4216,15 +4290,19 @@ mod xdg_seat_tests {
         }
         ensure_test_root_geometry(&mut state, wl_surface_object_id);
 
-        state.seat.pointer_pos = (35.0, 90.0);
+        state.seats.seat0.pointer_pos = (35.0, 90.0);
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
 
         assert!(matches!(
-            state.seat.pointer_interactive_grab,
+            state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::Resize { edges, .. })
                 if edges == xdg_toplevel::ResizeEdge::Left as u32
         ));
-        assert!(state.seat.intercepted_pointer_buttons.contains(&0x110));
+        assert!(state
+            .seats
+            .seat0
+            .intercepted_pointer_buttons
+            .contains(&0x110));
     }
 
     #[test]
@@ -4673,10 +4751,10 @@ mod xdg_seat_tests {
             })
         );
 
-        state.seat.pointer_pos = (34.0, 90.0);
+        state.seats.seat0.pointer_pos = (34.0, 90.0);
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
         assert!(matches!(
-            state.seat.pointer_interactive_grab,
+            state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::Resize { edges, .. })
                 if edges == xdg_toplevel::ResizeEdge::Left as u32
         ));
@@ -4858,7 +4936,7 @@ mod xdg_seat_tests {
         while y < f64::from(frame.y2()) {
             let mut x = f64::from(frame.x) + 0.5;
             while x < f64::from(frame.x2()) {
-                state.seat.pointer_pos = (x, y);
+                state.seats.seat0.pointer_pos = (x, y);
                 let hover = super::decoration_hover_cursor_icon_names(&state);
                 let zone = window_hit_at(&state, (x, y)).and_then(|hit| hit.zone);
                 let started = super::begin_decoration_pointer_action(&mut state, &mut dispatcher);
@@ -4871,7 +4949,7 @@ mod xdg_seat_tests {
                         assert_eq!(hover, Some(crate::input::resize_cursor_icon_names(edges)));
                         assert!(started);
                         assert!(matches!(
-                            state.seat.pointer_interactive_grab,
+                            state.seats.seat0.pointer_interactive_grab,
                             Some(super::PointerInteractiveGrab::Resize { edges: grab_edges, .. })
                                 if grab_edges == edges
                         ));
@@ -4931,7 +5009,7 @@ mod xdg_seat_tests {
         let outer = (f64::from(layout.frame_rect.x) + 1.0, mid_y);
         let outer_hit = window_hit_at(&state, outer).expect("outer border");
         assert!(outer_hit.zone.is_none());
-        state.seat.pointer_pos = outer;
+        state.seats.seat0.pointer_pos = outer;
         assert!(!super::begin_decoration_pointer_action(&mut state, &mut dispatcher));
 
         let content = (
@@ -5190,12 +5268,12 @@ mod xdg_seat_tests {
         assert!(pick.surface_focus.is_none());
         assert!(pick.window_target.is_none());
         assert!(matches!(pick.zone, Some(CompositorZone::SplitResize { .. })));
-        state.seat.pointer_pos = gap;
+        state.seats.seat0.pointer_pos = gap;
         assert!(super::decoration_hover_cursor_icon_names(&state).is_some());
         drop(client_dispatcher);
         assert!(super::begin_decoration_pointer_action(&mut state, &mut dispatcher));
         assert!(matches!(
-            state.seat.pointer_interactive_grab,
+            state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::ResizeSplit { origin_window: None, .. })
         ));
         crate::input::abort_pointer_interactive_grab(&mut state, &mut dispatcher, 0);
@@ -5396,20 +5474,35 @@ mod xdg_seat_tests {
         ensure_test_root_geometry(&mut state, wl_surface_object_id);
 
         handle_pointer_motion_absolute(&mut state, &mut dispatcher, 35.0, 90.0, 100);
-        assert_named_cursor_matches_any(&state.seat, super::POINTER_RESIZE_W_CURSOR_ICON_NAMES);
+        assert_named_cursor_matches_any(
+            &state.seats.seat0,
+            super::POINTER_RESIZE_W_CURSOR_ICON_NAMES,
+        );
 
         handle_pointer_motion_absolute(&mut state, &mut dispatcher, 80.0, 40.0, 110);
-        assert_named_cursor_matches_any(&state.seat, super::POINTER_RESIZE_N_CURSOR_ICON_NAMES);
+        assert_named_cursor_matches_any(
+            &state.seats.seat0,
+            super::POINTER_RESIZE_N_CURSOR_ICON_NAMES,
+        );
 
         handle_pointer_motion_absolute(&mut state, &mut dispatcher, 162.0, 90.0, 120);
-        assert_named_cursor_matches_any(&state.seat, super::POINTER_RESIZE_E_CURSOR_ICON_NAMES);
+        assert_named_cursor_matches_any(
+            &state.seats.seat0,
+            super::POINTER_RESIZE_E_CURSOR_ICON_NAMES,
+        );
 
         handle_pointer_motion_absolute(&mut state, &mut dispatcher, 80.0, 132.0, 130);
-        assert_named_cursor_matches_any(&state.seat, super::POINTER_RESIZE_S_CURSOR_ICON_NAMES);
+        assert_named_cursor_matches_any(
+            &state.seats.seat0,
+            super::POINTER_RESIZE_S_CURSOR_ICON_NAMES,
+        );
 
         handle_pointer_motion_absolute(&mut state, &mut dispatcher, 80.0, 44.0, 140);
-        assert_named_cursor_matches_any(&state.seat, super::POINTER_RESIZE_N_CURSOR_ICON_NAMES);
-        assert!(state.seat.pointer_focus.is_none());
+        assert_named_cursor_matches_any(
+            &state.seats.seat0,
+            super::POINTER_RESIZE_N_CURSOR_ICON_NAMES,
+        );
+        assert!(state.seats.seat0.pointer_focus.is_none());
     }
 
     #[test]
@@ -5454,13 +5547,13 @@ mod xdg_seat_tests {
         )
         .unwrap();
         state.keyboard.update_key(125, true);
-        state.seat.pointer_pos = (60.0, 55.0);
+        state.seats.seat0.pointer_pos = (60.0, 55.0);
 
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
 
-        assert!(state.seat.pointer_focus.is_none());
+        assert!(state.seats.seat0.pointer_focus.is_none());
         assert!(matches!(
-            state.seat.pointer_interactive_grab,
+            state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::Move { .. })
         ));
     }
@@ -5506,12 +5599,12 @@ mod xdg_seat_tests {
         )
         .unwrap();
         state.keyboard.update_key(125, true);
-        state.seat.pointer_pos = (80.0, 70.0);
+        state.seats.seat0.pointer_pos = (80.0, 70.0);
 
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
 
         assert!(matches!(
-            state.seat.pointer_interactive_grab,
+            state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::Move { .. })
         ));
     }
@@ -5573,12 +5666,12 @@ mod xdg_seat_tests {
         )
         .unwrap();
         state.keyboard.update_key(125, true);
-        state.seat.pointer_pos = (60.0, 55.0);
+        state.seats.seat0.pointer_pos = (60.0, 55.0);
 
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
 
         assert!(matches!(
-            state.seat.pointer_interactive_grab,
+            state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::Move { .. })
         ));
     }
@@ -5644,7 +5737,7 @@ mod xdg_seat_tests {
         .unwrap();
         state.config.decorations.border.size = 0;
         state.keyboard.update_key(125, true);
-        state.seat.pointer_pos = (70.0, 80.0);
+        state.seats.seat0.pointer_pos = (70.0, 80.0);
 
         let tile = state
             .committed_root_geometry(root(&state, wl_surface_object_id))
@@ -5663,7 +5756,7 @@ mod xdg_seat_tests {
             preview_origin((70.0, 80.0), (preview_width, preview_height))
         );
         assert!(matches!(
-            state.seat.pointer_interactive_grab,
+            state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::MoveTiled(session)) if session.picked_up
         ));
         assert!(state.is_floating_root_surface(root(&state, wl_surface_object_id)));
@@ -5800,7 +5893,7 @@ mod xdg_seat_tests {
     }
 
     fn move_pointer_to(state: &mut State, dispatcher: &mut Dispatcher, x: f64, y: f64, time: u32) {
-        let current = state.seat.pointer_pos;
+        let current = state.seats.seat0.pointer_pos;
         handle_pointer_motion(
             state,
             dispatcher,
@@ -5886,7 +5979,7 @@ mod xdg_seat_tests {
 
     fn press_tiled_window(state: &mut State, dispatcher: &mut Dispatcher, object_id: ObjectId) {
         let tile = layout_rect(state, object_id);
-        state.seat.pointer_pos = (tile.x as f64 + 10.0, tile.y as f64 + 10.0);
+        state.seats.seat0.pointer_pos = (tile.x as f64 + 10.0, tile.y as f64 + 10.0);
         handle_pointer_button(state, dispatcher, 0x110, 1, 100);
     }
 
@@ -5914,11 +6007,11 @@ mod xdg_seat_tests {
             .committed_root_geometry(root(&state, wl_surface_object_id))
             .unwrap()
             .layout_rect_global;
-        state.seat.pointer_pos = (tile.x as f64 + 30.0, tile.y as f64 + 30.0);
+        state.seats.seat0.pointer_pos = (tile.x as f64 + 30.0, tile.y as f64 + 30.0);
 
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
         assert!(matches!(
-            state.seat.pointer_interactive_grab,
+            state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::MoveTiled(session)) if !session.picked_up
         ));
         assert!(state.is_tiled_root_surface(root(&state, wl_surface_object_id)));
@@ -5928,11 +6021,11 @@ mod xdg_seat_tests {
 
         handle_pointer_motion(&mut state, &mut dispatcher, 25.0, 0.0, 25.0, 0.0, 102, 102_000);
         assert!(matches!(
-            state.seat.pointer_interactive_grab,
+            state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::MoveTiled(session)) if session.picked_up
         ));
         assert!(state.is_floating_root_surface(root(&state, wl_surface_object_id)));
-        let pointer = state.seat.pointer_pos;
+        let pointer = state.seats.seat0.pointer_pos;
         let preview_width = ((tile.width as f64) * 0.8489).floor() as i32;
         let preview_height = ((tile.height as f64) * 0.8489).floor() as i32;
         let bounds = output_bounds_for_surface(&state, root(&state, wl_surface_object_id));
@@ -5948,7 +6041,7 @@ mod xdg_seat_tests {
             bounds.x as f64 + bounds.width as f64 / 2.0,
             bounds.y as f64 + bounds.height as f64 / 2.0,
         );
-        let current = state.seat.pointer_pos;
+        let current = state.seats.seat0.pointer_pos;
         handle_pointer_motion(
             &mut state,
             &mut dispatcher,
@@ -5960,7 +6053,7 @@ mod xdg_seat_tests {
             103_000,
         );
         handle_pointer_motion(&mut state, &mut dispatcher, 8.0, -3.0, 8.0, -3.0, 104, 104_000);
-        let pointer = state.seat.pointer_pos;
+        let pointer = state.seats.seat0.pointer_pos;
         let surface = state
             .objects
             .try_ref_object::<WlSurface>(wl_surface_object_id)
@@ -5995,13 +6088,13 @@ mod xdg_seat_tests {
             .committed_root_geometry(root(&state, wl_surface_object_id))
             .unwrap()
             .layout_rect_global;
-        state.seat.pointer_pos = (tile.x as f64 + 20.0, tile.y as f64 + 20.0);
+        state.seats.seat0.pointer_pos = (tile.x as f64 + 20.0, tile.y as f64 + 20.0);
 
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
         handle_pointer_motion(&mut state, &mut dispatcher, 12.0, 9.0, 12.0, 9.0, 101, 101_000);
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 0, 110);
 
-        assert!(state.seat.pointer_interactive_grab.is_none());
+        assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         assert!(state.is_tiled_root_surface(root(&state, wl_surface_object_id)));
     }
 
@@ -6047,8 +6140,8 @@ mod xdg_seat_tests {
             120,
         );
 
-        assert!(state.seat.pointer_pos.0 >= (bounds.x + bounds.width) as f64);
-        let pointer = state.seat.pointer_pos;
+        assert!(state.seats.seat0.pointer_pos.0 >= (bounds.x + bounds.width) as f64);
+        let pointer = state.seats.seat0.pointer_pos;
         let surface = state.objects.try_ref_object::<WlSurface>(window).unwrap();
         let origin = preview_origin(pointer, preview_size);
         assert_eq!(surface.root_position(), origin);
@@ -6074,8 +6167,8 @@ mod xdg_seat_tests {
         );
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 0, 140);
 
-        assert!(state.seat.pointer_interactive_grab.is_none());
-        assert!(state.seat.tiled_drag_origin.is_none());
+        assert!(state.seats.seat0.pointer_interactive_grab.is_none());
+        assert!(state.seats.seat0.tiled_drag_origin.is_none());
         assert!(state.is_tiled_root_surface(root(&state, dragged)));
         assert!(state.is_tiled_root_surface(root(&state, stayed)));
         let remembered = state
@@ -6152,8 +6245,8 @@ mod xdg_seat_tests {
         assert!(layout_rect(&state, stayed).width > before);
         super::abort_pointer_interactive_grab(&mut state, &mut dispatcher, 190);
 
-        assert!(state.seat.pointer_interactive_grab.is_none());
-        assert!(state.seat.tiled_drag_origin.is_none());
+        assert!(state.seats.seat0.pointer_interactive_grab.is_none());
+        assert!(state.seats.seat0.tiled_drag_origin.is_none());
         assert_eq!(layout_rect(&state, stayed).width, before);
         assert!(state.is_tiled_root_surface(root(&state, dragged)));
     }
@@ -6169,7 +6262,7 @@ mod xdg_seat_tests {
         press_tiled_window(&mut state, &mut dispatcher, dragged);
         super::gate_for_session_lock(&mut state, &mut dispatcher);
 
-        assert!(state.seat.pointer_interactive_grab.is_none());
+        assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         assert_eq!(layout_rect(&state, stayed).width, before);
         assert!(state.is_tiled_root_surface(root(&state, dragged)));
     }
@@ -6185,7 +6278,7 @@ mod xdg_seat_tests {
         press_tiled_window(&mut state, &mut dispatcher, dragged);
         super::quiesce_for_session_pause(&mut state, &mut dispatcher);
 
-        assert!(state.seat.pointer_interactive_grab.is_none());
+        assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         assert_eq!(layout_rect(&state, stayed).width, before);
         assert!(state.is_tiled_root_surface(root(&state, dragged)));
     }
@@ -6257,7 +6350,7 @@ mod xdg_seat_tests {
         let midway = window_visual(&state, window);
         assert!(midway.width < tile.width && midway.width > preview.width);
 
-        let pointer = state.seat.pointer_pos;
+        let pointer = state.seats.seat0.pointer_pos;
         move_pointer_to(&mut state, &mut dispatcher, pointer.0 + 80.0, pointer.1, 150);
         state.advance_visual_animations(Instant::now());
         assert_eq!(window_visual(&state, window), layout_rect(&state, window));
@@ -6419,9 +6512,12 @@ mod xdg_seat_tests {
                     surface.x as f64 + surface.width as f64 / 2.0,
                     surface.y as f64 + surface.height as f64 / 2.0,
                 ));
-        state.seat.pointer_pos = pointer;
+        state.seats.seat0.pointer_pos = pointer;
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 200);
-        assert!(state.seat.pointer_interactive_grab.is_some(), "second press missed the window");
+        assert!(
+            state.seats.seat0.pointer_interactive_grab.is_some(),
+            "second press missed the window"
+        );
         move_pointer_to(&mut state, &mut dispatcher, pointer.0 + 90.0, pointer.1, 210);
         state.advance_visual_animations(now + std::time::Duration::from_millis(120));
 
@@ -6440,10 +6536,10 @@ mod xdg_seat_tests {
         enable_move_window_binding(&mut state);
         press_tiled_window(&mut state, &mut dispatcher, dragged);
         let expanded = layout_rect(&state, stayed).width;
-        state.seat.remove_client(client.client_id());
+        state.seats.seat0.remove_client(client.client_id());
 
-        assert!(state.seat.pointer_interactive_grab.is_none());
-        assert!(state.seat.tiled_drag_origin.is_none());
+        assert!(state.seats.seat0.pointer_interactive_grab.is_none());
+        assert!(state.seats.seat0.tiled_drag_origin.is_none());
         assert!(!state.is_tiled_root_surface(root(&state, dragged)));
         assert_eq!(layout_rect(&state, stayed).width, expanded);
     }
@@ -6471,7 +6567,7 @@ mod xdg_seat_tests {
         assert!(state.is_floating_root_surface(root(&state, window)));
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 0, 200);
 
-        assert!(state.seat.pointer_interactive_grab.is_none());
+        assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         assert!(state.is_tiled_root_surface(root(&state, window)));
         assert!(state
             .managed_root_surface_state(root(&state, window))
@@ -6495,12 +6591,12 @@ mod xdg_seat_tests {
         ensure_test_root_geometry(&mut state, stayed);
         ensure_test_root_geometry(&mut state, dragged);
         let frame = layout_rect(&state, dragged);
-        state.seat.pointer_pos =
+        state.seats.seat0.pointer_pos =
             (frame.x as f64 + frame.width as f64 / 2.0, frame.y as f64 + frame.height as f64 / 2.0);
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 210);
 
         assert!(matches!(
-            state.seat.pointer_interactive_grab,
+            state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::MoveTiled(session)) if session.picked_up
         ));
         let stayed_tile = layout_rect(&state, stayed);
@@ -6513,7 +6609,7 @@ mod xdg_seat_tests {
         );
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 0, 230);
 
-        assert!(state.seat.pointer_interactive_grab.is_none());
+        assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         assert!(state.is_tiled_root_surface(root(&state, dragged)));
         let (axis, children) = tiled_split(&state, root(&state, dragged));
         assert_eq!(axis, crate::tiling::SplitAxis::Horizontal);
@@ -6648,7 +6744,7 @@ mod xdg_seat_tests {
         );
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 0, 290);
 
-        assert!(state.seat.pointer_interactive_grab.is_none());
+        assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         assert_eq!(state.root_surface_workspace(root(&state, dragged)), Some(workspace_id));
         assert!(state.is_tiled_root_surface(root(&state, dragged)));
         assert!(state.is_tiled_root_surface(root(&state, stayed)));
@@ -6735,7 +6831,8 @@ mod xdg_seat_tests {
             .committed_root_geometry(root(&state, dragged))
             .unwrap()
             .layout_rect_global;
-        state.seat.pointer_pos = (dragged_tile.x as f64 + 10.0, dragged_tile.y as f64 + 10.0);
+        state.seats.seat0.pointer_pos =
+            (dragged_tile.x as f64 + 10.0, dragged_tile.y as f64 + 10.0);
 
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
 
@@ -6781,17 +6878,17 @@ mod xdg_seat_tests {
         state.mark_root_geometry_dirty(root(&state, wl_surface_object_id));
         let _ = state.committed_root_geometry(root(&state, wl_surface_object_id));
         enable_move_window_binding(&mut state);
-        state.seat.pointer_pos = (50.0, 60.0);
+        state.seats.seat0.pointer_pos = (50.0, 60.0);
 
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
         assert!(matches!(
-            state.seat.pointer_interactive_grab,
+            state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::Move { .. })
         ));
         handle_pointer_motion(&mut state, &mut dispatcher, 12.0, -4.0, 12.0, -4.0, 110, 110_000);
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 0, 120);
 
-        assert!(state.seat.pointer_interactive_grab.is_none());
+        assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         let surface = state
             .objects
             .try_ref_object::<WlSurface>(wl_surface_object_id)
@@ -6826,8 +6923,11 @@ mod xdg_seat_tests {
         let toplevel_object_id = client.object_id(XdgToplevelId::from(288));
         let focus =
             focus_for_surface(client.client_id(), WlSurfaceId::from(268), wl_surface_object_id);
-        let serial = state.seat.next_serial();
-        state.seat.record_pointer_button(1, serial, Some(focus));
+        let serial = state.seats.seat0.next_serial();
+        state
+            .seats
+            .seat0
+            .record_pointer_button(1, serial, Some(focus));
         {
             let toplevel = state.objects.grab_object::<XdgToplevel>(toplevel_object_id);
             let _ = toplevel.on(
@@ -6840,17 +6940,17 @@ mod xdg_seat_tests {
         client_dispatcher.drain_post_actions(&mut client, &mut state);
 
         assert!(matches!(
-            state.seat.pointer_interactive_grab,
+            state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::Move { .. })
         ));
         assert!(state.is_tiled_root_surface(root(&state, wl_surface_object_id)));
         handle_pointer_motion(&mut state, &mut dispatcher, 15.0, 8.0, 15.0, 8.0, 130, 130_000);
         assert!(matches!(
-            state.seat.pointer_interactive_grab,
+            state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::Move { .. })
         ));
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 0, 140);
-        assert!(state.seat.pointer_interactive_grab.is_none());
+        assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         assert!(state.is_tiled_root_surface(root(&state, wl_surface_object_id)));
         assert!(!state.is_floating_root_surface(root(&state, wl_surface_object_id)));
     }
@@ -6906,11 +7006,11 @@ mod xdg_seat_tests {
         )
         .unwrap();
         state.keyboard.update_key(125, true);
-        state.seat.pointer_pos = (150.0, 100.0);
+        state.seats.seat0.pointer_pos = (150.0, 100.0);
 
         handle_pointer_button(&mut state, &mut dispatcher, 0x111, 1, 100);
 
-        assert!(state.seat.pointer_interactive_grab.is_none());
+        assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         assert!(dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
             client.client_id(),
             |action| {
@@ -7006,12 +7106,12 @@ mod xdg_seat_tests {
         )
         .unwrap();
         state.keyboard.update_key(125, true);
-        state.seat.pointer_pos = (150.0, 100.0);
+        state.seats.seat0.pointer_pos = (150.0, 100.0);
 
         handle_pointer_button(&mut state, &mut dispatcher, 0x111, 1, 100);
 
         assert!(matches!(
-            state.seat.pointer_interactive_grab,
+            state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::Resize { .. })
         ));
     }
@@ -7056,21 +7156,21 @@ mod xdg_seat_tests {
         )
         .unwrap();
         state.keyboard.update_key(125, true);
-        state.seat.pointer_pos = (60.0, 70.0);
+        state.seats.seat0.pointer_pos = (60.0, 70.0);
 
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
-        assert!(state.seat.pointer_interactive_grab.is_some());
+        assert!(state.seats.seat0.pointer_interactive_grab.is_some());
         assert!(state.remove_object(wl_surface_object_id).is_some());
 
         handle_pointer_motion(&mut state, &mut dispatcher, 5.0, 0.0, 5.0, 0.0, 110, 110_000);
 
-        assert!(state.seat.pointer_interactive_grab.is_none());
-        assert!(state.seat.intercepted_pointer_buttons.is_empty());
+        assert!(state.seats.seat0.pointer_interactive_grab.is_none());
+        assert!(state.seats.seat0.intercepted_pointer_buttons.is_empty());
         assert!(matches!(
-            state.seat.visible_cursor_source(),
+            state.seats.seat0.visible_cursor_source(),
             Some(CursorSourceRef::Named { owner_client_id: None, .. })
         ));
-        assert!(state.seat.pointer_focus.is_none());
+        assert!(state.seats.seat0.pointer_focus.is_none());
     }
 
     #[test]
@@ -7113,21 +7213,21 @@ mod xdg_seat_tests {
         )
         .unwrap();
         state.keyboard.update_key(125, true);
-        state.seat.pointer_pos = (50.0, 50.0);
+        state.seats.seat0.pointer_pos = (50.0, 50.0);
 
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
-        assert!(state.seat.pointer_interactive_grab.is_some());
-        assert!(!state.seat.intercepted_pointer_buttons.is_empty());
+        assert!(state.seats.seat0.pointer_interactive_grab.is_some());
+        assert!(!state.seats.seat0.intercepted_pointer_buttons.is_empty());
 
-        let removal = state.seat.remove_client(client.client_id());
+        let removal = state.seats.seat0.remove_client(client.client_id());
         assert!(removal.interactive_grab_cleared);
-        assert!(state.seat.pointer_interactive_grab.is_none());
-        assert!(state.seat.intercepted_pointer_buttons.is_empty());
+        assert!(state.seats.seat0.pointer_interactive_grab.is_none());
+        assert!(state.seats.seat0.intercepted_pointer_buttons.is_empty());
 
         recover_pointer_after_interactive_grab_loss(&mut state, &mut dispatcher, 0);
 
         assert!(matches!(
-            state.seat.visible_cursor_source(),
+            state.seats.seat0.visible_cursor_source(),
             Some(CursorSourceRef::Named { owner_client_id: None, .. })
         ));
     }
@@ -7137,20 +7237,25 @@ mod xdg_seat_tests {
         let mut state = state_for_tests();
         let (client, _dispatcher) = test_client_and_dispatcher(7);
 
-        state.seat.pointer_interactive_grab = Some(super::PointerInteractiveGrab::ResizeSplit {
-            workspace: crate::state::WorkspaceId::from_parts(0, 1),
-            drags: crate::tiling::SplitDragPair::default(),
-            cursor_edges: xdg_toplevel::ResizeEdge::Right as u32,
-            initial_pointer_pos: (10.0, 20.0),
-            origin_window: Some(crate::window::WindowId::for_tests(1)),
-        });
-        state.seat.intercepted_pointer_buttons.insert(0x111);
+        state.seats.seat0.pointer_interactive_grab =
+            Some(super::PointerInteractiveGrab::ResizeSplit {
+                workspace: crate::state::WorkspaceId::from_parts(0, 1),
+                drags: crate::tiling::SplitDragPair::default(),
+                cursor_edges: xdg_toplevel::ResizeEdge::Right as u32,
+                initial_pointer_pos: (10.0, 20.0),
+                origin_window: Some(crate::window::WindowId::for_tests(1)),
+            });
+        state.seats.seat0.intercepted_pointer_buttons.insert(0x111);
 
-        let removal = state.seat.remove_client(client.client_id());
+        let removal = state.seats.seat0.remove_client(client.client_id());
 
         assert!(!removal.interactive_grab_cleared);
-        assert!(state.seat.pointer_interactive_grab.is_some());
-        assert!(state.seat.intercepted_pointer_buttons.contains(&0x111));
+        assert!(state.seats.seat0.pointer_interactive_grab.is_some());
+        assert!(state
+            .seats
+            .seat0
+            .intercepted_pointer_buttons
+            .contains(&0x111));
     }
 
     #[test]
@@ -7158,17 +7263,18 @@ mod xdg_seat_tests {
         let mut state = state_for_tests();
         let (_client, mut dispatcher) = test_client_and_dispatcher(7);
 
-        state.seat.pointer_interactive_grab = Some(super::PointerInteractiveGrab::ResizeSplit {
-            workspace: crate::state::WorkspaceId::from_parts(0, 1),
-            drags: crate::tiling::SplitDragPair::default(),
-            cursor_edges: xdg_toplevel::ResizeEdge::Right as u32,
-            initial_pointer_pos: (10.0, 20.0),
-            origin_window: Some(crate::window::WindowId::for_tests(1)),
-        });
+        state.seats.seat0.pointer_interactive_grab =
+            Some(super::PointerInteractiveGrab::ResizeSplit {
+                workspace: crate::state::WorkspaceId::from_parts(0, 1),
+                drags: crate::tiling::SplitDragPair::default(),
+                cursor_edges: xdg_toplevel::ResizeEdge::Right as u32,
+                initial_pointer_pos: (10.0, 20.0),
+                origin_window: Some(crate::window::WindowId::for_tests(1)),
+            });
 
         finish_pointer_interactive_grab(&mut state, &mut dispatcher, 0);
 
-        assert!(state.seat.pointer_interactive_grab.is_none());
+        assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         assert!(dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
             matches!(action, ClientManagerAction::WorkspaceStateChanged)
         }));
@@ -7187,7 +7293,8 @@ mod xdg_seat_tests {
             &state.xkb,
         )
         .unwrap();
-        state.seat.keyboard_focus = Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(10)));
+        state.seats.seat0.keyboard_focus =
+            Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(10)));
 
         handle_keyboard_key(&mut state, &mut dispatcher, 125, 1, 10);
         handle_keyboard_key(&mut state, &mut dispatcher, 28, 1, 20);
@@ -7246,7 +7353,7 @@ mod xdg_seat_tests {
             WlSurface::new(WlSurfaceId::from(surface_id), client.client_id(), 6),
         );
         insert_window(state, surface);
-        state.seat.keyboard_focus = Some(SurfaceFocus::new(surface));
+        state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(surface));
         surface
     }
 
@@ -7535,7 +7642,8 @@ mod xdg_seat_tests {
     fn ctrl_alt_f1_switches_vt_and_swallows_the_key() {
         let mut state = state_for_tests();
         let (_client, mut dispatcher) = test_client_and_dispatcher(7);
-        state.seat.keyboard_focus = Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(10)));
+        state.seats.seat0.keyboard_focus =
+            Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(10)));
 
         press_ctrl_alt(&mut state, &mut dispatcher);
         handle_keyboard_key(&mut state, &mut dispatcher, 59, 1, 20);
@@ -7551,7 +7659,8 @@ mod xdg_seat_tests {
     fn ctrl_alt_f1_switches_vt_while_the_session_is_locked() {
         let mut state = state_for_tests();
         let (_client, mut dispatcher) = test_client_and_dispatcher(7);
-        state.seat.keyboard_focus = Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(10)));
+        state.seats.seat0.keyboard_focus =
+            Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(10)));
         state
             .session_lock
             .set_phase_for_tests(crate::session_lock::SessionLockPhase::Locked);
@@ -7566,7 +7675,8 @@ mod xdg_seat_tests {
     fn ctrl_alt_f1_does_not_switch_vt_while_the_session_is_paused() {
         let mut state = state_for_tests();
         let (_client, mut dispatcher) = test_client_and_dispatcher(7);
-        state.seat.keyboard_focus = Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(10)));
+        state.seats.seat0.keyboard_focus =
+            Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(10)));
         state.session_active = false;
 
         press_ctrl_alt(&mut state, &mut dispatcher);
@@ -7587,7 +7697,8 @@ mod xdg_seat_tests {
             &state.xkb,
         )
         .unwrap();
-        state.seat.keyboard_focus = Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(10)));
+        state.seats.seat0.keyboard_focus =
+            Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(10)));
 
         press_ctrl_alt(&mut state, &mut dispatcher);
         assert_eq!(
@@ -7604,7 +7715,8 @@ mod xdg_seat_tests {
     fn plain_f1_reaches_the_focused_client() {
         let mut state = state_for_tests();
         let (_client, mut dispatcher) = test_client_and_dispatcher(7);
-        state.seat.keyboard_focus = Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(10)));
+        state.seats.seat0.keyboard_focus =
+            Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(10)));
 
         handle_keyboard_key(&mut state, &mut dispatcher, 59, 1, 20);
         assert!(queued_switch_vts(&dispatcher).is_empty());
@@ -7636,7 +7748,7 @@ mod xdg_seat_tests {
             &mut dispatcher,
             Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(10))),
         );
-        assert!(state.seat.last_real_input().is_none());
+        assert!(state.seats.seat0.last_real_input().is_none());
     }
 
     #[test]
@@ -7644,10 +7756,10 @@ mod xdg_seat_tests {
         let mut state = state_for_tests();
         let mut dispatcher = Dispatcher::default();
         let at = std::time::Instant::now() - std::time::Duration::from_secs(30);
-        state.seat.note_real_input(at);
+        state.seats.seat0.note_real_input(at);
         handle_pointer_button(&mut state, &mut dispatcher, 272, 1, 10);
-        assert_eq!(state.seat.pointer_button_count, 1);
-        assert_eq!(state.seat.last_real_input(), Some(at));
+        assert_eq!(state.seats.seat0.pointer_button_count, 1);
+        assert_eq!(state.seats.seat0.last_real_input(), Some(at));
     }
 
     #[test]
@@ -7655,23 +7767,23 @@ mod xdg_seat_tests {
         let mut state = state_for_tests();
         let mut dispatcher = Dispatcher::default();
         let at = std::time::Instant::now();
-        state.seat.note_real_input(at);
+        state.seats.seat0.note_real_input(at);
         handle_keyboard_key(&mut state, &mut dispatcher, 30, 1, 10);
         handle_pointer_button(&mut state, &mut dispatcher, 272, 1, 10);
         state.session_active = false;
         quiesce_for_session_pause(&mut state, &mut dispatcher);
-        assert_eq!(state.seat.last_real_input(), Some(at));
+        assert_eq!(state.seats.seat0.last_real_input(), Some(at));
         assert!(state.keyboard.pressed_keys().0.is_empty());
-        assert!(state.seat.pressed_buttons.is_empty());
+        assert!(state.seats.seat0.pressed_buttons.is_empty());
     }
 
     #[test]
     fn clearing_device_state_keeps_the_activity_clock() {
         let mut state = state_for_tests();
         let at = std::time::Instant::now();
-        state.seat.note_real_input(at);
-        state.seat.clear_device_state();
-        assert_eq!(state.seat.last_real_input(), Some(at));
+        state.seats.seat0.note_real_input(at);
+        state.seats.seat0.clear_device_state();
+        assert_eq!(state.seats.seat0.last_real_input(), Some(at));
     }
 
     #[test]
@@ -7686,13 +7798,14 @@ mod xdg_seat_tests {
             &state.xkb,
         )
         .unwrap();
-        state.seat.keyboard_focus = Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(10)));
+        state.seats.seat0.keyboard_focus =
+            Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(10)));
         let at = std::time::Instant::now();
-        state.seat.note_real_input(at);
+        state.seats.seat0.note_real_input(at);
         handle_keyboard_key(&mut state, &mut dispatcher, 125, 1, 10);
         handle_keyboard_key(&mut state, &mut dispatcher, 28, 1, 20);
         handle_keyboard_key(&mut state, &mut dispatcher, 28, 0, 30);
-        assert_eq!(state.seat.last_real_input(), Some(at));
+        assert_eq!(state.seats.seat0.last_real_input(), Some(at));
     }
 
     #[test]
@@ -7709,7 +7822,7 @@ mod xdg_seat_tests {
         let popup_focus =
             focus_for_surface(client.client_id(), popup_surface_id, popup_surface_object_id);
 
-        state.seat.keyboard_focus = Some(parent_focus);
+        state.seats.seat0.keyboard_focus = Some(parent_focus);
         begin_popup_grab(
             &mut state,
             &mut dispatcher,
@@ -7721,7 +7834,7 @@ mod xdg_seat_tests {
             ),
             *popup_focus,
         );
-        state.seat.keyboard_focus = Some(popup_focus);
+        state.seats.seat0.keyboard_focus = Some(popup_focus);
 
         remove_popup_grab(
             &mut state,
@@ -7734,8 +7847,8 @@ mod xdg_seat_tests {
             Some(parent_focus),
         );
 
-        assert!(state.seat.popup_grab.is_none());
-        assert_eq!(state.seat.keyboard_focus, Some(parent_focus));
+        assert!(state.seats.seat0.popup_grab.is_none());
+        assert_eq!(state.seats.seat0.keyboard_focus, Some(parent_focus));
     }
 
     #[test]
@@ -7773,8 +7886,11 @@ mod xdg_seat_tests {
 
         let focus =
             focus_for_surface(client.client_id(), WlSurfaceId::from(70), wl_surface_object_id);
-        let serial = state.seat.next_serial();
-        state.seat.record_pointer_button(1, serial, Some(focus));
+        let serial = state.seats.seat0.next_serial();
+        state
+            .seats
+            .seat0
+            .record_pointer_button(1, serial, Some(focus));
 
         {
             let toplevel = state.objects.grab_object::<XdgToplevel>(toplevel_object_id);
@@ -7792,7 +7908,7 @@ mod xdg_seat_tests {
         }
         client_dispatcher.drain_post_actions(&mut client, &mut state);
 
-        assert!(state.seat.pointer_interactive_grab.is_none());
+        assert!(state.seats.seat0.pointer_interactive_grab.is_none());
 
         {
             let toplevel = state.objects.grab_object::<XdgToplevel>(toplevel_object_id);
@@ -7811,7 +7927,7 @@ mod xdg_seat_tests {
         client_dispatcher.drain_post_actions(&mut client, &mut state);
 
         assert!(matches!(
-            state.seat.pointer_interactive_grab,
+            state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::Resize { edges, .. })
                 if edges == xdg_toplevel::ResizeEdge::Right as u32
         ));
@@ -7852,8 +7968,8 @@ mod xdg_seat_tests {
 
         let focus =
             focus_for_surface(client.client_id(), WlSurfaceId::from(100), wl_surface_object_id);
-        let serial = state.seat.next_serial();
-        state.seat.record_keyboard_trigger(serial, focus);
+        let serial = state.seats.seat0.next_serial();
+        state.seats.seat0.record_keyboard_trigger(serial, focus);
 
         {
             let toplevel = state.objects.grab_object::<XdgToplevel>(toplevel_object_id);
@@ -7872,7 +7988,7 @@ mod xdg_seat_tests {
         client_dispatcher.drain_post_actions(&mut client, &mut state);
 
         assert!(matches!(
-            state.seat.pointer_interactive_grab,
+            state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::Resize { edges, .. })
                 if edges == xdg_toplevel::ResizeEdge::BottomRight as u32
         ));
@@ -7913,8 +8029,11 @@ mod xdg_seat_tests {
 
         let focus =
             focus_for_surface(client.client_id(), WlSurfaceId::from(101), wl_surface_object_id);
-        let serial = state.seat.next_serial();
-        state.seat.record_pointer_button(1, serial, Some(focus));
+        let serial = state.seats.seat0.next_serial();
+        state
+            .seats
+            .seat0
+            .record_pointer_button(1, serial, Some(focus));
 
         {
             let toplevel = state.objects.grab_object::<XdgToplevel>(toplevel_object_id);
@@ -7928,7 +8047,7 @@ mod xdg_seat_tests {
         client_dispatcher.drain_post_actions(&mut client, &mut state);
 
         assert!(matches!(
-            state.seat.pointer_interactive_grab,
+            state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::Move { .. })
         ));
     }
@@ -7973,9 +8092,12 @@ mod xdg_seat_tests {
 
         let focus =
             focus_for_surface(client.client_id(), WlSurfaceId::from(130), wl_surface_object_id);
-        let serial = state.seat.next_serial();
-        state.seat.record_pointer_button(1, serial, Some(focus));
-        state.seat.pointer_pos = (40.0, 90.0);
+        let serial = state.seats.seat0.next_serial();
+        state
+            .seats
+            .seat0
+            .record_pointer_button(1, serial, Some(focus));
+        state.seats.seat0.pointer_pos = (40.0, 90.0);
 
         {
             let toplevel = state.objects.grab_object::<XdgToplevel>(toplevel_object_id);
@@ -8233,7 +8355,7 @@ mod xdg_seat_tests {
         let (_client, mut dispatcher) = test_client_and_dispatcher(7);
         let target_client_id = ClientId::from_raw(42);
 
-        state.seat.set_active_drag(DragState {
+        state.seats.seat0.set_active_drag(DragState {
             source: DragSource::None { initiator_client_id: target_client_id },
             origin_surface: crate::clients::Resolved::new(
                 target_client_id,
@@ -8254,7 +8376,7 @@ mod xdg_seat_tests {
 
         complete_drag_drop(&mut state, &mut dispatcher);
 
-        assert!(state.seat.active_drag().is_none());
+        assert!(state.seats.seat0.active_drag().is_none());
         assert!(dispatcher
             .test_has_queued_action_for::<ClientAction, ClientId>(target_client_id, |action| {
                 matches!(action, ClientAction::DataDeviceDragDrop)
@@ -8269,7 +8391,7 @@ mod xdg_seat_tests {
         let target_client_id = ClientId::from_raw(51);
         let source_id = crate::protocol_generated::WlDataSourceId::from(12);
 
-        state.seat.set_active_drag(DragState {
+        state.seats.seat0.set_active_drag(DragState {
             source: DragSource::DataSource {
                 source: crate::clients::Resolved::new(
                     source_client_id,
@@ -8296,7 +8418,7 @@ mod xdg_seat_tests {
 
         complete_drag_drop(&mut state, &mut dispatcher);
 
-        assert!(state.seat.active_drag().is_none());
+        assert!(state.seats.seat0.active_drag().is_none());
         assert!(dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
             source_client_id,
             |action| {
@@ -8317,7 +8439,7 @@ mod xdg_seat_tests {
         let (_client, mut dispatcher) = test_client_and_dispatcher(7);
         let source_client_id = ClientId::from_raw(60);
 
-        state.seat.set_active_drag(DragState {
+        state.seats.seat0.set_active_drag(DragState {
             source: DragSource::None { initiator_client_id: source_client_id },
             origin_surface: crate::clients::Resolved::new(
                 source_client_id,
@@ -8336,7 +8458,7 @@ mod xdg_seat_tests {
 
         cancel_active_drag(&mut state, &mut dispatcher, None);
 
-        assert!(state.seat.active_drag().is_none());
+        assert!(state.seats.seat0.active_drag().is_none());
         assert!(dispatcher
             .test_has_queued_action_for::<ClientAction, ClientId>(source_client_id, |action| {
                 matches!(action, ClientAction::RefreshSurfaceOutputs)
@@ -8361,7 +8483,7 @@ mod xdg_seat_tests {
     }
 
     fn drag_with_icon(state: &mut State, client_id: ClientId, icon: Resolved<WlSurfaceId>) {
-        state.seat.set_active_drag(DragState {
+        state.seats.seat0.set_active_drag(DragState {
             source: DragSource::None { initiator_client_id: client_id },
             origin_surface: Resolved::new(
                 client_id,
@@ -8392,7 +8514,7 @@ mod xdg_seat_tests {
         let source_client_id = ClientId::from_raw(60);
         state.insert_output(test_output_drm1(0, 0, 200, 120));
         let icon = mapped_pointer_surface(&mut state, source_client_id, 31, 20, 20);
-        state.seat.pointer_pos = (50.0, 50.0);
+        state.seats.seat0.pointer_pos = (50.0, 50.0);
         drag_with_icon(&mut state, source_client_id, icon);
 
         refresh_visible_dnd_icon_surface_outputs(&mut state, &mut dispatcher);
@@ -8410,14 +8532,14 @@ mod xdg_seat_tests {
         let source_client_id = ClientId::from_raw(60);
         state.insert_output(test_output_drm1(0, 0, 200, 120));
         let icon = mapped_pointer_surface(&mut state, source_client_id, 31, 20, 20);
-        state.seat.pointer_pos = (50.0, 50.0);
+        state.seats.seat0.pointer_pos = (50.0, 50.0);
         drag_with_icon(&mut state, source_client_id, icon);
 
         let mut dispatcher = Dispatcher::default();
         refresh_visible_dnd_icon_surface_outputs(&mut state, &mut dispatcher);
         assert!(tree_refresh_queued(&dispatcher, source_client_id, icon));
 
-        state.seat.pointer_pos = (60.0, 60.0);
+        state.seats.seat0.pointer_pos = (60.0, 60.0);
         let mut dispatcher = Dispatcher::default();
         refresh_visible_dnd_icon_surface_outputs(&mut state, &mut dispatcher);
         assert!(!tree_refresh_queued(&dispatcher, source_client_id, icon));
@@ -8433,7 +8555,7 @@ mod xdg_seat_tests {
         drag_with_icon(&mut state, source_client_id, icon);
 
         for (x, expect_refresh) in [(50.0, true), (190.0, true), (300.0, true), (310.0, false)] {
-            state.seat.pointer_pos = (x, 50.0);
+            state.seats.seat0.pointer_pos = (x, 50.0);
             let mut dispatcher = Dispatcher::default();
             refresh_visible_dnd_icon_surface_outputs(&mut state, &mut dispatcher);
             assert_eq!(
@@ -8451,14 +8573,14 @@ mod xdg_seat_tests {
         let source_client_id = ClientId::from_raw(60);
         state.insert_output(test_output_drm1(0, 0, 200, 120));
         let icon = mapped_pointer_surface(&mut state, source_client_id, 31, 20, 20);
-        state.seat.pointer_pos = (50.0, 50.0);
+        state.seats.seat0.pointer_pos = (50.0, 50.0);
         drag_with_icon(&mut state, source_client_id, icon);
         refresh_visible_dnd_icon_surface_outputs(&mut state, &mut dispatcher);
         assert!(tree_refresh_queued(&dispatcher, source_client_id, icon));
 
         cancel_active_drag(&mut state, &mut dispatcher, None);
         drag_with_icon(&mut state, source_client_id, icon);
-        state.seat.clear_dnd_icon_outputs_hint();
+        state.seats.seat0.clear_dnd_icon_outputs_hint();
 
         let mut dispatcher = Dispatcher::default();
         refresh_visible_dnd_icon_surface_outputs(&mut state, &mut dispatcher);
@@ -8471,14 +8593,14 @@ mod xdg_seat_tests {
         let client_id = ClientId::from_raw(60);
         state.insert_output(test_output_drm1(0, 0, 200, 120));
         let cursor = mapped_pointer_surface(&mut state, client_id, 31, 20, 20);
-        state.seat.set_cursor_surface(cursor, 0, 0);
-        state.seat.pointer_pos = (50.0, 50.0);
+        state.seats.seat0.set_cursor_surface(cursor, 0, 0);
+        state.seats.seat0.pointer_pos = (50.0, 50.0);
 
         let mut dispatcher = Dispatcher::default();
         refresh_visible_cursor_surface_outputs(&mut state, &mut dispatcher);
         assert!(tree_refresh_queued(&dispatcher, client_id, cursor));
 
-        state.seat.pointer_pos = (60.0, 60.0);
+        state.seats.seat0.pointer_pos = (60.0, 60.0);
         let mut dispatcher = Dispatcher::default();
         refresh_visible_cursor_surface_outputs(&mut state, &mut dispatcher);
         assert!(!tree_refresh_queued(&dispatcher, client_id, cursor));
@@ -8625,7 +8747,7 @@ mod xdg_seat_tests {
             |action| matches!(action, ClientAction::SeatEvent { .. })
         ));
 
-        state.seat.pointer_focus = Some(super::PointerFocus {
+        state.seats.seat0.pointer_focus = Some(super::PointerFocus {
             target: fake_focus(client_id, WlSurfaceId::from(50)),
             rect: super::SurfaceRect { x: 0, y: 0, width: 10, height: 10 },
         });
@@ -8661,7 +8783,10 @@ mod xdg_seat_tests {
             state,
             ZwpRelativePointerV1::new(ZwpRelativePointerV1Id::from(relative_id), pointer),
         );
-        state.seat.register_relative_pointer(pointer, relative);
+        state
+            .seats
+            .seat0
+            .register_relative_pointer(pointer, relative);
         relative
     }
 
@@ -8673,8 +8798,8 @@ mod xdg_seat_tests {
         let (mut other, _) = test_client_and_dispatcher(8);
         register_relative_pointer(&mut state, &mut focused, 5, 7);
         register_relative_pointer(&mut state, &mut other, 6, 8);
-        state.seat.pointer_pos = (99.0, 10.0);
-        state.seat.pointer_focus = Some(super::PointerFocus {
+        state.seats.seat0.pointer_pos = (99.0, 10.0);
+        state.seats.seat0.pointer_focus = Some(super::PointerFocus {
             target: fake_focus(ClientId::from_raw(7), WlSurfaceId::from(50)),
             rect: super::SurfaceRect { x: 0, y: 0, width: 20, height: 20 },
         });
@@ -8690,8 +8815,8 @@ mod xdg_seat_tests {
             (1u64 << 32) | 5,
         );
 
-        assert_eq!(state.seat.pointer_pos.0, 99.0);
-        assert_eq!(state.seat.pointer_pos.1, 8.0);
+        assert_eq!(state.seats.seat0.pointer_pos.0, 99.0);
+        assert_eq!(state.seats.seat0.pointer_pos.1, 8.0);
         assert!(dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
             ClientId::from_raw(7),
             |action| matches!(
@@ -8722,7 +8847,7 @@ mod xdg_seat_tests {
         let mut state = state_for_tests();
         let (mut client, mut dispatcher) = test_client_and_dispatcher(7);
         register_relative_pointer(&mut state, &mut client, 5, 7);
-        state.seat.pointer_focus = Some(super::PointerFocus {
+        state.seats.seat0.pointer_focus = Some(super::PointerFocus {
             target: fake_focus(ClientId::from_raw(7), WlSurfaceId::from(50)),
             rect: super::SurfaceRect { x: 0, y: 0, width: 20, height: 20 },
         });
@@ -8743,7 +8868,7 @@ mod xdg_seat_tests {
         let mut state = state_for_tests();
         let (mut client, mut dispatcher) = test_client_and_dispatcher(7);
         let relative = register_relative_pointer(&mut state, &mut client, 5, 7);
-        state.seat.pointer_focus = Some(super::PointerFocus {
+        state.seats.seat0.pointer_focus = Some(super::PointerFocus {
             target: fake_focus(ClientId::from_raw(7), WlSurfaceId::from(50)),
             rect: super::SurfaceRect { x: 0, y: 0, width: 20, height: 20 },
         });
@@ -8777,14 +8902,15 @@ mod xdg_seat_tests {
         ));
 
         register_relative_pointer(&mut state, &mut client, 6, 8);
-        state.seat.remove_client(ClientId::from_raw(7));
-        state.seat.pointer_focus = Some(super::PointerFocus {
+        state.seats.seat0.remove_client(ClientId::from_raw(7));
+        state.seats.seat0.pointer_focus = Some(super::PointerFocus {
             target: fake_focus(ClientId::from_raw(7), WlSurfaceId::from(50)),
             rect: super::SurfaceRect { x: 0, y: 0, width: 20, height: 20 },
         });
         handle_pointer_motion(&mut state, &mut dispatcher, 4.0, 1.0, 4.0, 1.0, 21, 21);
         assert!(state
-            .seat
+            .seats
+            .seat0
             .relative_pointers_for_client(ClientId::from_raw(7))
             .is_empty());
         assert!(!dispatcher.test_has_queued_action(|action: &ClientAction| matches!(
@@ -8802,11 +8928,11 @@ mod xdg_seat_tests {
         let client_id = ClientId::from_raw(7);
         let surface = fake_focus(client_id, WlSurfaceId::from(50));
         state.keyboard.update_key(30, true);
-        state.seat.pressed_buttons.insert(0x110, 1);
-        state.seat.pointer_button_count = 1;
-        state.seat.keyboard_focus = Some(surface);
-        state.seat.remember_keyboard_focus(surface);
-        state.seat.pointer_focus = Some(super::PointerFocus {
+        state.seats.seat0.pressed_buttons.insert(0x110, 1);
+        state.seats.seat0.pointer_button_count = 1;
+        state.seats.seat0.keyboard_focus = Some(surface);
+        state.seats.seat0.remember_keyboard_focus(surface);
+        state.seats.seat0.pointer_focus = Some(super::PointerFocus {
             target: surface,
             rect: super::SurfaceRect { x: 0, y: 0, width: 10, height: 10 },
         });
@@ -8814,11 +8940,15 @@ mod xdg_seat_tests {
         super::quiesce_for_session_pause(&mut state, &mut dispatcher);
 
         assert!(state.keyboard.pressed_keys().0.is_empty());
-        assert!(state.seat.pressed_buttons.is_empty());
-        assert_eq!(state.seat.pointer_button_count, 0);
-        assert!(state.seat.keyboard_focus.is_none());
-        assert!(state.seat.pointer_focus.is_none());
-        assert!(state.seat.keyboard_focus_history().contains(&surface));
+        assert!(state.seats.seat0.pressed_buttons.is_empty());
+        assert_eq!(state.seats.seat0.pointer_button_count, 0);
+        assert!(state.seats.seat0.keyboard_focus.is_none());
+        assert!(state.seats.seat0.pointer_focus.is_none());
+        assert!(state
+            .seats
+            .seat0
+            .keyboard_focus_history()
+            .contains(&surface));
         assert!(dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
             client_id,
             |action| matches!(
@@ -8879,8 +9009,8 @@ mod input_time_tests {
             .unwrap()
             .test_map(ObjectId::from(40usize), 0, 0, 100, 80);
         state.register_root_surface(surface);
-        state.seat.pointer_pos = (10.0, 12.0);
-        state.seat.pointer_focus = Some(SurfaceFocusPick {
+        state.seats.seat0.pointer_pos = (10.0, 12.0);
+        state.seats.seat0.pointer_focus = Some(SurfaceFocusPick {
             target: SurfaceFocus::new(surface),
             rect: SurfaceRect { x: 0, y: 0, width: 100, height: 80 },
         });
@@ -8934,7 +9064,8 @@ mod input_time_tests {
     fn a_key_event_carries_the_full_time() {
         let mut state = state_for_tests();
         let mut dispatcher = Dispatcher::default();
-        state.seat.keyboard_focus = Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(10)));
+        state.seats.seat0.keyboard_focus =
+            Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(10)));
 
         handle_keyboard_key_at(&mut state, &mut dispatcher, 30, 1, PRECISE);
         handle_keyboard_key(&mut state, &mut dispatcher, 31, 1, 77);

@@ -127,7 +127,7 @@ pub(crate) fn send_keyboard_timestamps(
     time: InputTime,
     dispatcher: &mut ClientDispatcher,
 ) {
-    for &stamps in state.seat.input_timestamps.for_keyboard(keyboard) {
+    for &stamps in state.seats.seat0.input_timestamps.for_keyboard(keyboard) {
         if let Some(stamps) = stamps.try_ref(state) {
             stamps.send_timestamp(time, dispatcher);
         }
@@ -142,7 +142,7 @@ pub(crate) fn send_pointer_timestamps(
     time: InputTime,
     dispatcher: &mut ClientDispatcher,
 ) {
-    for &stamps in state.seat.input_timestamps.for_pointer(pointer) {
+    for &stamps in state.seats.seat0.input_timestamps.for_pointer(pointer) {
         if let Some(stamps) = stamps.try_ref(state) {
             stamps.send_timestamp(time, dispatcher);
         }

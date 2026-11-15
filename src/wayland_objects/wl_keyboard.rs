@@ -39,7 +39,7 @@ impl Object for WlKeyboard {
         match client.parse::<Self>(req, dispatcher)? {
             Release => {
                 if let Some(keyboard) = client.resolve(self.id, state) {
-                    state.seat.unregister_keyboard(keyboard);
+                    state.seats.seat0.unregister_keyboard(keyboard);
                 }
                 client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
             }

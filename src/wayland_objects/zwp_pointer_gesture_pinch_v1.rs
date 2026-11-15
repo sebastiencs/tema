@@ -22,7 +22,8 @@ impl ZwpPointerGesturePinchV1 {
 
     fn unregister(&self, state: &mut State) {
         state
-            .seat
+            .seats
+            .seat0
             .unregister_pointer_gesture(self.pointer, self.id.into());
     }
 

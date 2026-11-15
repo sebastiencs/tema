@@ -192,7 +192,7 @@ impl ZwpTextInputV3 {
         let Some(text_input) = client.resolve(self.id, state) else {
             return;
         };
-        if state.seat.ime.unregister_text_input(text_input) {
+        if state.seats.seat0.ime.unregister_text_input(text_input) {
             let skip = disconnecting.then_some(client.client_id());
             ime::deactivate_input_method(state, dispatcher, skip);
             // No active text input any more: hide the popups and damage where
@@ -336,11 +336,16 @@ impl ZwpTextInputV3 {
         let Some(text_input) = client.resolve(self.id, state) else {
             return;
         };
-        let was_active = state.seat.ime.active_text_input() == Some(text_input);
-        let focused = state.seat.keyboard_focus().map(|focus| focus.surface);
+        let was_active = state.seats.seat0.ime.active_text_input() == Some(text_input);
+        let focused = state
+            .seats
+            .seat0
+            .keyboard_focus()
+            .map(|focus| focus.surface);
         let relay = self.relay_state();
         state
-            .seat
+            .seats
+            .seat0
             .ime
             .note_commit(text_input, kind, self.entered, focused);
         ime::relay_text_input_commit(
@@ -552,7 +557,7 @@ mod tests {
         commit(&mut fixture, 7);
 
         let text_input = text_input(&fixture, 7);
-        assert_eq!(fixture.state.seat.ime.active_text_input(), Some(text_input));
+        assert_eq!(fixture.state.seats.seat0.ime.active_text_input(), Some(text_input));
         assert_eq!(text_input.rref(&fixture.state).commit_count(), 2);
         // `enable` reset the pending state, so the old surrounding text is gone.
         assert!(text_input.rref(&fixture.state).surrounding().is_none());
@@ -574,7 +579,7 @@ mod tests {
         assert_eq!(object.commit_count(), 1);
         assert!(object.is_enabled());
         assert_eq!(object.surrounding().map(|text| text.0.as_str()), Some("after"));
-        assert_eq!(fixture.state.seat.ime.active_text_input(), Some(text_input));
+        assert_eq!(fixture.state.seats.seat0.ime.active_text_input(), Some(text_input));
 
         commit(&mut fixture, 7);
         assert_eq!(text_input.rref(&fixture.state).commit_count(), 2);
@@ -591,20 +596,29 @@ mod tests {
         commit(&mut fixture, 7);
         enable(&mut fixture, 8);
         commit(&mut fixture, 8);
-        assert_eq!(fixture.state.seat.ime.active_text_input(), Some(text_input(&fixture, 7)));
+        assert_eq!(
+            fixture.state.seats.seat0.ime.active_text_input(),
+            Some(text_input(&fixture, 7))
+        );
 
         disable(&mut fixture, 8);
         commit(&mut fixture, 8);
-        assert_eq!(fixture.state.seat.ime.active_text_input(), Some(text_input(&fixture, 7)));
+        assert_eq!(
+            fixture.state.seats.seat0.ime.active_text_input(),
+            Some(text_input(&fixture, 7))
+        );
 
         disable(&mut fixture, 7);
         commit(&mut fixture, 7);
-        assert!(fixture.state.seat.ime.active_text_input().is_none());
+        assert!(fixture.state.seats.seat0.ime.active_text_input().is_none());
         assert!(!text_input(&fixture, 7).rref(&fixture.state).is_enabled());
 
         enable(&mut fixture, 8);
         commit(&mut fixture, 8);
-        assert_eq!(fixture.state.seat.ime.active_text_input(), Some(text_input(&fixture, 8)));
+        assert_eq!(
+            fixture.state.seats.seat0.ime.active_text_input(),
+            Some(text_input(&fixture, 8))
+        );
     }
 
     #[test]
@@ -621,7 +635,7 @@ mod tests {
         commit(&mut fixture, 7);
 
         let text_input = text_input(&fixture, 7);
-        assert_eq!(fixture.state.seat.ime.active_text_input(), Some(text_input));
+        assert_eq!(fixture.state.seats.seat0.ime.active_text_input(), Some(text_input));
         assert!(text_input.rref(&fixture.state).is_enabled());
         assert_eq!(
             text_input
@@ -665,7 +679,7 @@ mod tests {
         let second = opcodes(&fixture, 7);
         assert_eq!(&second[first.len()..], &[1, 5, 0, 5]);
         assert_eq!(text_input(&fixture, 7).rref(&fixture.state).entered(), Some(other));
-        assert!(fixture.state.seat.ime.active_text_input().is_none());
+        assert!(fixture.state.seats.seat0.ime.active_text_input().is_none());
     }
 
     #[test]
@@ -712,7 +726,7 @@ mod tests {
         let left = opcodes(&fixture, 20);
         assert_eq!(&left[left.len() - 2..], &[1, 5]);
         assert_eq!(opcodes(&fixture, 30), vec![0, 5]);
-        assert!(fixture.state.seat.ime.active_text_input().is_none());
+        assert!(fixture.state.seats.seat0.ime.active_text_input().is_none());
         assert!(!text_input(&fixture, 20).rref(&fixture.state).is_enabled());
         assert_eq!(
             other_client
@@ -747,7 +761,7 @@ mod tests {
         commit(&mut fixture, 7);
         let object = text_input(&fixture, 7).object_id();
         dispatch(&mut fixture, object, 7, 0, &[]).unwrap();
-        assert!(fixture.state.seat.ime.active_text_input().is_none());
+        assert!(fixture.state.seats.seat0.ime.active_text_input().is_none());
         assert!(fixture
             .client
             .resolve(ZwpTextInputV3Id::from(7), &fixture.state)
@@ -766,14 +780,14 @@ mod tests {
         assert_eq!(text_input.rref(&fixture.state).commit_count(), 1);
         assert!(!text_input.rref(&fixture.state).is_enabled());
         assert!(text_input.rref(&fixture.state).surrounding().is_none());
-        assert!(fixture.state.seat.ime.active_text_input().is_none());
+        assert!(fixture.state.seats.seat0.ime.active_text_input().is_none());
 
         let surface = fixture.surface;
         focus_surface(&mut fixture, surface);
         assert!(crate::capture::test_sent_arg(&fixture.dispatcher, 7, 5, 1));
         enable(&mut fixture, 7);
         commit(&mut fixture, 7);
-        assert_eq!(fixture.state.seat.ime.active_text_input(), Some(text_input));
+        assert_eq!(fixture.state.seats.seat0.ime.active_text_input(), Some(text_input));
     }
 
     #[test]
@@ -796,7 +810,7 @@ mod tests {
 
         enable(&mut fixture, 7);
         commit(&mut fixture, 7);
-        assert_eq!(fixture.state.seat.ime.active_text_input(), Some(text_input));
+        assert_eq!(fixture.state.seats.seat0.ime.active_text_input(), Some(text_input));
     }
 
     #[test]

@@ -160,10 +160,16 @@ pub(crate) struct ActivePointerGesture {
 
 /// Surface a client gesture starting now would go to.
 fn gesture_target(state: &State) -> Option<Resolved<WlSurfaceId>> {
-    if state.seat.active_drag().is_some() || state.seat.pointer_interactive_grab.is_some() {
+    if state.seats.seat0.active_drag().is_some()
+        || state.seats.seat0.pointer_interactive_grab.is_some()
+    {
         return None;
     }
-    state.seat.pointer_focus.map(|focus| focus.target.surface)
+    state
+        .seats
+        .seat0
+        .pointer_focus
+        .map(|focus| focus.target.surface)
 }
 
 pub(crate) fn handle_pointer_gesture_begin(
@@ -179,7 +185,7 @@ pub(crate) fn handle_pointer_gesture_begin(
         && !state.session_lock.input_gated()
         && state.config.swipe_fingers_bound(fingers)
     {
-        state.seat.active_pointer_gesture = Some(ActivePointerGesture {
+        state.seats.seat0.active_pointer_gesture = Some(ActivePointerGesture {
             kind,
             target: None,
             owned: Some(OwnedSwipe { fingers, dx: 0.0, dy: 0.0, mode: OwnedSwipeMode::Undecided }),
@@ -187,11 +193,12 @@ pub(crate) fn handle_pointer_gesture_begin(
         return;
     }
     let target = gesture_target(state);
-    state.seat.active_pointer_gesture = Some(ActivePointerGesture { kind, target, owned: None });
+    state.seats.seat0.active_pointer_gesture =
+        Some(ActivePointerGesture { kind, target, owned: None });
     let Some(surface) = target else {
         return;
     };
-    let serial = state.seat.next_serial();
+    let serial = state.seats.seat0.next_serial();
     dispatch_client_event(
         dispatcher,
         surface.client_id(),
@@ -207,7 +214,7 @@ fn live_target(
     kind: PointerGestureKind,
     time: u32,
 ) -> Option<ClientId> {
-    let active = state.seat.active_pointer_gesture?;
+    let active = state.seats.seat0.active_pointer_gesture?;
     if active.kind != kind {
         return None;
     }
@@ -227,7 +234,8 @@ pub(crate) fn handle_pointer_gesture_swipe_update(
     dy: f64,
 ) {
     if state
-        .seat
+        .seats
+        .seat0
         .active_pointer_gesture
         .is_some_and(|active| active.kind == PointerGestureKind::Swipe && active.owned.is_some())
     {
@@ -276,14 +284,14 @@ pub(crate) fn handle_pointer_gesture_end(
     time: u32,
     cancelled: bool,
 ) {
-    let Some(active) = state.seat.active_pointer_gesture else {
+    let Some(active) = state.seats.seat0.active_pointer_gesture else {
         return;
     };
     if active.kind != kind {
         return;
     }
     if let Some(owned) = active.owned {
-        state.seat.active_pointer_gesture = None;
+        state.seats.seat0.active_pointer_gesture = None;
         match owned.mode {
             OwnedSwipeMode::Workspace(swipe) => {
                 release_workspace_swipe(state, dispatcher, swipe, time, cancelled)
@@ -296,11 +304,11 @@ pub(crate) fn handle_pointer_gesture_end(
         return;
     }
     let client_id = live_target(state, dispatcher, kind, time);
-    state.seat.active_pointer_gesture = None;
+    state.seats.seat0.active_pointer_gesture = None;
     let Some(client_id) = client_id else {
         return;
     };
-    let serial = state.seat.next_serial();
+    let serial = state.seats.seat0.next_serial();
     dispatch_client_event(
         dispatcher,
         client_id,
@@ -311,14 +319,14 @@ pub(crate) fn handle_pointer_gesture_end(
 /// End the gesture in progress as cancelled for the client that got its
 /// `begin`. libinput's remaining updates and end are dropped.
 pub(crate) fn cancel_pointer_gesture(state: &mut State, dispatcher: &mut Dispatcher, time: u32) {
-    let Some(active) = state.seat.active_pointer_gesture.as_mut() else {
+    let Some(active) = state.seats.seat0.active_pointer_gesture.as_mut() else {
         return;
     };
     let Some(surface) = active.target.take() else {
         return;
     };
     let kind = active.kind;
-    let serial = state.seat.next_serial();
+    let serial = state.seats.seat0.next_serial();
     dispatch_client_event(
         dispatcher,
         surface.client_id(),
@@ -359,7 +367,13 @@ fn run_swipe_binding(state: &mut State, dispatcher: &mut Dispatcher, owned: Owne
 }
 
 fn owned_swipe(state: &mut State) -> Option<&mut OwnedSwipe> {
-    state.seat.active_pointer_gesture.as_mut()?.owned.as_mut()
+    state
+        .seats
+        .seat0
+        .active_pointer_gesture
+        .as_mut()?
+        .owned
+        .as_mut()
 }
 
 fn owned_swipe_update(state: &mut State, dispatcher: &mut Dispatcher, time: u32, dx: f64, dy: f64) {
@@ -527,7 +541,8 @@ pub(crate) fn cancel_pointer_gesture_unless_client(
     new_client: Option<ClientId>,
 ) {
     let keeps = state
-        .seat
+        .seats
+        .seat0
         .active_pointer_gesture
         .and_then(|active| active.target)
         .is_some_and(|surface| Some(surface.client_id()) == new_client);
@@ -556,7 +571,7 @@ mod tests {
     use super::*;
 
     fn focus(state: &mut State, client: u64, surface: u32) {
-        state.seat.pointer_focus = Some(PointerFocus {
+        state.seats.seat0.pointer_focus = Some(PointerFocus {
             target: fake_focus(ClientId::from_raw(client), WlSurfaceId::from(surface)),
             rect: SurfaceRect { x: 0, y: 0, width: 10, height: 10 },
         });
@@ -627,7 +642,7 @@ mod tests {
         };
         assert_eq!((kind, time, begun, fingers), (PointerGestureKind::Swipe, 10, surface, 3));
         assert_eq!(
-            state.seat.active_pointer_gesture,
+            state.seats.seat0.active_pointer_gesture,
             Some(ActivePointerGesture {
                 kind: PointerGestureKind::Swipe,
                 target: Some(surface),
@@ -667,7 +682,7 @@ mod tests {
             panic!("expected pinch end, got {:?}", events[2]);
         };
         assert_ne!(begin_serial, end_serial);
-        assert!(state.seat.active_pointer_gesture.is_none());
+        assert!(state.seats.seat0.active_pointer_gesture.is_none());
     }
 
     #[test]
@@ -701,7 +716,7 @@ mod tests {
         end(&mut state, &mut dispatcher, PointerGestureKind::Swipe, false);
 
         assert!(gesture_events(&mut dispatcher, 7).is_empty());
-        assert!(state.seat.active_pointer_gesture.is_none());
+        assert!(state.seats.seat0.active_pointer_gesture.is_none());
     }
 
     #[test]
@@ -710,7 +725,7 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         focus(&mut state, 7, 50);
         let source_client_id = ClientId::from_raw(7);
-        state.seat.set_active_drag(DragState {
+        state.seats.seat0.set_active_drag(DragState {
             source: DragSource::None { initiator_client_id: source_client_id },
             origin_surface: Resolved::new(
                 source_client_id,
@@ -728,7 +743,8 @@ mod tests {
         assert!(gesture_events(&mut dispatcher, 7).is_empty());
         assert_eq!(
             state
-                .seat
+                .seats
+                .seat0
                 .active_pointer_gesture
                 .map(|active| active.target),
             Some(None)
@@ -814,7 +830,11 @@ mod tests {
 
         assert_eq!(gesture_events(&mut dispatcher, 7).len(), 1);
         assert_eq!(
-            state.seat.active_pointer_gesture.map(|active| active.kind),
+            state
+                .seats
+                .seat0
+                .active_pointer_gesture
+                .map(|active| active.kind),
             Some(PointerGestureKind::Swipe)
         );
     }
@@ -851,10 +871,11 @@ mod tests {
         focus(&mut state, 7, 50);
         begin_swipe(&mut state, &mut dispatcher, 10, 3);
 
-        let _ = state.seat.remove_client(ClientId::from_raw(7));
+        let _ = state.seats.seat0.remove_client(ClientId::from_raw(7));
         assert_eq!(
             state
-                .seat
+                .seats
+                .seat0
                 .active_pointer_gesture
                 .map(|active| active.target),
             Some(None)
@@ -899,7 +920,7 @@ mod tests {
             &mut state,
             WlSurface::new(WlSurfaceId::from(50), ClientId::from_raw(7), 6),
         );
-        state.seat.pointer_focus = Some(PointerFocus {
+        state.seats.seat0.pointer_focus = Some(PointerFocus {
             target: crate::input::SurfaceFocus::new(surface),
             rect: SurfaceRect { x: 0, y: 0, width: 10, height: 10 },
         });
@@ -919,7 +940,7 @@ mod tests {
             events.last(),
             Some(SeatClientEvent::PointerGestureEnd { cancelled: true, .. })
         ));
-        assert!(state.seat.pointer_focus.is_none());
+        assert!(state.seats.seat0.pointer_focus.is_none());
     }
 
     fn bind_swipe(state: &mut State, fingers: u32, direction: SwipeDirection) {
@@ -951,7 +972,7 @@ mod tests {
 
         assert!(gesture_events(&mut dispatcher, 7).is_empty());
         assert!(spawned(&dispatcher));
-        assert!(state.seat.active_pointer_gesture.is_none());
+        assert!(state.seats.seat0.active_pointer_gesture.is_none());
     }
 
     #[test]
@@ -1092,7 +1113,8 @@ mod tests {
 
     fn owned_mode(state: &State) -> OwnedSwipeMode {
         state
-            .seat
+            .seats
+            .seat0
             .active_pointer_gesture
             .and_then(|active| active.owned)
             .unwrap()

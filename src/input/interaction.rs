@@ -29,7 +29,7 @@ pub(crate) fn begin_pointer_binding(
     dispatcher: &mut Dispatcher,
     action: config::MouseBindingAction,
 ) -> bool {
-    let Some(hit) = window_hit_at(state, state.seat.pointer_position()) else {
+    let Some(hit) = window_hit_at(state, state.seats.seat0.pointer_position()) else {
         return false;
     };
     let Some(intent) = interaction_intent_for_pointer_binding(action, &hit) else {
@@ -101,7 +101,7 @@ fn press_keeps_keyboard_focus(state: &State, root: SurfaceFocus) -> bool {
 }
 
 fn keyboard_focus_root_has_xwayland_role(state: &State) -> bool {
-    let Some(focus) = state.seat.keyboard_focus else {
+    let Some(focus) = state.seats.seat0.keyboard_focus else {
         return false;
     };
     let root = state
@@ -115,7 +115,7 @@ pub(crate) fn begin_decoration_pointer_action(
     state: &mut State,
     dispatcher: &mut Dispatcher,
 ) -> bool {
-    let pointer_pos = state.seat.pointer_position();
+    let pointer_pos = state.seats.seat0.pointer_position();
     let Some(intent) = window_interaction_intent_at(state, pointer_pos) else {
         return false;
     };
@@ -134,7 +134,7 @@ pub(crate) fn window_hit_at(state: &State, pointer_pos: (f64, f64)) -> Option<Wi
 
 pub(crate) fn decoration_hover_cursor_icon_names(state: &State) -> Option<&'static [&'static str]> {
     // A gap has a zone and no window. Mod+drag still goes through `window_hit_at`.
-    match scene_pick_at(state, state.seat.pointer_position()).zone? {
+    match scene_pick_at(state, state.seats.seat0.pointer_position()).zone? {
         CompositorZone::WindowResize { edges, .. } => Some(resize_cursor_icon_names(edges)),
         CompositorZone::SplitResize { cursor_edges, .. } => {
             Some(resize_cursor_icon_names(cursor_edges))
@@ -158,7 +158,8 @@ pub(crate) fn request_toplevel_move(
         return false;
     }
     if !state
-        .seat
+        .seats
+        .seat0
         .validate_implicit_grab_serial(client_id, surface, serial)
     {
         return false;
@@ -211,7 +212,8 @@ pub(crate) fn request_toplevel_resize(
         return false;
     }
     if !state
-        .seat
+        .seats
+        .seat0
         .validate_implicit_grab_serial(client_id, surface, serial)
     {
         return false;

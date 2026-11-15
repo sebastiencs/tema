@@ -78,7 +78,7 @@ pub(crate) fn detach_destroyed_surface(
 pub(crate) fn focused_inhibitor(
     state: &State,
 ) -> Option<Resolved<ZwpKeyboardShortcutsInhibitorV1Id>> {
-    let focus = state.seat.keyboard_focus?;
+    let focus = state.seats.seat0.keyboard_focus?;
     state.window_for_root(focus.surface)?;
     focus.surface.try_ref(state)?.shortcuts_inhibitor()
 }
@@ -102,7 +102,7 @@ pub(crate) fn toggle_focused(state: &mut State, dispatcher: &mut crate::runner::
     let active = !inhibitor.user_enabled();
     inhibitor.set_user_enabled(active);
     // `focused_inhibitor` returned Some, so the focus surface exists.
-    if let Some(focus) = state.seat.keyboard_focus {
+    if let Some(focus) = state.seats.seat0.keyboard_focus {
         if let Some(surface) = focus.surface.try_ref_mut(state) {
             surface.set_shortcuts_inhibit_denied(!active);
         }

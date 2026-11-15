@@ -122,7 +122,7 @@ pub(crate) fn apply_pointer_interactive_grab(
     state: &mut State,
     dispatcher: &mut Dispatcher,
 ) -> bool {
-    let Some(grab) = state.seat.pointer_interactive_grab else {
+    let Some(grab) = state.seats.seat0.pointer_interactive_grab else {
         return false;
     };
     match grab {
@@ -164,15 +164,17 @@ pub(crate) fn apply_pointer_interactive_grab(
             );
         }
         ActiveGrabState::MoveTiled(mut session) => {
-            let mut origin = state.seat.tiled_drag_origin.take();
+            let mut origin = state.seats.seat0.tiled_drag_origin.take();
             match tiled_drag_motion(state, dispatcher, &mut session, &mut origin) {
                 Ok(()) => {
-                    state.seat.tiled_drag_origin = origin;
-                    state.seat.pointer_interactive_grab = Some(ActiveGrabState::MoveTiled(session));
+                    state.seats.seat0.tiled_drag_origin = origin;
+                    state.seats.seat0.pointer_interactive_grab =
+                        Some(ActiveGrabState::MoveTiled(session));
                 }
                 Err(()) => {
-                    state.seat.tiled_drag_origin = origin;
-                    state.seat.pointer_interactive_grab = Some(ActiveGrabState::MoveTiled(session));
+                    state.seats.seat0.tiled_drag_origin = origin;
+                    state.seats.seat0.pointer_interactive_grab =
+                        Some(ActiveGrabState::MoveTiled(session));
                     abort_pointer_interactive_grab(state, dispatcher, 0);
                 }
             }
@@ -186,8 +188,8 @@ pub(crate) fn apply_pointer_interactive_grab(
             initial_geometry,
             mut last_size,
         } => {
-            let dx = (state.seat.pointer_pos.0 - initial_pointer_pos.0).round() as i32;
-            let dy = (state.seat.pointer_pos.1 - initial_pointer_pos.1).round() as i32;
+            let dx = (state.seats.seat0.pointer_pos.0 - initial_pointer_pos.0).round() as i32;
+            let dy = (state.seats.seat0.pointer_pos.1 - initial_pointer_pos.1).round() as i32;
             let (mut width, mut height) = initial_geometry.resize_size;
 
             if edges & 4 != 0 {
@@ -217,7 +219,7 @@ pub(crate) fn apply_pointer_interactive_grab(
                 last_size = (width, height);
             }
 
-            state.seat.pointer_interactive_grab = Some(ActiveGrabState::Resize {
+            state.seats.seat0.pointer_interactive_grab = Some(ActiveGrabState::Resize {
                 window,
                 root_surface,
                 size_constraints,
@@ -234,10 +236,10 @@ pub(crate) fn apply_pointer_interactive_grab(
             initial_pointer_pos,
             origin_window,
         } => {
-            let dx = (state.seat.pointer_pos.0 - initial_pointer_pos.0).round() as i32;
-            let dy = (state.seat.pointer_pos.1 - initial_pointer_pos.1).round() as i32;
+            let dx = (state.seats.seat0.pointer_pos.0 - initial_pointer_pos.0).round() as i32;
+            let dy = (state.seats.seat0.pointer_pos.1 - initial_pointer_pos.1).round() as i32;
             let changed = state.apply_split_drags(workspace, &drags, dx, dy);
-            state.seat.pointer_interactive_grab = Some(ActiveGrabState::ResizeSplit {
+            state.seats.seat0.pointer_interactive_grab = Some(ActiveGrabState::ResizeSplit {
                 workspace,
                 drags,
                 cursor_edges,
@@ -278,7 +280,7 @@ fn settle_pointer_interactive_grab(
     time: u32,
     cancel: bool,
 ) -> bool {
-    let Some(grab) = state.seat.pointer_interactive_grab else {
+    let Some(grab) = state.seats.seat0.pointer_interactive_grab else {
         return false;
     };
     if !cancel {
@@ -288,7 +290,7 @@ fn settle_pointer_interactive_grab(
             }
         }
     }
-    let origin = state.seat.tiled_drag_origin.take();
+    let origin = state.seats.seat0.tiled_drag_origin.take();
     let was_tiled_resize = matches!(grab, ActiveGrabState::ResizeSplit { .. });
     if cancel {
         if let ActiveGrabState::Resize { window, .. } = grab {
@@ -296,9 +298,10 @@ fn settle_pointer_interactive_grab(
         }
     }
     if was_tiled_resize && crate::tiling::SNAP_TILED_RESIZE {
-        state.seat.tiled_resize_snap_windows = crate::tiling::active_split_resize_windows(state);
+        state.seats.seat0.tiled_resize_snap_windows =
+            crate::tiling::active_split_resize_windows(state);
     }
-    state.seat.clear_pointer_interactive_grab();
+    state.seats.seat0.clear_pointer_interactive_grab();
     crate::session::note_window_changed(state, dispatcher);
     if let ActiveGrabState::MoveTiled(session) = grab {
         let end = if cancel { TiledDragEnd::Cancel } else { TiledDragEnd::Drop };
@@ -352,7 +355,7 @@ pub(crate) fn tiled_drag_settle(
 }
 
 fn place_dragged_window(state: &mut State, surface: Resolved<WlSurfaceId>) -> bool {
-    let (pointer_x, pointer_y) = state.seat.pointer_pos;
+    let (pointer_x, pointer_y) = state.seats.seat0.pointer_pos;
     let precise_mouse_move = state.config.tiling.drag.precise_mouse_move;
     let split_ratio = state.config.tiling.drag.split_ratio.get();
     let Some(window) = state.window_for_root(surface) else {
@@ -391,14 +394,15 @@ fn restore_tiled_drag_origin(
 
 pub(crate) fn tiled_drag_tracks_surface(state: &State, surface: Resolved<WlSurfaceId>) -> bool {
     let interactive = matches!(
-        state.seat.pointer_interactive_grab,
+        state.seats.seat0.pointer_interactive_grab,
         Some(ActiveGrabState::MoveTiled(session)) if session.root_surface == surface
     );
     if interactive {
         return true;
     }
     state
-        .seat
+        .seats
+        .seat0
         .toplevel_drag
         .as_ref()
         .and_then(|drag| drag.attached.as_ref())
@@ -447,7 +451,7 @@ fn anchored_grab_target(
     if state.is_tiled_root_surface(target.root_surface) {
         return target;
     }
-    let pointer = state.seat.pointer_position();
+    let pointer = state.seats.seat0.pointer_position();
     let Some(frame) = state
         .window_render_mapping_with_logical_fallback(
             target.root_surface,
@@ -558,7 +562,7 @@ pub(crate) fn tiled_drag_session_new(
     grab_geometry: WindowTargetGeometry,
     threshold: i32,
 ) -> TiledDragSession {
-    let pointer = state.seat.pointer_pos;
+    let pointer = state.seats.seat0.pointer_pos;
     TiledDragSession {
         window,
         root_surface,
@@ -594,15 +598,17 @@ fn start_tiled_drag(
         initial_geometry,
         threshold,
     );
-    state.seat.pointer_interactive_grab = Some(ActiveGrabState::MoveTiled(session));
+    state.seats.seat0.pointer_interactive_grab = Some(ActiveGrabState::MoveTiled(session));
     if threshold <= 0 {
         match tiled_drag_pickup(state, dispatcher, &mut session) {
             Ok(origin) => {
-                state.seat.tiled_drag_origin = origin;
-                state.seat.pointer_interactive_grab = Some(ActiveGrabState::MoveTiled(session));
+                state.seats.seat0.tiled_drag_origin = origin;
+                state.seats.seat0.pointer_interactive_grab =
+                    Some(ActiveGrabState::MoveTiled(session));
             }
             Err(()) => {
-                state.seat.pointer_interactive_grab = Some(ActiveGrabState::MoveTiled(session));
+                state.seats.seat0.pointer_interactive_grab =
+                    Some(ActiveGrabState::MoveTiled(session));
                 abort_pointer_interactive_grab(state, dispatcher, 0);
             }
         }
@@ -634,7 +640,7 @@ pub(crate) fn tiled_drag_pickup(
     let Some(geometry) = state.committed_root_geometry(root_surface) else {
         return Err(());
     };
-    let pointer = state.seat.pointer_pos;
+    let pointer = state.seats.seat0.pointer_pos;
     let mut frame = scaled_tiled_preview_frame(geometry.layout_rect_global, pointer);
     let Some(mut built) = root_surface
         .try_ref(state)
@@ -711,7 +717,7 @@ pub(crate) fn tiled_drag_motion(
     if !session.picked_up {
         if !tiled_drag_threshold_reached(
             session.origin_pointer,
-            state.seat.pointer_pos,
+            state.seats.seat0.pointer_pos,
             session.threshold,
         ) {
             return Ok(());
@@ -727,7 +733,7 @@ pub(crate) fn tiled_drag_motion(
     // The pickup animation plays only while the pointer stays put. Motion samples the
     // pointer-centered preview and warps to it, matching Hyprland's warpPositionSize.
     let root_pos = preview_root_for_pointer(
-        state.seat.pointer_pos,
+        state.seats.seat0.pointer_pos,
         session.preview_size,
         session.frame_from_root,
     );
@@ -794,8 +800,8 @@ fn move_grabbed_root(
     initial_pointer_pos: (f64, f64),
     initial_root_pos: (i32, i32),
 ) {
-    let dx = (state.seat.pointer_pos.0 - initial_pointer_pos.0).round() as i32;
-    let dy = (state.seat.pointer_pos.1 - initial_pointer_pos.1).round() as i32;
+    let dx = (state.seats.seat0.pointer_pos.0 - initial_pointer_pos.0).round() as i32;
+    let dy = (state.seats.seat0.pointer_pos.1 - initial_pointer_pos.1).round() as i32;
     if !place_grabbed_root(
         state,
         dispatcher,
@@ -861,7 +867,8 @@ fn start_interactive_move(
     };
     begin_compositor_pointer_grab(state, dispatcher, POINTER_MOVE_CURSOR_ICON_NAMES);
     state
-        .seat
+        .seats
+        .seat0
         .start_toplevel_move(client_id, window, root_surface, initial_geometry);
     state.clear_resize_anchor(window);
     true
@@ -878,7 +885,7 @@ fn start_interactive_resize(
     initial_geometry: WindowTargetGeometry,
 ) -> bool {
     begin_compositor_pointer_grab(state, dispatcher, resize_cursor_icon_names(edges));
-    state.seat.start_toplevel_resize(
+    state.seats.seat0.start_toplevel_resize(
         client_id,
         window,
         root_surface,
@@ -923,7 +930,8 @@ fn start_interactive_split_resize(
     };
     begin_compositor_pointer_grab(state, dispatcher, resize_cursor_icon_names(cursor_edges));
     state
-        .seat
+        .seats
+        .seat0
         .start_toplevel_tiled_resize(workspace, drags, cursor_edges, origin);
     true
 }
@@ -940,7 +948,8 @@ fn start_interactive_tiled_resize(
     let cursor_edges = resolved_resize_edges(edges, &drags);
     begin_compositor_pointer_grab(state, dispatcher, resize_cursor_icon_names(cursor_edges));
     state
-        .seat
+        .seats
+        .seat0
         .start_toplevel_tiled_resize(workspace, drags, cursor_edges, Some(window));
     true
 }
@@ -952,18 +961,18 @@ fn clear_pointer_focus_for_compositor_grab(state: &mut State, dispatcher: &mut D
         crate::seat::monotonic_time_msec(),
     );
     crate::input::pointer_lock::release_pointer_capture(state, dispatcher);
-    let Some(old_focus) = state.seat.pointer_focus.take() else {
-        state.seat.clear_pointer_enter();
+    let Some(old_focus) = state.seats.seat0.pointer_focus.take() else {
+        state.seats.seat0.clear_pointer_enter();
         return;
     };
-    let serial = state.seat.next_serial();
+    let serial = state.seats.seat0.next_serial();
     dispatch_client_event(
         dispatcher,
         old_focus.target.client_id(),
         SeatClientEvent::PointerLeave { serial, surface: old_focus.target.surface },
     );
     dispatch_client_event(dispatcher, old_focus.target.client_id(), SeatClientEvent::PointerFrame);
-    state.seat.clear_pointer_enter();
+    state.seats.seat0.clear_pointer_enter();
 }
 
 fn update_visible_cursor_for_grab_change(
@@ -972,14 +981,14 @@ fn update_visible_cursor_for_grab_change(
     update: impl FnOnce(&mut crate::seat::SeatState) -> bool,
 ) {
     let previous_cursor_owner = visible_cursor_owner_client(state);
-    if !update(&mut state.seat) {
+    if !update(&mut state.seats.seat0) {
         return;
     }
     if let Some(client_id) = previous_cursor_owner {
         dispatch_client_action(dispatcher, client_id, ClientAction::RefreshSurfaceOutputs);
     }
     refresh_visible_cursor_surface_outputs(state, dispatcher);
-    request_outputs_for_points(state, [state.seat.pointer_position()], dispatcher);
+    request_outputs_for_points(state, [state.seats.seat0.pointer_position()], dispatcher);
 }
 
 fn begin_compositor_pointer_grab(
@@ -1004,14 +1013,14 @@ fn end_compositor_pointer_grab(state: &mut State, dispatcher: &mut Dispatcher, t
 }
 
 fn visible_cursor_owner_client(state: &State) -> Option<ClientId> {
-    match state.seat.visible_cursor_source()? {
+    match state.seats.seat0.visible_cursor_source()? {
         CursorSourceRef::Named { owner_client_id, .. } => owner_client_id,
         CursorSourceRef::Surface { cursor } => Some(cursor.surface.client_id()),
     }
 }
 
 fn refresh_visible_cursor_surface_outputs(state: &State, dispatcher: &mut Dispatcher) {
-    if let Some(CursorSourceRef::Surface { cursor }) = state.seat.visible_cursor_source() {
+    if let Some(CursorSourceRef::Surface { cursor }) = state.seats.seat0.visible_cursor_source() {
         dispatch_client_action(
             dispatcher,
             cursor.surface.client_id(),
@@ -1109,7 +1118,7 @@ mod tests {
             target_rect: RectI { x: 0, y: 0, width: 10, height: 10 },
             binding_rect: RectI { x: 0, y: 0, width: 10, height: 10 },
         };
-        state.seat.pointer_interactive_grab = Some(super::ActiveGrabState::Move {
+        state.seats.seat0.pointer_interactive_grab = Some(super::ActiveGrabState::Move {
             window,
             root_surface: root,
             initial_pointer_pos: (0.0, 0.0),
@@ -1118,7 +1127,7 @@ mod tests {
         state.destroy_window(window);
 
         assert!(super::apply_pointer_interactive_grab(&mut state, &mut dispatcher));
-        assert!(state.seat.pointer_interactive_grab.is_none());
+        assert!(state.seats.seat0.pointer_interactive_grab.is_none());
     }
 
     #[test]

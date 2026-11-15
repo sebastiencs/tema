@@ -276,10 +276,10 @@ pub(crate) fn relay_text_input_commit(
     relay: &TextInputRelayState,
     changes: TextInputRelayChanges,
 ) {
-    let Some(input_method) = state.seat.ime.input_method else {
+    let Some(input_method) = state.seats.seat0.ime.input_method else {
         return;
     };
-    let is_active = state.seat.ime.active_text_input == Some(text_input);
+    let is_active = state.seats.seat0.ime.active_text_input == Some(text_input);
     let mut events = Vec::new();
     match kind {
         TextInputCommitKind::Enable if is_active => {
@@ -366,7 +366,7 @@ pub(crate) fn deactivate_input_method(
     dispatcher: &mut Dispatcher,
     skip_client: Option<ClientId>,
 ) {
-    let Some(input_method) = state.seat.ime.input_method else {
+    let Some(input_method) = state.seats.seat0.ime.input_method else {
         return;
     };
     if skip_client == Some(input_method.client_id()) {
@@ -383,10 +383,10 @@ pub(crate) fn release_keyboard_grab(
     dispatcher: &mut Dispatcher,
     skip_client: Option<ClientId>,
 ) {
-    if state.seat.ime.keyboard_grab.take().is_none() {
+    if state.seats.seat0.ime.keyboard_grab.take().is_none() {
         return;
     }
-    let Some(focus) = state.seat.keyboard_focus else {
+    let Some(focus) = state.seats.seat0.keyboard_focus else {
         return;
     };
     if skip_client == Some(focus.client_id()) {
@@ -410,20 +410,20 @@ pub(crate) fn forward_hardware_key(
     }
     let pressed = key_state == 1;
     if pressed {
-        let Some(grab) = state.seat.ime.keyboard_grab else {
+        let Some(grab) = state.seats.seat0.ime.keyboard_grab else {
             return false;
         };
-        state.seat.ime.note_grabbed_key(key);
+        state.seats.seat0.ime.note_grabbed_key(key);
         send_grab_key(state, dispatcher, grab, time, key, key_state);
         if let Some(modifiers) = changed_modifiers {
             send_grab_modifiers(state, dispatcher, grab, modifiers);
         }
         return true;
     }
-    if !state.seat.ime.take_grabbed_key(key) {
+    if !state.seats.seat0.ime.take_grabbed_key(key) {
         return false;
     }
-    if let Some(grab) = state.seat.ime.keyboard_grab {
+    if let Some(grab) = state.seats.seat0.ime.keyboard_grab {
         send_grab_key(state, dispatcher, grab, time, key, key_state);
         if let Some(modifiers) = changed_modifiers {
             send_grab_modifiers(state, dispatcher, grab, modifiers);
@@ -442,7 +442,7 @@ fn send_grab_key(
     key: u32,
     key_state: u32,
 ) {
-    let serial = state.seat.next_serial();
+    let serial = state.seats.seat0.next_serial();
     dispatch_grab(
         dispatcher,
         grab,
@@ -456,7 +456,7 @@ fn send_grab_modifiers(
     grab: Resolved<ZwpInputMethodKeyboardGrabV2Id>,
     modifiers: crate::xkb::KeyboardModifiers,
 ) {
-    let serial = state.seat.next_serial();
+    let serial = state.seats.seat0.next_serial();
     dispatch_grab(dispatcher, grab, KeyboardGrabClientEvent::Modifiers { serial, modifiers });
 }
 
@@ -494,7 +494,7 @@ pub(crate) fn clear_active_preedit(
     dispatcher: &mut Dispatcher,
     skip_client: Option<ClientId>,
 ) {
-    let Some(text_input) = state.seat.ime.active_text_input else {
+    let Some(text_input) = state.seats.seat0.ime.active_text_input else {
         return;
     };
     if skip_client == Some(text_input.client_id()) || !text_input.exists(state) {
@@ -521,7 +521,7 @@ pub(crate) fn keyboard_focus_changed(
     old: Option<SurfaceFocus>,
     new: Option<SurfaceFocus>,
 ) {
-    if let Some(active) = state.seat.ime.active_text_input.take() {
+    if let Some(active) = state.seats.seat0.ime.active_text_input.take() {
         if active.exists(state) {
             dispatch_text_input(
                 dispatcher,
@@ -544,7 +544,8 @@ pub(crate) fn keyboard_focus_changed(
 
 fn leave_text_inputs(state: &mut State, dispatcher: &mut Dispatcher, focus: SurfaceFocus) {
     let text_inputs = state
-        .seat
+        .seats
+        .seat0
         .ime
         .text_inputs
         .get(&focus.client_id())
@@ -579,7 +580,8 @@ fn enter_text_inputs(state: &mut State, dispatcher: &mut Dispatcher, focus: Surf
         return;
     }
     let text_inputs = state
-        .seat
+        .seats
+        .seat0
         .ime
         .text_inputs
         .get(&focus.client_id())
@@ -670,7 +672,7 @@ pub(crate) fn deliver_text_input_event(
             object.send_done(dispatcher);
         }
         TextInputClientEvent::ImeCommit { preedit, commit, delete } => {
-            if state.seat.ime.active_text_input != Some(text_input) {
+            if state.seats.seat0.ime.active_text_input != Some(text_input) {
                 log::debug!(
                     "text-input dropped stale input-method commit id={}",
                     u32::from(text_input.wayland_id())
@@ -799,7 +801,9 @@ pub(crate) fn input_popup_visible(state: &State, surface: Resolved<WlSurfaceId>)
     if state.session_lock.input_gated() {
         return false;
     }
-    if state.seat.ime.input_method().is_none() || state.seat.ime.active_text_input().is_none() {
+    if state.seats.seat0.ime.input_method().is_none()
+        || state.seats.seat0.ime.active_text_input().is_none()
+    {
         return false;
     }
     surface
@@ -820,10 +824,11 @@ pub(crate) fn popup_placement(
 ) -> Option<(RectI, RectI)> {
     let popup_surface = popup.try_ref(state)?.surface();
     let size = popup_surface.try_ref(state)?.logical_size()?;
-    let focus = state.seat.keyboard_focus()?;
+    let focus = state.seats.seat0.keyboard_focus()?;
     let (origin_x, origin_y) = super::pick::surface_global_origin(state, focus.surface)?;
     let cursor = state
-        .seat
+        .seats
+        .seat0
         .ime
         .active_text_input()
         .and_then(|text_input| text_input.try_ref(state))
@@ -872,7 +877,7 @@ fn clamp_axis(value: i32, min: i32, max: i32) -> i32 {
 /// cursor rectangle relative to the popup changed, and damages both the old
 /// and new global rectangles.
 pub(crate) fn reposition_popups(state: &mut State, dispatcher: &mut Dispatcher) {
-    let popups = state.seat.ime.input_popups().to_vec();
+    let popups = state.seats.seat0.ime.input_popups().to_vec();
     let mut damage = Vec::new();
     let mut clients = BTreeSet::new();
     for popup in popups {
@@ -888,13 +893,18 @@ pub(crate) fn reposition_popups(state: &mut State, dispatcher: &mut Dispatcher) 
                 damage.push(global);
                 let changed = popup.cursor_in_popup != Some(cursor);
                 state
-                    .seat
+                    .seats
+                    .seat0
                     .ime
                     .set_popup_geometry(popup.popup, Some(global), Some(cursor));
                 changed
             }
             None => {
-                state.seat.ime.set_popup_geometry(popup.popup, None, None);
+                state
+                    .seats
+                    .seat0
+                    .ime
+                    .set_popup_geometry(popup.popup, None, None);
                 false
             }
         };
@@ -920,7 +930,7 @@ pub(crate) fn retire_input_method_popups(
     dispatcher: &mut Dispatcher,
     skip_client: Option<ClientId>,
 ) {
-    let popups = state.seat.ime.take_input_popups();
+    let popups = state.seats.seat0.ime.take_input_popups();
     let mut damage = Vec::new();
     let mut clients = BTreeSet::new();
     for popup in popups {
@@ -945,7 +955,7 @@ pub(crate) fn popup_output_base(
     state: &State,
     surface: Resolved<WlSurfaceId>,
 ) -> Option<(i32, i32)> {
-    let global = state.seat.ime.popup_global(surface)?;
+    let global = state.seats.seat0.ime.popup_global(surface)?;
     let wl_surface = surface.try_ref(state)?;
     let (root_x, root_y) = wl_surface.root_position();
     Some((global.x.saturating_sub(root_x), global.y.saturating_sub(root_y)))

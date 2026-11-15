@@ -342,7 +342,11 @@ fn targets_install_a_clipboard_source_while_an_x_window_is_focused() {
         },
     );
     assert!(sent.is_empty());
-    let source = state.seat.selection_source().expect("clipboard source");
+    let source = state
+        .seats
+        .seat0
+        .selection_source()
+        .expect("clipboard source");
     assert_eq!(
         source.mime_types(&state),
         Some(vec![
@@ -360,7 +364,7 @@ fn targets_install_a_clipboard_source_while_an_x_window_is_focused() {
         WmEvent::SelectionChanged(SelectionKind::Clipboard),
     );
     assert!(sent.is_empty());
-    assert!(state.seat.selection_source().is_some());
+    assert!(state.seats.seat0.selection_source().is_some());
 }
 
 #[test]
@@ -401,7 +405,7 @@ fn targets_leave_the_slot_alone_when_a_wayland_surface_is_focused() {
             result: Ok(atom_list(&[ready.UTF8_STRING])),
         },
     );
-    assert!(state.seat.selection_source().is_none());
+    assert!(state.seats.seat0.selection_source().is_none());
 }
 
 #[test]
@@ -441,7 +445,8 @@ fn an_empty_owner_clears_an_x_source_and_leaves_a_wayland_source() {
             result: Ok(atom_list(&[ready.UTF8_STRING])),
         },
     );
-    let SelectionSourceState::Xwayland(installed) = state.seat.selection_source().unwrap() else {
+    let SelectionSourceState::Xwayland(installed) = state.seats.seat0.selection_source().unwrap()
+    else {
         panic!("x source");
     };
     let sent = deliver(
@@ -452,7 +457,7 @@ fn an_empty_owner_clears_an_x_source_and_leaves_a_wayland_source() {
         owner_notify(window, Window::None, selection, 4),
     );
     assert!(sent.is_empty());
-    assert!(state.seat.selection_source().is_none());
+    assert!(state.seats.seat0.selection_source().is_none());
     assert!(state.objects.try_get(installed.object).is_none());
 
     deliver(
@@ -491,9 +496,10 @@ fn an_empty_owner_clears_an_x_source_and_leaves_a_wayland_source() {
     let source_id = WlDataSourceId::from(70);
     app.insert_object(&mut state, WlDataSource::new(source_id, app.client_id(), 3));
     let resolved = app.resolve(source_id, &state).unwrap();
-    let serial = state.seat.next_serial();
+    let serial = state.seats.seat0.next_serial();
     state
-        .seat
+        .seats
+        .seat0
         .replace_selection_source(Some(SelectionSourceState::WlData(resolved)), serial);
     deliver(
         &mut wm,
@@ -502,7 +508,7 @@ fn an_empty_owner_clears_an_x_source_and_leaves_a_wayland_source() {
         &surfaces,
         owner_notify(window, Window::None, selection, 6),
     );
-    assert!(matches!(state.seat.selection_source(), Some(SelectionSourceState::WlData(_))));
+    assert!(matches!(state.seats.seat0.selection_source(), Some(SelectionSourceState::WlData(_))));
 }
 
 #[test]
@@ -547,14 +553,15 @@ fn primary_targets_install_the_primary_slot() {
     );
     assert!(sent.is_empty());
     let source = state
-        .seat
+        .seats
+        .seat0
         .primary_selection_source()
         .expect("primary source");
     assert_eq!(
         source.mime_types(&state),
         Some(vec!["text/plain;charset=utf-8".to_string(), "text/plain".to_string()])
     );
-    assert!(state.seat.selection_source().is_none());
+    assert!(state.seats.seat0.selection_source().is_none());
 }
 
 #[test]
@@ -614,7 +621,7 @@ fn a_new_owner_discards_outstanding_target_names() {
             result: Ok(crate::x11::GetAtomNameReply { sequence: 1, name: b"image/png".to_vec() }),
         },
     );
-    assert!(state.seat.selection_source().is_none());
+    assert!(state.seats.seat0.selection_source().is_none());
 }
 
 const UTF8_MIME: &str = "text/plain;charset=utf-8";
@@ -1105,7 +1112,7 @@ fn a_wayland_source_owns_the_clipboard_and_interns_its_mime_type() {
     let (mut wm, mut state, mut dispatcher, surfaces) = open_wm();
     let (window, selection) = clipboard_window(&wm);
     let source = data_source(&mut state, "image/png");
-    state.seat.replace_selection_source(Some(source), 1);
+    state.seats.seat0.replace_selection_source(Some(source), 1);
     let sent = handle_event(
         &mut wm,
         &mut state,
@@ -1149,7 +1156,7 @@ fn clearing_the_selection_releases_x_ownership() {
     let (mut wm, mut state, mut dispatcher, surfaces) = open_wm();
     let (_window, selection) = clipboard_window(&wm);
     let source = data_source(&mut state, "text/plain");
-    state.seat.replace_selection_source(Some(source), 1);
+    state.seats.seat0.replace_selection_source(Some(source), 1);
     handle_event(
         &mut wm,
         &mut state,
@@ -1157,7 +1164,7 @@ fn clearing_the_selection_releases_x_ownership() {
         &surfaces,
         WmEvent::SelectionChanged(SelectionKind::Clipboard),
     );
-    state.seat.replace_selection_source(None, 2);
+    state.seats.seat0.replace_selection_source(None, 2);
     let sent = handle_event(
         &mut wm,
         &mut state,
@@ -1176,7 +1183,7 @@ fn selection_clear_drops_ownership_so_a_later_clear_sends_nothing() {
     let (mut wm, mut state, mut dispatcher, surfaces) = open_wm();
     let (window, selection) = clipboard_window(&wm);
     let source = data_source(&mut state, "text/plain");
-    state.seat.replace_selection_source(Some(source), 1);
+    state.seats.seat0.replace_selection_source(Some(source), 1);
     handle_event(
         &mut wm,
         &mut state,
@@ -1203,7 +1210,7 @@ fn selection_clear_drops_ownership_so_a_later_clear_sends_nothing() {
         assert!(!ready.selections.clipboard.owned);
         assert!(ready.selections.clipboard.offer.is_none());
     }
-    state.seat.replace_selection_source(None, 2);
+    state.seats.seat0.replace_selection_source(None, 2);
     let sent = handle_event(
         &mut wm,
         &mut state,
@@ -1227,7 +1234,7 @@ fn an_existing_primary_selection_is_owned_at_ready() {
             ),
         );
         source.offer("text/plain".to_string());
-        state.seat.replace_primary_selection_source(
+        state.seats.seat0.replace_primary_selection_source(
             Some(crate::state::PrimarySelectionSourceState::Zwp(resolved)),
             1,
         );
@@ -1260,7 +1267,7 @@ fn own_clipboard(
 ) -> (Window, Atom) {
     let (window, selection) = clipboard_window(wm);
     let source = offered_source(state, mimes);
-    state.seat.replace_selection_source(Some(source), 1);
+    state.seats.seat0.replace_selection_source(Some(source), 1);
     let sent = handle_event(
         wm,
         state,
@@ -1676,7 +1683,7 @@ fn a_request_waits_until_the_mime_atom_is_interned() {
     let (mut wm, mut state, mut dispatcher, surfaces) = focused_x_window();
     let (_window, selection) = clipboard_window(&wm);
     let source = data_source(&mut state, "image/png");
-    state.seat.replace_selection_source(Some(source), 1);
+    state.seats.seat0.replace_selection_source(Some(source), 1);
     handle_event(
         &mut wm,
         &mut state,
@@ -2075,7 +2082,8 @@ fn publish_utf8_clipboard(
             result: Ok(atom_list(&[ready.UTF8_STRING])),
         },
     );
-    let SelectionSourceState::Xwayland(installed) = state.seat.selection_source().unwrap() else {
+    let SelectionSourceState::Xwayland(installed) = state.seats.seat0.selection_source().unwrap()
+    else {
         panic!("x source");
     };
     installed.object
@@ -2088,7 +2096,7 @@ fn focus_data_device(
     let mut client = Client::new_for_tests(ClientId::from_raw(8));
     client.insert_object(state, WlSurface::new(WlSurfaceId::from(40), client.client_id(), 6));
     client.insert_object(state, WlDataDevice::new(WlDataDeviceId::from(50), WlSeatId::from(10), 3));
-    state.seat.register_data_device(Resolved::new(
+    state.seats.seat0.register_data_device(Resolved::new(
         client.client_id(),
         WlDataDeviceId::from(50),
         client.object_id(WlDataDeviceId::from(50)),
@@ -2146,7 +2154,7 @@ fn stopping_clears_the_x_selection_and_drops_a_pending_receive() {
 
     wm.stop(&mut state, &mut dispatcher);
 
-    assert!(state.seat.selection_source().is_none());
+    assert!(state.seats.seat0.selection_source().is_none());
     assert!(state.objects.try_get(object).is_none());
     assert_eq!(Rc::strong_count(&watched), 1);
     client
@@ -2162,5 +2170,5 @@ fn stopping_cancels_an_outgoing_read() {
         begin_utf8(&mut wm, &mut state, &mut dispatcher, &surfaces, Window(0x90), Atom(72));
     wm.stop(&mut state, &mut dispatcher);
     assert!(pull_cancels(&mut dispatcher).contains(&read_id.unwrap()));
-    assert!(matches!(state.seat.selection_source(), Some(SelectionSourceState::WlData(_))));
+    assert!(matches!(state.seats.seat0.selection_source(), Some(SelectionSourceState::WlData(_))));
 }

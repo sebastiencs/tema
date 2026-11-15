@@ -84,7 +84,7 @@ pub(crate) fn should_focus_new_toplevel_on_map(
     if !root_participates_in_input(state, root_surface) {
         return false;
     }
-    if state.seat.popup_grab_client().is_some() {
+    if state.seats.seat0.popup_grab_client().is_some() {
         return false;
     }
     let Some(new_workspace_id) = state.root_surface_workspace(root_surface) else {
@@ -154,7 +154,7 @@ impl PostAction for PostWlSurface {
             }
             PostWlSurface::CancelTiledDrag { root } => {
                 let interactive = matches!(
-                    state.seat.pointer_interactive_grab,
+                    state.seats.seat0.pointer_interactive_grab,
                     Some(crate::input::ActiveGrabState::MoveTiled(session))
                         if session.root_surface == root
                 );
@@ -3092,9 +3092,11 @@ impl WlSurface {
         let last_seq = update.last_seq;
         let payload = update.payload;
         let mut changed = self.apply_surface_payload(client, state, dispatcher, &payload);
-        changed |= state
-            .seat
-            .apply_cursor_surface_offset(this, payload.offset.0, payload.offset.1);
+        changed |=
+            state
+                .seats
+                .seat0
+                .apply_cursor_surface_offset(this, payload.offset.0, payload.offset.1);
         changed |= self.apply_tree(state, &update.tree);
         changed |= self.apply_children(client, state, dispatcher, update.children);
         let (discarded_feedbacks, needs_presentation_frame) =
@@ -3657,10 +3659,11 @@ impl WlSurface {
 
         if this.role == Role::InputPopup {
             dispatcher.dispatch_post_action(crate::input::ime::RepositionInputPopups);
-        } else if !state.seat.ime.input_popups().is_empty()
-            && state.seat.ime.active_text_input().is_some()
+        } else if !state.seats.seat0.ime.input_popups().is_empty()
+            && state.seats.seat0.ime.active_text_input().is_some()
             && state
-                .seat
+                .seats
+                .seat0
                 .keyboard_focus()
                 .is_some_and(|focus| focus.surface == resolved_surface)
         {
@@ -4352,7 +4355,7 @@ impl WlSurface {
             begin_managed_toplevel_close_surface(state, window, object, self, dispatcher);
         }
         let scene_bounds = state.surface_scene_bounds_with_ref(object, self);
-        state.seat.clear_cursor_surface(object);
+        state.seats.seat0.clear_cursor_surface(object);
         let geometry = self.pointer_lock_warp_geometry();
         let constraint = self.pointer_constraint.take();
         defunct_pointer_constraint(constraint, state, dispatcher, true, Some(geometry));
@@ -4381,7 +4384,8 @@ impl WlSurface {
             // This surface is grabbed, and `destroy_window` already dropped the
             // managed window, so resolving its root would try_ref a grabbed id.
             let still_focused = state
-                .seat
+                .seats
+                .seat0
                 .keyboard_focus()
                 .is_some_and(|focus| focus.surface == object);
             still_focused.then_some(close)
@@ -5456,13 +5460,13 @@ mod tests {
         state.register_root_surface(surface_resolved);
         let surface_id = WlSurfaceId::from(5);
 
-        assert!(state.seat.set_cursor_surface(
+        assert!(state.seats.seat0.set_cursor_surface(
             crate::clients::Resolved::new(client.client_id(), surface_id, object_id),
             1,
             2,
         ));
         assert!(matches!(
-            state.seat.visible_cursor_source(),
+            state.seats.seat0.visible_cursor_source(),
             Some(CursorSourceRef::Surface { cursor })
                 if cursor.surface.client_id() == client.client_id()
                     && cursor.surface.object_id() == object_id
@@ -5471,7 +5475,7 @@ mod tests {
         let mut surface = state.objects.grab_object::<WlSurface>(object_id);
         surface.delete_self(&mut client, &mut state, &mut client_dispatcher);
 
-        assert!(state.seat.visible_cursor_source().is_none());
+        assert!(state.seats.seat0.visible_cursor_source().is_none());
     }
 
     #[test]
@@ -6092,7 +6096,7 @@ mod tests {
         assert!(dispatcher.test_has_queued_action::<VisualAnimationPumpAction>(|action| {
             matches!(action, VisualAnimationPumpAction::Kick)
         }));
-        assert!(state.seat.keyboard_focus.is_none());
+        assert!(state.seats.seat0.keyboard_focus.is_none());
     }
 
     fn mapped_xdg_toplevel(
@@ -6561,11 +6565,11 @@ mod tests {
         let first_root = root(&state, first_surface);
         let second_root = root(&state, second_surface);
         let first_window = state.window_for_root(first_root).expect("first window");
-        state.seat.pointer_pos = (100.0, 50.0);
+        state.seats.seat0.pointer_pos = (100.0, 50.0);
         let (workspace, drags) = state
             .begin_window_edge_drags(first_window, crate::tiling::EDGE_RIGHT)
             .expect("left leaf should support right-edge resize");
-        state.seat.start_toplevel_tiled_resize(
+        state.seats.seat0.start_toplevel_tiled_resize(
             workspace,
             drags,
             crate::tiling::EDGE_RIGHT,
@@ -6573,7 +6577,7 @@ mod tests {
         );
         let _ = dispatcher.test_take_queued_actions::<ClientManagerAction>();
 
-        state.seat.pointer_pos = (110.0, 50.0);
+        state.seats.seat0.pointer_pos = (110.0, 50.0);
         assert!(crate::input::apply_pointer_interactive_grab(&mut state, &mut dispatcher));
         let actions = dispatcher.test_take_queued_actions::<ClientManagerAction>();
         let mut stepped = actions.iter().filter_map(|action| match action {
@@ -6870,7 +6874,7 @@ mod tests {
         let surface_object_id =
             map_closing_candidate(&mut state, &mut client, &mut dispatcher, 231);
         let focused = root(&state, surface_object_id);
-        state.seat.keyboard_focus =
+        state.seats.seat0.keyboard_focus =
             Some(focus_for_surface(focused.client_id(), focused.wayland_id(), surface_object_id));
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
@@ -6943,7 +6947,7 @@ mod tests {
             );
         }
         let (x, y) = surface_origin(&state, closing_id);
-        state.seat.pointer_pos = (x as f64 + 1.0, y as f64 + 1.0);
+        state.seats.seat0.pointer_pos = (x as f64 + 1.0, y as f64 + 1.0);
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             {
@@ -6952,7 +6956,14 @@ mod tests {
             }
             client_dispatcher.drain_post_actions(&mut client, &mut state);
         }
-        assert_eq!(state.seat.keyboard_focus().map(|focus| focus.surface), Some(remaining));
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(remaining)
+        );
     }
 
     #[test]
@@ -6968,10 +6979,10 @@ mod tests {
         let remaining = root(&state, remaining_id);
         let (keyboard, _) =
             client.insert_object(&mut state, WlKeyboard::new(WlKeyboardId::from(80)));
-        state.seat.register_keyboard(keyboard);
+        state.seats.seat0.register_keyboard(keyboard);
         let (pointer, _) =
             client.insert_object(&mut state, WlPointer::new(WlPointerId::from(81), 5));
-        state.seat.register_pointer(pointer);
+        state.seats.seat0.register_pointer(pointer);
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             set_keyboard_focus(
@@ -6986,8 +6997,8 @@ mod tests {
             );
         }
         let (x, y) = surface_origin(&state, closing_id);
-        state.seat.pointer_pos = (x as f64 + 1.0, y as f64 + 1.0);
-        state.seat.pointer_focus = Some(SurfaceFocusPick {
+        state.seats.seat0.pointer_pos = (x as f64 + 1.0, y as f64 + 1.0);
+        state.seats.seat0.pointer_focus = Some(SurfaceFocusPick {
             target: SurfaceFocus::new(closing),
             rect: SurfaceRect { x, y, width: 8, height: 8 },
         });
@@ -7033,8 +7044,22 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(state.seat.keyboard_focus().map(|focus| focus.surface), Some(remaining));
-        assert_ne!(state.seat.pointer_focus.map(|focus| focus.target.surface), Some(closing));
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(remaining)
+        );
+        assert_ne!(
+            state
+                .seats
+                .seat0
+                .pointer_focus
+                .map(|focus| focus.target.surface),
+            Some(closing)
+        );
     }
 
     #[test]
@@ -7048,7 +7073,7 @@ mod tests {
         let closing = root(&state, closing_id);
         let (keyboard, _) =
             client.insert_object(&mut state, WlKeyboard::new(WlKeyboardId::from(82)));
-        state.seat.register_keyboard(keyboard);
+        state.seats.seat0.register_keyboard(keyboard);
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             set_keyboard_focus(
@@ -7074,7 +7099,7 @@ mod tests {
                 matches!(action, crate::xwayland::XwaylandAction::KeyboardFocus)
             });
         assert!(after > before);
-        assert!(state.seat.keyboard_focus().is_none());
+        assert!(state.seats.seat0.keyboard_focus().is_none());
     }
 
     #[test]
@@ -7096,7 +7121,7 @@ mod tests {
             );
         }
         let (x, y) = surface_origin(&state, closing_id);
-        state.seat.pointer_pos = (x as f64 + 1.0, y as f64 + 1.0);
+        state.seats.seat0.pointer_pos = (x as f64 + 1.0, y as f64 + 1.0);
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             {
@@ -7105,7 +7130,14 @@ mod tests {
             }
             client_dispatcher.drain_post_actions(&mut client, &mut state);
         }
-        assert_eq!(state.seat.keyboard_focus().map(|focus| focus.surface), Some(focused));
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(focused)
+        );
     }
 
     #[test]
@@ -7148,7 +7180,14 @@ mod tests {
             }
             client_dispatcher.drain_post_actions(&mut client, &mut state);
         }
-        assert_eq!(state.seat.keyboard_focus().map(|focus| focus.surface), Some(remaining));
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(remaining)
+        );
     }
 
     #[test]
@@ -7300,7 +7339,7 @@ mod tests {
         assert!(dispatcher.test_has_queued_action::<VisualAnimationPumpAction>(|action| {
             matches!(action, VisualAnimationPumpAction::Kick)
         }));
-        assert!(state.seat.keyboard_focus.is_none());
+        assert!(state.seats.seat0.keyboard_focus.is_none());
     }
 
     #[test]

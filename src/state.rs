@@ -25,7 +25,6 @@ use crate::{
         frame_clock::VrrRange, output_scheduler::OutputSchedulerSnapshot,
         presentation::PresentationSubsystem,
     },
-    seat::SeatState,
     tiling::{self, SplitDragPair, SplitPair, WorkspaceLayout},
     visual_animation::{
         lifecycle_pose, resolve_window_visual, FocusVisualAnimation, GeometryTiming,
@@ -1256,7 +1255,7 @@ pub struct State {
     pub config: RuntimeConfig,
     /// One integer scale for the Xwayland wire. `ONE` in `default` mode.
     pub(crate) xwayland_wire_scale: WireScale,
-    pub seat: SeatState,
+    pub seats: crate::seats::Seats,
     pub keyboard: KeyboardState,
     pub xkb: Xkb,
     /// Set when a hook changed IPC state. Cleared when the IPC server handles `Refresh`.
@@ -1409,7 +1408,7 @@ impl State {
             xdg_foreign: Default::default(),
             config,
             xwayland_wire_scale: WireScale::ONE,
-            seat: SeatState::default(),
+            seats: crate::seats::Seats::new(),
             keyboard,
             xkb,
             ipc_dirty: false,
@@ -2754,7 +2753,7 @@ impl State {
         let Some(window) = self.window_for_root(root) else {
             return;
         };
-        if self.seat.resize_grab_window() == Some(window) {
+        if self.seats.seat0.resize_grab_window() == Some(window) {
             return;
         }
         let configure_outstanding = root
@@ -3562,7 +3561,8 @@ impl State {
         // tile from the snap set once this pass has applied its goal, so the
         // next layout change animates again.
         let finished_snap = self
-            .seat
+            .seats
+            .seat0
             .tiled_resize_snap_windows
             .iter()
             .copied()
@@ -3572,7 +3572,7 @@ impl State {
             })
             .collect::<Vec<_>>();
         for window in finished_snap {
-            self.seat.tiled_resize_snap_windows.remove(&window);
+            self.seats.seat0.tiled_resize_snap_windows.remove(&window);
         }
         VisualAnimationAdvance {
             damaged_rects,
@@ -3972,7 +3972,7 @@ impl State {
     }
 
     pub fn focused_root_surface(&self) -> Option<Resolved<WlSurfaceId>> {
-        let focus = self.seat.keyboard_focus()?;
+        let focus = self.seats.seat0.keyboard_focus()?;
         focus.exists(self).then_some(())?;
         self.root_surface_for_surface(focus.surface)
     }
@@ -4927,14 +4927,14 @@ impl State {
     }
 
     pub fn active_output_id(&self) -> Option<OutputId> {
-        let (pointer_x, pointer_y) = self.seat.pointer_position();
+        let (pointer_x, pointer_y) = self.seats.seat0.pointer_position();
         self.output_at_point(pointer_x.round() as i32, pointer_y.round() as i32)
             .or_else(|| {
                 self.clamp_point_to_outputs(pointer_x.round() as i32, pointer_y.round() as i32)
                     .and_then(|(x, y)| self.output_at_point(x, y))
             })
             .or_else(|| {
-                self.seat.keyboard_focus().and_then(|focus| {
+                self.seats.seat0.keyboard_focus().and_then(|focus| {
                     focus.try_ref(self).and_then(|surface| {
                         self.layout_output_id_for_surface(focus.surface, surface)
                     })
@@ -5989,7 +5989,7 @@ mod tests {
         crate::test_support::insert_window(&mut state, managed_object_id);
         state.assign_root_surface_to_workspace(root(&state, object_id), workspace_id);
         let surface = root(&state, object_id);
-        state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
 
         let now = Instant::now();
         assert!(state.advance_visual_animations(now).has_active_animations);
@@ -6074,7 +6074,7 @@ mod tests {
         assert_eq!(inactive.effects.dim_alpha, 40);
         assert_eq!(inactive.border.unwrap().gradient.start_color, RgbaColor::new(9, 10, 11, 12));
 
-        state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
         let before_advance = state.root_surface_visual_state(surface).unwrap();
         assert_eq!(before_advance.effects.opacity_alpha, 100);
         assert_eq!(before_advance.effects.dim_alpha, 40);
@@ -6091,7 +6091,7 @@ mod tests {
         assert_eq!(focused.shadow_alpha, 255);
         assert_eq!(focused.border.unwrap().gradient.start_color, RgbaColor::new(1, 2, 3, 4));
 
-        state.seat.keyboard_focus = None;
+        state.seats.seat0.keyboard_focus = None;
         state.advance_visual_animations(now);
         let unfocused = state.root_surface_visual_state(surface).unwrap();
         assert_eq!(unfocused.effects.opacity_alpha, 100);
@@ -6124,7 +6124,7 @@ mod tests {
         assert_eq!(inactive.effects.dim_alpha, 30);
         assert!(!state.is_managed_window(surface));
 
-        state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
         let focused = state.root_surface_visual_state(surface).unwrap();
         assert_eq!(focused.effects.opacity_alpha, 255);
         assert_eq!(focused.effects.dim_alpha, 0);
@@ -6160,7 +6160,7 @@ mod tests {
         state.register_root_surface(surface);
         crate::test_support::insert_window(&mut state, surface);
         state.assign_root_surface_to_workspace(surface, workspace_id);
-        state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
         state
             .managed_window_mut(surface)
             .unwrap()
@@ -7854,7 +7854,7 @@ mod tests {
         assert!(state.assign_window_to_workspace(other, inactive));
         assert!(state.set_window_urgent(focused, true));
         assert!(state.set_window_urgent(other, true));
-        state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(focused_surface));
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(focused_surface));
 
         assert!(state.activate_workspace(inactive));
 
@@ -7873,7 +7873,7 @@ mod tests {
         assert!(state.assign_window_to_workspace(stayed, inactive));
         assert!(state.set_window_urgent(stayed, true));
         assert_eq!(state.managed_window_state(away).unwrap().workspace_id, active);
-        state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(away_surface));
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(away_surface));
 
         assert!(state.activate_workspace(inactive));
 

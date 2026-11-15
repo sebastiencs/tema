@@ -514,8 +514,12 @@ mod tests {
             )
             .0;
         let desktop_focus = SurfaceFocus::new(desktop);
-        fixture.state.seat.remember_keyboard_focus(desktop_focus);
-        fixture.state.seat.keyboard_focus = Some(desktop_focus);
+        fixture
+            .state
+            .seats
+            .seat0
+            .remember_keyboard_focus(desktop_focus);
+        fixture.state.seats.seat0.keyboard_focus = Some(desktop_focus);
 
         ack(&mut fixture, 1);
         let buffer = insert_buffer(&mut fixture, 40, 640, 480);
@@ -525,7 +529,8 @@ mod tests {
         assert_eq!(
             fixture
                 .state
-                .seat
+                .seats
+                .seat0
                 .keyboard_focus()
                 .map(|focus| focus.surface),
             Some(fixture.surface)
@@ -533,24 +538,26 @@ mod tests {
         assert_eq!(
             fixture
                 .state
-                .seat
+                .seats
+                .seat0
                 .pointer_focus
                 .map(|focus| focus.target.surface),
             Some(fixture.surface)
         );
-        assert_eq!(fixture.state.seat.keyboard_focus_history(), vec![desktop_focus]);
+        assert_eq!(fixture.state.seats.seat0.keyboard_focus_history(), vec![desktop_focus]);
 
-        fixture.state.seat.keyboard_focus = Some(desktop_focus);
+        fixture.state.seats.seat0.keyboard_focus = Some(desktop_focus);
         crate::seat::refresh_scene_focus(&mut fixture.state, &mut fixture.dispatcher);
         assert_eq!(
             fixture
                 .state
-                .seat
+                .seats
+                .seat0
                 .keyboard_focus()
                 .map(|focus| focus.surface),
             Some(fixture.surface)
         );
-        assert_eq!(fixture.state.seat.keyboard_focus_history(), vec![desktop_focus]);
+        assert_eq!(fixture.state.seats.seat0.keyboard_focus_history(), vec![desktop_focus]);
 
         let group = fixture
             .state
@@ -577,7 +584,7 @@ mod tests {
             fixture.surface,
         ));
 
-        fixture.state.seat.keyboard_focus = None;
+        fixture.state.seats.seat0.keyboard_focus = None;
         crate::input::focus::focus_after_client_disconnect(
             &mut fixture.state,
             &mut fixture.dispatcher,
@@ -585,7 +592,8 @@ mod tests {
         assert_eq!(
             fixture
                 .state
-                .seat
+                .seats
+                .seat0
                 .keyboard_focus()
                 .map(|focus| focus.surface),
             Some(fixture.surface)
@@ -598,9 +606,9 @@ mod tests {
             ExtSessionLockSurfaceV1Id::from(LOCK_SURFACE_ID),
             request(LOCK_SURFACE_ID, 0, 0),
         );
-        assert!(fixture.state.seat.keyboard_focus().is_none());
-        assert!(fixture.state.seat.pointer_focus.is_none());
-        assert_eq!(fixture.state.seat.keyboard_focus_history(), vec![desktop_focus]);
+        assert!(fixture.state.seats.seat0.keyboard_focus().is_none());
+        assert!(fixture.state.seats.seat0.pointer_focus.is_none());
+        assert_eq!(fixture.state.seats.seat0.keyboard_focus_history(), vec![desktop_focus]);
     }
 
     #[test]
@@ -819,7 +827,8 @@ mod tests {
         assert_eq!(
             fixture
                 .state
-                .seat
+                .seats
+                .seat0
                 .keyboard_focus()
                 .map(|focus| focus.surface),
             Some(fixture.surface)
@@ -859,6 +868,6 @@ mod tests {
                 },
             );
         assert_eq!(locker_offers, 1);
-        assert!(fixture.state.seat.selection_source().is_none());
+        assert!(fixture.state.seats.seat0.selection_source().is_none());
     }
 }

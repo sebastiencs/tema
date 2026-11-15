@@ -8628,9 +8628,9 @@ fn collect_named_cursor_render_item(
     output_scale: crate::state::FractionalScale,
     now_msec: u32,
 ) -> Option<(SceneItem, Option<u32>)> {
-    let (pointer_x, pointer_y) = state.seat.pointer_position();
-    let pixels = cursor_theme_pixels(state.seat.theme_cursor_size(), output_scale);
-    match state.seat.named_cursor_frame_at(pixels, now_msec) {
+    let (pointer_x, pointer_y) = state.seats.seat0.pointer_position();
+    let pixels = cursor_theme_pixels(state.seats.seat0.theme_cursor_size(), output_scale);
+    match state.seats.seat0.named_cursor_frame_at(pixels, now_msec) {
         Some((image, next_frame_in_msec)) => {
             let hotspot_x = logical_from_pixels(output_scale, image.hotspot_x);
             let hotspot_y = logical_from_pixels(output_scale, image.hotspot_y);
@@ -9217,8 +9217,9 @@ fn collect_cursor_surface_snapshots(
     state: &mut crate::state::State,
     retired_candidates: &mut Vec<RetiredBufferCandidate>,
 ) -> Vec<crate::wayland_objects::wl_surface::SurfaceRenderState> {
-    let (pointer_x, pointer_y) = state.seat.pointer_position();
-    let Some(CursorSourceRef::Surface { cursor, .. }) = state.seat.visible_cursor_source() else {
+    let (pointer_x, pointer_y) = state.seats.seat0.pointer_position();
+    let Some(CursorSourceRef::Surface { cursor, .. }) = state.seats.seat0.visible_cursor_source()
+    else {
         return Vec::new();
     };
     let Some(surface) = state
@@ -9262,7 +9263,7 @@ fn collect_software_cursor_items(
     ) {
         return (vec![item], next_frame_in_msec);
     }
-    if !matches!(state.seat.visible_cursor_source(), Some(CursorSourceRef::Surface { .. })) {
+    if !matches!(state.seats.seat0.visible_cursor_source(), Some(CursorSourceRef::Surface { .. })) {
         return (Vec::new(), None);
     }
     let cursor_snapshots = collect_cursor_surface_snapshots(state, retired_candidates);
@@ -9333,7 +9334,7 @@ fn build_surface_cursor_plane_request(
     scale: crate::state::FractionalScale,
     output_color: &ImageDescription,
 ) -> Option<CursorPlaneRequest> {
-    let (pointer_x, pointer_y) = state.seat.pointer_position();
+    let (pointer_x, pointer_y) = state.seats.seat0.pointer_position();
     let surface = state
         .objects
         .try_ref_object::<WlSurface>(cursor.surface.object_id())?;
@@ -9413,22 +9414,28 @@ fn build_cursor_plane_request(
         )
     };
     let named = matches!(
-        state.seat.visible_cursor_source_at(frame_time_msec),
+        state.seats.seat0.visible_cursor_source_at(frame_time_msec),
         Some(CursorSourceRef::Named { .. })
     );
     if named {
-        let pixels = cursor_theme_pixels(state.seat.theme_cursor_size(), scale);
-        let (image, next_frame_in_msec) =
-            state.seat.named_cursor_frame_at(pixels, frame_time_msec)?;
+        let pixels = cursor_theme_pixels(state.seats.seat0.theme_cursor_size(), scale);
+        let (image, next_frame_in_msec) = state
+            .seats
+            .seat0
+            .named_cursor_frame_at(pixels, frame_time_msec)?;
         return Some(build_named_cursor_plane_request(
-            state.seat.pointer_position(),
+            state.seats.seat0.pointer_position(),
             output_origin,
             scale,
             image,
             next_frame_in_msec,
         ));
     }
-    let cursor = match state.seat.visible_cursor_source_at(frame_time_msec)? {
+    let cursor = match state
+        .seats
+        .seat0
+        .visible_cursor_source_at(frame_time_msec)?
+    {
         CursorSourceRef::Surface { cursor } => cursor.clone(),
         CursorSourceRef::Named { .. } => return None,
     };
@@ -10335,7 +10342,7 @@ fn collect_input_popup_render_items(
     items: &mut Vec<SceneItem>,
     retired_candidates: &mut Vec<RetiredBufferCandidate>,
 ) {
-    let popups = state.seat.ime.input_popups().to_vec();
+    let popups = state.seats.seat0.ime.input_popups().to_vec();
     let output_color = output_color_description(state, output_id);
     for popup in popups {
         let Some(global) = popup.global else {
@@ -10398,7 +10405,7 @@ fn collect_dnd_render_items(
     items: &mut Vec<SceneItem>,
     retired_candidates: &mut Vec<RetiredBufferCandidate>,
 ) {
-    let Some(drag) = state.seat.active_drag() else {
+    let Some(drag) = state.seats.seat0.active_drag() else {
         return;
     };
     let Some(root_surface) = drag.icon_surface else {
@@ -10407,7 +10414,7 @@ fn collect_dnd_render_items(
     let Some(surface) = root_surface.try_ref(state) else {
         return;
     };
-    let (pointer_x, pointer_y) = state.seat.pointer_position();
+    let (pointer_x, pointer_y) = state.seats.seat0.pointer_position();
     let (root_x, root_y) = surface.root_position();
     let base_x = pointer_x.round() as i32 - root_x;
     let base_y = pointer_y.round() as i32 - root_y;
@@ -11224,7 +11231,7 @@ mod window_animation_tests {
     fn unchanged_focus_start_schedules_a_wakeup_without_damage() {
         let mut state = state_for_tests();
         let (output_id, surface) = mapped_focus_target(&mut state);
-        state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
 
         let mut manager = VisualAnimationPump::new();
         let mut dispatcher = Dispatcher::default();
@@ -11238,7 +11245,7 @@ mod window_animation_tests {
     fn changed_focus_sample_damages_the_output() {
         let mut state = state_for_tests();
         let (output_id, surface) = mapped_focus_target(&mut state);
-        state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
         let now = Instant::now();
         let mut manager = VisualAnimationPump::new();
         let mut dispatcher = Dispatcher::default();
@@ -11256,7 +11263,7 @@ mod window_animation_tests {
     fn settled_focus_track_stops_scheduling() {
         let mut state = state_for_tests();
         let (output_id, surface) = mapped_focus_target(&mut state);
-        state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
         state.config.animations.set_focus_duration_msec(0);
         let mut manager = VisualAnimationPump::new();
         let mut dispatcher = Dispatcher::default();
@@ -11274,7 +11281,7 @@ mod window_animation_tests {
     fn repeated_output_sampling_follows_elapsed_time() {
         let mut state = state_for_tests();
         let (output_id, surface) = mapped_focus_target(&mut state);
-        state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
         let now = Instant::now();
         let mut manager = VisualAnimationPump::new();
         let mut dispatcher = Dispatcher::default();
@@ -14985,7 +14992,7 @@ mod surface_tree_render_tests {
             assert!(root_surface.apply_pending_tree_state(&mut state));
         }
 
-        state.seat.set_cursor_surface(
+        state.seats.seat0.set_cursor_surface(
             crate::clients::Resolved::new(
                 ClientId::from_raw(1),
                 WlSurfaceId::from(1),

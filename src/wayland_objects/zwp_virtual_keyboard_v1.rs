@@ -58,12 +58,12 @@ impl ZwpVirtualKeyboardV1 {
         }
         let keys: Vec<u32> = self.pressed.iter().copied().collect();
         self.pressed.clear();
-        let Some(focus) = state.seat.keyboard_focus() else {
+        let Some(focus) = state.seats.seat0.keyboard_focus() else {
             return;
         };
         let time = seat::InputTime::now();
         for key in keys {
-            let serial = state.seat.next_serial();
+            let serial = state.seats.seat0.next_serial();
             seat::dispatch_client_event(
                 dispatcher,
                 focus.client_id(),
@@ -155,7 +155,7 @@ impl Object for ZwpVirtualKeyboardV1 {
                 if pressed {
                     crate::output_power::wake_on_input(state, dispatcher);
                 }
-                let Some(focus) = state.seat.keyboard_focus() else {
+                let Some(focus) = state.seats.seat0.keyboard_focus() else {
                     return Ok(());
                 };
                 let held = state.keyboard.pressed_keys();
@@ -166,7 +166,7 @@ impl Object for ZwpVirtualKeyboardV1 {
                 } else {
                     self.pressed.remove(&key);
                 }
-                let serial = state.seat.next_serial();
+                let serial = state.seats.seat0.next_serial();
                 seat::dispatch_client_event(
                     dispatcher,
                     focus.client_id(),
@@ -187,7 +187,7 @@ impl Object for ZwpVirtualKeyboardV1 {
                     );
                     return Ok(());
                 };
-                let Some(focus) = state.seat.keyboard_focus() else {
+                let Some(focus) = state.seats.seat0.keyboard_focus() else {
                     return Ok(());
                 };
                 let held = state.keyboard.pressed_keys();
@@ -204,7 +204,7 @@ impl Object for ZwpVirtualKeyboardV1 {
                         group,
                     },
                 );
-                let serial = state.seat.next_serial();
+                let serial = state.seats.seat0.next_serial();
                 seat::dispatch_client_event(
                     dispatcher,
                     focus.client_id(),
@@ -463,7 +463,8 @@ xkb_symbols "(unnamed)" {
     fn keymap_id(fixture: &Fixture) -> u64 {
         fixture
             .state
-            .seat
+            .seats
+            .seat0
             .client_keymap(fixture.app.client_id())
             .map(|keymap| keymap.id)
             .unwrap_or(0)
@@ -649,7 +650,8 @@ xkb_symbols "(unnamed)" {
         assert_eq!(events(&fixture.dispatcher, 8).len(), before);
         let surface = fixture
             .state
-            .seat
+            .seats
+            .seat0
             .keyboard_focus_history()
             .last()
             .copied()
@@ -678,7 +680,8 @@ xkb_symbols "(unnamed)" {
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
         let current = fixture
             .state
-            .seat
+            .seats
+            .seat0
             .client_keymap(fixture.app.client_id())
             .expect("virtual keymap")
             .fd

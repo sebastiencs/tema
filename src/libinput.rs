@@ -467,7 +467,7 @@ impl Model for Libinput {
                     crate::input::ToplevelDragEnd::Cancelled,
                 );
                 crate::input::gesture::abort_owned_swipe(state, dispatcher);
-                state.seat.clear_device_state();
+                state.seats.seat0.clear_device_state();
             }
             CloseSessionFds => {
                 self.dev_to_fd.lock().unwrap().clear();
@@ -878,7 +878,7 @@ mod device_stop_tests {
         let fd: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
         libinput.dev_to_fd.lock().unwrap().insert(7, fd);
         let mut state = crate::test_support::state_for_tests();
-        state.seat.pointer_button_count = 2;
+        state.seats.seat0.pointer_button_count = 2;
         let mut dispatcher = Dispatcher::default();
 
         libinput
@@ -888,7 +888,7 @@ mod device_stop_tests {
         assert!(dispatcher.test_has_queued_action(|action: &LibinputAction| {
             matches!(action, LibinputAction::CloseSessionFds)
         }));
-        assert_eq!(state.seat.pointer_button_count, 0);
+        assert_eq!(state.seats.seat0.pointer_button_count, 0);
         assert_eq!(libinput.dev_to_fd.lock().unwrap().len(), 1);
 
         libinput

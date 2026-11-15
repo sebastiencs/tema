@@ -1093,8 +1093,8 @@ mod tests {
             .clone()
             .unwrap();
 
-        shell.state.seat.pointer_pos = (40.0, 30.0);
-        shell.state.seat.pointer_interactive_grab = Some(ActiveGrabState::Move {
+        shell.state.seats.seat0.pointer_pos = (40.0, 30.0);
+        shell.state.seats.seat0.pointer_interactive_grab = Some(ActiveGrabState::Move {
             window: shell.window,
             root_surface: shell.surface,
             initial_pointer_pos: (0.0, 0.0),

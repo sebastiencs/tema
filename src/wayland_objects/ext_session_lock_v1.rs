@@ -330,7 +330,7 @@ fn create_lock_surface(
         .unwrap_or((0, 0));
     let width = u32::try_from(width).unwrap_or(0);
     let height = u32::try_from(height).unwrap_or(0);
-    let serial = state.seat.next_serial();
+    let serial = state.seats.next_serial();
     if !surface.ref_mut(state).assign_lock_surface_role() {
         client.protocol_violation_disconnect(
             dispatcher,
@@ -366,8 +366,8 @@ fn create_lock_surface(
 
 pub(crate) fn capture_focus(state: &State) -> PreLockFocus {
     PreLockFocus {
-        keyboard: state.seat.keyboard_focus(),
-        pointer: state.seat.pointer_focus.map(|focus| focus.target),
+        keyboard: state.seats.seat0.keyboard_focus(),
+        pointer: state.seats.seat0.pointer_focus.map(|focus| focus.target),
     }
 }
 

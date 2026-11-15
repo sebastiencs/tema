@@ -87,15 +87,15 @@ impl Object for ZwpInputMethodManagerV2 {
             }
             GetInputMethod { seat, input_method } => {
                 client.resolve_or_disconnect(seat, state, dispatcher)?;
-                let live = state.seat.ime.input_method().is_none();
+                let live = state.seats.seat0.ime.input_method().is_none();
                 let (resolved, _) = client
                     .insert_object(state, ZwpInputMethodV2::new(input_method, self.version, !live));
                 if !live {
                     resolved.rref(state).send_unavailable(dispatcher);
                     return Ok(());
                 }
-                state.seat.ime.set_input_method(resolved);
-                if let Some(text_input) = state.seat.ime.active_text_input() {
+                state.seats.seat0.ime.set_input_method(resolved);
+                if let Some(text_input) = state.seats.seat0.ime.active_text_input() {
                     ime::relay_existing_activation(state, dispatcher, resolved, text_input);
                 }
             }

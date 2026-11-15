@@ -72,15 +72,15 @@ impl PostAction for RecheckPointerLock {
 
 pub(crate) fn maybe_activate_pointer_lock(state: &mut State, dispatcher: &mut Dispatcher) {
     if compositor_blocks_pointer_capture(state)
-        || state.seat.active_pointer_lock.is_some()
-        || state.seat.active_pointer_confine.is_some()
+        || state.seats.seat0.active_pointer_lock.is_some()
+        || state.seats.seat0.active_pointer_confine.is_some()
     {
         return;
     }
-    let Some(pointer_focus) = state.seat.pointer_focus else {
+    let Some(pointer_focus) = state.seats.seat0.pointer_focus else {
         return;
     };
-    let Some(keyboard_focus) = state.seat.keyboard_focus else {
+    let Some(keyboard_focus) = state.seats.seat0.keyboard_focus else {
         return;
     };
     if pointer_focus.target.surface != keyboard_focus.surface {
@@ -110,7 +110,8 @@ pub(crate) fn maybe_activate_pointer_lock(state: &mut State, dispatcher: &mut Di
     };
 
     let rect = pointer_focus.rect;
-    let logical_pointer = state.logical_pointer_for_surface(surface_id, state.seat.pointer_pos);
+    let logical_pointer =
+        state.logical_pointer_for_surface(surface_id, state.seats.seat0.pointer_pos);
     let local_x = (logical_pointer.0 - rect.x as f64).floor() as i32;
     let local_y = (logical_pointer.1 - rect.y as f64).floor() as i32;
     if !point_in_effective_region(region.as_ref(), &input_region, local_x, local_y) {
@@ -131,7 +132,7 @@ pub(crate) fn maybe_activate_pointer_lock(state: &mut State, dispatcher: &mut Di
         };
         lock.set_status(ConstraintStatus::Active);
     }
-    state.seat.active_pointer_lock = Some(lock_id);
+    state.seats.seat0.active_pointer_lock = Some(lock_id);
     dispatch_client_event(
         dispatcher,
         pointer_focus.target.client_id(),
@@ -159,9 +160,9 @@ pub(crate) fn recheck_pointer_capture(state: &mut State, dispatcher: &mut Dispat
 
 pub(crate) fn compositor_blocks_pointer_capture(state: &State) -> bool {
     state.session_lock.input_gated()
-        || state.seat.pointer_interactive_grab.is_some()
-        || state.seat.popup_grab_client().is_some()
-        || state.seat.active_drag().is_some()
+        || state.seats.seat0.pointer_interactive_grab.is_some()
+        || state.seats.seat0.popup_grab_client().is_some()
+        || state.seats.seat0.active_drag().is_some()
 }
 
 pub(crate) fn release_pointer_lock_unless_surface(
@@ -201,7 +202,7 @@ pub(crate) fn release_grabbed_pointer_lock(
     dispatcher: &mut Dispatcher,
     release: PointerLockRelease,
 ) {
-    if state.seat.active_pointer_lock != Some(id) {
+    if state.seats.seat0.active_pointer_lock != Some(id) {
         return;
     }
     let fields = LockFields {
@@ -215,7 +216,7 @@ pub(crate) fn release_grabbed_pointer_lock(
 }
 
 fn active_lock_fields(state: &State) -> Option<LockFields> {
-    let id = state.seat.active_pointer_lock?;
+    let id = state.seats.seat0.active_pointer_lock?;
     let lock = id.try_ref(state)?;
     Some(LockFields {
         id,
@@ -233,10 +234,10 @@ fn end_lock(
     release: PointerLockRelease,
     geometry: Option<PointerLockWarpGeometry>,
 ) {
-    if state.seat.active_pointer_lock != Some(fields.id) {
+    if state.seats.seat0.active_pointer_lock != Some(fields.id) {
         return;
     }
-    state.seat.active_pointer_lock = None;
+    state.seats.seat0.active_pointer_lock = None;
     if release.apply_lifetime {
         if let Some(lock) = fields.id.try_ref_mut(state) {
             let status = match fields.lifetime {
@@ -278,7 +279,8 @@ fn warp_to_committed_hint(
         return;
     }
     let focus = state
-        .seat
+        .seats
+        .seat0
         .pointer_focus
         .filter(|focus| focus.target.surface == fields.surface);
     let origin = focus
@@ -310,7 +312,8 @@ fn warp_pointer(
     local_y: f64,
 ) {
     let logical_global = (focus.rect.x as f64 + local_x, focus.rect.y as f64 + local_y);
-    state.seat.pointer_pos = state.visual_pointer_for_surface(focus.target.surface, logical_global);
+    state.seats.seat0.pointer_pos =
+        state.visual_pointer_for_surface(focus.target.surface, logical_global);
     crate::seat::clamp_pointer_to_outputs(state);
     let (x, y) = (local_x as f32, local_y as f32);
     dispatch_client_event(
@@ -422,8 +425,8 @@ mod tests {
             .unwrap()
             .set_pointer_constraint(SurfacePointerConstraint::Lock(lock));
         state.register_root_surface(surface);
-        state.seat.pointer_pos = pointer;
-        state.seat.pointer_focus = Some(SurfaceFocusPick {
+        state.seats.seat0.pointer_pos = pointer;
+        state.seats.seat0.pointer_focus = Some(SurfaceFocusPick {
             target: SurfaceFocus::new(surface),
             rect: SurfaceRect { x: 0, y: 0, width: 100, height: 80 },
         });
@@ -456,15 +459,15 @@ mod tests {
             .try_ref_mut(&mut setup.state)
             .unwrap()
             .test_set_input_region(rect_region(0, 0, 10, 10));
-        assert!(setup.state.seat.cursor_is_visible());
+        assert!(setup.state.seats.seat0.cursor_is_visible());
         maybe_activate_pointer_lock(&mut setup.state, &mut setup.dispatcher);
-        assert!(setup.state.seat.active_pointer_lock.is_none());
+        assert!(setup.state.seats.seat0.active_pointer_lock.is_none());
 
         focus_keyboard(&mut setup);
-        assert_eq!(setup.state.seat.active_pointer_lock, Some(setup.lock));
+        assert_eq!(setup.state.seats.seat0.active_pointer_lock, Some(setup.lock));
         assert_eq!(setup.lock.try_ref(&setup.state).unwrap().status(), ConstraintStatus::Active);
         assert_eq!(lock_events(&setup.dispatcher, true), 1);
-        assert!(setup.state.seat.cursor_is_visible());
+        assert!(setup.state.seats.seat0.cursor_is_visible());
 
         let mut outside = prepare(ConstraintLifetime::Persistent, None, (40.0, 40.0));
         outside
@@ -473,13 +476,18 @@ mod tests {
             .unwrap()
             .test_set_input_region(rect_region(0, 0, 10, 10));
         focus_keyboard(&mut outside);
-        assert!(outside.state.seat.active_pointer_lock.is_none());
+        assert!(outside.state.seats.seat0.active_pointer_lock.is_none());
         assert_eq!(lock_events(&outside.dispatcher, true), 0);
 
         let mut keyboard_only = prepare(ConstraintLifetime::Oneshot, None, (4.0, 4.0));
-        keyboard_only.state.seat.pointer_focus = None;
+        keyboard_only.state.seats.seat0.pointer_focus = None;
         focus_keyboard(&mut keyboard_only);
-        assert!(keyboard_only.state.seat.active_pointer_lock.is_none());
+        assert!(keyboard_only
+            .state
+            .seats
+            .seat0
+            .active_pointer_lock
+            .is_none());
     }
 
     #[test]
@@ -487,8 +495,8 @@ mod tests {
         let mut setup =
             prepare(ConstraintLifetime::Persistent, Some(rect_region(10, 10, 20, 20)), (1.0, 1.0));
         focus_keyboard(&mut setup);
-        assert!(setup.state.seat.active_pointer_lock.is_none());
-        assert_eq!(setup.state.seat.pointer_pos, (1.0, 1.0));
+        assert!(setup.state.seats.seat0.active_pointer_lock.is_none());
+        assert_eq!(setup.state.seats.seat0.pointer_pos, (1.0, 1.0));
 
         setup.state.insert_managed_window(
             setup.surface,
@@ -516,8 +524,8 @@ mod tests {
             },
         );
         maybe_activate_pointer_lock(&mut setup.state, &mut setup.dispatcher);
-        assert_eq!(setup.state.seat.pointer_pos, (20.0, 20.0));
-        assert_eq!(setup.state.seat.active_pointer_lock, Some(setup.lock));
+        assert_eq!(setup.state.seats.seat0.pointer_pos, (20.0, 20.0));
+        assert_eq!(setup.state.seats.seat0.active_pointer_lock, Some(setup.lock));
         assert_eq!(lock_events(&setup.dispatcher, true), 1);
         assert!(setup
             .dispatcher
@@ -557,7 +565,8 @@ mod tests {
         );
         setup
             .state
-            .seat
+            .seats
+            .seat0
             .register_relative_pointer(pointer, relative);
         focus_keyboard(&mut setup);
         let motion_before = setup
@@ -579,7 +588,7 @@ mod tests {
             20,
             20,
         );
-        assert_eq!(setup.state.seat.pointer_pos, (10.0, 12.0));
+        assert_eq!(setup.state.seats.seat0.pointer_pos, (10.0, 12.0));
         assert!(setup
             .dispatcher
             .test_has_queued_action_for::<ClientAction, ClientId>(
@@ -641,8 +650,8 @@ mod tests {
             ));
 
         handle_pointer_motion_absolute(&mut setup.state, &mut setup.dispatcher, 80.0, 70.0, 23);
-        assert_eq!(setup.state.seat.pointer_pos, (10.0, 12.0));
-        assert!(setup.state.seat.cursor_is_visible());
+        assert_eq!(setup.state.seats.seat0.pointer_pos, (10.0, 12.0));
+        assert!(setup.state.seats.seat0.cursor_is_visible());
     }
 
     #[test]
@@ -658,7 +667,8 @@ mod tests {
         );
         setup
             .state
-            .seat
+            .seats
+            .seat0
             .register_relative_pointer(pointer, relative);
         focus_keyboard(&mut setup);
         let absolute_before = setup
@@ -682,7 +692,7 @@ mod tests {
             21,
         );
 
-        assert_eq!(setup.state.seat.pointer_pos, (10.0, 12.0));
+        assert_eq!(setup.state.seats.seat0.pointer_pos, (10.0, 12.0));
         assert_eq!(
             setup
                 .dispatcher
@@ -721,8 +731,8 @@ mod tests {
             .apply_hint((12.5, 8.0));
         focus_keyboard(&mut setup);
         set_keyboard_focus(&mut setup.state, &mut setup.dispatcher, None);
-        assert!(setup.state.seat.active_pointer_lock.is_none());
-        assert_eq!(setup.state.seat.pointer_pos, (12.5, 8.0));
+        assert!(setup.state.seats.seat0.active_pointer_lock.is_none());
+        assert_eq!(setup.state.seats.seat0.pointer_pos, (12.5, 8.0));
         assert_eq!(lock_events(&setup.dispatcher, false), 1);
         assert_eq!(setup.lock.try_ref(&setup.state).unwrap().status(), ConstraintStatus::Terminal);
         assert_eq!(
@@ -744,7 +754,7 @@ mod tests {
             &mut setup.dispatcher,
             Some(SurfaceFocus::new(setup.surface)),
         );
-        assert!(setup.state.seat.active_pointer_lock.is_none());
+        assert!(setup.state.seats.seat0.active_pointer_lock.is_none());
         assert_eq!(setup.lock.try_ref(&setup.state).unwrap().status(), ConstraintStatus::Terminal);
     }
 
@@ -760,7 +770,7 @@ mod tests {
             .apply_hint((50.0, 50.0));
         focus_keyboard(&mut setup);
         set_keyboard_focus(&mut setup.state, &mut setup.dispatcher, None);
-        assert_eq!(setup.state.seat.pointer_pos, (1.0, 1.0));
+        assert_eq!(setup.state.seats.seat0.pointer_pos, (1.0, 1.0));
         assert_eq!(setup.lock.try_ref(&setup.state).unwrap().status(), ConstraintStatus::Inactive);
     }
 
@@ -771,7 +781,7 @@ mod tests {
         set_keyboard_focus(&mut setup.state, &mut setup.dispatcher, None);
         assert_eq!(setup.lock.try_ref(&setup.state).unwrap().status(), ConstraintStatus::Inactive);
         focus_keyboard(&mut setup);
-        assert_eq!(setup.state.seat.active_pointer_lock, Some(setup.lock));
+        assert_eq!(setup.state.seats.seat0.active_pointer_lock, Some(setup.lock));
         assert_eq!(lock_events(&setup.dispatcher, true), 2);
         assert_eq!(setup.lock.try_ref(&setup.state).unwrap().status(), ConstraintStatus::Active);
     }
@@ -780,14 +790,14 @@ mod tests {
     fn session_pause_unlocks_and_later_motion_moves_the_pointer() {
         let mut setup = prepare(ConstraintLifetime::Oneshot, None, (10.0, 10.0));
         focus_keyboard(&mut setup);
-        setup.state.seat.clear_cursor();
+        setup.state.seats.seat0.clear_cursor();
         quiesce_for_session_pause(&mut setup.state, &mut setup.dispatcher);
-        assert!(setup.state.seat.cursor_is_visible());
-        assert!(setup.state.seat.active_pointer_lock.is_none());
+        assert!(setup.state.seats.seat0.cursor_is_visible());
+        assert!(setup.state.seats.seat0.active_pointer_lock.is_none());
         assert_eq!(lock_events(&setup.dispatcher, false), 1);
         assert_eq!(setup.lock.try_ref(&setup.state).unwrap().status(), ConstraintStatus::Terminal);
         handle_pointer_motion(&mut setup.state, &mut setup.dispatcher, 5.0, 0.0, 5.0, 0.0, 30, 30);
-        assert_eq!(setup.state.seat.pointer_pos.0, 15.0);
+        assert_eq!(setup.state.seats.seat0.pointer_pos.0, 15.0);
     }
 
     #[test]
@@ -795,16 +805,16 @@ mod tests {
         let mut setup = prepare(ConstraintLifetime::Persistent, None, (10.0, 10.0));
         focus_keyboard(&mut setup);
         quiesce_for_session_pause(&mut setup.state, &mut setup.dispatcher);
-        assert!(setup.state.seat.active_pointer_lock.is_none());
+        assert!(setup.state.seats.seat0.active_pointer_lock.is_none());
         assert_eq!(setup.lock.try_ref(&setup.state).unwrap().status(), ConstraintStatus::Inactive);
         assert_eq!(lock_events(&setup.dispatcher, false), 1);
 
-        setup.state.seat.pointer_focus = Some(SurfaceFocusPick {
+        setup.state.seats.seat0.pointer_focus = Some(SurfaceFocusPick {
             target: SurfaceFocus::new(setup.surface),
             rect: SurfaceRect { x: 0, y: 0, width: 100, height: 80 },
         });
         focus_keyboard(&mut setup);
-        assert_eq!(setup.state.seat.active_pointer_lock, Some(setup.lock));
+        assert_eq!(setup.state.seats.seat0.active_pointer_lock, Some(setup.lock));
         assert_eq!(lock_events(&setup.dispatcher, true), 2);
     }
 
@@ -817,7 +827,7 @@ mod tests {
             &mut setup.dispatcher,
             crate::config::CompositorAction::WorkspaceNext,
         );
-        assert_eq!(setup.state.seat.active_pointer_lock, Some(setup.lock));
+        assert_eq!(setup.state.seats.seat0.active_pointer_lock, Some(setup.lock));
         assert_eq!(lock_events(&setup.dispatcher, true), 1);
         assert_eq!(lock_events(&setup.dispatcher, false), 0);
     }
@@ -843,13 +853,13 @@ mod tests {
             }
             client_dispatcher.drain_post_actions(&mut setup.client, &mut setup.state);
         }
-        assert!(setup.state.seat.active_pointer_lock.is_none());
-        assert!(setup.state.seat.pointer_focus.is_none());
-        assert!(setup.state.seat.keyboard_focus().is_none());
+        assert!(setup.state.seats.seat0.active_pointer_lock.is_none());
+        assert!(setup.state.seats.seat0.pointer_focus.is_none());
+        assert!(setup.state.seats.seat0.keyboard_focus().is_none());
         assert_eq!(lock_events(&setup.dispatcher, false), 1);
-        assert_eq!(setup.state.seat.pointer_pos, (4.0, 4.0));
+        assert_eq!(setup.state.seats.seat0.pointer_pos, (4.0, 4.0));
         handle_pointer_motion(&mut setup.state, &mut setup.dispatcher, 2.0, 0.0, 2.0, 0.0, 30, 30);
-        assert_eq!(setup.state.seat.pointer_pos.0, 6.0);
+        assert_eq!(setup.state.seats.seat0.pointer_pos.0, 6.0);
     }
 
     #[test]
@@ -864,11 +874,11 @@ mod tests {
                 .grab_object::<ZwpLockedPointerV1>(setup.lock.object_id());
             lock.on_client_disconnect(&mut setup.client, &mut setup.state, &mut client_dispatcher);
         }
-        assert!(setup.state.seat.active_pointer_lock.is_none());
+        assert!(setup.state.seats.seat0.active_pointer_lock.is_none());
         assert_eq!(lock_events(&setup.dispatcher, false), 0);
         assert_eq!(setup.lock.try_ref(&setup.state).unwrap().status(), ConstraintStatus::Terminal);
         handle_pointer_motion(&mut setup.state, &mut setup.dispatcher, 3.0, 0.0, 3.0, 0.0, 30, 30);
-        assert_eq!(setup.state.seat.pointer_pos.0, 13.0);
+        assert_eq!(setup.state.seats.seat0.pointer_pos.0, 13.0);
     }
 
     #[test]
@@ -897,8 +907,8 @@ mod tests {
                 .on(&mut setup.client, &mut setup.state, request, &mut client_dispatcher)
                 .unwrap();
         }
-        assert!(setup.state.seat.active_pointer_lock.is_none());
-        assert_eq!(setup.state.seat.pointer_pos, (6.0, 7.0));
+        assert!(setup.state.seats.seat0.active_pointer_lock.is_none());
+        assert_eq!(setup.state.seats.seat0.pointer_pos, (6.0, 7.0));
         assert_eq!(lock_events(&setup.dispatcher, false), 0);
     }
 
@@ -926,15 +936,15 @@ mod tests {
             crate::input::InteractionIntent::StartMove(move_target(setup.surface)),
             crate::input::PROTOCOL_INTERACTION_START_OPTIONS,
         ));
-        assert!(setup.state.seat.active_pointer_lock.is_none());
+        assert!(setup.state.seats.seat0.active_pointer_lock.is_none());
         assert_eq!(setup.lock.try_ref(&setup.state).unwrap().status(), ConstraintStatus::Terminal);
         assert_eq!(lock_events(&setup.dispatcher, false), 1);
         handle_pointer_motion(&mut setup.state, &mut setup.dispatcher, 8.0, 0.0, 8.0, 0.0, 40, 40);
-        assert_eq!(setup.state.seat.pointer_pos.0, 18.0);
+        assert_eq!(setup.state.seats.seat0.pointer_pos.0, 18.0);
         crate::input::finish_pointer_interactive_grab(&mut setup.state, &mut setup.dispatcher, 50);
         handle_pointer_motion(&mut setup.state, &mut setup.dispatcher, 4.0, 0.0, 4.0, 0.0, 60, 60);
-        assert_eq!(setup.state.seat.pointer_pos.0, 22.0);
-        assert!(setup.state.seat.active_pointer_lock.is_none());
+        assert_eq!(setup.state.seats.seat0.pointer_pos.0, 22.0);
+        assert!(setup.state.seats.seat0.active_pointer_lock.is_none());
     }
 
     #[test]
@@ -953,17 +963,17 @@ mod tests {
             popup,
             setup.surface,
         );
-        assert!(setup.state.seat.active_pointer_lock.is_none());
+        assert!(setup.state.seats.seat0.active_pointer_lock.is_none());
         assert_eq!(setup.lock.try_ref(&setup.state).unwrap().status(), ConstraintStatus::Inactive);
         maybe_activate_pointer_lock(&mut setup.state, &mut setup.dispatcher);
-        assert!(setup.state.seat.active_pointer_lock.is_none());
+        assert!(setup.state.seats.seat0.active_pointer_lock.is_none());
         crate::seat::remove_popup_grab(
             &mut setup.state,
             &mut setup.dispatcher,
             popup,
             Some(SurfaceFocus::new(setup.surface)),
         );
-        assert_eq!(setup.state.seat.active_pointer_lock, Some(setup.lock));
+        assert_eq!(setup.state.seats.seat0.active_pointer_lock, Some(setup.lock));
         assert_eq!(lock_events(&setup.dispatcher, true), 2);
     }
 }

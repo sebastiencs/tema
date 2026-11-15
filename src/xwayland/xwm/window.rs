@@ -368,7 +368,7 @@ impl Wm {
         let Some(root) = self.windows.get(&id).and_then(|window| window.surface) else {
             return false;
         };
-        let Some(focus) = ctx.state.seat.keyboard_focus.as_ref() else { return false };
+        let Some(focus) = ctx.state.seats.seat0.keyboard_focus.as_ref() else { return false };
         ctx.state.root_surface_for_surface(focus.surface) == Some(root)
     }
 
@@ -1381,7 +1381,7 @@ fn publish_layout(workspace_id: Option<crate::state::WorkspaceId>, ctx: &mut WmC
 
 fn release_unmanaged_keyboard_focus(surface: Option<Resolved<WlSurfaceId>>, ctx: &mut WmCtx<'_>) {
     let Some(surface) = surface else { return };
-    let Some(focus) = ctx.state.seat.keyboard_focus else { return };
+    let Some(focus) = ctx.state.seats.seat0.keyboard_focus else { return };
     let root = ctx
         .state
         .root_surface_for_surface(focus.surface)

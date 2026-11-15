@@ -97,22 +97,25 @@ pub(crate) fn warp_pointer_for_client(
     if state.session_lock.input_gated() {
         return Err(WarpRefusal::SessionLocked);
     }
-    if state.seat.pointer_interactive_grab.is_some() || state.seat.active_drag().is_some() {
+    if state.seats.seat0.pointer_interactive_grab.is_some()
+        || state.seats.seat0.active_drag().is_some()
+    {
         return Err(WarpRefusal::CompositorGrab);
     }
-    let Some(focus) = state.seat.pointer_focus else {
+    let Some(focus) = state.seats.seat0.pointer_focus else {
         return Err(WarpRefusal::NotPointerFocus);
     };
     if !same_tree(state, surface, focus.target.surface) {
         return Err(WarpRefusal::NotPointerFocus);
     }
     if !state
-        .seat
+        .seats
+        .seat0
         .pointer_enter_serial_matches(surface.client_id(), serial)
     {
         return Err(WarpRefusal::WrongSerial);
     }
-    if state.seat.active_pointer_lock.is_some() {
+    if state.seats.seat0.active_pointer_lock.is_some() {
         return Err(WarpRefusal::PointerLocked);
     }
     let rect = if surface == focus.target.surface {
@@ -143,12 +146,12 @@ pub(crate) fn warp_pointer_for_client(
     if !crate::input::pointer_confine::active_confine_allows(state, hit.target.surface, hit_local) {
         return Err(WarpRefusal::OutsideConfinement);
     }
-    let old_pointer_pos = state.seat.pointer_position();
+    let old_pointer_pos = state.seats.seat0.pointer_position();
     if hit.target.surface == focus.target.surface {
-        state.seat.pointer_focus = Some(hit);
+        state.seats.seat0.pointer_focus = Some(hit);
         crate::input::pointer_confine::warp_pointer(state, dispatcher, hit, hit_local);
     } else {
-        state.seat.pointer_pos = destination;
+        state.seats.seat0.pointer_pos = destination;
         crate::seat::clamp_pointer_to_outputs(state);
         crate::input::refresh_pointer_focus_at(
             state,
@@ -243,12 +246,13 @@ mod tests {
         pointer_id: Resolved<WlPointerId>,
         pointer: (f64, f64),
     ) -> Setup {
-        state.seat.pointer_pos = pointer;
+        state.seats.seat0.pointer_pos = pointer;
         let focus = crate::input::pick::surface_focus_pick_at(&state, pointer)
             .expect("a surface is under the pointer");
-        state.seat.pointer_focus = Some(focus);
+        state.seats.seat0.pointer_focus = Some(focus);
         state
-            .seat
+            .seats
+            .seat0
             .record_pointer_enter(ClientId::from_raw(CLIENT), ENTER_SERIAL);
         Setup {
             state,
@@ -414,7 +418,7 @@ mod tests {
         let mut s = prepare((10.0, 10.0));
         let rect = s.focus.rect;
         assert_eq!(warp(&mut s, (30.5, 40.25), ENTER_SERIAL), Ok(()));
-        assert_eq!(s.state.seat.pointer_pos, global(rect, (30.5, 40.25)));
+        assert_eq!(s.state.seats.seat0.pointer_pos, global(rect, (30.5, 40.25)));
         assert_eq!(warp_events(&s.dispatcher), vec![(30.5, 40.25)]);
         assert_eq!(count(&s.dispatcher, |e| matches!(e, SeatClientEvent::PointerFrame)), 1);
         assert_eq!(count(&s.dispatcher, |e| matches!(e, SeatClientEvent::PointerMotion { .. })), 0);
@@ -424,7 +428,7 @@ mod tests {
         );
         assert_eq!(count(&s.dispatcher, |e| matches!(e, SeatClientEvent::PointerEnter { .. })), 0);
         assert_eq!(count(&s.dispatcher, |e| matches!(e, SeatClientEvent::PointerLeave { .. })), 0);
-        assert_eq!(s.state.seat.pointer_focus, Some(s.focus));
+        assert_eq!(s.state.seats.seat0.pointer_focus, Some(s.focus));
     }
 
     #[test]
@@ -432,10 +436,11 @@ mod tests {
         let mut s = prepare((10.0, 10.0));
         assert_eq!(warp(&mut s, (30.0, 30.0), ENTER_SERIAL + 1), Err(WarpRefusal::WrongSerial));
         s.state
-            .seat
+            .seats
+            .seat0
             .record_pointer_enter(ClientId::from_raw(99), ENTER_SERIAL);
         assert_eq!(warp(&mut s, (30.0, 30.0), ENTER_SERIAL), Err(WarpRefusal::WrongSerial));
-        assert_eq!(s.state.seat.pointer_pos, (10.0, 10.0));
+        assert_eq!(s.state.seats.seat0.pointer_pos, (10.0, 10.0));
         assert!(warp_events(&s.dispatcher).is_empty());
     }
 
@@ -455,7 +460,7 @@ mod tests {
             warp_to(&mut s, second, (5.0, 5.0), ENTER_SERIAL),
             Err(WarpRefusal::NotPointerFocus)
         );
-        s.state.seat.pointer_focus = None;
+        s.state.seats.seat0.pointer_focus = None;
         assert_eq!(warp(&mut s, (5.0, 5.0), ENTER_SERIAL), Err(WarpRefusal::NotPointerFocus));
     }
 
@@ -482,7 +487,7 @@ mod tests {
             .unwrap()
             .test_set_input_region(rect_region(0, 0, 50, 50));
         assert_eq!(warp(&mut s, (60.0, 60.0), ENTER_SERIAL), Err(WarpRefusal::NotTopmostAtPoint));
-        assert_eq!(s.state.seat.pointer_pos, (10.0, 10.0));
+        assert_eq!(s.state.seats.seat0.pointer_pos, (10.0, 10.0));
         assert_eq!(warp(&mut s, (20.0, 20.0), ENTER_SERIAL), Ok(()));
     }
 
@@ -491,7 +496,7 @@ mod tests {
         let mut s = prepare((10.0, 10.0));
         s.state.session_active = false;
         assert_eq!(warp(&mut s, (30.0, 30.0), ENTER_SERIAL), Err(WarpRefusal::SessionInactive));
-        assert_eq!(s.state.seat.pointer_pos, (10.0, 10.0));
+        assert_eq!(s.state.seats.seat0.pointer_pos, (10.0, 10.0));
         assert!(warp_events(&s.dispatcher).is_empty());
     }
 
@@ -500,13 +505,13 @@ mod tests {
         let mut s = prepare((10.0, 10.0));
         s.state.session_lock.mark_locked_for_tests();
         assert_eq!(warp(&mut s, (30.0, 30.0), ENTER_SERIAL), Err(WarpRefusal::SessionLocked));
-        assert_eq!(s.state.seat.pointer_pos, (10.0, 10.0));
+        assert_eq!(s.state.seats.seat0.pointer_pos, (10.0, 10.0));
     }
 
     #[test]
     fn a_drag_refuses_the_warp() {
         let mut s = prepare((10.0, 10.0));
-        s.state.seat.set_active_drag(DragState {
+        s.state.seats.seat0.set_active_drag(DragState {
             source: DragSource::None { initiator_client_id: ClientId::from_raw(CLIENT) },
             origin_surface: s.surface,
             icon_surface: None,
@@ -521,7 +526,7 @@ mod tests {
     fn a_popup_grab_does_not_refuse_the_warp() {
         let mut s = prepare((10.0, 10.0));
         let rect = s.focus.rect;
-        s.state.seat.start_popup_grab(
+        s.state.seats.seat0.start_popup_grab(
             ClientId::from_raw(CLIENT),
             Resolved::new(
                 ClientId::from_raw(CLIENT),
@@ -531,13 +536,13 @@ mod tests {
             s.surface,
         );
         assert_eq!(warp(&mut s, (30.0, 30.0), ENTER_SERIAL), Ok(()));
-        assert_eq!(s.state.seat.pointer_pos, global(rect, (30.0, 30.0)));
+        assert_eq!(s.state.seats.seat0.pointer_pos, global(rect, (30.0, 30.0)));
     }
 
     #[test]
     fn a_locked_pointer_refuses_the_warp() {
         let mut s = prepare((10.0, 10.0));
-        s.state.seat.active_pointer_lock = Some(Resolved::new(
+        s.state.seats.seat0.active_pointer_lock = Some(Resolved::new(
             ClientId::from_raw(CLIENT),
             ZwpLockedPointerV1Id::from(10),
             ObjectId::from(999usize),
@@ -551,10 +556,10 @@ mod tests {
         let rect = s.focus.rect;
         let surface = s.surface;
         confine(&mut s, surface, rect_region(0, 0, 50, 50));
-        assert!(s.state.seat.active_pointer_confine.is_some());
+        assert!(s.state.seats.seat0.active_pointer_confine.is_some());
         assert_eq!(warp(&mut s, (70.0, 70.0), ENTER_SERIAL), Err(WarpRefusal::OutsideConfinement));
         assert_eq!(warp(&mut s, (20.0, 20.0), ENTER_SERIAL), Ok(()));
-        assert_eq!(s.state.seat.pointer_pos, global(rect, (20.0, 20.0)));
+        assert_eq!(s.state.seats.seat0.pointer_pos, global(rect, (20.0, 20.0)));
     }
 
     #[test]
@@ -562,9 +567,9 @@ mod tests {
         let mut s = prepare((70.0, 70.0));
         let surface = s.surface;
         let c = confine(&mut s, surface, rect_region(0, 0, 50, 50));
-        assert!(s.state.seat.active_pointer_confine.is_none());
+        assert!(s.state.seats.seat0.active_pointer_confine.is_none());
         assert_eq!(warp(&mut s, (20.0, 20.0), ENTER_SERIAL), Ok(()));
-        assert_eq!(s.state.seat.active_pointer_confine, Some(c));
+        assert_eq!(s.state.seats.seat0.active_pointer_confine, Some(c));
     }
 
     #[test]
@@ -591,7 +596,7 @@ mod tests {
 
         // b) The point is outside the child: focus moves to the root.
         assert_eq!(warp_to(&mut s, root, (60.0, 60.0), ENTER_SERIAL), Ok(()));
-        assert_eq!(s.state.seat.pointer_focus.unwrap().target.surface, s.surface);
+        assert_eq!(s.state.seats.seat0.pointer_focus.unwrap().target.surface, s.surface);
         assert_eq!(count(&s.dispatcher, |e| matches!(e, SeatClientEvent::PointerLeave { .. })), 1);
         assert_eq!(count(&s.dispatcher, |e| matches!(e, SeatClientEvent::PointerEnter { .. })), 1);
         assert_eq!(enter_events(&s.dispatcher), vec![(60.0, 60.0)]);
@@ -599,7 +604,8 @@ mod tests {
         assert_eq!(count(&s.dispatcher, |e| matches!(e, SeatClientEvent::PointerMotion { .. })), 0);
         assert!(!s
             .state
-            .seat
+            .seats
+            .seat0
             .pointer_enter_serial_matches(ClientId::from_raw(CLIENT), ENTER_SERIAL));
     }
 
@@ -611,7 +617,7 @@ mod tests {
         assert_eq!(s.focus.target.surface, s.surface);
         let root = s.surface;
         confine(&mut s, root, rect_region(0, 0, 100, 80));
-        assert!(s.state.seat.active_pointer_confine.is_some());
+        assert!(s.state.seats.seat0.active_pointer_confine.is_some());
         assert_eq!(warp(&mut s, (20.0, 20.0), ENTER_SERIAL), Err(WarpRefusal::OutsideConfinement));
     }
 
@@ -633,7 +639,7 @@ mod tests {
 
         // b) (30.4, 40.6) rounds to (30, 41).
         assert_eq!(warp(&mut s, (30.4, 40.6), ENTER_SERIAL), Ok(()));
-        assert_eq!(s.state.seat.pointer_pos, global(rect, (30.0, 41.0)));
+        assert_eq!(s.state.seats.seat0.pointer_pos, global(rect, (30.0, 41.0)));
         assert_eq!(warp_events(&s.dispatcher), vec![(30.0, 41.0)]);
         assert!(damage_requested(&s.dispatcher, output));
     }
@@ -660,7 +666,7 @@ mod tests {
     fn an_interactive_grab_refuses_the_warp() {
         let mut s = prepare((10.0, 10.0));
         let window = crate::test_support::insert_window(&mut s.state, s.surface);
-        s.state.seat.pointer_interactive_grab = Some(crate::input::ActiveGrabState::Move {
+        s.state.seats.seat0.pointer_interactive_grab = Some(crate::input::ActiveGrabState::Move {
             window,
             root_surface: s.surface,
             initial_pointer_pos: (0.0, 0.0),
@@ -672,7 +678,7 @@ mod tests {
             },
         });
         assert_eq!(warp(&mut s, (30.0, 30.0), ENTER_SERIAL), Err(WarpRefusal::CompositorGrab));
-        assert_eq!(s.state.seat.pointer_pos, (10.0, 10.0));
+        assert_eq!(s.state.seats.seat0.pointer_pos, (10.0, 10.0));
     }
 
     #[test]
@@ -684,7 +690,7 @@ mod tests {
             warp_to(&mut s, foreign, (5.0, 5.0), ENTER_SERIAL),
             Err(WarpRefusal::NotPointerFocus)
         );
-        assert_eq!(s.state.seat.pointer_pos, (10.0, 10.0));
+        assert_eq!(s.state.seats.seat0.pointer_pos, (10.0, 10.0));
     }
 
     #[test]
@@ -712,7 +718,7 @@ mod tests {
         assert_eq!(s.focus.target.surface, s.surface);
         // (30, 30) lies inside the other client's root, which is on top.
         assert_eq!(warp(&mut s, (30.0, 30.0), ENTER_SERIAL), Err(WarpRefusal::NotTopmostAtPoint));
-        assert_eq!(s.state.seat.pointer_pos, (70.0, 70.0));
+        assert_eq!(s.state.seats.seat0.pointer_pos, (70.0, 70.0));
     }
 
     #[test]

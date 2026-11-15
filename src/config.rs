@@ -1751,13 +1751,14 @@ pub fn reload_from_disk(
 pub fn apply_general_settings(state: &mut State, dispatcher: &mut Dispatcher) {
     let general = state.config.general.clone();
     let changed = state
-        .seat
+        .seats
+        .seat0
         .set_cursor_theme(general.cursor_theme.clone(), general.cursor_size);
     if changed {
         dispatcher.dispatch(crate::xwayland::XwaylandAction::RefreshHints);
     }
-    if changed && state.seat.cursor_is_visible() {
-        request_outputs_for_points(state, [state.seat.pointer_position()], dispatcher);
+    if changed && state.seats.seat0.cursor_is_visible() {
+        request_outputs_for_points(state, [state.seats.seat0.pointer_position()], dispatcher);
     }
 }
 
@@ -2004,7 +2005,7 @@ pub(crate) fn active_workspace_group(state: &State) -> Option<ActiveWorkspaceGro
 /// Sway commands use the seat's focused container. A popup or subsurface here resolves to
 /// its managed toplevel. Layer-shell focus and a missing focus have no window.
 pub(crate) fn focused_managed_root(state: &State) -> Option<WindowId> {
-    let focus = state.seat.keyboard_focus()?;
+    let focus = state.seats.seat0.keyboard_focus()?;
     let root = state.root_surface_for_surface(focus.surface)?;
     let window = state.window_for_root(root)?;
     state
@@ -2124,7 +2125,13 @@ fn cycle_focused_workspace(state: &mut State, dispatcher: &mut Dispatcher, cycle
     let Some(target_root) = state.window_root_surface(target) else {
         return;
     };
-    if state.seat.keyboard_focus().map(|focus| focus.surface) != Some(target_root) {
+    if state
+        .seats
+        .seat0
+        .keyboard_focus()
+        .map(|focus| focus.surface)
+        != Some(target_root)
+    {
         crate::input::pointer_lock::release_pointer_capture(state, dispatcher);
     }
     let outputs = state.workspace_output_ids(workspace_id);
@@ -4601,7 +4608,7 @@ mod tests {
         let (_output, surface) = insert_managed_root(&mut state);
         assert!(focused_managed_root(&state).is_none());
 
-        state.seat.keyboard_focus = Some(SurfaceFocus::new(surface));
+        state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(surface));
         assert_eq!(focused_managed_root(&state), state.window_for_root(surface));
 
         state.remove_managed_window(surface);
@@ -4662,7 +4669,7 @@ mod tests {
 
     fn focus_managed_root(state: &mut State) -> Resolved<WlSurfaceId> {
         let (_output, surface) = insert_managed_root(state);
-        state.seat.keyboard_focus = Some(SurfaceFocus::new(surface));
+        state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(surface));
         surface
     }
 
@@ -4763,7 +4770,7 @@ mod tests {
     }
 
     fn keyboard_surface(state: &State) -> Option<Resolved<WlSurfaceId>> {
-        state.seat.keyboard_focus.map(|focus| focus.surface)
+        state.seats.seat0.keyboard_focus.map(|focus| focus.surface)
     }
 
     #[test]
@@ -5028,9 +5035,9 @@ mod tests {
         let surface = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(51u32), object_id);
         state.register_root_surface(surface);
         insert_window(&mut state, surface);
-        state.seat.keyboard_focus = Some(SurfaceFocus::new(surface));
+        state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(surface));
         let source = state.root_surface_workspace(surface).unwrap();
-        state.seat.pointer_pos = (150.0, 10.0);
+        state.seats.seat0.pointer_pos = (150.0, 10.0);
         let right_workspaces = group_workspaces(&state, right);
         let mut dispatcher = Dispatcher::default();
 

@@ -154,7 +154,7 @@ impl Object for ZwlrDataControlDeviceV1 {
                 let primary_offer = self.primary_offer.take();
                 drop(self);
                 if let Some(device) = client.resolve(device_id, state) {
-                    state.seat.unregister_data_control_device(device);
+                    state.seats.seat0.unregister_data_control_device(device);
                 }
                 if let Some(offer) = offer {
                     inert_data_control_offer(offer, state);
@@ -190,7 +190,7 @@ impl Object for ZwlrDataControlDeviceV1 {
         _dispatcher: &mut ClientDispatcher,
     ) {
         if let Some(device) = client.resolve(self.id, state) {
-            state.seat.unregister_data_control_device(device);
+            state.seats.seat0.unregister_data_control_device(device);
         }
     }
 }
@@ -221,12 +221,15 @@ fn set_selection(
         Some(SelectionSourceState::DataControl(source))
     };
 
-    let serial = state.seat.next_serial();
-    let previous = state.seat.replace_selection_source(next, serial);
+    let serial = state.seats.seat0.next_serial();
+    let previous = state.seats.seat0.replace_selection_source(next, serial);
     if let Some(previous) = previous {
         previous.cancelled(dispatcher);
     }
-    state.seat.publish_clipboard_selection(dispatcher, None);
+    state
+        .seats
+        .seat0
+        .publish_clipboard_selection(dispatcher, None);
     Ok(())
 }
 
@@ -256,12 +259,18 @@ fn set_primary_selection(
         Some(PrimarySelectionSourceState::DataControl(source))
     };
 
-    let serial = state.seat.next_serial();
-    let previous = state.seat.replace_primary_selection_source(next, serial);
+    let serial = state.seats.seat0.next_serial();
+    let previous = state
+        .seats
+        .seat0
+        .replace_primary_selection_source(next, serial);
     if let Some(previous) = previous {
         previous.cancelled(dispatcher);
     }
-    state.seat.publish_primary_selection(dispatcher, None);
+    state
+        .seats
+        .seat0
+        .publish_primary_selection(dispatcher, None);
     Ok(())
 }
 
@@ -398,7 +407,7 @@ mod tests {
             &mut state,
             WlDataDevice::new(WlDataDeviceId::from(50), WlSeatId::from(10), 3),
         );
-        state.seat.register_data_device(Resolved::new(
+        state.seats.seat0.register_data_device(Resolved::new(
             focused.client_id(),
             WlDataDeviceId::from(50),
             focused.object_id(WlDataDeviceId::from(50)),
@@ -510,11 +519,14 @@ mod tests {
                 1,
             ),
         );
-        state.seat.register_data_control_device(Resolved::new(
-            client.client_id(),
-            ZwlrDataControlDeviceV1Id::from(30),
-            client.object_id(ZwlrDataControlDeviceV1Id::from(30)),
-        ));
+        state
+            .seats
+            .seat0
+            .register_data_control_device(Resolved::new(
+                client.client_id(),
+                ZwlrDataControlDeviceV1Id::from(30),
+                client.object_id(ZwlrDataControlDeviceV1Id::from(30)),
+            ));
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client
@@ -726,11 +738,14 @@ mod tests {
                 1,
             ),
         );
-        state.seat.register_primary_selection_device(Resolved::new(
-            focused.client_id(),
-            ZwpPrimarySelectionDeviceV1Id::from(30),
-            focused.object_id(ZwpPrimarySelectionDeviceV1Id::from(30)),
-        ));
+        state
+            .seats
+            .seat0
+            .register_primary_selection_device(Resolved::new(
+                focused.client_id(),
+                ZwpPrimarySelectionDeviceV1Id::from(30),
+                focused.object_id(ZwpPrimarySelectionDeviceV1Id::from(30)),
+            ));
         {
             let mut setup = Dispatcher::default();
             let mut client_dispatcher = focused.test_dispatcher(&mut setup);
@@ -757,7 +772,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert_ne!(state.seat.primary_selection_serial(), 0);
+        assert_ne!(state.seats.seat0.primary_selection_serial(), 0);
         clipboard
             .process(&mut state, ClientAction::RefreshDataControlPrimarySelection, &mut dispatcher)
             .unwrap();
@@ -799,11 +814,14 @@ mod tests {
                 2,
             ),
         );
-        state.seat.register_data_control_device(Resolved::new(
-            client.client_id(),
-            ZwlrDataControlDeviceV1Id::from(30),
-            client.object_id(ZwlrDataControlDeviceV1Id::from(30)),
-        ));
+        state
+            .seats
+            .seat0
+            .register_data_control_device(Resolved::new(
+                client.client_id(),
+                ZwlrDataControlDeviceV1Id::from(30),
+                client.object_id(ZwlrDataControlDeviceV1Id::from(30)),
+            ));
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client
@@ -841,11 +859,14 @@ mod tests {
                 2,
             ),
         );
-        state.seat.register_data_control_device(Resolved::new(
-            clipboard.client_id(),
-            ZwlrDataControlDeviceV1Id::from(30),
-            clipboard.object_id(ZwlrDataControlDeviceV1Id::from(30)),
-        ));
+        state
+            .seats
+            .seat0
+            .register_data_control_device(Resolved::new(
+                clipboard.client_id(),
+                ZwlrDataControlDeviceV1Id::from(30),
+                clipboard.object_id(ZwlrDataControlDeviceV1Id::from(30)),
+            ));
         clipboard.insert_object(
             &mut state,
             ZwlrDataControlSourceV1::new(ZwlrDataControlSourceV1Id::from(60), 1),
@@ -875,8 +896,11 @@ mod tests {
                 )
                 .unwrap();
         }
-        let serial = state.seat.primary_selection_serial();
-        state.seat.record_client_serial(app.client_id(), serial);
+        let serial = state.seats.seat0.primary_selection_serial();
+        state
+            .seats
+            .seat0
+            .record_client_serial(app.client_id(), serial);
         {
             let mut client_dispatcher = app.test_dispatcher(&mut dispatcher);
             app.grab_object(ZwpPrimarySelectionDeviceV1Id::from(30), &mut state)
@@ -889,11 +913,14 @@ mod tests {
                 .unwrap();
         }
         assert!(matches!(
-            state.seat.primary_selection_source(),
+            state.seats.seat0.primary_selection_source(),
             Some(crate::state::PrimarySelectionSourceState::DataControl(_))
         ));
         let newer = serial.wrapping_add(1);
-        state.seat.record_client_serial(app.client_id(), newer);
+        state
+            .seats
+            .seat0
+            .record_client_serial(app.client_id(), newer);
         {
             let mut client_dispatcher = app.test_dispatcher(&mut dispatcher);
             app.grab_object(ZwpPrimarySelectionDeviceV1Id::from(30), &mut state)
@@ -906,7 +933,7 @@ mod tests {
                 .unwrap();
         }
         assert!(matches!(
-            state.seat.primary_selection_source(),
+            state.seats.seat0.primary_selection_source(),
             Some(crate::state::PrimarySelectionSourceState::Zwp(_))
         ));
     }
@@ -939,7 +966,7 @@ mod tests {
                 &mut client_dispatcher,
             )
             .unwrap();
-        let first = state.seat.primary_selection_serial();
+        let first = state.seats.seat0.primary_selection_serial();
         client
             .grab_object(ZwlrDataControlDeviceV1Id::from(30), &mut state)
             .on(
@@ -949,8 +976,8 @@ mod tests {
                 &mut client_dispatcher,
             )
             .unwrap();
-        assert_ne!(state.seat.primary_selection_serial(), first);
-        assert!(state.seat.primary_selection_source().is_none());
+        assert_ne!(state.seats.seat0.primary_selection_serial(), first);
+        assert!(state.seats.seat0.primary_selection_source().is_none());
     }
 
     #[test]
@@ -1049,11 +1076,14 @@ mod tests {
                 version,
             ),
         );
-        state.seat.register_data_control_device(Resolved::new(
-            client.client_id(),
-            ZwlrDataControlDeviceV1Id::from(30),
-            client.object_id(ZwlrDataControlDeviceV1Id::from(30)),
-        ));
+        state
+            .seats
+            .seat0
+            .register_data_control_device(Resolved::new(
+                client.client_id(),
+                ZwlrDataControlDeviceV1Id::from(30),
+                client.object_id(ZwlrDataControlDeviceV1Id::from(30)),
+            ));
     }
 
     fn focus_client(client: &mut Client, state: &mut crate::state::State) {
@@ -1082,7 +1112,7 @@ mod tests {
             &mut state,
             WlDataDevice::new(WlDataDeviceId::from(50), WlSeatId::from(10), 3),
         );
-        state.seat.register_data_device(Resolved::new(
+        state.seats.seat0.register_data_device(Resolved::new(
             app.client_id(),
             WlDataDeviceId::from(50),
             app.object_id(WlDataDeviceId::from(50)),
@@ -1097,12 +1127,12 @@ mod tests {
             &mut state,
             WlDataDevice::new(WlDataDeviceId::from(50), WlSeatId::from(10), 3),
         );
-        state.seat.register_data_device(Resolved::new(
+        state.seats.seat0.register_data_device(Resolved::new(
             unfocused.client_id(),
             WlDataDeviceId::from(50),
             unfocused.object_id(WlDataDeviceId::from(50)),
         ));
-        state.seat.record_client_serial(app.client_id(), 7);
+        state.seats.seat0.record_client_serial(app.client_id(), 7);
         let mut dispatcher = Dispatcher::default();
         {
             let mut client_dispatcher = app.test_dispatcher(&mut dispatcher);
@@ -1147,7 +1177,7 @@ mod tests {
             WlDataSource::new(WlDataSourceId::from(61), app.client_id(), 3),
         );
         focus_client(&mut app, &mut state);
-        state.seat.record_client_serial(app.client_id(), 7);
+        state.seats.seat0.record_client_serial(app.client_id(), 7);
         register_data_control(&mut clipboard, &mut state, 2);
         clipboard.insert_object(
             &mut state,
@@ -1183,7 +1213,7 @@ mod tests {
             )
         ));
         assert!(matches!(
-            state.seat.selection_source(),
+            state.seats.seat0.selection_source(),
             Some(crate::state::SelectionSourceState::DataControl(_))
         ));
     }
@@ -1221,8 +1251,11 @@ mod tests {
                 )
                 .unwrap();
         }
-        let serial = state.seat.selection_serial().wrapping_add(1);
-        state.seat.record_client_serial(app.client_id(), serial);
+        let serial = state.seats.seat0.selection_serial().wrapping_add(1);
+        state
+            .seats
+            .seat0
+            .record_client_serial(app.client_id(), serial);
         {
             let mut client_dispatcher = app.test_dispatcher(&mut dispatcher);
             app.grab_object(WlDataDeviceId::from(50), &mut state)
@@ -1245,7 +1278,7 @@ mod tests {
             )
         ));
         assert!(matches!(
-            state.seat.selection_source(),
+            state.seats.seat0.selection_source(),
             Some(crate::state::SelectionSourceState::WlData(_))
         ));
     }
@@ -1271,7 +1304,7 @@ mod tests {
         );
         register_data_control(&mut version_two, &mut state, 2);
         register_data_control(&mut version_one, &mut state, 1);
-        state.seat.record_client_serial(app.client_id(), 10);
+        state.seats.seat0.record_client_serial(app.client_id(), 10);
         let mut dispatcher = Dispatcher::default();
         {
             let mut client_dispatcher = app.test_dispatcher(&mut dispatcher);
@@ -1330,7 +1363,7 @@ mod tests {
             &mut state,
             ZwlrDataControlSourceV1::new(ZwlrDataControlSourceV1Id::from(60), 1),
         );
-        state.seat.record_client_serial(app.client_id(), 10);
+        state.seats.seat0.record_client_serial(app.client_id(), 10);
         let mut dispatcher = Dispatcher::default();
         {
             let mut client_dispatcher = app.test_dispatcher(&mut dispatcher);
@@ -1364,7 +1397,7 @@ mod tests {
             )
         ));
         assert!(matches!(
-            state.seat.primary_selection_source(),
+            state.seats.seat0.primary_selection_source(),
             Some(crate::state::PrimarySelectionSourceState::DataControl(_))
         ));
     }
@@ -1386,7 +1419,7 @@ mod tests {
             &mut state,
             WlDataDevice::new(WlDataDeviceId::from(50), WlSeatId::from(10), 3),
         );
-        state.seat.register_data_device(Resolved::new(
+        state.seats.seat0.register_data_device(Resolved::new(
             focused.client_id(),
             WlDataDeviceId::from(50),
             focused.object_id(WlDataDeviceId::from(50)),
@@ -1412,7 +1445,7 @@ mod tests {
                 .grab_object(ZwlrDataControlSourceV1Id::from(60), &mut state)
                 .on_client_disconnect(&mut owner, &mut state, &mut client_dispatcher);
         }
-        assert!(state.seat.selection_source().is_none());
+        assert!(state.seats.seat0.selection_source().is_none());
         assert!(dispatcher.test_has_queued_action_for(
             watcher.client_id(),
             |action: &ClientAction| matches!(action, ClientAction::RefreshDataControlSelection)
@@ -1455,13 +1488,19 @@ mod tests {
                 1,
             ),
         );
-        state.seat.register_primary_selection_device(Resolved::new(
-            focused.client_id(),
-            ZwpPrimarySelectionDeviceV1Id::from(30),
-            focused.object_id(ZwpPrimarySelectionDeviceV1Id::from(30)),
-        ));
+        state
+            .seats
+            .seat0
+            .register_primary_selection_device(Resolved::new(
+                focused.client_id(),
+                ZwpPrimarySelectionDeviceV1Id::from(30),
+                focused.object_id(ZwpPrimarySelectionDeviceV1Id::from(30)),
+            ));
         focus_client(&mut focused, &mut state);
-        state.seat.record_client_serial(owner.client_id(), 10);
+        state
+            .seats
+            .seat0
+            .record_client_serial(owner.client_id(), 10);
         {
             let mut setup = Dispatcher::default();
             let mut client_dispatcher = owner.test_dispatcher(&mut setup);
@@ -1482,7 +1521,7 @@ mod tests {
                 .grab_object(ZwpPrimarySelectionSourceV1Id::from(70), &mut state)
                 .on_client_disconnect(&mut owner, &mut state, &mut client_dispatcher);
         }
-        assert!(state.seat.primary_selection_source().is_none());
+        assert!(state.seats.seat0.primary_selection_source().is_none());
         assert!(dispatcher.test_has_queued_action_for(
             watcher.client_id(),
             |action: &ClientAction| matches!(

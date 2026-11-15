@@ -102,15 +102,18 @@ pub(crate) fn destroy_primary_selection_source(
 ) -> RequestResult {
     let source = client.resolve_or_disconnect(source_id, state, dispatcher)?;
     if state
-        .seat
+        .seats
+        .seat0
         .primary_selection_source()
         .is_some_and(|selection| selection.object_id() == source.object_id())
     {
         state
-            .seat
-            .replace_primary_selection_source(None, state.seat.primary_selection_serial());
+            .seats
+            .seat0
+            .replace_primary_selection_source(None, state.seats.seat0.primary_selection_serial());
         state
-            .seat
+            .seats
+            .seat0
             .publish_primary_selection(dispatcher, skip_client);
     }
     Ok(())

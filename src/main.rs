@@ -204,6 +204,7 @@ pub mod runner;
 mod scene;
 mod scheduler;
 mod seat;
+mod seats;
 mod security_context;
 mod session;
 mod session_lock;

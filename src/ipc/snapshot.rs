@@ -555,7 +555,7 @@ mod tests {
             (window, root)
         };
         capture::map_window(&mut state, &mut dispatcher, window);
-        state.seat.keyboard_focus = Some(SurfaceFocus::new(root));
+        state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(root));
         assert_eq!(state.focused_window(), Some(window));
         Fixture { state, dispatcher, window, _client: client }
     }

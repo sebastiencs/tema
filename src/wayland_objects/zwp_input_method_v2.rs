@@ -95,7 +95,7 @@ impl ZwpInputMethodV2 {
             return false;
         }
         self.resolved(client, state)
-            .is_some_and(|input_method| state.seat.ime.input_method() == Some(input_method))
+            .is_some_and(|input_method| state.seats.seat0.ime.input_method() == Some(input_method))
     }
 
     fn reject_text(
@@ -129,10 +129,10 @@ impl ZwpInputMethodV2 {
         let Some(input_method) = self.resolved(client, state) else {
             return;
         };
-        if state.seat.ime.input_method() != Some(input_method) {
+        if state.seats.seat0.ime.input_method() != Some(input_method) {
             return;
         }
-        state.seat.ime.clear_input_method();
+        state.seats.seat0.ime.clear_input_method();
         let skip = disconnecting.then_some(client.client_id());
         ime::release_keyboard_grab(state, dispatcher, skip);
         ime::retire_input_method_popups(state, dispatcher, skip);
@@ -205,7 +205,7 @@ impl Object for ZwpInputMethodV2 {
                     );
                 }
                 let pending = std::mem::take(&mut self.pending);
-                let Some(text_input) = state.seat.ime.active_text_input() else {
+                let Some(text_input) = state.seats.seat0.ime.active_text_input() else {
                     return Ok(());
                 };
                 dispatcher.dispatch_to(
@@ -244,7 +244,7 @@ impl Object for ZwpInputMethodV2 {
                     state.register_root_surface(surface);
                 }
                 if live {
-                    state.seat.ime.add_popup(popup, surface);
+                    state.seats.seat0.ime.add_popup(popup, surface);
                     dispatcher.dispatch_post_action(ime::RepositionInputPopups);
                 }
             }
@@ -257,7 +257,7 @@ impl Object for ZwpInputMethodV2 {
                     log::debug!("input-method ignored grab_keyboard on an inert input method");
                     return Ok(());
                 }
-                if state.seat.ime.keyboard_grab().is_some() {
+                if state.seats.seat0.ime.keyboard_grab().is_some() {
                     client.protocol_violation_disconnect(
                         dispatcher,
                         self.id.into(),
@@ -268,7 +268,7 @@ impl Object for ZwpInputMethodV2 {
                 }
                 let (grab, _) =
                     client.insert_object(state, ZwpInputMethodKeyboardGrabV2::new(keyboard));
-                state.seat.ime.set_keyboard_grab(grab);
+                state.seats.seat0.ime.set_keyboard_grab(grab);
                 ime::announce_keyboard_grab(state, dispatcher, grab);
             }
         }
@@ -524,7 +524,8 @@ mod tests {
         assert_eq!(
             fixture
                 .state
-                .seat
+                .seats
+                .seat0
                 .ime
                 .input_method()
                 .map(|input_method| input_method.wayland_id()),
@@ -532,11 +533,12 @@ mod tests {
         );
 
         ime_request(&mut fixture, 40, 6, &[]);
-        assert!(fixture.state.seat.ime.input_method().is_none());
+        assert!(fixture.state.seats.seat0.ime.input_method().is_none());
         assert_ne!(
             fixture
                 .state
-                .seat
+                .seats
+                .seat0
                 .ime
                 .input_method()
                 .map(|input_method| u32::from(input_method.wayland_id())),
@@ -563,7 +565,7 @@ mod tests {
         drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
         let disabled = opcodes(&fixture.dispatcher, 40);
         assert_eq!(&disabled[disabled.len() - 2..], &[1, 5]);
-        assert!(fixture.state.seat.ime.active_text_input().is_none());
+        assert!(fixture.state.seats.seat0.ime.active_text_input().is_none());
     }
 
     #[test]
@@ -660,8 +662,8 @@ mod tests {
         drain(&mut fixture.app.client, &mut fixture.state, &mut fixture.dispatcher);
         assert!(first_args(&fixture.dispatcher, 20, 2).contains(&0));
         assert!(first_args(&fixture.dispatcher, 20, 3).contains(&0));
-        assert!(fixture.state.seat.ime.input_method().is_none());
-        assert!(fixture.state.seat.ime.active_text_input().is_some());
+        assert!(fixture.state.seats.seat0.ime.input_method().is_none());
+        assert!(fixture.state.seats.seat0.ime.active_text_input().is_some());
     }
 
     #[test]
@@ -680,7 +682,8 @@ mod tests {
         assert_eq!(
             fixture
                 .state
-                .seat
+                .seats
+                .seat0
                 .ime
                 .active_text_input()
                 .map(|text_input| u32::from(text_input.wayland_id())),
@@ -698,7 +701,8 @@ mod tests {
         assert_eq!(
             fixture
                 .state
-                .seat
+                .seats
+                .seat0
                 .ime
                 .active_text_input()
                 .map(|text_input| u32::from(text_input.wayland_id())),
@@ -738,7 +742,8 @@ mod tests {
         assert_eq!(
             fixture
                 .state
-                .seat
+                .seats
+                .seat0
                 .ime
                 .active_text_input()
                 .map(|text_input| u32::from(text_input.wayland_id())),

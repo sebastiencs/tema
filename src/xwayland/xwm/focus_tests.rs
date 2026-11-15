@@ -33,7 +33,7 @@ pub(super) fn focus_root(
     surfaces: &crate::xwayland::surfaces::SurfaceSerials,
     surface: Resolved<WlSurfaceId>,
 ) -> Vec<Vec<u8>> {
-    state.seat.keyboard_focus = Some(SurfaceFocus::new(surface));
+    state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(surface));
     handle_event(wm, state, dispatcher, surfaces, WmEvent::KeyboardFocus)
 }
 
@@ -265,7 +265,7 @@ fn leaving_x_clears_the_active_window_and_sends_focus_none() {
     focus_root(&mut wm, &mut state, &mut dispatcher, &surfaces, focused.surface);
     let ready = atoms(&wm);
 
-    state.seat.keyboard_focus = None;
+    state.seats.seat0.keyboard_focus = None;
     let sent =
         handle_event(&mut wm, &mut state, &mut dispatcher, &surfaces, WmEvent::KeyboardFocus);
     expect_requests(
@@ -286,7 +286,7 @@ fn leaving_x_clears_the_active_window_and_sends_focus_none() {
     let plain = WlSurface::new(WlSurfaceId::from(90), ClientId::from_raw(1), 1);
     let (wayland_id, object_id) = state.insert_object(plain);
     let plain = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(wayland_id), object_id);
-    state.seat.keyboard_focus = Some(SurfaceFocus::new(plain));
+    state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(plain));
     let sent =
         handle_event(&mut wm, &mut state, &mut dispatcher, &surfaces, WmEvent::KeyboardFocus);
     expect_requests(
@@ -429,7 +429,7 @@ fn a_mapped_x_window_takes_focus_when_the_buffer_is_already_committed() {
         "Term",
         "XTerm",
     );
-    assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(managed.surface));
+    assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(managed.surface));
 }
 
 #[test]
@@ -477,10 +477,10 @@ fn a_mapped_x_window_takes_focus_when_the_buffer_arrives_after_pairing() {
             }),
         );
     }
-    assert!(state.seat.keyboard_focus.is_none());
+    assert!(state.seats.seat0.keyboard_focus.is_none());
 
     test_commit_new_buffer(&mut client, &mut state, &mut dispatcher, surface, 10, 12);
-    assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(surface));
+    assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(surface));
 }
 
 #[test]
@@ -506,7 +506,7 @@ fn a_new_x_window_does_not_take_focus_from_another_workspace() {
         "Term",
         "XTerm",
     );
-    assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(other));
+    assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(other));
 }
 
 #[test]
@@ -535,7 +535,7 @@ fn unmapping_the_focused_x_window_focuses_the_remaining_window() {
         "Two",
         "XTerm",
     );
-    assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(second.surface));
+    assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(second.surface));
     handle_event(&mut wm, &mut state, &mut dispatcher, &surfaces, WmEvent::KeyboardFocus);
     let ready = atoms(&wm);
 
@@ -552,7 +552,7 @@ fn unmapping_the_focused_x_window_focuses_the_remaining_window() {
             from_configure: 0,
         }),
     );
-    assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(first.surface));
+    assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(first.surface));
 
     let sent =
         handle_event(&mut wm, &mut state, &mut dispatcher, &surfaces, WmEvent::KeyboardFocus);
@@ -584,16 +584,16 @@ fn unlock_restores_focus_to_a_managed_x_window() {
         "Term",
         "XTerm",
     );
-    let saved = state.seat.keyboard_focus;
-    state.seat.keyboard_focus = None;
+    let saved = state.seats.seat0.keyboard_focus;
+    state.seats.seat0.keyboard_focus = None;
 
     crate::input::focus::restore_keyboard_focus_after_unlock(&mut state, &mut dispatcher, saved);
-    assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(managed.surface));
+    assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(managed.surface));
 }
 
 fn press(state: &mut crate::State, dispatcher: &mut Dispatcher, surface: Resolved<WlSurfaceId>) {
     let (x, y) = root_position(state, surface);
-    state.seat.pointer_pos = (f64::from(x) + 1.0, f64::from(y) + 1.0);
+    state.seats.seat0.pointer_pos = (f64::from(x) + 1.0, f64::from(y) + 1.0);
     crate::seat::handle_pointer_button(state, dispatcher, 0x110, 1, 100);
 }
 
@@ -655,7 +655,7 @@ fn a_press_on_an_override_redirect_root_keeps_x_focus() {
     let menu = show_menu(&mut wm, &mut state, &mut dispatcher, &mut surfaces);
 
     press(&mut state, &mut dispatcher, menu);
-    assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(focused.surface));
+    assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(focused.surface));
 }
 
 #[test]
@@ -677,7 +677,7 @@ fn a_press_on_an_override_redirect_root_focuses_it_from_a_wayland_window() {
     focus_surface(&mut state, &mut dispatcher, 70);
 
     press(&mut state, &mut dispatcher, menu);
-    assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(menu));
+    assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(menu));
 }
 
 #[test]
@@ -744,9 +744,9 @@ fn a_press_on_a_tooltip_or_utility_window_keeps_focus() {
     );
 
     press(&mut state, &mut dispatcher, tooltip.surface);
-    assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(focused.surface));
+    assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(focused.surface));
     press(&mut state, &mut dispatcher, utility.surface);
-    assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(focused.surface));
+    assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(focused.surface));
 }
 
 #[test]
@@ -789,7 +789,7 @@ fn a_press_on_a_window_with_no_input_keeps_focus() {
     );
 
     press(&mut state, &mut dispatcher, quiet.surface);
-    assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(focused.surface));
+    assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(focused.surface));
 }
 
 #[test]
@@ -814,7 +814,7 @@ fn a_press_on_a_normal_x_window_focuses_it() {
     focus_surface(&mut state, &mut dispatcher, 70);
 
     press(&mut state, &mut dispatcher, window.surface);
-    assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(window.surface));
+    assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(window.surface));
 }
 
 fn focus_in(window: Window, sequence: u16, mode: NotifyMode, detail: NotifyDetail) -> Event {
@@ -868,7 +868,7 @@ fn a_same_pid_focus_in_moves_tema_focus_and_focused() {
     );
 
     assert_eq!(wm.focus, Some(Window(0x51)));
-    assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(second.surface));
+    assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(second.surface));
     expect_requests(
         sent,
         vec![
@@ -918,7 +918,7 @@ fn a_different_pid_focus_in_returns_focus_to_the_wm_window() {
     );
 
     assert_eq!(wm.focus, Some(Window(0x50)));
-    assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(first.surface));
+    assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(first.surface));
     expect_requests(sent, vec![input_focus(Window(0x50))]);
 }
 
@@ -1034,7 +1034,7 @@ fn grab_ungrab_and_pointer_focus_in_are_ignored() {
         assert!(sent.is_empty());
     }
     assert_eq!(wm.focus, Some(Window(0x50)));
-    assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(first.surface));
+    assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(first.surface));
 }
 
 #[test]
@@ -1068,7 +1068,7 @@ fn a_same_pid_focus_in_on_an_override_redirect_window_keeps_tema_focus() {
     );
 
     assert_eq!(wm.focus, Some(Window(0x70)));
-    assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(first.surface));
+    assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(first.surface));
     assert_ne!(menu, first.surface);
     expect_requests(sent, vec![net_state_request(Window(0x50), &ready, &[])]);
 }
@@ -1160,7 +1160,7 @@ fn a_same_pid_active_window_request_queues_focus() {
     );
 
     assert!(sent.is_empty());
-    assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(second.surface));
+    assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(second.surface));
     assert!(queued_keyboard_focus(&mut dispatcher));
     let sent =
         handle_event(&mut wm, &mut state, &mut dispatcher, &surfaces, WmEvent::KeyboardFocus);
@@ -1214,7 +1214,7 @@ fn a_different_pid_active_window_request_changes_nothing() {
 
     assert!(sent.is_empty());
     assert_eq!(wm.focus, Some(Window(0x50)));
-    assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(first.surface));
+    assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(first.surface));
     assert!(!queued_keyboard_focus(&mut dispatcher));
 }
 
@@ -1256,7 +1256,7 @@ fn an_active_window_request_for_a_hidden_workspace_changes_nothing() {
 
     assert!(sent.is_empty());
     assert_eq!(wm.focus, Some(Window(0x50)));
-    assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(first.surface));
+    assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(first.surface));
     assert!(!queued_keyboard_focus(&mut dispatcher));
 }
 
@@ -1296,7 +1296,7 @@ fn an_active_window_request_with_no_x_focus_changes_nothing() {
 
     assert!(sent.is_empty());
     assert!(wm.focus.is_none());
-    assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(second.surface));
+    assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(second.surface));
     assert!(!queued_keyboard_focus(&mut dispatcher));
 }
 
@@ -1326,6 +1326,6 @@ fn an_active_window_request_for_an_override_redirect_window_changes_nothing() {
 
     assert!(sent.is_empty());
     assert_eq!(wm.focus, Some(Window(0x50)));
-    assert_eq!(state.seat.keyboard_focus.map(|focus| focus.surface), Some(first.surface));
+    assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(first.surface));
     assert!(!queued_keyboard_focus(&mut dispatcher));
 }

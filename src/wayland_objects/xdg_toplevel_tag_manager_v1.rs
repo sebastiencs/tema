@@ -238,14 +238,14 @@ mod tests {
     }
 
     fn focused_tag(fixture: &mut Fixture) -> Option<String> {
-        fixture.state.seat.keyboard_focus = Some(SurfaceFocus::new(fixture.root));
+        fixture.state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(fixture.root));
         snapshot::build(&fixture.state)
             .focused_window
             .and_then(|window| window.tag)
     }
 
     fn focused_description(fixture: &mut Fixture) -> Option<String> {
-        fixture.state.seat.keyboard_focus = Some(SurfaceFocus::new(fixture.root));
+        fixture.state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(fixture.root));
         snapshot::build(&fixture.state)
             .focused_window
             .and_then(|window| window.description)

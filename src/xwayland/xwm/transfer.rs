@@ -444,14 +444,14 @@ impl Wm {
         };
         let write_fd = Rc::new(write_fd);
         let sent = match kind {
-            SelectionKind::Clipboard => match ctx.state.seat.selection_source() {
+            SelectionKind::Clipboard => match ctx.state.seats.seat0.selection_source() {
                 Some(source) if !matches!(source, SelectionSourceState::Xwayland(_)) => {
                     source.send(mime, write_fd, ctx.dispatcher);
                     true
                 }
                 _ => false,
             },
-            SelectionKind::Primary => match ctx.state.seat.primary_selection_source() {
+            SelectionKind::Primary => match ctx.state.seats.seat0.primary_selection_source() {
                 Some(source) if !matches!(source, PrimarySelectionSourceState::Xwayland(_)) => {
                     source.send(mime, write_fd, ctx.dispatcher);
                     true

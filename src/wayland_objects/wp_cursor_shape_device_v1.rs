@@ -64,7 +64,8 @@ impl Object for WpCursorShapeDeviceV1 {
                     return Ok(());
                 }
                 if !state
-                    .seat
+                    .seats
+                    .seat0
                     .pointer_cursor_request_allowed(client.client_id(), serial)
                 {
                     return Ok(());
@@ -78,12 +79,16 @@ impl Object for WpCursorShapeDeviceV1 {
                     );
                     return Ok(());
                 };
-                if state.seat.set_named_cursor(client.client_id(), icon_names) {
+                if state
+                    .seats
+                    .seat0
+                    .set_named_cursor(client.client_id(), icon_names)
+                {
                     dispatcher.dispatch_to(
                         client.client_id(),
                         crate::clients::ClientAction::RefreshSurfaceOutputs,
                     );
-                    let pointer_pos = state.seat.pointer_position();
+                    let pointer_pos = state.seats.seat0.pointer_position();
                     crate::drm::request_outputs_for_points(state, [pointer_pos], dispatcher);
                 }
             }

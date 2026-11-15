@@ -1356,7 +1356,7 @@ fn close_on_a_focused_x_window_queues_the_wm_close() {
     let window = Window(0x50);
     let managed =
         manage(&mut wm, &mut state, &mut dispatcher, &mut surfaces, window, 80, 1, "Term", "XTerm");
-    state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(managed.surface));
+    state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(managed.surface));
 
     crate::config::execute_action(
         &mut state,
@@ -1474,7 +1474,7 @@ fn a_compositor_fullscreen_toggle_writes_nothing_to_x() {
     let window = Window(0x50);
     let managed =
         manage(&mut wm, &mut state, &mut dispatcher, &mut surfaces, window, 80, 1, "Term", "XTerm");
-    state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(managed.surface));
+    state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(managed.surface));
 
     crate::config::execute_action(
         &mut state,
@@ -1494,7 +1494,7 @@ fn iconic_while_focused_writes_normal() {
     let window = Window(0x50);
     let managed =
         manage(&mut wm, &mut state, &mut dispatcher, &mut surfaces, window, 80, 1, "Term", "XTerm");
-    state.seat.keyboard_focus = Some(crate::input::SurfaceFocus::new(managed.surface));
+    state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(managed.surface));
     let ready = atoms(&wm);
     let sent = deliver(
         &mut wm,
@@ -1519,7 +1519,7 @@ fn iconic_while_unfocused_writes_iconic_and_hidden() {
     let window = Window(0x50);
     let managed =
         manage(&mut wm, &mut state, &mut dispatcher, &mut surfaces, window, 80, 1, "Term", "XTerm");
-    state.seat.keyboard_focus = None;
+    state.seats.seat0.keyboard_focus = None;
     let ready = atoms(&wm);
     let sent = deliver(
         &mut wm,
@@ -1950,8 +1950,8 @@ fn a_resize_grab_on_a_floating_x_window_configures_the_new_size() {
     add_output(&mut state);
     let dialog = floating_dialog(&mut wm, &mut state, &mut dispatcher, &mut surfaces);
     let root = super::tests::root_position(&state, dialog.surface);
-    state.seat.pointer_pos = (100.0, 100.0);
-    state.seat.start_toplevel_resize(
+    state.seats.seat0.pointer_pos = (100.0, 100.0);
+    state.seats.seat0.start_toplevel_resize(
         crate::clients::ClientId::from_raw(1),
         dialog.window,
         dialog.surface,
@@ -1959,7 +1959,7 @@ fn a_resize_grab_on_a_floating_x_window_configures_the_new_size() {
         crate::tiling::EDGE_RIGHT,
         grab_geometry(root, 10, 12),
     );
-    state.seat.pointer_pos = (140.0, 100.0);
+    state.seats.seat0.pointer_pos = (140.0, 100.0);
     assert!(crate::input::apply_pointer_interactive_grab(&mut state, &mut dispatcher));
     let queued = dispatcher
         .test_take_queued_actions::<crate::xwayland::XwaylandAction>()
@@ -1995,14 +1995,14 @@ fn a_floating_move_sends_the_new_position() {
     add_output(&mut state);
     let dialog = floating_dialog(&mut wm, &mut state, &mut dispatcher, &mut surfaces);
     let root = super::tests::root_position(&state, dialog.surface);
-    state.seat.pointer_pos = (0.0, 0.0);
-    state.seat.start_toplevel_move(
+    state.seats.seat0.pointer_pos = (0.0, 0.0);
+    state.seats.seat0.start_toplevel_move(
         crate::clients::ClientId::from_raw(1),
         dialog.window,
         dialog.surface,
         grab_geometry(root, 10, 12),
     );
-    state.seat.pointer_pos = (25.0, -10.0);
+    state.seats.seat0.pointer_pos = (25.0, -10.0);
     assert!(crate::input::apply_pointer_interactive_grab(&mut state, &mut dispatcher));
     let queued = dispatcher
         .test_take_queued_actions::<crate::xwayland::XwaylandAction>()

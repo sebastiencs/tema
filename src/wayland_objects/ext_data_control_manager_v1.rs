@@ -80,7 +80,7 @@ impl Object for ExtDataControlManagerV1 {
                 client.resolve_or_disconnect(seat, state, dispatcher)?;
                 let (device, _) = client
                     .insert_object(state, ExtDataControlDeviceV1::new(id, seat, self.version));
-                state.seat.register_ext_data_control_device(device);
+                state.seats.seat0.register_ext_data_control_device(device);
                 dispatcher
                     .dispatch_to(client.client_id(), ClientAction::RefreshExtDataControlSelection);
                 dispatcher.dispatch_to(

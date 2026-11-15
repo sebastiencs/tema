@@ -79,17 +79,19 @@ impl Object for WlSeat {
                 let id = WlPointerId::from(id);
                 let wl_pointer = WlPointer::new(id, self.version);
                 let (pointer, _) = client.insert_object(state, wl_pointer);
-                state.seat.register_pointer(pointer);
+                state.seats.seat0.register_pointer(pointer);
             }
             GetKeyboard { id } => {
                 let wl_keyboard = WlKeyboard::new(id);
                 let keymap = state
-                    .seat
+                    .seats
+                    .seat0
                     .client_keymap(client.client_id())
                     .unwrap_or_else(|| state.xkb.keymap_blob());
                 wl_keyboard.send_keymap_blob(&keymap, dispatcher);
                 state
-                    .seat
+                    .seats
+                    .seat0
                     .remember_client_keymap(client.client_id(), keymap);
                 // `repeat_info` exists since wl_keyboard version 4; v1–v3 clients (e.g. weston
                 // simple-egl with wl_seat v1) have no listener slot and libwayland aborts.
@@ -98,7 +100,7 @@ impl Object for WlSeat {
                 }
 
                 let (keyboard, _) = client.insert_object(state, wl_keyboard);
-                state.seat.register_keyboard(keyboard);
+                state.seats.seat0.register_keyboard(keyboard);
             }
             GetTouch { id } => {
                 // Touch is not advertised. The object stays inert so a client
@@ -126,7 +128,7 @@ fn finish_data_control_devices(
 ) {
     use crate::wayland_objects::zwlr_data_control_offer_v1::inert_data_control_offer;
 
-    for device in state.seat.data_control_devices(client.client_id()) {
+    for device in state.seats.seat0.data_control_devices(client.client_id()) {
         let finish = device
             .try_ref(state)
             .is_some_and(|device_obj| device_obj.seat_id() == seat_id && !device_obj.is_inert());
@@ -138,7 +140,7 @@ fn finish_data_control_devices(
             device_obj.finish(dispatcher);
             (device_obj.take_selection_offer(), device_obj.take_primary_offer())
         };
-        state.seat.unregister_data_control_device(device);
+        state.seats.seat0.unregister_data_control_device(device);
         if let Some(offer) = offer {
             inert_data_control_offer(offer, state);
         }
@@ -156,7 +158,11 @@ fn finish_ext_data_control_devices(
 ) {
     use crate::wayland_objects::ext_data_control_offer_v1::inert_ext_data_control_offer;
 
-    for device in state.seat.ext_data_control_devices(client.client_id()) {
+    for device in state
+        .seats
+        .seat0
+        .ext_data_control_devices(client.client_id())
+    {
         let finish = device
             .try_ref(state)
             .is_some_and(|device_obj| device_obj.seat_id() == seat_id && !device_obj.is_inert());
@@ -168,7 +174,7 @@ fn finish_ext_data_control_devices(
             device_obj.finish(dispatcher);
             (device_obj.take_selection_offer(), device_obj.take_primary_offer())
         };
-        state.seat.unregister_ext_data_control_device(device);
+        state.seats.seat0.unregister_ext_data_control_device(device);
         if let Some(offer) = offer {
             inert_ext_data_control_offer(offer, state);
         }

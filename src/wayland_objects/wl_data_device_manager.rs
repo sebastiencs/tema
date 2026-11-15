@@ -72,9 +72,10 @@ impl Object for WlDataDeviceManager {
                 );
                 let data_device_id = WlDataDeviceId::from(id);
                 let data_device = client.resolve(data_device_id, state).unwrap();
-                state.seat.register_data_device(data_device);
+                state.seats.seat0.register_data_device(data_device);
                 if state
-                    .seat
+                    .seats
+                    .seat0
                     .keyboard_focus()
                     .is_some_and(|focus| focus.client_id() == client.client_id())
                 {

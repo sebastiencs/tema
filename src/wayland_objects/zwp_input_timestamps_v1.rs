@@ -50,12 +50,15 @@ impl ZwpInputTimestampsV1 {
     fn unregister(&self, state: &mut State) {
         match self.target {
             TimestampsTarget::Keyboard(keyboard) => state
-                .seat
+                .seats
+                .seat0
                 .input_timestamps
                 .remove_keyboard(keyboard, self.id),
-            TimestampsTarget::Pointer(pointer) => {
-                state.seat.input_timestamps.remove_pointer(pointer, self.id)
-            }
+            TimestampsTarget::Pointer(pointer) => state
+                .seats
+                .seat0
+                .input_timestamps
+                .remove_pointer(pointer, self.id),
             TimestampsTarget::Touch => {}
         }
     }
@@ -166,7 +169,7 @@ mod tests {
         let (pointer, _) = f
             .client
             .insert_object(&mut f.state, WlPointer::new(WlPointerId::from(id), version));
-        f.state.seat.register_pointer(pointer);
+        f.state.seats.seat0.register_pointer(pointer);
         pointer
     }
 
@@ -174,7 +177,7 @@ mod tests {
         let (keyboard, _) = f
             .client
             .insert_object(&mut f.state, WlKeyboard::new(WlKeyboardId::from(id)));
-        f.state.seat.register_keyboard(keyboard);
+        f.state.seats.seat0.register_keyboard(keyboard);
         keyboard
     }
 
@@ -184,12 +187,18 @@ mod tests {
             ZwpInputTimestampsV1::new(ZwpInputTimestampsV1Id::from(id), target),
         );
         match target {
-            TimestampsTarget::Keyboard(keyboard) => {
-                f.state.seat.input_timestamps.add_keyboard(keyboard, stamps)
-            }
-            TimestampsTarget::Pointer(pointer) => {
-                f.state.seat.input_timestamps.add_pointer(pointer, stamps)
-            }
+            TimestampsTarget::Keyboard(keyboard) => f
+                .state
+                .seats
+                .seat0
+                .input_timestamps
+                .add_keyboard(keyboard, stamps),
+            TimestampsTarget::Pointer(pointer) => f
+                .state
+                .seats
+                .seat0
+                .input_timestamps
+                .add_pointer(pointer, stamps),
             TimestampsTarget::Touch => {}
         }
     }
@@ -341,7 +350,7 @@ mod tests {
         add_pointer(&mut f, 8, 9);
 
         // What wl_pointer.release does to the seat.
-        f.state.seat.unregister_pointer(pointer5);
+        f.state.seats.seat0.unregister_pointer(pointer5);
         deliver(&mut f, motion());
 
         assert_eq!(heads(&f.dispatcher), vec![(8, 2)]);

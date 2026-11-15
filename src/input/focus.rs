@@ -33,7 +33,7 @@ fn set_keyboard_focus_with_snapshot(
     snapshot: Option<LayerLayoutObjectSnapshot<'_>>,
 ) {
     let new_focus = normalize_keyboard_focus_with_snapshot(state, new_focus, snapshot);
-    if state.seat.keyboard_focus == new_focus {
+    if state.seats.seat0.keyboard_focus == new_focus {
         // A remap can publish a new toplevel record while keyboard focus stays put.
         crate::capture::sync_activated_from_keyboard_focus(state, dispatcher);
         return;
@@ -51,13 +51,13 @@ fn set_keyboard_focus_with_snapshot(
 
     log::debug!(
         "seat keyboard focus change old={:?} new={:?}",
-        state.seat.keyboard_focus,
+        state.seats.seat0.keyboard_focus,
         new_focus
     );
 
-    let serial = state.seat.next_serial();
+    let serial = state.seats.seat0.next_serial();
 
-    if let Some(old_focus) = state.seat.keyboard_focus {
+    if let Some(old_focus) = state.seats.seat0.keyboard_focus {
         dispatch_client_event(
             dispatcher,
             old_focus.client_id(),
@@ -85,8 +85,8 @@ fn set_keyboard_focus_with_snapshot(
         dispatch_modifiers(dispatcher, new_focus.client_id(), serial, state.keyboard.modifiers());
     }
 
-    let old_focus = state.seat.keyboard_focus;
-    state.seat.keyboard_focus = new_focus;
+    let old_focus = state.seats.seat0.keyboard_focus;
+    state.seats.seat0.keyboard_focus = new_focus;
     reconfigure_activation_roots(state, dispatcher, old_focus, new_focus);
     dispatcher.dispatch(crate::xwayland::XwaylandAction::KeyboardFocus);
     super::ime::keyboard_focus_changed(state, dispatcher, old_focus, new_focus);
@@ -95,7 +95,7 @@ fn set_keyboard_focus_with_snapshot(
             .root_surface_for_surface(new_focus.surface)
             .map(SurfaceFocus::new)
             .unwrap_or(new_focus);
-        state.seat.remember_keyboard_focus(root_focus);
+        state.seats.seat0.remember_keyboard_focus(root_focus);
     }
     let affected_rects = [old_focus, new_focus].into_iter().filter_map(|focus| {
         let focus = focus?;
@@ -185,7 +185,8 @@ pub(crate) fn validate_activation_serial(
         && seat.client_id() == client.client_id()
         && surface.client_id() == client.client_id()
         && state
-            .seat
+            .seats
+            .seat0
             .validate_implicit_grab_serial(client.client_id(), surface, serial)
 }
 
@@ -198,8 +199,8 @@ pub(crate) fn refresh_keyboard_focus_with_snapshot(
     dispatcher: &mut Dispatcher,
     snapshot: Option<LayerLayoutObjectSnapshot<'_>>,
 ) {
-    let preferred_focus =
-        popup_keyboard_focus(state).or_else(|| state.seat.pointer_focus.map(|focus| focus.target));
+    let preferred_focus = popup_keyboard_focus(state)
+        .or_else(|| state.seats.seat0.pointer_focus.map(|focus| focus.target));
     let new_focus = normalize_keyboard_focus_with_snapshot(state, preferred_focus, snapshot);
     set_keyboard_focus_with_snapshot(state, dispatcher, new_focus, snapshot);
 }
@@ -240,7 +241,7 @@ pub(crate) fn focus_fullscreen_window(
     if !state.workspace_is_active(workspace_id) {
         return;
     }
-    if state.seat.popup_grab_client().is_some() {
+    if state.seats.seat0.popup_grab_client().is_some() {
         return;
     }
     if state.focused_root_surface() == Some(root) {
@@ -310,7 +311,7 @@ pub(crate) fn keep_or_restore_keyboard_focus(state: &mut State, dispatcher: &mut
         refresh_keyboard_focus(state, dispatcher);
         return;
     }
-    let current = state.seat.keyboard_focus();
+    let current = state.seats.seat0.keyboard_focus();
     if let Some(focus) = current.filter(|focus| keyboard_focus_is_usable(state, *focus)) {
         set_keyboard_focus(state, dispatcher, Some(focus));
         return;
@@ -389,7 +390,7 @@ pub(crate) fn focus_after_client_disconnect(state: &mut State, dispatcher: &mut 
         refresh_keyboard_focus(state, dispatcher);
         return;
     }
-    if state.seat.keyboard_focus().is_some() {
+    if state.seats.seat0.keyboard_focus().is_some() {
         return;
     }
     let Some(workspace_id) = state
@@ -428,7 +429,7 @@ pub(crate) fn focused_window_close(
     if !state.is_managed_window(surface) {
         return None;
     }
-    let focus = state.seat.keyboard_focus()?;
+    let focus = state.seats.seat0.keyboard_focus()?;
     let root = state.root_surface_for_surface(focus.surface)?;
     if root != surface {
         return None;
@@ -453,7 +454,8 @@ pub(crate) fn refocus_after_surface_destroy(
         focus_after_focused_window_close(state, dispatcher, close);
     } else {
         let keyboard_surface_gone = state
-            .seat
+            .seats
+            .seat0
             .keyboard_focus()
             .is_some_and(|focus| !focus.surface.exists(state));
         if released_keyboard.is_some() || keyboard_surface_gone {
@@ -472,7 +474,8 @@ pub(crate) fn leave_destroyed_surface_focus(
     surface: Resolved<WlSurfaceId>,
 ) -> Option<SurfaceFocus> {
     if state
-        .seat
+        .seats
+        .seat0
         .pointer_focus
         .is_some_and(|focus| focus.target.surface == surface)
     {
@@ -481,38 +484,39 @@ pub(crate) fn leave_destroyed_surface_focus(
             dispatcher,
             crate::seat::monotonic_time_msec(),
         );
-        let serial = state.seat.next_serial();
+        let serial = state.seats.seat0.next_serial();
         let client_id = surface.client_id();
-        for pointer in state.seat.pointer_resources(client_id) {
+        for pointer in state.seats.seat0.pointer_resources(client_id) {
             if !pointer.exists(state) {
                 continue;
             }
-            state.seat.record_client_serial(client_id, serial);
+            state.seats.seat0.record_client_serial(client_id, serial);
             let pointer = pointer.ref_mut(state);
             pointer.send_leave(serial, surface, dispatcher);
             pointer.send_frame(dispatcher);
         }
-        state.seat.pointer_focus = None;
-        state.seat.clear_pointer_enter();
+        state.seats.seat0.pointer_focus = None;
+        state.seats.seat0.clear_pointer_enter();
     }
 
     let old_keyboard = state
-        .seat
+        .seats
+        .seat0
         .keyboard_focus
         .filter(|focus| focus.surface == surface);
     if let Some(old_keyboard) = old_keyboard {
-        let serial = state.seat.next_serial();
+        let serial = state.seats.seat0.next_serial();
         let client_id = surface.client_id();
-        for keyboard in state.seat.keyboard_resources(client_id) {
+        for keyboard in state.seats.seat0.keyboard_resources(client_id) {
             if !keyboard.exists(state) {
                 continue;
             }
-            state.seat.record_client_serial(client_id, serial);
+            state.seats.seat0.record_client_serial(client_id, serial);
             keyboard
                 .ref_mut(state)
                 .send_leave(serial, surface, dispatcher);
         }
-        state.seat.keyboard_focus = None;
+        state.seats.seat0.keyboard_focus = None;
         return Some(old_keyboard);
     }
     None
@@ -528,7 +532,7 @@ fn finish_released_keyboard(
     let Some(old) = released else {
         return;
     };
-    let new_focus = state.seat.keyboard_focus();
+    let new_focus = state.seats.seat0.keyboard_focus();
     if new_focus.is_none() {
         crate::input::pointer_lock::release_pointer_lock_unless_surface(state, dispatcher, None);
         crate::input::pointer_confine::release_pointer_confine_unless_surface(
@@ -585,7 +589,7 @@ fn mru_focus_candidate_for_workspace(
     excluding: Option<Resolved<WlSurfaceId>>,
 ) -> Option<SurfaceFocus> {
     let mut seen = BTreeSet::new();
-    for focus in state.seat.keyboard_focus_history() {
+    for focus in state.seats.seat0.keyboard_focus_history() {
         let root_surface = state
             .root_surface_for_surface(focus.surface)
             .unwrap_or(focus.surface);
@@ -626,7 +630,7 @@ fn pointer_focus_candidate_for_workspace(
     workspace_id: crate::state::WorkspaceId,
     excluding: Option<Resolved<WlSurfaceId>>,
 ) -> Option<SurfaceFocus> {
-    let pointer_focus = state.seat.pointer_focus.map(|focus| focus.target)?;
+    let pointer_focus = state.seats.seat0.pointer_focus.map(|focus| focus.target)?;
     let root_surface = state
         .root_surface_for_surface(pointer_focus.surface)
         .unwrap_or(pointer_focus.surface);
@@ -683,22 +687,27 @@ pub(crate) fn maybe_dismiss_popup_grab_on_button(
     if button_state != 1 {
         return false;
     }
-    let Some(_grab_client_id) = state.seat.popup_grab_client() else {
+    let Some(_grab_client_id) = state.seats.seat0.popup_grab_client() else {
         return false;
     };
     let inside_popup_stack = state
-        .seat
+        .seats
+        .seat0
         .pointer_focus
-        .is_some_and(|focus| state.seat.popup_grab_contains_surface(&focus.target));
+        .is_some_and(|focus| state.seats.seat0.popup_grab_contains_surface(&focus.target));
     if inside_popup_stack {
         return false;
     }
-    let Some((client_id, popups)) = state.seat.dismiss_popup_grab() else {
+    let Some((client_id, popups)) = state.seats.seat0.dismiss_popup_grab() else {
         return false;
     };
     dispatcher.dispatch_to(client_id, ClientAction::DismissPopupGrab { popups });
     refresh_pointer_focus(state, dispatcher, time, false);
-    set_keyboard_focus(state, dispatcher, state.seat.pointer_focus.map(|focus| focus.target));
+    set_keyboard_focus(
+        state,
+        dispatcher,
+        state.seats.seat0.pointer_focus.map(|focus| focus.target),
+    );
     true
 }
 
@@ -718,10 +727,10 @@ pub(crate) fn refresh_pointer_focus_at(
     send_motion: bool,
 ) {
     let time = input_time.msec();
-    let old_focus = state.seat.pointer_focus;
+    let old_focus = state.seats.seat0.pointer_focus;
     let scene_pick = scene_pick_for_pointer(state);
     let mut new_focus = scene_pick.surface_focus;
-    if let Some(grab_client_id) = state.seat.popup_grab_client() {
+    if let Some(grab_client_id) = state.seats.seat0.popup_grab_client() {
         if new_focus.is_some_and(|focus| focus.target.client_id() != grab_client_id) {
             new_focus = None;
         }
@@ -737,13 +746,13 @@ pub(crate) fn refresh_pointer_focus_at(
         dispatcher,
         new_focus.map(|focus| focus.target.surface),
     );
-    let send_motion = send_motion && state.seat.active_pointer_lock.is_none();
+    let send_motion = send_motion && state.seats.seat0.active_pointer_lock.is_none();
 
     if old_focus.map(|focus| focus.target) != new_focus.map(|focus| focus.target) {
         log::debug!(
             "seat pointer focus change pos=({:.1}, {:.1}) old={:?} new={:?}",
-            state.seat.pointer_pos.0,
-            state.seat.pointer_pos.1,
+            state.seats.seat0.pointer_pos.0,
+            state.seats.seat0.pointer_pos.1,
             old_focus.map(|focus| focus.target),
             new_focus.map(|focus| focus.target)
         );
@@ -756,7 +765,7 @@ pub(crate) fn refresh_pointer_focus_at(
             time,
             new_focus.map(|focus| focus.target.client_id()),
         );
-        let serial = state.seat.next_serial();
+        let serial = state.seats.seat0.next_serial();
 
         if let Some(old_focus) = old_focus {
             dispatch_client_event(
@@ -776,10 +785,11 @@ pub(crate) fn refresh_pointer_focus_at(
                 state,
                 new_focus.target.surface,
                 new_focus.rect,
-                state.seat.pointer_pos,
+                state.seats.seat0.pointer_pos,
             );
             state
-                .seat
+                .seats
+                .seat0
                 .record_pointer_enter(new_focus.target.client_id(), serial);
             dispatch_client_event(
                 dispatcher,
@@ -799,7 +809,7 @@ pub(crate) fn refresh_pointer_focus_at(
                 SeatClientEvent::PointerFrame,
             );
         } else {
-            state.seat.clear_pointer_enter();
+            state.seats.seat0.clear_pointer_enter();
         }
     } else if send_motion {
         if let Some(new_focus) = new_focus {
@@ -807,7 +817,7 @@ pub(crate) fn refresh_pointer_focus_at(
                 state,
                 new_focus.target.surface,
                 new_focus.rect,
-                state.seat.pointer_pos,
+                state.seats.seat0.pointer_pos,
             );
             dispatch_client_event(
                 dispatcher,
@@ -821,10 +831,18 @@ pub(crate) fn refresh_pointer_focus_at(
             );
         }
     } else if let (Some(old_focus), Some(new_focus)) = (old_focus, new_focus) {
-        let old_local =
-            local_coords(state, old_focus.target.surface, old_focus.rect, state.seat.pointer_pos);
-        let new_local =
-            local_coords(state, new_focus.target.surface, new_focus.rect, state.seat.pointer_pos);
+        let old_local = local_coords(
+            state,
+            old_focus.target.surface,
+            old_focus.rect,
+            state.seats.seat0.pointer_pos,
+        );
+        let new_local = local_coords(
+            state,
+            new_focus.target.surface,
+            new_focus.rect,
+            state.seats.seat0.pointer_pos,
+        );
         if old_local != new_local {
             dispatch_client_event(
                 dispatcher,
@@ -839,7 +857,7 @@ pub(crate) fn refresh_pointer_focus_at(
         }
     }
 
-    state.seat.pointer_focus = new_focus;
+    state.seats.seat0.pointer_focus = new_focus;
     crate::input::pointer_lock::maybe_activate_pointer_lock(state, dispatcher);
     crate::input::pointer_confine::maybe_activate_pointer_confine(state, dispatcher);
 }
@@ -850,7 +868,7 @@ pub(crate) fn refresh_drag_focus(
     time: u32,
     send_motion: bool,
 ) -> bool {
-    let Some(active_drag) = state.seat.active_drag() else {
+    let Some(active_drag) = state.seats.seat0.active_drag() else {
         return false;
     };
     if active_drag.phase != DragPhase::Dragging {
@@ -859,7 +877,7 @@ pub(crate) fn refresh_drag_focus(
 
     let hit = surface_focus_pick_at_excluding(
         state,
-        state.seat.pointer_position(),
+        state.seats.seat0.pointer_position(),
         crate::input::toplevel_drag::dragged_root(state),
     );
     let mut new_target = hit.map(|focus| DragTargetState { surface: focus.target.surface });
@@ -893,8 +911,9 @@ pub(crate) fn refresh_drag_focus(
         }
 
         if let (Some(hit), Some(new_target)) = (hit, new_target) {
-            let serial = state.seat.next_serial();
-            let (x, y) = local_coords(state, hit.target.surface, hit.rect, state.seat.pointer_pos);
+            let serial = state.seats.seat0.next_serial();
+            let (x, y) =
+                local_coords(state, hit.target.surface, hit.rect, state.seats.seat0.pointer_pos);
             dispatcher.dispatch_to(
                 new_target.client_id(),
                 ClientAction::DataDeviceDragEnter {
@@ -913,13 +932,14 @@ pub(crate) fn refresh_drag_focus(
             }
         }
 
-        state.seat.set_active_drag_target(new_target);
+        state.seats.seat0.set_active_drag_target(new_target);
         return true;
     }
 
     if send_motion {
         if let (Some(hit), Some(target)) = (hit, new_target) {
-            let (x, y) = local_coords(state, hit.target.surface, hit.rect, state.seat.pointer_pos);
+            let (x, y) =
+                local_coords(state, hit.target.surface, hit.rect, state.seats.seat0.pointer_pos);
             dispatcher
                 .dispatch_to(target.client_id(), ClientAction::DataDeviceDragMotion { time, x, y });
         }
@@ -929,7 +949,7 @@ pub(crate) fn refresh_drag_focus(
 }
 
 pub(crate) fn popup_keyboard_focus(state: &State) -> Option<SurfaceFocus> {
-    Some(SurfaceFocus::new(state.seat.popup_keyboard_surface()?))
+    Some(SurfaceFocus::new(state.seats.seat0.popup_keyboard_surface()?))
 }
 
 fn local_coords(
@@ -1047,7 +1067,8 @@ fn lock_keyboard_focus(
         return Some(focus);
     }
     state
-        .seat
+        .seats
+        .seat0
         .keyboard_focus()
         .filter(|focus| mapped_lock_content(state, focus.surface))
         .or_else(|| first_mapped_lock_focus(state))
@@ -1214,12 +1235,16 @@ mod tests {
         let windows = three_windows(&mut state);
         set_keyboard_focus(&mut state, &mut dispatcher, Some(SurfaceFocus::new(windows.older)));
         set_keyboard_focus(&mut state, &mut dispatcher, Some(SurfaceFocus::new(windows.closing)));
-        state.seat.pointer_pos = (50.0, 10.0);
+        state.seats.seat0.pointer_pos = (50.0, 10.0);
 
         refocus_after_surface_destroy(&mut state, &mut dispatcher, Some(close_of(&windows)), None);
 
         assert_eq!(
-            state.seat.keyboard_focus().map(|focus| focus.surface),
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
             Some(windows.under_pointer)
         );
     }
@@ -1231,11 +1256,18 @@ mod tests {
         let windows = three_windows(&mut state);
         set_keyboard_focus(&mut state, &mut dispatcher, Some(SurfaceFocus::new(windows.older)));
         set_keyboard_focus(&mut state, &mut dispatcher, Some(SurfaceFocus::new(windows.closing)));
-        state.seat.pointer_pos = (90.0, 90.0);
+        state.seats.seat0.pointer_pos = (90.0, 90.0);
 
         refocus_after_surface_destroy(&mut state, &mut dispatcher, Some(close_of(&windows)), None);
 
-        assert_eq!(state.seat.keyboard_focus().map(|focus| focus.surface), Some(windows.older));
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(windows.older)
+        );
     }
 
     #[test]
@@ -1244,12 +1276,16 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let windows = three_windows(&mut state);
         set_keyboard_focus(&mut state, &mut dispatcher, Some(SurfaceFocus::new(windows.closing)));
-        state.seat.pointer_pos = (90.0, 90.0);
+        state.seats.seat0.pointer_pos = (90.0, 90.0);
 
         refocus_after_surface_destroy(&mut state, &mut dispatcher, Some(close_of(&windows)), None);
 
         assert_eq!(
-            state.seat.keyboard_focus().map(|focus| focus.surface),
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
             Some(windows.under_pointer)
         );
     }
@@ -1286,7 +1322,14 @@ mod tests {
 
         focus_fullscreen_window(&mut state, &mut dispatcher, window_b);
 
-        assert_eq!(state.seat.keyboard_focus().map(|focus| focus.surface), Some(windows.older));
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(windows.older)
+        );
     }
 
     /// The `focus.rs` fixtures have no xdg toplevel, so `set_window_fullscreen` cannot sync the
@@ -1317,7 +1360,11 @@ mod tests {
         focus_fullscreen_window(&mut state, &mut dispatcher, window_b);
 
         assert_eq!(
-            state.seat.keyboard_focus().map(|focus| focus.surface),
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
             Some(windows.under_pointer)
         );
     }
@@ -1338,7 +1385,11 @@ mod tests {
         focus_fullscreen_window(&mut state, &mut dispatcher, window_b);
 
         assert_eq!(
-            state.seat.keyboard_focus().map(|focus| focus.surface),
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
             Some(windows.under_pointer)
         );
     }
@@ -1349,15 +1400,29 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let windows = three_windows(&mut state);
         set_keyboard_focus(&mut state, &mut dispatcher, Some(SurfaceFocus::new(windows.older)));
-        state.seat.pointer_pos = (90.0, 90.0);
+        state.seats.seat0.pointer_pos = (90.0, 90.0);
 
         refresh_pointer_focus_only(&mut state, &mut dispatcher);
 
-        assert_eq!(state.seat.keyboard_focus().map(|focus| focus.surface), Some(windows.older));
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(windows.older)
+        );
 
         // The old behaviour: the same pointer position drops keyboard focus.
         refresh_scene_focus(&mut state, &mut dispatcher);
-        assert_eq!(state.seat.keyboard_focus().map(|focus| focus.surface), None);
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            None
+        );
     }
 
     /// Like `place_window`, but the root belongs to `client_id`, so two roots can
@@ -1464,12 +1529,19 @@ mod tests {
         assert!(state.activate_workspace(first));
         set_keyboard_focus(&mut state, &mut dispatcher, Some(SurfaceFocus::new(window_a)));
         assert!(state.activate_workspace(second));
-        state.seat.pointer_pos = (50.0, 10.0);
+        state.seats.seat0.pointer_pos = (50.0, 10.0);
         refresh_pointer_focus_only(&mut state, &mut dispatcher);
 
         keep_or_restore_keyboard_focus(&mut state, &mut dispatcher);
 
-        assert_eq!(state.seat.keyboard_focus().map(|focus| focus.surface), Some(window_b));
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(window_b)
+        );
     }
 
     #[test]
@@ -1491,12 +1563,19 @@ mod tests {
             .stack = vec![window_b_handle, window_c_handle];
         set_keyboard_focus(&mut state, &mut dispatcher, Some(SurfaceFocus::new(window_a)));
         assert!(state.activate_workspace(second));
-        state.seat.pointer_pos = (90.0, 90.0);
+        state.seats.seat0.pointer_pos = (90.0, 90.0);
         refresh_pointer_focus_only(&mut state, &mut dispatcher);
 
         keep_or_restore_keyboard_focus(&mut state, &mut dispatcher);
 
-        assert_eq!(state.seat.keyboard_focus().map(|focus| focus.surface), Some(window_c));
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(window_c)
+        );
     }
 
     #[test]
@@ -1505,12 +1584,19 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let windows = three_windows(&mut state);
         set_keyboard_focus(&mut state, &mut dispatcher, Some(SurfaceFocus::new(windows.older)));
-        state.seat.pointer_pos = (50.0, 10.0);
+        state.seats.seat0.pointer_pos = (50.0, 10.0);
         refresh_pointer_focus_only(&mut state, &mut dispatcher);
 
         keep_or_restore_keyboard_focus(&mut state, &mut dispatcher);
 
-        assert_eq!(state.seat.keyboard_focus().map(|focus| focus.surface), Some(windows.older));
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(windows.older)
+        );
     }
 
     #[test]
@@ -1533,11 +1619,18 @@ mod tests {
             surface.test_map(crate::state::ObjectId::from(95usize), 60, 60, 20, 20);
         }
         assert!(state.window_for_root(menu).is_none());
-        state.seat.keyboard_focus = Some(SurfaceFocus::new(menu));
+        state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(menu));
 
         keep_or_restore_keyboard_focus(&mut state, &mut dispatcher);
 
-        assert_eq!(state.seat.keyboard_focus().map(|focus| focus.surface), Some(menu));
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(menu)
+        );
     }
 
     fn workspace_state_changed(dispatcher: &Dispatcher) -> usize {
