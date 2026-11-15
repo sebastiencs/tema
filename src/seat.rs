@@ -393,6 +393,16 @@ struct KeyboardTriggerState {
     focus: SurfaceFocus,
 }
 
+/// The latest button and key serials this seat sent, all to one client. An
+/// event sent to another client starts over, so the serials stay recent.
+#[derive(Clone, Copy, Debug)]
+struct PopupTriggerState {
+    client_id: ClientId,
+    /// Latest button press, button release, key press and key release. A click
+    /// is often over before the client asks for its grab with the press serial.
+    serials: [Option<u32>; 4],
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SerialRange {
     lo: u32,
@@ -424,6 +434,7 @@ pub struct SeatState {
     button_press_epoch: u64,
     last_pointer_press: Option<PointerPressState>,
     last_keyboard_trigger: Option<KeyboardTriggerState>,
+    last_popup_trigger: Option<PopupTriggerState>,
     cursor: CursorState,
     popup_grab: Option<PopupGrabState>,
     pub(crate) pointer_interactive_grab: Option<ActiveGrabState>,
@@ -510,6 +521,7 @@ impl SeatState {
             button_press_epoch: 0,
             last_pointer_press: None,
             last_keyboard_trigger: None,
+            last_popup_trigger: None,
             cursor,
             popup_grab: None,
             pointer_interactive_grab: None,
@@ -625,6 +637,7 @@ impl SeatState {
         self.pressed_buttons.clear();
         self.last_pointer_press = None;
         self.last_keyboard_trigger = None;
+        self.last_popup_trigger = None;
         self.popup_grab = None;
         self.pointer_interactive_grab = None;
         self.tiled_drag_origin = None;
@@ -1284,6 +1297,12 @@ impl SeatState {
             self.toplevel_drag = None;
         }
         self.client_serials.remove(&client_id);
+        if self
+            .last_popup_trigger
+            .is_some_and(|trigger| trigger.client_id == client_id)
+        {
+            self.last_popup_trigger = None;
+        }
         self.data_device_resources.remove(&client_id);
         self.data_control_devices.remove(&client_id);
         self.ext_data_control_devices.remove(&client_id);
@@ -1462,6 +1481,43 @@ impl SeatState {
         self.last_keyboard_trigger = Some(KeyboardTriggerState { serial, focus });
     }
 
+    /// A button (`key == false`) or key event was sent to `client_id`.
+    fn record_popup_trigger(&mut self, client_id: ClientId, key: bool, pressed: bool, serial: u32) {
+        let fresh = PopupTriggerState { client_id, serials: [None; 4] };
+        let trigger = self.last_popup_trigger.get_or_insert(fresh);
+        if trigger.client_id != client_id {
+            *trigger = fresh;
+        }
+        trigger.serials[usize::from(key) * 2 + usize::from(pressed)] = Some(serial);
+    }
+
+    /// `xdg_popup.grab` needs the serial of a latest button or key event this
+    /// seat sent to `client_id`, with no such event sent to another client since.
+    /// The client must also still hold a focus of this seat or its popup grab.
+    pub(crate) fn validate_popup_grab_serial(&self, client_id: ClientId, serial: u32) -> bool {
+        let holds_seat = self.popup_grab_client() == Some(client_id)
+            || self
+                .pointer_focus
+                .is_some_and(|focus| focus.target.client_id() == client_id)
+            || self
+                .keyboard_focus
+                .is_some_and(|focus| focus.client_id() == client_id);
+        holds_seat
+            && self.last_popup_trigger.is_some_and(|trigger| {
+                trigger.client_id == client_id && trigger.serials.contains(&Some(serial))
+            })
+    }
+
+    /// Keyboard focus on `focus` and a button press sent to its client, whose
+    /// serial `xdg_popup.grab` accepts.
+    #[cfg(test)]
+    pub(crate) fn test_arm_popup_grab_serial(&mut self, focus: SurfaceFocus) -> u32 {
+        let serial = self.next_serial();
+        self.keyboard_focus = Some(focus);
+        self.record_popup_trigger(focus.client_id(), false, true, serial);
+        serial
+    }
+
     pub(crate) fn record_client_serial(&mut self, client_id: ClientId, serial: u32) {
         let serials = self.client_serials.entry(client_id).or_default();
         if let Some(back) = serials.back_mut() {
@@ -1527,6 +1583,7 @@ impl SeatState {
         self.pressed_buttons.clear();
         self.last_pointer_press = None;
         self.last_keyboard_trigger = None;
+        self.last_popup_trigger = None;
         self.client_serials.clear();
         self.intercepted_keyboard_keys.clear();
         self.intercepted_pointer_buttons.clear();
@@ -2048,6 +2105,12 @@ pub fn handle_pointer_button_at(
         return;
     };
 
+    state.seats[seat].record_popup_trigger(
+        pointer_focus.target.client_id(),
+        false,
+        button_state == 1,
+        serial,
+    );
     dispatch_client_event(
         dispatcher,
         seat,
@@ -2398,6 +2461,7 @@ pub fn handle_keyboard_key_at(
 
     let serial = state.seats[seat].next_serial();
     state.seats[seat].record_keyboard_trigger(serial, focus);
+    state.seats[seat].record_popup_trigger(focus.client_id(), true, key_state == 1, serial);
     log::debug!(
         "seat dispatch keyboard key client={:?} serial={} key={} state={}",
         focus.client_id(),
@@ -2957,6 +3021,15 @@ pub fn begin_popup_grab(
     popup_surface: Resolved<WlSurfaceId>,
 ) {
     crate::input::pointer_lock::release_pointer_capture(state, dispatcher, seat);
+    // Another client's grab is replaced: its popups are dismissed, not forgotten.
+    if state.seats[seat]
+        .popup_grab_client()
+        .is_some_and(|holder| holder != client_id)
+    {
+        if let Some((holder, popups)) = state.seats[seat].dismiss_popup_grab() {
+            dispatcher.dispatch_to(holder, ClientAction::DismissPopupGrab { popups });
+        }
+    }
     state.seats[seat].start_popup_grab(client_id, popup, popup_surface);
     if let Some(focus) = popup_keyboard_focus(state, seat) {
         set_keyboard_focus(state, dispatcher, seat, Some(focus));
@@ -2968,8 +3041,8 @@ pub fn request_popup_grab(
     dispatcher: &mut Dispatcher,
     seat: crate::seats::SeatId,
     client_id: ClientId,
-    _parent_surface: Resolved<WlSurfaceId>,
-    _serial: u32,
+    parent_surface: Resolved<WlSurfaceId>,
+    serial: u32,
     popup: Resolved<XdgPopupId>,
     popup_surface: Resolved<WlSurfaceId>,
 ) -> bool {
@@ -2980,6 +3053,11 @@ pub fn request_popup_grab(
         return false;
     }
     if popup_surface.client_id() != client_id || !popup_surface.exists(state) {
+        return false;
+    }
+    if parent_surface.client_id() != client_id
+        || !state.seats[seat].validate_popup_grab_serial(client_id, serial)
+    {
         return false;
     }
     begin_popup_grab(state, dispatcher, seat, client_id, popup, popup_surface);
@@ -3651,7 +3729,7 @@ mod xdg_seat_tests {
     }
 
     #[test]
-    fn popup_grab_accepts_untracked_serial() {
+    fn popup_grab_with_an_untracked_serial_dismisses_the_popup() {
         let mut state = state_for_tests();
         let (mut client, mut dispatcher) = test_client_and_dispatcher(7);
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
@@ -3673,7 +3751,7 @@ mod xdg_seat_tests {
             XdgSurfaceId::from(20),
             XdgToplevelId::from(30),
         );
-        let (popup_wl_surface_object_id, popup_xdg_surface_object_id) = insert_xdg_surface(
+        let (_popup_wl_surface_object_id, popup_xdg_surface_object_id) = insert_xdg_surface(
             &mut state,
             &mut client,
             &mut client_dispatcher,
@@ -3717,30 +3795,154 @@ mod xdg_seat_tests {
             .get(popup_object_id)
             .downcast_ref::<XdgPopup>()
             .unwrap();
-        assert!(popup.has_explicit_grab());
-        assert_eq!(
-            state.seats.seat0.popup_grab.as_ref().unwrap().popup_stack,
-            vec![(
-                crate::clients::Resolved::new(
-                    client.client_id(),
-                    XdgPopupId::from(40),
-                    popup_object_id,
-                ),
-                crate::clients::Resolved::new(
-                    client.client_id(),
-                    WlSurfaceId::from(11),
-                    popup_wl_surface_object_id,
-                ),
-            )]
+        assert!(!popup.has_explicit_grab());
+        assert!(state.seats.seat0.popup_grab.is_none());
+        assert!(state.seats.seat0.keyboard_focus.is_none());
+        // xdg_popup.popup_done (opcode 1) on the popup.
+        let mut popup_done = 0;
+        dispatcher.test_for_each_queued_action::<crate::io_uring::model::IoUringAction>(|action| {
+            let crate::io_uring::model::IoUringAction::Sendmsg { buffer, .. } = action else {
+                return;
+            };
+            if buffer.len() >= 8
+                && u32::from_ne_bytes(buffer[0..4].try_into().unwrap()) == 40
+                && u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff == 1
+            {
+                popup_done += 1;
+            }
+        });
+        assert_eq!(popup_done, 1);
+    }
+
+    #[test]
+    fn popup_grab_serial_is_a_latest_key_sent_to_the_focused_client() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let seat = crate::seats::SeatId::SEAT0;
+        let first = ClientId::from_raw(7);
+        let second = ClientId::from_raw(8);
+        state.seats.seat0.keyboard_focus = Some(fake_focus(first, WlSurfaceId::from(10)));
+
+        // No input was sent yet: no serial is valid, not even the next one.
+        let next = state.seats.seat0.serial.get();
+        assert!(!state.seats.seat0.validate_popup_grab_serial(first, next));
+
+        handle_keyboard_key(&mut state, &mut dispatcher, seat, 30, 1, 1000);
+        let press = state.seats.seat0.last_keyboard_trigger_serial().unwrap();
+        handle_keyboard_key(&mut state, &mut dispatcher, seat, 30, 0, 1001);
+        let release = state.seats.seat0.last_keyboard_trigger_serial().unwrap();
+        assert_ne!(press, release);
+        assert!(state.seats.seat0.validate_popup_grab_serial(first, press));
+        assert!(state.seats.seat0.validate_popup_grab_serial(first, release));
+        assert!(!state
+            .seats
+            .seat0
+            .validate_popup_grab_serial(first, release.wrapping_add(1)));
+        assert!(!state.seats.seat0.validate_popup_grab_serial(second, press));
+
+        // The client lost every focus of the seat: its serial is stale.
+        state.seats.seat0.keyboard_focus = None;
+        assert!(!state.seats.seat0.validate_popup_grab_serial(first, press));
+        state.seats.seat0.keyboard_focus = Some(fake_focus(first, WlSurfaceId::from(10)));
+        assert!(state.seats.seat0.validate_popup_grab_serial(first, press));
+
+        // A key sent to another client ends the first client's serials for good.
+        state.seats.seat0.keyboard_focus = Some(fake_focus(second, WlSurfaceId::from(11)));
+        handle_keyboard_key(&mut state, &mut dispatcher, seat, 31, 1, 1002);
+        state.seats.seat0.keyboard_focus = Some(fake_focus(first, WlSurfaceId::from(10)));
+        assert!(!state.seats.seat0.validate_popup_grab_serial(first, press));
+        assert!(!state.seats.seat0.validate_popup_grab_serial(first, release));
+    }
+
+    #[test]
+    fn popup_grab_serial_is_a_latest_button_sent_to_the_client() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let seat = crate::seats::SeatId::SEAT0;
+        let (mut client, _) = test_client_and_dispatcher(3);
+        let (surface, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(4), ClientId::from_raw(3), 6),
         );
-        assert_eq!(
-            state.seats.seat0.keyboard_focus,
-            Some(focus_for_surface(
-                client.client_id(),
-                WlSurfaceId::from(11),
-                popup_wl_surface_object_id,
-            ))
+        surface
+            .try_ref_mut(&mut state)
+            .unwrap()
+            .test_map(ObjectId::from(40usize), 0, 0, 100, 80);
+        state.register_root_surface(surface);
+        state.seats.seat0.pointer_pos = (10.0, 12.0);
+        let popup =
+            Resolved::new(client.client_id(), XdgPopupId::from(60), ObjectId::from(60usize));
+
+        handle_pointer_button(&mut state, &mut dispatcher, seat, 0x110, 1, 1000);
+        let press = state.seats.seat0.last_pointer_press.unwrap().serial;
+        handle_pointer_button(&mut state, &mut dispatcher, seat, 0x110, 0, 1001);
+        assert_eq!(state.seats.seat0.pointer_button_count(), 0);
+
+        // A serial the client never got is refused; the press serial of the
+        // finished click is accepted.
+        assert!(!super::request_popup_grab(
+            &mut state,
+            &mut dispatcher,
+            seat,
+            client.client_id(),
+            surface,
+            press.wrapping_add(7),
+            popup,
+            surface,
+        ));
+        assert!(state.seats.seat0.popup_grab_client().is_none());
+        assert!(super::request_popup_grab(
+            &mut state,
+            &mut dispatcher,
+            seat,
+            client.client_id(),
+            surface,
+            press,
+            popup,
+            surface,
+        ));
+        assert_eq!(state.seats.seat0.popup_grab_client(), Some(client.client_id()));
+    }
+
+    #[test]
+    fn popup_grab_from_another_client_dismisses_the_previous_grab() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let seat = crate::seats::SeatId::SEAT0;
+        let first = ClientId::from_raw(7);
+        let second = ClientId::from_raw(8);
+        let first_popup = Resolved::new(first, XdgPopupId::from(60), ObjectId::from(60usize));
+        let second_popup = Resolved::new(second, XdgPopupId::from(61), ObjectId::from(61usize));
+
+        begin_popup_grab(
+            &mut state,
+            &mut dispatcher,
+            seat,
+            first,
+            first_popup,
+            *fake_focus(first, WlSurfaceId::from(50)),
         );
+        begin_popup_grab(
+            &mut state,
+            &mut dispatcher,
+            seat,
+            second,
+            second_popup,
+            *fake_focus(second, WlSurfaceId::from(51)),
+        );
+
+        assert_eq!(state.seats.seat0.popup_grab_client(), Some(second));
+        assert!(dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
+            first,
+            |action| matches!(
+                action,
+                ClientAction::DismissPopupGrab { popups } if *popups == vec![first_popup]
+            )
+        ));
+        assert!(!dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
+            second,
+            |action| matches!(action, ClientAction::DismissPopupGrab { .. })
+        ));
     }
 
     #[test]
@@ -3799,11 +4001,7 @@ mod xdg_seat_tests {
             WlSurfaceId::from(10),
             parent_wl_surface_object_id,
         );
-        let serial = state.seats.seat0.next_serial();
-        state
-            .seats
-            .seat0
-            .record_keyboard_trigger(serial, parent_focus);
+        let serial = state.seats.seat0.test_arm_popup_grab_serial(parent_focus);
 
         {
             let popup = state.objects.grab_object::<XdgPopup>(popup_object_id);
