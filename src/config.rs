@@ -1049,6 +1049,9 @@ impl RuntimeConfig {
                     seat.name
                 );
             }
+            if crate::seats::is_reserved_seat_name(&seat.name) {
+                bail!("seat name `{}` is reserved for transient seats", seat.name);
+            }
             if !seen_seats.insert(seat.name.clone()) {
                 bail!("duplicate [[seat]] `{}`", seat.name);
             }
@@ -2947,6 +2950,22 @@ mod tests {
 
         let error = RuntimeConfig::compile(PathBuf::from("config.toml"), parsed, &xkb).unwrap_err();
         assert!(error.to_string().contains("duplicate binding"));
+    }
+
+    #[test]
+    fn seat_rules_reject_reserved_transient_names() {
+        let xkb = Xkb::new();
+        let parsed: ConfigFile = toml::from_str(
+            r#"
+            [[seat]]
+            name = "transient-1"
+            devices = [{ sysname = "event7" }]
+            "#,
+        )
+        .unwrap();
+
+        let error = RuntimeConfig::compile(PathBuf::from("config.toml"), parsed, &xkb).unwrap_err();
+        assert!(error.to_string().contains("reserved for transient seats"), "{error}");
     }
 
     #[test]

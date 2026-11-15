@@ -172,6 +172,9 @@ impl Object for ZwpVirtualKeyboardV1 {
                 }
                 if pressed {
                     crate::output_power::wake_on_input(state, dispatcher);
+                    // Typing is user activity on this seat (and on seat0 for a
+                    // transient seat, see `seats::note_seat_activity`).
+                    seat::record_real_input(state, dispatcher, self.seat);
                 }
                 if !state.seats.contains(self.seat) {
                     return Ok(());
@@ -856,5 +859,77 @@ xkb_symbols "(unnamed)" {
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
         assert_eq!(fixture.state.seats.seat0.keyboard_focus().is_some(), focus_before);
         assert!(fixture.state.seats.tombstone_is_pristine());
+    }
+
+    #[test]
+    fn a_virtual_key_on_a_transient_seat_is_activity_on_seat0_too() {
+        let mut fixture = new_fixture();
+        let transient = crate::seats::create_transient_seat(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            fixture.vk.client_id(),
+        )
+        .unwrap();
+        // wl_seat 41 is the transient seat; virtual keyboard 42 on it.
+        let _ = fixture
+            .vk
+            .insert_object(&mut fixture.state, WlSeat::new_on(WlSeatId::from(41), transient));
+        call(&mut fixture.vk, &mut fixture.state, &mut fixture.dispatcher, 6, 0, &[41, 42], None)
+            .unwrap();
+        let (fd, size) = text_fd(KEYMAP);
+        call(
+            &mut fixture.vk,
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            42,
+            0,
+            &[wl_keyboard::KeymapFormat::XkbV1 as u32, size],
+            Some(fd),
+        )
+        .unwrap();
+        let long_ago = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        fixture.state.seats.seat0.note_real_input(long_ago);
+        // key(time 10, key 1, pressed)
+        call(
+            &mut fixture.vk,
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            42,
+            1,
+            &[10, 1, 1],
+            None,
+        )
+        .unwrap();
+        assert!(fixture.state.seats[transient].last_real_input().is_some());
+        assert!(fixture.state.seats.seat0.last_real_input() > Some(long_ago));
+    }
+
+    #[test]
+    fn a_virtual_key_release_is_not_activity() {
+        let mut fixture = new_fixture();
+        send_keymap(&mut fixture, KEYMAP);
+        call(
+            &mut fixture.vk,
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            40,
+            1,
+            &[10, 1, 1],
+            None,
+        )
+        .unwrap();
+        let long_ago = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        fixture.state.seats.seat0.note_real_input(long_ago);
+        call(
+            &mut fixture.vk,
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            40,
+            1,
+            &[11, 1, 0],
+            None,
+        )
+        .unwrap();
+        assert_eq!(fixture.state.seats.seat0.last_real_input(), Some(long_ago));
     }
 }

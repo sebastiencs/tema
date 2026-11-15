@@ -525,6 +525,46 @@ mod tests {
     }
 
     #[test]
+    fn activity_on_a_transient_seat_resumes_a_seat0_notification() {
+        let mut fixture = new_fixture(2);
+        // A zero timeout idles at once and idles again right after a resume.
+        get_idle(&mut fixture, 7, 0);
+        assert_eq!(notices(&fixture), vec![IdleNotice::Idled]);
+
+        let desk = crate::seats::create_seat(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            "desk",
+            crate::seats::SeatOrigin::Config,
+        )
+        .unwrap();
+        crate::seats::note_seat_activity(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            desk,
+            std::time::Instant::now(),
+        );
+        assert_eq!(notices(&fixture), vec![IdleNotice::Idled]);
+
+        let transient = crate::seats::create_transient_seat(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            ClientId::from_raw(9),
+        )
+        .unwrap();
+        crate::seats::note_seat_activity(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            transient,
+            std::time::Instant::now(),
+        );
+        assert_eq!(
+            notices(&fixture),
+            vec![IdleNotice::Idled, IdleNotice::Resumed, IdleNotice::Idled]
+        );
+    }
+
+    #[test]
     fn the_client_writes_an_idled_event() {
         let mut fixture = new_fixture(2);
         get_idle(&mut fixture, 7, 0);

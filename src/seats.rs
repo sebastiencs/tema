@@ -34,6 +34,34 @@ use crate::{config::InputDeviceInfo, state::InputId};
 /// Name of the default seat. Devices no `[[seat]]` rule matches go here.
 pub const SEAT0_NAME: &str = "seat0";
 
+/// Names of ext-transient-seat seats start with this. Config and IPC may not use it.
+pub const TRANSIENT_SEAT_PREFIX: &str = "transient-";
+
+/// Live transient seats one client may hold. wayvnc makes one per viewer.
+pub const MAX_TRANSIENT_SEATS_PER_CLIENT: usize = 8;
+
+/// Live transient seats over every client. Each one is a `wl_seat` global
+/// announced to every client, plus an xkb state and a cursor.
+pub const MAX_TRANSIENT_SEATS: usize = 32;
+
+/// `true` for names reserved for transient seats.
+pub(crate) fn is_reserved_seat_name(name: &str) -> bool {
+    name.starts_with(TRANSIENT_SEAT_PREFIX)
+}
+
+/// Why `ext_transient_seat_manager_v1.create` got `denied`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransientSeatDenied {
+    /// `State::client_allows_transient_seat` refused the client.
+    NotAllowed,
+    /// The client already holds `MAX_TRANSIENT_SEATS_PER_CLIENT` live transient seats.
+    ClientLimit,
+    /// `MAX_TRANSIENT_SEATS` live transient seats exist.
+    GlobalLimit,
+    /// `create_seat` refused the name.
+    Create(CreateSeatError),
+}
+
 /// Stable id of one seat. Ids are never reused while the compositor runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SeatId(u32);
@@ -77,6 +105,12 @@ pub struct Seats {
     /// survive a device re-open (VT switch, resume, replug) and config reloads
     /// that leave `[[seat]]` unchanged; a change of `[[seat]]` clears them.
     pub(crate) device_overrides: BTreeMap<(String, String), String>,
+    /// Owner of every transient seat created through ext-transient-seat.
+    /// Entries of seats that are no longer live are ignored and removed by
+    /// `remove_transient_seat`.
+    transient_owners: BTreeMap<SeatId, crate::clients::ClientId>,
+    /// Number of the next transient seat name. Starts at 1, never reused.
+    next_transient: u32,
 }
 
 impl Seats {
@@ -104,6 +138,8 @@ impl Seats {
             serial,
             tombstone,
             device_overrides: BTreeMap::new(),
+            transient_owners: BTreeMap::new(),
+            next_transient: 1,
         }
     }
 
@@ -357,10 +393,22 @@ pub(crate) fn note_seat_activity(
     now: std::time::Instant,
 ) {
     if !state.seats.contains(seat) {
+        // A removed seat: write nothing (not even the tombstone).
         return;
     }
     state.seats[seat].note_real_input(now);
     crate::wayland_objects::ext_idle_notification_v1::on_activity(state, dispatcher, seat, now);
+    // A remote user (ext-transient-seat) is a user of this session: seat0's
+    // idle clients (swayidle binds seat0) must not lock or blank under them.
+    if seat != SeatId::SEAT0 && state.seats[seat].origin() == SeatOrigin::Transient {
+        state.seats.seat0.note_real_input(now);
+        crate::wayland_objects::ext_idle_notification_v1::on_activity(
+            state,
+            dispatcher,
+            SeatId::SEAT0,
+            now,
+        );
+    }
 }
 
 /// A pointer device of `seat` went away. When it was the last pointer of the seat,
@@ -433,6 +481,36 @@ pub(crate) fn validate_seat_name(name: &str) -> bool {
 }
 
 impl Seats {
+    fn live_transient_owners(&self) -> impl Iterator<Item = crate::clients::ClientId> + '_ {
+        self.transient_owners
+            .iter()
+            .filter(|(seat, _)| self.contains(**seat))
+            .map(|(_, owner)| *owner)
+    }
+
+    /// Live transient seats over every client.
+    pub(crate) fn transient_count(&self) -> usize {
+        self.live_transient_owners().count()
+    }
+
+    /// Live transient seats `client` holds.
+    pub(crate) fn transient_count_for(&self, client: crate::clients::ClientId) -> usize {
+        self.live_transient_owners()
+            .filter(|owner| *owner == client)
+            .count()
+    }
+
+    /// Client that created transient seat `seat`.
+    pub(crate) fn transient_owner(&self, seat: SeatId) -> Option<crate::clients::ClientId> {
+        self.transient_owners.get(&seat).copied()
+    }
+
+    fn next_transient_name(&mut self) -> String {
+        let number = self.next_transient;
+        self.next_transient = self.next_transient.wrapping_add(1).max(1);
+        format!("{TRANSIENT_SEAT_PREFIX}{number}")
+    }
+
     /// Add a live seat built by `make` from its new id and the shared serial counter.
     pub(crate) fn insert(
         &mut self,
@@ -600,6 +678,41 @@ pub(crate) fn remove_seat(state: &mut State, dispatcher: &mut Dispatcher, seat: 
     true
 }
 
+/// ext-transient-seat `create`: a new seat `transient-<n>` owned by `client`.
+/// It has no device; virtual pointers and keyboards bound to its `wl_seat`
+/// drive it.
+pub(crate) fn create_transient_seat(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    client: ClientId,
+) -> Result<SeatId, TransientSeatDenied> {
+    if state.seats.transient_count_for(client) >= MAX_TRANSIENT_SEATS_PER_CLIENT {
+        return Err(TransientSeatDenied::ClientLimit);
+    }
+    if state.seats.transient_count() >= MAX_TRANSIENT_SEATS {
+        return Err(TransientSeatDenied::GlobalLimit);
+    }
+    let name = state.seats.next_transient_name();
+    let seat = create_seat(state, dispatcher, &name, SeatOrigin::Transient)
+        .map_err(TransientSeatDenied::Create)?;
+    state.seats.transient_owners.insert(seat, client);
+    Ok(seat)
+}
+
+/// ext-transient-seat `destroy` or client disconnect. Removes `seat` only when
+/// it is a transient seat made by `create_transient_seat`; returns whether a
+/// seat was removed.
+pub(crate) fn remove_transient_seat(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: SeatId,
+) -> bool {
+    if state.seats.transient_owners.remove(&seat).is_none() {
+        return false;
+    }
+    remove_seat(state, dispatcher, seat)
+}
+
 /// Seat name a device should be on: an IPC override, else its `[[seat]]`
 /// rule, else seat0.
 fn wanted_seat_name(state: &State, info: &InputDeviceInfo) -> (String, SeatOrigin) {
@@ -619,6 +732,10 @@ pub(crate) fn seat_for_device(
 ) -> SeatId {
     let (name, origin) = wanted_seat_name(state, info);
     if let Some(seat) = state.seats.by_name(&name) {
+        // A transient seat never gets a physical device.
+        if state.seats[seat].origin() == SeatOrigin::Transient {
+            return SeatId::SEAT0;
+        }
         return seat;
     }
     create_seat(state, dispatcher, &name, origin).unwrap_or(SeatId::SEAT0)
@@ -639,7 +756,10 @@ pub(crate) fn move_input_to_seat(
     else {
         return;
     };
-    if old == seat || !state.seats.contains(seat) {
+    if old == seat
+        || !state.seats.contains(seat)
+        || state.seats[seat].origin() == SeatOrigin::Transient
+    {
         return;
     }
     if state.seats.contains(old) {
@@ -684,6 +804,16 @@ pub(crate) fn inputs_named(state: &State, device: &str) -> Vec<InputId> {
 
 /// IPC `move_device`: checks only, no change. Same errors as `move_device_by_name`.
 pub(crate) fn check_move_device(state: &State, device: &str, seat: &str) -> Result<(), String> {
+    if is_reserved_seat_name(seat)
+        || state
+            .seats
+            .by_name(seat)
+            .is_some_and(|id| state.seats[id].origin() == SeatOrigin::Transient)
+    {
+        return Err(format!(
+            "cannot move devices to `{seat}`: names starting with `{TRANSIENT_SEAT_PREFIX}` belong to transient seats"
+        ));
+    }
     if inputs_named(state, device).is_empty() {
         return Err(format!("no input device `{device}`"));
     }
@@ -760,6 +890,8 @@ pub(crate) fn apply_seat_config(
         .collect();
     for (input, (name, origin)) in inputs {
         let seat = match state.seats.by_name(&name) {
+            // A transient seat never gets a physical device.
+            Some(seat) if state.seats[seat].origin() == SeatOrigin::Transient => SeatId::SEAT0,
             Some(seat) => seat,
             None => create_seat(state, dispatcher, &name, origin).unwrap_or(SeatId::SEAT0),
         };
@@ -1322,5 +1454,150 @@ mod tests {
             move_device_by_name(&mut state, &mut d, "nope", "desk"),
             Err("no input device `nope`".to_string())
         );
+    }
+
+    #[test]
+    fn transient_seats_get_fresh_reserved_names() {
+        let mut state = crate::test_support::state_for_tests();
+        let mut d = crate::runner::Dispatcher::default();
+        let client = crate::clients::ClientId::from_raw(1);
+        let first = create_transient_seat(&mut state, &mut d, client).unwrap();
+        let second = create_transient_seat(&mut state, &mut d, client).unwrap();
+        assert_eq!(state.seats[first].name(), "transient-1");
+        assert_eq!(state.seats[second].name(), "transient-2");
+        assert_eq!(state.seats[first].origin(), SeatOrigin::Transient);
+        assert!(state.seats[first].global().is_some());
+        assert_eq!(state.seats.transient_owner(first), Some(client));
+        assert!(remove_transient_seat(&mut state, &mut d, first));
+        assert!(!state.seats.contains(first));
+        let third = create_transient_seat(&mut state, &mut d, client).unwrap();
+        assert_eq!(state.seats[third].name(), "transient-3");
+    }
+
+    #[test]
+    fn transient_seats_are_capped_per_client_and_in_total() {
+        let mut state = crate::test_support::state_for_tests();
+        let mut d = crate::runner::Dispatcher::default();
+        let first_client = crate::clients::ClientId::from_raw(1);
+        for _ in 0..MAX_TRANSIENT_SEATS_PER_CLIENT {
+            create_transient_seat(&mut state, &mut d, first_client).unwrap();
+        }
+        assert_eq!(
+            create_transient_seat(&mut state, &mut d, first_client),
+            Err(TransientSeatDenied::ClientLimit)
+        );
+        let mut raw: u64 = 2;
+        while state.seats.transient_count() < MAX_TRANSIENT_SEATS {
+            let client = crate::clients::ClientId::from_raw(raw);
+            for _ in 0..MAX_TRANSIENT_SEATS_PER_CLIENT {
+                if state.seats.transient_count() == MAX_TRANSIENT_SEATS {
+                    break;
+                }
+                create_transient_seat(&mut state, &mut d, client).unwrap();
+            }
+            raw += 1;
+        }
+        assert_eq!(
+            create_transient_seat(&mut state, &mut d, crate::clients::ClientId::from_raw(100)),
+            Err(TransientSeatDenied::GlobalLimit)
+        );
+        let owned = state
+            .seats
+            .ids()
+            .into_iter()
+            .find(|seat| state.seats.transient_owner(*seat) == Some(first_client))
+            .unwrap();
+        assert!(remove_transient_seat(&mut state, &mut d, owned));
+        assert!(create_transient_seat(&mut state, &mut d, first_client).is_ok());
+    }
+
+    #[test]
+    fn remove_transient_seat_ignores_other_seats() {
+        let mut state = crate::test_support::state_for_tests();
+        let mut d = crate::runner::Dispatcher::default();
+        let desk = create_seat(&mut state, &mut d, "desk", SeatOrigin::Ipc).unwrap();
+        assert!(!remove_transient_seat(&mut state, &mut d, desk));
+        assert!(state.seats.contains(desk));
+        assert!(!remove_transient_seat(&mut state, &mut d, SeatId::SEAT0));
+    }
+
+    #[test]
+    fn devices_never_go_to_a_transient_seat() {
+        let mut state = crate::test_support::state_for_tests();
+        let mut d = crate::runner::Dispatcher::default();
+        let seat = create_transient_seat(&mut state, &mut d, crate::clients::ClientId::from_raw(1))
+            .unwrap();
+        let input = state.inputs.insert(crate::libinput::Input::test_new(
+            info("Kbd", "event7"),
+            true,
+            true,
+            SeatId::SEAT0,
+        ));
+        // A rule naming the transient seat cannot come from a config file
+        // (compile rejects it); set it directly to test the runtime guards.
+        state.config.seats = vec![crate::config::SeatConfig {
+            name: "transient-1".into(),
+            devices: vec![crate::config::DeviceMatch {
+                name: Some("Kbd".into()),
+                sysname: None,
+                id_path: None,
+            }],
+        }];
+        assert_eq!(seat_for_device(&mut state, &mut d, &info("Kbd", "event7")), SeatId::SEAT0);
+        apply_seat_config(&mut state, &mut d, true);
+        assert_eq!(state.inputs.try_get(input).unwrap().seat(), SeatId::SEAT0);
+        move_input_to_seat(&mut state, &mut d, input, seat);
+        assert_eq!(state.inputs.try_get(input).unwrap().seat(), SeatId::SEAT0);
+        assert_eq!(state.seats[seat].pointer_devices, 0);
+        assert!(state.seats.contains(seat));
+        assert_eq!(state.seats[seat].origin(), SeatOrigin::Transient);
+        state.config.seats = vec![];
+        apply_seat_config(&mut state, &mut d, true);
+        assert!(state.seats.contains(seat), "a reload leaves transient seats alone");
+    }
+
+    #[test]
+    fn move_device_to_a_transient_seat_is_refused() {
+        let mut state = crate::test_support::state_for_tests();
+        let mut d = crate::runner::Dispatcher::default();
+        create_transient_seat(&mut state, &mut d, crate::clients::ClientId::from_raw(1)).unwrap();
+        state.inputs.insert(crate::libinput::Input::test_new(
+            info("Mouse", "event3"),
+            true,
+            false,
+            SeatId::SEAT0,
+        ));
+        let error = check_move_device(&state, "event3", "transient-1").unwrap_err();
+        assert!(error.contains("transient seats"), "{error}");
+        let error = move_device_by_name(&mut state, &mut d, "event3", "transient-9").unwrap_err();
+        assert!(error.contains("transient seats"), "{error}");
+        assert!(state.seats.by_name("transient-9").is_none());
+        assert!(state.seats.device_overrides.is_empty());
+    }
+
+    #[test]
+    fn transient_activity_also_counts_for_seat0() {
+        let mut state = crate::test_support::state_for_tests();
+        let mut d = crate::runner::Dispatcher::default();
+        let long_ago = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        state.seats.seat0.note_real_input(long_ago);
+        let desk = create_seat(&mut state, &mut d, "desk", SeatOrigin::Config).unwrap();
+        let now = std::time::Instant::now();
+        note_seat_activity(&mut state, &mut d, desk, now);
+        assert_eq!(state.seats.seat0.last_real_input(), Some(long_ago));
+        let transient =
+            create_transient_seat(&mut state, &mut d, crate::clients::ClientId::from_raw(1))
+                .unwrap();
+        note_seat_activity(&mut state, &mut d, transient, now);
+        assert_eq!(state.seats[transient].last_real_input(), Some(now));
+        assert_eq!(state.seats.seat0.last_real_input(), Some(now));
+
+        // A removed transient seat no longer counts and writes nothing.
+        assert!(remove_transient_seat(&mut state, &mut d, transient));
+        state.seats.purge_retired();
+        let later = now + std::time::Duration::from_secs(1);
+        note_seat_activity(&mut state, &mut d, transient, later);
+        assert_eq!(state.seats.seat0.last_real_input(), Some(now));
+        assert!(state.seats.tombstone_is_pristine());
     }
 }
