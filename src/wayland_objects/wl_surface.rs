@@ -103,8 +103,13 @@ pub(crate) fn should_focus_new_toplevel_on_map(
     // With several seats, only the seats working on the window's output take
     // focus; a lone seat keeps the workspace-only rule.
     if state.seats.len() > 1 {
-        let window_output = state.workspace_output_id(new_workspace_id);
-        if window_output.is_some() && state.active_output_id_for_seat(seat) != window_output {
+        // A workspace group may span several outputs: any of them qualifies.
+        let window_outputs = state.workspace_output_ids(new_workspace_id);
+        if !window_outputs.is_empty()
+            && !state
+                .active_output_id_for_seat(seat)
+                .is_some_and(|output| window_outputs.contains(&output))
+        {
             return false;
         }
     }
@@ -896,7 +901,11 @@ impl WlSurface {
         seat: crate::seats::SeatId,
         inhibitor: Resolved<ZwpKeyboardShortcutsInhibitorV1Id>,
     ) {
-        debug_assert!(!self.shortcuts_inhibitors.contains_key(&seat));
+        // Inert inhibitors of removed seats share the tombstone key and may replace each other.
+        debug_assert!(
+            seat == crate::seats::SeatId::TOMBSTONE
+                || !self.shortcuts_inhibitors.contains_key(&seat)
+        );
         self.shortcuts_inhibitors.insert(seat, inhibitor);
     }
 
@@ -9592,6 +9601,53 @@ mod tests {
         state.seats[seat4].pointer_pos = (10.0, 10.0);
         focus_of(&mut state, seat4, old_on_a);
         assert!(super::should_focus_new_toplevel_on_map(&state, seat4, new_on_a));
+    }
+
+    #[test]
+    fn a_seat_on_any_output_of_a_workspace_group_takes_focus_on_map() {
+        use crate::seats::SeatId;
+        let mut state = state_for_tests();
+        let backend_a = BackendOutputRef::new(DrmId::from(0usize));
+        let backend_b = BackendOutputRef::new(DrmId::from(1usize));
+        let backend_c = BackendOutputRef::new(DrmId::from(2usize));
+        let out_a = state.insert_output(test_output_with_crtc_name(backend_a, 1, 0, 0, 100, 100));
+        let out_b = state.insert_output(test_output_with_crtc_name(backend_b, 2, 100, 0, 100, 100));
+        state.insert_output(test_output_with_crtc_name(backend_c, 3, 200, 0, 100, 100));
+        let ws_a = state.active_workspace_for_output(out_a).unwrap();
+        // Output B joins A's workspace group (A stays the primary output).
+        let group = state.workspace_group_for_output(out_a).unwrap();
+        state
+            .workspace_groups
+            .try_get_mut(group)
+            .unwrap()
+            .outputs
+            .insert(out_b);
+        assert_eq!(state.workspace_output_ids(ws_a), vec![out_a, out_b]);
+        let (surface, _) = Client::new_for_tests(ClientId::from_raw(4)).insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(44), ClientId::from_raw(4), 6),
+        );
+        state.register_root_surface(surface);
+        crate::test_support::insert_window(&mut state, surface);
+        let _ = state.assign_root_surface_to_workspace(surface, ws_a);
+        let window = state.window_for_root(surface).unwrap();
+        state
+            .workspaces
+            .try_get_mut(ws_a)
+            .unwrap()
+            .layout
+            .floating
+            .stack = vec![window];
+        state.managed_window_mut(surface).unwrap().mapped = true;
+
+        let on_b = state.seats.insert_test_seat("on_b");
+        let on_c = state.seats.insert_test_seat("on_c");
+        state.seats.seat0.pointer_pos = (10.0, 10.0);
+        state.seats[on_b].pointer_pos = (150.0, 10.0);
+        state.seats[on_c].pointer_pos = (250.0, 10.0);
+        assert!(super::should_focus_new_toplevel_on_map(&state, SeatId::SEAT0, surface));
+        assert!(super::should_focus_new_toplevel_on_map(&state, on_b, surface));
+        assert!(!super::should_focus_new_toplevel_on_map(&state, on_c, surface));
     }
 
     struct BufferLifetime {

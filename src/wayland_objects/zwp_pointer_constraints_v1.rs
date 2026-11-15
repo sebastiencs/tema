@@ -127,7 +127,9 @@ impl Object for ZwpPointerConstraintsV1 {
         // A pointer of a removed seat gets an inert constraint under the tombstone seat.
         let seat = crate::seats::seat_of_wl_pointer(state, pointer)
             .unwrap_or(crate::seats::SeatId::TOMBSTONE);
-        if surface.rref(state).pointer_constraint(seat).is_some() {
+        if seat != crate::seats::SeatId::TOMBSTONE
+            && surface.rref(state).pointer_constraint(seat).is_some()
+        {
             self.reject_constraint(
                 client,
                 dispatcher,
@@ -141,14 +143,15 @@ impl Object for ZwpPointerConstraintsV1 {
             ConstraintRequest::Lock(id) => {
                 let (resolved, _) = client.insert_object(
                     state,
-                    ZwpLockedPointerV1::new(id, surface, pointer, lifetime, region),
+                    ZwpLockedPointerV1::new(id, surface, pointer, lifetime, region).with_seat(seat),
                 );
                 SurfacePointerConstraint::Lock(resolved)
             }
             ConstraintRequest::Confine(id) => {
                 let (resolved, _) = client.insert_object(
                     state,
-                    ZwpConfinedPointerV1::new(id, surface, pointer, lifetime, region),
+                    ZwpConfinedPointerV1::new(id, surface, pointer, lifetime, region)
+                        .with_seat(seat),
                 );
                 SurfacePointerConstraint::Confine(resolved)
             }
@@ -696,6 +699,95 @@ mod tests {
         );
         assert_eq!(lock.rref(&fixture.state).region(), Some(&rect_region(0, 0, 50, 50)));
         assert_eq!(lock.rref(&fixture.state).committed_hint(), Some((4.5, 4.5)));
+    }
+
+    #[test]
+    fn two_removed_seats_can_constrain_the_same_surface() {
+        let mut fixture = fixture();
+        for id in [7u32, 8] {
+            let _ = fixture.client.insert_object(
+                &mut fixture.state,
+                WlPointer::new(WlPointerId::from(id), 9).on_seat(crate::seats::SeatId::TOMBSTONE),
+            );
+        }
+        let object = fixture.constraints.object_id();
+        for (lock_id, pointer) in [(10u32, 7u32), (11, 8)] {
+            dispatch(
+                &mut fixture.state,
+                &mut fixture.client,
+                &mut fixture.dispatcher,
+                object,
+                request(
+                    6,
+                    1,
+                    &[lock_id, 4, pointer, 0, zwp_pointer_constraints_v1::Lifetime::Oneshot as u32],
+                ),
+            );
+        }
+        assert!(fixture
+            .client
+            .contains_object(ZwpLockedPointerV1Id::from(10), &fixture.state));
+        assert!(fixture
+            .client
+            .contains_object(ZwpLockedPointerV1Id::from(11), &fixture.state));
+        assert!(!fixture
+            .dispatcher
+            .test_has_queued_action(|action: &ClientManagerAction| {
+                matches!(action, ClientManagerAction::Close { .. })
+            }));
+    }
+
+    #[test]
+    fn set_region_still_applies_after_the_wl_pointer_is_released() {
+        let mut fixture = fixture();
+        let seat1 = fixture.state.seats.insert_test_seat("seat1");
+        fixture.client.insert_object(
+            &mut fixture.state,
+            WlPointer::new(WlPointerId::from(9), 9).on_seat(seat1),
+        );
+        let object = fixture.constraints.object_id();
+        dispatch(
+            &mut fixture.state,
+            &mut fixture.client,
+            &mut fixture.dispatcher,
+            object,
+            request(6, 1, &[7, 4, 9, 0, zwp_pointer_constraints_v1::Lifetime::Persistent as u32]),
+        );
+        let lock = fixture
+            .client
+            .resolve(ZwpLockedPointerV1Id::from(7), &fixture.state)
+            .unwrap();
+        // wl_pointer.release
+        let pointer = fixture
+            .client
+            .resolve(WlPointerId::from(9), &fixture.state)
+            .unwrap();
+        dispatch(
+            &mut fixture.state,
+            &mut fixture.client,
+            &mut fixture.dispatcher,
+            pointer.object_id(),
+            request(9, 1, &[]),
+        );
+        assert!(!fixture
+            .client
+            .contains_object(WlPointerId::from(9), &fixture.state));
+        add_region(&mut fixture, 12, 0, 0, 20, 20);
+        dispatch(
+            &mut fixture.state,
+            &mut fixture.client,
+            &mut fixture.dispatcher,
+            lock.object_id(),
+            request(7, 2, &[12]),
+        );
+        dispatch(
+            &mut fixture.state,
+            &mut fixture.client,
+            &mut fixture.dispatcher,
+            fixture.surface.object_id(),
+            request(4, 6, &[]),
+        );
+        assert_eq!(lock.rref(&fixture.state).region(), Some(&rect_region(0, 0, 20, 20)));
     }
 
     #[test]

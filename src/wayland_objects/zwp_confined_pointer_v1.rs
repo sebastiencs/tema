@@ -35,6 +35,12 @@ impl ZwpConfinedPointerV1 {
         }
     }
 
+    /// Key this constraint under `seat` (the seat of its pointer at creation).
+    pub(crate) fn with_seat(mut self, seat: crate::seats::SeatId) -> Self {
+        self.core = self.core.with_seat(seat);
+        self
+    }
+
     pub(crate) fn core_mut(&mut self) -> &mut PointerConstraintCore {
         &mut self.core
     }
@@ -119,14 +125,8 @@ impl Object for ZwpConfinedPointerV1 {
                     return Ok(());
                 }
                 let region = self.snapshot_region(client, state, dispatcher, region)?;
-                let seat = self
-                    .core
-                    .pointer
-                    .try_ref(state)
-                    .map(|pointer| pointer.seat());
-                if let (Some(seat), Some(mut surface)) =
-                    (seat, self.core.surface.try_ref_mut(state))
-                {
+                let seat = self.core.seat;
+                if let Some(mut surface) = self.core.surface.try_ref_mut(state) {
                     surface.set_pending_pointer_constraint_region(seat, region);
                 }
             }

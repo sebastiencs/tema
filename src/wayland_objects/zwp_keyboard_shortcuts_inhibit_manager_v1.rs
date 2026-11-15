@@ -80,7 +80,10 @@ impl Object for ZwpKeyboardShortcutsInhibitManagerV1 {
                     .try_ref(state)
                     .map(|seat| seat.seat())
                     .unwrap_or(SeatId::TOMBSTONE);
-                if surface.rref(state).shortcuts_inhibitor(seat).is_some() {
+                // Inhibitors of removed seats are inert and share the tombstone key.
+                if seat != SeatId::TOMBSTONE
+                    && surface.rref(state).shortcuts_inhibitor(seat).is_some()
+                {
                     client.protocol_violation_disconnect(
                         dispatcher,
                         self.id.into(),
@@ -322,6 +325,24 @@ mod tests {
         // The same seat again is already_inhibited.
         dispatch(&mut fixture, manager, 6, 1, &[9, 5, 4]).unwrap();
         assert!(closed(&fixture));
+    }
+
+    #[test]
+    fn two_removed_seats_can_inhibit_the_same_surface() {
+        let mut fixture = new_fixture();
+        for id in [4u32, 9] {
+            fixture.client.insert_object(
+                &mut fixture.state,
+                WlSeat::new_on(WlSeatId::from(id), crate::seats::SeatId::TOMBSTONE),
+            );
+        }
+        let manager = fixture.manager.object_id();
+        dispatch(&mut fixture, manager, 6, 1, &[7, 5, 4]).unwrap();
+        dispatch(&mut fixture, manager, 6, 1, &[8, 5, 9]).unwrap();
+        assert!(!closed(&fixture));
+        assert!(fixture
+            .client
+            .contains_object(ZwpKeyboardShortcutsInhibitorV1Id::from(8), &fixture.state));
     }
 
     #[test]

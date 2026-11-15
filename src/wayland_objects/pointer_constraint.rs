@@ -7,8 +7,8 @@ use crate::{
     region::{RegionOp, RegionValue},
 };
 
-/// One pointer constraint for a surface. This compositor has one seat, so one slot per surface
-/// is one constraint per surface per seat.
+/// One pointer constraint for a surface: one constraint per surface per seat; the surface keeps
+/// a map keyed by `SeatId`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SurfacePointerConstraint {
     Lock(Resolved<ZwpLockedPointerV1Id>),
@@ -32,6 +32,10 @@ pub(crate) enum ConstraintStatus {
 pub(crate) struct PointerConstraintCore {
     pub(crate) surface: Resolved<WlSurfaceId>,
     pub(crate) pointer: Resolved<WlPointerId>,
+    /// The seat the constraint is keyed under on the surface, fixed at creation
+    /// (`SeatId::TOMBSTONE` for an inert constraint). Not derived from the live
+    /// `wl_pointer`, which may be released or its seat removed later.
+    pub(crate) seat: crate::seats::SeatId,
     pub(crate) lifetime: ConstraintLifetime,
     pub(crate) status: ConstraintStatus,
     /// `None` means the surface input region. The factory region is stored here immediately.
@@ -50,11 +54,17 @@ impl PointerConstraintCore {
         Self {
             surface,
             pointer,
+            seat: crate::seats::SeatId::SEAT0,
             lifetime,
             status: ConstraintStatus::Inactive,
             region,
             committed_hint: None,
         }
+    }
+
+    pub(crate) fn with_seat(mut self, seat: crate::seats::SeatId) -> Self {
+        self.seat = seat;
+        self
     }
 
     pub(crate) fn apply_region(&mut self, region: Option<RegionValue>) {
