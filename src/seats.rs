@@ -412,7 +412,7 @@ pub(crate) fn note_seat_activity(
 }
 
 /// A pointer device of `seat` went away. When it was the last pointer of the seat,
-/// the seat's pointer focus is cleared so the client gets `wl_pointer.leave`.
+/// the pointer focus of a seat other than seat0 is cleared so the client gets `wl_pointer.leave`.
 /// Returns whether the seat now has no pointer.
 pub(crate) fn pointer_device_removed(
     state: &mut State,
@@ -424,7 +424,10 @@ pub(crate) fn pointer_device_removed(
     if seat_state.has_pointer() {
         return false;
     }
-    crate::seat::clear_pointer_focus(state, dispatcher, seat);
+    // seat0 keeps its focus: single-seat setups (and tests) run it without a pointer.
+    if seat != SeatId::SEAT0 {
+        crate::seat::clear_pointer_focus(state, dispatcher, seat);
+    }
     true
 }
 
@@ -449,7 +452,7 @@ pub(crate) fn note_virtual_pointer(
     };
     if (seat_state.virtual_pointers > 0) != had_pointer {
         let position = seat_state.pointer_position();
-        if !seat_state.has_pointer() {
+        if seat != SeatId::SEAT0 && !seat_state.has_pointer() {
             crate::seat::clear_pointer_focus(state, dispatcher, seat);
         }
         crate::drm::request_outputs_for_points(state, [position], dispatcher);
@@ -1368,6 +1371,20 @@ mod tests {
         note_virtual_pointer(&mut state, &mut d, seat1, false);
         assert!(state.seats[seat1].pointer_focus.is_none());
         assert_eq!(pointer_leaves(&d), 1);
+    }
+
+    #[test]
+    fn seat0_keeps_its_pointer_focus_when_its_last_device_goes_away() {
+        let mut state = state_for_tests();
+        let mut d = Dispatcher::default();
+        state.seats[SeatId::SEAT0].pointer_devices = 1;
+        focus_seat_pointer_on_a_surface(&mut state, SeatId::SEAT0);
+        assert!(pointer_device_removed(&mut state, &mut d, SeatId::SEAT0));
+        assert!(state.seats[SeatId::SEAT0].pointer_focus.is_some());
+        note_virtual_pointer(&mut state, &mut d, SeatId::SEAT0, true);
+        note_virtual_pointer(&mut state, &mut d, SeatId::SEAT0, false);
+        assert!(state.seats[SeatId::SEAT0].pointer_focus.is_some());
+        assert_eq!(pointer_leaves(&d), 0);
     }
 
     #[test]

@@ -837,6 +837,10 @@ pub(crate) fn refresh_pointer_focus_at(
             new_focus = None;
         }
     }
+    // A seat without a pointer must not re-enter a surface (seat0 is not gated).
+    if seat != crate::seats::SeatId::SEAT0 && !state.seats[seat].has_pointer() {
+        new_focus = None;
+    }
 
     crate::input::pointer_lock::release_pointer_lock_unless_surface(
         state,
@@ -1356,6 +1360,47 @@ mod tests {
             workspace_id: windows.workspace_id,
             seats: vec![crate::seats::SeatId::SEAT0],
         }
+    }
+
+    #[test]
+    fn a_pointer_less_seat_does_not_re_enter_a_surface_on_refresh() {
+        use crate::seats::{create_seat, SeatId, SeatOrigin};
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let _windows = three_windows(&mut state);
+        let seat1 = create_seat(&mut state, &mut dispatcher, "seat1", SeatOrigin::Ipc).unwrap();
+        state.seats[seat1].pointer_pos = (50.0, 10.0);
+        state.seats[SeatId::SEAT0].pointer_pos = (50.0, 10.0);
+
+        super::refresh_pointer_focus_at(
+            &mut state,
+            &mut dispatcher,
+            seat1,
+            crate::seat::InputTime::from_msec(1),
+            false,
+        );
+        assert!(state.seats[seat1].pointer_focus.is_none());
+
+        // seat0 is not gated: it runs without a pointer in single-seat setups.
+        super::refresh_pointer_focus_at(
+            &mut state,
+            &mut dispatcher,
+            SeatId::SEAT0,
+            crate::seat::InputTime::from_msec(2),
+            false,
+        );
+        assert!(state.seats[SeatId::SEAT0].pointer_focus.is_some());
+
+        // With a pointer, seat1 enters.
+        state.seats[seat1].pointer_devices = 1;
+        super::refresh_pointer_focus_at(
+            &mut state,
+            &mut dispatcher,
+            seat1,
+            crate::seat::InputTime::from_msec(3),
+            false,
+        );
+        assert!(state.seats[seat1].pointer_focus.is_some());
     }
 
     #[test]
