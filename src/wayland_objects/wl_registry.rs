@@ -660,4 +660,33 @@ mod tests {
         assert!(!offered(&sandboxed, &state, name));
         assert!(offered(&normal, &state, name));
     }
+
+    #[test]
+    fn a_sandboxed_client_never_sees_the_transient_seat_manager() {
+        let mut state = state_for_tests();
+        let name = state
+            .globals
+            .name_for_interface("ext_transient_seat_manager_v1")
+            .unwrap();
+        let mut sandboxed = sandboxed_client(1);
+        let mut normal = Client::new_for_tests(ClientId::from_raw(2));
+        let mut sandboxed_dispatcher = Dispatcher::default();
+        let mut normal_dispatcher = Dispatcher::default();
+        let registry_id = registry(&mut sandboxed, &mut state, &mut sandboxed_dispatcher);
+        registry(&mut normal, &mut state, &mut normal_dispatcher);
+
+        assert!(!sent(&sandboxed_dispatcher, "ext_transient_seat_manager_v1"));
+        assert!(!offered(&sandboxed, &state, name));
+        assert!(sent(&normal_dispatcher, "ext_transient_seat_manager_v1"));
+
+        let mut bind = request(u32::from(registry_id), 0);
+        bind.uint(name.as_u32());
+        bind.string("ext_transient_seat_manager_v1");
+        bind.uint(1);
+        bind.id(9u32);
+        dispatch_request(&mut sandboxed, &mut state, &mut sandboxed_dispatcher, registry_id, bind);
+        assert!(sandboxed_dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
+            matches!(action, ClientManagerAction::Close { id } if *id == sandboxed.client_id())
+        }));
+    }
 }

@@ -11,6 +11,7 @@ use crate::{
         ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1Global,
         ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1Global,
         ext_session_lock_manager_v1::ExtSessionLockManagerV1Global,
+        ext_transient_seat_manager_v1::ExtTransientSeatManagerV1Global,
         ext_workspace_manager_v1::ExtWorkspaceManagerV1Global,
         wl_compositor::WlCompositorGlobal,
         wl_data_device_manager::WlDataDeviceManagerGlobal,
@@ -219,6 +220,7 @@ impl Globals {
             WpSinglePixelBufferManagerV1Global::new,
             WpContentTypeManagerV1Global::new,
             ZwpInputTimestampsManagerV1Global::new,
+            ExtTransientSeatManagerV1Global::new,
         ] {
             self.insert(fun());
         }

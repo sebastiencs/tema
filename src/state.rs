@@ -5121,6 +5121,13 @@ impl State {
         true
     }
 
+    /// `ext_transient_seat_manager_v1` is advertised to every client that is
+    /// not sandboxed. The check stays in one place so a later privilege model
+    /// can answer `create` with `denied`.
+    pub fn client_allows_transient_seat(&self, _client: &crate::clients::Client) -> bool {
+        true
+    }
+
     pub fn gamma_control_owner(
         &self,
         output_id: OutputId,

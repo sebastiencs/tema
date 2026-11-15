@@ -21,6 +21,8 @@ pub mod ext_output_image_capture_source_manager_v1;
 pub mod ext_session_lock_manager_v1;
 pub mod ext_session_lock_surface_v1;
 pub mod ext_session_lock_v1;
+pub mod ext_transient_seat_manager_v1;
+pub mod ext_transient_seat_v1;
 pub mod ext_workspace_group_handle_v1;
 pub mod ext_workspace_handle_v1;
 pub mod ext_workspace_manager_v1;
@@ -243,8 +245,6 @@ fake_obj! {
     { zwp_tablet_v2, ZwpTabletV2 },
     { zwp_tablet_tool_v2, ZwpTabletToolV2 },
     { zwp_tablet_seat_v2, ZwpTabletSeatV2 },
-    { ext_transient_seat_manager_v1, ExtTransientSeatManagerV1 },
-    { ext_transient_seat_v1, ExtTransientSeatV1 },
 }
 
 pub mod xdg_wm_dialog_v1 {
