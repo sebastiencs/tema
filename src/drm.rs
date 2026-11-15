@@ -3606,6 +3606,32 @@ impl Drm {
             .collect()
     }
 
+    /// Formats and modifiers this device's renderer can draw into. Capture destinations use them.
+    pub(crate) fn capture_render_formats(&self) -> &[crate::render::FormatSupport] {
+        &self.renderer.capabilities().render_formats
+    }
+
+    /// Formats and modifiers this device's renderer can sample. A client capture buffer must
+    /// also pass linux-dmabuf's sampling test, so constraints intersect with these.
+    pub(crate) fn capture_sample_formats(&self) -> &[crate::render::FormatSupport] {
+        self.renderer.sampleable_formats()
+    }
+
+    /// Format of the buffer this output renders into now. `None` for an unknown CRTC.
+    pub(crate) fn output_render_format(&self, drm_crtc_id: u32) -> Option<&'static Format> {
+        self.output(drm_crtc_id)?
+            .render_buffer()
+            .bo
+            .dmabuf()
+            .map(|dmabuf| dmabuf.format)
+    }
+
+    /// The output's current render buffer can be sampled as a texture (probed at creation).
+    pub(crate) fn output_buffer_sampleable(&self, drm_crtc_id: u32) -> bool {
+        self.output(drm_crtc_id)
+            .is_some_and(|output| output.render_buffer().capture_sampleable)
+    }
+
     fn render_output(
         &mut self,
         drm_crtc_id: u32,
@@ -5361,10 +5387,13 @@ impl Drm {
         let target = renderer.import_output_target(dmabuf).map_err(|error| {
             std::io::Error::other(format!("renderer output import failed: {error}"))
         })?;
+        let capture_sampleable =
+            !is_cursor && crate::capture_dmabuf::probe_capture_sampleable(renderer, dmabuf);
 
         Ok(RenderBuffer {
             width,
             height,
+            capture_sampleable,
             target: ManuallyDrop::new(target),
             drm_fb: ManuallyDrop::new(drm_fb),
             bo: ManuallyDrop::new(bo),
@@ -5921,6 +5950,8 @@ mod gem_import_tests {
 struct RenderBuffer {
     width: i32,
     height: i32,
+    /// This buffer imports as a sampled texture, so dma-buf captures can copy from it.
+    capture_sampleable: bool,
     target: ManuallyDrop<Box<dyn RenderTarget>>,
     drm_fb: ManuallyDrop<DrmFrameBuffer>,
     bo: ManuallyDrop<BufferObject>,

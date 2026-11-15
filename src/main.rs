@@ -170,6 +170,7 @@ use crate::{
 mod animation_config;
 mod buffer_content;
 mod capture;
+mod capture_dmabuf;
 mod clients;
 mod color;
 mod commit_gate;
