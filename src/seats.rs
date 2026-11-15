@@ -1274,7 +1274,6 @@ mod tests {
         let desk = create_seat(&mut state, &mut d, "desk", SeatOrigin::Ipc).unwrap();
         let input = mouse(&mut state, SeatId::SEAT0);
         move_device_by_name(&mut state, &mut d, "event3", "desk").unwrap();
-        move_input_to_seat(&mut state, &mut d, input, desk);
         assert_eq!(state.inputs.try_get(input).unwrap().seat(), desk);
         // A re-open: the device goes away and comes back on seat0.
         state.inputs.remove(input);

@@ -287,10 +287,23 @@ and receives each seat's pointer and keyboard events for X11 windows, but
 tema's X window manager drives X keyboard focus, `_NET_ACTIVE_WINDOW`, the X
 selections and the X cursor from seat0 only: an X11 app used from another
 seat gets that seat's input, yet does not appear focused or active to X and
-only shares seat0's clipboard;
-bindings act on the seat that triggered them, on that seat's output; serials
-come from one counter shared by every seat. seat0's cursor may use the
+only shares seat0's clipboard. Bindings act on the seat that triggered them,
+on that seat's output. Serials come from one counter shared by every seat. seat0's cursor may use the
 hardware cursor plane; other seats' cursors are composited.
+
+A newly mapped toplevel takes keyboard focus only for the seats whose current
+output (`active_output_id_for_seat`) is the window's output and that either
+have no focus or focus a window on the window's workspace. With one seat the
+output test is skipped, so a lone seat keeps the workspace-only rule.
+
+A pointer lock, a pointer confine and a keyboard shortcuts inhibitor belong to
+a surface and a seat: the surface keeps one of each per `SeatId`, so two seats
+can lock or inhibit the same surface. `already_constrained` and
+`already_inhibited` fire only when the same seat already holds one. A
+committed region or cursor hint applies to the constraint of the seat whose
+`set_region` or `set_cursor_position_hint` made it, and toggling shortcuts back
+on records the denial for that seat only. An exclusive layer surface takes
+keyboard focus on every seat.
 
 `create_seat` advertises a new `wl_seat` global. `remove_seat` moves the
 seat's devices to seat0, releases its keys, buttons, grabs, drags and focus,
@@ -1461,11 +1474,11 @@ Run a normal session from a terminal, with `RUST_LOG=debug`. Note `:N` in `Alloc
 
 ## 22. X focus
 
-Keyboard focus on a managed X window is X input focus. The code is `src/xwayland/xwm/focus.rs`. One `Wm.focus` follows the seat. Timestamps are `CurrentTime`, which is 0. X focus follows seat0's keyboard focus only; other seats never change it.
+Keyboard focus on a managed X window is X input focus. The code is `src/xwayland/xwm/focus.rs`. One `Wm.focus` follows seat0. Timestamps are `CurrentTime`, which is 0. X focus follows seat0's keyboard focus only; other seats never change it.
 
 ### The trigger
 
-`set_keyboard_focus_with_snapshot` stores the new focus and then dispatches `XwaylandAction::KeyboardFocus`. An unchanged focus dispatches nothing. The WM reads the seat when it handles the event, so an action that has been overtaken describes the focus that exists now.
+`set_keyboard_focus_with_snapshot` stores the new focus and then dispatches `XwaylandAction::KeyboardFocus`. An unchanged focus dispatches nothing. The WM reads seat0 when it handles the event, so an action that has been overtaken describes the focus that exists now.
 
 ### The target
 
@@ -1586,7 +1599,7 @@ The claim in section 20 creates one `InputOnly` 10×10 window for `CLIPBOARD` an
 
 An `XFixesSelectionNotify` whose owner is that selection's own window stores `own_timestamp` from `selection_timestamp`. A foreign owner, including owner `None`, drops the Wayland source this bridge had published for that selection. A real foreign window then receives `ConvertSelection` of `TARGETS`. The property is `_WL_SELECTION` on that selection's window, and the time is the notify's `timestamp`.
 
-A Wayland clipboard or primary change whose seat slot already holds the source this bridge published leaves the X owner in place. `become_ready` runs both changes after the claim, so a selection that is already on the seat is owned on X for the new run.
+A Wayland clipboard or primary change whose seat0 slot already holds the source this bridge published leaves the X owner in place. `become_ready` runs both changes after the claim, so a selection that is already on seat0 is owned on X for the new run.
 
 ### Focus and ownership
 
@@ -1620,7 +1633,7 @@ The chunk is `min(65536, maximum_request_length * 4 - 24)` bytes. When the buffe
 
 `src/xwayland/xwm/timer.rs` keeps one timerfd. Every transfer step, in both directions and including an `INCR` wait, sets a 5 second deadline. A transfer runs to any size, and a step that stays idle expires. An incoming timeout drops that receive and starts the next queued one. An outgoing timeout before `SelectionNotify` refuses the request. After `SelectionNotify`, it cancels the read and drops the transfer.
 
-`Wm::stop` cancels every pipe read and write, drops those fds, removes the `XSelectionSourceObject`s, and clears a clipboard or primary slot that still holds one. That clear publishes `selection(null)` to the focused data device. The transfer timer then stops, and `release_managed` from section 20 runs. The next run starts with empty selection windows and takes ownership of the Wayland selection that is on the seat.
+`Wm::stop` cancels every pipe read and write, drops those fds, removes the `XSelectionSourceObject`s, and clears a clipboard or primary slot that still holds one. That clear publishes `selection(null)` to the focused data device. The transfer timer then stops, and `release_managed` from section 20 runs. The next run starts with empty selection windows and takes ownership of the Wayland selection that is on seat0.
 
 ### Manual check
 
@@ -1705,7 +1718,7 @@ Run tema on a 2× output, or set `[output.scales]` for that output's name to 2. 
 
 ## 26. IPC
 
-Clients that need compositor state Wayland does not expose use a Unix socket. `seats`, `move_device` and `focused_window` with `seat` are described in 5.9; `temactl seats` and `temactl move-device DEVICE SEAT` wrap them. The code is `src/ipc/`. `proto.rs` is the newline-delimited JSON protocol, version 1. `temactl` compiles that file by path and does not link the compositor. `snapshot.rs` copies `&State` into the protocol objects. It does no I/O and does not use the dispatcher.
+Clients that need compositor state Wayland does not expose use a Unix socket. `seats`, `move_device` and `focused_window` with `seat` are described in 5.9. `focused_window` with a seat uses `focused_window_on`, and `seats` is answered from `snapshot::seats`. `move_device` is checked in `answer` with `check_move_device` and applied through `IpcServerAction::MoveDevice`; `temactl seats` and `temactl move-device DEVICE SEAT` wrap them. The code is `src/ipc/`. `proto.rs` is the newline-delimited JSON protocol, version 1. `temactl` compiles that file by path and does not link the compositor. `snapshot.rs` copies `&State` into the protocol objects. It does no I/O and does not use the dispatcher.
 
 `IpcServer` is one runner model. It binds `$XDG_RUNTIME_DIR/tema-0.ipc.sock`, or `/tmp/tema-0.ipc.sock` when `XDG_RUNTIME_DIR` is unset, removes a stale file at that path, and sets the mode to `0600`. It ignores `TEMA_SOCK`. That variable is how a client finds the socket. `session_variables` in `src/process/mod.rs` puts the bound path into the forker environment and into the activation environment from section 16. A bind failure is logged and startup continues with `state.ipc_enabled` false. `Stop` unlinks the socket.
 
