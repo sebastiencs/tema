@@ -1,5 +1,6 @@
 use std::{
     any::TypeId,
+    cell::Cell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     os::{
@@ -904,7 +905,12 @@ struct ClientObjectEntry {
 
 pub struct Client {
     id: ClientId,
-    fd: OwnedFd,
+    /// Shared with the io_uring model when the client closes, so the socket outlives the
+    /// events still being sent on it (see `IoUringAction::CloseWhenSent`).
+    fd: Rc<OwnedFd>,
+    /// Set once the client was sent a fatal `wl_display.error` or was asked to disconnect.
+    /// Its remaining requests are dropped. Shared with the `ClientDispatcher`s of this client.
+    dead: Rc<Cell<bool>>,
     xwayland: bool,
     /// Pid to use instead of `SO_PEERCRED`, for a client we spawned ourselves.
     pid_override: Option<i32>,
@@ -1203,7 +1209,8 @@ impl Client {
     fn new(client_id: ClientId, fd: OwnedFd, origin: ClientOrigin) -> Self {
         Self {
             id: client_id,
-            fd,
+            fd: Rc::new(fd),
+            dead: Rc::default(),
             xwayland: origin.xwayland,
             pid_override: origin.pid,
             reader_id: None,
@@ -1352,10 +1359,10 @@ impl Client {
         message: impl AsRef<str>,
     ) {
         dispatcher.send_wl_display_error(object_id, code, message.as_ref());
-        dispatcher.disconnect_client(self.id);
     }
 
-    /// Send `wl_display.error` without disconnecting (rare; prefer [`Self::protocol_violation_disconnect`]).
+    /// Send `wl_display.error` for `object_id`. The error is fatal: the client is
+    /// disconnected, like with [`Self::protocol_violation_disconnect`].
     pub fn send_protocol_error(
         &self,
         dispatcher: &mut ClientDispatcher,
@@ -3889,6 +3896,8 @@ pub struct ClientDispatcher<'a> {
     dispatcher: &'a mut Dispatcher,
     client_fd: RawFd,
     client_id: ClientId,
+    /// The client's `dead` flag.
+    client_dead: Rc<Cell<bool>>,
     requester_object_id: Option<WaylandId>,
     command: Option<Rc<ProcessInfo>>,
     /// The client's wire scale, copied here so every send/request handler can read it.
@@ -3906,6 +3915,7 @@ impl<'a> ClientDispatcher<'a> {
             dispatcher,
             client_fd: client.fd.as_raw_fd(),
             client_id: client.id,
+            client_dead: Rc::clone(&client.dead),
             requester_object_id: None,
             command,
             wire_scale: client.wire_scale(),
@@ -3942,6 +3952,9 @@ impl<'a> ClientDispatcher<'a> {
     }
 
     /// `wl_display` singleton id is always `1` in this compositor.
+    ///
+    /// `wl_display.error` is fatal in Wayland: the client stops using the connection, so
+    /// it is disconnected once the error is out.
     pub fn send_wl_display_error(
         &mut self,
         object_id: WaylandId,
@@ -3967,9 +3980,15 @@ impl<'a> ClientDispatcher<'a> {
         raw.uint(code);
         raw.string(message.as_ref().to_string());
         self.send_event(raw);
+        self.disconnect_client(self.client_id);
     }
 
     pub fn disconnect_client(&mut self, client_id: ClientId) {
+        if client_id == self.client_id {
+            if self.client_dead.replace(true) {
+                return;
+            }
+        }
         self.dispatch(ClientManagerAction::Close { id: client_id });
     }
 
@@ -4007,6 +4026,12 @@ impl Model for Client {
         dispatcher: &mut Dispatcher,
     ) -> std::result::Result<(), crate::runner::ModelFailure> {
         use ClientAction::*;
+
+        // A client that was sent a fatal error, or is otherwise being disconnected, stays
+        // loaded until its `Close` runs: what it sent after that point is not executed.
+        if self.dead.get() && matches!(action, MsgReceived { .. } | FdsReceived { .. }) {
+            return Ok(());
+        }
 
         let mut dispatcher = ClientDispatcher::make(self, dispatcher);
 
@@ -4546,6 +4571,9 @@ impl Model for Client {
                 if had_client_objects {
                     dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
                 }
+                // Last, after every event queued above: the socket closes once the events
+                // sent on it are out, so a fatal `wl_display.error` reaches the client.
+                dispatcher.dispatch(IoUringAction::CloseWhenSent { fd: Rc::clone(&self.fd) });
             }
         };
 
@@ -7474,6 +7502,112 @@ mod type_index_tests {
         client.delete_id(&WlDisplay::default(), state, &mut cd, WaylandId::from(id));
     }
 
+    /// Whether `client` was sent `wl_display.error` and queued for disconnection.
+    fn was_disconnected(dispatcher: &crate::runner::Dispatcher) -> bool {
+        use crate::{clients::ClientManagerAction, io_uring::model::IoUringAction};
+        dispatcher.test_has_queued_action(|action: &IoUringAction| {
+            matches!(action, IoUringAction::Sendmsg { .. })
+        }) && dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
+            matches!(action, ClientManagerAction::Close { .. })
+        })
+    }
+
+    fn sync_request(callback: u32) -> super::RawRequest<'static> {
+        super::RawRequest {
+            object_id: 1,
+            request_id: 0,
+            arguments: super::Arguments::from_words([callback].into()),
+            fds: None,
+        }
+    }
+
+    #[test]
+    fn a_protocol_error_disconnects_and_drops_the_requests_that_follow() {
+        use crate::{
+            clients::{ClientAction, ClientManagerAction},
+            runner::Model,
+        };
+
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        client.insert_object(&mut state, WlDisplay::default());
+        {
+            let cd = &mut client.test_dispatcher(&mut dispatcher);
+            client.send_protocol_error(cd, WaylandId::from(1u32), 0, "fatal");
+            // One error, one disconnection, however many errors follow.
+            client.send_protocol_error(cd, WaylandId::from(1u32), 0, "fatal again");
+        }
+        assert_eq!(
+            dispatcher.test_count_queued_action(|action: &ClientManagerAction| {
+                matches!(action, ClientManagerAction::Close { id } if *id == client.client_id())
+            }),
+            1
+        );
+
+        // A request read in the same batch as the offending one is not executed.
+        client
+            .process(
+                &mut state,
+                ClientAction::MsgReceived { request: sync_request(5) },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(!client.objects.contains_key(&WaylandId::from(5u32)));
+        let fd = std::fs::File::open("/dev/null").unwrap().into();
+        client
+            .process(&mut state, ClientAction::FdsReceived { fds: vec![fd] }, &mut dispatcher)
+            .unwrap();
+        assert!(client.pending_fds.is_empty());
+    }
+
+    #[test]
+    fn a_live_client_still_runs_its_requests() {
+        use crate::{clients::ClientAction, runner::Model};
+
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        client.insert_object(&mut state, WlDisplay::default());
+        client
+            .process(
+                &mut state,
+                ClientAction::MsgReceived { request: sync_request(5) },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(!was_disconnected(&dispatcher));
+    }
+
+    #[test]
+    fn closing_a_client_hands_its_socket_to_the_ring_after_its_last_event() {
+        use crate::{clients::ClientAction, io_uring::model::IoUringAction, runner::Model};
+
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        client.insert_object(&mut state, WlDisplay::default());
+        {
+            let cd = &mut client.test_dispatcher(&mut dispatcher);
+            client.send_protocol_error(cd, WaylandId::from(1u32), 0, "fatal");
+        }
+        let raw = std::os::fd::AsRawFd::as_raw_fd(&*client.fd);
+        client
+            .process(&mut state, ClientAction::Close, &mut dispatcher)
+            .unwrap();
+        let sends = dispatcher.test_queued_positions(|action: &IoUringAction| {
+            matches!(action, IoUringAction::Sendmsg { fd, .. } if *fd == raw)
+        });
+        let closes = dispatcher.test_queued_positions(|action: &IoUringAction| {
+            matches!(
+                action,
+                IoUringAction::CloseWhenSent { fd } if std::os::fd::AsRawFd::as_raw_fd(&**fd) == raw
+            )
+        });
+        assert_eq!(closes.len(), 1);
+        assert!(!sends.is_empty());
+        assert!(sends.iter().all(|send| *send < closes[0]));
+        // The queued action keeps the socket open after the client is gone.
+        drop(client);
+        assert!(unsafe { libc::fcntl(raw, libc::F_GETFD) } >= 0);
+    }
     #[test]
     fn type_index_tracks_insert_delete_and_id_reuse() {
         let mut state = state_for_tests();

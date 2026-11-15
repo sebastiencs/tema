@@ -237,7 +237,7 @@ mod tests {
             display_error(&dispatcher),
             Some((u32::from(manager), wp_alpha_modifier_v1::Error::AlreadyConstructed as u32))
         );
-        assert!(!closed(&dispatcher, &client));
+        assert!(closed(&dispatcher, &client));
     }
 
     #[test]
@@ -388,7 +388,7 @@ mod tests {
             display_error(&dispatcher),
             Some((u32::from(modifier), wp_alpha_modifier_surface_v1::Error::NoSurface as u32))
         );
-        assert!(!closed(&dispatcher, &client));
+        assert!(closed(&dispatcher, &client));
         assert!(client.contains_object(modifier, &state));
 
         dispatch(&mut client, &mut state, &mut dispatcher, modifier, 0, &[]).unwrap();

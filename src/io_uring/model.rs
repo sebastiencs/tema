@@ -73,6 +73,13 @@ pub enum IoUringAction {
         fd: RawFd,
         dispatch_to: Redispatcher<std::io::Result<AcceptCompleted>>,
     },
+    /// Close a socket whose owner is gone, once the `Sendmsg` operations already queued
+    /// on it had their chance: each is attempted without blocking, so the last events (a
+    /// fatal `wl_display.error`) reach a peer that is reading, and a peer that is not
+    /// cannot keep the socket open. The descriptor closes when the last reference drops.
+    CloseWhenSent {
+        fd: Rc<OwnedFd>,
+    },
     /// Cancel outstanding operations and consume their completions.
     /// Callbacks are not run, so a late completion cannot reach a removed model.
     Drain,
@@ -137,6 +144,7 @@ impl std::fmt::Debug for IoUringAction {
                 .field("fd", fd)
                 .field("dispatch_to", dispatch_to)
                 .finish(),
+            Self::CloseWhenSent { fd } => f.debug_struct("CloseWhenSent").field("fd", fd).finish(),
             Self::Drain => write!(f, "Drain"),
         }
     }
@@ -151,6 +159,8 @@ pub struct IoUringState {
     completed: VecDeque<Completed>,
     /// Operations that needs to be pushed to the sqe
     to_push: VecDeque<Operation>,
+    /// Sockets of `CloseWhenSent` that still have `Sendmsg` operations outstanding.
+    closing: Vec<Rc<OwnedFd>>,
     /// New submissions are refused and completions are not redispatched.
     draining: bool,
     drained: bool,
@@ -165,6 +175,7 @@ impl IoUringState {
             ignored_completions: BTreeSet::default(),
             completed: VecDeque::with_capacity(128),
             to_push: VecDeque::with_capacity(32),
+            closing: Vec::new(),
             draining: false,
             drained: false,
         })
@@ -308,6 +319,21 @@ impl Model for IoUringState {
                 let id = self.next_id();
                 self.push_op(Operation::PollRemove { id, target });
             }
+            IoUringAction::CloseWhenSent { fd } => {
+                let targets = self.sendmsg_ids_on(fd.as_raw_fd());
+                if targets.is_empty() {
+                    // Nothing in flight: dropping `fd` closes the socket.
+                    return Ok(());
+                }
+                // The kernel runs submissions in order: each send is tried once, then its
+                // cancellation finds it either complete or parked on a full socket. The
+                // completions are not ignored, they release the socket below.
+                for target in targets {
+                    let id = self.next_id();
+                    self.push_op(Operation::Cancel { id, target });
+                }
+                self.closing.push(fd);
+            }
             IoUringAction::Drain => self.drain(dispatcher),
         }
 
@@ -325,6 +351,29 @@ impl IoUringState {
 
     fn next_id(&mut self) -> RingId {
         RingId::fresh()
+    }
+
+    /// The `Sendmsg` operations on `fd` that have not completed, in submission order.
+    fn sendmsg_ids_on(&self, fd: RawFd) -> Vec<RingId> {
+        self.pending
+            .values()
+            .chain(self.to_push.iter())
+            .filter_map(|op| match op {
+                Operation::Sendmsg { id, fd: op_fd, .. } if *op_fd == fd => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A `Sendmsg` on `fd` completed: close the socket if it was only waiting for that.
+    fn sendmsg_finished(&mut self, fd: RawFd) {
+        if self.is_closing(fd) && self.sendmsg_ids_on(fd).is_empty() {
+            self.closing.retain(|closing| closing.as_raw_fd() != fd);
+        }
+    }
+
+    fn is_closing(&self, fd: RawFd) -> bool {
+        self.closing.iter().any(|closing| closing.as_raw_fd() == fd)
     }
 
     fn push_op(&mut self, op: Operation) {
@@ -485,8 +534,13 @@ impl IoUringState {
                     // Client event sends use `Redispatcher::None`, so the error
                     // would otherwise vanish silently and the client would just
                     // never see the message (a clipboard transfer would hang).
-                    error!("io_uring sendmsg failed fd={fd} error_code={result:?}");
+                    if result == -libc::ECANCELED && self.is_closing(fd) {
+                        log::debug!("io_uring sendmsg dropped on closing fd={fd}");
+                    } else {
+                        error!("io_uring sendmsg failed fd={fd} error_code={result:?}");
+                    }
                     dispatcher.redispatch_to(dispatch_to, Err(io_err()));
+                    self.sendmsg_finished(fd);
                     return;
                 }
                 Operation::Accept { dispatch_to, .. } => {
@@ -549,6 +603,7 @@ impl IoUringState {
                     );
                 }
                 dispatcher.redispatch_to(to, Ok(SendmsgCompleted { fd }));
+                self.sendmsg_finished(fd);
             }
             Operation::Accept { id: _, fd, dispatch_to: to } => {
                 let new_client: RawFd = result;
@@ -1030,6 +1085,143 @@ mod write_fds_tests {
             libc::read(pipe_read.as_raw_fd(), buffer.as_mut_ptr() as *mut _, buffer.len())
         };
         assert_eq!(size, 0, "the compositor must close its fd copy after the send");
+    }
+
+    fn socket_pair() -> (OwnedFd, OwnedFd) {
+        let mut sockets = [0; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    0,
+                    sockets.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        unsafe { (OwnedFd::from_raw_fd(sockets[0]), OwnedFd::from_raw_fd(sockets[1])) }
+    }
+
+    /// Submit what is queued and process completions until `done` or a deadline.
+    fn pump(
+        ring: &mut IoUringState,
+        dispatcher: &mut Dispatcher,
+        done: impl Fn(&IoUringState) -> bool,
+    ) {
+        for _ in 0..200 {
+            ring.push_op(Operation::NoOp);
+            ring.ring.submit(Submit::All).unwrap();
+            ring.harvest(dispatcher);
+            if done(ring) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the ring did not settle");
+    }
+
+    /// Everything readable on `fd` until end of stream. `None` if the peer is still open.
+    fn read_to_end(fd: &OwnedFd) -> Option<Vec<u8>> {
+        let mut received = Vec::new();
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            let size = unsafe {
+                libc::recv(
+                    fd.as_raw_fd(),
+                    chunk.as_mut_ptr() as *mut _,
+                    chunk.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            match size {
+                0 => return Some(received),
+                size if size > 0 => received.extend_from_slice(&chunk[..size as usize]),
+                _ => return None,
+            }
+        }
+    }
+
+    #[test]
+    fn close_when_sent_delivers_the_queued_message_before_closing() {
+        // A fatal `wl_display.error` is queued just before its client is closed, in the
+        // same batch: nothing was submitted yet when the owner lets go of the socket.
+        let Ok(mut ring) = IoUringState::try_new() else {
+            return;
+        };
+        let mut state = crate::test_support::state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let (receiver, sender) = socket_pair();
+        let sender = Rc::new(sender);
+
+        ring.process(
+            &mut state,
+            IoUringAction::Sendmsg {
+                fd: sender.as_raw_fd(),
+                buffer: Box::from(&b"fatal error"[..]),
+                fds: Vec::new(),
+                dispatch_to: Redispatcher::None,
+            },
+            &mut dispatcher,
+        )
+        .unwrap();
+        ring.process(&mut state, IoUringAction::CloseWhenSent { fd: sender }, &mut dispatcher)
+            .unwrap();
+        assert_eq!(ring.closing.len(), 1);
+
+        pump(&mut ring, &mut dispatcher, |ring| ring.closing.is_empty());
+        assert_eq!(read_to_end(&receiver).as_deref(), Some(&b"fatal error"[..]));
+    }
+
+    #[test]
+    fn close_when_sent_closes_an_idle_socket_at_once() {
+        let Ok(mut ring) = IoUringState::try_new() else {
+            return;
+        };
+        let mut state = crate::test_support::state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let (receiver, sender) = socket_pair();
+        ring.process(
+            &mut state,
+            IoUringAction::CloseWhenSent { fd: Rc::new(sender) },
+            &mut dispatcher,
+        )
+        .unwrap();
+        assert!(ring.closing.is_empty());
+        assert_eq!(read_to_end(&receiver).as_deref(), Some(&b""[..]));
+    }
+
+    #[test]
+    fn close_when_sent_does_not_wait_for_a_peer_that_stopped_reading() {
+        let Ok(mut ring) = IoUringState::try_new() else {
+            return;
+        };
+        let mut state = crate::test_support::state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let (receiver, sender) = socket_pair();
+        let sender = Rc::new(sender);
+
+        // More than the socket holds: the sends park until the peer reads.
+        for _ in 0..4 {
+            ring.process(
+                &mut state,
+                IoUringAction::Sendmsg {
+                    fd: sender.as_raw_fd(),
+                    buffer: vec![7u8; 1024 * 1024].into_boxed_slice(),
+                    fds: Vec::new(),
+                    dispatch_to: Redispatcher::None,
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        }
+        ring.process(&mut state, IoUringAction::CloseWhenSent { fd: sender }, &mut dispatcher)
+            .unwrap();
+
+        pump(&mut ring, &mut dispatcher, |ring| ring.closing.is_empty());
+        assert!(ring.sendmsg_ids_on(receiver.as_raw_fd()).is_empty());
+        // The socket is closed: the peer reads what fitted, then the end of the stream.
+        assert!(read_to_end(&receiver).is_some());
     }
 
     #[test]

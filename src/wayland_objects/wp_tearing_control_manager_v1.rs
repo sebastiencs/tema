@@ -211,7 +211,7 @@ mod tests {
                 wp_tearing_control_manager_v1::Error::TearingControlExists as u32
             ))
         );
-        assert!(!closed(&dispatcher, &client));
+        assert!(closed(&dispatcher, &client));
     }
 
     #[test]
@@ -301,7 +301,7 @@ mod tests {
             display_error(&dispatcher),
             Some((u32::from(control), wl_display::Error::Implementation as u32))
         );
-        assert!(!closed(&dispatcher, &client));
+        assert!(closed(&dispatcher, &client));
         dispatch(&mut client, &mut state, &mut dispatcher, surface, 6, &[]).unwrap();
         assert_eq!(
             surface_resolved.rref(&state).committed_presentation_hint(),

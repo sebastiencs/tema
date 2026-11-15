@@ -2366,7 +2366,7 @@ mod tests {
             .downcast_ref::<ZwlrLayerSurfaceV1>()
             .unwrap();
         assert_eq!(layer_surface.pending.anchor, None);
-        assert!(!dispatcher.test_has_queued_action::<crate::clients::ClientManagerAction>(|action| {
+        assert!(dispatcher.test_has_queued_action::<crate::clients::ClientManagerAction>(|action| {
             matches!(action, crate::clients::ClientManagerAction::Close { id } if *id == client.client_id())
         }));
         assert!(dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(
@@ -2401,7 +2401,7 @@ mod tests {
             .downcast_ref::<ZwlrLayerSurfaceV1>()
             .unwrap();
         assert_eq!(layer_surface.pending.keyboard_interactivity, None);
-        assert!(!dispatcher.test_has_queued_action::<crate::clients::ClientManagerAction>(|action| {
+        assert!(dispatcher.test_has_queued_action::<crate::clients::ClientManagerAction>(|action| {
             matches!(action, crate::clients::ClientManagerAction::Close { id } if *id == client.client_id())
         }));
         assert!(dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(

@@ -1073,7 +1073,7 @@ fn get_information_follows_the_image_and_reports_compound_power_as_srgb_on_v1() 
         session.errors().last().copied(),
         Some((20, wp_image_description_v1::Error::NoInformation as u32))
     );
-    assert!(!session.closed());
+    assert!(session.closed());
 
     let description = session.description(WpImageDescriptionV1Id::from(20));
     session.client.insert_object(
@@ -1429,7 +1429,7 @@ fn a_synchronized_subsurface_applies_color_when_the_parent_commits() {
 }
 
 #[test]
-fn surface_protocol_errors_do_not_disconnect() {
+fn surface_protocol_errors_disconnect() {
     let mut session = Session::new();
     session.bind(8, 3);
     let surface = WlSurfaceId::from(10);
@@ -1450,7 +1450,7 @@ fn surface_protocol_errors_do_not_disconnect() {
     assert!(!session
         .client
         .contains_object(WpColorManagementSurfaceV1Id::from(14), &session.state));
-    assert!(!session.closed());
+    assert!(session.closed());
 
     let description = session.state.color_manager.windows_scrgb();
     publish_description(&mut session, 12, description);
@@ -1506,7 +1506,7 @@ fn surface_protocol_errors_do_not_disconnect() {
     assert!(session
         .client
         .contains_object(WpColorManagementSurfaceV1Id::from(13), &session.state));
-    assert!(!session.closed());
+    assert!(session.closed());
     let _ = resolved;
 }
 
@@ -1681,7 +1681,7 @@ fn feedback_is_inert_after_the_surface_is_destroyed() {
     assert!(!session
         .client
         .contains_object(WpImageDescriptionV1Id::from(21), &session.state));
-    assert!(!session.closed());
+    assert!(session.closed());
 }
 
 #[test]
@@ -1702,13 +1702,21 @@ fn parametric_creator_rejects_extreme_primaries_and_luminances() {
             session.errors().last().copied(),
             Some((20, wp_image_description_creator_params_v1::Error::InvalidLuminance as u32))
         );
-        assert!(!session.closed());
+        assert!(session.closed());
     }
     session.dispatch(creator, 7, &[50_000, 5]).unwrap();
     assert_eq!(
         session.errors().last().copied(),
         Some((20, wp_image_description_creator_params_v1::Error::InvalidLuminance as u32))
     );
+    assert!(session.closed());
+
+    // A protocol error is fatal: what follows runs on a fresh connection.
+    let mut session = Session::new();
+    session.bind(8, 1);
+    let creator = WpImageDescriptionCreatorParamsV1Id::from(20);
+    session.dispatch(manager, 5, &[20]).unwrap();
+    session.dispatch(creator, 1, &[GAMMA22]).unwrap();
     session.dispatch(creator, 5, &[2_000, 80, 80]).unwrap();
     session.dispatch(creator, 3, &[SRGB_PRIMARIES]).unwrap();
     session.dispatch(creator, 0, &[21]).unwrap();

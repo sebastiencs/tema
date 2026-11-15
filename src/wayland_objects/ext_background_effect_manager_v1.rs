@@ -306,7 +306,7 @@ mod tests {
                 ext_background_effect_manager_v1::Error::BackgroundEffectExists as u32
             )]
         );
-        assert!(!closed(&dispatcher, &client));
+        assert!(closed(&dispatcher, &client));
     }
 
     #[test]
@@ -447,7 +447,7 @@ mod tests {
                 ext_background_effect_surface_v1::Error::SurfaceDestroyed as u32
             )]
         );
-        assert!(!closed(&dispatcher, &client));
+        assert!(closed(&dispatcher, &client));
         assert!(client.contains_object(effect, &state));
 
         dispatch(&mut client, &mut state, &mut dispatcher, effect, 0, &[]).unwrap();
