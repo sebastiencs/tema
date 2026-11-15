@@ -261,6 +261,8 @@ With an explicit render fence the job is `Rendering`: the fence is attached to t
 
 The cursor comes from `drm::capture_cursor_overlay` (outputs) and `capture::cursor_snapshot` via `toplevel_cursor_image` (toplevels); those are the only seat lookups of the capture path.
 
+wlr-screencopy v3 sends one `linux_dmabuf` per frame, after the SHM `buffer` events and before `buffer_done`: XRGB8888 when the output's device renders it, else the first capture format, at the frame's buffer size. It is only sent when the output's device is the linux-dmabuf main device, because the protocol names no device. There is no modifier list, so `copy` checks size and format only; a wrong size, or a format outside the output's capture formats, is `invalid_buffer` as for SHM, while a modifier the GPU cannot use (or a buffer linux-dmabuf rejected) fails the frame. `flags` stays 0 (rows are written top first) and `overlay_cursor` draws the cursor on the GPU.
+
 ## 6. Linux Graphics Stack: The Lower Half
 
 This is the part that usually feels like a wall of acronyms:
