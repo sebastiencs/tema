@@ -120,9 +120,38 @@ pub struct Version {
     pub protocol: u32,
 }
 
+/// Who made a seat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeatOrigin {
+    /// seat0.
+    #[default]
+    Default,
+    /// A `[[seat]]` config table.
+    Config,
+    /// IPC `move_device` named an unknown seat.
+    Ipc,
+    /// ext-transient-seat (remote desktop).
+    Transient,
+}
+
+impl SeatOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Config => "config",
+            Self::Ipc => "ipc",
+            Self::Transient => "transient",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Seat {
     pub name: String,
+    /// Absent in replies of compositors older than this field: `default`.
+    #[serde(default)]
+    pub origin: SeatOrigin,
     /// `WindowId` of this seat's focused window.
     pub focused_window: Option<u64>,
     pub devices: Vec<InputDevice>,
@@ -738,6 +767,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn seat_origin_is_reported_and_defaults_to_default() {
+        let seat = Seat {
+            name: "transient-1".into(),
+            origin: SeatOrigin::Transient,
+            focused_window: None,
+            devices: Vec::new(),
+        };
+        let json = serde_json::to_value(&seat).unwrap();
+        assert_eq!(json["origin"], "transient");
+        assert_eq!(serde_json::from_value::<Seat>(json).unwrap(), seat);
+        let old: Seat =
+            serde_json::from_str(r#"{"name":"seat0","focused_window":null,"devices":[]}"#).unwrap();
+        assert_eq!(old.origin, SeatOrigin::Default);
     }
 
     #[test]

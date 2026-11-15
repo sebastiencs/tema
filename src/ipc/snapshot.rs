@@ -64,6 +64,12 @@ pub(crate) fn seats(state: &State) -> Vec<proto::Seat> {
         .into_iter()
         .map(|seat| proto::Seat {
             name: state.seats[seat].name().to_string(),
+            origin: match state.seats[seat].origin() {
+                crate::seats::SeatOrigin::Default => proto::SeatOrigin::Default,
+                crate::seats::SeatOrigin::Config => proto::SeatOrigin::Config,
+                crate::seats::SeatOrigin::Ipc => proto::SeatOrigin::Ipc,
+                crate::seats::SeatOrigin::Transient => proto::SeatOrigin::Transient,
+            },
             focused_window: state
                 .focused_window_for_seat(seat)
                 .map(|window| window.as_u64()),

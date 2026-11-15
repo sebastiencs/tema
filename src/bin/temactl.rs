@@ -323,8 +323,9 @@ fn format_seats(seats: &[proto::Seat]) -> String {
     let mut text = String::new();
     for (index, seat) in seats.iter().enumerate() {
         let mut block = format!(
-            "Seat {}\n  Focused window: {}\n",
+            "Seat {}\n  Origin: {}\n  Focused window: {}\n",
             seat.name,
+            seat.origin.as_str(),
             seat.focused_window
                 .map_or("none".to_string(), |id| id.to_string())
         );
@@ -1086,6 +1087,7 @@ mod tests {
         let seats = vec![
             proto::Seat {
                 name: "seat0".into(),
+                origin: proto::SeatOrigin::Default,
                 focused_window: Some(42),
                 devices: vec![proto::InputDevice {
                     name: "Mouse".into(),
@@ -1097,6 +1099,7 @@ mod tests {
             },
             proto::Seat {
                 name: "seat1".into(),
+                origin: proto::SeatOrigin::Config,
                 focused_window: None,
                 devices: vec![proto::InputDevice {
                     name: "Kbd".into(),
@@ -1106,15 +1109,27 @@ mod tests {
                     keyboard: true,
                 }],
             },
+            proto::Seat {
+                name: "transient-1".into(),
+                origin: proto::SeatOrigin::Transient,
+                focused_window: None,
+                devices: Vec::new(),
+            },
         ];
         let expected = "\
 Seat seat0
+  Origin: default
   Focused window: 42
   Device event3 (Mouse) [pointer] id_path=pci-0000:00:14.0-usb-0:3:1.0
 
 Seat seat1
+  Origin: config
   Focused window: none
   Device event7 (Kbd) [keyboard]
+
+Seat transient-1
+  Origin: transient
+  Focused window: none
 ";
         assert_eq!(format_seats(&seats), expected);
     }

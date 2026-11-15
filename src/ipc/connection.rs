@@ -531,6 +531,22 @@ mod tests {
     }
 
     #[test]
+    fn seats_report_a_transient_seat_and_its_origin() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        crate::seats::create_transient_seat(
+            &mut state,
+            &mut dispatcher,
+            crate::clients::ClientId::from_raw(1),
+        )
+        .unwrap();
+        let reply = handle_line(&state, r#"{"request":"seats"}"#);
+        let reply = text(&reply);
+        assert!(reply.contains(r#""name":"seat0","origin":"default""#), "{reply}");
+        assert!(reply.contains(r#""name":"transient-1","origin":"transient""#), "{reply}");
+    }
+
+    #[test]
     fn short_write_keeps_the_unwritten_prefix_and_bytes_queued_behind_it() {
         let mut connection = open_connection();
         let mut dispatcher = Dispatcher::default();
