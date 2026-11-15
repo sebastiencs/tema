@@ -4046,6 +4046,89 @@ mod tests {
     }
 
     #[test]
+    fn screencopy_v3_offers_one_linux_dmabuf_before_buffer_done() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        insert_output(&mut client, &mut state);
+        screencopy_device(&mut state, xrgb_constraints(&[0]));
+        client.insert_object(
+            &mut state,
+            ZwlrScreencopyManagerV1::new(ZwlrScreencopyManagerV1Id::from(8), 3),
+        );
+        let mut event = test_request(8, 1, 7);
+        event.id(ZwlrScreencopyFrameV1Id::from(9));
+        event.int(0);
+        event.id(WlOutputId::from(OUTPUT_OBJECT));
+        event.int(0);
+        event.int(0);
+        event.int(2);
+        event.int(2);
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ZwlrScreencopyManagerV1Id::from(8),
+            event,
+        );
+        assert_eq!(test_sent_opcodes(&dispatcher, 9), vec![0, 0, 5, 6]);
+        assert!(test_sent_arg(&dispatcher, 9, 5, drm::buffer::DrmFourcc::Xrgb8888 as u32));
+    }
+
+    #[test]
+    fn screencopy_v2_never_offers_linux_dmabuf() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        insert_output(&mut client, &mut state);
+        screencopy_device(&mut state, xrgb_constraints(&[0]));
+        client.insert_object(
+            &mut state,
+            ZwlrScreencopyManagerV1::new(ZwlrScreencopyManagerV1Id::from(8), 2),
+        );
+        let mut event = test_request(8, 1, 7);
+        event.id(ZwlrScreencopyFrameV1Id::from(9));
+        event.int(0);
+        event.id(WlOutputId::from(OUTPUT_OBJECT));
+        event.int(0);
+        event.int(0);
+        event.int(2);
+        event.int(2);
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ZwlrScreencopyManagerV1Id::from(8),
+            event,
+        );
+        assert_eq!(test_sent_opcodes(&dispatcher, 9), vec![0, 0]);
+    }
+
+    #[test]
+    fn screencopy_for_an_output_on_another_gpu_stays_shm() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        insert_output(&mut client, &mut state);
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        state.dmabuf_main_device_override = Some(0x1234);
+        client.insert_object(
+            &mut state,
+            ZwlrScreencopyManagerV1::new(ZwlrScreencopyManagerV1Id::from(8), 3),
+        );
+        let mut event = test_request(8, 1, 7);
+        event.id(ZwlrScreencopyFrameV1Id::from(9));
+        event.int(0);
+        event.id(WlOutputId::from(OUTPUT_OBJECT));
+        event.int(0);
+        event.int(0);
+        event.int(2);
+        event.int(2);
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ZwlrScreencopyManagerV1Id::from(8),
+            event,
+        );
+        assert_eq!(test_sent_opcodes(&dispatcher, 9), vec![0, 0, 6]);
+    }
+
+    #[test]
     fn screencopy_advertises_shm_and_completes_in_protocol_order() {
         let (mut client, mut dispatcher, mut state) = client_state();
         let output_id = insert_output(&mut client, &mut state);
@@ -5673,6 +5756,14 @@ mod tests {
 
     fn xrgb_constraints(modifiers: &[u64]) -> crate::capture_dmabuf::CaptureDmabufConstraints {
         crate::capture_dmabuf::test_constraints(&[(drm::buffer::DrmFourcc::Xrgb8888, modifiers)])
+    }
+
+    fn screencopy_device(
+        state: &mut State,
+        constraints: crate::capture_dmabuf::CaptureDmabufConstraints,
+    ) {
+        state.dmabuf_main_device_override = Some(constraints.device);
+        state.capture_dmabuf_override = Some(constraints);
     }
 
     #[test]

@@ -1237,6 +1237,9 @@ pub struct State {
     /// Replaces the DRM lookup of `capture_dmabuf::dmabuf_constraints` in capture tests.
     #[cfg(test)]
     pub(crate) capture_dmabuf_override: Option<crate::capture_dmabuf::CaptureDmabufConstraints>,
+    /// Replaces the linux-dmabuf main device lookup in capture tests.
+    #[cfg(test)]
+    pub(crate) dmabuf_main_device_override: Option<libc::dev_t>,
     /// Live `zwp_idle_inhibitor_v1` objects, including ones left inert after surface destruction.
     pub idle_inhibitors: Vec<Resolved<ZwpIdleInhibitorV1Id>>,
     /// Last result of the visibility policy. Inhibitor-aware notifications follow this bit.
@@ -1399,6 +1402,8 @@ impl State {
             dmabuf_importers: None,
             #[cfg(test)]
             capture_dmabuf_override: None,
+            #[cfg(test)]
+            dmabuf_main_device_override: None,
             idle_inhibitors: Vec::new(),
             idle_inhibitors_honored: false,
             session_lock: Default::default(),

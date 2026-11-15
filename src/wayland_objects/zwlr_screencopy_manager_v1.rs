@@ -1,5 +1,5 @@
 //! `zwlr_screencopy_manager_v1`, advertised at version 3.
-//! A new frame advertises SHM buffers immediately. `ready` follows the shared capture queue.
+//! A new frame advertises SHM and, at version 3, one dma-buf format immediately. `ready` follows the shared capture queue.
 
 use crate::{
     capture::{self, CaptureTarget},
@@ -126,11 +126,12 @@ fn start_frame(
             region,
         )
     });
+    let dmabuf_format = crate::capture_dmabuf::screencopy_dmabuf_format(state, output_id);
     let Some(frame) = resolved.try_ref_mut(state) else {
         return;
     };
     if let Some(rect) = rect {
-        frame.advertise(rect.width, rect.height, dispatcher);
+        frame.advertise(rect.width, rect.height, dmabuf_format, dispatcher);
     } else {
         frame.fail(dispatcher);
     }

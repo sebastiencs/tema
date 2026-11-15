@@ -278,6 +278,38 @@ pub(crate) fn session_dmabuf_constraints(
     dmabuf_constraints(state, target)
 }
 
+/// linux-dmabuf's main device: the first device of the feedback table. wlr-screencopy
+/// clients allocate there because the protocol names no device.
+pub(crate) fn linux_dmabuf_main_device(state: &State) -> Option<libc::dev_t> {
+    #[cfg(test)]
+    if let Some(device) = state.dmabuf_main_device_override {
+        return Some(device);
+    }
+    crate::dmabuf_feedback::collect_devices(state)
+        .first()
+        .map(|device| device.dev)
+}
+
+/// The one `linux_dmabuf` format wlr-screencopy offers for an output: XRGB8888 when the
+/// device renders it, else the first capture format. `None` keeps the frame SHM-only, also
+/// when the output's device is not the main device.
+pub(crate) fn screencopy_dmabuf_format(
+    state: &State,
+    output_id: crate::state::OutputId,
+) -> Option<u32> {
+    let constraints = dmabuf_constraints(state, CaptureTarget::Output(output_id))?;
+    if Some(constraints.device) != linux_dmabuf_main_device(state) {
+        return None;
+    }
+    let fourcc = constraints
+        .formats
+        .iter()
+        .map(|format| format.fourcc)
+        .find(|fourcc| *fourcc == DrmFourcc::Xrgb8888)
+        .or_else(|| constraints.formats.first().map(|format| format.fourcc))?;
+    Some(fourcc as u32)
+}
+
 /// Check a destination against `constraints`. `check_modifier` is off for wlr-screencopy,
 /// which never advertises modifiers.
 pub(crate) fn validate_capture_dmabuf(
@@ -855,6 +887,44 @@ mod tests {
         );
         assert!(session_dmabuf_constraints(&state, target, true).is_none());
         assert!(session_dmabuf_constraints(&state, target, false).is_some());
+    }
+
+    #[test]
+    fn screencopy_prefers_xrgb8888() {
+        let mut state = crate::test_support::state_for_tests();
+        state.dmabuf_main_device_override = Some(0xe280);
+        state.capture_dmabuf_override =
+            Some(test_constraints(&[(DrmFourcc::Argb8888, &[0]), (DrmFourcc::Xrgb8888, &[0])]));
+        assert_eq!(
+            screencopy_dmabuf_format(&state, crate::state::OutputId::from(0usize)),
+            Some(DrmFourcc::Xrgb8888 as u32)
+        );
+    }
+
+    #[test]
+    fn screencopy_falls_back_to_the_first_format() {
+        let mut state = crate::test_support::state_for_tests();
+        state.dmabuf_main_device_override = Some(0xe280);
+        state.capture_dmabuf_override = Some(test_constraints(&[(DrmFourcc::Argb8888, &[0])]));
+        assert_eq!(
+            screencopy_dmabuf_format(&state, crate::state::OutputId::from(0usize)),
+            Some(DrmFourcc::Argb8888 as u32)
+        );
+    }
+
+    #[test]
+    fn screencopy_without_constraints_offers_no_dmabuf() {
+        let state = crate::test_support::state_for_tests();
+        assert_eq!(screencopy_dmabuf_format(&state, crate::state::OutputId::from(0usize)), None);
+    }
+
+    #[test]
+    fn screencopy_on_another_gpu_offers_no_dmabuf() {
+        let mut state = crate::test_support::state_for_tests();
+        state.dmabuf_main_device_override = Some(0x1234);
+        state.capture_dmabuf_override =
+            Some(test_constraints(&[(DrmFourcc::Argb8888, &[0]), (DrmFourcc::Xrgb8888, &[0])]));
+        assert_eq!(screencopy_dmabuf_format(&state, crate::state::OutputId::from(0usize)), None);
     }
 
     #[test]

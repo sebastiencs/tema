@@ -1,4 +1,4 @@
-//! One `zwlr_screencopy_frame_v1`. Copy is accepted once and queued on the shared capture backend.
+//! One `zwlr_screencopy_frame_v1`. Copy (SHM or dma-buf) is accepted once and queued on the shared capture backend.
 //! Losing the output fails the frame, as wlroots does in `wlr_screencopy_v1`.
 
 use crate::{
@@ -65,9 +65,16 @@ impl ZwlrScreencopyFrameV1 {
     }
 
     /// wlroots sends one preferred SHM format. The 8-bit formats this compositor writes are
-    /// advertised, ARGB8888 first, and `buffer_done` follows at version 3. A 10-bit scanout is
-    /// converted to those pixels. DMA-BUF stays deferred.
-    pub(crate) fn advertise(&mut self, width: i32, height: i32, dispatcher: &mut ClientDispatcher) {
+    /// advertised, ARGB8888 first. At version 3 one `linux_dmabuf` follows when the output's
+    /// device can draw the copy (`capture_dmabuf::screencopy_dmabuf_format`), then
+    /// `buffer_done`. A 10-bit scanout is converted to the SHM pixels.
+    pub(crate) fn advertise(
+        &mut self,
+        width: i32,
+        height: i32,
+        dmabuf_format: Option<u32>,
+        dispatcher: &mut ClientDispatcher,
+    ) {
         let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
             self.fail(dispatcher);
             return;
@@ -76,6 +83,14 @@ impl ZwlrScreencopyFrameV1 {
         for format in crate::drm::shm_capture_formats().filter_map(|format| format.wayland_shm_id) {
             self.send_event(
                 zwlr_screencopy_frame_v1::Event::Buffer { format, width, height, stride },
+                dispatcher,
+            );
+        }
+        let dmabuf_format =
+            dmabuf_format.filter(|_| self.version >= zwlr_screencopy_frame_v1::LINUX_DMABUF_SINCE);
+        if let Some(format) = dmabuf_format {
+            self.send_event(
+                zwlr_screencopy_frame_v1::Event::LinuxDmabuf { format, width, height },
                 dispatcher,
             );
         }
