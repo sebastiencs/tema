@@ -1090,7 +1090,7 @@ pub(crate) fn toplevel_cursor_image(
     state: &mut State,
     key: ToplevelKey,
 ) -> Option<CaptureCursorImage> {
-    if state.session_lock.input_gated() {
+    if state.session_lock.input_gated() || !crate::drm::seat0_draws_cursor(state) {
         return None;
     }
     let bounds = toplevel_rendered_bounds(state, key)?;
