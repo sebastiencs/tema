@@ -4887,4 +4887,51 @@ mod tests {
         assert!(!wl_surface.rref(&state).test_latest_buffer_is_some());
         assert_eq!(xdg_surface.rref(&state).pending_window_geometry, Some(geometry));
     }
+
+    #[test]
+    fn move_on_a_removed_seat_is_ignored() {
+        use std::collections::VecDeque;
+
+        use crate::{
+            clients::{Arguments, RawRequest},
+            protocol_generated::{WlSeatId, XdgSurfaceId as SurfaceId},
+            seats::SeatId,
+            wayland_objects::wl_seat::WlSeat,
+        };
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+        let (_, xdg_surface) = insert_test_xdg_surface(
+            &mut state,
+            client.client_id(),
+            WlSurfaceId::from(10),
+            SurfaceId::from(11),
+        );
+        let _ =
+            client.insert_object(&mut state, WlSeat::new_on(WlSeatId::from(4), SeatId::TOMBSTONE));
+        let (toplevel, _) = client.insert_object(
+            &mut state,
+            XdgToplevel::new(
+                XdgToplevelId::from(12),
+                xdg_surface,
+                7,
+                crate::window::WindowId::for_tests(1),
+            ),
+        );
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        client_dispatcher.set_requester_object_id_for_tests(12.into());
+        let request = RawRequest {
+            object_id: 12,
+            request_id: 5,
+            arguments: Arguments::from_words(VecDeque::from([4, 1])),
+            fds: None,
+        };
+        state
+            .objects
+            .grab(toplevel.object_id())
+            .on(&mut client, &mut state, request, &mut client_dispatcher)
+            .unwrap();
+        assert!(state.seats.seat0.pointer_interactive_grab.is_none());
+        assert!(state.seats.tombstone_is_pristine());
+    }
 }

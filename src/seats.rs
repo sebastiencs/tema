@@ -20,6 +20,15 @@ use crate::{
     state::{ObjectId, State},
 };
 
+// New names only: `ClientId` (Phase 5) and `Dispatcher` (Phase 9a) are
+// already imported in this file. Never import a name twice (E0252).
+use std::collections::BTreeSet;
+
+use crate::{
+    clients::{ClientAction, ClientManagerAction},
+    drm::request_outputs_for_points,
+};
+
 /// Name of the default seat. Devices no `[[seat]]` rule matches go here.
 pub const SEAT0_NAME: &str = "seat0";
 
@@ -146,16 +155,14 @@ impl Seats {
     /// A second live seat without a `wl_seat` global, for unit tests.
     #[cfg(test)]
     pub(crate) fn insert_test_seat(&mut self, name: &str) -> SeatId {
-        let id = SeatId(self.next_id);
-        self.next_id += 1;
-        let seat = SeatState::new(
-            id,
-            name.to_string(),
-            Rc::clone(&self.serial),
-            crate::xkb::Xkb::new().create_keyboard_state(),
-        );
-        self.others.insert(id, seat);
-        id
+        self.insert(|id, serial| {
+            SeatState::new(
+                id,
+                name.to_string(),
+                serial,
+                crate::xkb::Xkb::new().create_keyboard_state(),
+            )
+        })
     }
 
     pub(crate) fn serial_counter(&self) -> Rc<Cell<u32>> {
@@ -317,6 +324,9 @@ pub(crate) fn note_seat_activity(
     seat: SeatId,
     now: std::time::Instant,
 ) {
+    if !state.seats.contains(seat) {
+        return;
+    }
     state.seats[seat].note_real_input(now);
     crate::wayland_objects::ext_idle_notification_v1::on_activity(state, dispatcher, seat, now);
 }
@@ -344,6 +354,181 @@ pub(crate) fn note_virtual_pointer(
         let position = seat_state.pointer_position();
         crate::drm::request_outputs_for_points(state, [position], dispatcher);
     }
+}
+
+/// Who made a seat. A config reload removes `Config` seats that left the config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeatOrigin {
+    Default,
+    Config,
+    Ipc,
+    Transient,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateSeatError {
+    /// Empty, longer than 32 bytes, or a byte outside `[A-Za-z0-9_-]`.
+    InvalidName,
+    /// A live seat already has this name.
+    NameTaken,
+}
+
+pub(crate) fn validate_seat_name(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+impl Seats {
+    /// Add a live seat built by `make` from its new id and the shared serial counter.
+    pub(crate) fn insert(
+        &mut self,
+        make: impl FnOnce(SeatId, Rc<Cell<u32>>) -> SeatState,
+    ) -> SeatId {
+        let id = SeatId(self.next_id);
+        self.next_id += 1;
+        let seat = make(id, Rc::clone(&self.serial));
+        self.others.insert(id, seat);
+        id
+    }
+
+    /// Move a live seat to `retired`. seat0 is never retired.
+    pub(crate) fn retire(&mut self, id: SeatId) -> bool {
+        if id == SeatId::SEAT0 {
+            return false;
+        }
+        match self.others.remove(&id) {
+            Some(seat) => {
+                self.retired.insert(id, seat);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Drop retired seats. Runs from `ClientManagerAction::PurgeRetiredSeats`,
+    /// after the events queued before the removal.
+    pub(crate) fn purge_retired(&mut self) {
+        self.retired.clear();
+    }
+}
+
+/// Create a seat and advertise its `wl_seat` global.
+pub(crate) fn create_seat(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    name: &str,
+    origin: SeatOrigin,
+) -> Result<SeatId, CreateSeatError> {
+    if !validate_seat_name(name) {
+        return Err(CreateSeatError::InvalidName);
+    }
+    if state.seats.by_name(name).is_some() {
+        return Err(CreateSeatError::NameTaken);
+    }
+    let keyboard = state.xkb.create_keyboard_state();
+    let id = state
+        .seats
+        .insert(|id, serial| SeatState::new(id, name.to_string(), serial, keyboard));
+    // The new pointer starts at the center of seat0's current output.
+    let start = state
+        .active_output_id()
+        .and_then(|output_id| state.output_bounds(output_id))
+        .map(|bounds| {
+            (
+                f64::from(bounds.x) + f64::from(bounds.width) / 2.0,
+                f64::from(bounds.y) + f64::from(bounds.height) / 2.0,
+            )
+        })
+        .unwrap_or((0.0, 0.0));
+    let general = state.config.general.clone();
+    {
+        let seat = &mut state.seats[id];
+        seat.set_origin(origin);
+        let _ = seat.set_cursor_theme(general.cursor_theme, general.cursor_size);
+        seat.pointer_pos = start;
+    }
+    let global = crate::wayland_objects::wl_seat::WlSeatGlobal::for_seat(id);
+    let (interface, version) = global.interface();
+    let global_name = state.insert_global(global);
+    state.seats[id].set_global(Some(global_name));
+    dispatcher.dispatch(ClientManagerAction::RegistryGlobalAdded {
+        name: global_name.as_u32(),
+        interface: interface.to_string(),
+        version,
+    });
+    if state.session_lock.input_gated() {
+        // A seat created while locked focuses the lock surface at once.
+        crate::input::focus::refresh_scene_focus(state, dispatcher, id);
+    }
+    crate::ipc::mark_dirty(state, dispatcher);
+    log::info!("created seat {name} ({id:?}, {origin:?})");
+    Ok(id)
+}
+
+/// Remove a seat (never seat0). Returns `false` when there is nothing to remove.
+pub(crate) fn remove_seat(state: &mut State, dispatcher: &mut Dispatcher, seat: SeatId) -> bool {
+    if seat == SeatId::SEAT0 || !state.seats.contains(seat) {
+        return false;
+    }
+    log::info!("removing seat {} ({seat:?})", state.seats[seat].name());
+    // Devices go back through seat0 (Phase 11 adds the device move here).
+    // From here on, focus normalization yields None for this seat.
+    state.seats[seat].retiring = true;
+    crate::input::gesture::abort_owned_swipe(state, dispatcher, seat);
+    crate::input::gesture::cancel_pointer_gesture(
+        state,
+        dispatcher,
+        seat,
+        crate::seat::monotonic_time_msec(),
+    );
+    // Keys, buttons, drag, popup grab, interactive grab, pointer lock and
+    // confine, keyboard and pointer focus (which also leaves text inputs).
+    crate::seat::release_seat_input(state, dispatcher, seat);
+    // Clipboard and primary selection: cancel the sources, publish "none".
+    let serial = state.seats[seat].next_serial();
+    if let Some(previous) = state.seats[seat].replace_selection_source(None, serial) {
+        previous.cancelled(dispatcher);
+    }
+    state.seats[seat].publish_clipboard_selection(dispatcher, None);
+    let serial = state.seats[seat].next_serial();
+    if let Some(previous) = state.seats[seat].replace_primary_selection_source(None, serial) {
+        previous.cancelled(dispatcher);
+    }
+    state.seats[seat].publish_primary_selection(dispatcher, None);
+    // Data-control devices of this seat get `finished`.
+    let mut clients: BTreeSet<ClientId> = BTreeSet::new();
+    clients.extend(state.seats[seat].data_control_client_ids());
+    clients.extend(state.seats[seat].ext_data_control_client_ids());
+    for client_id in clients {
+        dispatcher.dispatch_to(client_id, ClientAction::FinishSeatDataControlDevices { seat });
+    }
+    // Its input method becomes unavailable: release the keyboard grab and the
+    // popups, then tell the input method client.
+    crate::input::ime::release_keyboard_grab(state, dispatcher, seat, None);
+    crate::input::ime::retire_input_method_popups(state, dispatcher, seat, None);
+    if let Some(input_method) = state.seats[seat].ime.input_method() {
+        state.seats[seat].ime.clear_input_method();
+        dispatcher.dispatch_to(
+            input_method.client_id(),
+            ClientAction::InputMethodUnavailable { input_method },
+        );
+    }
+    // Idle notifications of this seat never fire again.
+    crate::wayland_objects::ext_idle_notification_v1::retire_seat(state, dispatcher, seat);
+    // Its cursor disappears.
+    let position = state.seats[seat].pointer_position();
+    request_outputs_for_points(state, [position], dispatcher);
+    if let Some(name) = state.seats[seat].global() {
+        let _ = state.remove_global(name);
+        dispatcher.dispatch(ClientManagerAction::RegistryGlobalRemoved { name: name.as_u32() });
+    }
+    state.seats.retire(seat);
+    dispatcher.dispatch(ClientManagerAction::PurgeRetiredSeats);
+    crate::capture::sync_activated_from_keyboard_focus(state, dispatcher);
+    crate::ipc::mark_dirty(state, dispatcher);
+    true
 }
 
 #[cfg(test)]
@@ -408,5 +593,153 @@ mod tests {
         let b = other.next_serial();
         let c = seats.seat0.next_serial();
         assert!(a < b && b < c, "{a} {b} {c}");
+    }
+
+    use crate::{
+        input::SurfaceFocus, protocol_generated::WlSurfaceId, test_support::state_for_tests,
+        wayland_objects::wl_surface::WlSurface,
+    };
+
+    fn insert_root(state: &mut State, raw: u32) -> Resolved<WlSurfaceId> {
+        let (_, oid) =
+            state.insert_object(WlSurface::new(WlSurfaceId::from(raw), ClientId::from_raw(1), 6));
+        let surface = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(raw), oid);
+        state.register_root_surface(surface);
+        crate::test_support::insert_window(state, surface);
+        surface
+    }
+
+    #[test]
+    fn create_seat_adds_a_live_named_seat_and_a_global() {
+        let mut state = state_for_tests();
+        let mut d = Dispatcher::default();
+        let id = create_seat(&mut state, &mut d, "seat1", SeatOrigin::Ipc).unwrap();
+        assert_eq!(state.seats.by_name("seat1"), Some(id));
+        assert_eq!(state.seats.ids(), vec![SeatId::SEAT0, id]);
+        assert!(state.seats[id].global().is_some());
+        assert_eq!(
+            state
+                .globals
+                .iter()
+                .filter(|(_, g)| g.interface().0 == "wl_seat")
+                .count(),
+            2
+        );
+        assert_eq!(
+            d.test_count_queued_action::<ClientManagerAction>(|a| matches!(
+                a,
+                ClientManagerAction::RegistryGlobalAdded { interface, .. } if interface == "wl_seat"
+            )),
+            1
+        );
+    }
+
+    #[test]
+    fn create_seat_rejects_bad_and_taken_names() {
+        let mut state = state_for_tests();
+        let mut d = Dispatcher::default();
+        let long = "x".repeat(33);
+        assert_eq!(
+            create_seat(&mut state, &mut d, "", SeatOrigin::Ipc),
+            Err(CreateSeatError::InvalidName)
+        );
+        assert_eq!(
+            create_seat(&mut state, &mut d, "a b", SeatOrigin::Ipc),
+            Err(CreateSeatError::InvalidName)
+        );
+        assert_eq!(
+            create_seat(&mut state, &mut d, &long, SeatOrigin::Ipc),
+            Err(CreateSeatError::InvalidName)
+        );
+        assert_eq!(
+            create_seat(&mut state, &mut d, "seat0", SeatOrigin::Ipc),
+            Err(CreateSeatError::NameTaken)
+        );
+        create_seat(&mut state, &mut d, "seat1", SeatOrigin::Ipc).unwrap();
+        assert_eq!(
+            create_seat(&mut state, &mut d, "seat1", SeatOrigin::Ipc),
+            Err(CreateSeatError::NameTaken)
+        );
+    }
+
+    #[test]
+    fn remove_seat_withdraws_the_global_and_keeps_state_until_purged() {
+        let mut state = state_for_tests();
+        let mut d = Dispatcher::default();
+        let id = create_seat(&mut state, &mut d, "seat1", SeatOrigin::Ipc).unwrap();
+        assert!(remove_seat(&mut state, &mut d, id));
+        assert!(!state.seats.contains(id));
+        assert!(state.seats.get(id).is_some());
+        let removed = d.test_queued_positions::<ClientManagerAction>(|a| {
+            matches!(a, ClientManagerAction::RegistryGlobalRemoved { .. })
+        });
+        let purged = d.test_queued_positions::<ClientManagerAction>(|a| {
+            matches!(a, ClientManagerAction::PurgeRetiredSeats)
+        });
+        assert_eq!(removed.len(), 1);
+        assert_eq!(purged.len(), 1);
+        assert!(removed[0] < purged[0]);
+        state.seats.purge_retired();
+        assert!(state.seats.get(id).is_none());
+    }
+
+    #[test]
+    fn remove_seat_refuses_seat0_and_unknown_ids() {
+        let mut state = state_for_tests();
+        let mut d = Dispatcher::default();
+        assert!(!remove_seat(&mut state, &mut d, SeatId::SEAT0));
+        assert!(!remove_seat(&mut state, &mut d, SeatId::from_raw(7)));
+        assert!(state.seats.contains(SeatId::SEAT0));
+    }
+
+    #[test]
+    fn remove_seat_clears_keyboard_focus() {
+        let mut state = state_for_tests();
+        let mut d = Dispatcher::default();
+        let seat1 = create_seat(&mut state, &mut d, "seat1", SeatOrigin::Ipc).unwrap();
+        let root = insert_root(&mut state, 91);
+        let window = state.window_for_root(root).unwrap();
+        crate::input::focus::set_keyboard_focus(
+            &mut state,
+            &mut d,
+            seat1,
+            Some(SurfaceFocus::new(root)),
+        );
+        assert!(state.seats[seat1].keyboard_focus().is_some());
+        assert!(state.window_focused_by_any_seat(window));
+        assert!(remove_seat(&mut state, &mut d, seat1));
+        assert!(state.seats.get(seat1).unwrap().keyboard_focus().is_none());
+        assert!(!state.window_focused_by_any_seat(window));
+    }
+
+    #[test]
+    fn a_new_seat_shares_the_serial_counter() {
+        let mut state = state_for_tests();
+        let mut d = Dispatcher::default();
+        let id = create_seat(&mut state, &mut d, "seat1", SeatOrigin::Ipc).unwrap();
+        let a = state.seats.seat0.next_serial();
+        let b = state.seats[id].next_serial();
+        assert!(b > a, "{a} {b}");
+    }
+
+    #[test]
+    fn requests_on_objects_of_a_removed_seat_do_not_panic() {
+        let mut state = state_for_tests();
+        let mut d = Dispatcher::default();
+        let seat1 = create_seat(&mut state, &mut d, "seat1", SeatOrigin::Ipc).unwrap();
+        assert!(remove_seat(&mut state, &mut d, seat1));
+        state.seats.purge_retired();
+        let position0 = state.seats.seat0.pointer_position();
+        let focus0 = state.seats.seat0.keyboard_focus().is_some();
+        crate::seat::handle_keyboard_key(&mut state, &mut d, seat1, 30, 1, 1);
+        crate::seat::handle_pointer_motion(&mut state, &mut d, seat1, 5.0, 5.0, 5.0, 5.0, 1, 1000);
+        crate::seat::handle_pointer_button(&mut state, &mut d, seat1, 0x110, 1, 2);
+        crate::input::focus::set_keyboard_focus(&mut state, &mut d, seat1, None);
+        crate::seat::cancel_active_drag(&mut state, &mut d, seat1, None);
+        crate::input::pointer_lock::maybe_activate_pointer_lock(&mut state, &mut d, seat1);
+        note_seat_activity(&mut state, &mut d, seat1, std::time::Instant::now());
+        assert_eq!(state.seats.seat0.pointer_position(), position0);
+        assert_eq!(state.seats.seat0.keyboard_focus().is_some(), focus0);
+        assert!(state.seats.tombstone_is_pristine());
     }
 }

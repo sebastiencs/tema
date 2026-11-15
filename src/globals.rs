@@ -236,6 +236,11 @@ impl Globals {
             .filter(move |(_, global)| class.may_see(&***global))
     }
 
+    /// Known and not withdrawn.
+    pub fn is_live(&self, name: GlobalName) -> bool {
+        self.slots_by_name.contains_key(&name) && !self.removed.contains(&name)
+    }
+
     /// `true` when `name` is a known global this client class may not see.
     /// Unknown names return `false`, like `is_xwayland_only` did.
     pub fn is_hidden_from(&self, name: GlobalName, class: ClientClass) -> bool {

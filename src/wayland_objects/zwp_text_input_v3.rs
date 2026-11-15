@@ -868,4 +868,22 @@ mod tests {
             });
         assert_eq!(code, Some(crate::protocol_generated::wl_display::Error::InvalidMethod as u32));
     }
+
+    #[test]
+    fn commit_on_a_removed_seat_is_ignored() {
+        let mut fixture = new_fixture();
+        let _ = fixture
+            .client
+            .insert_object(
+                &mut fixture.state,
+                WlSeat::new_on(WlSeatId::from(9), crate::seats::SeatId::TOMBSTONE),
+            )
+            .0;
+        let manager = fixture.manager.object_id();
+        dispatch(&mut fixture, manager, 6, 1, &[10, 9]).unwrap();
+        enable(&mut fixture, 10);
+        commit(&mut fixture, 10);
+        assert!(fixture.state.seats.seat0.ime.active_text_input().is_none());
+        assert!(fixture.state.seats.tombstone_is_pristine());
+    }
 }

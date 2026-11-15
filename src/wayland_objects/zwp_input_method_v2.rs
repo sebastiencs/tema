@@ -72,6 +72,10 @@ impl ZwpInputMethodV2 {
         self.active = active;
     }
 
+    pub(crate) fn make_inert(&mut self) {
+        self.inert = true;
+    }
+
     pub(crate) fn increment_done_count(&mut self) {
         self.done_count = self.done_count.wrapping_add(1);
         if self.activation_pending {
@@ -913,5 +917,33 @@ mod tests {
         assert!(first_args(&fixture.dispatcher, 20, 3).is_empty());
         // The empty commit still reaches the text input as a bare done.
         assert_eq!(dones(&fixture.dispatcher), before + 1);
+    }
+
+    #[test]
+    fn removing_a_seat_makes_its_input_method_unavailable() {
+        let mut fixture = new_fixture();
+        let seat1 = fixture.state.seats.insert_test_seat("seat1");
+        let _ = fixture
+            .ime
+            .insert_object(&mut fixture.state, WlSeat::new_on(WlSeatId::from(5), seat1))
+            .0;
+        call(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher, 6, 0, &[5, 41])
+            .unwrap();
+        assert!(crate::seats::remove_seat(&mut fixture.state, &mut fixture.dispatcher, seat1));
+        let actions = fixture
+            .dispatcher
+            .test_take_actions_for::<ClientAction, ClientId>(fixture.ime.client_id());
+        for action in actions {
+            if matches!(action, ClientAction::InputMethodUnavailable { .. }) {
+                fixture
+                    .ime
+                    .process(&mut fixture.state, action, &mut fixture.dispatcher)
+                    .unwrap();
+            }
+        }
+        assert!(opcodes(&fixture.dispatcher, 41).contains(&6));
+        let before = opcodes(&fixture.dispatcher, 41).len();
+        call(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher, 41, 3, &[1]).unwrap();
+        assert_eq!(opcodes(&fixture.dispatcher, 41).len(), before);
     }
 }

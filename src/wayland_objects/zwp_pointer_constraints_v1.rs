@@ -636,4 +636,23 @@ mod tests {
         assert_eq!(lock.rref(&fixture.state).region(), Some(&rect_region(0, 0, 50, 50)));
         assert_eq!(lock.rref(&fixture.state).committed_hint(), Some((4.5, 4.5)));
     }
+
+    #[test]
+    fn lock_pointer_on_a_removed_seat_is_ignored() {
+        let mut fixture = fixture();
+        let _ = fixture.client.insert_object(
+            &mut fixture.state,
+            WlPointer::new(WlPointerId::from(7), 9).on_seat(crate::seats::SeatId::TOMBSTONE),
+        );
+        let object = fixture.constraints.object_id();
+        dispatch(
+            &mut fixture.state,
+            &mut fixture.client,
+            &mut fixture.dispatcher,
+            object,
+            request(6, 1, &[8, 4, 7, 0, zwp_pointer_constraints_v1::Lifetime::Oneshot as u32]),
+        );
+        assert!(fixture.state.seats.seat0.active_pointer_lock.is_none());
+        assert!(fixture.state.seats.tombstone_is_pristine());
+    }
 }

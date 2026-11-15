@@ -451,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hidden_interface_announced_for_a_vanished_global_is_not_sent_to_a_sandboxed_client() {
+    fn a_vanished_global_is_never_announced() {
         let mut state = state_for_tests();
         let name = state.insert_global(Box::new(HiddenGlobal));
         assert!(state.globals.remove(name).is_some());
@@ -475,6 +475,34 @@ mod tests {
             .unwrap();
 
         assert!(!sent(&sandboxed_dispatcher, "zwlr_gamma_control_manager_v1"));
-        assert!(sent(&normal_dispatcher, "zwlr_gamma_control_manager_v1"));
+        assert!(!sent(&normal_dispatcher, "zwlr_gamma_control_manager_v1"));
+    }
+
+    #[test]
+    fn create_then_remove_in_one_turn_is_never_announced() {
+        use crate::seats::{create_seat, remove_seat, SeatOrigin};
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let seat = create_seat(&mut state, &mut dispatcher, "seat1", SeatOrigin::Ipc).unwrap();
+        let name = state.seats[seat].global().unwrap();
+        assert!(remove_seat(&mut state, &mut dispatcher, seat));
+
+        let mut normal = Client::new_for_tests(ClientId::from_raw(2));
+        let mut normal_dispatcher = Dispatcher::default();
+        registry(&mut normal, &mut state, &mut normal_dispatcher);
+        normal
+            .process(
+                &mut state,
+                ClientAction::RegistryGlobalAdded {
+                    name: name.as_u32(),
+                    interface: "wl_seat".into(),
+                    version: 1,
+                },
+                &mut normal_dispatcher,
+            )
+            .unwrap();
+
+        assert!(!state.globals.is_live(GlobalName::from_raw(name.as_u32())));
+        assert!(!offered(&normal, &state, name));
     }
 }

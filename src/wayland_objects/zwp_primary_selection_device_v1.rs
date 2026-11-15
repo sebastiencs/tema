@@ -748,4 +748,33 @@ mod tests {
         assert!(!client.contains_object(previous_offer.wayland_id(), &state));
         assert!(!capture::test_sent_arg(&dispatcher, 1, 1, u32::from(previous_offer.wayland_id())));
     }
+
+    #[test]
+    fn set_selection_on_a_removed_seat_is_ignored() {
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        insert_source(&mut client, &mut state);
+        client.insert_object(
+            &mut state,
+            ZwpPrimarySelectionDeviceV1::new(
+                ZwpPrimarySelectionDeviceV1Id::from(30),
+                WlSeatId::from(10),
+                1,
+            )
+            .on_seat(crate::seats::SeatId::TOMBSTONE),
+        );
+        let mut dispatcher = Dispatcher::default();
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        client
+            .grab_object(ZwpPrimarySelectionDeviceV1Id::from(30), &mut state)
+            .on(
+                &mut client,
+                &mut state,
+                request(ZwpPrimarySelectionDeviceV1Id::from(30), 0, &[60, 10]),
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        assert!(state.seats.seat0.primary_selection_source().is_none());
+        assert!(state.seats.tombstone_is_pristine());
+    }
 }

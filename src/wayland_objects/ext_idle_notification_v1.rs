@@ -223,6 +223,31 @@ pub(crate) fn on_activity(
     }
 }
 
+/// `seat` was removed: its notifications stop and are forgotten.
+pub(crate) fn retire_seat(state: &mut State, dispatcher: &mut Dispatcher, seat: SeatId) {
+    let object_ids: Vec<ObjectId> = state
+        .idle_notifications
+        .iter()
+        .map(|notification| notification.object_id())
+        .collect();
+    let mut retired = Vec::new();
+    for object_id in object_ids {
+        let Some(mut notification) = state
+            .objects
+            .try_grab_object::<ExtIdleNotificationV1>(object_id)
+        else {
+            continue;
+        };
+        if notification.seat_id() == seat {
+            notification.release_deadline(dispatcher);
+            retired.push(object_id);
+        }
+    }
+    state
+        .idle_notifications
+        .retain(|notification| !retired.contains(&notification.object_id()));
+}
+
 /// Send `idled` for notifications whose deadline is at or before `now`.
 pub(crate) fn evaluate(state: &mut State, dispatcher: &mut Dispatcher, now: Instant) {
     let inhibited = state.idle_inhibitors_honored;

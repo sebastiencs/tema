@@ -1087,4 +1087,32 @@ mod tests {
         call(&mut fixture.vp, &mut fixture.state, &mut fixture.dispatcher, 40, 4, &[]).unwrap();
         assert!(all_powered(&fixture));
     }
+
+    fn tombstone_pointer(f: &mut Fixture) -> u32 {
+        let _ = f.vp.insert_object(
+            &mut f.state,
+            WlSeat::new_on(WlSeatId::from(9), crate::seats::SeatId::TOMBSTONE),
+        );
+        call(&mut f.vp, &mut f.state, &mut f.dispatcher, 6, 0, &[9, 45]).unwrap();
+        45
+    }
+
+    #[test]
+    fn motion_on_a_removed_seat_is_ignored() {
+        let mut f = new_fixture();
+        let pointer = tombstone_pointer(&mut f);
+        let position = f.state.seats.seat0.pointer_position();
+        send(&mut f, pointer, 0, &[5, fixed(30.0), fixed(20.0)]).unwrap();
+        assert_eq!(f.state.seats.seat0.pointer_position(), position);
+        assert!(f.state.seats.tombstone_is_pristine());
+    }
+
+    #[test]
+    fn button_on_a_removed_seat_is_ignored() {
+        let mut f = new_fixture();
+        let pointer = tombstone_pointer(&mut f);
+        send(&mut f, pointer, 2, &[5, 0x110, 1]).unwrap();
+        assert!(!f.state.seats.seat0.pointer_button_pressed(0x110));
+        assert!(f.state.seats.tombstone_is_pristine());
+    }
 }

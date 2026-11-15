@@ -477,6 +477,12 @@ pub struct SeatState {
     /// Keyboard focus of this seat when a session lock started (seat0 keeps
     /// `SessionLock`'s `PreLockFocus`).
     pub(crate) pre_lock_keyboard_focus: Option<SurfaceFocus>,
+    origin: crate::seats::SeatOrigin,
+    /// This seat's `wl_seat` global. `None` for seat0 (advertised by
+    /// `Globals::initialize`) and for seats created in unit tests.
+    global: Option<crate::globals::GlobalName>,
+    /// libinput devices with the pointer capability assigned to this seat.
+    pub(crate) pointer_devices: u32,
 }
 
 impl SeatState {
@@ -537,6 +543,9 @@ impl SeatState {
             dnd_icon_outputs_hint: None,
             virtual_pointers: 0,
             pre_lock_keyboard_focus: None,
+            origin: crate::seats::SeatOrigin::Default,
+            global: None,
+            pointer_devices: 0,
         }
     }
 }
@@ -1397,6 +1406,27 @@ impl SeatState {
         self.id
     }
 
+    pub fn origin(&self) -> crate::seats::SeatOrigin {
+        self.origin
+    }
+
+    pub(crate) fn set_origin(&mut self, origin: crate::seats::SeatOrigin) {
+        self.origin = origin;
+    }
+
+    pub(crate) fn global(&self) -> Option<crate::globals::GlobalName> {
+        self.global
+    }
+
+    pub(crate) fn set_global(&mut self, global: Option<crate::globals::GlobalName>) {
+        self.global = global;
+    }
+
+    /// A cursor is drawn for this seat (seat0 always draws one, see Phase 12).
+    pub(crate) fn has_pointer(&self) -> bool {
+        self.pointer_devices > 0 || self.virtual_pointers > 0
+    }
+
     pub(crate) fn popup_grab_contains_popup(&self, popup: Resolved<XdgPopupId>) -> bool {
         self.popup_grab
             .as_ref()
@@ -1838,6 +1868,9 @@ pub fn handle_pointer_motion(
     time: u32,
     time_usec: u64,
 ) {
+    if !state.seats.contains(seat) {
+        return;
+    }
     let input_time = InputTime::from_msec_and_usec(time, time_usec);
     // The focused client receives the device delta before the pointer is clipped to an output.
     send_relative_pointer_motion(
@@ -1912,6 +1945,9 @@ pub fn handle_pointer_button_at(
     button_state: u32,
     input_time: InputTime,
 ) {
+    if !state.seats.contains(seat) {
+        return;
+    }
     let time = input_time.msec();
     if !state.session_lock.input_gated() {
         if let Some(focus) = popup_keyboard_focus(state, seat) {
@@ -2038,6 +2074,9 @@ pub fn handle_pointer_scroll(
     seat: crate::seats::SeatId,
     frame: PointerScrollFrame,
 ) {
+    if !state.seats.contains(seat) {
+        return;
+    }
     if frame.vertical.is_none() && frame.horizontal.is_none() {
         return;
     }
@@ -2071,6 +2110,9 @@ pub fn handle_pointer_motion_absolute_at(
     y: f64,
     input_time: InputTime,
 ) {
+    if !state.seats.contains(seat) {
+        return;
+    }
     let time = input_time.msec();
     if state.seats[seat].active_pointer_lock.is_some() {
         return;
@@ -2238,6 +2280,9 @@ pub fn handle_keyboard_key_at(
     key_state: u32,
     input_time: InputTime,
 ) {
+    if !state.seats.contains(seat) {
+        return;
+    }
     let time = input_time.msec();
     let changed_modifiers = state.seats[seat].keyboard.update_key(key, key_state == 1);
     log::debug!(
@@ -2537,6 +2582,9 @@ pub fn cancel_active_drag(
     seat: crate::seats::SeatId,
     source: Option<Resolved<WlDataSourceId>>,
 ) {
+    if !state.seats.contains(seat) {
+        return;
+    }
     crate::input::toplevel_drag::end(state, dispatcher, seat, ToplevelDragEnd::Cancelled);
     let Some(drag) = state.seats[seat].clear_active_drag() else {
         return;

@@ -483,3 +483,38 @@ impl PostAction for PostXdgPopup {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        clients::{ClientId, Resolved},
+        protocol_generated::{WlSurfaceId, XdgPopupId},
+        runner::Dispatcher,
+        seats::SeatId,
+        state::ObjectId,
+        test_support::state_for_tests,
+    };
+
+    #[test]
+    fn grab_on_a_removed_seat_is_ignored() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let client_id = ClientId::from_raw(1);
+        let parent = Resolved::new(client_id, WlSurfaceId::from(2), ObjectId::from(2usize));
+        let popup = Resolved::new(client_id, XdgPopupId::from(3), ObjectId::from(3usize));
+        let popup_surface = Resolved::new(client_id, WlSurfaceId::from(4), ObjectId::from(4usize));
+        let granted = crate::seat::request_popup_grab(
+            &mut state,
+            &mut dispatcher,
+            SeatId::TOMBSTONE,
+            client_id,
+            parent,
+            1,
+            popup,
+            popup_surface,
+        );
+        assert!(!granted);
+        assert!(state.seats.seat0.popup_grab_client().is_none());
+        assert!(state.seats.tombstone_is_pristine());
+    }
+}

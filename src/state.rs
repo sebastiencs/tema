@@ -4955,20 +4955,31 @@ impl State {
 
     /// The output under `seat`'s pointer, else under its keyboard focus, else the stored fallback.
     pub fn active_output_id_for_seat(&self, seat: SeatId) -> Option<OutputId> {
-        let (pointer_x, pointer_y) = self.seats[seat].pointer_position();
-        self.output_at_point(pointer_x.round() as i32, pointer_y.round() as i32)
-            .or_else(|| {
-                self.clamp_point_to_outputs(pointer_x.round() as i32, pointer_y.round() as i32)
-                    .and_then(|(x, y)| self.output_at_point(x, y))
+        let seat_state = &self.seats[seat];
+        let from_focus = || {
+            seat_state.keyboard_focus().and_then(|focus| {
+                focus
+                    .try_ref(self)
+                    .and_then(|surface| self.layout_output_id_for_surface(focus.surface, surface))
             })
-            .or_else(|| {
-                self.seats[seat].keyboard_focus().and_then(|focus| {
-                    focus.try_ref(self).and_then(|surface| {
-                        self.layout_output_id_for_surface(focus.surface, surface)
-                    })
+        };
+        let (pointer_x, pointer_y) = seat_state.pointer_position();
+        let from_pointer = || {
+            self.output_at_point(pointer_x.round() as i32, pointer_y.round() as i32)
+                .or_else(|| {
+                    self.clamp_point_to_outputs(pointer_x.round() as i32, pointer_y.round() as i32)
+                        .and_then(|(x, y)| self.output_at_point(x, y))
                 })
-            })
-            .or_else(|| self.fallback_output_id())
+        };
+        if seat != SeatId::SEAT0 && !seat_state.has_pointer() {
+            from_focus()
+                .or_else(from_pointer)
+                .or_else(|| self.fallback_output_id())
+        } else {
+            from_pointer()
+                .or_else(from_focus)
+                .or_else(|| self.fallback_output_id())
+        }
     }
 
     pub fn active_output_id(&self) -> Option<OutputId> {

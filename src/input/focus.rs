@@ -35,6 +35,9 @@ fn set_keyboard_focus_with_snapshot(
     new_focus: Option<SurfaceFocus>,
     snapshot: Option<LayerLayoutObjectSnapshot<'_>>,
 ) {
+    if !state.seats.contains(seat) {
+        return;
+    }
     let new_focus = normalize_keyboard_focus_with_snapshot(state, seat, new_focus, snapshot);
     if state.seats[seat].keyboard_focus == new_focus {
         // A remap can publish a new toplevel record while keyboard focus stays put.
@@ -819,6 +822,9 @@ pub(crate) fn refresh_pointer_focus_at(
     input_time: InputTime,
     send_motion: bool,
 ) {
+    if !state.seats.contains(seat) {
+        return;
+    }
     if state.seats[seat].retiring {
         return;
     }

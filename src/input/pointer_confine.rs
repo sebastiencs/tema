@@ -35,6 +35,9 @@ pub(crate) fn maybe_activate_pointer_confine(
     dispatcher: &mut Dispatcher,
     seat: crate::seats::SeatId,
 ) {
+    if !state.seats.contains(seat) {
+        return;
+    }
     if crate::input::pointer_lock::compositor_blocks_pointer_capture(state, seat)
         || state.seats[seat].active_pointer_lock.is_some()
         || state.seats[seat].active_pointer_confine.is_some()

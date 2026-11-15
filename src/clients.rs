@@ -291,6 +291,8 @@ pub enum ClientManagerAction {
     /// Recompute the wire scale and update the Xwayland client when it changes.
     #[cfg_attr(not(test), allow(dead_code))]
     XwaylandWireScaleChanged,
+    /// Drop the retired seats whose queued client events are written.
+    PurgeRetiredSeats,
     Stop,
 }
 
@@ -810,6 +812,7 @@ impl Model for ClientManager {
                 self.queue_xwayland_wire_scale(state, dispatcher);
             }
             Close { id } => self.close_client(dispatcher, id),
+            PurgeRetiredSeats => state.seats.purge_retired(),
             Stop => self.stop(dispatcher),
         }
         Ok(())
@@ -924,6 +927,14 @@ pub enum ClientAction {
     InputMethodEvent {
         input_method: Resolved<ZwpInputMethodV2Id>,
         events: Vec<ImEvent>,
+    },
+    /// The seat of this input method was removed: `unavailable`, then inert.
+    InputMethodUnavailable {
+        input_method: Resolved<ZwpInputMethodV2Id>,
+    },
+    /// The seat of these data-control devices was removed: `finished`, offers inert.
+    FinishSeatDataControlDevices {
+        seat: crate::seats::SeatId,
     },
     KeyboardGrabEvent {
         grab: Resolved<ZwpInputMethodKeyboardGrabV2Id>,
@@ -2803,6 +2814,69 @@ impl Client {
         }
     }
 
+    /// The seat of these devices was removed: `finished`, offers inert.
+    fn finish_seat_data_control_devices(
+        &mut self,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+        seat: crate::seats::SeatId,
+    ) {
+        use crate::wayland_objects::{
+            ext_data_control_offer_v1::inert_ext_data_control_offer,
+            zwlr_data_control_offer_v1::inert_data_control_offer,
+        };
+        let devices: Vec<_> = self
+            .iter_resolved_of::<crate::protocol_generated::ZwlrDataControlDeviceV1Id>(state)
+            .collect();
+        for device in devices {
+            let finish = device
+                .try_ref(state)
+                .is_some_and(|device| device.seat() == seat && !device.is_inert());
+            if !finish {
+                continue;
+            }
+            let (offer, primary_offer) = {
+                let device = device.ref_mut(state);
+                device.finish(dispatcher);
+                (device.take_selection_offer(), device.take_primary_offer())
+            };
+            if let Some(seat_state) = state.seats.get_mut(seat) {
+                seat_state.unregister_data_control_device(device);
+            }
+            if let Some(offer) = offer {
+                inert_data_control_offer(offer, state);
+            }
+            if let Some(offer) = primary_offer {
+                inert_data_control_offer(offer, state);
+            }
+        }
+        let devices: Vec<_> = self
+            .iter_resolved_of::<crate::protocol_generated::ExtDataControlDeviceV1Id>(state)
+            .collect();
+        for device in devices {
+            let finish = device
+                .try_ref(state)
+                .is_some_and(|device| device.seat() == seat && !device.is_inert());
+            if !finish {
+                continue;
+            }
+            let (offer, primary_offer) = {
+                let device = device.ref_mut(state);
+                device.finish(dispatcher);
+                (device.take_selection_offer(), device.take_primary_offer())
+            };
+            if let Some(seat_state) = state.seats.get_mut(seat) {
+                seat_state.unregister_ext_data_control_device(device);
+            }
+            if let Some(offer) = offer {
+                inert_ext_data_control_offer(offer, state);
+            }
+            if let Some(offer) = primary_offer {
+                inert_ext_data_control_offer(offer, state);
+            }
+        }
+    }
+
     fn handle_registry_global_added(
         &self,
         state: &mut State,
@@ -2812,6 +2886,10 @@ impl Client {
         version: u32,
     ) {
         let global_name = crate::globals::GlobalName::from_raw(name);
+        if !state.globals.is_live(global_name) {
+            // Withdrawn before this broadcast reached the client: never announce it.
+            return;
+        }
         let class = self.global_class();
         if state.globals.is_hidden_from(global_name, class)
             || (class.sandboxed && !crate::security_context::sandbox_may_see(&interface))
@@ -3895,6 +3973,15 @@ impl Model for Client {
                     input_method,
                     events,
                 );
+            }
+            InputMethodUnavailable { input_method } => {
+                if let Some(object) = input_method.try_ref_mut(state) {
+                    object.make_inert();
+                    object.send_unavailable(&mut dispatcher);
+                }
+            }
+            FinishSeatDataControlDevices { seat } => {
+                self.finish_seat_data_control_devices(state, &mut dispatcher, seat);
             }
             KeyboardGrabEvent { grab, event } => {
                 crate::wayland_objects::zwp_input_method_keyboard_grab_v2::deliver_keyboard_grab_event(

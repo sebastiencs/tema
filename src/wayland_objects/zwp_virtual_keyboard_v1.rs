@@ -805,4 +805,46 @@ xkb_symbols "(unnamed)" {
         .unwrap();
         assert!(!fixture.state.output_powered(output));
     }
+
+    #[test]
+    fn key_on_a_removed_seat_is_ignored() {
+        use {
+            super::ZwpVirtualKeyboardV1,
+            crate::{protocol_generated::ZwpVirtualKeyboardV1Id, seats::SeatId},
+        };
+        let mut fixture = new_fixture();
+        let _ = fixture
+            .vk
+            .insert_object(
+                &mut fixture.state,
+                ZwpVirtualKeyboardV1::new(ZwpVirtualKeyboardV1Id::from(41), 1)
+                    .on_seat(SeatId::TOMBSTONE),
+            )
+            .0;
+        let (fd, size) = text_fd(KEYMAP);
+        call(
+            &mut fixture.vk,
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            41,
+            0,
+            &[wl_keyboard::KeymapFormat::XkbV1 as u32, size],
+            Some(fd),
+        )
+        .unwrap();
+        let focus_before = fixture.state.seats.seat0.keyboard_focus().is_some();
+        call(
+            &mut fixture.vk,
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            41,
+            1,
+            &[4, 16, 1],
+            None,
+        )
+        .unwrap();
+        drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
+        assert_eq!(fixture.state.seats.seat0.keyboard_focus().is_some(), focus_before);
+        assert!(fixture.state.seats.tombstone_is_pristine());
+    }
 }

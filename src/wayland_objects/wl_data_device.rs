@@ -790,4 +790,48 @@ mod tests {
         }
         assert!(!crate::capture::test_closed(&dispatcher, &client));
     }
+
+    #[test]
+    fn set_selection_on_a_removed_seat_is_ignored() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        let mut data_device = WlDataDevice::new(WlDataDeviceId::from(2), WlSeatId::from(2), 3)
+            .on_seat(crate::seats::SeatId::TOMBSTONE);
+        let source_id = WlDataSourceId::from(3);
+        client.insert_object(&mut state, WlDataSource::new(source_id, client.client_id(), 3));
+        set_selection(
+            &mut data_device,
+            &mut client,
+            &mut state,
+            &mut client_dispatcher,
+            source_id,
+            41,
+        );
+        assert!(state.seats.seat0.selection_source().is_none());
+        assert!(state.seats.tombstone_is_pristine());
+    }
+
+    #[test]
+    fn start_drag_on_a_removed_seat_is_ignored() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
+        let mut data_device = WlDataDevice::new(WlDataDeviceId::from(2), WlSeatId::from(2), 3)
+            .on_seat(crate::seats::SeatId::TOMBSTONE);
+        let origin_id = WlSurfaceId::from(10);
+        client.insert_object(&mut state, WlSurface::new(origin_id, client.client_id(), 6));
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        start_drag(
+            &mut data_device,
+            &mut client,
+            &mut state,
+            &mut client_dispatcher,
+            WlDataSourceId::from(0),
+            origin_id,
+            WlSurfaceId::from(0),
+            1,
+        );
+        assert!(state.seats.seat0.active_drag().is_none());
+        assert!(state.seats.tombstone_is_pristine());
+    }
 }
