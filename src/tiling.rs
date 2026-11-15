@@ -2288,7 +2288,7 @@ fn compute_child_main_sizes(
             )
         })
         .collect::<Vec<_>>();
-    let effective_minimums = if minimums.iter().sum::<i32>() <= available {
+    let effective_minimums = if saturating_sum(minimums.iter().copied()) <= available {
         minimums
     } else {
         // If client minimums do not fit, fall back to weighted distribution with a 1px floor.
@@ -2303,7 +2303,7 @@ fn compute_child_main_sizes(
             sizes.push(remaining_available);
             break;
         }
-        let remaining_required = effective_minimums[index + 1..].iter().sum::<i32>();
+        let remaining_required = saturating_sum(effective_minimums[index + 1..].iter().copied());
         let max_size = remaining_available
             .saturating_sub(remaining_required)
             .max(0);
@@ -2313,6 +2313,11 @@ fn compute_child_main_sizes(
         consumed += size;
     }
     sizes
+}
+
+/// Client minimum sizes are unbounded: their sums must not wrap.
+fn saturating_sum(values: impl Iterator<Item = i32>) -> i32 {
+    values.fold(0, i32::saturating_add)
 }
 
 fn child_minimum_main_size(
@@ -2391,10 +2396,7 @@ fn node_minimum_size(
             let total_gap = total_inner_gap(effective_gap, container.children.len());
             match container.axis {
                 SplitAxis::Horizontal => (
-                    child_sizes
-                        .iter()
-                        .map(|(width, _)| *width)
-                        .sum::<i32>()
+                    saturating_sum(child_sizes.iter().map(|(width, _)| *width))
                         .saturating_add(total_gap)
                         .max(1),
                     child_sizes
@@ -2409,10 +2411,7 @@ fn node_minimum_size(
                         .map(|(width, _)| *width)
                         .max()
                         .unwrap_or(1),
-                    child_sizes
-                        .iter()
-                        .map(|(_, height)| *height)
-                        .sum::<i32>()
+                    saturating_sum(child_sizes.iter().map(|(_, height)| *height))
                         .saturating_add(total_gap)
                         .max(1),
                 ),
@@ -4530,6 +4529,34 @@ mod tests {
         assert!(layout.remove_window(leaf_surface));
         assert_eq!(layout.root, None);
         assert!(layout.nodes.is_empty());
+    }
+
+    #[test]
+    fn layout_handles_minimums_that_overflow_when_summed() {
+        let mut layout = WorkspaceLayout::default();
+        let left = WindowId::for_tests(10);
+        let right = WindowId::for_tests(11);
+        assert!(layout.insert_tiled(left));
+        assert!(layout.insert_tiled(right));
+
+        let bounds = RectI { x: 0, y: 0, width: 100, height: 20 };
+        let min_sizes =
+            BTreeMap::from([(left, (i32::MAX, i32::MAX)), (right, (i32::MAX, i32::MAX))]);
+        let operations = apply_workspace_layout(
+            &mut layout,
+            bounds,
+            bounds,
+            GapPolicy::default(),
+            &BTreeMap::default(),
+            &min_sizes,
+            SplitHandleParams::NONE,
+        );
+
+        assert_eq!(operations.len(), 2);
+        // The minimums cannot fit: both tiles keep a positive share.
+        assert!(operations
+            .iter()
+            .all(|operation| operation.allocation.frame_rect.width > 0));
     }
 
     #[test]
