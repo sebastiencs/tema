@@ -667,4 +667,36 @@ mod tests {
         }
         assert!(state.seats.seat0.selection_source().is_none());
     }
+
+    #[test]
+    fn set_selection_on_a_removed_seat_is_ignored() {
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        seat_and_manager(&mut client, &mut state);
+        client.insert_object(
+            &mut state,
+            ExtDataControlDeviceV1::new(ExtDataControlDeviceV1Id::from(30), WlSeatId::from(10), 1)
+                .on_seat(SeatId::TOMBSTONE),
+        );
+        client.insert_object(
+            &mut state,
+            ExtDataControlSourceV1::new(ExtDataControlSourceV1Id::from(60), 1),
+        );
+        let mut dispatcher = Dispatcher::default();
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        for opcode in [0, 2] {
+            client
+                .grab_object(ExtDataControlDeviceV1Id::from(30), &mut state)
+                .on(
+                    &mut client,
+                    &mut state,
+                    ids(ExtDataControlDeviceV1Id::from(30), opcode, &[60]),
+                    &mut client_dispatcher,
+                )
+                .unwrap();
+        }
+        assert!(state.seats.seat0.selection_source().is_none());
+        assert!(state.seats.seat0.primary_selection_source().is_none());
+        assert!(state.seats.tombstone_is_pristine());
+    }
 }

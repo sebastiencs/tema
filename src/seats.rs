@@ -3,7 +3,7 @@
 
 use std::{
     cell::Cell,
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     ops::{Index, IndexMut},
     rc::Rc,
 };
@@ -59,6 +59,11 @@ pub struct Seats {
     others: BTreeMap<SeatId, SeatState>,
     /// Removed seats whose queued client events are not written yet.
     retired: BTreeMap<SeatId, SeatState>,
+    /// Retired ids in removal order; each `PurgeRetiredSeats` drops the oldest.
+    purge_order: VecDeque<SeatId>,
+    /// Dead-id `Index`/`IndexMut` accesses (tests assert it stays 0).
+    #[cfg(test)]
+    tombstone_touches: Cell<u32>,
     next_id: u32,
     /// One serial counter for every seat: a serial never means two things.
     serial: Rc<Cell<u32>>,
@@ -86,6 +91,9 @@ impl Seats {
             seat0,
             others: BTreeMap::new(),
             retired: BTreeMap::new(),
+            purge_order: VecDeque::new(),
+            #[cfg(test)]
+            tombstone_touches: Cell::new(0),
             next_id: 1,
             serial,
             tombstone,
@@ -169,11 +177,18 @@ impl Seats {
         Rc::clone(&self.serial)
     }
 
+    /// No dead id was ever indexed: every dead-seat path returned first.
+    #[cfg(test)]
+    pub(crate) fn tombstone_untouched(&self) -> bool {
+        self.tombstone_touches.get() == 0
+    }
+
     /// The tombstone was never written. Tests of dead-seat paths assert it.
     #[cfg(test)]
     pub(crate) fn tombstone_is_pristine(&self) -> bool {
         let seat = &self.tombstone;
-        seat.keyboard_focus().is_none()
+        self.tombstone_untouched()
+            && seat.keyboard_focus().is_none()
             && seat.pointer_focus.is_none()
             && seat.pointer_position() == (0.0, 0.0)
             && seat.selection_source().is_none()
@@ -194,6 +209,8 @@ impl Index<SeatId> for Seats {
             Some(seat) => seat,
             None => {
                 log::trace!("seat {id:?} is gone; using the inert tombstone seat");
+                #[cfg(test)]
+                self.tombstone_touches.set(self.tombstone_touches.get() + 1);
                 &self.tombstone
             }
         }
@@ -212,6 +229,8 @@ impl IndexMut<SeatId> for Seats {
             return self.retired.get_mut(&id).expect("checked");
         }
         log::trace!("seat {id:?} is gone; using the inert tombstone seat");
+        #[cfg(test)]
+        self.tombstone_touches.set(self.tombstone_touches.get() + 1);
         &mut self.tombstone
     }
 }
@@ -401,16 +420,20 @@ impl Seats {
         match self.others.remove(&id) {
             Some(seat) => {
                 self.retired.insert(id, seat);
+                self.purge_order.push_back(id);
                 true
             }
             None => false,
         }
     }
 
-    /// Drop retired seats. Runs from `ClientManagerAction::PurgeRetiredSeats`,
-    /// after the events queued before the removal.
+    /// Drop the oldest retired seat. Runs from `ClientManagerAction::PurgeRetiredSeats`,
+    /// after the events queued before that seat's removal. One action per
+    /// removal, so a seat removed later keeps its state for its own events.
     pub(crate) fn purge_retired(&mut self) {
-        self.retired.clear();
+        if let Some(id) = self.purge_order.pop_front() {
+            self.retired.remove(&id);
+        }
     }
 }
 
@@ -559,8 +582,9 @@ mod tests {
             crate::xkb::Xkb::new().create_keyboard_state(),
             crate::xkb::Xkb::new().create_keyboard_state(),
         );
-        assert_eq!(seats[SeatId(7)].id(), SeatId::TOMBSTONE);
         assert!(seats.tombstone_is_pristine());
+        assert_eq!(seats[SeatId(7)].id(), SeatId::TOMBSTONE);
+        assert!(!seats.tombstone_untouched());
         assert!(!seats.contains(SeatId::TOMBSTONE));
         assert_eq!(seats.ids(), vec![SeatId::SEAT0]);
     }
@@ -684,6 +708,23 @@ mod tests {
     }
 
     #[test]
+    fn purging_drops_retired_seats_one_at_a_time_in_removal_order() {
+        let mut state = state_for_tests();
+        let mut d = Dispatcher::default();
+        let a = create_seat(&mut state, &mut d, "a", SeatOrigin::Ipc).unwrap();
+        let b = create_seat(&mut state, &mut d, "b", SeatOrigin::Ipc).unwrap();
+        assert!(remove_seat(&mut state, &mut d, a));
+        assert!(remove_seat(&mut state, &mut d, b));
+        state.seats.purge_retired();
+        assert!(state.seats.get(a).is_none());
+        assert!(state.seats.get(b).is_some());
+        state.seats.purge_retired();
+        assert!(state.seats.get(b).is_none());
+        state.seats.purge_retired();
+        assert!(state.seats.tombstone_is_pristine());
+    }
+
+    #[test]
     fn remove_seat_refuses_seat0_and_unknown_ids() {
         let mut state = state_for_tests();
         let mut d = Dispatcher::default();
@@ -738,8 +779,91 @@ mod tests {
         crate::seat::cancel_active_drag(&mut state, &mut d, seat1, None);
         crate::input::pointer_lock::maybe_activate_pointer_lock(&mut state, &mut d, seat1);
         note_seat_activity(&mut state, &mut d, seat1, std::time::Instant::now());
+        crate::seat::handle_pointer_scroll(
+            &mut state,
+            &mut d,
+            seat1,
+            crate::seat::PointerScrollFrame {
+                time: crate::seat::InputTime::from_msec(1),
+                source: crate::seat::PointerScrollSource::Wheel,
+                vertical: Some(crate::seat::PointerAxisChange::Stop),
+                horizontal: None,
+            },
+        );
+        crate::seat::handle_pointer_motion_absolute(&mut state, &mut d, seat1, 5.0, 5.0, 1);
+        crate::input::refresh_pointer_focus_at(
+            &mut state,
+            &mut d,
+            seat1,
+            crate::seat::InputTime::from_msec(1),
+            true,
+        );
+        crate::input::pointer_confine::maybe_activate_pointer_confine(&mut state, &mut d, seat1);
+        note_virtual_pointer(&mut state, &mut d, seat1, true);
+        // Every call above returned before indexing the dead seat at all.
+        assert!(state.seats.tombstone_untouched());
         assert_eq!(state.seats.seat0.pointer_position(), position0);
         assert_eq!(state.seats.seat0.keyboard_focus().is_some(), focus0);
+        assert!(state.seats.tombstone_is_pristine());
+    }
+
+    #[test]
+    fn seat_lookups_and_interaction_requests_refuse_a_removed_seat() {
+        use crate::{
+            clients::Client,
+            protocol_generated::{WlKeyboardId, WlPointerId, XdgToplevelId},
+            wayland_objects::{wl_keyboard::WlKeyboard, wl_pointer::WlPointer, wl_seat::WlSeat},
+        };
+        let mut state = state_for_tests();
+        let mut d = Dispatcher::default();
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let (wl_seat, _) =
+            client.insert_object(&mut state, WlSeat::new_on(WlSeatId::from(3), SeatId::TOMBSTONE));
+        let (pointer, _) = client.insert_object(
+            &mut state,
+            WlPointer::new(WlPointerId::from(4), 9).on_seat(SeatId::TOMBSTONE),
+        );
+        let (keyboard, _) = client.insert_object(
+            &mut state,
+            WlKeyboard::new(WlKeyboardId::from(5)).on_seat(SeatId::TOMBSTONE),
+        );
+        assert_eq!(seat_of_wl_seat(&state, wl_seat), None);
+        assert_eq!(seat_of_wl_pointer(&state, pointer), None);
+        assert_eq!(seat_of_wl_keyboard(&state, keyboard), None);
+        assert!(state.seats.tombstone_untouched());
+
+        let client_id = ClientId::from_raw(1);
+        let surface = Resolved::new(client_id, WlSurfaceId::from(6), ObjectId::from(6usize));
+        let toplevel = Resolved::new(client_id, XdgToplevelId::from(7), ObjectId::from(7usize));
+        let mode = crate::window::ToplevelDecorationMode::ClientSide;
+        assert!(!crate::input::interaction::request_toplevel_move(
+            &mut state,
+            &mut d,
+            SeatId::TOMBSTONE,
+            client_id,
+            surface,
+            1,
+            surface,
+            toplevel,
+            mode,
+            false,
+            false,
+        ));
+        assert!(!crate::input::interaction::request_toplevel_resize(
+            &mut state,
+            &mut d,
+            SeatId::TOMBSTONE,
+            client_id,
+            surface,
+            1,
+            surface,
+            toplevel,
+            mode,
+            crate::window::InteractiveSizeConstraints::new(None, None),
+            false,
+            false,
+            1,
+        ));
         assert!(state.seats.tombstone_is_pristine());
     }
 }

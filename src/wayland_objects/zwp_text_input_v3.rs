@@ -882,7 +882,14 @@ mod tests {
         let manager = fixture.manager.object_id();
         dispatch(&mut fixture, manager, 6, 1, &[10, 9]).unwrap();
         enable(&mut fixture, 10);
+        // Entered, so `commit` gets past its early return and meets the seat guard.
+        let surface = fixture.surface;
+        text_input(&fixture, 10)
+            .ref_mut(&mut fixture.state)
+            .set_entered(Some(surface));
         commit(&mut fixture, 10);
+        let object = text_input(&fixture, 10).object_id();
+        dispatch(&mut fixture, object, 10, 0, &[]).unwrap(); // destroy
         assert!(fixture.state.seats.seat0.ime.active_text_input().is_none());
         assert!(fixture.state.seats.tombstone_is_pristine());
     }

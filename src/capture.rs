@@ -6057,4 +6057,12 @@ mod tests {
             matches!(action, ClientAction::RequestToplevelClose { .. })
         }));
     }
+
+    #[test]
+    fn a_removed_seat_has_no_cursor_snapshot() {
+        let mut state = state_for_tests();
+        let scale = crate::state::FractionalScale::from_v120(120);
+        assert!(cursor_snapshot_for_seat(&mut state, SeatId::TOMBSTONE, scale).is_none());
+        assert!(state.seats.tombstone_is_pristine());
+    }
 }

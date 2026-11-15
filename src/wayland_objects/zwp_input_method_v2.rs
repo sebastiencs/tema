@@ -946,4 +946,23 @@ mod tests {
         call(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher, 41, 3, &[1]).unwrap();
         assert_eq!(opcodes(&fixture.dispatcher, 41).len(), before);
     }
+
+    #[test]
+    fn requests_on_an_input_method_of_a_purged_seat_are_ignored() {
+        let mut fixture = new_fixture();
+        let seat1 = fixture.state.seats.insert_test_seat("seat1");
+        let _ = fixture
+            .ime
+            .insert_object(&mut fixture.state, WlSeat::new_on(WlSeatId::from(5), seat1))
+            .0;
+        call(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher, 6, 0, &[5, 41])
+            .unwrap();
+        assert!(crate::seats::remove_seat(&mut fixture.state, &mut fixture.dispatcher, seat1));
+        // The queued `unavailable` has not run: the object is not inert yet.
+        fixture.state.seats.purge_retired();
+        call(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher, 41, 3, &[1]).unwrap();
+        // destroy
+        call(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher, 41, 6, &[]).unwrap();
+        assert!(fixture.state.seats.tombstone_is_pristine());
+    }
 }

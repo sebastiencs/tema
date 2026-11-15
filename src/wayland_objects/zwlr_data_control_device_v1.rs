@@ -1739,16 +1739,19 @@ mod tests {
         );
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-        client
-            .grab_object(ZwlrDataControlDeviceV1Id::from(30), &mut state)
-            .on(
-                &mut client,
-                &mut state,
-                ids(ZwlrDataControlDeviceV1Id::from(30), 0, &[60]),
-                &mut client_dispatcher,
-            )
-            .unwrap();
+        for opcode in [0, 2] {
+            client
+                .grab_object(ZwlrDataControlDeviceV1Id::from(30), &mut state)
+                .on(
+                    &mut client,
+                    &mut state,
+                    ids(ZwlrDataControlDeviceV1Id::from(30), opcode, &[60]),
+                    &mut client_dispatcher,
+                )
+                .unwrap();
+        }
         assert!(state.seats.seat0.selection_source().is_none());
+        assert!(state.seats.seat0.primary_selection_source().is_none());
         assert!(state.seats.tombstone_is_pristine());
     }
 }

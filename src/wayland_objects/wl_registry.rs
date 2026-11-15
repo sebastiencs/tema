@@ -478,18 +478,33 @@ mod tests {
         assert!(!sent(&normal_dispatcher, "zwlr_gamma_control_manager_v1"));
     }
 
+    fn sendmsg_count(dispatcher: &Dispatcher) -> usize {
+        let mut count = 0;
+        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
+            if matches!(action, IoUringAction::Sendmsg { .. }) {
+                count += 1;
+            }
+        });
+        count
+    }
+
     #[test]
     fn create_then_remove_in_one_turn_is_never_announced() {
         use crate::seats::{create_seat, remove_seat, SeatOrigin};
         let mut state = state_for_tests();
         let mut dispatcher = Dispatcher::default();
+        // The client's registry exists before the seat does, as in a real session.
+        let mut normal = Client::new_for_tests(ClientId::from_raw(2));
+        let mut normal_dispatcher = Dispatcher::default();
+        registry(&mut normal, &mut state, &mut normal_dispatcher);
+        let initial_sends = sendmsg_count(&normal_dispatcher);
+        assert!(initial_sends > 0);
+
         let seat = create_seat(&mut state, &mut dispatcher, "seat1", SeatOrigin::Ipc).unwrap();
         let name = state.seats[seat].global().unwrap();
         assert!(remove_seat(&mut state, &mut dispatcher, seat));
 
-        let mut normal = Client::new_for_tests(ClientId::from_raw(2));
-        let mut normal_dispatcher = Dispatcher::default();
-        registry(&mut normal, &mut state, &mut normal_dispatcher);
+        // The queued broadcast reaches the client after the removal.
         normal
             .process(
                 &mut state,
@@ -501,8 +516,17 @@ mod tests {
                 &mut normal_dispatcher,
             )
             .unwrap();
+        normal
+            .process(
+                &mut state,
+                ClientAction::RegistryGlobalRemoved { name: name.as_u32() },
+                &mut normal_dispatcher,
+            )
+            .unwrap();
 
         assert!(!state.globals.is_live(GlobalName::from_raw(name.as_u32())));
         assert!(!offered(&normal, &state, name));
+        // No `global` (and no `global_remove`) event was written for it.
+        assert_eq!(sendmsg_count(&normal_dispatcher), initial_sends);
     }
 }

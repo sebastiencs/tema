@@ -813,14 +813,12 @@ xkb_symbols "(unnamed)" {
             crate::{protocol_generated::ZwpVirtualKeyboardV1Id, seats::SeatId},
         };
         let mut fixture = new_fixture();
-        let _ = fixture
-            .vk
-            .insert_object(
-                &mut fixture.state,
-                ZwpVirtualKeyboardV1::new(ZwpVirtualKeyboardV1Id::from(41), 1)
-                    .on_seat(SeatId::TOMBSTONE),
-            )
-            .0;
+        let mut keyboard = ZwpVirtualKeyboardV1::new(ZwpVirtualKeyboardV1Id::from(41), 1)
+            .on_seat(SeatId::TOMBSTONE);
+        // A key still held when its seat is gone: destroy must not release it
+        // through the dead seat.
+        keyboard.pressed.insert(30);
+        let _ = fixture.vk.insert_object(&mut fixture.state, keyboard).0;
         let (fd, size) = text_fd(KEYMAP);
         call(
             &mut fixture.vk,
@@ -843,6 +841,18 @@ xkb_symbols "(unnamed)" {
             None,
         )
         .unwrap();
+        call(
+            &mut fixture.vk,
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            41,
+            2,
+            &[0, 0, 0, 0],
+            None,
+        )
+        .unwrap();
+        call(&mut fixture.vk, &mut fixture.state, &mut fixture.dispatcher, 41, 3, &[], None)
+            .unwrap();
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
         assert_eq!(fixture.state.seats.seat0.keyboard_focus().is_some(), focus_before);
         assert!(fixture.state.seats.tombstone_is_pristine());
