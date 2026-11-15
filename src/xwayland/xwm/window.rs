@@ -1,7 +1,9 @@
 //! One X window and the events that create, map, move, and destroy it.
 //!
-//! A window stays unmapped until `MapNotify`. `ConfigureRequest` is stored in
-//! `pending` until the window is shown, and applied on `MapRequest`.
+//! A window stays unmapped until `MapNotify`. Until tema manages it, a
+//! `ConfigureRequest` is forwarded to X as asked and kept in `pending`, which
+//! `MapRequest` applies again. Every other request is answered with a
+//! synthetic `ConfigureNotify` or a resize of the floating window.
 //!
 //! A paired, mapped window becomes a tema window once its first property batch
 //! has arrived. The layout owns that window's root position. An
@@ -101,7 +103,7 @@ pub(super) struct XWindow {
     pub(super) override_redirect: bool,
     /// Last known geometry, in X pixels.
     pub(super) geometry: Rect,
-    /// `ConfigureRequest` stored until map, in X pixels.
+    /// Geometry the client last asked for while not shown, in X pixels.
     pub(super) pending: Rect,
     pub(super) mapped: bool,
     pub(super) serial: Option<u64>,
@@ -131,10 +133,7 @@ impl Wm {
             Event::MapRequest(event) => self.on_map_request(event, atoms),
             Event::MapNotify(event) => self.on_map(event, ctx),
             Event::UnmapNotify(event) => self.on_unmap(event, atoms, ctx),
-            Event::ConfigureRequest(event) => {
-                self.on_configure_request(event);
-                Ok(())
-            }
+            Event::ConfigureRequest(event) => self.on_configure_request(event, ctx),
             Event::ConfigureNotify(event) => {
                 self.on_configure(event, ctx);
                 Ok(())
@@ -556,23 +555,153 @@ impl Wm {
         Ok(())
     }
 
-    fn on_configure_request(&mut self, event: ConfigureRequest) {
-        let Some(window) = self.windows.get_mut(&event.window) else { return };
-        if window.shown || window.managed.is_some() {
-            return;
+    /// Answers a redirected `ConfigureRequest`.
+    ///
+    /// A window tema does not manage gets what it asked for. A floating
+    /// managed window gets the size it asked for, clamped; the compositor
+    /// keeps its position. A tiled or fullscreen window keeps its geometry.
+    /// ICCCM 4.1.5: a request that leaves the window as it is must still be
+    /// answered, with a synthetic `ConfigureNotify`.
+    fn on_configure_request(
+        &mut self,
+        event: ConfigureRequest,
+        ctx: &mut WmCtx<'_>,
+    ) -> Result<(), WmFailure> {
+        let Some(window) = self.windows.get(&event.window) else { return Ok(()) };
+        // X rejects a zero size, so such a value is not part of the request.
+        let width = (event.value_mask.contains(ConfigWindow::Width) && event.width > 0)
+            .then(|| u32::from(event.width));
+        let height = (event.value_mask.contains(ConfigWindow::Height) && event.height > 0)
+            .then(|| u32::from(event.height));
+        let Some(managed) = window.managed else {
+            let before = if window.shown { window.geometry } else { window.pending };
+            let mut wanted = before;
+            if event.value_mask.contains(ConfigWindow::X) {
+                wanted.x = i32::from(event.x);
+            }
+            if event.value_mask.contains(ConfigWindow::Y) {
+                wanted.y = i32::from(event.y);
+            }
+            wanted.width = width.unwrap_or(wanted.width);
+            wanted.height = height.unwrap_or(wanted.height);
+            if wanted == before || !wanted.has_size() {
+                return self.send_configure_notify(event.window, before);
+            }
+            if let Some(window) = self.windows.get_mut(&event.window) {
+                if !window.shown {
+                    window.pending = wanted;
+                }
+            }
+            // The server reports this change with its own ConfigureNotify.
+            return self.send_request(&ConfigureWindow {
+                window: event.window,
+                value_list: ConfigureWindowAux::default()
+                    .x(wanted.x)
+                    .y(wanted.y)
+                    .width(wanted.width)
+                    .height(wanted.height),
+            });
+        };
+        let geometry = window.geometry;
+        let before = managed.configured;
+        let floating = !ctx.state.window_is_tiled(managed.window)
+            && !ctx.state.window_is_fullscreen(managed.window);
+        if floating && (width.is_some() || height.is_some()) {
+            if let Some((width, height)) =
+                self.requested_floating_size(event.window, width, height, ctx)
+            {
+                self.resize(event.window, width, height, ctx)?;
+            }
         }
-        if event.value_mask.contains(ConfigWindow::X) {
-            window.pending.x = i32::from(event.x);
+        let after = self
+            .windows
+            .get(&event.window)
+            .and_then(|window| window.managed)
+            .and_then(|managed| managed.configured);
+        // A ConfigureWindow that changes the window makes the server send the
+        // real notify. Anything else leaves the client waiting for an answer.
+        if after != before && after != Some(geometry) {
+            return Ok(());
         }
-        if event.value_mask.contains(ConfigWindow::Y) {
-            window.pending.y = i32::from(event.y);
+        self.send_configure_notify(event.window, after.unwrap_or(geometry))
+    }
+
+    /// Logical content size for a floating window that asked for `width` and
+    /// `height` X pixels. A missing value keeps the current one. The result
+    /// obeys the window's size hints and fits the usable area of its output,
+    /// like the size placement picks.
+    fn requested_floating_size(
+        &self,
+        id: Window,
+        width: Option<u32>,
+        height: Option<u32>,
+        ctx: &WmCtx<'_>,
+    ) -> Option<(i32, i32)> {
+        let window = self.windows.get(&id)?;
+        let managed = window.managed?;
+        let surface = window.surface?;
+        let scale = ctx.wire_scale();
+        let logical = |size: u32| scale.size_to_logical(i32::try_from(size).unwrap_or(i32::MAX));
+        let (current_width, current_height) = match managed.floating_size {
+            Some((width, height)) => (
+                i32::try_from(width).unwrap_or(i32::MAX),
+                i32::try_from(height).unwrap_or(i32::MAX),
+            ),
+            None => (logical(window.geometry.width), logical(window.geometry.height)),
+        };
+        let width = width.map_or(current_width, logical);
+        let height = height.map_or(current_height, logical);
+        let (mut width, mut height) = ctx
+            .state
+            .objects
+            .try_get(managed.object)
+            .and_then(|object| object.as_toplevel())
+            .map_or((width, height), |toplevel| toplevel.size_constraints().clamp(width, height));
+        let bounds = ctx
+            .state
+            .managed_window_state(managed.window)
+            .and_then(|managed| usable_bounds(ctx.state, managed.workspace_id));
+        if let Some(bounds) = bounds {
+            let insets = crate::root_geometry::effective_decoration_insets(ctx.state, surface);
+            width = width.min(
+                bounds
+                    .width
+                    .saturating_sub(insets.left)
+                    .saturating_sub(insets.right),
+            );
+            height = height.min(
+                bounds
+                    .height
+                    .saturating_sub(insets.top)
+                    .saturating_sub(insets.bottom),
+            );
         }
-        if event.value_mask.contains(ConfigWindow::Width) {
-            window.pending.width = u32::from(event.width);
-        }
-        if event.value_mask.contains(ConfigWindow::Height) {
-            window.pending.height = u32::from(event.height);
-        }
+        Some((width.max(1), height.max(1)))
+    }
+
+    /// Synthetic `ConfigureNotify` carrying `rect`, the window's geometry in
+    /// root coordinates. X windows are children of the root here.
+    fn send_configure_notify(&mut self, id: Window, rect: Rect) -> Result<(), WmFailure> {
+        let notify = ConfigureNotify {
+            send_event: true,
+            sequence: 0,
+            event: id,
+            window: id,
+            above_sibling: Window::None,
+            x: i16::try_from(rect.x).unwrap_or(if rect.x < 0 { i16::MIN } else { i16::MAX }),
+            y: i16::try_from(rect.y).unwrap_or(if rect.y < 0 { i16::MIN } else { i16::MAX }),
+            width: u16::try_from(rect.width).unwrap_or(u16::MAX),
+            height: u16::try_from(rect.height).unwrap_or(u16::MAX),
+            border_width: 0,
+            override_redirect: 0,
+        };
+        let event = event_bytes(|writer| notify.serialize(writer));
+        self.send_request(&SendEvent {
+            propagate: 0,
+            destination: id,
+            event_mask: EventMask::StructureNotify,
+            event: &event,
+        })
     }
 
     fn on_configure(&mut self, event: ConfigureNotify, ctx: &mut WmCtx<'_>) {

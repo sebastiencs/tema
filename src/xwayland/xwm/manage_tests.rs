@@ -920,14 +920,158 @@ fn a_fullscreen_window_is_configured_to_the_output_rect() {
     );
 }
 
+fn synthetic_configure(window: Window, rect: RectI) -> Vec<u8> {
+    let notify = ConfigureNotify {
+        send_event: true,
+        sequence: 0,
+        event: window,
+        window,
+        above_sibling: Window(0),
+        x: i16::try_from(rect.x).unwrap(),
+        y: i16::try_from(rect.y).unwrap(),
+        width: u16::try_from(rect.width).unwrap(),
+        height: u16::try_from(rect.height).unwrap(),
+        border_width: 0,
+        override_redirect: 0,
+    };
+    let event = event_bytes(|writer| notify.serialize(writer));
+    testing::encode(
+        &SendEvent {
+            propagate: 0,
+            destination: window,
+            event_mask: EventMask::StructureNotify,
+            event: &event,
+        },
+        0,
+    )
+}
+
+fn everything() -> ConfigWindow {
+    ConfigWindow::X | ConfigWindow::Y | ConfigWindow::Width | ConfigWindow::Height
+}
+
 #[test]
-fn a_configure_request_on_a_managed_window_is_ignored() {
+fn a_configure_request_on_a_tiled_window_is_answered_with_its_geometry() {
     let (mut wm, mut state, mut dispatcher, mut surfaces) = open_wm();
     add_output(&mut state);
     let window = Window(0x50);
-    manage(&mut wm, &mut state, &mut dispatcher, &mut surfaces, window, 80, 1, "Term", "XTerm");
-    let pending = wm.windows.get(&window).unwrap().pending;
+    let managed =
+        manage(&mut wm, &mut state, &mut dispatcher, &mut surfaces, window, 80, 1, "Term", "XTerm");
+    reconfigure(&mut wm, &mut state, &mut dispatcher, &surfaces);
+    let tracked = wm.windows.get(&window).unwrap().clone();
+    let tiled = state
+        .tiled_window_geometry(managed.window)
+        .expect("tiled")
+        .content_rect_global();
 
+    let sent = deliver(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        configure_request(window, everything(), 80, 90, 40, 50),
+    );
+
+    expect_requests(sent, vec![synthetic_configure(window, tiled)]);
+    assert_eq!(wm.windows.get(&window).unwrap(), &tracked);
+}
+
+#[test]
+fn a_configure_request_resizes_a_floating_window_and_keeps_its_position() {
+    let (mut wm, mut state, mut dispatcher, mut surfaces) = open_wm();
+    add_output(&mut state);
+    let dialog = floating_dialog(&mut wm, &mut state, &mut dispatcher, &mut surfaces);
+    let window = Window(0x50);
+    let root = super::tests::root_position(&state, dialog.surface);
+    let resized = RectI { x: root.0, y: root.1, width: 50, height: 30 };
+
+    let sent = deliver(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        configure_request(window, everything(), 500, 400, 50, 30),
+    );
+    // The server reports the resize, so no synthetic notify is sent.
+    expect_requests(sent, vec![encoded_configure(window, resized)]);
+    assert_eq!(super::tests::root_position(&state, dialog.surface), root);
+    assert_eq!(
+        wm.windows
+            .get(&window)
+            .unwrap()
+            .managed
+            .unwrap()
+            .floating_size,
+        Some((50, 30))
+    );
+
+    deliver(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        Event::ConfigureNotify(ConfigureNotify {
+            send_event: false,
+            sequence: 0,
+            event: Window(0x100),
+            window,
+            above_sibling: Window(0),
+            x: i16::try_from(root.0).unwrap(),
+            y: i16::try_from(root.1).unwrap(),
+            width: 50,
+            height: 30,
+            border_width: 0,
+            override_redirect: 0,
+        }),
+    );
+    // Nothing changes for the same size or for a move: both get the real geometry.
+    for request in [
+        configure_request(window, everything(), 500, 400, 50, 30),
+        configure_request(window, ConfigWindow::X | ConfigWindow::Y, 7, 9, 1, 1),
+    ] {
+        let sent = deliver(&mut wm, &mut state, &mut dispatcher, &surfaces, request);
+        expect_requests(sent, vec![synthetic_configure(window, resized)]);
+    }
+}
+
+#[test]
+fn a_floating_configure_request_with_a_hostile_size_is_clamped() {
+    let (mut wm, mut state, mut dispatcher, mut surfaces) = open_wm();
+    add_output(&mut state);
+    let dialog = floating_dialog(&mut wm, &mut state, &mut dispatcher, &mut surfaces);
+    let window = Window(0x50);
+    let root = super::tests::root_position(&state, dialog.surface);
+    let tracked = wm.windows.get(&window).unwrap().clone();
+    let actual = tracked
+        .managed
+        .unwrap()
+        .configured
+        .unwrap_or(tracked.geometry);
+
+    let sent = deliver(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        configure_request(window, ConfigWindow::Width | ConfigWindow::Height, 0, 0, 0, 0),
+    );
+    expect_requests(
+        sent,
+        vec![synthetic_configure(
+            window,
+            RectI {
+                x: actual.x,
+                y: actual.y,
+                width: i32::try_from(actual.width).unwrap(),
+                height: i32::try_from(actual.height).unwrap(),
+            },
+        )],
+    );
+    assert_eq!(wm.windows.get(&window).unwrap(), &tracked);
+
+    let insets = crate::root_geometry::effective_decoration_insets(&state, dialog.surface);
+    let width = 800 - insets.left - insets.right;
+    let height = 600 - insets.top - insets.bottom;
     let sent = deliver(
         &mut wm,
         &mut state,
@@ -935,16 +1079,17 @@ fn a_configure_request_on_a_managed_window_is_ignored() {
         &surfaces,
         configure_request(
             window,
-            ConfigWindow::X | ConfigWindow::Y | ConfigWindow::Width | ConfigWindow::Height,
-            80,
-            90,
-            40,
-            50,
+            ConfigWindow::Width | ConfigWindow::Height,
+            0,
+            0,
+            u16::MAX,
+            u16::MAX,
         ),
     );
-
-    assert!(sent.is_empty());
-    assert_eq!(wm.windows.get(&window).unwrap().pending, pending);
+    expect_requests(
+        sent,
+        vec![encoded_configure(window, RectI { x: root.0, y: root.1, width, height })],
+    );
 }
 
 #[test]

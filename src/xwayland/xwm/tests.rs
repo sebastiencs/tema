@@ -16,7 +16,7 @@ use crate::{
     test_support::state_for_tests,
     wayland_objects::wl_surface::WlSurface,
     x11::{
-        change_property_atoms, change_property_u32s, change_property_utf8,
+        change_property_atoms, change_property_u32s, change_property_utf8, event_bytes,
         testing::{
             self, ATOM_BASE, COMPOSITE_MAJOR_OPCODE, RENDER_MAJOR_OPCODE, RES_MAJOR_OPCODE,
             XFIXES_MAJOR_OPCODE,
@@ -30,8 +30,8 @@ use crate::{
         MapRequest, MapWindow, PictType, Pictformat, Pictforminfo, Picture, Pixmap, PropertyNotify,
         PropertyState, PutImage, Redirect, RenderCreateCursor, RenderCreatePicture,
         RenderCreatePictureAux, RenderFreePicture, RenderQueryPictFormats, ResQueryClientIds,
-        ResQueryClientIdsReply, SelectionEventMask, SetSelectionOwner, StackMode, UnmapNotify,
-        Window, WindowClass, XConnection, XFixesSelectSelectionInput,
+        ResQueryClientIdsReply, SelectionEventMask, SendEvent, SetSelectionOwner, StackMode,
+        UnmapNotify, Window, WindowClass, XConnection, XFixesSelectSelectionInput,
         XFixesSetClientDisconnectMode, XReplyError, NAMES,
     },
 };
@@ -691,34 +691,110 @@ fn map_and_unmap_update_mapped_and_wm_state() {
     .is_empty());
 }
 
+fn forwarded_configure(window: Window, x: i32, y: i32, width: u32, height: u32) -> Vec<u8> {
+    testing::encode(
+        &ConfigureWindow {
+            window,
+            value_list: ConfigureWindowAux::default()
+                .x(x)
+                .y(y)
+                .width(width)
+                .height(height),
+        },
+        0,
+    )
+}
+
+fn synthetic_configure(window: Window, x: i16, y: i16, width: u16, height: u16) -> Vec<u8> {
+    let notify = ConfigureNotify {
+        send_event: true,
+        sequence: 0,
+        event: window,
+        window,
+        above_sibling: Window(0),
+        x,
+        y,
+        width,
+        height,
+        border_width: 0,
+        override_redirect: 0,
+    };
+    let event = event_bytes(|writer| notify.serialize(writer));
+    testing::encode(
+        &SendEvent {
+            propagate: 0,
+            destination: window,
+            event_mask: EventMask::StructureNotify,
+            event: &event,
+        },
+        0,
+    )
+}
+
 #[test]
-fn configure_request_merges_until_the_window_is_shown() {
+fn configure_request_is_forwarded_and_merges_until_the_window_is_shown() {
     let (mut wm, mut state, mut dispatcher, surfaces) = open_wm();
     let window = Window(0x50);
     deliver(&mut wm, &mut state, &mut dispatcher, &surfaces, created(window, 3, 4, 30, 12, 0));
-    assert!(deliver(
+    let sent = deliver(
         &mut wm,
         &mut state,
         &mut dispatcher,
         &surfaces,
         configure_request(window, ConfigWindow::Width | ConfigWindow::Height, 9, 10, 11, 13),
-    )
-    .is_empty());
+    );
+    expect_requests(sent, vec![forwarded_configure(window, 3, 4, 11, 13)]);
     let tracked = wm.windows.get(&window).unwrap();
     assert_eq!(tracked.pending, super::window::Rect { x: 3, y: 4, width: 11, height: 13 });
     assert_eq!(tracked.geometry, super::window::Rect { x: 3, y: 4, width: 30, height: 12 });
     wm.windows.get_mut(&window).unwrap().shown = true;
-    assert!(deliver(
+    let sent = deliver(
         &mut wm,
         &mut state,
         &mut dispatcher,
         &surfaces,
         configure_request(window, ConfigWindow::X | ConfigWindow::Y, 80, 90, 1, 1),
-    )
-    .is_empty());
+    );
+    expect_requests(sent, vec![forwarded_configure(window, 80, 90, 30, 12)]);
     assert_eq!(
         wm.windows.get(&window).unwrap().pending,
         super::window::Rect { x: 3, y: 4, width: 11, height: 13 }
+    );
+}
+
+#[test]
+fn a_configure_request_after_the_map_request_is_forwarded_before_pairing() {
+    let (mut wm, mut state, mut dispatcher, surfaces) = open_wm();
+    let window = Window(0x50);
+    deliver(&mut wm, &mut state, &mut dispatcher, &surfaces, created(window, 3, 4, 30, 12, 0));
+    deliver(&mut wm, &mut state, &mut dispatcher, &surfaces, map_request(window));
+    let sent = deliver(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        configure_request(window, ConfigWindow::Width | ConfigWindow::Height, 0, 0, 200, 100),
+    );
+    expect_requests(sent, vec![forwarded_configure(window, 3, 4, 200, 100)]);
+}
+
+#[test]
+fn a_configure_request_that_changes_nothing_gets_a_synthetic_notify() {
+    let (mut wm, mut state, mut dispatcher, surfaces) = open_wm();
+    let window = Window(0x50);
+    deliver(&mut wm, &mut state, &mut dispatcher, &surfaces, created(window, 3, 4, 30, 12, 0));
+    for request in [
+        configure_request(window, ConfigWindow::Width | ConfigWindow::Height, 0, 0, 30, 12),
+        // X rejects a zero size, so it is never forwarded.
+        configure_request(window, ConfigWindow::Width | ConfigWindow::Height, 0, 0, 0, 0),
+        configure_request(window, ConfigWindow::StackMode, 0, 0, 0, 0),
+    ] {
+        let sent = deliver(&mut wm, &mut state, &mut dispatcher, &surfaces, request);
+        expect_requests(sent, vec![synthetic_configure(window, 3, 4, 30, 12)]);
+    }
+    assert_eq!(
+        wm.windows.get(&window).unwrap().pending,
+        super::window::Rect { x: 3, y: 4, width: 30, height: 12 }
     );
 }
 
