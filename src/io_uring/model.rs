@@ -251,7 +251,7 @@ impl Model for IoUringState {
             }
             IoUringAction::Recvmsg { id, fd, dispatch_to } => {
                 let id = id.unwrap_or_else(RingId::fresh);
-                let buffer_read = vec![0; 32 * 1024];
+                let buffer_read = vec![0; RECVMSG_BUFFER_LEN];
                 let buffer_aux = vec![0; 32 * 1024];
                 let mut data = Box::new(RecvmsgData {
                     iovec: libc::iovec {
@@ -314,6 +314,9 @@ impl Model for IoUringState {
         Ok(())
     }
 }
+
+/// The most bytes one `Recvmsg` completion carries.
+pub(crate) const RECVMSG_BUFFER_LEN: usize = 32 * 1024;
 
 impl IoUringState {
     fn make_buffer(length: usize) -> Box<[u8]> {

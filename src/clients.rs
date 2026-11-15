@@ -4560,15 +4560,28 @@ struct Buffer {
 }
 
 impl Buffer {
+    /// The wire format stores a message's length in 16 bits.
+    const MAX_MESSAGE_LEN: usize = u16::MAX as usize;
+
+    /// Room for the unfinished message left by the previous reads, which is shorter than
+    /// the longest message, plus one more read.
+    const CAPACITY: usize = Self::MAX_MESSAGE_LEN + 1 + crate::io_uring::model::RECVMSG_BUFFER_LEN;
+
     fn new() -> Self {
-        Self { data: vec![0; 32 * 1024], pos: 0 }
+        Self { data: vec![0; Self::CAPACITY], pos: 0 }
     }
 
-    fn append(&mut self, buffer: &[u8]) {
+    /// Add received bytes. `Err` when they do not fit, which cannot happen while the
+    /// complete messages are consumed between reads.
+    fn append(&mut self, buffer: &[u8]) -> Result<(), ()> {
         let pos = self.pos;
-        let buffer_len = buffer.len();
-        self.data[pos..pos + buffer_len].copy_from_slice(buffer);
-        self.pos += buffer_len;
+        let end = pos.checked_add(buffer.len()).ok_or(())?;
+        self.data
+            .get_mut(pos..end)
+            .ok_or(())?
+            .copy_from_slice(buffer);
+        self.pos = end;
+        Ok(())
     }
 
     fn get_header(&self) -> Option<[u32; 2]> {
@@ -4719,7 +4732,14 @@ impl Model for ClientReader {
                 if !fds.is_empty() {
                     dispatcher.dispatch_to(self.client_id, ClientAction::FdsReceived { fds });
                 }
-                self.read_buffer.append(&buffer);
+                if self.read_buffer.append(&buffer).is_err() {
+                    log::warn!(
+                        "client {:?} overflowed its read buffer, disconnecting",
+                        self.client_id
+                    );
+                    self.dispatch_close(dispatcher);
+                    return Ok(());
+                }
                 loop {
                     let msg: &[u8] = match self.read_buffer.get_whole_message() {
                         Ok(Some(msg)) => msg,
@@ -5082,18 +5102,20 @@ mod clients_wire_tests {
     fn buffer_waits_for_the_rest_of_a_split_message() {
         let mut buffer = Buffer::new();
         // Stale bytes from an earlier, longer message must not be taken for the tail.
-        buffer.append(&wire_message(9, 9, &[0xdead_beef; 4]));
+        buffer
+            .append(&wire_message(9, 9, &[0xdead_beef; 4]))
+            .unwrap();
         buffer.consume_msg();
         assert_eq!(buffer.len(), 0);
 
         let message = wire_message(3, 1, &[11, 22, 33]);
-        buffer.append(&message[..12]);
+        buffer.append(&message[..12]).unwrap();
         assert_eq!(buffer.get_whole_message(), Ok(None));
         // Nothing to consume yet: this used to abort the compositor.
         buffer.consume_msg();
         assert_eq!(buffer.len(), 12);
 
-        buffer.append(&message[12..]);
+        buffer.append(&message[12..]).unwrap();
         assert_eq!(buffer.get_whole_message(), Ok(Some(message.as_slice())));
         let request = RawRequest::try_from(buffer.get_whole_message().unwrap().unwrap()).unwrap();
         assert_eq!(request.arguments, Arguments { args: VecDeque::from([11, 22, 33]) });
@@ -5105,9 +5127,9 @@ mod clients_wire_tests {
     fn buffer_waits_for_a_split_header() {
         let mut buffer = Buffer::new();
         let message = wire_message(3, 1, &[]);
-        buffer.append(&message[..5]);
+        buffer.append(&message[..5]).unwrap();
         assert_eq!(buffer.get_whole_message(), Ok(None));
-        buffer.append(&message[5..]);
+        buffer.append(&message[5..]).unwrap();
         assert_eq!(buffer.get_whole_message(), Ok(Some(message.as_slice())));
     }
 
@@ -5118,12 +5140,59 @@ mod clients_wire_tests {
         let second = wire_message(4, 2, &[2, 3]);
         let mut bytes = first.clone();
         bytes.extend_from_slice(&second);
-        buffer.append(&bytes[..bytes.len() - 4]);
+        buffer.append(&bytes[..bytes.len() - 4]).unwrap();
         assert_eq!(buffer.get_whole_message(), Ok(Some(first.as_slice())));
         buffer.consume_msg();
         assert_eq!(buffer.get_whole_message(), Ok(None));
-        buffer.append(&bytes[bytes.len() - 4..]);
+        buffer.append(&bytes[bytes.len() - 4..]).unwrap();
         assert_eq!(buffer.get_whole_message(), Ok(Some(second.as_slice())));
+    }
+
+    #[test]
+    fn buffer_holds_the_longest_message_after_a_full_read_of_leftovers() {
+        use crate::io_uring::model::RECVMSG_BUFFER_LEN;
+
+        // The longest message the header can declare, fed by full-size reads that each
+        // leave the buffer one byte short of it or less.
+        let args = vec![7u32; (65532 - 8) / 4];
+        let message = wire_message(3, 1, &args);
+        assert_eq!(message.len(), 65532);
+        let mut stream = message.clone();
+        stream.extend_from_slice(&message);
+
+        let mut buffer = Buffer::new();
+        let mut seen = 0;
+        for chunk in stream.chunks(RECVMSG_BUFFER_LEN) {
+            buffer.append(chunk).unwrap();
+            while let Some(len) = buffer.get_whole_message().unwrap().map(<[u8]>::len) {
+                assert_eq!(buffer.get_whole_message(), Ok(Some(message.as_slice())));
+                assert_eq!(len, message.len());
+                buffer.consume_msg();
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 2);
+        assert_eq!(buffer.len(), 0);
+
+        // The worst case: one byte short of the longest message, then a full read.
+        buffer.append(&message[..message.len() - 1]).unwrap();
+        assert_eq!(buffer.get_whole_message(), Ok(None));
+        buffer.append(&vec![0u8; RECVMSG_BUFFER_LEN]).unwrap();
+    }
+
+    #[test]
+    fn buffer_refuses_bytes_beyond_its_capacity_without_panicking() {
+        use crate::io_uring::model::RECVMSG_BUFFER_LEN;
+
+        let mut buffer = Buffer::new();
+        let read = vec![0xffu8; RECVMSG_BUFFER_LEN];
+        let mut accepted = 0;
+        while buffer.append(&read).is_ok() {
+            accepted += 1;
+            assert!(accepted < 16);
+        }
+        assert_eq!(buffer.len(), accepted * RECVMSG_BUFFER_LEN);
+        assert!(buffer.append(&read).is_err());
     }
 
     #[test]
@@ -5134,7 +5203,7 @@ mod clients_wire_tests {
                 .into_iter()
                 .flat_map(u32::to_ne_bytes)
                 .collect();
-            buffer.append(&header);
+            buffer.append(&header).unwrap();
             assert_eq!(buffer.get_whole_message(), Err(()), "length {len}");
         }
     }
