@@ -169,6 +169,7 @@ impl EglFrameBuffer {
         output_transform: OutputPresentationTransform,
         clear_color: Option<[f32; 4]>,
         linear_blend: Option<crate::color::TransferFunction>,
+        blur_reference: Option<(i32, i32)>,
     ) -> RenderCompletion {
         self.clear_damage(damage, preserve_contents, output_transform, clear_color);
 
@@ -194,7 +195,12 @@ impl EglFrameBuffer {
             }
         }
 
-        self.draw().render_frame_elements_to_target(
+        let mut draw = self.draw();
+        if let Some((width, height)) = blur_reference {
+            draw.width = width;
+            draw.height = height;
+        }
+        draw.render_frame_elements_to_target(
             self.framebuffer_object,
             self.width,
             self.height,

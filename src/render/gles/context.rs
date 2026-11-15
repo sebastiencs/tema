@@ -294,8 +294,12 @@ impl EglContext {
         })
     }
 
-    pub fn make_fb_from_image(&self, image: &EglImage, dmabuf: &DmaBuf) -> EglFrameBuffer {
-        let render_buffer = self.make_render_buffer_from_image(image, dmabuf);
+    pub fn make_fb_from_image(
+        &self,
+        image: &EglImage,
+        dmabuf: &DmaBuf,
+    ) -> Result<EglFrameBuffer, RendererError> {
+        let render_buffer = self.make_render_buffer_from_image(image, dmabuf)?;
         render_buffer.make_framebuffer(Rc::clone(&self.programs))
     }
 
@@ -316,19 +320,33 @@ impl EglContext {
         &self,
         image: &EglImage,
         dmabuf: &DmaBuf,
-    ) -> EglRenderBuffer {
+    ) -> Result<EglRenderBuffer, RendererError> {
         let mut renderbuffer_object = 0;
-
-        unsafe {
+        let (storage, gl_error) = unsafe {
+            // Bounded: on GL_CONTEXT_LOST `glGetError` may never return NO_ERROR.
+            for _ in 0..16 {
+                if gl::GetError() == gl::NO_ERROR as gl::Enum {
+                    break;
+                }
+            }
             gl::GenRenderbuffers(1, &mut renderbuffer_object);
             gl::BindRenderbuffer(gl::RENDERBUFFER as _, renderbuffer_object);
-            self.egl
-                .image_target_renderbuffer_storage_oes(gl::RENDERBUFFER as _, image.image)
-                .unwrap();
+            let storage = self
+                .egl
+                .image_target_renderbuffer_storage_oes(gl::RENDERBUFFER as _, image.image);
+            let gl_error = gl::GetError();
             gl::BindRenderbuffer(gl::RENDERBUFFER as _, 0);
+            (storage, gl_error)
+        };
+        if storage.is_err() || gl_error != gl::NO_ERROR as gl::Enum {
+            log::warn!(
+                "GLES renderbuffer storage from an imported buffer failed: egl={storage:?} gl={gl_error:#x}"
+            );
+            unsafe { gl::DeleteRenderbuffers(1, &renderbuffer_object) };
+            return Err(RendererError::TargetFailed);
         }
 
-        EglRenderBuffer {
+        Ok(EglRenderBuffer {
             egl: self.egl.clone(),
             display: self.display,
             width: dmabuf.width,
@@ -336,7 +354,7 @@ impl EglContext {
             format: dmabuf.format,
             device_id: self.device_id,
             renderbuffer_object,
-        }
+        })
     }
 
     fn query_formats(egl: &EGL, display: &egl::Display) -> HashMap<DrmFourcc, EglFormat> {

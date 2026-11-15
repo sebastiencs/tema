@@ -509,6 +509,8 @@ pub struct Drm {
     /// different scales do not re-upload every frame.
     seat_cursor_textures:
         BTreeMap<(u32, u32), (crate::cursor::CursorImageContentKey, Rc<dyn Texture>)>,
+    /// Client capture dma-bufs imported as render targets. Dropped before `renderer`.
+    capture_targets: crate::capture_dmabuf::CaptureTargetCache,
     renderer: Box<dyn Renderer>,
     gbm: GbmDevice,
     driver: Driver,
@@ -541,6 +543,7 @@ impl Drop for Drm {
             let _ = self.fd.destroy_property_blob(blob_id);
         }
         self.renderer.make_current();
+        self.capture_targets.clear_blocking();
         self.outputs.clear();
     }
 }
@@ -2929,6 +2932,7 @@ impl Drm {
             outputs,
             single_pixel_textures: Default::default(),
             seat_cursor_textures: BTreeMap::new(),
+            capture_targets: Default::default(),
             renderer,
             gbm,
             driver,
@@ -3626,6 +3630,41 @@ impl Drm {
                 Some((mapped, modifiers))
             })
             .collect()
+    }
+
+    /// Formats and modifiers this device's renderer can draw into. Capture destinations use them.
+    pub(crate) fn capture_render_formats(&self) -> &[crate::render::FormatSupport] {
+        &self.renderer.capabilities().render_formats
+    }
+
+    /// Formats and modifiers this device's renderer can sample. A client capture buffer must
+    /// also pass linux-dmabuf's sampling test, so constraints intersect with these.
+    pub(crate) fn capture_sample_formats(&self) -> &[crate::render::FormatSupport] {
+        self.renderer.sampleable_formats()
+    }
+
+    /// Format of the buffer this output renders into now. `None` for an unknown CRTC.
+    pub(crate) fn output_render_format(&self, drm_crtc_id: u32) -> Option<&'static Format> {
+        self.output(drm_crtc_id)?
+            .render_buffer()
+            .bo
+            .dmabuf()
+            .map(|dmabuf| dmabuf.format)
+    }
+
+    /// The output's current render buffer can be sampled as a texture (probed at creation).
+    pub(crate) fn output_buffer_sampleable(&self, drm_crtc_id: u32) -> bool {
+        self.output(drm_crtc_id)
+            .is_some_and(|output| output.render_buffer().capture_sampleable)
+    }
+
+    /// Drop imported capture targets whose buffer is gone and whose last copy finished.
+    pub(crate) fn prune_capture_targets(&mut self) {
+        if self.capture_targets.is_empty() {
+            return;
+        }
+        self.renderer.make_current();
+        self.capture_targets.prune();
     }
 
     fn render_output(
@@ -5383,10 +5422,14 @@ impl Drm {
         let target = renderer.import_output_target(dmabuf).map_err(|error| {
             std::io::Error::other(format!("renderer output import failed: {error}"))
         })?;
+        let capture_sampleable =
+            !is_cursor && crate::capture_dmabuf::probe_capture_sampleable(renderer, dmabuf);
 
         Ok(RenderBuffer {
+            capture_source: None,
             width,
             height,
+            capture_sampleable,
             target: ManuallyDrop::new(target),
             drm_fb: ManuallyDrop::new(drm_fb),
             bo: ManuallyDrop::new(bo),
@@ -5941,8 +5984,12 @@ mod gem_import_tests {
 /// One scanout buffer. Drop deletes the GPU target, then the DRM framebuffer, then the GBM BO.
 #[derive(Debug)]
 struct RenderBuffer {
+    /// This buffer imported as a texture for capture copies. Dropped first.
+    capture_source: Option<Rc<dyn Texture>>,
     width: i32,
     height: i32,
+    /// This buffer imports as a sampled texture, so dma-buf captures can copy from it.
+    capture_sampleable: bool,
     target: ManuallyDrop<Box<dyn RenderTarget>>,
     drm_fb: ManuallyDrop<DrmFrameBuffer>,
     bo: ManuallyDrop<BufferObject>,
@@ -5960,6 +6007,7 @@ impl RenderBuffer {
 
 impl Drop for RenderBuffer {
     fn drop(&mut self) {
+        self.capture_source = None;
         unsafe {
             ManuallyDrop::drop(&mut self.target);
             ManuallyDrop::drop(&mut self.drm_fb);
@@ -6817,6 +6865,73 @@ fn read_output_capture_copies(
         .collect()
 }
 
+/// Texture view of an output render buffer, imported once. Capture copies sample it.
+fn render_buffer_capture_source(
+    renderer: &mut dyn Renderer,
+    buffer: &mut RenderBuffer,
+) -> Result<Rc<dyn Texture>, crate::render::RendererError> {
+    if let Some(texture) = &buffer.capture_source {
+        return Ok(Rc::clone(texture));
+    }
+    let Some(dmabuf) = buffer.bo.dmabuf() else {
+        return Err(crate::render::RendererError::ImportFailed);
+    };
+    let texture = renderer.import_dmabuf(dmabuf)?;
+    buffer.capture_source = Some(Rc::clone(&texture));
+    Ok(texture)
+}
+
+/// GPU copies of this frame into client dma-bufs, one result per job.
+fn copy_output_capture_dmabufs(
+    drm: &mut Drm,
+    drm_crtc_id: u32,
+    output_fence: Option<&std::os::fd::OwnedFd>,
+    jobs: Vec<crate::capture::DmabufCopyJob>,
+    cursor: Option<&crate::capture::CaptureCursorImage>,
+) -> Vec<crate::capture::DmabufCopyResult> {
+    let sync_mode = crate::capture_dmabuf::capture_sync_mode(&*drm.renderer);
+    let Drm { renderer, outputs, capture_targets, .. } = drm;
+    let renderer: &mut dyn Renderer = &mut **renderer;
+    let source = match outputs.get_mut(&drm_crtc_id) {
+        Some(output) => {
+            let buffer = output.pipeline.render_buffer_mut();
+            let size = (buffer.width, buffer.height);
+            render_buffer_capture_source(&mut *renderer, buffer).map(|texture| (texture, size))
+        }
+        None => Err(crate::render::RendererError::RenderFailed),
+    };
+    if let Err(error) = &source {
+        log::warn!("output buffer cannot be sampled for a dma-buf capture: {error}");
+    }
+    jobs.into_iter()
+        .map(|job| {
+            // A source failure is not the client's buffer: report `unknown`.
+            let result = match &source {
+                Ok((texture, size)) => {
+                    let cursor = if job.cursor == crate::capture::CaptureCursor::Painted {
+                        cursor
+                    } else {
+                        None
+                    };
+                    crate::capture_dmabuf::copy_output_to_dmabuf(
+                        &mut *renderer,
+                        &mut *capture_targets,
+                        Rc::clone(texture),
+                        *size,
+                        &job.content,
+                        job.rect,
+                        cursor,
+                        sync_mode,
+                        output_fence,
+                    )
+                }
+                Err(_) => Err(crate::render::RendererError::RenderFailed),
+            };
+            crate::capture::DmabufCopyResult { job_id: job.job_id, result }
+        })
+        .collect()
+}
+
 struct PreparedToplevelCapture {
     job_id: crate::capture::CaptureJobId,
     key: crate::capture::ToplevelKey,
@@ -6826,6 +6941,10 @@ struct PreparedToplevelCapture {
     scale: crate::state::FractionalScale,
     snapshots: Vec<crate::wayland_objects::wl_surface::SurfaceRenderState>,
     visual: Option<RootSurfaceVisualState>,
+    /// Client dma-buf of a dma-buf job. `None` for SHM.
+    dmabuf: Option<Rc<crate::buffer_content::BufferContent>>,
+    /// Painted cursor for a dma-buf job. SHM jobs blend it on the CPU later.
+    cursor: Option<crate::capture::CaptureCursorImage>,
 }
 
 struct RenderedToplevelCapture {
@@ -6834,6 +6953,8 @@ struct RenderedToplevelCapture {
     bounds_height: i32,
     damage: Vec<crate::capture::CapturePixelRect>,
     copy: crate::capture::RenderedOutputCopy,
+    /// Result of a GPU copy into a client dma-buf. `None` for the SHM readback path.
+    gpu: Option<Result<Option<std::os::fd::OwnedFd>, crate::render::RendererError>>,
 }
 
 fn sample_pending_toplevel_captures(
@@ -6864,6 +6985,15 @@ fn sample_pending_toplevel_captures(
         let snapshots = crate::capture::peek_toplevel_snapshots(state, key);
         let visual = crate::capture::toplevel_root_surface(state, key)
             .and_then(|root| state.root_surface_visual_state(root));
+        let dmabuf = crate::capture::job_dmabuf_content(state, job_id);
+        let cursor = if dmabuf.is_some()
+            && crate::capture::capture_job_cursor(state, job_id)
+                == Some(crate::capture::CaptureCursor::Painted)
+        {
+            crate::capture::toplevel_cursor_image(state, key)
+        } else {
+            None
+        };
         prepared.push(PreparedToplevelCapture {
             job_id,
             key,
@@ -6873,6 +7003,8 @@ fn sample_pending_toplevel_captures(
             scale,
             snapshots,
             visual,
+            dmabuf,
+            cursor,
         });
     }
     let rendered = {
@@ -6882,6 +7014,19 @@ fn sample_pending_toplevel_captures(
     };
     let timestamp = crate::capture::capture_timestamp_now();
     for mut item in rendered {
+        if let Some(gpu) = item.gpu.take() {
+            crate::capture::apply_dmabuf_toplevel(
+                &mut state.capture,
+                item.key,
+                item.bounds_width,
+                item.bounds_height,
+                &item.damage,
+                item.copy.job_id,
+                gpu,
+                timestamp,
+            );
+            continue;
+        }
         if crate::capture::capture_job_cursor(state, item.copy.job_id)
             == Some(crate::capture::CaptureCursor::Painted)
         {
@@ -6903,6 +7048,27 @@ fn sample_pending_toplevel_captures(
             timestamp,
         );
     }
+}
+
+/// Snapshot damage of a toplevel in its capture buffer pixels.
+fn toplevel_snapshot_damage(
+    snapshots: &[crate::wayland_objects::wl_surface::SurfaceRenderState],
+    bounds: RectI,
+    scale: crate::state::FractionalScale,
+) -> Vec<crate::capture::CapturePixelRect> {
+    snapshots
+        .iter()
+        .flat_map(|snapshot| snapshot.damage.rects().iter().copied())
+        .filter_map(|rect| {
+            let physical = rect.translate(-bounds.x, -bounds.y).scaled_out(scale)?;
+            Some(crate::capture::CapturePixelRect {
+                x: physical.x,
+                y: physical.y,
+                width: physical.width,
+                height: physical.height,
+            })
+        })
+        .collect()
 }
 
 fn render_prepared_toplevels(
@@ -6927,6 +7093,7 @@ fn render_prepared_toplevels(
                     stride: 0,
                     read_ok: false,
                 },
+                gpu: None,
             };
             let Some(bounds) = item.bounds else {
                 return failed(0, 0);
@@ -6994,6 +7161,32 @@ fn render_prepared_toplevels(
                     (buffer.width, buffer.height)
                 })
                 .unwrap_or((pixel_width, pixel_height));
+            if let Some(content) = item.dmabuf.as_ref() {
+                let sync_mode = crate::capture_dmabuf::capture_sync_mode(&*drm.renderer);
+                let Drm { renderer, capture_targets, .. } = &mut *drm;
+                let gpu = crate::capture_dmabuf::render_toplevel_to_dmabuf(
+                    &mut **renderer,
+                    &mut *capture_targets,
+                    content,
+                    recipe,
+                    item.cursor.as_ref(),
+                    sync_mode,
+                    (reference_width, reference_height),
+                );
+                return RenderedToplevelCapture {
+                    key: item.key,
+                    bounds_width: pixel_width,
+                    bounds_height: pixel_height,
+                    damage: toplevel_snapshot_damage(&item.snapshots, bounds, item.scale),
+                    copy: crate::capture::RenderedOutputCopy {
+                        job_id: item.job_id,
+                        bytes: Vec::new(),
+                        stride: 0,
+                        read_ok: gpu.is_ok(),
+                    },
+                    gpu: Some(gpu),
+                };
+            }
             let mut target = match drm
                 .renderer
                 .create_offscreen_target(pixel_width, pixel_height)
@@ -7030,22 +7223,7 @@ fn render_prepared_toplevels(
                 .renderer
                 .readback(&*target, capture_rect, stride, &mut bytes)
                 .is_ok();
-            let damage = item
-                .snapshots
-                .iter()
-                .flat_map(|snapshot| snapshot.damage.rects().iter().copied())
-                .filter_map(|rect| {
-                    let physical = rect
-                        .translate(-bounds.x, -bounds.y)
-                        .scaled_out(item.scale)?;
-                    Some(crate::capture::CapturePixelRect {
-                        x: physical.x,
-                        y: physical.y,
-                        width: physical.width,
-                        height: physical.height,
-                    })
-                })
-                .collect();
+            let damage = toplevel_snapshot_damage(&item.snapshots, bounds, item.scale);
             RenderedToplevelCapture {
                 key: item.key,
                 bounds_width: pixel_width,
@@ -7057,6 +7235,7 @@ fn render_prepared_toplevels(
                     stride,
                     read_ok,
                 },
+                gpu: None,
             }
         })
         .collect()
@@ -7315,6 +7494,12 @@ impl DrmOutputModel {
                             drm_crtc_id,
                             self.output_id,
                         );
+                        crate::capture::start_capture_fence_waiters(state, dispatcher);
+                        crate::capture::publish_screencopy(state, dispatcher);
+                        crate::capture::publish_ext_frames(state, dispatcher);
+                        if !crate::capture::dmabuf_jobs_pending(&state.capture, self.drm_id) {
+                            state.drm.get_mut(self.drm_id).prune_capture_targets();
+                        }
                         return;
                     }
                     Err(error) => {
@@ -7437,6 +7622,34 @@ impl DrmOutputModel {
                         transform,
                         &frame_damage,
                         copies,
+                        crate::capture::capture_timestamp_now(),
+                    );
+                    let dmabuf_jobs = crate::capture::output_dmabuf_jobs(
+                        &state.capture,
+                        &state.objects,
+                        self.output_id,
+                    );
+                    let results = if dmabuf_jobs.is_empty() {
+                        Vec::new()
+                    } else {
+                        copy_output_capture_dmabufs(
+                            drm,
+                            drm_crtc_id,
+                            render_completion.in_fence_fd.as_ref(),
+                            dmabuf_jobs,
+                            capture_cursor.as_ref(),
+                        )
+                    };
+                    // Always run: a queued dma-buf job whose buffer is gone is skipped by output_dmabuf_jobs and must still be failed here.
+                    crate::capture::apply_dmabuf_output_copies(
+                        &mut state.capture,
+                        self.output_id,
+                        mode_width,
+                        mode_height,
+                        scale,
+                        transform,
+                        &frame_damage,
+                        results,
                         crate::capture::capture_timestamp_now(),
                     );
                 }
@@ -7755,8 +7968,12 @@ impl DrmOutputModel {
             }
         }
         sample_pending_toplevel_captures(state, self.drm_id, drm_crtc_id, self.output_id);
+        crate::capture::start_capture_fence_waiters(state, dispatcher);
         crate::capture::publish_screencopy(state, dispatcher);
         crate::capture::publish_ext_frames(state, dispatcher);
+        if !crate::capture::dmabuf_jobs_pending(&state.capture, self.drm_id) {
+            state.drm.get_mut(self.drm_id).prune_capture_targets();
+        }
     }
 
     fn handle_flip_complete(

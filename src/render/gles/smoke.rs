@@ -752,3 +752,24 @@ fn surface_blur_covers_its_rects_and_leaves_the_gap() {
     assert_ne!(inside, was, "blur should mix the stripe under the first rect");
     assert!(inside[2] > 0, "blurred red stripe should pick up blue, got {inside:?}");
 }
+
+#[test]
+#[ignore = "needs a GPU; the buffer a driver cannot render into varies"]
+fn an_unrenderable_import_is_an_error_not_a_panic() {
+    let Some(mut device) = device() else {
+        eprintln!("skipping GLES smoke: no DRM render node");
+        return;
+    };
+    let Some(bo) = device
+        .gbm
+        .try_create_bo_with_size(2, 2, DrmFourcc::Nv12, UseFlags::LINEAR)
+    else {
+        eprintln!("skipping: GBM cannot allocate NV12");
+        return;
+    };
+    let Some(dmabuf) = bo.dmabuf() else {
+        eprintln!("skipping: NV12 buffer has no dma-buf");
+        return;
+    };
+    assert!(device.renderer.import_output_target(dmabuf).is_err());
+}
