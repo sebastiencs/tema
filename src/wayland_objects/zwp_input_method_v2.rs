@@ -628,6 +628,48 @@ mod tests {
     }
 
     #[test]
+    fn a_second_text_input_does_not_take_the_input_method() {
+        let mut fixture = new_fixture();
+        get_text_input(&mut fixture, 21);
+        bind_input_method(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher, 40);
+        enable_with_state(&mut fixture);
+        drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
+        let before = opcodes(&fixture.dispatcher, 40).len();
+
+        app_request(&mut fixture, 21, 1, &[]);
+        app_request(&mut fixture, 21, 7, &[]);
+        drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
+        assert_eq!(opcodes(&fixture.dispatcher, 40).len(), before);
+        assert_eq!(
+            fixture
+                .state
+                .seat
+                .ime
+                .active_text_input()
+                .map(|text_input| u32::from(text_input.wayland_id())),
+            Some(20)
+        );
+
+        // The first one disables; the ignored one enables again and is activated
+        // without a deactivate, since the input method never knew it.
+        app_request(&mut fixture, 20, 2, &[]);
+        app_request(&mut fixture, 20, 7, &[]);
+        app_request(&mut fixture, 21, 1, &[]);
+        app_request(&mut fixture, 21, 7, &[]);
+        drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
+        assert_eq!(&opcodes(&fixture.dispatcher, 40)[before..], &[1, 5, 0, 3, 5]);
+        assert_eq!(
+            fixture
+                .state
+                .seat
+                .ime
+                .active_text_input()
+                .map(|text_input| u32::from(text_input.wayland_id())),
+            Some(21)
+        );
+    }
+
+    #[test]
     fn enable_again_while_enabled_resets_the_input_method() {
         let mut fixture = new_fixture();
         bind_input_method(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher, 40);

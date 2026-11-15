@@ -570,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn disable_clears_only_the_active_text_input() {
+    fn a_second_enable_on_the_seat_is_ignored() {
         let mut fixture = new_fixture();
         let surface = fixture.surface;
         focus_surface(&mut fixture, surface);
@@ -580,16 +580,20 @@ mod tests {
         commit(&mut fixture, 7);
         enable(&mut fixture, 8);
         commit(&mut fixture, 8);
-        assert_eq!(fixture.state.seat.ime.active_text_input(), Some(text_input(&fixture, 8)));
-
-        disable(&mut fixture, 7);
-        commit(&mut fixture, 7);
-        assert_eq!(fixture.state.seat.ime.active_text_input(), Some(text_input(&fixture, 8)));
+        assert_eq!(fixture.state.seat.ime.active_text_input(), Some(text_input(&fixture, 7)));
 
         disable(&mut fixture, 8);
         commit(&mut fixture, 8);
+        assert_eq!(fixture.state.seat.ime.active_text_input(), Some(text_input(&fixture, 7)));
+
+        disable(&mut fixture, 7);
+        commit(&mut fixture, 7);
         assert!(fixture.state.seat.ime.active_text_input().is_none());
-        assert!(!text_input(&fixture, 8).rref(&fixture.state).is_enabled());
+        assert!(!text_input(&fixture, 7).rref(&fixture.state).is_enabled());
+
+        enable(&mut fixture, 8);
+        commit(&mut fixture, 8);
+        assert_eq!(fixture.state.seat.ime.active_text_input(), Some(text_input(&fixture, 8)));
     }
 
     #[test]

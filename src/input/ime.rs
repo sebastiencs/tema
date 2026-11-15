@@ -1,6 +1,7 @@
 //! Seat-side state for text input and input methods.
 //!
-//! One text input can be active. One input method receives its state and
+//! One text input can be active per seat; an enable from another one is
+//! ignored. One input method receives its state and
 //! sends back preedit, commit, and delete requests. Popup surfaces are placed
 //! next to the cursor rectangle and drawn above window content.
 
@@ -183,8 +184,9 @@ impl ImeState {
     }
 
     /// `Enable` and `Reset` take the active slot when this object is entered on
-    /// the keyboard focus. A later one replaces the current one. `Disable`
-    /// clears the slot only when this object holds it.
+    /// the keyboard focus and the slot is free (or already this object). An
+    /// enable while another text input holds the slot is ignored, as the spec
+    /// requires. `Disable` clears the slot only when this object holds it.
     pub(crate) fn note_commit(
         &mut self,
         text_input: Resolved<ZwpTextInputV3Id>,
@@ -195,7 +197,16 @@ impl ImeState {
         let on_focus = entered.is_some() && entered == focused_surface;
         match kind {
             TextInputCommitKind::Enable | TextInputCommitKind::Reset if on_focus => {
-                self.active_text_input = Some(text_input);
+                match self.active_text_input {
+                    None => self.active_text_input = Some(text_input),
+                    Some(active) if active == text_input => {}
+                    Some(_) => {
+                        log::debug!(
+                            "text-input enable ignored: another text input is enabled id={}",
+                            u32::from(text_input.wayland_id())
+                        );
+                    }
+                }
             }
             TextInputCommitKind::Disable if self.active_text_input == Some(text_input) => {
                 self.active_text_input = None;
