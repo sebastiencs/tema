@@ -19,6 +19,9 @@ enum PopupParent {
     None,
     XdgSurface(Resolved<XdgSurfaceId>),
     LayerSurface(Resolved<ZwlrLayerSurfaceV1Id>),
+    /// The parent object was destroyed, which dismissed this popup. The dead
+    /// id is dropped: its slot can be given to another object.
+    Gone,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -88,6 +91,22 @@ impl XdgPopup {
         match self.parent {
             PopupParent::LayerSurface(layer) => Some(layer),
             _ => None,
+        }
+    }
+
+    /// The parent object is being destroyed. The caller dismisses the popup.
+    pub(crate) fn parent_destroyed(&mut self) {
+        self.parent = PopupParent::Gone;
+    }
+
+    /// The parent, or `Gone` when its object no longer exists.
+    fn live_parent(&self, state: &State) -> PopupParent {
+        match self.parent {
+            PopupParent::XdgSurface(parent) if parent.try_ref(state).is_none() => PopupParent::Gone,
+            PopupParent::LayerSurface(parent) if parent.try_ref(state).is_none() => {
+                PopupParent::Gone
+            }
+            parent => parent,
         }
     }
 
@@ -196,7 +215,9 @@ impl XdgPopup {
                 geometry.y += parent_geometry.y;
                 geometry
             }
-            PopupParent::None => self.positioner.geometry().unwrap_or(self.current_geometry),
+            PopupParent::None | PopupParent::Gone => {
+                self.positioner.geometry().unwrap_or(self.current_geometry)
+            }
         }
     }
 
@@ -260,7 +281,7 @@ impl Object for XdgPopup {
             Destroy => {
                 let mut fallback_focus = None;
                 let popup = client.resolve(self.id, state).unwrap();
-                match self.parent {
+                match self.live_parent(state) {
                     PopupParent::XdgSurface(parent_surface_id) => {
                         let parent_surface = parent_surface_id.rref(state);
                         let not_topmost = parent_surface.has_popup_child(popup)
@@ -296,7 +317,7 @@ impl Object for XdgPopup {
                         fallback_focus = Some(SurfaceFocus::new(parent_surface.surface()));
                         parent_surface.remove_popup_child(popup);
                     }
-                    PopupParent::None => {}
+                    PopupParent::None | PopupParent::Gone => {}
                 }
                 dispatcher.dispatch_post_action(PostXdgPopup::DestroyPopup {
                     popup,
@@ -314,9 +335,15 @@ impl Object for XdgPopup {
                     );
                     return Ok(());
                 }
-                if let PopupParent::XdgSurface(parent_surface_id) = self.parent {
+                let parent = self.live_parent(state);
+                if parent == PopupParent::Gone {
+                    // Destroying the parent dismissed this popup: no grab.
+                    self.dismiss(dispatcher);
+                    return Ok(());
+                }
+                if let PopupParent::XdgSurface(parent_surface_id) = parent {
                     let invalid_parent = {
-                        let parent_surface = parent_surface_id.try_ref(state).unwrap();
+                        let parent_surface = parent_surface_id.rref(state);
                         parent_surface.is_popup_parent()
                             && !parent_surface.popup_has_explicit_grab(client, state)
                     };
@@ -338,14 +365,14 @@ impl Object for XdgPopup {
                     .try_ref(state)
                     .map(|seat| seat.seat())
                     .unwrap_or(crate::seats::SeatId::TOMBSTONE);
-                let parent_wl_surface = match self.parent {
+                let parent_wl_surface = match parent {
                     PopupParent::XdgSurface(parent_surface_id) => {
                         parent_surface_id.rref(state).wl_surface()
                     }
                     PopupParent::LayerSurface(parent_surface_id) => {
                         parent_surface_id.rref(state).surface()
                     }
-                    PopupParent::None => {
+                    PopupParent::None | PopupParent::Gone => {
                         self.send_error(
                             client,
                             dispatcher,
@@ -471,7 +498,7 @@ impl PostAction for PostXdgPopup {
                             parent_surface.remove_popup_child(popup);
                         }
                     }
-                    PopupParent::None => {}
+                    PopupParent::None | PopupParent::Gone => {}
                 }
 
                 if popup.exists(state) {

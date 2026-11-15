@@ -3979,6 +3979,249 @@ mod xdg_seat_tests {
         assert_eq!(popup_xdg_surface.popup_role(), None);
     }
 
+    /// One request on `object_id`, then the post actions it queued.
+    fn request_on<T: Object>(
+        state: &mut State,
+        client: &mut Client,
+        dispatcher: &mut crate::clients::ClientDispatcher<'_>,
+        object_id: ObjectId,
+        request: crate::clients::RawRequest<'static>,
+    ) {
+        let object = state.objects.grab_object::<T>(object_id);
+        let _ = object.on(client, state, request, dispatcher);
+        dispatcher.drain_post_actions(client, state);
+    }
+
+    /// An unmapped popup `xdg_surface` 21 with `xdg_popup` 40 under `parent`
+    /// (0 for none). Returns the popup's object id.
+    fn insert_unmapped_popup(
+        state: &mut State,
+        client: &mut Client,
+        dispatcher: &mut crate::clients::ClientDispatcher<'_>,
+        parent: XdgSurfaceId,
+    ) -> ObjectId {
+        let (_, popup_xdg_surface) = insert_xdg_surface(
+            state,
+            client,
+            dispatcher,
+            WlSurfaceId::from(11),
+            XdgSurfaceId::from(21),
+        );
+        let positioner = client
+            .insert_object(state, XdgPositioner::new(XdgPositionerId::from(50)))
+            .0
+            .object_id();
+        request_on::<XdgPositioner>(
+            state,
+            client,
+            dispatcher,
+            positioner,
+            positioner_set_size_request(XdgPositionerId::from(50), 40, 30),
+        );
+        request_on::<XdgPositioner>(
+            state,
+            client,
+            dispatcher,
+            positioner,
+            positioner_set_anchor_rect_request(XdgPositionerId::from(50), 0, 0, 10, 10),
+        );
+        request_on::<XdgSurface>(
+            state,
+            client,
+            dispatcher,
+            popup_xdg_surface,
+            get_popup_request(
+                XdgSurfaceId::from(21),
+                XdgPopupId::from(40),
+                parent,
+                XdgPositionerId::from(50),
+            ),
+        );
+        client.object_id(XdgPopupId::from(40))
+    }
+
+    /// `xdg_popup.grab` then `xdg_popup.destroy` on a popup whose parent was
+    /// destroyed: no grab starts and the popup goes away.
+    fn grab_then_destroy_orphaned_popup(
+        state: &mut State,
+        client: &mut Client,
+        dispatcher: &mut crate::clients::ClientDispatcher<'_>,
+        popup: ObjectId,
+    ) {
+        {
+            let popup = state.objects.get(popup).downcast_ref::<XdgPopup>().unwrap();
+            assert_eq!(popup.parent_surface(), None);
+            assert_eq!(popup.parent_layer_surface(), None);
+        }
+        request_on::<XdgPopup>(
+            state,
+            client,
+            dispatcher,
+            popup,
+            popup_grab_request(XdgPopupId::from(40), WlSeatId::from(2), 1),
+        );
+        assert!(state.seats.seat0.popup_grab_client().is_none());
+        assert!(!state
+            .objects
+            .get(popup)
+            .downcast_ref::<XdgPopup>()
+            .unwrap()
+            .has_explicit_grab());
+        request_on::<XdgPopup>(
+            state,
+            client,
+            dispatcher,
+            popup,
+            popup_destroy_request(XdgPopupId::from(40)),
+        );
+        assert!(!client.contains_object(XdgPopupId::from(40), state));
+    }
+
+    fn popup_done_count(dispatcher: &Dispatcher) -> usize {
+        crate::capture::test_sent_opcodes(dispatcher, 40)
+            .into_iter()
+            .filter(|opcode| *opcode == 1)
+            .count()
+    }
+
+    #[test]
+    fn destroying_the_parent_xdg_surface_dismisses_its_popup() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(7);
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            client.insert_object(&mut state, WlSeat::new(WlSeatId::from(2)));
+            let (_, parent_xdg_surface) = insert_xdg_surface(
+                &mut state,
+                &mut client,
+                &mut client_dispatcher,
+                WlSurfaceId::from(10),
+                XdgSurfaceId::from(20),
+            );
+            let toplevel = assign_toplevel_role(
+                &mut state,
+                &mut client,
+                &mut client_dispatcher,
+                parent_xdg_surface,
+                XdgSurfaceId::from(20),
+                XdgToplevelId::from(30),
+            );
+            let popup = insert_unmapped_popup(
+                &mut state,
+                &mut client,
+                &mut client_dispatcher,
+                XdgSurfaceId::from(20),
+            );
+
+            // The role object first, then its xdg_surface: legal, and the
+            // popup is still alive.
+            request_on::<XdgToplevel>(
+                &mut state,
+                &mut client,
+                &mut client_dispatcher,
+                toplevel,
+                raw_request_from_event(RawEvent::new(XdgToplevelId::from(30).into(), 0, 0)),
+            );
+            request_on::<XdgSurface>(
+                &mut state,
+                &mut client,
+                &mut client_dispatcher,
+                parent_xdg_surface,
+                raw_request_from_event(RawEvent::new(XdgSurfaceId::from(20).into(), 0, 0)),
+            );
+            assert!(!client.contains_object(XdgSurfaceId::from(20), &state));
+            assert!(client.contains_object(XdgPopupId::from(40), &state));
+
+            grab_then_destroy_orphaned_popup(
+                &mut state,
+                &mut client,
+                &mut client_dispatcher,
+                popup,
+            );
+        }
+        // Once when the parent died, once for the refused grab.
+        assert_eq!(popup_done_count(&dispatcher), 2);
+    }
+
+    #[test]
+    fn destroying_the_parent_layer_surface_dismisses_its_popup() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(7);
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            client.insert_object(&mut state, WlSeat::new(WlSeatId::from(2)));
+            let layer_wl_surface = insert_surface(&mut state, &mut client, WlSurfaceId::from(7));
+            let layer_root = root(&state, layer_wl_surface);
+            let (layer, _) = client.insert_object(
+                &mut state,
+                ZwlrLayerSurfaceV1::new(
+                    ZwlrLayerSurfaceV1Id::from(8),
+                    Resolved::new(
+                        client.client_id(),
+                        ZwlrLayerShellV1Id::from(6),
+                        ObjectId::from(6usize),
+                    ),
+                    4,
+                    layer_root,
+                    None,
+                    LayerShellLayer::Overlay,
+                    "panel".to_string(),
+                ),
+            );
+            state.register_layer_surface_object(layer);
+            layer_root.ref_mut(&mut state).set_layer_surface_impl(layer);
+            let popup = insert_unmapped_popup(
+                &mut state,
+                &mut client,
+                &mut client_dispatcher,
+                XdgSurfaceId::from(0),
+            );
+
+            // zwlr_layer_surface_v1.get_popup, then .destroy
+            let mut get_popup = RawEvent::new(ZwlrLayerSurfaceV1Id::from(8).into(), 5, 1);
+            get_popup.id(XdgPopupId::from(40));
+            request_on::<ZwlrLayerSurfaceV1>(
+                &mut state,
+                &mut client,
+                &mut client_dispatcher,
+                layer.object_id(),
+                raw_request_from_event(get_popup),
+            );
+            assert_eq!(
+                state
+                    .objects
+                    .get(popup)
+                    .downcast_ref::<XdgPopup>()
+                    .unwrap()
+                    .parent_layer_surface(),
+                Some(layer)
+            );
+            request_on::<ZwlrLayerSurfaceV1>(
+                &mut state,
+                &mut client,
+                &mut client_dispatcher,
+                layer.object_id(),
+                raw_request_from_event(RawEvent::new(ZwlrLayerSurfaceV1Id::from(8).into(), 7, 0)),
+            );
+            assert!(!client.contains_object(ZwlrLayerSurfaceV1Id::from(8), &state));
+            let popup_wl_surface = client.object_id(WlSurfaceId::from(11));
+            assert_eq!(
+                root(&state, popup_wl_surface)
+                    .rref(&state)
+                    .popup_parent_layer_surface(),
+                None
+            );
+
+            grab_then_destroy_orphaned_popup(
+                &mut state,
+                &mut client,
+                &mut client_dispatcher,
+                popup,
+            );
+        }
+        assert_eq!(popup_done_count(&dispatcher), 2);
+    }
+
     #[test]
     fn popup_parent_click_dismisses_grab() {
         let mut state = state_for_tests();

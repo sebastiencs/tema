@@ -769,7 +769,22 @@ impl ZwlrLayerSurfaceV1 {
         dispatcher: &mut ClientDispatcher,
     ) {
         let this = client.resolve(self.id, state).unwrap();
+        let popups = self.popup_children.clone();
         self.dismiss_popup_children(client, state, dispatcher);
+        // The dismissed popups outlive this object: drop their link to it.
+        for popup in popups {
+            let Some(popup) = popup.try_ref_mut(state) else {
+                continue;
+            };
+            popup.parent_destroyed();
+            let popup_surface = popup
+                .xdg_surface()
+                .try_ref(state)
+                .map(|xdg_surface| xdg_surface.wl_surface());
+            if let Some(popup_surface) = popup_surface.and_then(|id| id.try_ref_mut(state)) {
+                popup_surface.set_popup_parent_layer_surface(None);
+            }
+        }
         if let Some(mut surface) = self.surface.try_grab(state) {
             surface.force_unmap_for_role_dismissal(client, state, dispatcher);
             surface.clear_layer_surface_role(this);

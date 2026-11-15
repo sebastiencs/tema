@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Object, Parser, PostAction, RequestResult},
     protocol_generated::{
         xdg_surface, xdg_wm_base, WaylandId, WlSurfaceId, XdgPopupId, XdgSurfaceId, XdgToplevelId,
         XdgWmBaseId,
@@ -353,6 +353,17 @@ impl XdgSurface {
         dispatcher: &mut ClientDispatcher,
     ) {
         let this = client.resolve(self.id, state).unwrap();
+        // Popups of this surface lose their parent now and are dismissed once
+        // this object is gone.
+        let popups: Vec<_> = self
+            .popup_children
+            .iter()
+            .copied()
+            .filter(|popup| popup.exists(state))
+            .collect();
+        for popup in &popups {
+            popup.ref_mut(state).parent_destroyed();
+        }
         if let Some(mut wl_surface) = self.wl_surface.try_ref_mut(state) {
             wl_surface.clear_xdg_surface_role(this);
         }
@@ -360,6 +371,9 @@ impl XdgSurface {
             wm_base.unregister_surface(this);
         }
         client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+        if !popups.is_empty() {
+            dispatcher.dispatch_post_action(DismissOrphanedPopups { popups });
+        }
     }
 
     fn set_role_kind(
@@ -958,6 +972,23 @@ impl XdgSurface {
                 surface.bump_role_epoch();
             }
         }
+    }
+}
+
+/// Dismisses the popups of an `xdg_surface` that was destroyed under them.
+/// Runs after the request, when the parent is no longer grabbed.
+struct DismissOrphanedPopups {
+    popups: Vec<Resolved<XdgPopupId>>,
+}
+
+impl PostAction for DismissOrphanedPopups {
+    fn execute(
+        self: Box<Self>,
+        client: &mut Client,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+    ) {
+        client.dismiss_popup_ids(state, dispatcher, self.popups, None);
     }
 }
 
