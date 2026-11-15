@@ -321,6 +321,31 @@ pub(crate) fn note_seat_activity(
     crate::wayland_objects::ext_idle_notification_v1::on_activity(state, dispatcher, seat, now);
 }
 
+/// A virtual pointer of `seat` appeared or went away. When that changes
+/// whether the seat has a pointer, repaint around its pointer so its cursor
+/// (drawn from Phase 12 on) appears or disappears at once.
+pub(crate) fn note_virtual_pointer(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: SeatId,
+    added: bool,
+) {
+    if !state.seats.contains(seat) {
+        return;
+    }
+    let seat_state = &mut state.seats[seat];
+    let had_pointer = seat_state.virtual_pointers > 0;
+    seat_state.virtual_pointers = if added {
+        seat_state.virtual_pointers.saturating_add(1)
+    } else {
+        seat_state.virtual_pointers.saturating_sub(1)
+    };
+    if (seat_state.virtual_pointers > 0) != had_pointer {
+        let position = seat_state.pointer_position();
+        crate::drm::request_outputs_for_points(state, [position], dispatcher);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -11,7 +11,7 @@ use crate::{
     object::Object,
     protocol_generated::{
         ExtIdleNotificationV1Id, HyprlandCtmControlManagerV1Id, WaylandId, WlDataOfferId,
-        WlDataSourceId, WlSeatId, WlSurfaceId, ZwlrGammaControlV1Id, ZwlrLayerSurfaceV1Id,
+        WlDataSourceId, WlSurfaceId, ZwlrGammaControlV1Id, ZwlrLayerSurfaceV1Id,
         ZwpIdleInhibitorV1Id,
     },
     region::{DamageRegion, RectI},
@@ -918,7 +918,7 @@ const ACTIVATION_TOKEN_TTL_MSEC: u64 = 30_000;
 #[derive(Clone, Debug)]
 pub struct ActivationTokenData {
     pub client_id: ClientId,
-    pub seat: Option<Resolved<WlSeatId>>,
+    pub seat: Option<SeatId>,
     pub serial: Option<u32>,
     pub surface: Option<Resolved<WlSurfaceId>>,
     pub app_id: Option<String>,
@@ -971,7 +971,7 @@ impl ActivationTokenStore {
     pub fn issue_tracked(
         &mut self,
         client_id: ClientId,
-        seat: Option<Resolved<WlSeatId>>,
+        seat: Option<SeatId>,
         serial: Option<u32>,
         surface: Option<Resolved<WlSurfaceId>>,
         app_id: Option<String>,

@@ -9,6 +9,7 @@ use crate::{
         ext_image_copy_capture_frame_v1, wl_display, ExtImageCopyCaptureFrameV1Id,
         ExtImageCopyCaptureSessionV1Id, WaylandId, WlBufferId,
     },
+    seats::SeatId,
     state::{GrabbedObject, State},
     wayland_objects::wl_display::WlDisplay,
 };
@@ -93,11 +94,18 @@ impl ExtImageCopyCaptureFrameV1 {
             return;
         };
         let target = session.target();
-        let cursor_capture = session.pointer().is_some();
+        let pointer = session.pointer();
         let paint = session.paint_cursors();
         let cursor_session = session.cursor_session();
         let advertised = session.advertised_size();
-        let size = capture::image_copy_buffer_size(state, target, cursor_capture);
+        // A pointer cursor session follows its pointer's seat.
+        let cursor_seat = pointer.map(|pointer| {
+            pointer
+                .try_ref(state)
+                .map(|pointer| pointer.seat())
+                .unwrap_or(SeatId::TOMBSTONE)
+        });
+        let size = capture::image_copy_buffer_size(state, target, cursor_seat);
         if advertised != size {
             if let Some(session) = self.session.try_ref_mut(state) {
                 session.send_constraints(size, dispatcher);
@@ -137,8 +145,17 @@ impl ExtImageCopyCaptureFrameV1 {
             );
             return;
         }
-        if cursor_capture {
-            self.capture_cursor(state, dispatcher, target, cursor_session, buffer, width, height);
+        if let Some(seat) = cursor_seat {
+            self.capture_cursor(
+                state,
+                dispatcher,
+                target,
+                seat,
+                cursor_session,
+                buffer,
+                width,
+                height,
+            );
             return;
         }
         let cursor = if paint { CaptureCursor::Painted } else { CaptureCursor::Hidden };
@@ -179,6 +196,7 @@ impl ExtImageCopyCaptureFrameV1 {
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         target: capture::CaptureTarget,
+        seat: SeatId,
         cursor_session: Option<
             Resolved<crate::protocol_generated::ExtImageCopyCaptureCursorSessionV1Id>,
         >,
@@ -186,7 +204,7 @@ impl ExtImageCopyCaptureFrameV1 {
         width: i32,
         height: i32,
     ) {
-        let Some(placement) = capture::cursor_placement(state, target) else {
+        let Some(placement) = capture::cursor_placement(state, seat, target) else {
             if let Some(cursor) = cursor_session.and_then(|cursor| cursor.try_ref_mut(state)) {
                 cursor.note_left(dispatcher);
             }

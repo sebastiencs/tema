@@ -101,7 +101,8 @@ impl Object for XdgActivationTokenV1 {
                 let token = if tracked {
                     state.activation_tokens.issue_tracked(
                         client.client_id(),
-                        self.seat,
+                        self.seat
+                            .and_then(|seat| crate::seats::seat_of_wl_seat(state, seat)),
                         self.serial,
                         self.surface,
                         self.app_id.clone(),

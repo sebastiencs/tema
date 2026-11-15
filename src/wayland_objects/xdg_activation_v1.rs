@@ -71,11 +71,16 @@ impl Object for XdgActivationV1 {
             }
             Activate { token, surface } => {
                 let surface = client.resolve_or_disconnect(surface, state, dispatcher)?;
-                let Some(_) = state.activation_tokens.consume(&token) else {
+                let Some(token_data) = state.activation_tokens.consume(&token) else {
                     log::debug!(
                         "ignoring activation request with unknown or expired token from client {:?}",
                         client.client_id()
                     );
+                    return Ok(());
+                };
+                // A tracked token always names a seat. Its seat may be gone: ignore it.
+                let Some(seat) = token_data.seat.filter(|seat| state.seats.contains(*seat)) else {
+                    log::debug!("ignoring activation: the token's seat is gone");
                     return Ok(());
                 };
                 let Some(focus) = resolve_activation_target(state, surface) else {
@@ -101,12 +106,7 @@ impl Object for XdgActivationV1 {
                 if !raised && !state.raise_root_surface(focus.surface) {
                     return Ok(());
                 }
-                set_keyboard_focus_from_surface(
-                    state,
-                    dispatcher,
-                    crate::seats::SeatId::SEAT0,
-                    Some(focus),
-                );
+                set_keyboard_focus_from_surface(state, dispatcher, seat, Some(focus));
                 if let Some(bounds) = state
                     .root_surface_for_surface(focus.surface)
                     .and_then(|root_surface| state.root_surface_surface_bounds_global(root_surface))
@@ -807,6 +807,54 @@ mod tests {
             state.seats.seat0.keyboard_focus(),
             Some(focus_for_surface(client.client_id(), requester_surface_id, requester_object_id,))
         );
+    }
+
+    #[test]
+    fn activation_focuses_the_tokens_seat() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
+        let target_surface_id = WlSurfaceId::from(11u32);
+        let target_object_id =
+            insert_mapped_surface(&mut state, &mut client, target_surface_id, 101);
+        let manager_id = XdgActivationV1Id::from(20u32);
+        insert_manager(&mut state, &mut client, manager_id);
+        let seat1 = state.seats.insert_test_seat("seat1");
+        let token = state.activation_tokens.issue_tracked(
+            client.client_id(),
+            Some(seat1),
+            Some(1),
+            None,
+            None,
+        );
+
+        activate(&mut state, &mut client, &mut dispatcher, manager_id, &token, target_surface_id);
+
+        assert_eq!(
+            state.seats[seat1].keyboard_focus(),
+            Some(focus_for_surface(client.client_id(), target_surface_id, target_object_id))
+        );
+        assert_eq!(state.seats.seat0.keyboard_focus(), None);
+    }
+
+    #[test]
+    fn activation_with_a_dead_seat_is_ignored() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
+        let target_surface_id = WlSurfaceId::from(11u32);
+        insert_mapped_surface(&mut state, &mut client, target_surface_id, 101);
+        let manager_id = XdgActivationV1Id::from(20u32);
+        insert_manager(&mut state, &mut client, manager_id);
+        let token = state.activation_tokens.issue_tracked(
+            client.client_id(),
+            Some(crate::seats::SeatId::TOMBSTONE),
+            Some(1),
+            None,
+            None,
+        );
+
+        activate(&mut state, &mut client, &mut dispatcher, manager_id, &token, target_surface_id);
+
+        assert_eq!(state.seats.seat0.keyboard_focus(), None);
     }
 
     #[test]

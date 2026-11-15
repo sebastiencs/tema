@@ -472,6 +472,11 @@ pub struct SeatState {
     /// dispatched on pointer motion. Motion skips the refresh when this is unchanged.
     cursor_outputs_hint: Option<(Resolved<WlSurfaceId>, Vec<OutputId>)>,
     dnd_icon_outputs_hint: Option<(Resolved<WlSurfaceId>, Vec<OutputId>)>,
+    /// Live zwlr_virtual_pointer_v1 objects driving this seat.
+    pub(crate) virtual_pointers: u32,
+    /// Keyboard focus of this seat when a session lock started (seat0 keeps
+    /// `SessionLock`'s `PreLockFocus`).
+    pub(crate) pre_lock_keyboard_focus: Option<SurfaceFocus>,
 }
 
 impl SeatState {
@@ -530,6 +535,8 @@ impl SeatState {
             last_real_input: None,
             cursor_outputs_hint: None,
             dnd_icon_outputs_hint: None,
+            virtual_pointers: 0,
+            pre_lock_keyboard_focus: None,
         }
     }
 }

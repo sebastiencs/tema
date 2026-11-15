@@ -19,6 +19,7 @@ use crate::{
     },
     region::RectI,
     runner::Dispatcher,
+    seats::SeatId,
     state::{OutputId, State},
     wayland_objects::{
         ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
@@ -849,10 +850,10 @@ pub(crate) fn source_pixel_size(state: &State, target: CaptureTarget) -> Option<
 pub(crate) fn image_copy_buffer_size(
     state: &mut State,
     target: CaptureTarget,
-    cursor: bool,
+    cursor: Option<crate::seats::SeatId>,
 ) -> Option<(i32, i32)> {
-    if cursor {
-        let placement = cursor_placement(state, target)?;
+    if let Some(seat) = cursor {
+        let placement = cursor_placement(state, seat, target)?;
         return Some((placement.image.width, placement.image.height));
     }
     source_pixel_size(state, target)
@@ -898,6 +899,7 @@ pub(crate) struct CursorPlacement {
 
 pub(crate) fn cursor_placement(
     state: &mut State,
+    seat: crate::seats::SeatId,
     target: CaptureTarget,
 ) -> Option<CursorPlacement> {
     if state.session_lock.input_gated() {
@@ -910,8 +912,8 @@ pub(crate) fn cursor_placement(
             toplevel_capture_scale(state, bounds)
         }
     };
-    let image = cursor_snapshot(state, scale)?;
-    let position = cursor_hotspot_position(state, target, &image)?;
+    let image = cursor_snapshot_for_seat(state, seat, scale)?;
+    let position = cursor_hotspot_position(state, seat, target, &image)?;
     let cursor_rect =
         RectI::new(image.origin_x, image.origin_y, image.logical_width, image.logical_height)?;
     let inside = source_bounds(state, target).is_some_and(|bounds| cursor_rect.intersects(bounds));
@@ -935,7 +937,7 @@ pub(crate) fn paint_toplevel_cursor(
     let Some((pixel_width, pixel_height)) = bounds.capture_pixel_size(scale) else {
         return;
     };
-    let Some(image) = cursor_snapshot(state, scale) else {
+    let Some(image) = cursor_snapshot_for_seat(state, SeatId::SEAT0, scale) else {
         return;
     };
     let cursor = CaptureCursorImage {
@@ -960,27 +962,28 @@ pub(crate) fn paint_toplevel_cursor(
     );
 }
 
-fn cursor_snapshot(
+fn cursor_snapshot_for_seat(
     state: &mut State,
+    seat: crate::seats::SeatId,
     scale: crate::state::FractionalScale,
 ) -> Option<CursorSnapshot> {
-    let (pointer_x, pointer_y) = state.seats.seat0.pointer_position();
+    if !state.seats.contains(seat) {
+        return None;
+    }
+    let (pointer_x, pointer_y) = state.seats[seat].pointer_position();
     let pointer_x = pointer_x.round() as i32;
     let pointer_y = pointer_y.round() as i32;
     let named = matches!(
-        state.seats.seat0.visible_cursor_source(),
+        state.seats[seat].visible_cursor_source(),
         Some(crate::cursor::CursorSourceRef::Named { .. })
     );
     if named {
         let pixels = if scale.is_one() {
-            state.seats.seat0.theme_cursor_size()
+            state.seats[seat].theme_cursor_size()
         } else {
-            crate::drm::cursor_theme_pixels(state.seats.seat0.theme_cursor_size(), scale)
+            crate::drm::cursor_theme_pixels(state.seats[seat].theme_cursor_size(), scale)
         };
-        let (image, _) = state
-            .seats
-            .seat0
-            .named_cursor_frame_at(pixels, monotonic_millis())?;
+        let (image, _) = state.seats[seat].named_cursor_frame_at(pixels, monotonic_millis())?;
         if image.width <= 0 || image.height <= 0 {
             return None;
         }
@@ -999,7 +1002,7 @@ fn cursor_snapshot(
             origin_y: pointer_y.saturating_sub(logical_hotspot_y),
         });
     }
-    match state.seats.seat0.visible_cursor_source()? {
+    match state.seats[seat].visible_cursor_source()? {
         crate::cursor::CursorSourceRef::Named { .. } => None,
         crate::cursor::CursorSourceRef::Surface { cursor } => {
             let surface = cursor.surface.try_ref(state)?;
@@ -1030,6 +1033,7 @@ fn cursor_snapshot(
 
 fn cursor_hotspot_position(
     state: &State,
+    seat: crate::seats::SeatId,
     target: CaptureTarget,
     image: &CursorSnapshot,
 ) -> Option<(i32, i32)> {
@@ -1039,7 +1043,7 @@ fn cursor_hotspot_position(
         CaptureTarget::Toplevel(key) => {
             let bounds = toplevel_rendered_bounds(state, key)?;
             let scale = toplevel_capture_scale(state, bounds);
-            let (pointer_x, pointer_y) = state.seats.seat0.pointer_position();
+            let (pointer_x, pointer_y) = state.seats[seat].pointer_position();
             Some((
                 scale.scale_edge(pointer_x.round() as i32 - bounds.x),
                 scale.scale_edge(pointer_y.round() as i32 - bounds.y),

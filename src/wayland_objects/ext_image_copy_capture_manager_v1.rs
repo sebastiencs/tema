@@ -123,7 +123,7 @@ impl Object for ExtImageCopyCaptureManagerV1 {
                     ExtImageCopyCaptureSessionV1::new(session, target, options & paint != 0, None),
                 );
                 state.capture.track_session(resolved, target, None);
-                let size = capture::image_copy_buffer_size(state, target, false);
+                let size = capture::image_copy_buffer_size(state, target, None);
                 if let Some(session) = resolved.try_ref_mut(state) {
                     session.send_constraints(size, dispatcher);
                 }

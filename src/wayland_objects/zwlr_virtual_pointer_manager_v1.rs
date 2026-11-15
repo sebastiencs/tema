@@ -13,6 +13,7 @@ use crate::{
         wl_display, zwlr_virtual_pointer_manager_v1, Constants, NewId, WaylandId, WlOutputId,
         WlSeatId, ZwlrVirtualPointerManagerV1Id, ZwlrVirtualPointerV1Id,
     },
+    seats::SeatId,
     state::{GrabbedObject, State},
     wayland_objects::{wl_display::WlDisplay, zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1},
 };
@@ -81,9 +82,15 @@ impl ZwlrVirtualPointerManagerV1 {
         id: ZwlrVirtualPointerV1Id,
         dispatcher: &mut ClientDispatcher,
     ) -> RequestResult {
-        if let Some(seat) = seat.to_opt() {
-            client.resolve_or_disconnect(seat, state, dispatcher)?;
-        }
+        let seat_id = match seat.to_opt() {
+            Some(seat) => {
+                let seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
+                seat.try_ref(state)
+                    .map(|seat| seat.seat())
+                    .unwrap_or(SeatId::TOMBSTONE)
+            }
+            None => SeatId::SEAT0,
+        };
         let output_id = match output {
             Some(output) => client
                 .resolve_or_disconnect(output, state, dispatcher)?
@@ -91,8 +98,13 @@ impl ZwlrVirtualPointerManagerV1 {
                 .output_id(),
             None => None,
         };
-        let _ =
-            client.insert_object(state, ZwlrVirtualPointerV1::new(id, output_id, !self.allowed));
+        let _ = client.insert_object(
+            state,
+            ZwlrVirtualPointerV1::new(id, output_id, !self.allowed).on_seat(seat_id),
+        );
+        if self.allowed {
+            crate::seats::note_virtual_pointer(state, dispatcher, seat_id, true);
+        }
         Ok(())
     }
 }
