@@ -823,10 +823,9 @@ pub(crate) fn toplevel_dmabuf_render_output(
     outputs_for_toplevel(state, key)
         .into_iter()
         .find(|output_id| {
-            state
-                .outputs
-                .try_get(*output_id)
-                .is_some_and(|output| output.powered && output.backend.drm_id == device)
+            state.outputs.try_get(*output_id).is_some_and(|output| {
+                output.enabled && output.powered && output.backend.drm_id == device
+            })
         })
         .or_else(|| {
             state
@@ -4417,6 +4416,29 @@ mod tests {
                 import_rejected: true,
             })
             .unwrap(),
+        );
+        screencopy_copy_request(&mut client, &mut state, &mut dispatcher, 0, 40);
+        assert!(test_sent(&dispatcher, 9, 3));
+        assert!(!test_closed(&dispatcher, &client));
+        assert!(output_dmabuf_jobs(&state.capture, &state.objects, output_id).is_empty());
+    }
+
+    #[test]
+    fn screencopy_fails_a_correctly_sized_dmabuf_once_dmabuf_is_withdrawn() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        screencopy_device(&mut state, xrgb_constraints(&[0]));
+        screencopy_full_output_frame(&mut client, &mut state, &mut dispatcher, 0);
+        // The output stops offering dma-buf between `linux_dmabuf` and `copy`.
+        state.capture_dmabuf_override = None;
+        insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
         );
         screencopy_copy_request(&mut client, &mut state, &mut dispatcher, 0, 40);
         assert!(test_sent(&dispatcher, 9, 3));

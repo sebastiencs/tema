@@ -21,6 +21,8 @@ pub struct ZwlrScreencopyFrameV1 {
     region: Option<(i32, i32, i32, i32)>,
     used: bool,
     finished: bool,
+    /// Whether `advertise` sent a `linux_dmabuf` event for this frame.
+    advertised_dmabuf: bool,
     buffer: Option<Resolved<WlBufferId>>,
 }
 
@@ -40,6 +42,7 @@ impl ZwlrScreencopyFrameV1 {
             region,
             used: false,
             finished: false,
+            advertised_dmabuf: false,
             buffer: None,
         }
     }
@@ -89,6 +92,7 @@ impl ZwlrScreencopyFrameV1 {
         let dmabuf_format =
             dmabuf_format.filter(|_| self.version >= zwlr_screencopy_frame_v1::LINUX_DMABUF_SINCE);
         if let Some(format) = dmabuf_format {
+            self.advertised_dmabuf = true;
             self.send_event(
                 zwlr_screencopy_frame_v1::Event::LinuxDmabuf { format, width, height },
                 dispatcher,
@@ -208,13 +212,33 @@ impl ZwlrScreencopyFrameV1 {
             self.fail(dispatcher);
             return;
         }
-        let buffer_matches = if content.dmabuf().is_some() {
-            crate::capture_dmabuf::screencopy_dmabuf_format(state, self.output_id).is_some()
-                && crate::capture_dmabuf::dmabuf_constraints(
+        let dmabuf_constraints = content
+            .dmabuf()
+            .is_some()
+            .then(|| {
+                crate::capture_dmabuf::dmabuf_constraints(
                     state,
                     capture::CaptureTarget::Output(self.output_id),
                 )
-                .is_some_and(|constraints| {
+            })
+            .flatten();
+        let content_size_matches = content
+            .dmabuf()
+            .is_some_and(|dmabuf| dmabuf.width == rect.width && dmabuf.height == rect.height);
+        if self.advertised_dmabuf
+            && content.dmabuf().is_some()
+            && content_size_matches
+            && (crate::capture_dmabuf::screencopy_dmabuf_format(state, self.output_id).is_none()
+                || dmabuf_constraints.is_none())
+        {
+            // The output stopped offering dma-buf after the frame was advertised; not the client's fault.
+            self.used = true;
+            self.fail(dispatcher);
+            return;
+        }
+        let buffer_matches = if content.dmabuf().is_some() {
+            crate::capture_dmabuf::screencopy_dmabuf_format(state, self.output_id).is_some()
+                && dmabuf_constraints.is_some_and(|constraints| {
                     crate::capture_dmabuf::validate_capture_dmabuf(
                         &content,
                         rect.width,
