@@ -150,10 +150,10 @@ pub(crate) fn warp_pointer_for_client(
     } else {
         state.seat.pointer_pos = destination;
         crate::seat::clamp_pointer_to_outputs(state);
-        crate::input::refresh_pointer_focus(
+        crate::input::refresh_pointer_focus_at(
             state,
             dispatcher,
-            crate::seat::monotonic_time_msec(),
+            crate::seat::InputTime::now(),
             false,
         );
     }

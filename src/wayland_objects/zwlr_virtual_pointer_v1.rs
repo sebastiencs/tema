@@ -79,7 +79,7 @@ impl PendingScroll {
     fn take_frame(&mut self, time: u32) -> Option<PointerScrollFrame> {
         let pending = std::mem::take(self);
         let frame = PointerScrollFrame {
-            time,
+            time: seat::InputTime::from_msec(time),
             source: pending.source.unwrap_or(PointerScrollSource::Wheel),
             vertical: pending.vertical.and_then(axis_change),
             horizontal: pending.horizontal.and_then(axis_change),

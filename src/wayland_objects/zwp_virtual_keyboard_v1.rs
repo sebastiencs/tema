@@ -12,7 +12,7 @@ use crate::{
     protocol_generated::{
         wl_display, wl_keyboard, zwp_virtual_keyboard_v1, WaylandId, ZwpVirtualKeyboardV1Id,
     },
-    seat::{self, monotonic_time_msec},
+    seat,
     state::{GrabbedObject, State},
     wayland_objects::wl_display::WlDisplay,
     xkb::{KeymapBlob, Xkb},
@@ -61,7 +61,7 @@ impl ZwpVirtualKeyboardV1 {
         let Some(focus) = state.seat.keyboard_focus() else {
             return;
         };
-        let time = monotonic_time_msec();
+        let time = seat::InputTime::now();
         for key in keys {
             let serial = state.seat.next_serial();
             seat::dispatch_client_event(
@@ -170,7 +170,12 @@ impl Object for ZwpVirtualKeyboardV1 {
                 seat::dispatch_client_event(
                     dispatcher,
                     focus.client_id(),
-                    seat::SeatClientEvent::KeyboardKey { serial, time, key, state: key_state },
+                    seat::SeatClientEvent::KeyboardKey {
+                        serial,
+                        time: seat::InputTime::from_msec(time),
+                        key,
+                        state: key_state,
+                    },
                 );
             }
             Modifiers { mods_depressed, mods_latched, mods_locked, group } => {

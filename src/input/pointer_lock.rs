@@ -316,7 +316,7 @@ fn warp_pointer(
     dispatch_client_event(
         dispatcher,
         focus.target.client_id(),
-        SeatClientEvent::PointerWarp { time: monotonic_time_msec(), x, y },
+        SeatClientEvent::PointerWarp { time: crate::seat::InputTime::now(), x, y },
     );
     dispatch_client_event(dispatcher, focus.target.client_id(), SeatClientEvent::PointerFrame);
 }
@@ -344,14 +344,6 @@ fn lock_surface_is_fullscreen(state: &State, surface: Resolved<WlSurfaceId>) -> 
             .is_some_and(|managed| managed.fullscreen)
 }
 
-fn monotonic_time_msec() -> u32 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe {
-        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
-    }
-    (ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000) as u32
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -365,7 +357,7 @@ mod tests {
         runner::Dispatcher,
         seat::{
             handle_pointer_button, handle_pointer_motion, handle_pointer_motion_absolute,
-            handle_pointer_scroll, quiesce_for_session_pause, PointerAxisChange,
+            handle_pointer_scroll, quiesce_for_session_pause, InputTime, PointerAxisChange,
             PointerScrollFrame, PointerScrollSource, SeatClientEvent,
         },
         state::{ManagedWindowMode, ManagedWindowState, ObjectId, State, WorkspaceId},
@@ -627,7 +619,7 @@ mod tests {
             &mut setup.state,
             &mut setup.dispatcher,
             PointerScrollFrame {
-                time: 22,
+                time: InputTime::from_msec(22),
                 source: PointerScrollSource::Wheel,
                 vertical: Some(PointerAxisChange::Scroll {
                     value: 1.0,

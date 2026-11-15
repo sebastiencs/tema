@@ -6,7 +6,7 @@ use {
         protocol_generated::{WlSeatId, WlSurfaceId},
         runner::Dispatcher,
         scene::{compose_output, CompositionTier},
-        seat::{dispatch_client_event, SeatClientEvent},
+        seat::{dispatch_client_event, InputTime, SeatClientEvent},
         state::{DragPhase, DragTargetState, State},
         wayland_objects::zwlr_layer_surface_v1::{
             layer_surface_keyboard_focus_with_snapshot, LayerKeyboardFocus,
@@ -205,13 +205,13 @@ pub(crate) fn refresh_keyboard_focus_with_snapshot(
 }
 
 pub(crate) fn refresh_scene_focus(state: &mut State, dispatcher: &mut Dispatcher) {
-    refresh_pointer_focus(state, dispatcher, monotonic_time_msec(), false);
+    refresh_pointer_focus_at(state, dispatcher, InputTime::now(), false);
     refresh_keyboard_focus(state, dispatcher);
 }
 
 /// Pointer refresh after a fullscreen layout change. Keyboard focus is not touched.
 pub(crate) fn refresh_pointer_focus_only(state: &mut State, dispatcher: &mut Dispatcher) {
-    crate::seat::refresh_pointer_focus(state, dispatcher, monotonic_time_msec(), false);
+    crate::seat::refresh_pointer_focus_at(state, dispatcher, InputTime::now(), false);
 }
 
 /// A window that just became fullscreen takes keyboard focus.
@@ -284,7 +284,7 @@ pub(crate) fn restore_keyboard_focus_after_unlock(
     dispatcher: &mut Dispatcher,
     saved: Option<SurfaceFocus>,
 ) {
-    refresh_pointer_focus(state, dispatcher, monotonic_time_msec(), false);
+    refresh_pointer_focus_at(state, dispatcher, InputTime::now(), false);
     if let Some(focus) = saved.filter(|focus| keyboard_focus_is_restorable(state, *focus)) {
         set_keyboard_focus(state, dispatcher, Some(focus));
         return;
@@ -448,7 +448,7 @@ pub(crate) fn refocus_after_surface_destroy(
     closed_window: Option<ClosedWindowFocus>,
     released_keyboard: Option<SurfaceFocus>,
 ) {
-    refresh_pointer_focus(state, dispatcher, monotonic_time_msec(), false);
+    refresh_pointer_focus_at(state, dispatcher, InputTime::now(), false);
     if let Some(close) = closed_window {
         focus_after_focused_window_close(state, dispatcher, close);
     } else {
@@ -551,7 +551,7 @@ pub(crate) fn refocus_after_focused_window_unmap(
     dispatcher: &mut Dispatcher,
     close: ClosedWindowFocus,
 ) {
-    refresh_pointer_focus(state, dispatcher, monotonic_time_msec(), false);
+    refresh_pointer_focus_at(state, dispatcher, InputTime::now(), false);
     focus_after_focused_window_close(state, dispatcher, close);
 }
 
@@ -708,6 +708,16 @@ pub(crate) fn refresh_pointer_focus(
     time: u32,
     send_motion: bool,
 ) {
+    refresh_pointer_focus_at(state, dispatcher, InputTime::from_msec(time), send_motion);
+}
+
+pub(crate) fn refresh_pointer_focus_at(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    input_time: InputTime,
+    send_motion: bool,
+) {
+    let time = input_time.msec();
     let old_focus = state.seat.pointer_focus;
     let scene_pick = scene_pick_for_pointer(state);
     let mut new_focus = scene_pick.surface_focus;
@@ -780,7 +790,7 @@ pub(crate) fn refresh_pointer_focus(
                 dispatch_client_event(
                     dispatcher,
                     new_focus.target.client_id(),
-                    SeatClientEvent::PointerMotion { time, x, y },
+                    SeatClientEvent::PointerMotion { time: input_time, x, y },
                 );
             }
             dispatch_client_event(
@@ -802,7 +812,7 @@ pub(crate) fn refresh_pointer_focus(
             dispatch_client_event(
                 dispatcher,
                 new_focus.target.client_id(),
-                SeatClientEvent::PointerMotion { time, x, y },
+                SeatClientEvent::PointerMotion { time: input_time, x, y },
             );
             dispatch_client_event(
                 dispatcher,
@@ -819,7 +829,7 @@ pub(crate) fn refresh_pointer_focus(
             dispatch_client_event(
                 dispatcher,
                 new_focus.target.client_id(),
-                SeatClientEvent::PointerWarp { time, x: new_local.0, y: new_local.1 },
+                SeatClientEvent::PointerWarp { time: input_time, x: new_local.0, y: new_local.1 },
             );
             dispatch_client_event(
                 dispatcher,
@@ -1086,17 +1096,6 @@ fn first_mapped_lock_focus(state: &State) -> Option<SurfaceFocus> {
 
 fn root_surface_for_focus(state: &State, focus: SurfaceFocus) -> Option<Resolved<WlSurfaceId>> {
     focus.exists(state).then_some(focus.surface)
-}
-
-fn monotonic_time_msec() -> u32 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
-        return 0;
-    }
-    let millis = (ts.tv_sec as u64)
-        .saturating_mul(1000)
-        .saturating_add((ts.tv_nsec as u64) / 1_000_000);
-    millis.min(u64::from(u32::MAX)) as u32
 }
 
 #[cfg(test)]

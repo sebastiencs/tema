@@ -54,6 +54,58 @@ const POINTER_RESIZE_S_CURSOR_ICON_NAMES: &[&str] = &["s-resize", "size_ver"];
 const POINTER_RESIZE_W_CURSOR_ICON_NAMES: &[&str] = &["w-resize", "size_hor"];
 const POINTER_RESIZE_E_CURSOR_ICON_NAMES: &[&str] = &["e-resize", "size_hor"];
 
+/// Time of one input event, in microseconds on CLOCK_MONOTONIC (libinput's
+/// clock and resolution). `wl_pointer` and `wl_keyboard` events carry
+/// `msec()`; `zwp_input_timestamps_v1.timestamp` carries the full value.
+/// A source that only has milliseconds (virtual devices, compositor-made
+/// events) uses `from_msec`, so its full value is `msec * 1_000_000` ns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputTime {
+    usec: u64,
+}
+
+impl InputTime {
+    pub const fn from_usec(usec: u64) -> Self {
+        Self { usec }
+    }
+
+    pub const fn from_msec(msec: u32) -> Self {
+        Self { usec: msec as u64 * 1000 }
+    }
+
+    /// `usec` when it truncates to `msec`, else `from_msec(msec)`, so the
+    /// 32-bit wire time stays exactly what the caller computed.
+    pub fn from_msec_and_usec(msec: u32, usec: u64) -> Self {
+        let precise = Self::from_usec(usec);
+        if precise.msec() == msec {
+            precise
+        } else {
+            Self::from_msec(msec)
+        }
+    }
+
+    /// Now, on libinput's clock (CLOCK_MONOTONIC) at microsecond resolution.
+    pub fn now() -> Self {
+        Self::from_usec(monotonic_time_usec())
+    }
+
+    pub const fn usec(self) -> u64 {
+        self.usec
+    }
+
+    /// Milliseconds truncated to 32 bits, like `libinput_event_*_get_time`.
+    pub const fn msec(self) -> u32 {
+        (self.usec / 1000) as u32
+    }
+
+    /// `(tv_sec_hi, tv_sec_lo, tv_nsec)` for `zwp_input_timestamps_v1.timestamp`.
+    pub const fn timestamp_parts(self) -> (u32, u32, u32) {
+        let secs = self.usec / 1_000_000;
+        let nsec = (self.usec % 1_000_000) * 1000;
+        ((secs >> 32) as u32, secs as u32, nsec as u32)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum SeatClientEvent {
     PointerEnter {
@@ -67,20 +119,20 @@ pub enum SeatClientEvent {
         surface: Resolved<WlSurfaceId>,
     },
     PointerMotion {
-        time: u32,
+        time: InputTime,
         x: f32,
         y: f32,
     },
     /// Compositor-caused pointer relocation. Version 11 pointers receive `wl_pointer.warp`;
     /// older pointers receive `wl_pointer.motion` so they still learn the position.
     PointerWarp {
-        time: u32,
+        time: InputTime,
         x: f32,
         y: f32,
     },
     PointerButton {
         serial: u32,
-        time: u32,
+        time: InputTime,
         button: u32,
         state: u32,
     },
@@ -147,7 +199,7 @@ pub enum SeatClientEvent {
     },
     KeyboardKey {
         serial: u32,
-        time: u32,
+        time: InputTime,
         key: u32,
         state: u32,
     },
@@ -215,7 +267,7 @@ pub enum PointerAxisChange {
 /// Scroll data shared by every pointer resource of the focused client.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PointerScrollFrame {
-    pub time: u32,
+    pub time: InputTime,
     pub source: PointerScrollSource,
     pub vertical: Option<PointerAxisChange>,
     pub horizontal: Option<PointerAxisChange>,
@@ -281,7 +333,7 @@ pub(crate) fn pointer_scroll_protocol_events(
             }
         }
         events.push(PointerScrollWireEvent::Axis {
-            time: frame.time,
+            time: frame.time.msec(),
             axis,
             value_bits: value.to_bits(),
         });
@@ -289,7 +341,7 @@ pub(crate) fn pointer_scroll_protocol_events(
     if version >= AXIS_STOP_SINCE {
         for (axis, change) in present.into_iter().flatten() {
             if matches!(change, PointerAxisChange::Stop) {
-                events.push(PointerScrollWireEvent::Stop { time: frame.time, axis });
+                events.push(PointerScrollWireEvent::Stop { time: frame.time.msec(), axis });
             }
         }
     }
@@ -1694,6 +1746,7 @@ pub fn handle_pointer_motion(
     time: u32,
     time_usec: u64,
 ) {
+    let input_time = InputTime::from_msec_and_usec(time, time_usec);
     // The focused client receives the device delta before the pointer is clipped to an output.
     send_relative_pointer_motion(state, dispatcher, dx, dy, dx_unaccel, dy_unaccel, time_usec);
     if state.seat.active_pointer_lock.is_some() {
@@ -1726,7 +1779,7 @@ pub fn handle_pointer_motion(
     if !state.session_lock.input_gated() && apply_pointer_interactive_grab(state, dispatcher) {
         return;
     }
-    refresh_pointer_focus(state, dispatcher, time, true);
+    refresh_pointer_focus_at(state, dispatcher, input_time, true);
     refresh_visible_cursor_surface_outputs(state, dispatcher);
     refresh_visible_dnd_icon_surface_outputs(state, dispatcher);
     if state.seat.cursor_is_visible() || visible_dnd_icon_owner_client(state).is_some() {
@@ -1741,6 +1794,17 @@ pub fn handle_pointer_button(
     button_state: u32,
     time: u32,
 ) {
+    handle_pointer_button_at(state, dispatcher, button, button_state, InputTime::from_msec(time));
+}
+
+pub fn handle_pointer_button_at(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    button: u32,
+    button_state: u32,
+    input_time: InputTime,
+) {
+    let time = input_time.msec();
     if !state.session_lock.input_gated() {
         if let Some(focus) = popup_keyboard_focus(state) {
             set_keyboard_focus(state, dispatcher, Some(focus));
@@ -1749,7 +1813,7 @@ pub fn handle_pointer_button(
     let interactive_grab_active =
         !state.session_lock.input_gated() && state.seat.pointer_interactive_grab.is_some();
     if !interactive_grab_active {
-        refresh_pointer_focus(state, dispatcher, time, false);
+        refresh_pointer_focus_at(state, dispatcher, input_time, false);
     }
     let pointer_focus = state.seat.pointer_focus;
     log::debug!(
@@ -1842,7 +1906,7 @@ pub fn handle_pointer_button(
     dispatch_client_event(
         dispatcher,
         pointer_focus.target.client_id(),
-        SeatClientEvent::PointerButton { serial, time, button, state: button_state },
+        SeatClientEvent::PointerButton { serial, time: input_time, button, state: button_state },
     );
     dispatch_client_event(
         dispatcher,
@@ -1883,6 +1947,17 @@ pub fn handle_pointer_motion_absolute(
     y: f64,
     time: u32,
 ) {
+    handle_pointer_motion_absolute_at(state, dispatcher, x, y, InputTime::from_msec(time));
+}
+
+pub fn handle_pointer_motion_absolute_at(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    x: f64,
+    y: f64,
+    input_time: InputTime,
+) {
+    let time = input_time.msec();
     if state.seat.active_pointer_lock.is_some() {
         return;
     }
@@ -1911,7 +1986,7 @@ pub fn handle_pointer_motion_absolute(
     if !state.session_lock.input_gated() && apply_pointer_interactive_grab(state, dispatcher) {
         return;
     }
-    refresh_pointer_focus(state, dispatcher, time, true);
+    refresh_pointer_focus_at(state, dispatcher, input_time, true);
     refresh_visible_cursor_surface_outputs(state, dispatcher);
     refresh_visible_dnd_icon_surface_outputs(state, dispatcher);
     if state.seat.cursor_is_visible() || visible_dnd_icon_owner_client(state).is_some() {
@@ -1926,17 +2001,18 @@ pub fn gate_for_session_lock(state: &mut State, dispatcher: &mut Dispatcher) {
     if let Some((client_id, popups)) = state.seat.dismiss_popup_grab() {
         dispatcher.dispatch_to(client_id, ClientAction::DismissPopupGrab { popups });
     }
-    let time = monotonic_time_msec();
+    let now = InputTime::now();
+    let time = now.msec();
     if state.seat.pointer_interactive_grab.is_some() {
         abort_pointer_interactive_grab(state, dispatcher, time);
     }
     let keys = state.keyboard.pressed_keys().to_u32s();
     let buttons: Vec<u32> = state.seat.pressed_buttons.keys().copied().collect();
     for key in keys {
-        handle_keyboard_key(state, dispatcher, key, 0, time);
+        handle_keyboard_key_at(state, dispatcher, key, 0, now);
     }
     for button in buttons {
-        handle_pointer_button(state, dispatcher, button, 0, time);
+        handle_pointer_button_at(state, dispatcher, button, 0, now);
     }
     crate::input::pointer_lock::release_pointer_capture(state, dispatcher);
     set_keyboard_focus(state, dispatcher, None);
@@ -1949,17 +2025,18 @@ pub fn quiesce_for_session_pause(state: &mut State, dispatcher: &mut Dispatcher)
     crate::input::gesture::abort_owned_swipe(state, dispatcher);
     // Cancel before replaying buttons. A release would otherwise complete a drop.
     cancel_active_drag(state, dispatcher, None);
-    let time = monotonic_time_msec();
+    let now = InputTime::now();
+    let time = now.msec();
     if state.seat.pointer_interactive_grab.is_some() {
         abort_pointer_interactive_grab(state, dispatcher, time);
     }
     let keys = state.keyboard.pressed_keys().to_u32s();
     let buttons: Vec<u32> = state.seat.pressed_buttons.keys().copied().collect();
     for key in keys {
-        handle_keyboard_key(state, dispatcher, key, 0, time);
+        handle_keyboard_key_at(state, dispatcher, key, 0, now);
     }
     for button in buttons {
-        handle_pointer_button(state, dispatcher, button, 0, time);
+        handle_pointer_button_at(state, dispatcher, button, 0, now);
     }
     if let Some((client_id, popups)) = state.seat.dismiss_popup_grab() {
         dispatcher.dispatch_to(client_id, ClientAction::DismissPopupGrab { popups });
@@ -2001,6 +2078,17 @@ pub fn handle_keyboard_key(
     key_state: u32,
     time: u32,
 ) {
+    handle_keyboard_key_at(state, dispatcher, key, key_state, InputTime::from_msec(time));
+}
+
+pub fn handle_keyboard_key_at(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    key: u32,
+    key_state: u32,
+    input_time: InputTime,
+) {
+    let time = input_time.msec();
     let changed_modifiers = state.keyboard.update_key(key, key_state == 1);
     log::debug!(
         "seat keyboard key key={} state={} time={} focus_before={:?}",
@@ -2095,7 +2183,7 @@ pub fn handle_keyboard_key(
     dispatch_client_event(
         dispatcher,
         focus.client_id(),
-        SeatClientEvent::KeyboardKey { serial, time, key, state: key_state },
+        SeatClientEvent::KeyboardKey { serial, time: input_time, key, state: key_state },
     );
 
     if let Some(modifiers) = changed_modifiers {
@@ -2150,7 +2238,7 @@ pub fn refresh_keyboard_focus_with_snapshot(
 }
 
 pub fn refresh_scene_focus(state: &mut State, dispatcher: &mut Dispatcher) {
-    refresh_pointer_focus(state, dispatcher, monotonic_time_msec(), false);
+    refresh_pointer_focus_at(state, dispatcher, InputTime::now(), false);
     refresh_keyboard_focus(state, dispatcher);
 }
 
@@ -2209,15 +2297,10 @@ pub(crate) fn ensure_client_keymap(
     );
 }
 
+/// CLOCK_MONOTONIC milliseconds truncated to 32 bits: wraps like libinput's
+/// event `time` (it used to saturate at `u32::MAX`).
 pub(crate) fn monotonic_time_msec() -> u32 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
-        return 0;
-    }
-    let millis = (ts.tv_sec as u64)
-        .saturating_mul(1000)
-        .saturating_add((ts.tv_nsec as u64) / 1_000_000);
-    millis.min(u64::from(u32::MAX)) as u32
+    InputTime::now().msec()
 }
 
 pub(crate) fn monotonic_time_usec() -> u64 {
@@ -2374,7 +2457,16 @@ pub(crate) fn refresh_pointer_focus(
     time: u32,
     send_motion: bool,
 ) {
-    crate::input::refresh_pointer_focus(state, dispatcher, time, send_motion);
+    refresh_pointer_focus_at(state, dispatcher, InputTime::from_msec(time), send_motion);
+}
+
+pub(crate) fn refresh_pointer_focus_at(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    time: InputTime,
+    send_motion: bool,
+) {
+    crate::input::refresh_pointer_focus_at(state, dispatcher, time, send_motion);
     update_idle_pointer_cursor(state, dispatcher);
 }
 
@@ -2936,7 +3028,7 @@ mod xdg_seat_tests {
             pointer_scroll_protocol_events, quiesce_for_session_pause,
             recover_pointer_after_interactive_grab_loss, refresh_visible_cursor_surface_outputs,
             refresh_visible_dnd_icon_surface_outputs, remove_popup_grab, scene_pick_at,
-            set_keyboard_focus, window_hit_at, CompositorZone, PointerAxisChange,
+            set_keyboard_focus, window_hit_at, CompositorZone, InputTime, PointerAxisChange,
             PointerScrollAxis, PointerScrollDirection, PointerScrollFrame, PointerScrollSource,
             PointerScrollWireEvent, SeatClientEvent, SeatState,
         },
@@ -7527,7 +7619,7 @@ mod xdg_seat_tests {
             &mut state,
             &mut dispatcher,
             PointerScrollFrame {
-                time: 10,
+                time: InputTime::from_msec(10),
                 source: PointerScrollSource::Wheel,
                 vertical: None,
                 horizontal: None,
@@ -8392,7 +8484,7 @@ mod xdg_seat_tests {
 
     fn wheel_scroll() -> PointerScrollFrame {
         PointerScrollFrame {
-            time: 40,
+            time: InputTime::from_msec(40),
             source: PointerScrollSource::Wheel,
             vertical: Some(PointerAxisChange::Scroll {
                 value: -15.0,
@@ -8469,7 +8561,7 @@ mod xdg_seat_tests {
         use PointerScrollWireEvent::*;
 
         let frame = PointerScrollFrame {
-            time: 40,
+            time: InputTime::from_msec(40),
             source: PointerScrollSource::Finger,
             vertical: Some(PointerAxisChange::Stop),
             horizontal: Some(PointerAxisChange::Scroll {
@@ -8492,7 +8584,7 @@ mod xdg_seat_tests {
             ]
         );
         let stopped = PointerScrollFrame {
-            time: 40,
+            time: InputTime::from_msec(40),
             source: PointerScrollSource::Finger,
             vertical: Some(PointerAxisChange::Stop),
             horizontal: Some(PointerAxisChange::Stop),
@@ -8735,5 +8827,161 @@ mod xdg_seat_tests {
                 ClientAction::SeatEvent { event: SeatClientEvent::PointerLeave { .. } }
             )
         ));
+    }
+}
+
+#[cfg(test)]
+mod input_time_tests {
+    use {
+        super::{
+            handle_keyboard_key, handle_keyboard_key_at, handle_pointer_button_at,
+            handle_pointer_motion, monotonic_time_msec, InputTime, SeatClientEvent,
+        },
+        crate::{
+            clients::{Client, ClientAction, ClientId},
+            input::{SurfaceFocus, SurfaceFocusPick, SurfaceRect},
+            protocol_generated::WlSurfaceId,
+            runner::Dispatcher,
+            state::{ObjectId, State},
+            test_support::{fake_focus, state_for_tests, test_client_and_dispatcher},
+            wayland_objects::wl_surface::WlSurface,
+        },
+    };
+
+    /// 5000 s + 123456 µs.
+    const PRECISE: InputTime = InputTime::from_usec(5_000_123_456);
+
+    fn client_got(
+        dispatcher: &Dispatcher,
+        client: u64,
+        wanted: impl Fn(&SeatClientEvent) -> bool,
+    ) -> bool {
+        dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
+            ClientId::from_raw(client),
+            |action| matches!(action, ClientAction::SeatEvent { event } if wanted(event)),
+        )
+    }
+
+    /// A mapped root surface of client 3 at (0, 0, 100, 80) with pointer focus,
+    /// pointer at (10, 12). Same recipe as `pointer_lock::tests::prepare`.
+    fn pointer_on_surface(state: &mut State) -> Client {
+        let (mut client, _) = test_client_and_dispatcher(3);
+        let (surface, _) = client
+            .insert_object(state, WlSurface::new(WlSurfaceId::from(4), ClientId::from_raw(3), 6));
+        surface
+            .try_ref_mut(state)
+            .unwrap()
+            .test_map(ObjectId::from(40usize), 0, 0, 100, 80);
+        state.register_root_surface(surface);
+        state.seat.pointer_pos = (10.0, 12.0);
+        state.seat.pointer_focus = Some(SurfaceFocusPick {
+            target: SurfaceFocus::new(surface),
+            rect: SurfaceRect { x: 0, y: 0, width: 100, height: 80 },
+        });
+        client
+    }
+
+    #[test]
+    fn msec_truncates_to_32_bits_like_libinput() {
+        assert_eq!(PRECISE.msec(), 5_000_123);
+        assert_eq!(PRECISE.usec(), 5_000_123_456);
+        let wrapped = InputTime::from_usec((u64::from(u32::MAX) + 5) * 1000 + 999);
+        assert_eq!(wrapped.msec(), 4);
+    }
+
+    #[test]
+    fn from_msec_keeps_the_wire_time() {
+        for msec in [0, 1, 40, u32::MAX] {
+            let time = InputTime::from_msec(msec);
+            assert_eq!(time.msec(), msec);
+            assert_eq!(time.usec(), u64::from(msec) * 1000);
+        }
+    }
+
+    #[test]
+    fn timestamp_parts_split_seconds_and_nanoseconds() {
+        assert_eq!(PRECISE.timestamp_parts(), (0, 5000, 123_456_000));
+        let big = InputTime::from_usec(((1u64 << 32) + 7) * 1_000_000 + 250);
+        assert_eq!(big.timestamp_parts(), (1, 7, 250_000));
+        assert_eq!(InputTime::from_msec(1999).timestamp_parts(), (0, 1, 999_000_000));
+    }
+
+    #[test]
+    fn from_msec_and_usec_uses_the_usec_only_when_it_matches() {
+        assert_eq!(InputTime::from_msec_and_usec(5_000_123, 5_000_123_456), PRECISE);
+        assert_eq!(InputTime::from_msec_and_usec(77, 5_000_123_456), InputTime::from_msec(77));
+    }
+
+    #[test]
+    fn the_compositor_clock_wraps_like_input_time() {
+        // Past 2^32 ms the value wraps (it used to stick at u32::MAX).
+        assert_eq!(InputTime::from_usec((u64::from(u32::MAX) + 1) * 1000).msec(), 0);
+        assert_eq!(InputTime::from_usec((u64::from(u32::MAX) + 2) * 1000).msec(), 1);
+        let before = InputTime::now();
+        let msec = monotonic_time_msec();
+        let after = InputTime::now();
+        assert!(before.usec() <= after.usec());
+        assert!(msec.wrapping_sub(before.msec()) <= after.msec().wrapping_sub(before.msec()));
+    }
+
+    #[test]
+    fn a_key_event_carries_the_full_time() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        state.seat.keyboard_focus = Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(10)));
+
+        handle_keyboard_key_at(&mut state, &mut dispatcher, 30, 1, PRECISE);
+        handle_keyboard_key(&mut state, &mut dispatcher, 31, 1, 77);
+
+        assert!(client_got(&dispatcher, 7, |event| matches!(
+            event,
+            SeatClientEvent::KeyboardKey { key: 30, time, .. } if *time == PRECISE
+        )));
+        assert!(client_got(&dispatcher, 7, |event| matches!(
+            event,
+            SeatClientEvent::KeyboardKey { key: 31, time, .. } if *time == InputTime::from_msec(77)
+        )));
+    }
+
+    #[test]
+    fn a_motion_keeps_the_usec_only_when_it_matches_the_msec() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let _client = pointer_on_surface(&mut state);
+
+        handle_pointer_motion(
+            &mut state,
+            &mut dispatcher,
+            1.0,
+            0.0,
+            1.0,
+            0.0,
+            5_000_123,
+            5_000_123_456,
+        );
+        handle_pointer_motion(&mut state, &mut dispatcher, 1.0, 0.0, 1.0, 0.0, 77, 5_000_123_456);
+
+        assert!(client_got(&dispatcher, 3, |event| matches!(
+            event,
+            SeatClientEvent::PointerMotion { time, .. } if *time == PRECISE
+        )));
+        assert!(client_got(&dispatcher, 3, |event| matches!(
+            event,
+            SeatClientEvent::PointerMotion { time, .. } if *time == InputTime::from_msec(77)
+        )));
+    }
+
+    #[test]
+    fn a_button_carries_the_full_time() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let _client = pointer_on_surface(&mut state);
+
+        handle_pointer_button_at(&mut state, &mut dispatcher, 0x111, 1, PRECISE);
+
+        assert!(client_got(&dispatcher, 3, |event| matches!(
+            event,
+            SeatClientEvent::PointerButton { button: 0x111, state: 1, time, .. } if *time == PRECISE
+        )));
     }
 }

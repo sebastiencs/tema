@@ -323,7 +323,7 @@ pub(crate) fn warp_pointer(
         dispatcher,
         focus.target.client_id(),
         SeatClientEvent::PointerWarp {
-            time: monotonic_time_msec(),
+            time: crate::seat::InputTime::now(),
             x: local.0 as f32,
             y: local.1 as f32,
         },
@@ -337,14 +337,6 @@ fn surface_is_fullscreen(state: &State, surface: Resolved<WlSurfaceId>) -> bool 
         || state
             .managed_root_surface_state(root)
             .is_some_and(|managed| managed.fullscreen)
-}
-
-fn monotonic_time_msec() -> u32 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe {
-        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
-    }
-    (ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000) as u32
 }
 
 #[cfg(test)]

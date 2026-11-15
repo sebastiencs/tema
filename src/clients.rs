@@ -1743,7 +1743,9 @@ impl Client {
                     if !pointer.exists(state) {
                         continue;
                     }
-                    pointer.ref_mut(state).send_motion(time, x, y, dispatcher);
+                    pointer
+                        .ref_mut(state)
+                        .send_motion(time.msec(), x, y, dispatcher);
                 }
             }
             SeatClientEvent::PointerWarp { time, x, y } => {
@@ -1756,7 +1758,7 @@ impl Client {
                     if pointer.version() >= wl_pointer::WARP_SINCE {
                         pointer.send_warp(x, y, dispatcher);
                     } else {
-                        pointer.send_motion(time, x, y, dispatcher);
+                        pointer.send_motion(time.msec(), x, y, dispatcher);
                     }
                 }
             }
@@ -1768,7 +1770,7 @@ impl Client {
                     state.seat.record_client_serial(self.id, serial);
                     pointer.ref_mut(state).send_button(
                         serial,
-                        time,
+                        time.msec(),
                         button,
                         button_state,
                         dispatcher,
@@ -1913,9 +1915,13 @@ impl Client {
                         continue;
                     }
                     state.seat.record_client_serial(self.id, serial);
-                    keyboard
-                        .ref_mut(state)
-                        .send_key(serial, time, key, key_state, dispatcher);
+                    keyboard.ref_mut(state).send_key(
+                        serial,
+                        time.msec(),
+                        key,
+                        key_state,
+                        dispatcher,
+                    );
                 }
             }
             SeatClientEvent::KeyboardKeymap {
@@ -6395,7 +6401,9 @@ mod pointer_wire_scale_tests {
         io_uring::model::IoUringAction,
         protocol_generated::{WlPointerId, WlSurfaceId, ZwpRelativePointerV1Id},
         runner::{Dispatcher, Model},
-        seat::{PointerAxisChange, PointerScrollFrame, PointerScrollSource, SeatClientEvent},
+        seat::{
+            InputTime, PointerAxisChange, PointerScrollFrame, PointerScrollSource, SeatClientEvent,
+        },
         state::ObjectId,
         test_support::test_client_and_dispatcher,
         wayland_objects::{wl_pointer::WlPointer, zwp_relative_pointer_v1::ZwpRelativePointerV1},
@@ -6458,20 +6466,20 @@ mod pointer_wire_scale_tests {
             &mut client,
             &mut state,
             &mut dispatcher,
-            SeatClientEvent::PointerMotion { time: 9, x: 10.5, y: 20.0 },
+            SeatClientEvent::PointerMotion { time: InputTime::from_msec(9), x: 10.5, y: 20.0 },
         );
         send(
             &mut client,
             &mut state,
             &mut dispatcher,
-            SeatClientEvent::PointerWarp { time: 9, x: 10.5, y: 20.0 },
+            SeatClientEvent::PointerWarp { time: InputTime::from_msec(9), x: 10.5, y: 20.0 },
         );
         send(
             &mut client,
             &mut state,
             &mut dispatcher,
             SeatClientEvent::PointerScroll(PointerScrollFrame {
-                time: 40,
+                time: InputTime::from_msec(40),
                 source: PointerScrollSource::Wheel,
                 vertical: Some(PointerAxisChange::Scroll {
                     value: 1.5,

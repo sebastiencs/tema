@@ -874,7 +874,12 @@ mod tests {
         focus(&mut state, 7, 50);
         begin_swipe(&mut state, &mut dispatcher, 4, 3);
 
-        crate::input::refresh_pointer_focus(&mut state, &mut dispatcher, 5, false);
+        crate::input::refresh_pointer_focus_at(
+            &mut state,
+            &mut dispatcher,
+            crate::seat::InputTime::from_msec(5),
+            false,
+        );
 
         let events = seat_events(&mut dispatcher, 7);
         let cancel = events.iter().position(|event| {

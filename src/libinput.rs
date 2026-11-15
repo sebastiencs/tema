@@ -26,8 +26,8 @@ use crate::{
     },
     runner::{Dispatcher, Model, ModelFailure, Redispatcher, ShutdownReason},
     seat::{
-        self, record_real_input, PointerAxisChange, PointerScrollDirection, PointerScrollFrame,
-        PointerScrollSource,
+        self, record_real_input, InputTime, PointerAxisChange, PointerScrollDirection,
+        PointerScrollFrame, PointerScrollSource,
     },
     state::{InputId, State},
     udev::UdevAction,
@@ -293,12 +293,12 @@ impl Model for Libinput {
                                 //     y,
                                 //     motion.time()
                                 // );
-                                seat::handle_pointer_motion_absolute(
+                                seat::handle_pointer_motion_absolute_at(
                                     state,
                                     dispatcher,
                                     x,
                                     y,
-                                    motion.time(),
+                                    InputTime::from_usec(motion.time_usec()),
                                 );
                             }
                             PointerEvent::Button(button) => {
@@ -316,12 +316,12 @@ impl Model for Libinput {
                                     button_state,
                                     button.time()
                                 );
-                                seat::handle_pointer_button(
+                                seat::handle_pointer_button_at(
                                     state,
                                     dispatcher,
                                     button.button(),
                                     button_state,
-                                    button.time(),
+                                    InputTime::from_usec(button.time_usec()),
                                 );
                             }
                             PointerEvent::ScrollWheel(wheel) => {
@@ -371,12 +371,12 @@ impl Model for Libinput {
                                     key_state,
                                     key.time()
                                 );
-                                seat::handle_keyboard_key(
+                                seat::handle_keyboard_key_at(
                                     state,
                                     dispatcher,
                                     key.key(),
                                     key_state,
-                                    key.time(),
+                                    InputTime::from_usec(key.time_usec()),
                                 );
                             }
                             _ => {}
@@ -544,7 +544,7 @@ struct LibinputScrollAxis {
 /// Relative direction follows the device natural-scroll setting, which both wlroots and
 /// Jay report, because libinput has already applied that transform to the values.
 fn pointer_scroll_frame(
-    time: u32,
+    time: InputTime,
     source: PointerScrollSource,
     natural_scroll: bool,
     vertical: Option<LibinputScrollAxis>,
@@ -663,7 +663,7 @@ fn deliver_wheel_scroll(
     deliver_pointer_scroll(
         state,
         dispatcher,
-        event.time(),
+        InputTime::from_usec(event.time_usec()),
         PointerScrollSource::Wheel,
         event.device().config_scroll_natural_scroll_enabled(),
         wheel_axis(event, Axis::Vertical),
@@ -682,7 +682,7 @@ fn deliver_smooth_scroll<E>(
     deliver_pointer_scroll(
         state,
         dispatcher,
-        event.time(),
+        InputTime::from_usec(event.time_usec()),
         source,
         event.device().config_scroll_natural_scroll_enabled(),
         smooth_axis(event, Axis::Vertical),
@@ -693,7 +693,7 @@ fn deliver_smooth_scroll<E>(
 fn deliver_pointer_scroll(
     state: &mut State,
     dispatcher: &mut Dispatcher,
-    time: u32,
+    time: InputTime,
     source: PointerScrollSource,
     natural_scroll: bool,
     vertical: Option<LibinputScrollAxis>,
@@ -708,7 +708,7 @@ fn deliver_pointer_scroll(
         frame.source,
         frame.vertical,
         frame.horizontal,
-        frame.time
+        frame.time.msec()
     );
     seat::handle_pointer_scroll(state, dispatcher, frame);
 }
@@ -767,7 +767,13 @@ mod tests {
         vertical: Option<LibinputScrollAxis>,
         horizontal: Option<LibinputScrollAxis>,
     ) -> Option<PointerScrollFrame> {
-        pointer_scroll_frame(12, source, natural_scroll, vertical, horizontal)
+        pointer_scroll_frame(
+            crate::seat::InputTime::from_msec(12),
+            source,
+            natural_scroll,
+            vertical,
+            horizontal,
+        )
     }
 
     #[test]
