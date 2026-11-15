@@ -4556,6 +4556,17 @@ impl Object for WlSurface {
                     );
                     return Ok(());
                 }
+                // A client may destroy the surface before its role objects.
+                // They survive as inert objects: a layer surface is closed here
+                // and an xdg_surface and its role objects ignore later requests
+                // (see `XdgSurface::surface_gone`).
+                if let Some(layer_surface) = self.layer_surface() {
+                    if let Some(mut layer_surface) = layer_surface.try_ref_mut(state) {
+                        layer_surface.send_closed(dispatcher);
+                    }
+                    dispatcher
+                        .dispatch(crate::clients::ClientManagerAction::LayerShellLayoutChanged);
+                }
                 self.delete_self(client, state, dispatcher);
             }
             Attach { buffer, x, y } => {

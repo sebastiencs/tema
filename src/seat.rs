@@ -4222,6 +4222,174 @@ mod xdg_seat_tests {
         assert_eq!(popup_done_count(&dispatcher), 2);
     }
 
+    /// `wl_surface.destroy` before the role objects leaves them inert: a layer
+    /// surface cannot adopt a popup whose surface is gone, and later requests on
+    /// the popup and its xdg_surface do nothing.
+    #[test]
+    fn requests_on_role_objects_after_wl_surface_destroy_are_ignored() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(7);
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            client.insert_object(&mut state, WlSeat::new(WlSeatId::from(2)));
+            let layer_wl_surface = insert_surface(&mut state, &mut client, WlSurfaceId::from(7));
+            let layer_root = root(&state, layer_wl_surface);
+            let (layer, _) = client.insert_object(
+                &mut state,
+                ZwlrLayerSurfaceV1::new(
+                    ZwlrLayerSurfaceV1Id::from(8),
+                    Resolved::new(
+                        client.client_id(),
+                        ZwlrLayerShellV1Id::from(6),
+                        ObjectId::from(6usize),
+                    ),
+                    4,
+                    layer_root,
+                    None,
+                    LayerShellLayer::Overlay,
+                    "panel".to_string(),
+                ),
+            );
+            state.register_layer_surface_object(layer);
+            layer_root.ref_mut(&mut state).set_layer_surface_impl(layer);
+            let popup = insert_unmapped_popup(
+                &mut state,
+                &mut client,
+                &mut client_dispatcher,
+                XdgSurfaceId::from(0),
+            );
+
+            // The popup's wl_surface goes first.
+            let popup_wl_surface = client.object_id(WlSurfaceId::from(11));
+            request_on::<WlSurface>(
+                &mut state,
+                &mut client,
+                &mut client_dispatcher,
+                popup_wl_surface,
+                raw_request_from_event(RawEvent::new(WlSurfaceId::from(11).into(), 0, 0)),
+            );
+            assert!(!client.contains_object(WlSurfaceId::from(11), &state));
+
+            // zwlr_layer_surface_v1.get_popup used to panic here.
+            let mut get_popup = RawEvent::new(ZwlrLayerSurfaceV1Id::from(8).into(), 5, 1);
+            get_popup.id(XdgPopupId::from(40));
+            request_on::<ZwlrLayerSurfaceV1>(
+                &mut state,
+                &mut client,
+                &mut client_dispatcher,
+                layer.object_id(),
+                raw_request_from_event(get_popup),
+            );
+            assert_eq!(
+                state
+                    .objects
+                    .get(popup)
+                    .downcast_ref::<XdgPopup>()
+                    .unwrap()
+                    .parent_layer_surface(),
+                None
+            );
+
+            // Grab, reposition and xdg_surface requests are ignored.
+            request_on::<XdgPopup>(
+                &mut state,
+                &mut client,
+                &mut client_dispatcher,
+                popup,
+                popup_grab_request(XdgPopupId::from(40), WlSeatId::from(2), 1),
+            );
+            assert!(state.seats.seat0.popup_grab_client().is_none());
+            let xdg_surface = client.object_id(XdgSurfaceId::from(21));
+            let mut ack = RawEvent::new(XdgSurfaceId::from(21).into(), 4, 1);
+            ack.uint(1);
+            request_on::<XdgSurface>(
+                &mut state,
+                &mut client,
+                &mut client_dispatcher,
+                xdg_surface,
+                raw_request_from_event(ack),
+            );
+
+            // Destroying the role objects still works.
+            request_on::<XdgPopup>(
+                &mut state,
+                &mut client,
+                &mut client_dispatcher,
+                popup,
+                popup_destroy_request(XdgPopupId::from(40)),
+            );
+            assert!(!client.contains_object(XdgPopupId::from(40), &state));
+            request_on::<XdgSurface>(
+                &mut state,
+                &mut client,
+                &mut client_dispatcher,
+                xdg_surface,
+                raw_request_from_event(RawEvent::new(XdgSurfaceId::from(21).into(), 0, 0)),
+            );
+            assert!(!client.contains_object(XdgSurfaceId::from(21), &state));
+        }
+        // No protocol error was sent for the ignored requests.
+        assert!(!crate::capture::test_sent_opcodes(&dispatcher, 1).contains(&0));
+    }
+
+    /// A layer surface whose wl_surface is destroyed first is closed.
+    #[test]
+    fn destroying_the_wl_surface_closes_the_layer_surface() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(7);
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            let layer_wl_surface = insert_surface(&mut state, &mut client, WlSurfaceId::from(7));
+            let layer_root = root(&state, layer_wl_surface);
+            let (layer, _) = client.insert_object(
+                &mut state,
+                ZwlrLayerSurfaceV1::new(
+                    ZwlrLayerSurfaceV1Id::from(8),
+                    Resolved::new(
+                        client.client_id(),
+                        ZwlrLayerShellV1Id::from(6),
+                        ObjectId::from(6usize),
+                    ),
+                    4,
+                    layer_root,
+                    None,
+                    LayerShellLayer::Overlay,
+                    "panel".to_string(),
+                ),
+            );
+            state.register_layer_surface_object(layer);
+            layer_root.ref_mut(&mut state).set_layer_surface_impl(layer);
+            request_on::<WlSurface>(
+                &mut state,
+                &mut client,
+                &mut client_dispatcher,
+                layer_wl_surface,
+                raw_request_from_event(RawEvent::new(WlSurfaceId::from(7).into(), 0, 0)),
+            );
+            // set_size is ignored, destroy still works.
+            let mut set_size = RawEvent::new(ZwlrLayerSurfaceV1Id::from(8).into(), 0, 2);
+            set_size.uint(10);
+            set_size.uint(10);
+            request_on::<ZwlrLayerSurfaceV1>(
+                &mut state,
+                &mut client,
+                &mut client_dispatcher,
+                layer.object_id(),
+                raw_request_from_event(set_size),
+            );
+            request_on::<ZwlrLayerSurfaceV1>(
+                &mut state,
+                &mut client,
+                &mut client_dispatcher,
+                layer.object_id(),
+                raw_request_from_event(RawEvent::new(ZwlrLayerSurfaceV1Id::from(8).into(), 7, 0)),
+            );
+            assert!(!client.contains_object(ZwlrLayerSurfaceV1Id::from(8), &state));
+        }
+        // zwlr_layer_surface_v1.closed
+        assert!(crate::capture::test_sent_opcodes(&dispatcher, 8).contains(&1));
+    }
+
     #[test]
     fn popup_parent_click_dismisses_grab() {
         let mut state = state_for_tests();

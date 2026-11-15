@@ -102,8 +102,18 @@ impl XdgPopup {
     /// The parent, or `Gone` when its object no longer exists.
     fn live_parent(&self, state: &State) -> PopupParent {
         match self.parent {
-            PopupParent::XdgSurface(parent) if parent.try_ref(state).is_none() => PopupParent::Gone,
-            PopupParent::LayerSurface(parent) if parent.try_ref(state).is_none() => {
+            PopupParent::XdgSurface(parent)
+                if parent
+                    .try_ref(state)
+                    .is_none_or(|parent| parent.surface_gone(state)) =>
+            {
+                PopupParent::Gone
+            }
+            PopupParent::LayerSurface(parent)
+                if parent
+                    .try_ref(state)
+                    .is_none_or(|parent| parent.surface().try_ref(state).is_none()) =>
+            {
                 PopupParent::Gone
             }
             parent => parent,
@@ -278,6 +288,12 @@ impl Object for XdgPopup {
         use xdg_popup::Request::*;
 
         match client.parse::<Self>(req, dispatcher)? {
+            request
+                if self
+                    .xdg_surface
+                    .try_ref(state)
+                    .is_some_and(|xdg_surface| xdg_surface.surface_gone(state))
+                    && !matches!(request, Destroy) => {}
             Destroy => {
                 let mut fallback_focus = None;
                 let popup = client.resolve(self.id, state).unwrap();

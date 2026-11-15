@@ -1368,6 +1368,16 @@ impl Object for ZwlrLayerSurfaceV1 {
             GetPopup { popup } => {
                 let popup = client.resolve_or_disconnect(popup, state, dispatcher)?;
                 let this = client.resolve(self.id, state).unwrap();
+                let popup_surface_alive = popup.try_ref(state).is_some_and(|popup| {
+                    popup
+                        .xdg_surface()
+                        .try_ref(state)
+                        .is_some_and(|xdg_surface| !xdg_surface.surface_gone(state))
+                });
+                if !popup_surface_alive || self.surface.try_ref(state).is_none() {
+                    // The popup's wl_surface was destroyed: it is inert.
+                    return Ok(());
+                }
                 let popup_object = popup.ref_mut(state);
                 let assigned = popup_object.assign_layer_parent(this);
                 let popup_xdg_surface = popup_object.xdg_surface();
@@ -1393,8 +1403,9 @@ impl Object for ZwlrLayerSurfaceV1 {
                     xdg_surface.wl_surface()
                 };
                 let _ = state.clear_root_surface_workspace_assignment(popup_surface_id);
-                let mut popup_surface = popup_surface_id.ref_mut(state);
-                popup_surface.set_popup_parent_layer_surface(Some(this));
+                if let Some(mut popup_surface) = popup_surface_id.try_ref_mut(state) {
+                    popup_surface.set_popup_parent_layer_surface(Some(this));
+                }
                 self.add_popup_child(popup);
             }
             AckConfigure { serial } => {

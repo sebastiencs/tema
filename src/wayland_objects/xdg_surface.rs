@@ -191,6 +191,12 @@ impl XdgSurface {
         }
     }
 
+    /// The `wl_surface` was destroyed before this object. The object and its
+    /// role object are inert from then on: only `destroy` still does anything.
+    pub(crate) fn surface_gone(&self, state: &State) -> bool {
+        self.wl_surface.try_ref(state).is_none()
+    }
+
     pub(crate) fn has_live_role_object(&self) -> bool {
         !matches!(self.role_object, RoleObject::None)
     }
@@ -1007,6 +1013,7 @@ impl Object for XdgSurface {
         use xdg_surface::Request::*;
 
         match client.parse::<Self>(req, dispatcher)? {
+            request if self.surface_gone(state) && !matches!(request, Destroy) => {}
             Destroy => {
                 if self.has_live_role_object() {
                     self.send_surface_error(
@@ -1070,9 +1077,10 @@ impl Object for XdgSurface {
                 if let Some(parent_surface_id) = parent {
                     let valid_parent = {
                         let parent_surface = parent_surface_id.try_ref(state).unwrap();
-                        parent_surface.is_toplevel_parent()
-                            || (parent_surface.is_popup_parent()
-                                && parent_surface.popup_has_explicit_grab(client, state))
+                        !parent_surface.surface_gone(state)
+                            && (parent_surface.is_toplevel_parent()
+                                || (parent_surface.is_popup_parent()
+                                    && parent_surface.popup_has_explicit_grab(client, state)))
                     };
                     if !valid_parent {
                         self.send_wm_base_error(
@@ -1276,6 +1284,14 @@ pub mod xdg_toplevel {
     }
 
     impl XdgToplevel {
+        /// The `wl_surface` of this toplevel was destroyed first: only `destroy`
+        /// still does anything.
+        fn surface_gone(&self, state: &State) -> bool {
+            self.xdg_surface
+                .try_ref(state)
+                .is_some_and(|xdg_surface| xdg_surface.surface_gone(state))
+        }
+
         pub fn new(
             id: XdgToplevelId,
             xdg_surface: Resolved<super::XdgSurfaceId>,
@@ -2500,10 +2516,12 @@ pub mod xdg_toplevel {
             use proto_xdg_toplevel::Request::*;
 
             match client.parse::<Self>(req, dispatcher)? {
+                request if self.surface_gone(state) && !matches!(request, Destroy) => {}
                 Destroy => {
                     if let Some(surface_id) = self
                         .xdg_surface
                         .try_ref(state)
+                        .filter(|xdg_surface| !xdg_surface.surface_gone(state))
                         .map(|xdg_surface| xdg_surface.wl_surface())
                     {
                         begin_managed_toplevel_close_id(
