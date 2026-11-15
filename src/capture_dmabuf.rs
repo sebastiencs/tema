@@ -8,7 +8,8 @@
 
 use std::{
     io,
-    os::fd::{AsRawFd, OwnedFd},
+    os::fd::{AsFd, AsRawFd, OwnedFd},
+    rc::{Rc, Weak},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -16,14 +17,21 @@ use drm::buffer::DrmFourcc;
 
 use crate::{
     buffer_content::BufferContent,
-    capture::{CaptureJobId, CaptureTarget, ToplevelKey},
-    dmabuf::DmaBuf,
+    capture::{CaptureCursorImage, CaptureJobId, CapturePixelRect, CaptureTarget, ToplevelKey},
+    dmabuf::{DmaBuf, DmaBufId},
     drm::FormatKind,
     io_uring::{model::IoUringAction, ring::RingId},
     protocol_generated::Array,
-    render::{FormatSupport, Renderer},
+    region::{DamageRegion, RectI},
+    render::{
+        FormatSupport, FrameElement, FramePhase, OutputFrameRecipe, RenderFrame, RenderSyncMode,
+        RenderTarget, Renderer, RendererError, ShmImage, Texture, TextureElement, TextureMask,
+        TextureSource,
+    },
     runner::{Dispatcher, Model, Redispatcher},
     state::{DrmId, State},
+    sync::AcquireSync,
+    transform::{Mat3, OutputPresentationTransform},
 };
 
 model_instance_id!(pub(crate) CaptureFenceWaiterId => CaptureFenceWaiter);
@@ -311,6 +319,379 @@ pub(crate) fn modifier_array(modifiers: &[u64]) -> Array {
     )
 }
 
+/// Imported client capture buffers kept per DRM device.
+pub(crate) const CAPTURE_TARGET_CACHE_LIMIT: usize = 16;
+
+/// One client dma-buf imported as a render target.
+#[derive(Debug)]
+struct CaptureTargetEntry {
+    id: DmaBufId,
+    content: Weak<BufferContent>,
+    target: Box<dyn RenderTarget>,
+    /// Fence of the last render into `target`. The entry outlives its buffer until it signals.
+    last_fence: Option<Rc<OwnedFd>>,
+}
+
+/// Client capture buffers of one DRM device, imported once and reused while the
+/// `wl_buffer` lives. Oldest idle entries go first past the limit.
+#[derive(Debug, Default)]
+pub(crate) struct CaptureTargetCache {
+    entries: Vec<CaptureTargetEntry>,
+}
+
+impl CaptureTargetCache {
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Drop entries whose buffer is gone and whose last render finished.
+    pub(crate) fn prune(&mut self) {
+        self.entries.retain(|entry| {
+            entry.content.strong_count() > 0 || !fence_done(entry.last_fence.as_deref())
+        });
+    }
+
+    /// Wait for every render still on the GPU, then drop every target. The device
+    /// context must be current.
+    pub(crate) fn clear_blocking(&mut self) {
+        for entry in &self.entries {
+            if let Some(fence) = entry.last_fence.as_deref() {
+                if let Err(error) = crate::sync::wait_sync_file_cpu(fence.as_fd()) {
+                    log::warn!("capture target fence wait failed: {error}");
+                }
+            }
+        }
+        self.entries.clear();
+    }
+
+    /// Index of the target for `content`, importing it on first use.
+    fn index_for(
+        &mut self,
+        renderer: &mut dyn Renderer,
+        content: &Rc<BufferContent>,
+    ) -> Result<usize, RendererError> {
+        renderer.make_current();
+        self.prune();
+        let Some(dmabuf) = content.dmabuf() else {
+            return Err(RendererError::ImportFailed);
+        };
+        if let Some(index) = self.entries.iter().position(|entry| entry.id == dmabuf.id) {
+            let entry = self.entries.remove(index);
+            self.entries.push(entry);
+            return Ok(self.entries.len() - 1);
+        }
+        let target = renderer.import_output_target(dmabuf)?;
+        if target.width() != dmabuf.width || target.height() != dmabuf.height {
+            return Err(RendererError::TargetFailed);
+        }
+        self.evict_to(CAPTURE_TARGET_CACHE_LIMIT - 1);
+        self.entries.push(CaptureTargetEntry {
+            id: dmabuf.id,
+            content: Rc::downgrade(content),
+            target,
+            last_fence: None,
+        });
+        Ok(self.entries.len() - 1)
+    }
+
+    /// Drop the oldest idle entries until at most `keep` remain. Busy entries stay.
+    fn evict_to(&mut self, keep: usize) {
+        while self.entries.len() > keep {
+            let Some(index) = self
+                .entries
+                .iter()
+                .position(|entry| fence_done(entry.last_fence.as_deref()))
+            else {
+                break;
+            };
+            self.entries.remove(index);
+        }
+    }
+}
+
+/// `true` when there is no fence or it already signaled.
+fn fence_done(fence: Option<&OwnedFd>) -> bool {
+    let Some(fence) = fence else {
+        return true;
+    };
+    let mut pfd = libc::pollfd { fd: fence.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+    ready > 0 && (pfd.revents & libc::POLLIN) != 0
+}
+
+/// Explicit fence when the renderer can export one, else a blocking render.
+pub(crate) fn capture_sync_mode(renderer: &dyn Renderer) -> RenderSyncMode {
+    if renderer.capabilities().explicit_sync {
+        RenderSyncMode::ExplicitInFence
+    } else {
+        RenderSyncMode::BlockingFinishFallback
+    }
+}
+
+/// Make the next render wait for the output render that produced the copy's source.
+pub(crate) fn wait_for_source_render(renderer: &mut dyn Renderer, fence: Option<&OwnedFd>) {
+    let Some(fence) = fence else {
+        return;
+    };
+    let copy = match fence.try_clone() {
+        Ok(copy) => copy,
+        Err(error) => {
+            log::warn!("output fence dup failed ({error}); waiting on the CPU");
+            if let Err(error) = crate::sync::wait_sync_file_cpu(fence.as_fd()) {
+                log::warn!("output fence CPU wait failed: {error}");
+            }
+            return;
+        }
+    };
+    if let Err(error) = renderer.wait_acquire(&AcquireSync::from_sync_file(copy)) {
+        log::warn!("capture copy could not wait for the output render: {error}");
+    }
+}
+
+/// One full-alpha textured quad for a capture recipe. `damage` covers the whole target.
+fn copy_element(
+    texture: Rc<dyn Texture>,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    target_width: i32,
+    target_height: i32,
+    blend: bool,
+) -> FrameElement {
+    let damage = RectI::new(0, 0, target_width.max(1), target_height.max(1))
+        .map(DamageRegion::from_rect)
+        .unwrap_or_else(DamageRegion::new);
+    FrameElement::Texture {
+        phase: FramePhase::Content,
+        element: TextureElement {
+            source: TextureSource::Texture,
+            texture,
+            x,
+            y,
+            width,
+            height,
+            tex_transform: Mat3::identity(),
+            damage,
+            blend,
+            alpha: u8::MAX,
+            alpha_multiplier: u32::MAX,
+            color: None,
+            alpha_mode: 0,
+            yuv: None,
+            mask: TextureMask::None,
+        },
+    }
+}
+
+/// Copy `rect` of an output buffer (`source`, `source_width` x `source_height`) into a
+/// `rect`-sized target, then draw the cursor at `place` (output buffer pixels).
+pub(crate) fn output_copy_recipe(
+    source: Rc<dyn Texture>,
+    source_width: i32,
+    source_height: i32,
+    rect: CapturePixelRect,
+    cursor: Option<(Rc<dyn Texture>, CapturePixelRect)>,
+) -> OutputFrameRecipe {
+    let mut elements = vec![copy_element(
+        source,
+        -rect.x,
+        -rect.y,
+        source_width,
+        source_height,
+        rect.width,
+        rect.height,
+        false,
+    )];
+    if let Some((texture, place)) = cursor {
+        elements.push(copy_element(
+            texture,
+            place.x - rect.x,
+            place.y - rect.y,
+            place.width,
+            place.height,
+            rect.width,
+            rect.height,
+            true,
+        ));
+    }
+    OutputFrameRecipe { elements }
+}
+
+/// Upload the oriented cursor. `None` (logged) leaves the copy without a cursor.
+fn cursor_texture(
+    renderer: &mut dyn Renderer,
+    cursor: &CaptureCursorImage,
+) -> Option<(Rc<dyn Texture>, CapturePixelRect)> {
+    let pixels = crate::capture::oriented_cursor_pixels(cursor)?;
+    match renderer.import_shm(ShmImage {
+        bytes: &pixels.argb,
+        width: pixels.width,
+        height: pixels.height,
+        stride: pixels.stride,
+        fourcc: DrmFourcc::Argb8888,
+    }) {
+        Ok(texture) => Some((texture, pixels.place)),
+        Err(error) => {
+            log::warn!("capture cursor upload failed: {error}");
+            None
+        }
+    }
+}
+
+/// Tell implicit-sync readers of the client buffer to wait for our copy.
+fn attach_write_fence(dmabuf: &DmaBuf, fence: &OwnedFd) {
+    for plane in dmabuf.planes.iter() {
+        if let Err(error) =
+            crate::dmabuf::import_sync_file(&plane.fd, crate::dmabuf::DMA_BUF_SYNC_WRITE, fence)
+        {
+            log::debug!("capture buffer did not take an implicit write fence: {error}");
+            return;
+        }
+    }
+}
+
+/// Make the next render wait until every earlier reader and writer of the client buffer is
+/// done. Vulkan `draw::paint` waits only for the fences of sampled textures, never for its
+/// target's, and the client may still be reading the previous frame from this buffer.
+fn wait_for_previous_users(renderer: &mut dyn Renderer, dmabuf: &DmaBuf) {
+    for plane in dmabuf.planes.iter() {
+        match crate::dmabuf::export_sync_file(&plane.fd, crate::dmabuf::DMA_BUF_SYNC_WRITE) {
+            Ok(fence) => {
+                if let Err(error) = renderer.wait_acquire(&AcquireSync::from_sync_file(fence)) {
+                    log::debug!("capture buffer wait failed: {error}");
+                }
+            }
+            Err(error) if crate::dmabuf::sync_file_export_unsupported(&error) => return,
+            Err(error) => {
+                log::debug!("capture buffer fences could not be exported: {error}");
+                return;
+            }
+        }
+    }
+}
+
+/// Draw `recipe` into the client buffer behind `content`. `Ok(Some(fence))` while the GPU
+/// still writes, `Ok(None)` when it already finished.
+fn render_into(
+    renderer: &mut dyn Renderer,
+    cache: &mut CaptureTargetCache,
+    content: &Rc<BufferContent>,
+    recipe: &OutputFrameRecipe,
+    sync_mode: RenderSyncMode,
+    blur_reference: Option<(i32, i32)>,
+    source_fence: Option<&OwnedFd>,
+) -> Result<Option<OwnedFd>, RendererError> {
+    // Import and size check first: a wait queued before a failure would stay in Vulkan's
+    // pending acquires and delay an unrelated later render.
+    let index = cache.index_for(renderer, content)?;
+    let Some(full) =
+        RectI::new(0, 0, cache.entries[index].target.width(), cache.entries[index].target.height())
+    else {
+        return Err(RendererError::RenderFailed);
+    };
+    let damage = DamageRegion::from_rect(full);
+    wait_for_source_render(renderer, source_fence);
+    if let Some(dmabuf) = content.dmabuf() {
+        wait_for_previous_users(renderer, dmabuf);
+    }
+    let result = {
+        let target: &mut dyn RenderTarget = &mut *cache.entries[index].target;
+        renderer.render(
+            target,
+            RenderFrame {
+                recipe,
+                damage: &damage,
+                preserve_contents: false,
+                presentation_transform: OutputPresentationTransform::FlipY,
+                sync_mode,
+                blur_reference,
+                clear_color: Some([0.0, 0.0, 0.0, 0.0]),
+                linear_blend: None,
+            },
+        )
+    };
+    let completion = match result {
+        Ok(completion) => completion,
+        Err(error) => {
+            log::warn!("capture render into a client dma-buf failed: {error}");
+            cache.entries.remove(index);
+            return Err(error);
+        }
+    };
+    let Some(fence) = completion.in_fence_fd else {
+        cache.entries[index].last_fence = None;
+        return Ok(None);
+    };
+    if let Some(dmabuf) = content.dmabuf() {
+        attach_write_fence(dmabuf, &fence);
+    }
+    match fence.try_clone() {
+        Ok(copy) => {
+            cache.entries[index].last_fence = Some(Rc::new(fence));
+            Ok(Some(copy))
+        }
+        Err(error) => {
+            log::warn!("capture fence dup failed ({error}); waiting on the CPU");
+            if let Err(error) = crate::sync::wait_sync_file_cpu(fence.as_fd()) {
+                log::warn!("capture fence CPU wait failed: {error}");
+            }
+            cache.entries[index].last_fence = None;
+            Ok(None)
+        }
+    }
+}
+
+/// Output capture: copy `rect` of the output buffer `source` into `content`, with the
+/// cursor when `cursor` is given. `source_fence` is the output render's fence; the copy
+/// waits for it once the client buffer is imported.
+pub(crate) fn copy_output_to_dmabuf(
+    renderer: &mut dyn Renderer,
+    cache: &mut CaptureTargetCache,
+    source: Rc<dyn Texture>,
+    source_size: (i32, i32),
+    content: &Rc<BufferContent>,
+    rect: CapturePixelRect,
+    cursor: Option<&CaptureCursorImage>,
+    sync_mode: RenderSyncMode,
+    source_fence: Option<&OwnedFd>,
+) -> Result<Option<OwnedFd>, RendererError> {
+    let cursor = cursor.and_then(|cursor| cursor_texture(renderer, cursor));
+    let recipe = output_copy_recipe(source, source_size.0, source_size.1, rect, cursor);
+    render_into(renderer, cache, content, &recipe, sync_mode, None, source_fence)
+}
+
+/// Toplevel capture: draw the toplevel's recipe, then the cursor, into `content`.
+/// `blur_reference` is the output size, as on the SHM path.
+pub(crate) fn render_toplevel_to_dmabuf(
+    renderer: &mut dyn Renderer,
+    cache: &mut CaptureTargetCache,
+    content: &Rc<BufferContent>,
+    mut recipe: OutputFrameRecipe,
+    cursor: Option<&CaptureCursorImage>,
+    sync_mode: RenderSyncMode,
+    blur_reference: (i32, i32),
+) -> Result<Option<OwnedFd>, RendererError> {
+    if let Some((texture, place)) = cursor.and_then(|cursor| cursor_texture(renderer, cursor)) {
+        let (width, height) = content.dimensions();
+        recipe.elements.push(copy_element(
+            texture,
+            place.x,
+            place.y,
+            place.width,
+            place.height,
+            width,
+            height,
+            true,
+        ));
+    }
+    render_into(renderer, cache, content, &recipe, sync_mode, Some(blur_reference), None)
+}
+
 /// Constraints for tests: DRM id 1 (the device of `test_output_drm1`), dev_t `0xe280`.
 #[cfg(test)]
 pub(crate) fn test_constraints(formats: &[(DrmFourcc, &[u64])]) -> CaptureDmabufConstraints {
@@ -476,5 +857,372 @@ mod tests {
         let modifiers = modifier_array(&[1, 2]);
         assert_eq!(modifiers.0.len(), 16);
         assert_eq!(modifiers.0[..8], 1u64.to_ne_bytes());
+    }
+
+    fn pipe_pair() -> (OwnedFd, OwnedFd) {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    }
+
+    fn dev_null_fence() -> OwnedFd {
+        OwnedFd::from(std::fs::File::open("/dev/null").unwrap())
+    }
+
+    fn test_cursor() -> CaptureCursorImage {
+        CaptureCursorImage {
+            local_x: 0,
+            local_y: 0,
+            width: 1,
+            height: 1,
+            pixel_width: 1,
+            pixel_height: 1,
+            stride: 4,
+            argb: vec![1, 2, 3, 255],
+            mode_width: 4,
+            mode_height: 2,
+            scale: crate::state::FractionalScale::ONE,
+            transform: 0,
+        }
+    }
+
+    #[test]
+    fn the_output_copy_recipe_crops_the_source_and_places_the_cursor() {
+        let recipe = output_copy_recipe(
+            crate::render::inert_texture(),
+            640,
+            480,
+            CapturePixelRect { x: 10, y: 20, width: 100, height: 50 },
+            Some((
+                crate::render::inert_texture(),
+                CapturePixelRect { x: 30, y: 25, width: 24, height: 24 },
+            )),
+        );
+        assert_eq!(recipe.elements.len(), 2);
+        let FrameElement::Texture { element: source, .. } = &recipe.elements[0] else {
+            panic!("the source is a texture element");
+        };
+        assert_eq!((source.x, source.y, source.width, source.height), (-10, -20, 640, 480));
+        assert!(!source.blend);
+        assert_eq!(source.damage.extents(), RectI::new(0, 0, 100, 50));
+        let FrameElement::Texture { element: cursor, .. } = &recipe.elements[1] else {
+            panic!("the cursor is a texture element");
+        };
+        assert_eq!((cursor.x, cursor.y, cursor.width, cursor.height), (20, 5, 24, 24));
+        assert!(cursor.blend);
+        assert_eq!(cursor.damage.extents(), RectI::new(0, 0, 100, 50));
+
+        let without = output_copy_recipe(
+            crate::render::inert_texture(),
+            640,
+            480,
+            CapturePixelRect { x: 0, y: 0, width: 100, height: 50 },
+            None,
+        );
+        assert_eq!(without.elements.len(), 1);
+    }
+
+    #[test]
+    fn a_capture_target_is_imported_once_and_dropped_with_its_buffer() {
+        let mut renderer = crate::render::mock::MockRenderer::default();
+        let mut cache = CaptureTargetCache::default();
+        let c = content(4, 2, crate::drm::XRGB8888, 0);
+        let rect = CapturePixelRect { x: 0, y: 0, width: 4, height: 2 };
+        for _ in 0..2 {
+            let result = copy_output_to_dmabuf(
+                &mut renderer,
+                &mut cache,
+                crate::render::inert_texture(),
+                (4, 2),
+                &c,
+                rect,
+                None,
+                RenderSyncMode::BlockingFinishFallback,
+                None,
+            );
+            assert!(result.unwrap().is_none());
+        }
+        assert_eq!(renderer.output_import_count(), 1);
+        assert_eq!(renderer.live_targets(), 1);
+        assert_eq!(renderer.rendered_element_counts(), vec![1, 1]);
+        assert!(!cache.is_empty());
+        drop(c);
+        cache.prune();
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+        assert_eq!(renderer.live_targets(), 0);
+    }
+
+    #[test]
+    fn a_busy_target_outlives_its_buffer_until_the_fence_signals() {
+        let mut renderer = crate::render::mock::MockRenderer::default();
+        let mut cache = CaptureTargetCache::default();
+        let c = content(4, 2, crate::drm::XRGB8888, 0);
+        let rect = CapturePixelRect { x: 0, y: 0, width: 4, height: 2 };
+        copy_output_to_dmabuf(
+            &mut renderer,
+            &mut cache,
+            crate::render::inert_texture(),
+            (4, 2),
+            &c,
+            rect,
+            None,
+            RenderSyncMode::BlockingFinishFallback,
+            None,
+        )
+        .unwrap();
+        let (read, write) = pipe_pair();
+        cache.entries[0].last_fence = Some(Rc::new(read));
+        drop(c);
+        cache.prune();
+        assert_eq!(cache.len(), 1);
+        assert_eq!(unsafe { libc::write(write.as_raw_fd(), [1u8].as_ptr().cast(), 1) }, 1);
+        cache.prune();
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn the_cache_keeps_at_most_sixteen_idle_targets() {
+        let mut renderer = crate::render::mock::MockRenderer::default();
+        let mut cache = CaptureTargetCache::default();
+        let contents: Vec<_> = (0..17)
+            .map(|_| content(4, 2, crate::drm::XRGB8888, 0))
+            .collect();
+        let rect = CapturePixelRect { x: 0, y: 0, width: 4, height: 2 };
+        for c in &contents {
+            copy_output_to_dmabuf(
+                &mut renderer,
+                &mut cache,
+                crate::render::inert_texture(),
+                (4, 2),
+                c,
+                rect,
+                None,
+                RenderSyncMode::BlockingFinishFallback,
+                None,
+            )
+            .unwrap();
+        }
+        assert_eq!(cache.len(), CAPTURE_TARGET_CACHE_LIMIT);
+        assert_eq!(renderer.live_targets(), 16);
+    }
+
+    #[test]
+    fn an_explicit_fence_is_returned_and_kept() {
+        let mut renderer = crate::render::mock::MockRenderer::default();
+        renderer.return_explicit_fences();
+        let mut cache = CaptureTargetCache::default();
+        let c = content(4, 2, crate::drm::XRGB8888, 0);
+        let rect = CapturePixelRect { x: 0, y: 0, width: 4, height: 2 };
+        let result = copy_output_to_dmabuf(
+            &mut renderer,
+            &mut cache,
+            crate::render::inert_texture(),
+            (4, 2),
+            &c,
+            rect,
+            None,
+            RenderSyncMode::ExplicitInFence,
+            None,
+        );
+        assert!(result.unwrap().is_some());
+        assert!(cache.entries[0].last_fence.is_some());
+    }
+
+    #[test]
+    fn a_failed_render_drops_the_target() {
+        let mut renderer = crate::render::mock::MockRenderer::default();
+        renderer.fail_render();
+        let mut cache = CaptureTargetCache::default();
+        let c = content(4, 2, crate::drm::XRGB8888, 0);
+        let rect = CapturePixelRect { x: 0, y: 0, width: 4, height: 2 };
+        let result = copy_output_to_dmabuf(
+            &mut renderer,
+            &mut cache,
+            crate::render::inert_texture(),
+            (4, 2),
+            &c,
+            rect,
+            None,
+            RenderSyncMode::BlockingFinishFallback,
+            None,
+        );
+        assert!(matches!(result, Err(RendererError::RenderFailed)));
+        assert_eq!(cache.len(), 0);
+        assert_eq!(renderer.live_targets(), 0);
+    }
+
+    #[test]
+    fn an_import_failure_or_a_size_mismatch_is_reported() {
+        let rect = CapturePixelRect { x: 0, y: 0, width: 4, height: 2 };
+        let c = content(4, 2, crate::drm::XRGB8888, 0);
+
+        let mut renderer = crate::render::mock::MockRenderer::default();
+        renderer.fail_output_import_at(0);
+        let mut cache = CaptureTargetCache::default();
+        let result = copy_output_to_dmabuf(
+            &mut renderer,
+            &mut cache,
+            crate::render::inert_texture(),
+            (4, 2),
+            &c,
+            rect,
+            None,
+            RenderSyncMode::BlockingFinishFallback,
+            None,
+        );
+        assert!(matches!(result, Err(RendererError::TargetFailed)));
+
+        let mut renderer = crate::render::mock::MockRenderer::default();
+        renderer.override_target_size(8, 8);
+        let mut cache = CaptureTargetCache::default();
+        let result = copy_output_to_dmabuf(
+            &mut renderer,
+            &mut cache,
+            crate::render::inert_texture(),
+            (4, 2),
+            &c,
+            rect,
+            None,
+            RenderSyncMode::BlockingFinishFallback,
+            None,
+        );
+        assert!(matches!(result, Err(RendererError::TargetFailed)));
+        assert_eq!(renderer.live_targets(), 0);
+    }
+
+    #[test]
+    fn a_painted_copy_uploads_and_draws_the_cursor() {
+        let mut renderer = crate::render::mock::MockRenderer::default();
+        let mut cache = CaptureTargetCache::default();
+        let c = content(4, 2, crate::drm::XRGB8888, 0);
+        let rect = CapturePixelRect { x: 0, y: 0, width: 4, height: 2 };
+        let cursor = test_cursor();
+        copy_output_to_dmabuf(
+            &mut renderer,
+            &mut cache,
+            crate::render::inert_texture(),
+            (4, 2),
+            &c,
+            rect,
+            Some(&cursor),
+            RenderSyncMode::BlockingFinishFallback,
+            None,
+        )
+        .unwrap();
+        assert_eq!(renderer.rendered_element_counts(), vec![2]);
+        assert_eq!(renderer.shm_import_count(), 1);
+    }
+
+    #[test]
+    fn a_failed_import_queues_no_wait() {
+        let rect = CapturePixelRect { x: 0, y: 0, width: 4, height: 2 };
+        let c = content(4, 2, crate::drm::XRGB8888, 0);
+        let fence = dev_null_fence();
+
+        let mut renderer = crate::render::mock::MockRenderer::default();
+        renderer.fail_output_import_at(0);
+        let mut cache = CaptureTargetCache::default();
+        let result = copy_output_to_dmabuf(
+            &mut renderer,
+            &mut cache,
+            crate::render::inert_texture(),
+            (4, 2),
+            &c,
+            rect,
+            None,
+            RenderSyncMode::BlockingFinishFallback,
+            Some(&fence),
+        );
+        assert!(matches!(result, Err(RendererError::TargetFailed)));
+        assert_eq!(renderer.wait_acquire_count(), 0);
+
+        let mut renderer = crate::render::mock::MockRenderer::default();
+        let mut cache = CaptureTargetCache::default();
+        copy_output_to_dmabuf(
+            &mut renderer,
+            &mut cache,
+            crate::render::inert_texture(),
+            (4, 2),
+            &c,
+            rect,
+            None,
+            RenderSyncMode::BlockingFinishFallback,
+            Some(&fence),
+        )
+        .unwrap();
+        assert_eq!(renderer.wait_acquire_count(), 1);
+    }
+
+    #[test]
+    fn the_copy_waits_for_the_output_render_fence() {
+        let mut renderer = crate::render::mock::MockRenderer::default();
+        wait_for_source_render(&mut renderer, None);
+        assert_eq!(renderer.wait_acquire_count(), 0);
+        let fence = dev_null_fence();
+        wait_for_source_render(&mut renderer, Some(&fence));
+        assert_eq!(renderer.wait_acquire_count(), 1);
+    }
+
+    #[test]
+    fn toplevel_render_appends_the_cursor() {
+        let mut renderer = crate::render::mock::MockRenderer::default();
+        let mut cache = CaptureTargetCache::default();
+        let c = content(4, 2, crate::drm::XRGB8888, 0);
+        let cursor = test_cursor();
+        let result = render_toplevel_to_dmabuf(
+            &mut renderer,
+            &mut cache,
+            &c,
+            OutputFrameRecipe::default(),
+            Some(&cursor),
+            RenderSyncMode::BlockingFinishFallback,
+            (4, 2),
+        );
+        assert!(result.unwrap().is_none());
+        assert_eq!(renderer.rendered_element_counts(), vec![1]);
+
+        let recipe = OutputFrameRecipe {
+            elements: vec![copy_element(crate::render::inert_texture(), 0, 0, 4, 2, 4, 2, false)],
+        };
+        render_toplevel_to_dmabuf(
+            &mut renderer,
+            &mut cache,
+            &c,
+            recipe,
+            None,
+            RenderSyncMode::BlockingFinishFallback,
+            (4, 2),
+        )
+        .unwrap();
+        assert_eq!(renderer.rendered_element_counts(), vec![1, 1]);
+    }
+
+    #[test]
+    fn the_client_buffer_wait_is_skipped_when_the_kernel_cannot_export() {
+        let mut renderer = crate::render::mock::MockRenderer::default();
+        let mut cache = CaptureTargetCache::default();
+        let c = content(4, 2, crate::drm::XRGB8888, 0);
+        let rect = CapturePixelRect { x: 0, y: 0, width: 4, height: 2 };
+        copy_output_to_dmabuf(
+            &mut renderer,
+            &mut cache,
+            crate::render::inert_texture(),
+            (4, 2),
+            &c,
+            rect,
+            None,
+            RenderSyncMode::BlockingFinishFallback,
+            None,
+        )
+        .unwrap();
+        assert_eq!(renderer.wait_acquire_count(), 0);
+    }
+
+    #[test]
+    fn capture_sync_mode_follows_the_renderer() {
+        let renderer = crate::render::mock::MockRenderer::default();
+        assert!(matches!(capture_sync_mode(&renderer), RenderSyncMode::BlockingFinishFallback));
     }
 }

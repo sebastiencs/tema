@@ -503,6 +503,8 @@ pub struct Drm {
     /// 1x1 textures of single-pixel buffers. Declared before `renderer` so the
     /// textures drop first, while `Drm::drop` keeps the context current.
     single_pixel_textures: crate::render::single_pixel::SinglePixelTextures,
+    /// Client capture dma-bufs imported as render targets. Dropped before `renderer`.
+    capture_targets: crate::capture_dmabuf::CaptureTargetCache,
     renderer: Box<dyn Renderer>,
     gbm: GbmDevice,
     driver: Driver,
@@ -536,6 +538,7 @@ impl Drop for Drm {
         }
         self.renderer.make_current();
         self.outputs.clear();
+        self.capture_targets.clear_blocking();
     }
 }
 
@@ -2907,6 +2910,7 @@ impl Drm {
             resources,
             outputs,
             single_pixel_textures: Default::default(),
+            capture_targets: Default::default(),
             renderer,
             gbm,
             driver,
@@ -3630,6 +3634,15 @@ impl Drm {
     pub(crate) fn output_buffer_sampleable(&self, drm_crtc_id: u32) -> bool {
         self.output(drm_crtc_id)
             .is_some_and(|output| output.render_buffer().capture_sampleable)
+    }
+
+    /// Drop imported capture targets whose buffer is gone and whose last copy finished.
+    pub(crate) fn prune_capture_targets(&mut self) {
+        if self.capture_targets.is_empty() {
+            return;
+        }
+        self.renderer.make_current();
+        self.capture_targets.prune();
     }
 
     fn render_output(
@@ -5391,6 +5404,7 @@ impl Drm {
             !is_cursor && crate::capture_dmabuf::probe_capture_sampleable(renderer, dmabuf);
 
         Ok(RenderBuffer {
+            capture_source: None,
             width,
             height,
             capture_sampleable,
@@ -5948,6 +5962,8 @@ mod gem_import_tests {
 /// One scanout buffer. Drop deletes the GPU target, then the DRM framebuffer, then the GBM BO.
 #[derive(Debug)]
 struct RenderBuffer {
+    /// This buffer imported as a texture for capture copies. Dropped first.
+    capture_source: Option<Rc<dyn Texture>>,
     width: i32,
     height: i32,
     /// This buffer imports as a sampled texture, so dma-buf captures can copy from it.
@@ -5969,6 +5985,7 @@ impl RenderBuffer {
 
 impl Drop for RenderBuffer {
     fn drop(&mut self) {
+        self.capture_source = None;
         unsafe {
             ManuallyDrop::drop(&mut self.target);
             ManuallyDrop::drop(&mut self.drm_fb);
@@ -6810,6 +6827,22 @@ fn read_output_capture_copies(
             }
         })
         .collect()
+}
+
+/// Texture view of an output render buffer, imported once. Capture copies sample it.
+fn render_buffer_capture_source(
+    renderer: &mut dyn Renderer,
+    buffer: &mut RenderBuffer,
+) -> Result<Rc<dyn Texture>, crate::render::RendererError> {
+    if let Some(texture) = &buffer.capture_source {
+        return Ok(Rc::clone(texture));
+    }
+    let Some(dmabuf) = buffer.bo.dmabuf() else {
+        return Err(crate::render::RendererError::ImportFailed);
+    };
+    let texture = renderer.import_dmabuf(dmabuf)?;
+    buffer.capture_source = Some(Rc::clone(&texture));
+    Ok(texture)
 }
 
 struct PreparedToplevelCapture {

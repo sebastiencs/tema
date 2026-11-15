@@ -273,7 +273,7 @@ impl Renderer for GlesRenderer {
         self.context.bind();
         let image = self.context.import_dmabuf(source)?;
         log::debug!("GLES output import created EGL image: id={:?}", source.id);
-        let mut framebuffer = self.context.make_fb_from_image(&image, source);
+        let mut framebuffer = self.context.make_fb_from_image(&image, source)?;
         log::debug!("GLES output import created framebuffer: id={:?}", source.id);
         // The renderbuffer already refers to this image. Holding the image keeps
         // that storage alive without also binding it as a texture.
@@ -326,6 +326,7 @@ impl Renderer for GlesRenderer {
                 frame.presentation_transform,
                 frame.clear_color,
                 frame.linear_blend,
+                frame.blur_reference,
             ));
         }
         let Some(offscreen) = target.as_any().downcast_ref::<OffscreenColorTarget>() else {

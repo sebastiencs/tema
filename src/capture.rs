@@ -1371,6 +1371,31 @@ fn orient_cursor(cursor: &CaptureCursorImage) -> Option<OrientedCursor> {
     })
 }
 
+/// The cursor rotated into the capture's buffer orientation, and where it lands in buffer
+/// pixels. `argb` is premultiplied DRM `ARGB8888` bytes.
+pub(crate) struct OrientedCursorPixels {
+    pub place: CapturePixelRect,
+    pub width: i32,
+    pub height: i32,
+    pub stride: usize,
+    pub argb: Vec<u8>,
+}
+
+pub(crate) fn oriented_cursor_pixels(cursor: &CaptureCursorImage) -> Option<OrientedCursorPixels> {
+    let oriented = orient_cursor(cursor)?;
+    let place = cursor_buffer_rect(cursor)?;
+    if place.width <= 0 || place.height <= 0 {
+        return None;
+    }
+    Some(OrientedCursorPixels {
+        place,
+        width: oriented.width,
+        height: oriented.height,
+        stride: oriented.stride,
+        argb: oriented.argb,
+    })
+}
+
 fn cursor_buffer_rect(cursor: &CaptureCursorImage) -> Option<CapturePixelRect> {
     if cursor.mode_width <= 0 || cursor.mode_height <= 0 {
         return None;
