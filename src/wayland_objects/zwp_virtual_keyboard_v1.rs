@@ -123,7 +123,7 @@ impl Object for ZwpVirtualKeyboardV1 {
                     );
                     return Ok(());
                 }
-                let text = match map_keymap(fd.as_raw_fd(), size as usize) {
+                let text = match read_keymap(fd.as_raw_fd(), size as usize) {
                     Ok(text) => text,
                     Err(message) => {
                         self.invalid(client, dispatcher, &message);
@@ -268,23 +268,47 @@ impl Object for ZwpVirtualKeyboardV1 {
     }
 }
 
-fn map_keymap(fd: std::os::fd::RawFd, size: usize) -> Result<String, String> {
-    let ptr = unsafe {
-        libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_PRIVATE, fd, 0)
-    };
-    if ptr == libc::MAP_FAILED {
+/// Reads the keymap into owned memory. The fd is never mapped: a client can
+/// shrink its file at any time, and touching a mapping past the end of the
+/// file raises `SIGBUS`.
+fn read_keymap(fd: std::os::fd::RawFd, size: usize) -> Result<String, String> {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut stat) } == -1 {
         return Err(format!(
-            "zwp_virtual_keyboard_v1.keymap mmap failed: {}",
+            "zwp_virtual_keyboard_v1.keymap fstat failed: {}",
             std::io::Error::last_os_error()
         ));
     }
-    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, size) }.to_vec();
-    let unmap = unsafe { libc::munmap(ptr, size) };
-    if unmap == -1 {
-        return Err(format!(
-            "zwp_virtual_keyboard_v1.keymap munmap failed: {}",
-            std::io::Error::last_os_error()
-        ));
+    if u64::try_from(stat.st_size).unwrap_or(0) < size as u64 {
+        return Err("zwp_virtual_keyboard_v1.keymap file is smaller than its size".to_string());
+    }
+    let mut bytes = vec![0u8; size];
+    let mut filled = 0;
+    while filled < size {
+        let read = unsafe {
+            libc::pread(
+                fd,
+                bytes[filled..].as_mut_ptr().cast(),
+                size - filled,
+                filled as libc::off_t,
+            )
+        };
+        match read {
+            -1 => {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("zwp_virtual_keyboard_v1.keymap read failed: {error}"));
+            }
+            // Truncated after the `fstat`.
+            0 => {
+                return Err(
+                    "zwp_virtual_keyboard_v1.keymap file is smaller than its size".to_string()
+                )
+            }
+            read => filled += read as usize,
+        }
     }
     if bytes.last() != Some(&0) {
         return Err("zwp_virtual_keyboard_v1.keymap is not NUL terminated".to_string());
@@ -555,6 +579,57 @@ xkb_symbols "(unnamed)" {
             .unwrap();
         assert!(closed(&fixture.dispatcher, fixture.vk.client_id()));
         assert_eq!(error_code(&fixture.dispatcher), Some(0));
+    }
+
+    #[test]
+    fn a_keymap_file_smaller_than_its_size_disconnects_without_touching_a_mapping() {
+        // Two bytes of file, two pages of declared size.
+        let mut fixture = new_fixture();
+        call(
+            &mut fixture.vk,
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            40,
+            0,
+            &[wl_keyboard::KeymapFormat::XkbV1 as u32, 8192],
+            Some(dummy_fd()),
+        )
+        .unwrap();
+        assert!(closed(&fixture.dispatcher, fixture.vk.client_id()));
+        assert_eq!(error_code(&fixture.dispatcher), Some(wl_display::Error::InvalidMethod as u32));
+
+        // An empty file.
+        let mut fixture = new_fixture();
+        let empty = unsafe { libc::memfd_create(c"keymap".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(empty >= 0);
+        call(
+            &mut fixture.vk,
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            40,
+            0,
+            &[wl_keyboard::KeymapFormat::XkbV1 as u32, 16],
+            Some(unsafe { OwnedFd::from_raw_fd(empty) }),
+        )
+        .unwrap();
+        assert!(closed(&fixture.dispatcher, fixture.vk.client_id()));
+        assert_eq!(error_code(&fixture.dispatcher), Some(wl_display::Error::InvalidMethod as u32));
+
+        // A pipe has no size and cannot be read at an offset.
+        let mut fixture = new_fixture();
+        let (read_end, _write_end) = std::io::pipe().unwrap();
+        call(
+            &mut fixture.vk,
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            40,
+            0,
+            &[wl_keyboard::KeymapFormat::XkbV1 as u32, 16],
+            Some(OwnedFd::from(read_end)),
+        )
+        .unwrap();
+        assert!(closed(&fixture.dispatcher, fixture.vk.client_id()));
+        assert_eq!(error_code(&fixture.dispatcher), Some(wl_display::Error::InvalidMethod as u32));
     }
 
     #[test]
