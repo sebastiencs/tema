@@ -1475,7 +1475,9 @@ pub(crate) fn output_copy_specs(
 ) -> Vec<OutputCopySpec> {
     let mut specs = Vec::new();
     for (job_id, job) in &capture.jobs {
-        if job.status != CaptureJobStatus::Queued || job.target != CaptureTarget::Output(output_id)
+        if job.status != CaptureJobStatus::Queued
+            || job.target != CaptureTarget::Output(output_id)
+            || job.kind != CaptureBufferKind::Shm
         {
             continue;
         }
@@ -1510,6 +1512,23 @@ pub(crate) struct RenderedOutputCopy {
     pub read_ok: bool,
 }
 
+/// One queued dma-buf output job for the GPU copy.
+#[derive(Clone, Debug)]
+pub(crate) struct DmabufCopyJob {
+    pub job_id: CaptureJobId,
+    /// Render-buffer pixels to copy; also the destination size.
+    pub rect: CapturePixelRect,
+    pub cursor: CaptureCursor,
+    pub content: Rc<crate::buffer_content::BufferContent>,
+}
+
+/// What the GPU copy did for one job: `Ok(Some(fence))` still on the GPU.
+#[derive(Debug)]
+pub(crate) struct DmabufCopyResult {
+    pub job_id: CaptureJobId,
+    pub result: Result<Option<OwnedFd>, crate::render::RendererError>,
+}
+
 /// Write copies taken from the composed framebuffer. Each job finishes once.
 pub(crate) fn apply_rendered_output(
     capture: &mut CaptureRegistry,
@@ -1528,7 +1547,9 @@ pub(crate) fn apply_rendered_output(
         let Some(job) = capture.jobs.get(&copy.job_id) else {
             continue;
         };
-        if job.status != CaptureJobStatus::Queued || job.target != CaptureTarget::Output(output_id)
+        if job.status != CaptureJobStatus::Queued
+            || job.target != CaptureTarget::Output(output_id)
+            || job.kind != CaptureBufferKind::Shm
         {
             continue;
         }
@@ -1600,6 +1621,7 @@ pub(crate) fn apply_rendered_output(
                 && job.status == CaptureJobStatus::Queued
                 && job.target == CaptureTarget::Output(output_id)
                 && job.pixel_rect.is_some()
+                && job.kind == CaptureBufferKind::Shm
         })
         .map(|(id, _)| *id)
         .collect();
@@ -1607,6 +1629,165 @@ pub(crate) fn apply_rendered_output(
         if let Some(job) = capture.jobs.get_mut(&job_id) {
             job.status = CaptureJobStatus::Failed;
         }
+    }
+}
+
+/// Dma-buf jobs this output's frame must copy on the GPU. A job whose `wl_buffer` is gone
+/// is skipped and fails as a leftover in `apply_dmabuf_output_copies`.
+pub(crate) fn output_dmabuf_jobs(
+    capture: &CaptureRegistry,
+    objects: &crate::indexmap::IndexMap<crate::state::ObjectId, Box<dyn crate::object::Object>>,
+    output_id: OutputId,
+) -> Vec<DmabufCopyJob> {
+    let mut jobs = Vec::new();
+    for (job_id, job) in &capture.jobs {
+        if job.status != CaptureJobStatus::Queued
+            || job.target != CaptureTarget::Output(output_id)
+            || !matches!(job.kind, CaptureBufferKind::Dmabuf { .. })
+        {
+            continue;
+        }
+        let Some(rect) = job.pixel_rect else {
+            continue;
+        };
+        let Some(buffer) = objects
+            .try_ref_object::<crate::wayland_objects::wl_buffer::WlBuffer>(job.buffer.object_id())
+        else {
+            continue;
+        };
+        let content = buffer.content().clone();
+        if content.dmabuf().is_none() {
+            continue;
+        }
+        jobs.push(DmabufCopyJob { job_id: *job_id, rect, cursor: job.cursor, content });
+    }
+    jobs
+}
+
+/// A dma-buf job of `device` is queued or on the GPU. Target pruning waits until there
+/// is none, so a recording never pays a Vulkan `device_wait_idle` in the middle.
+pub(crate) fn dmabuf_jobs_pending(capture: &CaptureRegistry, device: DrmId) -> bool {
+    capture.jobs.values().any(|job| {
+        matches!(job.status, CaptureJobStatus::Queued | CaptureJobStatus::Rendering)
+            && job.kind == CaptureBufferKind::Dmabuf { device }
+    })
+}
+
+fn rejects_buffer(error: &crate::render::RendererError) -> bool {
+    matches!(
+        error,
+        crate::render::RendererError::ImportFailed
+            | crate::render::RendererError::UnsupportedFormat
+            | crate::render::RendererError::TargetFailed
+    )
+}
+
+fn mark_failed(capture: &mut CaptureRegistry, job_id: CaptureJobId, buffer_rejected: bool) {
+    if let Some(job) = capture.jobs.get_mut(&job_id) {
+        job.status = CaptureJobStatus::Failed;
+        job.buffer_rejected = buffer_rejected;
+    }
+}
+
+/// Record the sample, then mark the job written, or rendering while its fence is pending.
+fn finish_gpu_job(
+    capture: &mut CaptureRegistry,
+    job_id: CaptureJobId,
+    rect: CapturePixelRect,
+    damage: Vec<CapturePixelRect>,
+    fence: Option<OwnedFd>,
+    timestamp: CaptureTimestamp,
+) {
+    capture.samples.insert(
+        job_id,
+        CaptureSample {
+            rect,
+            stride: 0,
+            flags: 0,
+            tv_sec_hi: (timestamp.sec >> 32) as u32,
+            tv_sec_lo: timestamp.sec as u32,
+            tv_nsec: timestamp.nsec,
+            damage,
+        },
+    );
+    if let Some(job) = capture.jobs.get_mut(&job_id) {
+        match fence {
+            Some(fence) => {
+                job.status = CaptureJobStatus::Rendering;
+                job.fence = Some(Rc::new(fence));
+            }
+            None => job.status = CaptureJobStatus::Written,
+        }
+    }
+}
+
+/// Record GPU copies of this output's frame. Same rect and damage rules as
+/// `apply_rendered_output`. Untouched dma-buf jobs of this output fail.
+pub(crate) fn apply_dmabuf_output_copies(
+    capture: &mut CaptureRegistry,
+    output_id: OutputId,
+    mode_width: i32,
+    mode_height: i32,
+    scale: crate::state::FractionalScale,
+    transform: i32,
+    frame_damage: &[CapturePixelRect],
+    results: Vec<DmabufCopyResult>,
+    timestamp: CaptureTimestamp,
+) {
+    let touched: BTreeSet<_> = results.iter().map(|copy| copy.job_id).collect();
+    for DmabufCopyResult { job_id, result } in results {
+        let Some(job) = capture.jobs.get(&job_id) else {
+            continue;
+        };
+        if job.status != CaptureJobStatus::Queued
+            || job.target != CaptureTarget::Output(output_id)
+            || job.kind == CaptureBufferKind::Shm
+        {
+            continue;
+        }
+        let Some(stored) = job.pixel_rect else {
+            continue;
+        };
+        let region = job.logical_region;
+        let with_damage = job.with_damage;
+        let cursor = job.cursor;
+        let client_id = job.buffer.client_id();
+        if output_capture_rect(mode_width, mode_height, scale, transform, region) != Some(stored) {
+            mark_failed(capture, job_id, false);
+            continue;
+        }
+        let fence = match result {
+            Ok(fence) => fence,
+            Err(error) => {
+                mark_failed(capture, job_id, rejects_buffer(&error));
+                continue;
+            }
+        };
+        let damage = take_capture_damage(
+            capture,
+            client_id,
+            output_id,
+            cursor,
+            stored,
+            with_damage,
+            frame_damage,
+        );
+        finish_gpu_job(capture, job_id, stored, damage, fence, timestamp);
+    }
+    let leftovers: Vec<_> = capture
+        .jobs
+        .iter()
+        .filter(|(id, job)| {
+            !touched.contains(id)
+                && job.status == CaptureJobStatus::Queued
+                && job.target == CaptureTarget::Output(output_id)
+                && job.pixel_rect.is_some()
+                && job.kind != CaptureBufferKind::Shm
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    for job_id in leftovers {
+        mark_failed(capture, job_id, false);
     }
 }
 
@@ -5231,6 +5412,203 @@ mod tests {
         assert_eq!(state.capture.jobs[&job].status, CaptureJobStatus::Written);
         finish_dmabuf_capture(&mut state, &mut dispatcher, job, false);
         assert_eq!(state.capture.jobs[&job].status, CaptureJobStatus::Written);
+    }
+
+    #[test]
+    fn the_shm_pass_leaves_dmabuf_jobs_to_the_gpu_copy() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        let buffer = insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let job = submit_output_capture(
+            &mut state,
+            &mut dispatcher,
+            output_id,
+            buffer,
+            CaptureCursor::Painted,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(output_copy_specs(&state.capture, &state.objects, output_id).is_empty());
+        apply_rendered_output(
+            &mut state.capture,
+            &state.objects,
+            output_id,
+            640,
+            480,
+            crate::state::FractionalScale::ONE,
+            0,
+            &[],
+            vec![],
+            CaptureTimestamp { sec: 1, nsec: 0 },
+        );
+        assert_eq!(state.capture.jobs[&job].status, CaptureJobStatus::Queued);
+        let jobs = output_dmabuf_jobs(&state.capture, &state.objects, output_id);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].job_id, job);
+        assert_eq!(jobs[0].rect, CapturePixelRect { x: 0, y: 0, width: 640, height: 480 });
+        assert_eq!(jobs[0].cursor, CaptureCursor::Painted);
+    }
+
+    #[test]
+    fn gpu_copy_results_finish_wait_or_fail_their_jobs() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let mut jobs = Vec::new();
+        for id in [40, 41, 42, 43] {
+            let buffer = insert_dmabuf_buffer(
+                &mut client,
+                &mut state,
+                id,
+                640,
+                480,
+                crate::drm::XRGB8888,
+                crate::drm::Modifier::LINEAR,
+            );
+            jobs.push(
+                submit_output_capture(
+                    &mut state,
+                    &mut dispatcher,
+                    output_id,
+                    buffer,
+                    CaptureCursor::Hidden,
+                    None,
+                    true,
+                )
+                .unwrap(),
+            );
+        }
+        let (a, b, c, d) = (jobs[0], jobs[1], jobs[2], jobs[3]);
+        let (read, _write) = pipe_pair();
+        let full = CapturePixelRect { x: 0, y: 0, width: 640, height: 480 };
+        apply_dmabuf_output_copies(
+            &mut state.capture,
+            output_id,
+            640,
+            480,
+            crate::state::FractionalScale::ONE,
+            0,
+            &[full],
+            vec![
+                DmabufCopyResult { job_id: a, result: Ok(None) },
+                DmabufCopyResult { job_id: b, result: Ok(Some(read)) },
+                DmabufCopyResult {
+                    job_id: c,
+                    result: Err(crate::render::RendererError::ImportFailed),
+                },
+            ],
+            CaptureTimestamp { sec: 3, nsec: 4 },
+        );
+        assert_eq!(state.capture.jobs[&a].status, CaptureJobStatus::Written);
+        let sample = &state.capture.samples[&a];
+        assert_eq!(sample.damage, vec![full]);
+        assert_eq!(sample.tv_sec_lo, 3);
+        assert_eq!(state.capture.jobs[&b].status, CaptureJobStatus::Rendering);
+        assert!(state.capture.jobs[&b].fence.is_some());
+        assert!(state.capture.samples.contains_key(&b));
+        assert_eq!(state.capture.jobs[&c].status, CaptureJobStatus::Failed);
+        assert!(state.capture.jobs[&c].buffer_rejected);
+        assert_eq!(state.capture.jobs[&d].status, CaptureJobStatus::Failed);
+        assert!(!state.capture.jobs[&d].buffer_rejected);
+        start_capture_fence_waiters(&mut state, &mut dispatcher);
+        assert_eq!(
+            dispatcher.test_count_queued_action::<crate::capture_dmabuf::CaptureFenceWaiterAction>(
+                |action| matches!(action, crate::capture_dmabuf::CaptureFenceWaiterAction::Start)
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn dmabuf_jobs_pending_follows_the_device() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        let buffer = insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let job = submit_output_capture(
+            &mut state,
+            &mut dispatcher,
+            output_id,
+            buffer,
+            CaptureCursor::Hidden,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(dmabuf_jobs_pending(&state.capture, DrmId::from(1usize)));
+        assert!(!dmabuf_jobs_pending(&state.capture, DrmId::from(2usize)));
+        let full = CapturePixelRect { x: 0, y: 0, width: 640, height: 480 };
+        apply_dmabuf_output_copies(
+            &mut state.capture,
+            output_id,
+            640,
+            480,
+            crate::state::FractionalScale::ONE,
+            0,
+            &[full],
+            vec![DmabufCopyResult { job_id: job, result: Ok(None) }],
+            CaptureTimestamp { sec: 1, nsec: 0 },
+        );
+        assert!(!dmabuf_jobs_pending(&state.capture, DrmId::from(1usize)));
+        assert!(!dmabuf_jobs_pending(&state.capture, DrmId::from(2usize)));
+    }
+
+    #[test]
+    fn a_gpu_copy_for_a_resized_output_fails() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        let buffer = insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let job = submit_output_capture(
+            &mut state,
+            &mut dispatcher,
+            output_id,
+            buffer,
+            CaptureCursor::Hidden,
+            None,
+            true,
+        )
+        .unwrap();
+        let full = CapturePixelRect { x: 0, y: 0, width: 640, height: 480 };
+        apply_dmabuf_output_copies(
+            &mut state.capture,
+            output_id,
+            320,
+            240,
+            crate::state::FractionalScale::ONE,
+            0,
+            &[full],
+            vec![DmabufCopyResult { job_id: job, result: Ok(None) }],
+            CaptureTimestamp { sec: 1, nsec: 0 },
+        );
+        assert_eq!(state.capture.jobs[&job].status, CaptureJobStatus::Failed);
+        assert!(!state.capture.samples.contains_key(&job));
     }
 
     #[test]

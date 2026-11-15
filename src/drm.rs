@@ -6845,6 +6845,57 @@ fn render_buffer_capture_source(
     Ok(texture)
 }
 
+/// GPU copies of this frame into client dma-bufs, one result per job.
+fn copy_output_capture_dmabufs(
+    drm: &mut Drm,
+    drm_crtc_id: u32,
+    output_fence: Option<&std::os::fd::OwnedFd>,
+    jobs: Vec<crate::capture::DmabufCopyJob>,
+    cursor: Option<&crate::capture::CaptureCursorImage>,
+) -> Vec<crate::capture::DmabufCopyResult> {
+    let sync_mode = crate::capture_dmabuf::capture_sync_mode(&*drm.renderer);
+    let Drm { renderer, outputs, capture_targets, .. } = drm;
+    let renderer: &mut dyn Renderer = &mut **renderer;
+    let source = match outputs.get_mut(&drm_crtc_id) {
+        Some(output) => {
+            let buffer = output.pipeline.render_buffer_mut();
+            let size = (buffer.width, buffer.height);
+            render_buffer_capture_source(&mut *renderer, buffer).map(|texture| (texture, size))
+        }
+        None => Err(crate::render::RendererError::RenderFailed),
+    };
+    if let Err(error) = &source {
+        log::warn!("output buffer cannot be sampled for a dma-buf capture: {error}");
+    }
+    jobs.into_iter()
+        .map(|job| {
+            // A source failure is not the client's buffer: report `unknown`.
+            let result = match &source {
+                Ok((texture, size)) => {
+                    let cursor = if job.cursor == crate::capture::CaptureCursor::Painted {
+                        cursor
+                    } else {
+                        None
+                    };
+                    crate::capture_dmabuf::copy_output_to_dmabuf(
+                        &mut *renderer,
+                        &mut *capture_targets,
+                        Rc::clone(texture),
+                        *size,
+                        &job.content,
+                        job.rect,
+                        cursor,
+                        sync_mode,
+                        output_fence,
+                    )
+                }
+                Err(_) => Err(crate::render::RendererError::RenderFailed),
+            };
+            crate::capture::DmabufCopyResult { job_id: job.job_id, result }
+        })
+        .collect()
+}
+
 struct PreparedToplevelCapture {
     job_id: crate::capture::CaptureJobId,
     key: crate::capture::ToplevelKey,
@@ -7343,6 +7394,12 @@ impl DrmOutputModel {
                             drm_crtc_id,
                             self.output_id,
                         );
+                        crate::capture::start_capture_fence_waiters(state, dispatcher);
+                        crate::capture::publish_screencopy(state, dispatcher);
+                        crate::capture::publish_ext_frames(state, dispatcher);
+                        if !crate::capture::dmabuf_jobs_pending(&state.capture, self.drm_id) {
+                            state.drm.get_mut(self.drm_id).prune_capture_targets();
+                        }
                         return;
                     }
                     Err(error) => {
@@ -7467,6 +7524,31 @@ impl DrmOutputModel {
                         copies,
                         crate::capture::capture_timestamp_now(),
                     );
+                    let dmabuf_jobs = crate::capture::output_dmabuf_jobs(
+                        &state.capture,
+                        &state.objects,
+                        self.output_id,
+                    );
+                    if !dmabuf_jobs.is_empty() {
+                        let results = copy_output_capture_dmabufs(
+                            drm,
+                            drm_crtc_id,
+                            render_completion.in_fence_fd.as_ref(),
+                            dmabuf_jobs,
+                            capture_cursor.as_ref(),
+                        );
+                        crate::capture::apply_dmabuf_output_copies(
+                            &mut state.capture,
+                            self.output_id,
+                            mode_width,
+                            mode_height,
+                            scale,
+                            transform,
+                            &frame_damage,
+                            results,
+                            crate::capture::capture_timestamp_now(),
+                        );
+                    }
                 }
                 let submit_had_cursor_plane = cursor_plane.is_some();
                 if submit_had_cursor_plane && crate::logger::ENABLE_NOISY_LOG {
@@ -7783,8 +7865,12 @@ impl DrmOutputModel {
             }
         }
         sample_pending_toplevel_captures(state, self.drm_id, drm_crtc_id, self.output_id);
+        crate::capture::start_capture_fence_waiters(state, dispatcher);
         crate::capture::publish_screencopy(state, dispatcher);
         crate::capture::publish_ext_frames(state, dispatcher);
+        if !crate::capture::dmabuf_jobs_pending(&state.capture, self.drm_id) {
+            state.drm.get_mut(self.drm_id).prune_capture_targets();
+        }
     }
 
     fn handle_flip_complete(
