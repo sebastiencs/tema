@@ -357,6 +357,23 @@ pub(crate) fn note_seat_activity(
     crate::wayland_objects::ext_idle_notification_v1::on_activity(state, dispatcher, seat, now);
 }
 
+/// A pointer device of `seat` went away. When it was the last pointer of the seat,
+/// the seat's pointer focus is cleared so the client gets `wl_pointer.leave`.
+/// Returns whether the seat now has no pointer.
+pub(crate) fn pointer_device_removed(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: SeatId,
+) -> bool {
+    let seat_state = &mut state.seats[seat];
+    seat_state.pointer_devices = seat_state.pointer_devices.saturating_sub(1);
+    if seat_state.has_pointer() {
+        return false;
+    }
+    crate::seat::clear_pointer_focus(state, dispatcher, seat);
+    true
+}
+
 /// A virtual pointer of `seat` appeared or went away. When that changes
 /// whether the seat has a pointer, repaint around its pointer so its cursor
 /// (drawn from Phase 12 on) appears or disappears at once.
@@ -378,6 +395,9 @@ pub(crate) fn note_virtual_pointer(
     };
     if (seat_state.virtual_pointers > 0) != had_pointer {
         let position = seat_state.pointer_position();
+        if !seat_state.has_pointer() {
+            crate::seat::clear_pointer_focus(state, dispatcher, seat);
+        }
         crate::drm::request_outputs_for_points(state, [position], dispatcher);
     }
 }
@@ -621,9 +641,8 @@ pub(crate) fn move_input_to_seat(
     }
     if pointer {
         if state.seats.contains(old) {
-            let old_seat = &mut state.seats[old];
-            old_seat.pointer_devices = old_seat.pointer_devices.saturating_sub(1);
-            let position = old_seat.pointer_position();
+            pointer_device_removed(state, dispatcher, old);
+            let position = state.seats[old].pointer_position();
             request_outputs_for_points(state, [position], dispatcher);
         }
         state.seats[seat].pointer_devices += 1;
@@ -1134,6 +1153,79 @@ mod tests {
         assert_eq!(state.inputs.try_get(input).unwrap().seat(), seat1);
         assert_eq!(state.seats[seat1].pointer_devices, 1);
         assert_eq!(state.seats[SeatId::SEAT0].pointer_devices, 0);
+    }
+
+    fn focus_seat_pointer_on_a_surface(state: &mut State, seat: SeatId) {
+        use crate::{
+            clients::Client,
+            input::{SurfaceFocus, SurfaceFocusPick, SurfaceRect},
+            protocol_generated::WlSurfaceId,
+            wayland_objects::wl_surface::WlSurface,
+        };
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let (surface, _) = client
+            .insert_object(state, WlSurface::new(WlSurfaceId::from(8), ClientId::from_raw(1), 6));
+        state.seats[seat].pointer_focus = Some(SurfaceFocusPick {
+            target: SurfaceFocus::new(surface),
+            rect: SurfaceRect { x: 0, y: 0, width: 10, height: 10 },
+        });
+    }
+
+    fn pointer_leaves(d: &Dispatcher) -> usize {
+        d.test_count_queued_action::<crate::clients::ClientAction>(|action| {
+            matches!(
+                action,
+                crate::clients::ClientAction::SeatEvent {
+                    event: crate::seat::SeatClientEvent::PointerLeave { .. },
+                    ..
+                }
+            )
+        })
+    }
+
+    #[test]
+    fn losing_the_last_pointer_device_clears_the_pointer_focus() {
+        let mut state = state_for_tests();
+        let mut d = Dispatcher::default();
+        let seat1 = create_seat(&mut state, &mut d, "seat1", SeatOrigin::Ipc).unwrap();
+        let input = mouse(&mut state, seat1);
+        state.seats[seat1].pointer_devices = 2;
+        focus_seat_pointer_on_a_surface(&mut state, seat1);
+
+        // One of two pointers leaving keeps the focus.
+        move_input_to_seat(&mut state, &mut d, input, SeatId::SEAT0);
+        assert!(state.seats[seat1].pointer_focus.is_some());
+        assert_eq!(pointer_leaves(&d), 0);
+
+        // The last one clears it and the client sees the leave.
+        assert!(pointer_device_removed(&mut state, &mut d, seat1));
+        assert!(state.seats[seat1].pointer_focus.is_none());
+        assert_eq!(pointer_leaves(&d), 1);
+    }
+
+    #[test]
+    fn moving_the_last_pointer_away_sends_a_leave() {
+        let mut state = state_for_tests();
+        let mut d = Dispatcher::default();
+        let seat1 = create_seat(&mut state, &mut d, "seat1", SeatOrigin::Ipc).unwrap();
+        let input = mouse(&mut state, seat1);
+        state.seats[seat1].pointer_devices = 1;
+        focus_seat_pointer_on_a_surface(&mut state, seat1);
+        move_input_to_seat(&mut state, &mut d, input, SeatId::SEAT0);
+        assert!(state.seats[seat1].pointer_focus.is_none());
+        assert_eq!(pointer_leaves(&d), 1);
+    }
+
+    #[test]
+    fn destroying_the_last_virtual_pointer_clears_the_pointer_focus() {
+        let mut state = state_for_tests();
+        let mut d = Dispatcher::default();
+        let seat1 = create_seat(&mut state, &mut d, "seat1", SeatOrigin::Ipc).unwrap();
+        note_virtual_pointer(&mut state, &mut d, seat1, true);
+        focus_seat_pointer_on_a_surface(&mut state, seat1);
+        note_virtual_pointer(&mut state, &mut d, seat1, false);
+        assert!(state.seats[seat1].pointer_focus.is_none());
+        assert_eq!(pointer_leaves(&d), 1);
     }
 
     #[test]

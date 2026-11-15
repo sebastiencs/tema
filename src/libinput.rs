@@ -162,11 +162,9 @@ impl Libinput {
                 continue;
             };
             if input.pointer && state.seats.contains(input.seat) {
-                let seat_state = &mut state.seats[input.seat];
-                seat_state.pointer_devices = seat_state.pointer_devices.saturating_sub(1);
-                if !seat_state.has_pointer() {
+                if crate::seats::pointer_device_removed(state, dispatcher, input.seat) {
                     // Its cursor disappears (Phase 12 stops drawing it): repaint there.
-                    let position = seat_state.pointer_position();
+                    let position = state.seats[input.seat].pointer_position();
                     crate::drm::request_outputs_for_points(state, [position], dispatcher);
                 }
             }

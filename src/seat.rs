@@ -2253,7 +2253,11 @@ fn quiesce_seat_for_session_pause(
     state.seats[seat].intercepted_pointer_buttons.clear();
 }
 
-fn clear_pointer_focus(state: &mut State, dispatcher: &mut Dispatcher, seat: crate::seats::SeatId) {
+pub(crate) fn clear_pointer_focus(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) {
     crate::input::gesture::cancel_pointer_gesture(state, dispatcher, seat, monotonic_time_msec());
     crate::input::pointer_lock::release_pointer_lock_unless_surface(state, dispatcher, seat, None);
     crate::input::pointer_confine::release_pointer_confine_unless_surface(
