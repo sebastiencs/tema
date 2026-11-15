@@ -1090,9 +1090,23 @@ impl Udev {
             .filter_map(|(_, output)| output.logical_bounds().map(|bounds| bounds.x2()))
             .max()
             .unwrap_or(0);
-        if let Some(output) = state.outputs.try_get_mut(output_id) {
-            output.x = next_x;
-            output.y = 0;
+        let Some(output) = state.outputs.try_get_mut(output_id) else {
+            return;
+        };
+        let (dx, dy) = (next_x - output.x, -output.y);
+        output.x = next_x;
+        output.y = 0;
+        // Workspaces that returned to this output were placed against its old origin.
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let workspaces = state
+            .workspace_group_for_output(output_id)
+            .and_then(|group_id| state.workspace_groups.try_get(group_id))
+            .map(|group| group.workspaces.clone())
+            .unwrap_or_default();
+        for workspace_id in workspaces {
+            state.translate_workspace_floating_windows(workspace_id, dx, dy);
         }
     }
 }

@@ -669,6 +669,13 @@ pub struct Workspace {
     pub name: String,
     pub coordinates: Vec<u32>,
     pub group: Option<WorkspaceGroupId>,
+    /// Name of the output this workspace was evacuated from when that output left the
+    /// layout. It returns there when an output of that name joins the layout again.
+    /// Any other reassignment clears it.
+    pub home_output: Option<String>,
+    /// Set while `group` is `None` after the last output left: the layout origin of
+    /// the output it was on, which its floating windows are still positioned against.
+    pub orphan_origin: Option<(i32, i32)>,
     pub root_surfaces: BTreeSet<Resolved<WlSurfaceId>>,
     pub layout: WorkspaceLayout,
 }
@@ -1766,6 +1773,9 @@ impl State {
             transition: None,
         });
         self.output_workspace_groups.insert(output_id, group_id);
+        if self.adopt_workspaces_for_output(output_id, group_id) {
+            return group_id;
+        }
         let mut first_workspace = None;
         for _ in 0..INITIAL_WORKSPACES_PER_OUTPUT {
             let workspace_id = self.create_workspace(Some(group_id), None);
@@ -1777,6 +1787,55 @@ impl State {
             }
         }
         group_id
+    }
+
+    /// Give an output that joins the layout the workspaces that belong on it: the ones
+    /// evacuated from an output of the same name, and every workspace left without a
+    /// group when the last output went away. Returns whether it took any.
+    fn adopt_workspaces_for_output(
+        &mut self,
+        output_id: OutputId,
+        group_id: WorkspaceGroupId,
+    ) -> bool {
+        let name = self
+            .outputs
+            .try_get(output_id)
+            .map(|output| output.name.clone());
+        let returning: Vec<WorkspaceId> = self
+            .workspaces
+            .iter()
+            .filter(|(_, workspace)| {
+                workspace.group.is_none()
+                    || (name.is_some()
+                        && workspace.home_output == name
+                        && workspace.group != Some(group_id))
+            })
+            .map(|(workspace_id, _)| workspace_id)
+            .collect();
+        for workspace_id in &returning {
+            let Some(workspace) = self.workspaces.try_get(*workspace_id) else {
+                continue;
+            };
+            // A workspace of another output only stays here until that output is back.
+            let foreign_home = workspace
+                .home_output
+                .clone()
+                .filter(|home| Some(home) != name.as_ref());
+            let orphan_origin = workspace.orphan_origin;
+            self.move_workspace_to_group_output(*workspace_id, group_id);
+            if let (Some((x, y)), Some(bounds)) = (orphan_origin, self.output_bounds(output_id)) {
+                self.translate_workspace_floating_windows(
+                    *workspace_id,
+                    bounds.x - x,
+                    bounds.y - y,
+                );
+            }
+            if let Some(workspace) = self.workspaces.try_get_mut(*workspace_id) {
+                workspace.home_output = foreign_home;
+            }
+            tiling::mark_workspace_dirty(self, *workspace_id);
+        }
+        !returning.is_empty()
     }
 
     pub fn create_workspace(
@@ -1799,6 +1858,8 @@ impl State {
             name,
             coordinates: Vec::new(),
             group: group_id,
+            home_output: None,
+            orphan_origin: None,
             root_surfaces: BTreeSet::new(),
             layout: WorkspaceLayout::default(),
         });
@@ -1871,6 +1932,8 @@ impl State {
         let Some(old_group_id) = self.workspaces.try_get(workspace_id).and_then(|w| w.group) else {
             if let Some(workspace) = self.workspaces.try_get_mut(workspace_id) {
                 workspace.group = new_group_id;
+                workspace.home_output = None;
+                workspace.orphan_origin = None;
             }
             if let Some(group_id) = new_group_id {
                 if let Some(group) = self.workspace_groups.try_get_mut(group_id) {
@@ -1900,6 +1963,8 @@ impl State {
         }
         if let Some(workspace) = self.workspaces.try_get_mut(workspace_id) {
             workspace.group = new_group_id;
+            workspace.home_output = None;
+            workspace.orphan_origin = None;
         }
         if let Some(group_id) = new_group_id {
             if let Some(group) = self.workspace_groups.try_get_mut(group_id) {
@@ -4907,12 +4972,30 @@ impl State {
 
     /// What an output leaving the layout takes with it: capture sessions, its lock
     /// surface, its workspace group (workspaces move to another output's group) and the
-    /// active-output slot. Hot-unplug calls it after removing the output; a client
-    /// disable calls it while the output is still enabled, so floating windows are
-    /// translated to their new output.
+    /// active-output slot. A client disable calls it while the output is still enabled,
+    /// so floating windows are translated to their new output.
     pub(crate) fn detach_output_from_layout(
         &mut self,
         output_id: OutputId,
+        dispatcher: &mut crate::runner::Dispatcher,
+    ) {
+        let home = self
+            .outputs
+            .try_get(output_id)
+            .map(|output| output.name.clone());
+        let origin = self
+            .output_bounds(output_id)
+            .map(|bounds| (bounds.x, bounds.y));
+        self.detach_output(output_id, home, origin, dispatcher);
+    }
+
+    /// `home` and `origin` are the leaving output's name and layout origin. Each
+    /// evacuated workspace remembers the name, so it returns when the output does.
+    fn detach_output(
+        &mut self,
+        output_id: OutputId,
+        home: Option<String>,
+        origin: Option<(i32, i32)>,
         dispatcher: &mut crate::runner::Dispatcher,
     ) {
         crate::capture::output_removed(self, dispatcher, output_id);
@@ -4933,6 +5016,12 @@ impl State {
                 .map(|group| group.workspaces.clone())
                 .unwrap_or_default();
             for workspace_id in workspace_ids {
+                // A workspace already away from its own output keeps that home.
+                let home = self
+                    .workspaces
+                    .try_get(workspace_id)
+                    .and_then(|workspace| workspace.home_output.clone())
+                    .or_else(|| home.clone());
                 match fallback_group_id {
                     Some(fallback_group_id) => {
                         self.move_workspace_to_group_output(workspace_id, fallback_group_id)
@@ -4941,6 +5030,22 @@ impl State {
                         let _ = self.assign_workspace_to_group(workspace_id, None);
                     }
                 }
+                if let Some(workspace) = self.workspaces.try_get_mut(workspace_id) {
+                    workspace.home_output = home;
+                    if fallback_group_id.is_none() {
+                        workspace.orphan_origin = origin;
+                    }
+                }
+            }
+            // Emptying a group that still has its output makes it create a workspace.
+            // That one goes away with the group.
+            let fillers = self
+                .workspace_groups
+                .try_get(group_id)
+                .map(|group| group.workspaces.clone())
+                .unwrap_or_default();
+            for workspace_id in fillers {
+                let _ = self.workspaces.remove(workspace_id);
             }
             let _ = self.workspace_groups.remove(group_id);
         }
@@ -4958,8 +5063,11 @@ impl State {
         output_id: OutputId,
         dispatcher: &mut crate::runner::Dispatcher,
     ) -> Option<Output> {
+        let origin = self
+            .output_bounds(output_id)
+            .map(|bounds| (bounds.x, bounds.y));
         let removed = self.outputs.remove(output_id)?;
-        self.detach_output_from_layout(output_id, dispatcher);
+        self.detach_output(output_id, Some(removed.name.clone()), origin, dispatcher);
         crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::refresh_dmabuf_feedback(
             self, dispatcher,
         );
@@ -5675,6 +5783,112 @@ mod tests {
         assert_eq!(state.workspace_output_id(workspace), Some(hdmi));
         let after = root_surface.try_ref(&state).unwrap().root_position();
         assert_eq!((after.0 - before.0, after.1 - before.1), (1920, 0));
+    }
+
+    fn group_workspaces(state: &State, output_id: OutputId) -> Vec<WorkspaceId> {
+        state
+            .workspace_group_for_output(output_id)
+            .and_then(|group_id| state.workspace_groups.try_get(group_id))
+            .map(|group| group.workspaces.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_reenabled_output_takes_its_workspaces_back() {
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let dp1 = state.insert_output(test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
+        let hdmi = state.insert_output(test_output(backend, 2, 1920, 0, 2560, 1440, "HDMI-A-1"));
+        let (_, object_id) = state.insert_object(WlSurface::new(
+            WlSurfaceId::from(21u32),
+            ClientId::from_raw(10),
+            6,
+        ));
+        {
+            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            surface.test_map(ObjectId::from(1usize), 0, 0, 120, 100);
+        }
+        let root_surface = root(&state, object_id);
+        state.register_root_surface(root_surface);
+        crate::test_support::insert_window(&mut state, root_surface);
+        state.managed_window_mut(root_surface).unwrap().mode = ManagedWindowMode::Floating;
+        let workspace = state.active_workspace_for_output(dp1).unwrap();
+        state.assign_root_surface_to_workspace(root_surface, workspace);
+        let before = root_surface.try_ref(&state).unwrap().root_position();
+        let dp1_workspaces = group_workspaces(&state, dp1);
+        let hdmi_workspaces = group_workspaces(&state, hdmi);
+        let mut dispatcher = crate::runner::Dispatcher::default();
+
+        for _ in 0..3 {
+            // What a wlr-output-management disable and enable do to the layout.
+            state.detach_output_from_layout(dp1, &mut dispatcher);
+            state.outputs[dp1].enabled = false;
+            assert_eq!(state.workspace_output_id(workspace), Some(hdmi));
+            assert_eq!(state.workspaces[workspace].home_output.as_deref(), Some("DP-1"));
+
+            state.outputs[dp1].enabled = true;
+            state.create_workspace_group_for_output(dp1);
+            assert_eq!(group_workspaces(&state, dp1), dp1_workspaces);
+            assert_eq!(group_workspaces(&state, hdmi), hdmi_workspaces);
+            assert_eq!(state.workspaces[workspace].home_output, None);
+        }
+        // No empty workspaces piled up, and the window is where it was.
+        assert_eq!(state.workspace_ids().len(), dp1_workspaces.len() + hdmi_workspaces.len());
+        assert_eq!(state.workspace_output_id(workspace), Some(dp1));
+        assert_eq!(root_surface.try_ref(&state).unwrap().root_position(), before);
+    }
+
+    #[test]
+    fn workspaces_without_an_output_are_adopted_and_go_home_when_it_returns() {
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let dp1 = state.insert_output(test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
+        let workspaces = group_workspaces(&state, dp1);
+        let mut dispatcher = crate::runner::Dispatcher::default();
+
+        // The only monitor is unplugged.
+        state.remove_output(dp1, &mut dispatcher);
+        assert!(workspaces
+            .iter()
+            .all(|workspace| state.workspaces[*workspace].group.is_none()));
+
+        // Another monitor appears first: it shows them instead of four new ones.
+        let hdmi = state.insert_output(test_output(backend, 2, 0, 0, 2560, 1440, "HDMI-A-1"));
+        assert_eq!(group_workspaces(&state, hdmi), workspaces);
+        assert_eq!(state.workspace_ids().len(), workspaces.len());
+        assert_eq!(state.active_output, Some(hdmi));
+
+        // The first monitor is plugged back in: they return, and the other one keeps
+        // a workspace of its own.
+        let dp1 = state.insert_output(test_output(backend, 1, 2560, 0, 1920, 1080, "DP-1"));
+        assert_eq!(group_workspaces(&state, dp1), workspaces);
+        assert_eq!(group_workspaces(&state, hdmi).len(), 1);
+        assert!(workspaces
+            .iter()
+            .all(|workspace| state.workspaces[*workspace].home_output.is_none()));
+    }
+
+    #[test]
+    fn a_workspace_moved_by_hand_forgets_its_home() {
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let dp1 = state.insert_output(test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
+        let hdmi = state.insert_output(test_output(backend, 2, 1920, 0, 2560, 1440, "HDMI-A-1"));
+        let dp2 = state.insert_output(test_output(backend, 3, 4480, 0, 1920, 1080, "DP-2"));
+        let workspace = state.active_workspace_for_output(dp1).unwrap();
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        state.detach_output_from_layout(dp1, &mut dispatcher);
+        state.outputs[dp1].enabled = false;
+        let away = state.workspace_output_id(workspace).unwrap();
+        let other = if away == hdmi { dp2 } else { hdmi };
+
+        let other_group = state.workspace_group_for_output(other).unwrap();
+        state.move_workspace_to_group_output(workspace, other_group);
+        assert_eq!(state.workspaces[workspace].home_output, None);
+
+        state.outputs[dp1].enabled = true;
+        state.create_workspace_group_for_output(dp1);
+        assert_eq!(state.workspace_output_id(workspace), Some(other));
     }
 
     #[test]
