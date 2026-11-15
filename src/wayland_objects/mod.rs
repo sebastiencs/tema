@@ -123,6 +123,8 @@ pub mod zwp_input_method_keyboard_grab_v2;
 pub mod zwp_input_method_manager_v2;
 pub mod zwp_input_method_v2;
 pub mod zwp_input_popup_surface_v2;
+pub mod zwp_input_timestamps_manager_v1;
+pub mod zwp_input_timestamps_v1;
 pub mod zwp_keyboard_shortcuts_inhibit_manager_v1;
 pub mod zwp_keyboard_shortcuts_inhibitor_v1;
 pub mod zwp_linux_buffer_params_v1;
@@ -243,8 +245,6 @@ fake_obj! {
     { zwp_tablet_seat_v2, ZwpTabletSeatV2 },
     { ext_transient_seat_manager_v1, ExtTransientSeatManagerV1 },
     { ext_transient_seat_v1, ExtTransientSeatV1 },
-    { zwp_input_timestamps_manager_v1, ZwpInputTimestampsManagerV1 },
-    { zwp_input_timestamps_v1, ZwpInputTimestampsV1 },
 }
 
 pub mod xdg_wm_dialog_v1 {

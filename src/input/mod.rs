@@ -8,6 +8,7 @@ pub(crate) mod pointer_confine;
 pub(crate) mod pointer_lock;
 pub(crate) mod pointer_warp;
 pub(crate) mod resize_zone;
+pub(crate) mod timestamps;
 pub(crate) mod toplevel_drag;
 pub(crate) mod types;
 

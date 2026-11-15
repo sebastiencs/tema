@@ -447,6 +447,8 @@ pub struct SeatState {
     pub(crate) active_pointer_lock: Option<Resolved<ZwpLockedPointerV1Id>>,
     pub(crate) active_pointer_confine: Option<Resolved<ZwpConfinedPointerV1Id>>,
     keyboard_resources: BTreeMap<ClientId, Vec<Resolved<WlKeyboardId>>>,
+    /// `zwp_input_timestamps_v1` subscriptions per `wl_keyboard`/`wl_pointer`.
+    pub(crate) input_timestamps: crate::input::timestamps::InputTimestampsRegistry,
     /// Keymap last sent to each client. Absent means the hardware keymap, id 0.
     client_keymaps: BTreeMap<ClientId, Rc<KeymapBlob>>,
     intercepted_keyboard_keys: BTreeSet<u32>,
@@ -502,6 +504,7 @@ impl Default for SeatState {
             active_pointer_lock: None,
             active_pointer_confine: None,
             keyboard_resources: BTreeMap::default(),
+            input_timestamps: Default::default(),
             client_keymaps: BTreeMap::default(),
             intercepted_keyboard_keys: BTreeSet::default(),
             intercepted_pointer_buttons: BTreeSet::default(),
@@ -598,6 +601,7 @@ impl SeatState {
         remove_resource(&mut self.pointer_resources, pointer.client_id(), pointer);
         self.relative_pointers.remove(&pointer);
         self.pointer_gestures.remove(&pointer);
+        self.input_timestamps.forget_pointer(pointer);
     }
 
     pub fn register_relative_pointer(
@@ -707,6 +711,7 @@ impl SeatState {
 
     pub fn unregister_keyboard(&mut self, keyboard: Resolved<WlKeyboardId>) {
         remove_resource(&mut self.keyboard_resources, keyboard.client_id(), keyboard);
+        self.input_timestamps.forget_keyboard(keyboard);
     }
 
     pub(crate) fn client_keymap(&self, client_id: ClientId) -> Option<Rc<KeymapBlob>> {
@@ -1234,6 +1239,7 @@ impl SeatState {
             self.active_pointer_confine = None;
         }
         self.keyboard_resources.remove(&client_id);
+        self.input_timestamps.forget_client(client_id);
         self.client_keymaps.remove(&client_id);
         if let Some(selection) = self.selection_source {
             if selection.owner_client_id() == client_id {
