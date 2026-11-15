@@ -14,6 +14,7 @@ use crate::{
     input::ime,
     object::{Object, Parser, RequestResult},
     protocol_generated::{wl_display, zwp_input_method_v2, WaylandId, ZwpInputMethodV2Id},
+    seats::SeatId,
     state::{GrabbedObject, State},
     wayland_objects::{
         wl_display::WlDisplay, zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2,
@@ -43,6 +44,8 @@ pub struct ZwpInputMethodV2 {
     /// An activate/deactivate was sent and its `done` was not sent yet.
     activation_pending: bool,
     pending: PendingText,
+    /// Seat of the `wl_seat` this input method was created for.
+    seat: SeatId,
 }
 
 impl ZwpInputMethodV2 {
@@ -56,7 +59,13 @@ impl ZwpInputMethodV2 {
             activation_serial: 0,
             activation_pending: false,
             pending: PendingText::default(),
+            seat: SeatId::SEAT0,
         }
+    }
+
+    pub(crate) fn on_seat(mut self, seat: SeatId) -> Self {
+        self.seat = seat;
+        self
     }
 
     pub(crate) fn set_active(&mut self, active: bool) {
@@ -91,11 +100,12 @@ impl ZwpInputMethodV2 {
     }
 
     fn is_live(&self, client: &Client, state: &State) -> bool {
-        if self.inert {
+        if self.inert || !state.seats.contains(self.seat) {
             return false;
         }
-        self.resolved(client, state)
-            .is_some_and(|input_method| state.seats.seat0.ime.input_method() == Some(input_method))
+        self.resolved(client, state).is_some_and(|input_method| {
+            state.seats[self.seat].ime.input_method() == Some(input_method)
+        })
     }
 
     fn reject_text(
@@ -129,14 +139,17 @@ impl ZwpInputMethodV2 {
         let Some(input_method) = self.resolved(client, state) else {
             return;
         };
-        if state.seats.seat0.ime.input_method() != Some(input_method) {
+        if !state.seats.contains(self.seat) {
             return;
         }
-        state.seats.seat0.ime.clear_input_method();
+        if state.seats[self.seat].ime.input_method() != Some(input_method) {
+            return;
+        }
+        state.seats[self.seat].ime.clear_input_method();
         let skip = disconnecting.then_some(client.client_id());
-        ime::release_keyboard_grab(state, dispatcher, skip);
-        ime::retire_input_method_popups(state, dispatcher, skip);
-        ime::clear_active_preedit(state, dispatcher, skip);
+        ime::release_keyboard_grab(state, dispatcher, self.seat, skip);
+        ime::retire_input_method_popups(state, dispatcher, self.seat, skip);
+        ime::clear_active_preedit(state, dispatcher, self.seat, skip);
     }
 }
 
@@ -205,7 +218,7 @@ impl Object for ZwpInputMethodV2 {
                     );
                 }
                 let pending = std::mem::take(&mut self.pending);
-                let Some(text_input) = state.seats.seat0.ime.active_text_input() else {
+                let Some(text_input) = state.seats[self.seat].ime.active_text_input() else {
                     return Ok(());
                 };
                 dispatcher.dispatch_to(
@@ -244,7 +257,7 @@ impl Object for ZwpInputMethodV2 {
                     state.register_root_surface(surface);
                 }
                 if live {
-                    state.seats.seat0.ime.add_popup(popup, surface);
+                    state.seats[self.seat].ime.add_popup(popup, surface);
                     dispatcher.dispatch_post_action(ime::RepositionInputPopups);
                 }
             }
@@ -257,7 +270,7 @@ impl Object for ZwpInputMethodV2 {
                     log::debug!("input-method ignored grab_keyboard on an inert input method");
                     return Ok(());
                 }
-                if state.seats.seat0.ime.keyboard_grab().is_some() {
+                if state.seats[self.seat].ime.keyboard_grab().is_some() {
                     client.protocol_violation_disconnect(
                         dispatcher,
                         self.id.into(),
@@ -268,8 +281,8 @@ impl Object for ZwpInputMethodV2 {
                 }
                 let (grab, _) =
                     client.insert_object(state, ZwpInputMethodKeyboardGrabV2::new(keyboard));
-                state.seats.seat0.ime.set_keyboard_grab(grab);
-                ime::announce_keyboard_grab(state, dispatcher, grab);
+                state.seats[self.seat].ime.set_keyboard_grab(grab);
+                ime::announce_keyboard_grab(state, dispatcher, self.seat, grab);
             }
         }
         Ok(())
@@ -545,6 +558,65 @@ mod tests {
                 .map(|input_method| u32::from(input_method.wayland_id())),
             Some(41)
         );
+    }
+
+    #[test]
+    fn input_methods_on_two_seats_are_both_live() {
+        let mut fixture = new_fixture();
+        let seat1 = fixture.state.seats.insert_test_seat("seat1");
+        let _ = fixture
+            .ime
+            .insert_object(&mut fixture.state, WlSeat::new_on(WlSeatId::from(5), seat1))
+            .0;
+        bind_input_method(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher, 40);
+        call(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher, 6, 0, &[5, 41])
+            .unwrap();
+        assert!(!opcodes(&fixture.dispatcher, 40).contains(&6));
+        assert!(!opcodes(&fixture.dispatcher, 41).contains(&6));
+        assert_eq!(
+            fixture.state.seats[seat1]
+                .ime
+                .input_method()
+                .map(|input_method| input_method.wayland_id()),
+            Some(ZwpInputMethodV2Id::from(41))
+        );
+        assert_eq!(
+            fixture
+                .state
+                .seats
+                .seat0
+                .ime
+                .input_method()
+                .map(|input_method| input_method.wayland_id()),
+            Some(ZwpInputMethodV2Id::from(40))
+        );
+    }
+
+    #[test]
+    fn a_text_input_on_seat1_ignores_seat0_focus() {
+        let mut fixture = new_fixture();
+        let seat1 = fixture.state.seats.insert_test_seat("seat1");
+        let _ = fixture
+            .app
+            .client
+            .insert_object(&mut fixture.state, WlSeat::new_on(WlSeatId::from(7), seat1))
+            .0;
+        call(&mut fixture.app.client, &mut fixture.state, &mut fixture.dispatcher, 6, 1, &[21, 7])
+            .unwrap();
+        crate::input::set_keyboard_focus(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            None,
+        );
+        crate::input::set_keyboard_focus(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            Some(SurfaceFocus::new(fixture.app.surface)),
+        );
+        drain(&mut fixture.app.client, &mut fixture.state, &mut fixture.dispatcher);
+        assert!(!opcodes(&fixture.dispatcher, 21).contains(&0));
     }
 
     #[test]

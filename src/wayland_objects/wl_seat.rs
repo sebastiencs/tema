@@ -76,6 +76,11 @@ impl WlSeat {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_on(id: WlSeatId, seat: SeatId) -> Self {
+        Self { seat, ..Self::new(id) }
+    }
+
     pub(crate) fn seat(&self) -> SeatId {
         self.seat
     }

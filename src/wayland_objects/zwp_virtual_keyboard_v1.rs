@@ -13,6 +13,7 @@ use crate::{
         wl_display, wl_keyboard, zwp_virtual_keyboard_v1, WaylandId, ZwpVirtualKeyboardV1Id,
     },
     seat,
+    seats::SeatId,
     state::{GrabbedObject, State},
     wayland_objects::wl_display::WlDisplay,
     xkb::{KeymapBlob, Xkb},
@@ -26,11 +27,24 @@ pub struct ZwpVirtualKeyboardV1 {
     version: u32,
     keymap: Option<Rc<KeymapBlob>>,
     pressed: BTreeSet<u32>,
+    /// Seat of the `wl_seat` this virtual keyboard was created for.
+    seat: SeatId,
 }
 
 impl ZwpVirtualKeyboardV1 {
     pub(crate) fn new(id: ZwpVirtualKeyboardV1Id, version: u32) -> Self {
-        Self { id, version, keymap: None, pressed: BTreeSet::new() }
+        Self {
+            id,
+            version,
+            keymap: None,
+            pressed: BTreeSet::new(),
+            seat: SeatId::SEAT0,
+        }
+    }
+
+    pub(crate) fn on_seat(mut self, seat: SeatId) -> Self {
+        self.seat = seat;
+        self
     }
 
     fn keymap_error(&self, client: &mut Client, dispatcher: &mut ClientDispatcher, message: &str) {
@@ -58,15 +72,18 @@ impl ZwpVirtualKeyboardV1 {
         }
         let keys: Vec<u32> = self.pressed.iter().copied().collect();
         self.pressed.clear();
-        let Some(focus) = state.seats.seat0.keyboard_focus() else {
+        if !state.seats.contains(self.seat) {
+            return;
+        }
+        let Some(focus) = state.seats[self.seat].keyboard_focus() else {
             return;
         };
         let time = seat::InputTime::now();
         for key in keys {
-            let serial = state.seats.seat0.next_serial();
+            let serial = state.seats[self.seat].next_serial();
             seat::dispatch_client_event(
                 dispatcher,
-                crate::seats::SeatId::SEAT0,
+                self.seat,
                 focus.client_id(),
                 seat::SeatClientEvent::KeyboardKey { serial, time, key, state: 0 },
             );
@@ -156,29 +173,26 @@ impl Object for ZwpVirtualKeyboardV1 {
                 if pressed {
                     crate::output_power::wake_on_input(state, dispatcher);
                 }
-                let Some(focus) = state.seats.seat0.keyboard_focus() else {
+                if !state.seats.contains(self.seat) {
+                    return Ok(());
+                }
+                let Some(focus) = state.seats[self.seat].keyboard_focus() else {
                     return Ok(());
                 };
-                let held = state.seats.seat0.keyboard.pressed_keys();
-                let modifiers = state.seats.seat0.keyboard.modifiers();
+                let held = state.seats[self.seat].keyboard.pressed_keys();
+                let modifiers = state.seats[self.seat].keyboard.modifiers();
                 seat::ensure_client_keymap(
-                    state,
-                    dispatcher,
-                    crate::seats::SeatId::SEAT0,
-                    focus,
-                    keymap,
-                    held,
-                    modifiers,
+                    state, dispatcher, self.seat, focus, keymap, held, modifiers,
                 );
                 if pressed {
                     self.pressed.insert(key);
                 } else {
                     self.pressed.remove(&key);
                 }
-                let serial = state.seats.seat0.next_serial();
+                let serial = state.seats[self.seat].next_serial();
                 seat::dispatch_client_event(
                     dispatcher,
-                    crate::seats::SeatId::SEAT0,
+                    self.seat,
                     focus.client_id(),
                     seat::SeatClientEvent::KeyboardKey {
                         serial,
@@ -197,14 +211,17 @@ impl Object for ZwpVirtualKeyboardV1 {
                     );
                     return Ok(());
                 };
-                let Some(focus) = state.seats.seat0.keyboard_focus() else {
+                if !state.seats.contains(self.seat) {
+                    return Ok(());
+                }
+                let Some(focus) = state.seats[self.seat].keyboard_focus() else {
                     return Ok(());
                 };
-                let held = state.seats.seat0.keyboard.pressed_keys();
+                let held = state.seats[self.seat].keyboard.pressed_keys();
                 seat::ensure_client_keymap(
                     state,
                     dispatcher,
-                    crate::seats::SeatId::SEAT0,
+                    self.seat,
                     focus,
                     keymap,
                     held,
@@ -215,10 +232,10 @@ impl Object for ZwpVirtualKeyboardV1 {
                         group,
                     },
                 );
-                let serial = state.seats.seat0.next_serial();
+                let serial = state.seats[self.seat].next_serial();
                 seat::dispatch_client_event(
                     dispatcher,
-                    crate::seats::SeatId::SEAT0,
+                    self.seat,
                     focus.client_id(),
                     seat::SeatClientEvent::KeyboardModifiers {
                         serial,

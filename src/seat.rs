@@ -2261,6 +2261,7 @@ pub fn handle_keyboard_key_at(
     if crate::input::ime::forward_hardware_key(
         state,
         dispatcher,
+        seat,
         key,
         key_state,
         time,

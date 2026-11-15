@@ -105,7 +105,7 @@ fn set_keyboard_focus_with_snapshot(
     if seat == SeatId::SEAT0 {
         dispatcher.dispatch(crate::xwayland::XwaylandAction::KeyboardFocus);
     }
-    super::ime::keyboard_focus_changed(state, dispatcher, old_focus, new_focus);
+    super::ime::keyboard_focus_changed(state, dispatcher, seat, old_focus, new_focus);
     if let Some(new_focus) = new_focus.filter(|_| !state.session_lock.input_gated()) {
         let root_focus = state
             .root_surface_for_surface(new_focus.surface)

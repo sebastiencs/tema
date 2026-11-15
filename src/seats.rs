@@ -10,7 +10,11 @@ use std::{
 
 use crate::{
     clients::{ClientId, Resolved},
-    protocol_generated::{WlDataOfferId, WlKeyboardId, WlPointerId, WlSeatId, XdgToplevelDragV1Id},
+    protocol_generated::{
+        WlDataOfferId, WlKeyboardId, WlPointerId, WlSeatId, XdgToplevelDragV1Id,
+        ZwpInputMethodKeyboardGrabV2Id, ZwpInputMethodV2Id, ZwpInputPopupSurfaceV2Id,
+        ZwpTextInputV3Id,
+    },
     seat::SeatState,
     state::{ObjectId, State},
 };
@@ -258,6 +262,50 @@ pub(crate) fn seat_with_toplevel_drag(
             .as_ref()
             .is_some_and(|session| session.drag == drag)
     })
+}
+
+pub(crate) fn seat_with_input_method(
+    state: &State,
+    input_method: Resolved<ZwpInputMethodV2Id>,
+) -> Option<SeatId> {
+    state
+        .seats
+        .ids()
+        .into_iter()
+        .find(|seat| state.seats[*seat].ime.input_method() == Some(input_method))
+}
+
+pub(crate) fn seat_with_keyboard_grab(
+    state: &State,
+    grab: Resolved<ZwpInputMethodKeyboardGrabV2Id>,
+) -> Option<SeatId> {
+    state
+        .seats
+        .ids()
+        .into_iter()
+        .find(|seat| state.seats[*seat].ime.keyboard_grab() == Some(grab))
+}
+
+pub(crate) fn seat_with_text_input(
+    state: &State,
+    text_input: Resolved<ZwpTextInputV3Id>,
+) -> Option<SeatId> {
+    state
+        .seats
+        .ids()
+        .into_iter()
+        .find(|seat| state.seats[*seat].ime.has_text_input(text_input))
+}
+
+pub(crate) fn seat_with_input_popup(
+    state: &State,
+    popup: Resolved<ZwpInputPopupSurfaceV2Id>,
+) -> Option<SeatId> {
+    state
+        .seats
+        .ids()
+        .into_iter()
+        .find(|seat| state.seats[*seat].ime.has_popup(popup))
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@ use crate::{
     object::{Object, Parser, RequestResult},
     protocol_generated::{wl_display, zwp_text_input_v3, WaylandId, WlSurfaceId, ZwpTextInputV3Id},
     region::RectI,
+    seats::SeatId,
     state::{GrabbedObject, State},
     wayland_objects::wl_display::WlDisplay,
 };
@@ -50,6 +51,8 @@ pub struct ZwpTextInputV3 {
     content_type_set: bool,
     commit_count: u32,
     entered: Option<Resolved<WlSurfaceId>>,
+    /// Seat of the `wl_seat` this text input was created for.
+    seat: SeatId,
 }
 
 impl ZwpTextInputV3 {
@@ -65,7 +68,17 @@ impl ZwpTextInputV3 {
             content_type_set: false,
             commit_count: 0,
             entered: None,
+            seat: SeatId::SEAT0,
         }
+    }
+
+    pub(crate) fn on_seat(mut self, seat: SeatId) -> Self {
+        self.seat = seat;
+        self
+    }
+
+    pub(crate) fn seat(&self) -> SeatId {
+        self.seat
     }
 
     pub(crate) fn commit_count(&self) -> u32 {
@@ -192,9 +205,12 @@ impl ZwpTextInputV3 {
         let Some(text_input) = client.resolve(self.id, state) else {
             return;
         };
-        if state.seats.seat0.ime.unregister_text_input(text_input) {
+        if !state.seats.contains(self.seat) {
+            return;
+        }
+        if state.seats[self.seat].ime.unregister_text_input(text_input) {
             let skip = disconnecting.then_some(client.client_id());
-            ime::deactivate_input_method(state, dispatcher, skip);
+            ime::deactivate_input_method(state, dispatcher, self.seat, skip);
             // No active text input any more: hide the popups and damage where
             // they were drawn.
             ime::reposition_popups(state, dispatcher);
@@ -336,20 +352,19 @@ impl ZwpTextInputV3 {
         let Some(text_input) = client.resolve(self.id, state) else {
             return;
         };
-        let was_active = state.seats.seat0.ime.active_text_input() == Some(text_input);
-        let focused = state
-            .seats
-            .seat0
+        if !state.seats.contains(self.seat) {
+            return;
+        }
+        let was_active = state.seats[self.seat].ime.active_text_input() == Some(text_input);
+        let focused = state.seats[self.seat]
             .keyboard_focus()
             .map(|focus| focus.surface);
         let relay = self.relay_state();
-        state
-            .seats
-            .seat0
+        state.seats[self.seat]
             .ime
             .note_commit(text_input, kind, self.entered, focused);
         ime::relay_text_input_commit(
-            state, dispatcher, text_input, kind, was_active, &relay, changes,
+            state, dispatcher, self.seat, text_input, kind, was_active, &relay, changes,
         );
         dispatcher.dispatch_post_action(ime::RepositionInputPopups);
     }

@@ -3665,14 +3665,14 @@ impl WlSurface {
 
         if this.role == Role::InputPopup {
             dispatcher.dispatch_post_action(crate::input::ime::RepositionInputPopups);
-        } else if !state.seats.seat0.ime.input_popups().is_empty()
-            && state.seats.seat0.ime.active_text_input().is_some()
-            && state
-                .seats
-                .seat0
-                .keyboard_focus()
-                .is_some_and(|focus| focus.surface == resolved_surface)
-        {
+        } else if state.seats.ids().into_iter().any(|seat| {
+            let seat_state = &state.seats[seat];
+            !seat_state.ime.input_popups().is_empty()
+                && seat_state.ime.active_text_input().is_some()
+                && seat_state
+                    .keyboard_focus()
+                    .is_some_and(|focus| focus.surface == resolved_surface)
+        }) {
             // The surface with the caret moved or resized: keep the candidate
             // window next to the cursor rectangle. Only while a text input is
             // active, and only for the focused surface: `reposition_popups`

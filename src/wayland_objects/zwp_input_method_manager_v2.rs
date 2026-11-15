@@ -13,6 +13,7 @@ use crate::{
         wl_display, zwp_input_method_manager_v2, Constants, NewId, WaylandId,
         ZwpInputMethodManagerV2Id, ZwpInputMethodV2Id,
     },
+    seats::SeatId,
     state::{GrabbedObject, State},
     wayland_objects::{wl_display::WlDisplay, zwp_input_method_v2::ZwpInputMethodV2},
 };
@@ -86,16 +87,23 @@ impl Object for ZwpInputMethodManagerV2 {
                 client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
             }
             GetInputMethod { seat, input_method } => {
-                client.resolve_or_disconnect(seat, state, dispatcher)?;
-                let live = state.seats.seat0.ime.input_method().is_none();
-                let (resolved, _) = client
-                    .insert_object(state, ZwpInputMethodV2::new(input_method, self.version, !live));
+                let seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
+                let seat = seat
+                    .try_ref(state)
+                    .map(|seat| seat.seat())
+                    .unwrap_or(SeatId::TOMBSTONE);
+                let live =
+                    state.seats.contains(seat) && state.seats[seat].ime.input_method().is_none();
+                let (resolved, _) = client.insert_object(
+                    state,
+                    ZwpInputMethodV2::new(input_method, self.version, !live).on_seat(seat),
+                );
                 if !live {
                     resolved.rref(state).send_unavailable(dispatcher);
                     return Ok(());
                 }
-                state.seats.seat0.ime.set_input_method(resolved);
-                if let Some(text_input) = state.seats.seat0.ime.active_text_input() {
+                state.seats[seat].ime.set_input_method(resolved);
+                if let Some(text_input) = state.seats[seat].ime.active_text_input() {
                     ime::relay_existing_activation(state, dispatcher, resolved, text_input);
                 }
             }

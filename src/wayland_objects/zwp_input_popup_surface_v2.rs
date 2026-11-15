@@ -50,7 +50,8 @@ impl ZwpInputPopupSurfaceV2 {
         let Some(popup) = client.resolve(self.id, state) else {
             return;
         };
-        let record = state.seats.seat0.ime.take_popup(popup);
+        let record = crate::seats::seat_with_input_popup(state, popup)
+            .and_then(|seat| state.seats[seat].ime.take_popup(popup));
         if let Some(mut surface) = self.surface.try_ref_mut(state) {
             surface.clear_input_popup_role();
         }
@@ -226,6 +227,7 @@ mod tests {
         let popup =
             Resolved::new(ClientId::from_raw(1), ZwpInputPopupSurfaceV2Id::from(8), object_id);
         popup_surface.ref_mut(&mut state).assign_input_popup(popup);
+        state.seats.seat0.ime.add_popup(popup, popup_surface);
         Placement { state, focus, popup }
     }
 
@@ -234,7 +236,8 @@ mod tests {
         let cursor = RectI::new(10, 20, 8, 16).unwrap();
         let fixture = placement_fixture((100, 100), (40, 30), (1920, 1080), Some(cursor));
         let (global, cursor_in_popup) =
-            ime::popup_placement(&fixture.state, fixture.popup).expect("placement");
+            ime::popup_placement(&fixture.state, crate::seats::SeatId::SEAT0, fixture.popup)
+                .expect("placement");
         assert_eq!(global, RectI { x: 110, y: 136, width: 40, height: 30 });
         assert_eq!(cursor_in_popup, RectI { x: 0, y: -16, width: 8, height: 16 });
     }
@@ -244,7 +247,8 @@ mod tests {
         let cursor = RectI::new(0, 0, 10, 20).unwrap();
         let fixture = placement_fixture((100, 1000), (40, 100), (1920, 1080), Some(cursor));
         let (global, cursor_in_popup) =
-            ime::popup_placement(&fixture.state, fixture.popup).expect("placement");
+            ime::popup_placement(&fixture.state, crate::seats::SeatId::SEAT0, fixture.popup)
+                .expect("placement");
         assert_eq!(global, RectI { x: 100, y: 900, width: 40, height: 100 });
         assert_eq!(cursor_in_popup, RectI { x: 0, y: 100, width: 10, height: 20 });
     }
@@ -254,7 +258,8 @@ mod tests {
         let cursor = RectI::new(0, 0, 10, 10).unwrap();
         let fixture = placement_fixture((1900, 100), (200, 40), (1920, 1080), Some(cursor));
         let (global, cursor_in_popup) =
-            ime::popup_placement(&fixture.state, fixture.popup).expect("placement");
+            ime::popup_placement(&fixture.state, crate::seats::SeatId::SEAT0, fixture.popup)
+                .expect("placement");
         assert_eq!(global, RectI { x: 1720, y: 110, width: 200, height: 40 });
         assert_eq!(cursor_in_popup, RectI { x: 180, y: -10, width: 10, height: 10 });
     }
@@ -263,7 +268,8 @@ mod tests {
     fn a_missing_cursor_rectangle_anchors_at_the_surface_origin() {
         let fixture = placement_fixture((50, 60), (20, 20), (800, 600), None);
         let (global, cursor_in_popup) =
-            ime::popup_placement(&fixture.state, fixture.popup).expect("placement");
+            ime::popup_placement(&fixture.state, crate::seats::SeatId::SEAT0, fixture.popup)
+                .expect("placement");
         assert_eq!(global, RectI { x: 50, y: 60, width: 20, height: 20 });
         assert_eq!(cursor_in_popup, RectI { x: 0, y: 0, width: 0, height: 0 });
     }
@@ -281,7 +287,9 @@ mod tests {
             .ref_mut(&mut fixture.state)
             .test_mark_subsurface_at(fixture.focus, (5, 7));
         fixture.state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(child));
-        let (global, _) = ime::popup_placement(&fixture.state, fixture.popup).expect("placement");
+        let (global, _) =
+            ime::popup_placement(&fixture.state, crate::seats::SeatId::SEAT0, fixture.popup)
+                .expect("placement");
         assert_eq!(global.x, 105);
         assert_eq!(global.y, 107);
     }

@@ -11,6 +11,7 @@ use crate::{
         zwp_text_input_manager_v3, zwp_text_input_v3, Constants, NewId, WaylandId, WlSurfaceId,
         ZwpTextInputManagerV3Id, ZwpTextInputV3Id,
     },
+    seats::SeatId,
     state::{GrabbedObject, State},
     wayland_objects::{wl_display::WlDisplay, zwp_text_input_v3::ZwpTextInputV3},
 };
@@ -79,18 +80,21 @@ impl Object for ZwpTextInputManagerV3 {
                 client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
             }
             GetTextInput { id, seat } => {
-                client.resolve_or_disconnect(seat, state, dispatcher)?;
+                let seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
+                let seat = seat
+                    .try_ref(state)
+                    .map(|seat| seat.seat())
+                    .unwrap_or(SeatId::TOMBSTONE);
                 let text_input = client
-                    .insert_object(state, ZwpTextInputV3::new(id, self.version))
+                    .insert_object(state, ZwpTextInputV3::new(id, self.version).on_seat(seat))
                     .0;
-                state
-                    .seats
-                    .seat0
+                if !state.seats.contains(seat) {
+                    return Ok(());
+                }
+                state.seats[seat]
                     .ime
                     .register_text_input(client.client_id(), text_input);
-                let focus = state
-                    .seats
-                    .seat0
+                let focus = state.seats[seat]
                     .keyboard_focus()
                     .filter(|focus| focus.client_id() == client.client_id());
                 if let Some(focus) = focus {

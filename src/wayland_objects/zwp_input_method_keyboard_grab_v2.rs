@@ -97,8 +97,8 @@ impl Object for ZwpInputMethodKeyboardGrabV2 {
         match client.parse::<Self>(req, dispatcher)? {
             zwp_input_method_keyboard_grab_v2::Request::Release => {
                 if let Some(grab) = client.resolve(self.id, state) {
-                    if state.seats.seat0.ime.keyboard_grab() == Some(grab) {
-                        ime::release_keyboard_grab(state, dispatcher, None);
+                    if let Some(seat) = crate::seats::seat_with_keyboard_grab(state, grab) {
+                        ime::release_keyboard_grab(state, dispatcher, seat, None);
                     }
                 }
                 client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
@@ -114,8 +114,8 @@ impl Object for ZwpInputMethodKeyboardGrabV2 {
         dispatcher: &mut ClientDispatcher,
     ) {
         if let Some(grab) = client.resolve(self.id, state) {
-            if state.seats.seat0.ime.keyboard_grab() == Some(grab) {
-                ime::release_keyboard_grab(state, dispatcher, Some(client.client_id()));
+            if let Some(seat) = crate::seats::seat_with_keyboard_grab(state, grab) {
+                ime::release_keyboard_grab(state, dispatcher, seat, Some(client.client_id()));
             }
         }
     }
@@ -127,17 +127,17 @@ pub(crate) fn deliver_keyboard_grab_event(
     grab: Resolved<ZwpInputMethodKeyboardGrabV2Id>,
     event: KeyboardGrabClientEvent,
 ) {
+    let Some(seat) = crate::seats::seat_with_keyboard_grab(state, grab) else {
+        return;
+    };
     match event {
         KeyboardGrabClientEvent::Initial { modifiers } => {
-            if state.seats.seat0.ime.keyboard_grab() != Some(grab) {
+            if state.seats[seat].ime.keyboard_grab() != Some(grab) {
                 return;
             }
             let keymap = state.xkb.keymap_blob();
-            let serial = state.seats.seat0.next_serial();
-            state
-                .seats
-                .seat0
-                .record_client_serial(grab.client_id(), serial);
+            let serial = state.seats[seat].next_serial();
+            state.seats[seat].record_client_serial(grab.client_id(), serial);
             let Some(object) = grab.try_ref(state) else {
                 return;
             };
@@ -146,20 +146,14 @@ pub(crate) fn deliver_keyboard_grab_event(
             object.send_repeat_info(dispatcher);
         }
         KeyboardGrabClientEvent::Key { serial, time, key, state: key_state } => {
-            state
-                .seats
-                .seat0
-                .record_client_serial(grab.client_id(), serial);
+            state.seats[seat].record_client_serial(grab.client_id(), serial);
             let Some(object) = grab.try_ref(state) else {
                 return;
             };
             object.send_key(serial, time, key, key_state, dispatcher);
         }
         KeyboardGrabClientEvent::Modifiers { serial, modifiers } => {
-            state
-                .seats
-                .seat0
-                .record_client_serial(grab.client_id(), serial);
+            state.seats[seat].record_client_serial(grab.client_id(), serial);
             let Some(object) = grab.try_ref(state) else {
                 return;
             };
