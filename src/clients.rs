@@ -52,7 +52,6 @@ use crate::{
         zwlr_data_control_offer_v1::{
             create_data_control_offer, create_data_control_primary_offer, inert_data_control_offer,
         },
-        zwlr_gamma_control_v1::ZwlrGammaControlV1,
         zwlr_layer_surface_v1::relayout_client_layer_surfaces,
         zwp_primary_selection_offer_v1::{
             create_primary_selection_offer, inert_primary_selection_offer,
@@ -260,8 +259,14 @@ pub enum ClientManagerAction {
     },
     /// `effects.blur.enabled` may have changed. Every client resends `capabilities`.
     BackgroundEffectCapabilitiesChanged,
+    /// Applying the gamma ramp failed: only the output's owning control is told.
     GammaControlFailed {
         output_id: OutputId,
+    },
+    /// The output is going away: `failed` to its owning control. The owner is read
+    /// by the sender, since the output record may already be gone when this runs.
+    InvalidateGammaControl {
+        control: Resolved<ZwlrGammaControlV1Id>,
     },
     /// Every client sends `mode` with `powered` to its power controls of this
     /// output. The value travels with the action, so a fast off/on is seen as
@@ -702,8 +707,25 @@ impl Model for ClientManager {
                 }
             }
             RegistryGlobalRemoved { name } => {
-                for client_id in self.set.iter().copied() {
-                    dispatcher.dispatch_to(client_id, ClientAction::RegistryGlobalRemoved { name });
+                // Read the offer set now: it is dropped once every registry has acked.
+                let mut by_client: BTreeMap<ClientId, Vec<Resolved<WlRegistryId>>> =
+                    BTreeMap::new();
+                for registry in state
+                    .globals
+                    .offered_registries(crate::globals::GlobalName::from_raw(name))
+                {
+                    by_client
+                        .entry(registry.client_id())
+                        .or_default()
+                        .push(registry);
+                }
+                for (client_id, registries) in by_client {
+                    if self.set.contains(&client_id) {
+                        dispatcher.dispatch_to(
+                            client_id,
+                            ClientAction::RegistryGlobalRemoved { name, registries },
+                        );
+                    }
                 }
             }
             OutputStateChanged { output_id } => {
@@ -749,10 +771,18 @@ impl Model for ClientManager {
                 }
             }
             GammaControlFailed { output_id } => {
-                for client_id in self.set.iter().copied() {
-                    dispatcher
-                        .dispatch_to(client_id, ClientAction::GammaControlFailed { output_id });
+                if let Some(control) = state.gamma_control_owner(output_id) {
+                    dispatcher.dispatch_to(
+                        control.client_id(),
+                        ClientAction::InvalidateGammaControl { control, request_output: true },
+                    );
                 }
+            }
+            InvalidateGammaControl { control } => {
+                dispatcher.dispatch_to(
+                    control.client_id(),
+                    ClientAction::InvalidateGammaControl { control, request_output: false },
+                );
             }
             OutputPowerChanged { output_id, powered } => {
                 for client_id in self.set.iter().copied() {
@@ -893,6 +923,10 @@ pub struct Client {
     wire_scale: WireScale,
     /// Set when this client was accepted on a security-context listener.
     security_context: Option<Rc<SecurityContextMetadata>>,
+    /// Index of `objects` by object type: the wayland ids of every object of each type, in
+    /// wayland-id order. Always in sync with `objects` (see `add_object_entry` and
+    /// `remove_object_entry`, the only places that mutate either), empty sets are removed.
+    objects_by_type: BTreeMap<TypeId, BTreeSet<WaylandId>>,
 }
 
 impl ModelInstanceId for ClientId {
@@ -1006,8 +1040,10 @@ pub enum ClientAction {
         interface: String,
         version: u32,
     },
+    /// `registries` are the registries of this client that were offered `name`.
     RegistryGlobalRemoved {
         name: u32,
+        registries: Vec<Resolved<WlRegistryId>>,
     },
     OutputStateChanged {
         output_id: OutputId,
@@ -1020,8 +1056,10 @@ pub enum ClientAction {
         output_id: OutputId,
     },
     BackgroundEffectCapabilitiesChanged,
-    GammaControlFailed {
-        output_id: OutputId,
+    InvalidateGammaControl {
+        control: Resolved<ZwlrGammaControlV1Id>,
+        /// Schedule a redraw of the output afterwards, if it still exists.
+        request_output: bool,
     },
     OutputPowerChanged {
         output_id: OutputId,
@@ -1176,6 +1214,7 @@ impl Client {
             last_xwayland_serial: 0,
             wire_scale: WireScale::ONE,
             security_context: None,
+            objects_by_type: BTreeMap::new(),
         }
     }
 
@@ -1491,22 +1530,90 @@ impl Client {
         &'a self,
         state: &'a State,
     ) -> impl Iterator<Item = ObjectId> + 'a {
-        let type_id = TypeId::of::<T>();
-        self.objects.values().filter_map(move |entry| {
-            (entry.type_id == type_id && state.objects.contains(entry.object_id))
-                .then_some(entry.object_id)
-        })
+        self.ids_of_type(TypeId::of::<T>())
+            .filter_map(move |wayland_id| {
+                let object_id = self.objects.get(&wayland_id)?.object_id;
+                state.objects.contains(object_id).then_some(object_id)
+            })
+    }
+
+    /// Wayland ids of this client's objects of `type_id`, in wayland-id order, live or not.
+    fn ids_of_type(&self, type_id: TypeId) -> impl Iterator<Item = WaylandId> + '_ {
+        self.objects_by_type
+            .get(&type_id)
+            .into_iter()
+            .flatten()
+            .copied()
+    }
+
+    /// The only way to add to `objects`: keeps `objects_by_type` in sync.
+    fn add_object_entry(&mut self, wayland_id: WaylandId, entry: ClientObjectEntry) {
+        let type_id = entry.type_id;
+        if let Some(old) = self.objects.insert(wayland_id, entry) {
+            self.unindex_object(wayland_id, old.type_id);
+        }
+        self.objects_by_type
+            .entry(type_id)
+            .or_default()
+            .insert(wayland_id);
+        self.debug_check_type_index();
+    }
+
+    /// The only way to remove from `objects`: keeps `objects_by_type` in sync.
+    fn remove_object_entry(&mut self, wayland_id: WaylandId) -> Option<ClientObjectEntry> {
+        let entry = self.objects.remove(&wayland_id)?;
+        self.unindex_object(wayland_id, entry.type_id);
+        self.debug_check_type_index();
+        Some(entry)
+    }
+
+    fn unindex_object(&mut self, wayland_id: WaylandId, type_id: TypeId) {
+        if let Some(set) = self.objects_by_type.get_mut(&type_id) {
+            set.remove(&wayland_id);
+            if set.is_empty() {
+                self.objects_by_type.remove(&type_id);
+            }
+        }
+    }
+
+    /// Cheap check that the index and the table agree (sizes only, in debug builds); the full
+    /// check is `assert_type_index_consistent`.
+    fn debug_check_type_index(&self) {
+        debug_assert_eq!(
+            self.objects_by_type
+                .values()
+                .map(BTreeSet::len)
+                .sum::<usize>(),
+            self.objects.len(),
+            "objects_by_type out of sync with objects",
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_type_index_consistent(&self) {
+        let mut expected: BTreeMap<TypeId, BTreeSet<WaylandId>> = BTreeMap::new();
+        for (wayland_id, entry) in &self.objects {
+            expected
+                .entry(entry.type_id)
+                .or_default()
+                .insert(*wayland_id);
+        }
+        assert_eq!(expected, self.objects_by_type);
     }
 
     fn iter_resolved_of<'a, K>(&'a self, state: &'a State) -> impl Iterator<Item = Resolved<K>> + 'a
     where
         K: IdToObject,
     {
-        let type_id = TypeId::of::<K::Object>();
-        self.objects.iter().filter_map(move |(wayland_id, entry)| {
-            (entry.type_id == type_id && state.objects.contains(entry.object_id))
-                .then_some(Resolved::new(self.id, K::from(*wayland_id), entry.object_id))
-        })
+        self.ids_of_type(TypeId::of::<K::Object>())
+            .filter_map(move |wayland_id| {
+                let object_id = self.objects.get(&wayland_id)?.object_id;
+                state.objects.contains(object_id).then_some(Resolved::new(
+                    self.id,
+                    K::from(wayland_id),
+                    object_id,
+                ))
+            })
     }
 
     /// Live objects of `K`'s interface this client holds, inert or not.
@@ -1580,8 +1687,10 @@ impl Client {
         O: ObjectWithId,
     {
         let (wayland_id, object_id) = state.insert_object(object);
-        self.objects
-            .insert(wayland_id, ClientObjectEntry { type_id: TypeId::of::<O>(), object_id });
+        self.add_object_entry(
+            wayland_id,
+            ClientObjectEntry { type_id: TypeId::of::<O>(), object_id },
+        );
         let object: &mut O = state.objects[object_id].downcast_mut::<O>().unwrap();
         let id = O::Id::from(wayland_id);
         (Resolved::new(self.client_id(), id, object_id), object)
@@ -1612,8 +1721,8 @@ impl Client {
                 self.id,
             );
         }
-        let object_id = self.objects.remove(&id).unwrap().object_id;
-        state.remove_object(object_id);
+        let entry = self.remove_object_entry(id).unwrap();
+        state.remove_object(entry.object_id);
         // `delete_id` exists so the client can reuse *client-allocated* ids. Server-created
         // objects (ids from MIN_SERVER_ID up) are never announced with it: libwayland's
         // client drops its map entry when the proxy is destroyed, so a later delete_id
@@ -2642,14 +2751,10 @@ impl Client {
     }
 
     fn output_resources_for_feedback(&self, state: &State, output_id: OutputId) -> Vec<WaylandId> {
-        let mut resources = Vec::new();
-        for wl_output in self.iter_resolved_of::<WlOutputId>(state) {
-            let wl_output = wl_output.rref(state);
-            if wl_output.matches_output(output_id) {
-                resources.push(wl_output.wl_output_id().into());
-            }
-        }
-        resources
+        self.output_object_ids_for_output(state, output_id)
+            .into_iter()
+            .map(|wl_output| wl_output.wayland_id().into())
+            .collect()
     }
 
     fn present_feedback(
@@ -2822,13 +2927,15 @@ impl Client {
             ext_data_control_offer_v1::inert_ext_data_control_offer,
             zwlr_data_control_offer_v1::inert_data_control_offer,
         };
-        let devices: Vec<_> = self
-            .iter_resolved_of::<crate::protocol_generated::ZwlrDataControlDeviceV1Id>(state)
-            .collect();
+        let devices = state
+            .seats
+            .get(seat)
+            .map(|seat| seat.data_control_devices(self.id))
+            .unwrap_or_default();
         for device in devices {
             let finish = device
                 .try_ref(state)
-                .is_some_and(|device| device.seat() == seat && !device.is_inert());
+                .is_some_and(|device| !device.is_inert());
             if !finish {
                 continue;
             }
@@ -2847,13 +2954,15 @@ impl Client {
                 inert_data_control_offer(offer, state);
             }
         }
-        let devices: Vec<_> = self
-            .iter_resolved_of::<crate::protocol_generated::ExtDataControlDeviceV1Id>(state)
-            .collect();
+        let devices = state
+            .seats
+            .get(seat)
+            .map(|seat| seat.ext_data_control_devices(self.id))
+            .unwrap_or_default();
         for device in devices {
             let finish = device
                 .try_ref(state)
-                .is_some_and(|device| device.seat() == seat && !device.is_inert());
+                .is_some_and(|device| !device.is_inert());
             if !finish {
                 continue;
             }
@@ -2940,6 +3049,7 @@ impl Client {
         state: &State,
         dispatcher: &mut ClientDispatcher,
         name: u32,
+        registries: Vec<Resolved<WlRegistryId>>,
     ) {
         let global_name = crate::globals::GlobalName::from_raw(name);
         if state
@@ -2948,12 +3058,13 @@ impl Client {
         {
             return;
         }
-        for registry in self.iter_resolved_of::<WlRegistryId>(state) {
+        for registry in registries {
             if !state.globals.was_offered(global_name, registry) {
                 continue;
             }
-            let registry = registry.rref(state);
-            registry.send_global_remove(dispatcher, name);
+            if let Some(registry) = registry.try_ref(state) {
+                registry.send_global_remove(dispatcher, name);
+            }
         }
     }
 
@@ -2966,9 +3077,7 @@ impl Client {
         let xdg_output_ids = self
             .iter_resolved_of::<ZxdgOutputV1Id>(state)
             .collect::<Vec<_>>();
-        let wl_output_ids = self
-            .iter_resolved_of::<WlOutputId>(state)
-            .collect::<Vec<_>>();
+        let wl_output_ids = self.output_object_ids_for_output(state, output_id);
 
         for xdg_output in xdg_output_ids {
             let xdg_output = xdg_output.rref(state);
@@ -2978,10 +3087,7 @@ impl Client {
         }
 
         for wl_output in wl_output_ids {
-            let wl_output = wl_output.rref(state);
-            if wl_output.matches_output(output_id) {
-                wl_output.send_state(state, dispatcher);
-            }
+            wl_output.rref(state).send_state(state, dispatcher);
         }
     }
 
@@ -2990,16 +3096,9 @@ impl Client {
         state: &State,
         output_id: OutputId,
     ) -> Vec<Resolved<WlOutputId>> {
-        let mut output_object_ids = Vec::new();
-        let object_ids = self
-            .iter_resolved_of::<WlOutputId>(state)
-            .collect::<Vec<_>>();
-        for wl_output in object_ids {
-            if wl_output.rref(state).matches_output(output_id) {
-                output_object_ids.push(wl_output);
-            }
-        }
-        output_object_ids
+        self.iter_resolved_of::<WlOutputId>(state)
+            .filter(|wl_output| wl_output.rref(state).matches_output(output_id))
+            .collect()
     }
 
     fn send_surface_output_membership_event(
@@ -3191,9 +3290,9 @@ impl Client {
             kick_visual_animation_pump(dispatcher);
         }
         let tiled_resize_surfaces = crate::seat::tiled_resize_active_root_surfaces(state);
-        let toplevels = self
-            .iter_resolved_of::<XdgToplevelId>(state)
-            .collect::<Vec<_>>();
+        // Every xdg_toplevel has a window from its creation; Xwayland windows are
+        // skipped here and reconfigured through `XwaylandAction::Reconfigure`.
+        let toplevels = state.xdg_toplevels_of_client(self.id);
         for toplevel in toplevels {
             self.reconfigure_mapped_toplevel(state, dispatcher, toplevel, &tiled_resize_surfaces);
         }
@@ -3359,15 +3458,11 @@ impl Client {
         }
         let tiled_resize_surfaces = crate::seat::tiled_resize_active_root_surfaces(state);
         let roots = roots.into_iter().collect::<BTreeSet<_>>();
-        let toplevels = self
-            .iter_resolved_of::<XdgToplevelId>(state)
-            .filter(|toplevel| {
-                let xdg_surface = toplevel.rref(state).xdg_surface();
-                let wl_surface = xdg_surface.rref(state).wl_surface();
-                state
-                    .root_surface_for_surface(wl_surface)
-                    .is_some_and(|root| roots.contains(&root))
-            })
+        let toplevels = roots
+            .iter()
+            .filter(|root| root.client_id() == self.id)
+            .filter_map(|root| state.window_for_root(*root))
+            .filter_map(|window| state.window_xdg_toplevel(window))
             .collect::<Vec<_>>();
         for toplevel in toplevels {
             self.reconfigure_mapped_toplevel(state, dispatcher, toplevel, &tiled_resize_surfaces);
@@ -3471,10 +3566,11 @@ impl Client {
         output_id: OutputId,
     ) {
         self.fail_output_power_for_output(state, dispatcher, output_id);
-        self.invalidate_gamma_control_for_output(state, dispatcher, output_id);
         self.refresh_surface_outputs(state, dispatcher);
         let wl_output_ids = self
-            .iter_object_ids_of::<WlOutput>(state)
+            .output_object_ids_for_output(state, output_id)
+            .into_iter()
+            .map(|wl_output| wl_output.object_id())
             .collect::<Vec<_>>();
         let xdg_output_ids = self
             .iter_object_ids_of::<ZxdgOutputV1>(state)
@@ -3504,40 +3600,6 @@ impl Client {
         }
         self.reconfigure_mapped_toplevels(state, dispatcher);
         relayout_client_layer_surfaces(self, state, dispatcher);
-    }
-
-    fn invalidate_gamma_control_for_output(
-        &mut self,
-        state: &mut State,
-        dispatcher: &mut ClientDispatcher,
-        output_id: OutputId,
-    ) -> bool {
-        let gamma_control_ids = self
-            .objects
-            .iter()
-            .filter_map(|(wayland_id, entry)| {
-                (entry.type_id == TypeId::of::<ZwlrGammaControlV1>())
-                    .then_some(ZwlrGammaControlV1Id::from(u32::from(*wayland_id)))
-            })
-            .collect::<Vec<_>>();
-        let mut invalidated = false;
-        for gamma_control_id in gamma_control_ids {
-            if !self.contains_object(gamma_control_id, state) {
-                continue;
-            }
-            let gamma_control_object_id = self.object_id(gamma_control_id);
-            let matches_output = state
-                .objects
-                .try_ref_object::<ZwlrGammaControlV1>(gamma_control_object_id)
-                .is_some_and(|gamma_control| gamma_control.controls_output(output_id));
-            if !matches_output {
-                continue;
-            }
-            let mut gamma_control = self.grab_object(gamma_control_id, state);
-            gamma_control.invalidate(state, dispatcher);
-            invalidated = true;
-        }
-        invalidated
     }
 
     pub(crate) fn send_output_power_mode(
@@ -4078,8 +4140,8 @@ impl Model for Client {
             RegistryGlobalAdded { name, interface, version } => {
                 self.handle_registry_global_added(state, &mut dispatcher, name, interface, version);
             }
-            RegistryGlobalRemoved { name } => {
-                self.handle_registry_global_removed(state, &mut dispatcher, name);
+            RegistryGlobalRemoved { name, registries } => {
+                self.handle_registry_global_removed(state, &mut dispatcher, name, registries);
             }
             OutputStateChanged { output_id } => {
                 self.handle_output_state_changed(state, &mut dispatcher, output_id);
@@ -4101,11 +4163,17 @@ impl Model for Client {
             BackgroundEffectCapabilitiesChanged => {
                 self.send_background_effect_capabilities(state, &mut dispatcher);
             }
-            GammaControlFailed { output_id } => {
-                if self.invalidate_gamma_control_for_output(state, &mut dispatcher, output_id)
-                    && state.outputs.try_get(output_id).is_some()
-                {
-                    request_output(state, output_id, &mut dispatcher);
+            InvalidateGammaControl { control, request_output: reschedule } => {
+                let output_id = control
+                    .try_ref(state)
+                    .and_then(|control| control.output_id());
+                if let Some(output_id) = output_id {
+                    if let Some(mut control) = control.try_grab(state) {
+                        control.invalidate(state, &mut dispatcher);
+                    }
+                    if reschedule && state.outputs.try_get(output_id).is_some() {
+                        request_output(state, output_id, &mut dispatcher);
+                    }
                 }
             }
             OutputPowerChanged { output_id, powered } => {
@@ -4430,7 +4498,7 @@ impl Model for Client {
                     }
                 }
                 for (wid, object_id) in client_objects {
-                    self.objects.remove(&wid);
+                    self.remove_object_entry(wid);
                     let _ = state.remove_object(object_id);
                 }
                 let removals: Vec<(crate::seats::SeatId, crate::seat::SeatClientRemovalResult)> =
@@ -7117,5 +7185,455 @@ mod seat_event_tests {
             action,
             IoUringAction::Sendmsg { .. }
         )));
+    }
+}
+
+#[cfg(test)]
+mod wl_output_index_tests {
+    use crate::{
+        clients::{ClientAction, WlDisplay},
+        protocol_generated::{NewId, WaylandId, WlOutputId},
+        runner::Model,
+        state::{BackendOutputRef, DrmId, OutputId},
+        test_support::{state_for_tests, test_client_and_dispatcher, test_output},
+        wayland_objects::wl_output::{WlOutput, WlOutputGlobal},
+    };
+
+    fn add_output(state: &mut crate::state::State, crtc: u32) -> OutputId {
+        state.insert_output(test_output(
+            BackendOutputRef::new(DrmId::from(crtc as usize)),
+            crtc,
+            0,
+            0,
+            1920,
+            1080,
+            format!("out-{crtc}"),
+        ))
+    }
+
+    fn ids(client: &super::Client, state: &crate::state::State, output: OutputId) -> Vec<u32> {
+        client
+            .output_object_ids_for_output(state, output)
+            .into_iter()
+            .map(|wl_output| u32::from(WaylandId::from(wl_output.wayland_id())))
+            .collect()
+    }
+
+    #[test]
+    fn wl_outputs_of_an_output_follow_bind_release_and_output_removal() {
+        let mut state = state_for_tests();
+        let a = add_output(&mut state, 1);
+        let b = add_output(&mut state, 2);
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            // Bound out of order to check the ids stay sorted.
+            for (output, id) in [(a, 30u32), (b, 31), (a, 20)] {
+                WlOutputGlobal::new(output).bind(
+                    &mut client,
+                    &mut state,
+                    NewId::from(id),
+                    4,
+                    &mut cd,
+                );
+            }
+        }
+        assert_eq!(ids(&client, &state, a), vec![20, 30]);
+        assert_eq!(ids(&client, &state, b), vec![31]);
+        assert_eq!(
+            client.output_resources_for_feedback(&state, a),
+            vec![WaylandId::from(20), WaylandId::from(30)]
+        );
+
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            client.delete_id(&WlDisplay::default(), &mut state, &mut cd, WaylandId::from(20));
+        }
+        assert_eq!(ids(&client, &state, a), vec![30]);
+        assert_eq!(client.output_resources_for_feedback(&state, a), vec![WaylandId::from(30)]);
+
+        client
+            .process(&mut state, ClientAction::OutputRemoved { output_id: a }, &mut dispatcher)
+            .unwrap();
+        assert!(ids(&client, &state, a).is_empty());
+        assert!(client.output_resources_for_feedback(&state, a).is_empty());
+        assert_eq!(ids(&client, &state, b), vec![31]);
+        // The resource is still alive, just detached from its output.
+        let wl_output = client.resolve(WlOutputId::from(30), &state).unwrap();
+        assert!(wl_output.rref(&state).output_id().is_none());
+
+        // Releasing a detached resource leaves the other outputs alone.
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            client.delete_id(&WlDisplay::default(), &mut state, &mut cd, WaylandId::from(30));
+        }
+        assert_eq!(ids(&client, &state, b), vec![31]);
+    }
+
+    #[test]
+    fn a_wl_output_bound_to_a_disabled_output_is_not_listed() {
+        let mut state = state_for_tests();
+        let a = add_output(&mut state, 1);
+        state.outputs.try_get_mut(a).unwrap().enabled = false;
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            WlOutputGlobal::new(a).bind(&mut client, &mut state, NewId::from(20), 4, &mut cd);
+        }
+        assert!(ids(&client, &state, a).is_empty());
+        assert!(client.output_resources_for_feedback(&state, a).is_empty());
+        let wl_output: &WlOutput = client
+            .resolve(WlOutputId::from(20), &state)
+            .unwrap()
+            .rref(&state);
+        assert!(wl_output.output_id().is_none());
+    }
+}
+
+#[cfg(test)]
+mod type_index_tests {
+    use crate::{
+        clients::WlDisplay,
+        protocol_generated::{NewId, WaylandId, WlOutputId, WlRegionId},
+        state::{BackendOutputRef, DrmId},
+        test_support::{state_for_tests, test_client_and_dispatcher, test_output},
+        wayland_objects::{wl_output::WlOutputGlobal, wl_region::WlRegion},
+    };
+
+    fn wids<K: Into<WaylandId>>(it: impl Iterator<Item = K>) -> Vec<u32> {
+        it.map(|id| u32::from(Into::<WaylandId>::into(id)))
+            .collect()
+    }
+
+    fn delete(
+        client: &mut super::Client,
+        state: &mut crate::state::State,
+        dispatcher: &mut crate::runner::Dispatcher,
+        id: u32,
+    ) {
+        let mut cd = client.test_dispatcher(dispatcher);
+        client.delete_id(&WlDisplay::default(), state, &mut cd, WaylandId::from(id));
+    }
+
+    #[test]
+    fn type_index_tracks_insert_delete_and_id_reuse() {
+        let mut state = state_for_tests();
+        let output = state.insert_output(test_output(
+            BackendOutputRef::new(DrmId::from(1usize)),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "out-1".to_string(),
+        ));
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        for id in [9u32, 3, 7] {
+            client.insert_object(&mut state, WlRegion::new(WlRegionId::from(id)));
+        }
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            for id in [12u32, 5] {
+                WlOutputGlobal::new(output).bind(
+                    &mut client,
+                    &mut state,
+                    NewId::from(id),
+                    4,
+                    &mut cd,
+                );
+            }
+        }
+        client.assert_type_index_consistent();
+        assert_eq!(
+            wids(
+                client
+                    .iter_resolved_of::<WlRegionId>(&state)
+                    .map(|r| r.wayland_id())
+            ),
+            vec![3, 7, 9]
+        );
+        assert_eq!(client.count_objects_of::<WlRegionId>(&state), 3);
+        assert_eq!(
+            wids(
+                client
+                    .iter_resolved_of::<WlOutputId>(&state)
+                    .map(|r| r.wayland_id())
+            ),
+            vec![5, 12]
+        );
+        assert_eq!(client.count_objects_of::<WlOutputId>(&state), 2);
+
+        delete(&mut client, &mut state, &mut dispatcher, 7);
+        client.assert_type_index_consistent();
+        assert_eq!(client.count_objects_of::<WlRegionId>(&state), 2);
+
+        // The same wayland id reused by another type moves between the sets.
+        delete(&mut client, &mut state, &mut dispatcher, 9);
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            WlOutputGlobal::new(output).bind(&mut client, &mut state, NewId::from(9), 4, &mut cd);
+        }
+        client.assert_type_index_consistent();
+        assert_eq!(
+            wids(
+                client
+                    .iter_resolved_of::<WlRegionId>(&state)
+                    .map(|r| r.wayland_id())
+            ),
+            vec![3]
+        );
+        assert_eq!(
+            wids(
+                client
+                    .iter_resolved_of::<WlOutputId>(&state)
+                    .map(|r| r.wayland_id())
+            ),
+            vec![5, 9, 12]
+        );
+
+        // Empty sets are dropped.
+        delete(&mut client, &mut state, &mut dispatcher, 3);
+        client.assert_type_index_consistent();
+        assert_eq!(client.count_objects_of::<WlRegionId>(&state), 0);
+        assert_eq!(client.iter_resolved_of::<WlRegionId>(&state).count(), 0);
+        assert_eq!(client.objects_by_type.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod targeted_dispatch_tests {
+    use {
+        super::*,
+        crate::{
+            capture,
+            globals::Global,
+            protocol_generated::{NewId, WlRegistryId, ZwlrGammaControlV1Id},
+            runner::Model,
+            test_support::{state_for_tests, test_output_drm1},
+            wayland_objects::{wl_registry::WlRegistry, zwlr_gamma_control_v1::ZwlrGammaControlV1},
+        },
+    };
+
+    struct PlainGlobal;
+
+    impl Global for PlainGlobal {
+        fn interface(&self) -> (&'static str, u32) {
+            ("plain-global", 1)
+        }
+
+        fn bind(
+            &mut self,
+            _client: &mut Client,
+            _state: &mut State,
+            _id: NewId,
+            _version: u32,
+            _dispatcher: &mut ClientDispatcher,
+        ) {
+        }
+    }
+
+    fn manager_with_clients(raw: &[u64]) -> ClientManager {
+        let dir = mktemp::Temp::new_dir().unwrap();
+        let mut manager = ClientManager::bind(dir.to_path_buf().join("wayland-test")).unwrap();
+        manager
+            .set
+            .extend(raw.iter().map(|raw| ClientId::from_raw(*raw)));
+        manager
+    }
+
+    fn global_removed_for(dispatcher: &Dispatcher, client: ClientId, expected: usize) -> bool {
+        dispatcher.test_has_queued_action_for(client, |action: &ClientAction| {
+            matches!(action, ClientAction::RegistryGlobalRemoved { registries, .. }
+                if registries.len() == expected)
+        })
+    }
+
+    #[test]
+    fn global_removal_reaches_only_clients_with_an_offered_registry() {
+        let mut state = state_for_tests();
+        let name = state.insert_global(Box::new(PlainGlobal));
+        let mut a = Client::new_for_tests(ClientId::from_raw(1));
+        let mut b = Client::new_for_tests(ClientId::from_raw(2));
+        let mut c = Client::new_for_tests(ClientId::from_raw(3));
+        let a_offered = a
+            .insert_object(&mut state, WlRegistry::new(WlRegistryId::from(2)))
+            .0;
+        let _a_not_offered = a
+            .insert_object(&mut state, WlRegistry::new(WlRegistryId::from(3)))
+            .0;
+        let b_offered = b
+            .insert_object(&mut state, WlRegistry::new(WlRegistryId::from(2)))
+            .0;
+        let _c_not_offered = c
+            .insert_object(&mut state, WlRegistry::new(WlRegistryId::from(2)))
+            .0;
+        state.globals.note_offer(name, a_offered);
+        state.globals.note_offer(name, b_offered);
+        // The offers stay until the registries acknowledge the removal.
+        assert!(state.remove_global(name).is_none());
+
+        let mut manager = manager_with_clients(&[1, 2, 3]);
+        let mut dispatcher = Dispatcher::default();
+        manager
+            .process(
+                &mut state,
+                ClientManagerAction::RegistryGlobalRemoved { name: name.as_u32() },
+                &mut dispatcher,
+            )
+            .unwrap();
+
+        assert!(global_removed_for(&dispatcher, ClientId::from_raw(1), 1));
+        assert!(global_removed_for(&dispatcher, ClientId::from_raw(2), 1));
+        assert!(!dispatcher.test_has_queued_action_for(
+            ClientId::from_raw(3),
+            |action: &ClientAction| matches!(action, ClientAction::RegistryGlobalRemoved { .. })
+        ));
+    }
+
+    #[test]
+    fn global_remove_is_sent_to_the_listed_registries_only() {
+        let mut state = state_for_tests();
+        let name = state.insert_global(Box::new(PlainGlobal));
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let offered = client
+            .insert_object(&mut state, WlRegistry::new(WlRegistryId::from(2)))
+            .0;
+        client.insert_object(&mut state, WlRegistry::new(WlRegistryId::from(3)));
+        state.globals.note_offer(name, offered);
+        assert!(state.remove_global(name).is_none());
+        let mut dispatcher = Dispatcher::default();
+        let registries = state.globals.offered_registries(name);
+
+        client
+            .process(
+                &mut state,
+                ClientAction::RegistryGlobalRemoved { name: name.as_u32(), registries },
+                &mut dispatcher,
+            )
+            .unwrap();
+
+        // `global_remove` is opcode 1 of `wl_registry`.
+        assert!(capture::test_sent(&dispatcher, 2, 1));
+        assert!(!capture::test_sent(&dispatcher, 3, 1));
+    }
+
+    struct GammaFixture {
+        state: State,
+        output_id: OutputId,
+        owner: Client,
+        owner_control: Resolved<ZwlrGammaControlV1Id>,
+        other: Client,
+    }
+
+    fn gamma_fixture() -> GammaFixture {
+        let mut state = state_for_tests();
+        let mut output = test_output_drm1(0, 0, 100, 100);
+        output.gamma_lut_size = 16;
+        let output_id = state.insert_output(output);
+        let mut owner = Client::new_for_tests(ClientId::from_raw(1));
+        let mut other = Client::new_for_tests(ClientId::from_raw(2));
+        let (owner_control, control) = owner.insert_object(
+            &mut state,
+            ZwlrGammaControlV1::new(ZwlrGammaControlV1Id::from(40), Some(output_id), 16),
+        );
+        control.set_gamma_object(owner_control);
+        state
+            .set_gamma_control_owner(output_id, owner_control)
+            .unwrap();
+        // A control created while the output was taken is inert.
+        other.insert_object(
+            &mut state,
+            ZwlrGammaControlV1::new(ZwlrGammaControlV1Id::from(41), None, 0),
+        );
+        GammaFixture { state, output_id, owner, owner_control, other }
+    }
+
+    fn invalidations_for(dispatcher: &Dispatcher, client: u64) -> Vec<bool> {
+        let mut found = Vec::new();
+        dispatcher.test_matching_actions_for(
+            ClientId::from_raw(client),
+            |action: &ClientAction| {
+                if let ClientAction::InvalidateGammaControl { request_output, .. } = action {
+                    found.push(*request_output);
+                }
+            },
+        );
+        found
+    }
+
+    #[test]
+    fn gamma_apply_failure_is_sent_to_the_owner_only() {
+        let mut f = gamma_fixture();
+        let mut manager = manager_with_clients(&[1, 2]);
+        let mut dispatcher = Dispatcher::default();
+        manager
+            .process(
+                &mut f.state,
+                ClientManagerAction::GammaControlFailed { output_id: f.output_id },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(invalidations_for(&dispatcher, 1), vec![true]);
+        assert!(invalidations_for(&dispatcher, 2).is_empty());
+
+        f.owner
+            .process(
+                &mut f.state,
+                ClientAction::InvalidateGammaControl {
+                    control: f.owner_control,
+                    request_output: true,
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        // `failed` is opcode 1 of `zwlr_gamma_control_v1`.
+        assert!(capture::test_sent(&dispatcher, 40, 1));
+        assert!(!capture::test_sent(&dispatcher, 41, 1));
+        assert!(f.state.gamma_control_owner(f.output_id).is_none());
+    }
+
+    #[test]
+    fn gamma_control_of_a_removed_output_fails_only_for_the_owner() {
+        let mut f = gamma_fixture();
+        let mut dispatcher = Dispatcher::default();
+        // The sender reads the owner while the output still exists...
+        let control = f.state.gamma_control_owner(f.output_id).unwrap();
+        // ...because the record is gone by the time the action runs.
+        assert!(f
+            .state
+            .remove_output(f.output_id, &mut dispatcher)
+            .is_some());
+        assert!(f.state.gamma_control_owner(f.output_id).is_none());
+
+        let mut manager = manager_with_clients(&[1, 2]);
+        manager
+            .process(
+                &mut f.state,
+                ClientManagerAction::InvalidateGammaControl { control },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(invalidations_for(&dispatcher, 1), vec![false]);
+        assert!(invalidations_for(&dispatcher, 2).is_empty());
+
+        f.owner
+            .process(
+                &mut f.state,
+                ClientAction::InvalidateGammaControl { control, request_output: false },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(capture::test_sent(&dispatcher, 40, 1));
+        assert!(!capture::test_sent(&dispatcher, 41, 1));
+
+        // The output removal itself no longer scans for gamma controls.
+        f.other
+            .process(
+                &mut f.state,
+                ClientAction::OutputRemoved { output_id: f.output_id },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(!capture::test_sent(&dispatcher, 41, 1));
     }
 }

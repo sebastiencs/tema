@@ -225,10 +225,11 @@ mod tests {
 
         assert!(state.remove_global(name).is_none());
         assert!(state.globals.try_grab_global(name.as_u32()).is_some());
+        let registries = state.globals.offered_registries(name);
         client
             .process(
                 &mut state,
-                ClientAction::RegistryGlobalRemoved { name: name.as_u32() },
+                ClientAction::RegistryGlobalRemoved { name: name.as_u32(), registries },
                 &mut dispatcher,
             )
             .unwrap();

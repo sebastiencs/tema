@@ -313,6 +313,14 @@ impl Globals {
             .is_some_and(|registries| registries.contains(&registry))
     }
 
+    /// The registries that were offered `name` and have not acknowledged its removal.
+    pub fn offered_registries(&self, name: GlobalName) -> Vec<Resolved<WlRegistryId>> {
+        self.offers
+            .get(&name)
+            .map(|registries| registries.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
     pub fn ack_global_remove(
         &mut self,
         name: GlobalName,

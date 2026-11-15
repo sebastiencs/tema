@@ -6514,6 +6514,99 @@ mod tests {
         );
     }
 
+    /// Two clients with mapped tiled toplevels; `a` owns ids 430/440, `b` owns 450.
+    /// The first window of `a` has had its right edge resized so layouts differ.
+    fn two_client_resized_layout() -> (
+        State,
+        (Client, crate::runner::Dispatcher),
+        (Client, crate::runner::Dispatcher),
+        [Resolved<WlSurfaceId>; 3],
+    ) {
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(48usize));
+        let _output_id =
+            state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
+        let (mut a, mut a_dispatcher) = test_client_and_dispatcher(9);
+        let (mut b, mut b_dispatcher) = test_client_and_dispatcher(10);
+        let a1 = mapped_xdg_toplevel(&mut state, &mut a, &mut a_dispatcher, 430);
+        let a2 = mapped_xdg_toplevel(&mut state, &mut a, &mut a_dispatcher, 440);
+        let b1 = mapped_xdg_toplevel(&mut state, &mut b, &mut b_dispatcher, 450);
+        for (client, dispatcher) in [(&mut a, &mut a_dispatcher), (&mut b, &mut b_dispatcher)] {
+            let mut client_dispatcher = client.test_dispatcher(dispatcher);
+            client.test_reconfigure_mapped_toplevels(&mut state, &mut client_dispatcher);
+        }
+        let roots = [root(&state, a1), root(&state, a2), root(&state, b1)];
+        let window = state.window_for_root(roots[0]).expect("a1 window");
+        assert!(state.resize_tiled_window(window, crate::tiling::EDGE_RIGHT, 40, 0));
+        (state, (a, a_dispatcher), (b, b_dispatcher), roots)
+    }
+
+    #[test]
+    fn reconfigure_mapped_toplevels_covers_only_this_clients_window_registry_entries() {
+        let (mut state, (mut a, mut a_dispatcher), (b, _b_dispatcher), _roots) =
+            two_client_resized_layout();
+        let a_toplevels = state.xdg_toplevels_of_client(a.client_id());
+        assert_eq!(
+            a_toplevels
+                .iter()
+                .map(|t| t.wayland_id())
+                .collect::<Vec<_>>(),
+            [XdgToplevelId::from(432), XdgToplevelId::from(442)]
+        );
+        assert_eq!(
+            state
+                .xdg_toplevels_of_client(b.client_id())
+                .iter()
+                .map(|t| t.wayland_id())
+                .collect::<Vec<_>>(),
+            [XdgToplevelId::from(452)]
+        );
+        let a_before: usize = [431, 441]
+            .map(|id| pending_toplevel_configures(&state, &a, XdgSurfaceId::from(id)))
+            .iter()
+            .sum();
+        let b_before = pending_toplevel_configures(&state, &b, XdgSurfaceId::from(451));
+        {
+            let mut client_dispatcher = a.test_dispatcher(&mut a_dispatcher);
+            a.test_reconfigure_mapped_toplevels(&mut state, &mut client_dispatcher);
+        }
+        let a_after: usize = [431, 441]
+            .map(|id| pending_toplevel_configures(&state, &a, XdgSurfaceId::from(id)))
+            .iter()
+            .sum();
+        assert!(a_after > a_before, "the resized tiles of this client are reconfigured");
+        assert_eq!(pending_toplevel_configures(&state, &b, XdgSurfaceId::from(451)), b_before);
+    }
+
+    #[test]
+    fn reconfigure_toplevels_for_roots_resolves_roots_through_the_window_registry() {
+        let (mut state, (mut a, mut a_dispatcher), (b, _b_dispatcher), [a1, a2, b1]) =
+            two_client_resized_layout();
+        let a1_before = pending_toplevel_configures(&state, &a, XdgSurfaceId::from(431));
+        let a2_before = pending_toplevel_configures(&state, &a, XdgSurfaceId::from(441));
+        let b_before = pending_toplevel_configures(&state, &b, XdgSurfaceId::from(451));
+        // Another client's root, and a root without a window, are ignored.
+        {
+            let mut client_dispatcher = a.test_dispatcher(&mut a_dispatcher);
+            a.test_reconfigure_toplevels_for_roots(&mut state, &mut client_dispatcher, vec![b1]);
+        }
+        assert_eq!(pending_toplevel_configures(&state, &a, XdgSurfaceId::from(431)), a1_before);
+        assert_eq!(pending_toplevel_configures(&state, &a, XdgSurfaceId::from(441)), a2_before);
+        assert_eq!(pending_toplevel_configures(&state, &b, XdgSurfaceId::from(451)), b_before);
+        let a1_window = state.window_for_root(a1).expect("a1 window");
+        state.destroy_window(a1_window);
+        {
+            let mut client_dispatcher = a.test_dispatcher(&mut a_dispatcher);
+            a.test_reconfigure_toplevels_for_roots(
+                &mut state,
+                &mut client_dispatcher,
+                vec![a1, a2, b1],
+            );
+        }
+        assert_eq!(pending_toplevel_configures(&state, &a, XdgSurfaceId::from(431)), a1_before);
+        assert_eq!(pending_toplevel_configures(&state, &b, XdgSurfaceId::from(451)), b_before);
+    }
+
     fn arm_latest_pending_resize(
         state: &mut State,
         client: &Client,

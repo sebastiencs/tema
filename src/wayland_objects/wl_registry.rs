@@ -516,10 +516,11 @@ mod tests {
                 &mut normal_dispatcher,
             )
             .unwrap();
+        let registries = state.globals.offered_registries(name);
         normal
             .process(
                 &mut state,
-                ClientAction::RegistryGlobalRemoved { name: name.as_u32() },
+                ClientAction::RegistryGlobalRemoved { name: name.as_u32(), registries },
                 &mut normal_dispatcher,
             )
             .unwrap();

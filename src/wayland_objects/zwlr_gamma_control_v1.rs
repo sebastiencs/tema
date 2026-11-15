@@ -55,8 +55,8 @@ impl ZwlrGammaControlV1 {
         self.send_event(zwlr_gamma_control_v1::Event::Failed, dispatcher);
     }
 
-    pub fn controls_output(&self, output_id: OutputId) -> bool {
-        self.output_id == Some(output_id)
+    pub fn output_id(&self) -> Option<OutputId> {
+        self.output_id
     }
 
     fn release_gamma(&mut self, state: &mut State) -> Option<OutputId> {

@@ -1666,7 +1666,7 @@ pub mod xdg_toplevel {
             self.object_id = Some(object_id);
         }
 
-        fn resolved(&self) -> Option<Resolved<XdgToplevelId>> {
+        pub(crate) fn resolved(&self) -> Option<Resolved<XdgToplevelId>> {
             Some(Resolved::new(self.client_id, self.id, self.object_id?))
         }
 

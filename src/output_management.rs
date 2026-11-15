@@ -381,6 +381,10 @@ pub(crate) fn disable_in_layout(
     }
     crate::udev::withdraw_output_global(state, dispatcher, output_id);
     // Also fails the output's power controls (handle_output_removed).
+    if let Some(control) = state.gamma_control_owner(output_id) {
+        dispatcher
+            .dispatch(crate::clients::ClientManagerAction::InvalidateGammaControl { control });
+    }
     dispatcher.dispatch(crate::clients::ClientManagerAction::OutputRemoved { output_id });
 }
 

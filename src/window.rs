@@ -5,10 +5,11 @@
 //! receives a new id.
 
 use crate::{
-    clients::Resolved,
-    protocol_generated::WlSurfaceId,
+    clients::{ClientId, Resolved},
+    protocol_generated::{WlSurfaceId, XdgToplevelId},
     runner::Dispatcher,
     state::{ObjectId, State},
+    wayland_objects::xdg_surface::xdg_toplevel::XdgToplevel,
 };
 
 /// Monotonic id of one managed toplevel. Values start at 1 and stay unique for the
@@ -179,6 +180,26 @@ impl State {
 
     pub(crate) fn window_role_object(&self, id: WindowId) -> Option<ObjectId> {
         self.windows.get(&id).map(|entry| entry.role_object)
+    }
+
+    /// The `xdg_toplevel` playing the role of `id`, or `None` for other roles
+    /// (Xwayland) and for a role object that is gone.
+    pub(crate) fn window_xdg_toplevel(&self, id: WindowId) -> Option<Resolved<XdgToplevelId>> {
+        let role = self.window_role_object(id)?;
+        self.objects.try_ref_object::<XdgToplevel>(role)?.resolved()
+    }
+
+    /// The `xdg_toplevel`s of windows whose root surface belongs to `client_id`,
+    /// in window id order.
+    pub(crate) fn xdg_toplevels_of_client(
+        &self,
+        client_id: ClientId,
+    ) -> Vec<Resolved<XdgToplevelId>> {
+        self.windows
+            .iter()
+            .filter(|(_, entry)| entry.root_surface.client_id() == client_id)
+            .filter_map(|(window, _)| self.window_xdg_toplevel(*window))
+            .collect()
     }
 
     /// `id` is the `u64` published on the IPC `Window`.

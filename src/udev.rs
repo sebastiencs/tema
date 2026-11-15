@@ -902,6 +902,9 @@ impl Udev {
     ) {
         dispatcher.stop_model(crate::scheduler::output_scheduler_id(output_id));
         dispatcher.stop_model(output_id);
+        if let Some(control) = state.gamma_control_owner(output_id) {
+            dispatcher.dispatch(ClientManagerAction::InvalidateGammaControl { control });
+        }
         dispatcher.dispatch(ClientManagerAction::OutputRemoved { output_id });
         let global_name = state
             .outputs

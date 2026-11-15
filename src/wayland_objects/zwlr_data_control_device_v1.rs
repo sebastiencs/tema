@@ -721,6 +721,74 @@ mod tests {
         assert!(capture::test_closed(&dispatcher, &client));
     }
 
+    fn bind_device(
+        client: &mut Client,
+        state: &mut crate::state::State,
+        dispatcher: &mut Dispatcher,
+        device: u32,
+        seat: u32,
+    ) {
+        let mut client_dispatcher = client.test_dispatcher(dispatcher);
+        client
+            .grab_object(ZwlrDataControlManagerV1Id::from(20), state)
+            .on(
+                client,
+                state,
+                ids(ZwlrDataControlManagerV1Id::from(20), 1, &[device, seat]),
+                &mut client_dispatcher,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn seat_removal_finishes_only_that_seats_devices_of_the_client() {
+        let mut state = state_for_tests();
+        let seat1 = state.seats.insert_test_seat("seat1");
+        let mut dispatcher = Dispatcher::default();
+        let mut a = Client::new_for_tests(ClientId::from_raw(1));
+        let mut b = Client::new_for_tests(ClientId::from_raw(2));
+        for client in [&mut a, &mut b] {
+            client.insert_object(&mut state, WlSeat::new(WlSeatId::from(10)));
+            client.insert_object(&mut state, WlSeat::new_on(WlSeatId::from(11), seat1));
+            client.insert_object(
+                &mut state,
+                ZwlrDataControlManagerV1::new(ZwlrDataControlManagerV1Id::from(20), 1),
+            );
+        }
+        bind_device(&mut a, &mut state, &mut dispatcher, 30, 10);
+        bind_device(&mut a, &mut state, &mut dispatcher, 31, 11);
+        bind_device(&mut b, &mut state, &mut dispatcher, 31, 11);
+        assert_eq!(state.seats[seat1].data_control_devices(a.client_id()).len(), 1);
+
+        a.process(
+            &mut state,
+            ClientAction::FinishSeatDataControlDevices { seat: seat1 },
+            &mut dispatcher,
+        )
+        .unwrap();
+
+        assert!(capture::test_sent(&dispatcher, 31, 2));
+        assert!(a
+            .ref_object(ZwlrDataControlDeviceV1Id::from(31), &state)
+            .is_inert());
+        assert!(!a
+            .ref_object(ZwlrDataControlDeviceV1Id::from(30), &state)
+            .is_inert());
+        assert!(!b
+            .ref_object(ZwlrDataControlDeviceV1Id::from(31), &state)
+            .is_inert());
+        assert!(state.seats[seat1]
+            .data_control_devices(a.client_id())
+            .is_empty());
+        assert_eq!(state.seats[seat1].data_control_devices(b.client_id()).len(), 1);
+        assert_eq!(
+            state.seats[crate::seats::SeatId::SEAT0]
+                .data_control_devices(a.client_id())
+                .len(),
+            1
+        );
+    }
+
     #[test]
     fn releasing_the_seat_finishes_the_device() {
         let mut state = state_for_tests();
