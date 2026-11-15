@@ -203,7 +203,7 @@ fn follow_source_window(
     let (px, py) = state.seats[seat].pointer_pos;
     let Some(output) = state
         .output_at_point(px.round() as i32, py.round() as i32)
-        .or(state.active_output_id())
+        .or(state.active_output_id_for_seat(seat))
     else {
         return;
     };

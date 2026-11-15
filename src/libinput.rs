@@ -467,16 +467,14 @@ impl Model for Libinput {
                 // Close the cached session fds only after ReleaseDevice is queued,
                 // so logind still sees an open fd when the release is written.
                 dispatcher.dispatch(LibinputAction::CloseSessionFds);
-                crate::input::pointer_lock::release_active_pointer_lock(
-                    state,
-                    dispatcher,
-                    crate::seats::SeatId::SEAT0,
-                );
-                crate::input::pointer_confine::release_active_pointer_confine(
-                    state,
-                    dispatcher,
-                    crate::seats::SeatId::SEAT0,
-                );
+                for seat in state.seats.ids() {
+                    crate::input::pointer_lock::release_active_pointer_lock(
+                        state, dispatcher, seat,
+                    );
+                    crate::input::pointer_confine::release_active_pointer_confine(
+                        state, dispatcher, seat,
+                    );
+                }
                 for seat in state.seats.ids() {
                     crate::input::abort_pointer_interactive_grab(state, dispatcher, seat, 0);
                 }

@@ -2497,8 +2497,7 @@ pub fn finish_active_drag(
         request_outputs_for_points(state, [state.seats[seat].pointer_position()], dispatcher);
     }
     if let Some(target) = drag.target {
-        dispatcher
-            .dispatch_to(target.client_id(), ClientAction::DataDeviceDragLeave { seat: seat });
+        dispatcher.dispatch_to(target.client_id(), ClientAction::DataDeviceDragLeave { seat });
     }
     crate::input::pointer_lock::recheck_pointer_capture(state, dispatcher, seat);
 }
@@ -2523,8 +2522,7 @@ pub fn cancel_active_drag(
         request_outputs_for_points(state, [state.seats[seat].pointer_position()], dispatcher);
     }
     if let Some(target) = drag.target {
-        dispatcher
-            .dispatch_to(target.client_id(), ClientAction::DataDeviceDragLeave { seat: seat });
+        dispatcher.dispatch_to(target.client_id(), ClientAction::DataDeviceDragLeave { seat });
     }
     let source = source.or(drag.source.resolved());
     if let Some(source) = source {
@@ -2734,7 +2732,7 @@ pub(crate) fn complete_drag_drop(
         let target = drag.target.expect("validated active drag target");
         state.seats[seat].set_active_drag_phase(DragPhase::DropSent);
         crate::input::toplevel_drag::end(state, dispatcher, seat, ToplevelDragEnd::Dropped);
-        dispatcher.dispatch_to(target.client_id(), ClientAction::DataDeviceDragDrop { seat: seat });
+        dispatcher.dispatch_to(target.client_id(), ClientAction::DataDeviceDragDrop { seat });
         if let Some(source) = drag.source.resolved() {
             dispatcher.dispatch_to(
                 source.client_id(),
@@ -7560,6 +7558,10 @@ mod xdg_seat_tests {
         );
 
         assert!(state.seats[seat1].active_drag().is_some());
+
+        handle_pointer_button(&mut state, &mut dispatcher, seat1, 0x110, 0, 120);
+
+        assert!(state.seats[seat1].active_drag().is_none());
     }
 
     #[test]
