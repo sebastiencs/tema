@@ -158,6 +158,8 @@ wayland_id! {
   ExtSessionLockManagerV1Id,
   ExtSessionLockV1Id,
   ExtSessionLockSurfaceV1Id,
+  ExtTransientSeatManagerV1Id,
+  ExtTransientSeatV1Id,
   WpFifoManagerV1Id,
   WpFifoV1Id,
   WpFractionalScaleManagerV1Id,
@@ -188,6 +190,8 @@ wayland_id! {
   WpLinuxDrmSyncobjSurfaceV1Id,
   ZwpIdleInhibitManagerV1Id,
   ZwpIdleInhibitorV1Id,
+  ZwpInputTimestampsManagerV1Id,
+  ZwpInputTimestampsV1Id,
   ZwpKeyboardShortcutsInhibitManagerV1Id,
   ZwpKeyboardShortcutsInhibitorV1Id,
   ZwpLinuxExplicitSynchronizationV1Id,
@@ -15619,6 +15623,140 @@ pub mod ext_session_lock_surface_v1 {
     }
 }
 
+/// Transient seat manager
+///
+/// The transient seat manager creates short-lived seats.
+pub mod ext_transient_seat_manager_v1 {
+    use super::*;
+    impl Constants
+        for crate::wayland_objects::ext_transient_seat_manager_v1::ExtTransientSeatManagerV1
+    {
+        const INTERFACE_NAME: &'static str = "ext_transient_seat_manager_v1";
+        const INTERFACE_VERSION: u32 = 1;
+    }
+    impl crate::object::IdToObject for ExtTransientSeatManagerV1Id {
+        type Object =
+            crate::wayland_objects::ext_transient_seat_manager_v1::ExtTransientSeatManagerV1;
+    }
+    impl crate::object::ObjectWithId
+        for crate::wayland_objects::ext_transient_seat_manager_v1::ExtTransientSeatManagerV1
+    {
+        type Id = ExtTransientSeatManagerV1Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Create a transient seat
+        ///
+        /// Create a new seat that is removed when the client side transient seat
+        /// object is destroyed.
+        ///
+        /// The actual seat may be removed sooner, in which case the transient seat
+        /// object shall become inert.
+        Create { seat: ExtTransientSeatV1Id },
+        /// Destroy the manager
+        ///
+        /// Destroy the manager.
+        ///
+        /// All objects created by the manager will remain valid until they are
+        /// destroyed themselves.
+        Destroy,
+    }
+    impl Parser for crate::wayland_objects::ext_transient_seat_manager_v1::ExtTransientSeatManagerV1 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => Create { seat: req.id()? },
+                1 => Destroy,
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+}
+
+/// Transient seat handle
+///
+/// When the transient seat handle is destroyed, the seat itself will also be
+/// destroyed.
+pub mod ext_transient_seat_v1 {
+    use super::*;
+    impl Constants for crate::wayland_objects::ext_transient_seat_v1::ExtTransientSeatV1 {
+        const INTERFACE_NAME: &'static str = "ext_transient_seat_v1";
+        const INTERFACE_VERSION: u32 = 1;
+    }
+    impl crate::object::IdToObject for ExtTransientSeatV1Id {
+        type Object = crate::wayland_objects::ext_transient_seat_v1::ExtTransientSeatV1;
+    }
+    impl crate::object::ObjectWithId
+        for crate::wayland_objects::ext_transient_seat_v1::ExtTransientSeatV1
+    {
+        type Id = ExtTransientSeatV1Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Destroy transient seat
+        ///
+        /// When the transient seat object is destroyed by the client, the
+        /// associated seat created by the compositor is also destroyed.
+        Destroy,
+    }
+    impl Parser for crate::wayland_objects::ext_transient_seat_v1::ExtTransientSeatV1 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => Destroy,
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+    #[derive(Debug)]
+    pub enum Event {
+        /// Transient seat is ready
+        ///
+        /// This event advertises the global name for the wl_seat to be used with
+        /// wl_registry_bind.
+        ///
+        /// It is sent exactly once, immediately after the transient seat is created
+        /// and the new "wl_seat" global is advertised, if and only if the creation
+        /// of the transient seat was allowed.
+        Ready { global_name: u32 },
+        /// Transient seat creation denied
+        ///
+        /// The event informs the client that the compositor denied its request to
+        /// create a transient seat.
+        ///
+        /// It is sent exactly once, immediately after the transient seat object is
+        /// created, if and only if the creation of the transient seat was denied.
+        ///
+        /// After receiving this event, the client should destroy the object.
+        Denied,
+    }
+    impl EventWriter for crate::wayland_objects::ext_transient_seat_v1::ExtTransientSeatV1 {
+        type Event = Event;
+        fn object_id(&self) -> WaylandId {
+            use crate::object::Object;
+            self.id()
+        }
+        fn to_raw_event(&self, event: Event) -> RawEvent {
+            use {crate::object::Object, Event::*};
+            match event {
+                Ready { global_name } => {
+                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    raw.uint(global_name);
+                    raw
+                }
+                Denied {} => {
+                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    raw
+                }
+            }
+        }
+    }
+}
+
 /// Protocol for fifo constraints
 ///
 /// When a Wayland compositor considers applying a content update,
@@ -18276,6 +18414,186 @@ pub mod zwp_idle_inhibitor_v1 {
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
+        }
+    }
+}
+
+/// Context object for high-resolution input timestamps
+///
+/// A global interface used for requesting high-resolution timestamps
+/// for input events.
+pub mod zwp_input_timestamps_manager_v1 {
+    use super::*;
+    impl Constants
+        for crate::wayland_objects::zwp_input_timestamps_manager_v1::ZwpInputTimestampsManagerV1
+    {
+        const INTERFACE_NAME: &'static str = "zwp_input_timestamps_manager_v1";
+        const INTERFACE_VERSION: u32 = 1;
+    }
+    impl crate::object::IdToObject for ZwpInputTimestampsManagerV1Id {
+        type Object =
+            crate::wayland_objects::zwp_input_timestamps_manager_v1::ZwpInputTimestampsManagerV1;
+    }
+    impl crate::object::ObjectWithId
+        for crate::wayland_objects::zwp_input_timestamps_manager_v1::ZwpInputTimestampsManagerV1
+    {
+        type Id = ZwpInputTimestampsManagerV1Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Destroy the input timestamps manager object
+        ///
+        /// Informs the server that the client will no longer be using this
+        /// protocol object. Existing objects created by this object are not
+        /// affected.
+        Destroy,
+        /// Subscribe to high-resolution keyboard timestamp events
+        ///
+        /// Creates a new input timestamps object that represents a subscription
+        /// to high-resolution timestamp events for all wl_keyboard events that
+        /// carry a timestamp.
+        ///
+        /// If the associated wl_keyboard object is invalidated, either through
+        /// client action (e.g. release) or server-side changes, the input
+        /// timestamps object becomes inert and the client should destroy it
+        /// by calling zwp_input_timestamps_v1.destroy.
+        GetKeyboardTimestamps {
+            id: ZwpInputTimestampsV1Id,
+            /// The wl_keyboard object for which to get timestamp events,
+            keyboard: WlKeyboardId,
+        },
+        /// Subscribe to high-resolution pointer timestamp events
+        ///
+        /// Creates a new input timestamps object that represents a subscription
+        /// to high-resolution timestamp events for all wl_pointer events that
+        /// carry a timestamp.
+        ///
+        /// If the associated wl_pointer object is invalidated, either through
+        /// client action (e.g. release) or server-side changes, the input
+        /// timestamps object becomes inert and the client should destroy it
+        /// by calling zwp_input_timestamps_v1.destroy.
+        GetPointerTimestamps {
+            id: ZwpInputTimestampsV1Id,
+            /// The wl_pointer object for which to get timestamp events,
+            pointer: WlPointerId,
+        },
+        /// Subscribe to high-resolution touch timestamp events
+        ///
+        /// Creates a new input timestamps object that represents a subscription
+        /// to high-resolution timestamp events for all wl_touch events that
+        /// carry a timestamp.
+        ///
+        /// If the associated wl_touch object becomes invalid, either through
+        /// client action (e.g. release) or server-side changes, the input
+        /// timestamps object becomes inert and the client should destroy it
+        /// by calling zwp_input_timestamps_v1.destroy.
+        GetTouchTimestamps {
+            id: ZwpInputTimestampsV1Id,
+            /// The wl_touch object for which to get timestamp events,
+            touch: WlTouchId,
+        },
+    }
+    impl Parser
+        for crate::wayland_objects::zwp_input_timestamps_manager_v1::ZwpInputTimestampsManagerV1
+    {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => Destroy,
+                1 => GetKeyboardTimestamps { id: req.id()?, keyboard: req.id()? },
+                2 => GetPointerTimestamps { id: req.id()?, pointer: req.id()? },
+                3 => GetTouchTimestamps { id: req.id()?, touch: req.id()? },
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+}
+
+/// Context object for input timestamps
+///
+/// Provides high-resolution timestamp events for a set of subscribed input
+/// events. The set of subscribed input events is determined by the
+/// zwp_input_timestamps_manager_v1 request used to create this object.
+pub mod zwp_input_timestamps_v1 {
+    use super::*;
+    impl Constants for crate::wayland_objects::zwp_input_timestamps_v1::ZwpInputTimestampsV1 {
+        const INTERFACE_NAME: &'static str = "zwp_input_timestamps_v1";
+        const INTERFACE_VERSION: u32 = 1;
+    }
+    impl crate::object::IdToObject for ZwpInputTimestampsV1Id {
+        type Object = crate::wayland_objects::zwp_input_timestamps_v1::ZwpInputTimestampsV1;
+    }
+    impl crate::object::ObjectWithId
+        for crate::wayland_objects::zwp_input_timestamps_v1::ZwpInputTimestampsV1
+    {
+        type Id = ZwpInputTimestampsV1Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Destroy the input timestamps object
+        ///
+        /// Informs the server that the client will no longer be using this
+        /// protocol object. After the server processes the request, no more
+        /// timestamp events will be emitted.
+        Destroy,
+    }
+    impl Parser for crate::wayland_objects::zwp_input_timestamps_v1::ZwpInputTimestampsV1 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => Destroy,
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+    #[derive(Debug)]
+    pub enum Event {
+        /// High-resolution timestamp event
+        ///
+        /// The timestamp event is associated with the first subsequent input event
+        /// carrying a timestamp which belongs to the set of input events this
+        /// object is subscribed to.
+        ///
+        /// The timestamp provided by this event is a high-resolution version of
+        /// the timestamp argument of the associated input event. The provided
+        /// timestamp is in the same clock domain and is at least as accurate as
+        /// the associated input event timestamp.
+        ///
+        /// The timestamp is expressed as tv_sec_hi, tv_sec_lo, tv_nsec triples,
+        /// each component being an unsigned 32-bit value. Whole seconds are in
+        /// tv_sec which is a 64-bit value combined from tv_sec_hi and tv_sec_lo,
+        /// and the additional fractional part in tv_nsec as nanoseconds. Hence,
+        /// for valid timestamps tv_nsec must be in [0, 999999999].
+        Timestamp {
+            /// High 32 bits of the seconds part of the timestamp,
+            tv_sec_hi: u32,
+            /// Low 32 bits of the seconds part of the timestamp,
+            tv_sec_lo: u32,
+            /// Nanoseconds part of the timestamp,
+            tv_nsec: u32,
+        },
+    }
+    impl EventWriter for crate::wayland_objects::zwp_input_timestamps_v1::ZwpInputTimestampsV1 {
+        type Event = Event;
+        fn object_id(&self) -> WaylandId {
+            use crate::object::Object;
+            self.id()
+        }
+        fn to_raw_event(&self, event: Event) -> RawEvent {
+            use {crate::object::Object, Event::*};
+            match event {
+                Timestamp { tv_sec_hi, tv_sec_lo, tv_nsec } => {
+                    let mut raw = RawEvent::new(self.id(), 0, 3);
+                    raw.uint(tv_sec_hi);
+                    raw.uint(tv_sec_lo);
+                    raw.uint(tv_nsec);
+                    raw
+                }
+            }
         }
     }
 }

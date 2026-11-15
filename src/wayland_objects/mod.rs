@@ -241,6 +241,10 @@ fake_obj! {
     { zwp_tablet_v2, ZwpTabletV2 },
     { zwp_tablet_tool_v2, ZwpTabletToolV2 },
     { zwp_tablet_seat_v2, ZwpTabletSeatV2 },
+    { ext_transient_seat_manager_v1, ExtTransientSeatManagerV1 },
+    { ext_transient_seat_v1, ExtTransientSeatV1 },
+    { zwp_input_timestamps_manager_v1, ZwpInputTimestampsManagerV1 },
+    { zwp_input_timestamps_v1, ZwpInputTimestampsV1 },
 }
 
 pub mod xdg_wm_dialog_v1 {
