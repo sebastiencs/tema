@@ -39,6 +39,12 @@ pub(crate) struct XIo {
 }
 
 impl XIo {
+    /// The connection's fd number.
+    #[cfg(test)]
+    pub(crate) fn fd(&self) -> RawFd {
+        self.fd
+    }
+
     pub(crate) fn new(fd: RawFd) -> Self {
         Self {
             fd,

@@ -660,13 +660,24 @@ fn a_new_owner_discards_outstanding_target_names() {
 
 const UTF8_MIME: &str = "text/plain;charset=utf-8";
 
-/// The test X connection's `File` is dropped, so the next open reuses its fd
-/// number. The returned file occupies that number. The `Rc` is a later fd.
-fn held_fd() -> (Rc<OwnedFd>, RawFd, File) {
-    let occupy = File::open("/dev/null").unwrap();
-    let fd = Rc::new(OwnedFd::from(File::open("/dev/null").unwrap()));
-    let raw = AsRawFd::as_raw_fd(&*fd);
-    (fd, raw, occupy)
+/// A pipe end for a transfer, with a number that is not the X connection's.
+///
+/// The test X connection's `File` is dropped, so its fd number is free and any
+/// open can get it, in this test or in one running beside it. Writes are told
+/// apart by fd number, so a pipe with that number would claim the X requests.
+/// A file that lands on it is returned to be held instead.
+fn held_fd(wm: &Wm) -> (Rc<OwnedFd>, RawFd, Option<File>) {
+    let x_fd = wm.io.fd();
+    let mut occupy = None;
+    loop {
+        let file = File::open("/dev/null").unwrap();
+        let raw = file.as_raw_fd();
+        if raw == x_fd {
+            occupy = Some(file);
+            continue;
+        }
+        return (Rc::new(OwnedFd::from(file)), raw, occupy);
+    }
 }
 
 fn offer_clipboard(state: &mut crate::State, mime: &str) -> crate::state::ObjectId {
@@ -803,7 +814,7 @@ fn bytes_property(ty: Atom, data: &[u8]) -> Property {
 fn utf8_receive_writes_hello_and_drops_the_fd() {
     let (mut wm, mut state, mut dispatcher, surfaces) = open_wm();
     let source = offer_clipboard(&mut state, UTF8_MIME);
-    let (fd, raw, _occupy) = held_fd();
+    let (fd, raw, _occupy) = held_fd(&wm);
     let watched = Rc::clone(&fd);
     let (window, selection) = clipboard_window(&wm);
     let ready = atoms(&wm);
@@ -864,7 +875,7 @@ fn utf8_receive_writes_hello_and_drops_the_fd() {
 fn a_refused_conversion_drops_the_fd() {
     let (mut wm, mut state, mut dispatcher, surfaces) = open_wm();
     let source = offer_clipboard(&mut state, UTF8_MIME);
-    let (fd, raw, _occupy) = held_fd();
+    let (fd, raw, _occupy) = held_fd(&wm);
     let watched = Rc::clone(&fd);
     let (window, selection) = clipboard_window(&wm);
     let ready = atoms(&wm);
@@ -892,7 +903,7 @@ fn a_refused_conversion_drops_the_fd() {
 fn incr_writes_one_chunk_then_ends() {
     let (mut wm, mut state, mut dispatcher, surfaces) = open_wm();
     let source = offer_clipboard(&mut state, UTF8_MIME);
-    let (fd, raw, _occupy) = held_fd();
+    let (fd, raw, _occupy) = held_fd(&wm);
     let watched = Rc::clone(&fd);
     let (window, selection) = clipboard_window(&wm);
     let ready = atoms(&wm);
@@ -995,9 +1006,9 @@ fn incr_writes_one_chunk_then_ends() {
 fn a_second_receive_waits_for_the_first() {
     let (mut wm, mut state, mut dispatcher, surfaces) = open_wm();
     let source = offer_clipboard(&mut state, UTF8_MIME);
-    let (first, first_raw, _first_occupy) = held_fd();
+    let (first, first_raw, _first_occupy) = held_fd(&wm);
     let first_watched = Rc::clone(&first);
-    let (second, _second_raw, _second_occupy) = held_fd();
+    let (second, _second_raw, _second_occupy) = held_fd(&wm);
     let second_watched = Rc::clone(&second);
     let (window, selection) = clipboard_window(&wm);
     let ready = atoms(&wm);
@@ -1074,9 +1085,9 @@ fn a_second_receive_waits_for_the_first() {
 fn an_idle_transfer_expires_and_starts_the_next() {
     let (mut wm, mut state, mut dispatcher, surfaces) = open_wm();
     let source = offer_clipboard(&mut state, UTF8_MIME);
-    let (first, _first_raw, _first_occupy) = held_fd();
+    let (first, _first_raw, _first_occupy) = held_fd(&wm);
     let first_watched = Rc::clone(&first);
-    let (second, _second_raw, _second_occupy) = held_fd();
+    let (second, _second_raw, _second_occupy) = held_fd(&wm);
     let second_watched = Rc::clone(&second);
     let (window, selection) = clipboard_window(&wm);
     let ready = atoms(&wm);
@@ -2172,7 +2183,7 @@ fn stopping_clears_the_x_selection_and_drops_a_pending_receive() {
     let (mut wm, mut state, mut dispatcher, surfaces) = focused_x_window();
     let object = publish_utf8_clipboard(&mut wm, &mut state, &mut dispatcher, &surfaces);
     let mut client = focus_data_device(&mut state, &mut dispatcher);
-    let (fd, _raw, _occupy) = held_fd();
+    let (fd, _raw, _occupy) = held_fd(&wm);
     let watched = Rc::clone(&fd);
     handle_event(
         &mut wm,
