@@ -2322,6 +2322,7 @@ pub fn handle_keyboard_key_at(
         );
         dispatch_modifiers(
             dispatcher,
+            seat,
             focus.client_id(),
             state.seats[seat].next_serial(),
             modifiers,
@@ -2979,18 +2980,25 @@ pub(crate) fn resend_keyboard_modifiers(
         return;
     };
     let modifiers = state.seats[seat].keyboard.modifiers();
-    dispatch_modifiers(dispatcher, focus.client_id(), state.seats[seat].next_serial(), modifiers);
+    dispatch_modifiers(
+        dispatcher,
+        seat,
+        focus.client_id(),
+        state.seats[seat].next_serial(),
+        modifiers,
+    );
 }
 
 fn dispatch_modifiers(
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     client_id: ClientId,
     serial: u32,
     modifiers: KeyboardModifiers,
 ) {
     dispatch_client_event(
         dispatcher,
-        crate::seats::SeatId::SEAT0,
+        seat,
         client_id,
         SeatClientEvent::KeyboardModifiers {
             serial,
@@ -3470,6 +3478,31 @@ mod xdg_seat_tests {
         handle_keyboard_key(&mut state, &mut dispatcher, seat1, 42, 1, 1);
         assert_ne!(state.seats[seat1].keyboard.modifiers().mods_depressed, 0);
         assert_eq!(state.seats.seat0.keyboard.modifiers().mods_depressed, 0);
+    }
+
+    #[test]
+    fn modifiers_are_sent_on_the_seat_that_changed() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let seat1 = state.seats.insert_test_seat("seat1");
+        state.seats[seat1].keyboard_focus =
+            Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(50)));
+        handle_keyboard_key(&mut state, &mut dispatcher, seat1, 42, 1, 1);
+        assert!(
+            dispatcher.test_count_queued_action::<ClientAction>(|action| matches!(
+                action,
+                ClientAction::SeatEvent { seat, event: SeatClientEvent::KeyboardModifiers { .. } }
+                    if *seat == seat1
+            )) > 0
+        );
+        assert_eq!(
+            dispatcher.test_count_queued_action::<ClientAction>(|action| matches!(
+                action,
+                ClientAction::SeatEvent { seat, event: SeatClientEvent::KeyboardModifiers { .. } }
+                    if *seat != seat1
+            )),
+            0
+        );
     }
 
     #[test]

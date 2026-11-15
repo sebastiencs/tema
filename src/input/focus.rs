@@ -90,6 +90,7 @@ fn set_keyboard_focus_with_snapshot(
         );
         dispatch_modifiers(
             dispatcher,
+            seat,
             new_focus.client_id(),
             serial,
             state.seats[seat].keyboard.modifiers(),
@@ -990,10 +991,8 @@ pub(crate) fn refresh_drag_focus(
     let old_target = active_drag.target;
     if old_target != new_target {
         if let Some(old_target) = old_target {
-            dispatcher.dispatch_to(
-                old_target.client_id(),
-                ClientAction::DataDeviceDragLeave { seat: seat },
-            );
+            dispatcher
+                .dispatch_to(old_target.client_id(), ClientAction::DataDeviceDragLeave { seat });
         }
         if let Some(source) = active_drag.source.resolved() {
             dispatcher.dispatch_to(
@@ -1019,7 +1018,7 @@ pub(crate) fn refresh_drag_focus(
             dispatcher.dispatch_to(
                 new_target.client_id(),
                 ClientAction::DataDeviceDragEnter {
-                    seat: seat,
+                    seat,
                     serial,
                     surface: new_target.surface,
                     x,
@@ -1030,7 +1029,7 @@ pub(crate) fn refresh_drag_focus(
             if send_motion {
                 dispatcher.dispatch_to(
                     new_target.client_id(),
-                    ClientAction::DataDeviceDragMotion { seat: seat, time, x, y },
+                    ClientAction::DataDeviceDragMotion { seat, time, x, y },
                 );
             }
         }
@@ -1045,7 +1044,7 @@ pub(crate) fn refresh_drag_focus(
                 local_coords(state, hit.target.surface, hit.rect, state.seats[seat].pointer_pos);
             dispatcher.dispatch_to(
                 target.client_id(),
-                ClientAction::DataDeviceDragMotion { seat: seat, time, x, y },
+                ClientAction::DataDeviceDragMotion { seat, time, x, y },
             );
         }
     }
@@ -2016,13 +2015,14 @@ mod tests {
 
 fn dispatch_modifiers(
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     client_id: ClientId,
     serial: u32,
     modifiers: crate::xkb::KeyboardModifiers,
 ) {
     dispatch_client_event(
         dispatcher,
-        crate::seats::SeatId::SEAT0,
+        seat,
         client_id,
         SeatClientEvent::KeyboardModifiers {
             serial,
