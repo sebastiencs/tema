@@ -982,9 +982,10 @@ fn clear_pointer_focus_for_compositor_grab(
     crate::input::gesture::cancel_pointer_gesture(
         state,
         dispatcher,
+        seat,
         crate::seat::monotonic_time_msec(),
     );
-    crate::input::pointer_lock::release_pointer_capture(state, dispatcher);
+    crate::input::pointer_lock::release_pointer_capture(state, dispatcher, seat);
     let Some(old_focus) = state.seats[seat].pointer_focus.take() else {
         state.seats[seat].clear_pointer_enter();
         return;

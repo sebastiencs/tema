@@ -43,6 +43,10 @@ impl ZwpConfinedPointerV1 {
         self.core.surface
     }
 
+    pub(crate) fn pointer(&self) -> Resolved<WlPointerId> {
+        self.core.pointer
+    }
+
     pub(crate) fn region(&self) -> Option<&RegionValue> {
         self.core.region.as_ref()
     }

@@ -65,22 +65,30 @@ impl PostAction for RecheckPointerLock {
         state: &mut State,
         dispatcher: &mut crate::clients::ClientDispatcher,
     ) {
-        maybe_activate_pointer_lock(state, dispatcher);
-        crate::input::pointer_confine::recheck_pointer_confinement(state, dispatcher);
+        for seat in state.seats.ids() {
+            maybe_activate_pointer_lock(state, dispatcher, seat);
+        }
+        for seat in state.seats.ids() {
+            crate::input::pointer_confine::recheck_pointer_confinement(state, dispatcher, seat);
+        }
     }
 }
 
-pub(crate) fn maybe_activate_pointer_lock(state: &mut State, dispatcher: &mut Dispatcher) {
-    if compositor_blocks_pointer_capture(state)
-        || state.seats.seat0.active_pointer_lock.is_some()
-        || state.seats.seat0.active_pointer_confine.is_some()
+pub(crate) fn maybe_activate_pointer_lock(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) {
+    if compositor_blocks_pointer_capture(state, seat)
+        || state.seats[seat].active_pointer_lock.is_some()
+        || state.seats[seat].active_pointer_confine.is_some()
     {
         return;
     }
-    let Some(pointer_focus) = state.seats.seat0.pointer_focus else {
+    let Some(pointer_focus) = state.seats[seat].pointer_focus else {
         return;
     };
-    let Some(keyboard_focus) = state.seats.seat0.keyboard_focus else {
+    let Some(keyboard_focus) = state.seats[seat].keyboard_focus else {
         return;
     };
     if pointer_focus.target.surface != keyboard_focus.surface {
@@ -101,6 +109,9 @@ pub(crate) fn maybe_activate_pointer_lock(state: &mut State, dispatcher: &mut Di
     };
     let Some((region, hint)) = (|| {
         let lock = lock_id.try_ref(state)?;
+        if crate::seats::seat_of_wl_pointer(state, lock.pointer()) != Some(seat) {
+            return None;
+        }
         if lock.status() != ConstraintStatus::Inactive {
             return None;
         }
@@ -111,7 +122,7 @@ pub(crate) fn maybe_activate_pointer_lock(state: &mut State, dispatcher: &mut Di
 
     let rect = pointer_focus.rect;
     let logical_pointer =
-        state.logical_pointer_for_surface(surface_id, state.seats.seat0.pointer_pos);
+        state.logical_pointer_for_surface(surface_id, state.seats[seat].pointer_pos);
     let local_x = (logical_pointer.0 - rect.x as f64).floor() as i32;
     let local_y = (logical_pointer.1 - rect.y as f64).floor() as i32;
     if !point_in_effective_region(region.as_ref(), &input_region, local_x, local_y) {
@@ -123,7 +134,7 @@ pub(crate) fn maybe_activate_pointer_lock(state: &mut State, dispatcher: &mut Di
         else {
             return;
         };
-        warp_pointer(state, dispatcher, pointer_focus, sample_x, sample_y);
+        warp_pointer(state, dispatcher, seat, pointer_focus, sample_x, sample_y);
     }
 
     {
@@ -132,52 +143,65 @@ pub(crate) fn maybe_activate_pointer_lock(state: &mut State, dispatcher: &mut Di
         };
         lock.set_status(ConstraintStatus::Active);
     }
-    state.seats.seat0.active_pointer_lock = Some(lock_id);
+    state.seats[seat].active_pointer_lock = Some(lock_id);
     dispatch_client_event(
         dispatcher,
-        crate::seats::SeatId::SEAT0,
+        seat,
         pointer_focus.target.client_id(),
         SeatClientEvent::PointerLockLocked { lock: lock_id },
     );
 }
 
-pub(crate) fn release_active_pointer_lock(state: &mut State, dispatcher: &mut Dispatcher) {
-    release_pointer_lock_unless_surface(state, dispatcher, None);
+pub(crate) fn release_active_pointer_lock(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) {
+    release_pointer_lock_unless_surface(state, dispatcher, seat, None);
 }
 
 /// Drop whichever constraint is active before a compositor action takes the pointer
 /// or changes focus. One-shot constraints become terminal. Persistent ones can
 /// activate again once the action is finished and both focuses are back inside
 /// the effective region.
-pub(crate) fn release_pointer_capture(state: &mut State, dispatcher: &mut Dispatcher) {
-    release_active_pointer_lock(state, dispatcher);
-    crate::input::pointer_confine::release_active_pointer_confine(state, dispatcher);
+pub(crate) fn release_pointer_capture(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) {
+    release_active_pointer_lock(state, dispatcher, seat);
+    crate::input::pointer_confine::release_active_pointer_confine(state, dispatcher, seat);
 }
 
-pub(crate) fn recheck_pointer_capture(state: &mut State, dispatcher: &mut Dispatcher) {
-    maybe_activate_pointer_lock(state, dispatcher);
-    crate::input::pointer_confine::recheck_pointer_confinement(state, dispatcher);
+pub(crate) fn recheck_pointer_capture(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) {
+    maybe_activate_pointer_lock(state, dispatcher, seat);
+    crate::input::pointer_confine::recheck_pointer_confinement(state, dispatcher, seat);
 }
 
-pub(crate) fn compositor_blocks_pointer_capture(state: &State) -> bool {
+pub(crate) fn compositor_blocks_pointer_capture(state: &State, seat: crate::seats::SeatId) -> bool {
     state.session_lock.input_gated()
-        || state.seats.seat0.pointer_interactive_grab.is_some()
-        || state.seats.seat0.popup_grab_client().is_some()
-        || state.seats.seat0.active_drag().is_some()
+        || state.seats[seat].pointer_interactive_grab.is_some()
+        || state.seats[seat].popup_grab_client().is_some()
+        || state.seats[seat].active_drag().is_some()
 }
 
 pub(crate) fn release_pointer_lock_unless_surface(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     kept: Option<Resolved<WlSurfaceId>>,
 ) {
-    let Some(fields) = active_lock_fields(state) else {
+    let Some(fields) = active_lock_fields(state, seat) else {
         return;
     };
     if kept == Some(fields.surface) {
         return;
     }
-    end_lock(state, dispatcher, fields, COMPOSITOR_RELEASE, None);
+    end_lock(state, dispatcher, seat, fields, COMPOSITOR_RELEASE, None);
 }
 
 pub(crate) fn release_pointer_lock_for_surface(
@@ -187,13 +211,15 @@ pub(crate) fn release_pointer_lock_for_surface(
     geometry: Option<PointerLockWarpGeometry>,
     release: PointerLockRelease,
 ) {
-    let Some(fields) = active_lock_fields(state) else {
-        return;
-    };
-    if fields.surface != surface {
-        return;
+    for seat in state.seats.ids() {
+        let Some(fields) = active_lock_fields(state, seat) else {
+            continue;
+        };
+        if fields.surface != surface {
+            continue;
+        }
+        end_lock(state, dispatcher, seat, fields, release, geometry.clone());
     }
-    end_lock(state, dispatcher, fields, release, geometry);
 }
 
 pub(crate) fn release_grabbed_pointer_lock(
@@ -203,9 +229,14 @@ pub(crate) fn release_grabbed_pointer_lock(
     dispatcher: &mut Dispatcher,
     release: PointerLockRelease,
 ) {
-    if state.seats.seat0.active_pointer_lock != Some(id) {
+    let Some(seat) = state
+        .seats
+        .ids()
+        .into_iter()
+        .find(|seat| state.seats[*seat].active_pointer_lock == Some(id))
+    else {
         return;
-    }
+    };
     let fields = LockFields {
         id,
         surface: lock.surface(),
@@ -213,11 +244,11 @@ pub(crate) fn release_grabbed_pointer_lock(
         region: lock.region().cloned(),
         hint: lock.committed_hint(),
     };
-    end_lock(state, dispatcher, fields, release, None);
+    end_lock(state, dispatcher, seat, fields, release, None);
 }
 
-fn active_lock_fields(state: &State) -> Option<LockFields> {
-    let id = state.seats.seat0.active_pointer_lock?;
+fn active_lock_fields(state: &State, seat: crate::seats::SeatId) -> Option<LockFields> {
+    let id = state.seats[seat].active_pointer_lock?;
     let lock = id.try_ref(state)?;
     Some(LockFields {
         id,
@@ -231,14 +262,15 @@ fn active_lock_fields(state: &State) -> Option<LockFields> {
 fn end_lock(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     fields: LockFields,
     release: PointerLockRelease,
     geometry: Option<PointerLockWarpGeometry>,
 ) {
-    if state.seats.seat0.active_pointer_lock != Some(fields.id) {
+    if state.seats[seat].active_pointer_lock != Some(fields.id) {
         return;
     }
-    state.seats.seat0.active_pointer_lock = None;
+    state.seats[seat].active_pointer_lock = None;
     if release.apply_lifetime {
         if let Some(lock) = fields.id.try_ref_mut(state) {
             let status = match fields.lifetime {
@@ -251,19 +283,20 @@ fn end_lock(
     if release.send_unlocked {
         dispatch_client_event(
             dispatcher,
-            crate::seats::SeatId::SEAT0,
+            seat,
             fields.surface.client_id(),
             SeatClientEvent::PointerLockUnlocked { lock: fields.id },
         );
     }
     if release.warp {
-        warp_to_committed_hint(state, dispatcher, &fields, geometry);
+        warp_to_committed_hint(state, dispatcher, seat, &fields, geometry);
     }
 }
 
 fn warp_to_committed_hint(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     fields: &LockFields,
     geometry: Option<PointerLockWarpGeometry>,
 ) {
@@ -280,9 +313,7 @@ fn warp_to_committed_hint(
     {
         return;
     }
-    let focus = state
-        .seats
-        .seat0
+    let focus = state.seats[seat]
         .pointer_focus
         .filter(|focus| focus.target.surface == fields.surface);
     let origin = focus
@@ -292,7 +323,7 @@ fn warp_to_committed_hint(
         target: crate::input::SurfaceFocus::new(fields.surface),
         rect: super::SurfaceRect { x: origin.0, y: origin.1, width: 0, height: 0 },
     });
-    warp_pointer(state, dispatcher, pointer_focus, hint_x as f64, hint_y as f64);
+    warp_pointer(state, dispatcher, seat, pointer_focus, hint_x as f64, hint_y as f64);
 }
 
 fn warp_geometry_from_surface(
@@ -309,24 +340,25 @@ fn warp_geometry_from_surface(
 fn warp_pointer(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     focus: SurfaceFocusPick,
     local_x: f64,
     local_y: f64,
 ) {
     let logical_global = (focus.rect.x as f64 + local_x, focus.rect.y as f64 + local_y);
-    state.seats.seat0.pointer_pos =
+    state.seats[seat].pointer_pos =
         state.visual_pointer_for_surface(focus.target.surface, logical_global);
-    crate::seat::clamp_pointer_to_outputs(state, crate::seats::SeatId::SEAT0);
+    crate::seat::clamp_pointer_to_outputs(state, seat);
     let (x, y) = (local_x as f32, local_y as f32);
     dispatch_client_event(
         dispatcher,
-        crate::seats::SeatId::SEAT0,
+        seat,
         focus.target.client_id(),
         SeatClientEvent::PointerWarp { time: crate::seat::InputTime::now(), x, y },
     );
     dispatch_client_event(
         dispatcher,
-        crate::seats::SeatId::SEAT0,
+        seat,
         focus.target.client_id(),
         SeatClientEvent::PointerFrame,
     );
@@ -465,6 +497,54 @@ mod tests {
     }
 
     #[test]
+    fn a_lock_from_a_seat1_pointer_does_not_activate_on_seat0() {
+        let mut setup = prepare(ConstraintLifetime::Persistent, None, (4.0, 6.0));
+        let seat1 = setup.state.seats.insert_test_seat("seat1");
+        let (seat1_pointer, _) = setup.client.insert_object(
+            &mut setup.state,
+            WlPointer::new(WlPointerId::from(6), 9).on_seat(seat1),
+        );
+        let (lock, _) = setup.client.insert_object(
+            &mut setup.state,
+            ZwpLockedPointerV1::new(
+                ZwpLockedPointerV1Id::from(10),
+                setup.surface,
+                seat1_pointer,
+                ConstraintLifetime::Persistent,
+                None,
+            ),
+        );
+        setup
+            .surface
+            .try_ref_mut(&mut setup.state)
+            .unwrap()
+            .set_pointer_constraint(SurfacePointerConstraint::Lock(lock));
+        focus_keyboard(&mut setup);
+
+        maybe_activate_pointer_lock(
+            &mut setup.state,
+            &mut setup.dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
+        assert!(setup.state.seats.seat0.active_pointer_lock.is_none());
+
+        setup.state.seats[seat1].pointer_pos = (4.0, 6.0);
+        setup.state.seats[seat1].pointer_focus = Some(SurfaceFocusPick {
+            target: SurfaceFocus::new(setup.surface),
+            rect: SurfaceRect { x: 0, y: 0, width: 100, height: 80 },
+        });
+        set_keyboard_focus(
+            &mut setup.state,
+            &mut setup.dispatcher,
+            seat1,
+            Some(SurfaceFocus::new(setup.surface)),
+        );
+        maybe_activate_pointer_lock(&mut setup.state, &mut setup.dispatcher, seat1);
+        assert_eq!(setup.state.seats[seat1].active_pointer_lock, Some(lock));
+        assert!(setup.state.seats.seat0.active_pointer_lock.is_none());
+    }
+
+    #[test]
     fn lock_activates_only_with_both_focuses_inside_the_effective_region() {
         let mut setup = prepare(ConstraintLifetime::Persistent, None, (4.0, 6.0));
         setup
@@ -473,7 +553,11 @@ mod tests {
             .unwrap()
             .test_set_input_region(rect_region(0, 0, 10, 10));
         assert!(setup.state.seats.seat0.cursor_is_visible());
-        maybe_activate_pointer_lock(&mut setup.state, &mut setup.dispatcher);
+        maybe_activate_pointer_lock(
+            &mut setup.state,
+            &mut setup.dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
         assert!(setup.state.seats.seat0.active_pointer_lock.is_none());
 
         focus_keyboard(&mut setup);
@@ -536,7 +620,11 @@ mod tests {
                 geometry_animation: WindowGeometryAnimation::unarmed(),
             },
         );
-        maybe_activate_pointer_lock(&mut setup.state, &mut setup.dispatcher);
+        maybe_activate_pointer_lock(
+            &mut setup.state,
+            &mut setup.dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
         assert_eq!(setup.state.seats.seat0.pointer_pos, (20.0, 20.0));
         assert_eq!(setup.state.seats.seat0.active_pointer_lock, Some(setup.lock));
         assert_eq!(lock_events(&setup.dispatcher, true), 1);
@@ -1094,7 +1182,11 @@ mod tests {
         );
         assert!(setup.state.seats.seat0.active_pointer_lock.is_none());
         assert_eq!(setup.lock.try_ref(&setup.state).unwrap().status(), ConstraintStatus::Inactive);
-        maybe_activate_pointer_lock(&mut setup.state, &mut setup.dispatcher);
+        maybe_activate_pointer_lock(
+            &mut setup.state,
+            &mut setup.dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
         assert!(setup.state.seats.seat0.active_pointer_lock.is_none());
         crate::seat::remove_popup_grab(
             &mut setup.state,

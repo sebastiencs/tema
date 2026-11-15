@@ -71,10 +71,9 @@ impl Object for ZwpRelativePointerManagerV1 {
                     client.resolve_or_disconnect(WlPointerId::from(pointer), state, dispatcher)?;
                 let (relative, _) =
                     client.insert_object(state, ZwpRelativePointerV1::new(id, pointer));
-                state
-                    .seats
-                    .seat0
-                    .register_relative_pointer(pointer, relative);
+                if let Some(seat) = crate::seats::seat_of_wl_pointer(state, pointer) {
+                    state.seats[seat].register_relative_pointer(pointer, relative);
+                }
             }
         }
         Ok(())

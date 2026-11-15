@@ -312,7 +312,7 @@ fn start_drag(
         seat::cancel_active_drag(state, dispatcher, seat, None);
     }
 
-    crate::input::pointer_lock::release_pointer_capture(state, dispatcher);
+    crate::input::pointer_lock::release_pointer_capture(state, dispatcher, seat);
     let client_id = client.client_id();
     state.seats[seat].clear_dnd_icon_outputs_hint();
     state.seats[seat].set_active_drag(DragState {

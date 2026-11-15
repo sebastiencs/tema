@@ -44,11 +44,13 @@ fn set_keyboard_focus_with_snapshot(
     crate::input::pointer_lock::release_pointer_lock_unless_surface(
         state,
         dispatcher,
+        seat,
         new_focus.map(|focus| focus.surface),
     );
     crate::input::pointer_confine::release_pointer_confine_unless_surface(
         state,
         dispatcher,
+        seat,
         new_focus.map(|focus| focus.surface),
     );
 
@@ -122,8 +124,8 @@ fn set_keyboard_focus_with_snapshot(
     kick_visual_animation_pump(dispatcher);
     refresh_selection_focus_clients(dispatcher, old_focus, new_focus);
     crate::capture::sync_activated_from_keyboard_focus(state, dispatcher);
-    crate::input::pointer_lock::maybe_activate_pointer_lock(state, dispatcher);
-    crate::input::pointer_confine::maybe_activate_pointer_confine(state, dispatcher);
+    crate::input::pointer_lock::maybe_activate_pointer_lock(state, dispatcher, seat);
+    crate::input::pointer_confine::maybe_activate_pointer_confine(state, dispatcher, seat);
     if state.clear_urgency_for_focused_window(seat).is_some() {
         dispatcher.dispatch(crate::clients::ClientManagerAction::WorkspaceStateChanged);
     }
@@ -547,10 +549,10 @@ pub(crate) fn leave_destroyed_surface_focus(
             .pointer_focus
             .is_some_and(|focus| focus.target.surface == surface)
         {
-            // Phase 6 gives this call the seat.
             crate::input::gesture::cancel_pointer_gesture(
                 state,
                 dispatcher,
+                seat,
                 crate::seat::monotonic_time_msec(),
             );
             let serial = state.seats[seat].next_serial();
@@ -603,17 +605,19 @@ fn finish_released_keyboard(
     };
     let new_focus = state.seats[seat].keyboard_focus();
     if new_focus.is_none() {
-        crate::input::pointer_lock::release_pointer_lock_unless_surface(state, dispatcher, None);
+        crate::input::pointer_lock::release_pointer_lock_unless_surface(
+            state, dispatcher, seat, None,
+        );
         crate::input::pointer_confine::release_pointer_confine_unless_surface(
-            state, dispatcher, None,
+            state, dispatcher, seat, None,
         );
         if seat == SeatId::SEAT0 {
             dispatcher.dispatch(crate::xwayland::XwaylandAction::KeyboardFocus);
         }
         refresh_selection_focus_clients(dispatcher, Some(old), None);
         crate::capture::sync_activated_from_keyboard_focus(state, dispatcher);
-        crate::input::pointer_lock::maybe_activate_pointer_lock(state, dispatcher);
-        crate::input::pointer_confine::maybe_activate_pointer_confine(state, dispatcher);
+        crate::input::pointer_lock::maybe_activate_pointer_lock(state, dispatcher, seat);
+        crate::input::pointer_confine::maybe_activate_pointer_confine(state, dispatcher, seat);
         return;
     }
     if new_focus.is_some_and(|focus| focus.client_id() != old.client_id()) {
@@ -831,11 +835,13 @@ pub(crate) fn refresh_pointer_focus_at(
     crate::input::pointer_lock::release_pointer_lock_unless_surface(
         state,
         dispatcher,
+        seat,
         new_focus.map(|focus| focus.target.surface),
     );
     crate::input::pointer_confine::release_pointer_confine_unless_surface(
         state,
         dispatcher,
+        seat,
         new_focus.map(|focus| focus.target.surface),
     );
     let send_motion = send_motion && state.seats[seat].active_pointer_lock.is_none();
@@ -854,6 +860,7 @@ pub(crate) fn refresh_pointer_focus_at(
         crate::input::gesture::cancel_pointer_gesture_unless_client(
             state,
             dispatcher,
+            seat,
             time,
             new_focus.map(|focus| focus.target.client_id()),
         );
@@ -956,8 +963,8 @@ pub(crate) fn refresh_pointer_focus_at(
     }
 
     state.seats[seat].pointer_focus = new_focus;
-    crate::input::pointer_lock::maybe_activate_pointer_lock(state, dispatcher);
-    crate::input::pointer_confine::maybe_activate_pointer_confine(state, dispatcher);
+    crate::input::pointer_lock::maybe_activate_pointer_lock(state, dispatcher, seat);
+    crate::input::pointer_confine::maybe_activate_pointer_confine(state, dispatcher, seat);
 }
 
 pub(crate) fn refresh_drag_focus(

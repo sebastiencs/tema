@@ -18,10 +18,9 @@ impl ZwpRelativePointerV1 {
     }
 
     fn unregister(&self, state: &mut State) {
-        state
-            .seats
-            .seat0
-            .unregister_relative_pointer(self.pointer, self.id);
+        for seat in state.seats.ids() {
+            state.seats[seat].unregister_relative_pointer(self.pointer, self.id);
+        }
     }
 
     pub(crate) fn send_relative_motion(

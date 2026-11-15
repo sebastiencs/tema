@@ -1952,6 +1952,7 @@ impl State {
     /// A running non-tracking slide is snapped to its end first.
     pub(crate) fn begin_workspace_swipe(
         &mut self,
+        seat: crate::seats::SeatId,
         direction: WorkspaceTransitionDirection,
     ) -> Option<WorkspaceSwipeStart> {
         if self.session_lock.input_gated() {
@@ -1963,7 +1964,7 @@ impl State {
             return None;
         }
         let output_id = self
-            .active_output_id()
+            .active_output_id_for_seat(seat)
             .or_else(|| self.fallback_output_id())?;
         let group_id = self.workspace_group_for_output(output_id)?;
         let group = self.workspace_groups.try_get_mut(group_id)?;

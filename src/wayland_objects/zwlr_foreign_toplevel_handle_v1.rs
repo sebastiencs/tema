@@ -147,7 +147,11 @@ impl ZwlrForeignToplevelHandleV1 {
         };
         if let Some(workspace_id) = state.root_surface_workspace(root) {
             if state.activate_workspace(workspace_id) {
-                crate::input::pointer_lock::release_pointer_capture(state, dispatcher);
+                crate::input::pointer_lock::release_pointer_capture(
+                    state,
+                    dispatcher,
+                    crate::seats::SeatId::SEAT0,
+                );
                 let outputs = state.workspace_output_ids(workspace_id);
                 crate::wayland_objects::ext_workspace_manager_v1::publish_workspace_state_changed(
                     state, dispatcher, outputs,

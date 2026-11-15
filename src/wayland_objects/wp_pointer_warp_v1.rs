@@ -59,13 +59,15 @@ impl Object for WpPointerWarpV1 {
             }
             WarpPointer { surface, pointer, x, y, serial } => {
                 let surface = client.resolve_or_disconnect(surface, state, dispatcher)?;
-                // tema has one seat; any wl_pointer of the client names it.
-                let _pointer = client.resolve_or_disconnect(pointer, state, dispatcher)?;
+                let pointer = client.resolve_or_disconnect(pointer, state, dispatcher)?;
+                let Some(seat) = crate::seats::seat_of_wl_pointer(state, pointer) else {
+                    return Ok(());
+                };
                 let scale = dispatcher.wire_scale();
                 let local =
                     (scale.to_logical_f64(f64::from(x)), scale.to_logical_f64(f64::from(y)));
                 if let Err(refusal) = crate::input::pointer_warp::warp_pointer_for_client(
-                    state, dispatcher, surface, local, serial,
+                    state, dispatcher, seat, surface, local, serial,
                 ) {
                     log::debug!(
                         "pointer warp refused client={:?} surface={:?} local=({:.2}, {:.2}) serial={} reason={:?}",

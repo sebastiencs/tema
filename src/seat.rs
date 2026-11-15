@@ -1820,7 +1820,7 @@ pub fn handle_pointer_motion(
     let seat_state = &mut state.seats[seat];
     seat_state.pointer_pos.0 += dx;
     seat_state.pointer_pos.1 += dy;
-    crate::input::pointer_confine::confine_pointer_motion(state, old_pointer_pos);
+    crate::input::pointer_confine::confine_pointer_motion(state, seat, old_pointer_pos);
     clamp_pointer_to_outputs(state, seat);
     let new_pointer_pos = state.seats[seat].pointer_position();
     log::debug!(
@@ -2047,7 +2047,7 @@ pub fn handle_pointer_motion_absolute_at(
     }
     let old_pointer_pos = state.seats[seat].pointer_position();
     state.seats[seat].pointer_pos = (x, y);
-    crate::input::pointer_confine::confine_pointer_motion(state, old_pointer_pos);
+    crate::input::pointer_confine::confine_pointer_motion(state, seat, old_pointer_pos);
     clamp_pointer_to_outputs(state, seat);
     let new_pointer_pos = state.seats[seat].pointer_position();
     // log::debug!(
@@ -2096,7 +2096,7 @@ pub(crate) fn release_seat_input(
     dispatcher: &mut Dispatcher,
     seat: crate::seats::SeatId,
 ) {
-    crate::input::gesture::abort_owned_swipe(state, dispatcher);
+    crate::input::gesture::abort_owned_swipe(state, dispatcher, seat);
     cancel_active_drag(state, dispatcher, seat, None);
     if let Some((client_id, popups)) = state.seats[seat].dismiss_popup_grab() {
         dispatcher.dispatch_to(client_id, ClientAction::DismissPopupGrab { popups });
@@ -2114,7 +2114,7 @@ pub(crate) fn release_seat_input(
     for button in buttons {
         handle_pointer_button_at(state, dispatcher, seat, button, 0, now);
     }
-    crate::input::pointer_lock::release_pointer_capture(state, dispatcher);
+    crate::input::pointer_lock::release_pointer_capture(state, dispatcher, seat);
     set_keyboard_focus(state, dispatcher, seat, None);
     clear_pointer_focus(state, dispatcher, seat);
     state.seats[seat].set_default_cursor();
@@ -2132,7 +2132,7 @@ fn quiesce_seat_for_session_pause(
     dispatcher: &mut Dispatcher,
     seat: crate::seats::SeatId,
 ) {
-    crate::input::gesture::abort_owned_swipe(state, dispatcher);
+    crate::input::gesture::abort_owned_swipe(state, dispatcher, seat);
     // Cancel before replaying buttons. A release would otherwise complete a drop.
     cancel_active_drag(state, dispatcher, seat, None);
     let now = InputTime::now();
@@ -2164,9 +2164,11 @@ fn quiesce_seat_for_session_pause(
 }
 
 fn clear_pointer_focus(state: &mut State, dispatcher: &mut Dispatcher, seat: crate::seats::SeatId) {
-    crate::input::gesture::cancel_pointer_gesture(state, dispatcher, monotonic_time_msec());
-    crate::input::pointer_lock::release_pointer_lock_unless_surface(state, dispatcher, None);
-    crate::input::pointer_confine::release_pointer_confine_unless_surface(state, dispatcher, None);
+    crate::input::gesture::cancel_pointer_gesture(state, dispatcher, seat, monotonic_time_msec());
+    crate::input::pointer_lock::release_pointer_lock_unless_surface(state, dispatcher, seat, None);
+    crate::input::pointer_confine::release_pointer_confine_unless_surface(
+        state, dispatcher, seat, None,
+    );
     let Some(old_focus) = state.seats[seat].pointer_focus.take() else {
         state.seats[seat].clear_pointer_enter();
         return;
@@ -2498,7 +2500,7 @@ pub fn finish_active_drag(
         dispatcher
             .dispatch_to(target.client_id(), ClientAction::DataDeviceDragLeave { seat: seat });
     }
-    crate::input::pointer_lock::recheck_pointer_capture(state, dispatcher);
+    crate::input::pointer_lock::recheck_pointer_capture(state, dispatcher, seat);
 }
 
 pub fn cancel_active_drag(
@@ -2534,7 +2536,7 @@ pub fn cancel_active_drag(
             },
         );
     }
-    crate::input::pointer_lock::recheck_pointer_capture(state, dispatcher);
+    crate::input::pointer_lock::recheck_pointer_capture(state, dispatcher, seat);
 }
 
 fn apply_pointer_interactive_grab(
@@ -2856,7 +2858,7 @@ pub fn begin_popup_grab(
     popup: Resolved<XdgPopupId>,
     popup_surface: Resolved<WlSurfaceId>,
 ) {
-    crate::input::pointer_lock::release_pointer_capture(state, dispatcher);
+    crate::input::pointer_lock::release_pointer_capture(state, dispatcher, seat);
     state.seats[seat].start_popup_grab(client_id, popup, popup_surface);
     if let Some(focus) = popup_keyboard_focus(state, seat) {
         set_keyboard_focus(state, dispatcher, seat, Some(focus));
@@ -2916,7 +2918,7 @@ pub fn remove_popup_grab(
                 .or_else(|| state.seats[seat].pointer_focus.map(|focus| focus.target));
             set_keyboard_focus(state, dispatcher, seat, fallback);
         }
-        crate::input::pointer_lock::recheck_pointer_capture(state, dispatcher);
+        crate::input::pointer_lock::recheck_pointer_capture(state, dispatcher, seat);
     }
 }
 

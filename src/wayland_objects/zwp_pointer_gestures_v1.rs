@@ -71,20 +71,20 @@ impl Object for ZwpPointerGesturesV1 {
                     client.resolve_or_disconnect(WlPointerId::from(pointer), state, dispatcher)?;
                 let (swipe, _) =
                     client.insert_object(state, ZwpPointerGestureSwipeV1::new(id, pointer));
-                state
-                    .seats
-                    .seat0
-                    .register_pointer_gesture(pointer, PointerGestureResource::Swipe(swipe));
+                if let Some(seat) = crate::seats::seat_of_wl_pointer(state, pointer) {
+                    state.seats[seat]
+                        .register_pointer_gesture(pointer, PointerGestureResource::Swipe(swipe));
+                }
             }
             GetPinchGesture { id, pointer } => {
                 let pointer =
                     client.resolve_or_disconnect(WlPointerId::from(pointer), state, dispatcher)?;
                 let (pinch, _) =
                     client.insert_object(state, ZwpPointerGesturePinchV1::new(id, pointer));
-                state
-                    .seats
-                    .seat0
-                    .register_pointer_gesture(pointer, PointerGestureResource::Pinch(pinch));
+                if let Some(seat) = crate::seats::seat_of_wl_pointer(state, pointer) {
+                    state.seats[seat]
+                        .register_pointer_gesture(pointer, PointerGestureResource::Pinch(pinch));
+                }
             }
             Release => {
                 if self.version < zwp_pointer_gestures_v1::RELEASE_SINCE {
@@ -112,10 +112,10 @@ impl Object for ZwpPointerGesturesV1 {
                     client.resolve_or_disconnect(WlPointerId::from(pointer), state, dispatcher)?;
                 let (hold, _) =
                     client.insert_object(state, ZwpPointerGestureHoldV1::new(id, pointer));
-                state
-                    .seats
-                    .seat0
-                    .register_pointer_gesture(pointer, PointerGestureResource::Hold(hold));
+                if let Some(seat) = crate::seats::seat_of_wl_pointer(state, pointer) {
+                    state.seats[seat]
+                        .register_pointer_gesture(pointer, PointerGestureResource::Hold(hold));
+                }
             }
         }
         Ok(())

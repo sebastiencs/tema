@@ -415,12 +415,17 @@ impl Model for Libinput {
                 self.add_device(state, dispatcher, devnode, devnum);
             }
             Quiesce { devnum } => {
-                crate::input::gesture::abort_owned_swipe(state, dispatcher);
-                crate::input::gesture::cancel_pointer_gesture(
-                    state,
-                    dispatcher,
-                    crate::seat::monotonic_time_msec(),
-                );
+                for seat in state.seats.ids() {
+                    crate::input::gesture::abort_owned_swipe(state, dispatcher, seat);
+                }
+                for seat in state.seats.ids() {
+                    crate::input::gesture::cancel_pointer_gesture(
+                        state,
+                        dispatcher,
+                        seat,
+                        crate::seat::monotonic_time_msec(),
+                    );
+                }
                 self.quiesce_device(state, devnum);
             }
             SessionActive => {
@@ -462,8 +467,16 @@ impl Model for Libinput {
                 // Close the cached session fds only after ReleaseDevice is queued,
                 // so logind still sees an open fd when the release is written.
                 dispatcher.dispatch(LibinputAction::CloseSessionFds);
-                crate::input::pointer_lock::release_active_pointer_lock(state, dispatcher);
-                crate::input::pointer_confine::release_active_pointer_confine(state, dispatcher);
+                crate::input::pointer_lock::release_active_pointer_lock(
+                    state,
+                    dispatcher,
+                    crate::seats::SeatId::SEAT0,
+                );
+                crate::input::pointer_confine::release_active_pointer_confine(
+                    state,
+                    dispatcher,
+                    crate::seats::SeatId::SEAT0,
+                );
                 for seat in state.seats.ids() {
                     crate::input::abort_pointer_interactive_grab(state, dispatcher, seat, 0);
                 }
@@ -475,8 +488,12 @@ impl Model for Libinput {
                         crate::input::ToplevelDragEnd::Cancelled,
                     );
                 }
-                crate::input::gesture::abort_owned_swipe(state, dispatcher);
-                state.seats.seat0.clear_device_state();
+                for seat in state.seats.ids() {
+                    crate::input::gesture::abort_owned_swipe(state, dispatcher, seat);
+                }
+                for seat in state.seats.ids() {
+                    state.seats[seat].clear_device_state();
+                }
             }
             CloseSessionFds => {
                 self.dev_to_fd.lock().unwrap().clear();
@@ -609,6 +626,7 @@ fn deliver_gesture(state: &mut State, dispatcher: &mut Dispatcher, event: Gestur
             GestureSwipeEvent::Begin(begin) => handle_pointer_gesture_begin(
                 state,
                 dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Swipe,
                 begin.time(),
                 gesture_fingers(begin.finger_count()),
@@ -616,19 +634,26 @@ fn deliver_gesture(state: &mut State, dispatcher: &mut Dispatcher, event: Gestur
             GestureSwipeEvent::Update(update) => handle_pointer_gesture_swipe_update(
                 state,
                 dispatcher,
+                crate::seats::SeatId::SEAT0,
                 update.time(),
                 update.dx(),
                 update.dy(),
             ),
-            GestureSwipeEvent::End(end) => {
-                handle_pointer_gesture_end(state, dispatcher, Swipe, end.time(), end.cancelled())
-            }
+            GestureSwipeEvent::End(end) => handle_pointer_gesture_end(
+                state,
+                dispatcher,
+                crate::seats::SeatId::SEAT0,
+                Swipe,
+                end.time(),
+                end.cancelled(),
+            ),
             _ => {}
         },
         GestureEvent::Pinch(pinch) => match pinch {
             GesturePinchEvent::Begin(begin) => handle_pointer_gesture_begin(
                 state,
                 dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Pinch,
                 begin.time(),
                 gesture_fingers(begin.finger_count()),
@@ -636,28 +661,40 @@ fn deliver_gesture(state: &mut State, dispatcher: &mut Dispatcher, event: Gestur
             GesturePinchEvent::Update(update) => handle_pointer_gesture_pinch_update(
                 state,
                 dispatcher,
+                crate::seats::SeatId::SEAT0,
                 update.time(),
                 update.dx(),
                 update.dy(),
                 update.scale(),
                 update.angle_delta(),
             ),
-            GesturePinchEvent::End(end) => {
-                handle_pointer_gesture_end(state, dispatcher, Pinch, end.time(), end.cancelled())
-            }
+            GesturePinchEvent::End(end) => handle_pointer_gesture_end(
+                state,
+                dispatcher,
+                crate::seats::SeatId::SEAT0,
+                Pinch,
+                end.time(),
+                end.cancelled(),
+            ),
             _ => {}
         },
         GestureEvent::Hold(hold) => match hold {
             GestureHoldEvent::Begin(begin) => handle_pointer_gesture_begin(
                 state,
                 dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Hold,
                 begin.time(),
                 gesture_fingers(begin.finger_count()),
             ),
-            GestureHoldEvent::End(end) => {
-                handle_pointer_gesture_end(state, dispatcher, Hold, end.time(), end.cancelled())
-            }
+            GestureHoldEvent::End(end) => handle_pointer_gesture_end(
+                state,
+                dispatcher,
+                crate::seats::SeatId::SEAT0,
+                Hold,
+                end.time(),
+                end.cancelled(),
+            ),
             _ => {}
         },
         _ => {}

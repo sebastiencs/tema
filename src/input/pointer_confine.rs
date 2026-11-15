@@ -30,17 +30,21 @@ struct ConfineFields {
     region: Option<RegionValue>,
 }
 
-pub(crate) fn maybe_activate_pointer_confine(state: &mut State, dispatcher: &mut Dispatcher) {
-    if crate::input::pointer_lock::compositor_blocks_pointer_capture(state)
-        || state.seats.seat0.active_pointer_lock.is_some()
-        || state.seats.seat0.active_pointer_confine.is_some()
+pub(crate) fn maybe_activate_pointer_confine(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) {
+    if crate::input::pointer_lock::compositor_blocks_pointer_capture(state, seat)
+        || state.seats[seat].active_pointer_lock.is_some()
+        || state.seats[seat].active_pointer_confine.is_some()
     {
         return;
     }
-    let Some(pointer_focus) = state.seats.seat0.pointer_focus else {
+    let Some(pointer_focus) = state.seats[seat].pointer_focus else {
         return;
     };
-    let Some(keyboard_focus) = state.seats.seat0.keyboard_focus else {
+    let Some(keyboard_focus) = state.seats[seat].keyboard_focus else {
         return;
     };
     if pointer_focus.target.surface != keyboard_focus.surface {
@@ -61,6 +65,9 @@ pub(crate) fn maybe_activate_pointer_confine(state: &mut State, dispatcher: &mut
     };
     let Some(region) = (|| {
         let confine = confine_id.try_ref(state)?;
+        if crate::seats::seat_of_wl_pointer(state, confine.pointer()) != Some(seat) {
+            return None;
+        }
         if confine.status() != ConstraintStatus::Inactive {
             return None;
         }
@@ -69,7 +76,7 @@ pub(crate) fn maybe_activate_pointer_confine(state: &mut State, dispatcher: &mut
         return;
     };
     let effective = RegionValue::effective(region.as_ref(), &input_region);
-    let local = local_position(state, pointer_focus, state.seats.seat0.pointer_pos);
+    let local = local_position(state, pointer_focus, state.seats[seat].pointer_pos);
     if !effective.contains(local.0.floor() as i32, local.1.floor() as i32) {
         if !surface_is_fullscreen(state, surface_id) {
             return;
@@ -77,7 +84,7 @@ pub(crate) fn maybe_activate_pointer_confine(state: &mut State, dispatcher: &mut
         let Some(point) = effective.nearest_point(local) else {
             return;
         };
-        warp_pointer(state, dispatcher, pointer_focus, point);
+        warp_pointer(state, dispatcher, seat, pointer_focus, point);
     }
     {
         let Some(confine) = confine_id.try_ref_mut(state) else {
@@ -85,56 +92,69 @@ pub(crate) fn maybe_activate_pointer_confine(state: &mut State, dispatcher: &mut
         };
         confine.set_status(ConstraintStatus::Active);
     }
-    state.seats.seat0.active_pointer_confine = Some(confine_id);
+    state.seats[seat].active_pointer_confine = Some(confine_id);
     dispatch_client_event(
         dispatcher,
-        crate::seats::SeatId::SEAT0,
+        seat,
         pointer_focus.target.client_id(),
         SeatClientEvent::PointerConfineConfined { confine: confine_id },
     );
 }
 
-pub(crate) fn recheck_pointer_confinement(state: &mut State, dispatcher: &mut Dispatcher) {
-    maybe_activate_pointer_confine(state, dispatcher);
-    warp_active_confine_into_region(state, dispatcher);
+pub(crate) fn recheck_pointer_confinement(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) {
+    maybe_activate_pointer_confine(state, dispatcher, seat);
+    warp_active_confine_into_region(state, dispatcher, seat);
 }
 
-pub(crate) fn confine_pointer_motion(state: &mut State, from: (f64, f64)) {
-    let Some(confine_id) = state.seats.seat0.active_pointer_confine else {
+pub(crate) fn confine_pointer_motion(
+    state: &mut State,
+    seat: crate::seats::SeatId,
+    from: (f64, f64),
+) {
+    let Some(confine_id) = state.seats[seat].active_pointer_confine else {
         return;
     };
     let Some(fields) = confine_fields(state, confine_id) else {
         return;
     };
-    let Some(placed) = placed_region(state, &fields) else {
+    let Some(placed) = placed_region(state, seat, &fields) else {
         return;
     };
     let from_local = local_from_origin(placed.origin, from);
-    let to_local = local_from_origin(placed.origin, state.seats.seat0.pointer_pos);
+    let to_local = local_from_origin(placed.origin, state.seats[seat].pointer_pos);
     let confined = placed.effective.confine_motion(from_local, to_local);
-    state.seats.seat0.pointer_pos = global_from_origin(placed.origin, confined);
+    state.seats[seat].pointer_pos = global_from_origin(placed.origin, confined);
 }
 
-pub(crate) fn release_active_pointer_confine(state: &mut State, dispatcher: &mut Dispatcher) {
-    release_pointer_confine_unless_surface(state, dispatcher, None);
+pub(crate) fn release_active_pointer_confine(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) {
+    release_pointer_confine_unless_surface(state, dispatcher, seat, None);
 }
 
 pub(crate) fn release_pointer_confine_unless_surface(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     kept: Option<Resolved<WlSurfaceId>>,
 ) {
-    let Some(id) = state.seats.seat0.active_pointer_confine else {
+    let Some(id) = state.seats[seat].active_pointer_confine else {
         return;
     };
     let Some(fields) = confine_fields(state, id) else {
-        state.seats.seat0.active_pointer_confine = None;
+        state.seats[seat].active_pointer_confine = None;
         return;
     };
     if kept == Some(fields.surface) {
         return;
     }
-    end_confine(state, dispatcher, fields, true, true);
+    end_confine(state, dispatcher, seat, fields, true, true);
 }
 
 pub(crate) fn release_pointer_confine_for_surface(
@@ -143,17 +163,19 @@ pub(crate) fn release_pointer_confine_for_surface(
     surface: Resolved<WlSurfaceId>,
     send_unconfined: bool,
 ) {
-    let Some(id) = state.seats.seat0.active_pointer_confine else {
-        return;
-    };
-    let Some(fields) = confine_fields(state, id) else {
-        state.seats.seat0.active_pointer_confine = None;
-        return;
-    };
-    if fields.surface != surface {
-        return;
+    for seat in state.seats.ids() {
+        let Some(id) = state.seats[seat].active_pointer_confine else {
+            continue;
+        };
+        let Some(fields) = confine_fields(state, id) else {
+            state.seats[seat].active_pointer_confine = None;
+            continue;
+        };
+        if fields.surface != surface {
+            continue;
+        }
+        end_confine(state, dispatcher, seat, fields, send_unconfined, true);
     }
-    end_confine(state, dispatcher, fields, send_unconfined, true);
 }
 
 pub(crate) fn release_grabbed_pointer_confine(
@@ -163,9 +185,14 @@ pub(crate) fn release_grabbed_pointer_confine(
     dispatcher: &mut Dispatcher,
     send_unconfined: bool,
 ) {
-    if state.seats.seat0.active_pointer_confine != Some(id) {
+    let Some(seat) = state
+        .seats
+        .ids()
+        .into_iter()
+        .find(|seat| state.seats[*seat].active_pointer_confine == Some(id))
+    else {
         return;
-    }
+    };
     let fields = ConfineFields {
         id,
         surface: confine.surface(),
@@ -180,7 +207,7 @@ pub(crate) fn release_grabbed_pointer_confine(
         ConstraintLifetime::Oneshot => ConstraintStatus::Terminal,
         ConstraintLifetime::Persistent => ConstraintStatus::Inactive,
     });
-    end_confine(state, dispatcher, fields, send_unconfined, false);
+    end_confine(state, dispatcher, seat, fields, send_unconfined, false);
 }
 
 /// `true` when no confinement is active, or when the surface-local `local` of
@@ -189,10 +216,11 @@ pub(crate) fn release_grabbed_pointer_confine(
 /// id whose object is gone (the next recheck clears that id).
 pub(crate) fn active_confine_allows(
     state: &State,
+    seat: crate::seats::SeatId,
     surface: Resolved<WlSurfaceId>,
     local: (f64, f64),
 ) -> bool {
-    let Some(id) = state.seats.seat0.active_pointer_confine else {
+    let Some(id) = state.seats[seat].active_pointer_confine else {
         return true;
     };
     let Some(fields) = confine_fields(state, id) else {
@@ -201,7 +229,7 @@ pub(crate) fn active_confine_allows(
     if fields.surface != surface {
         return false;
     }
-    let Some(placed) = placed_region(state, &fields) else {
+    let Some(placed) = placed_region(state, seat, &fields) else {
         return false;
     };
     placed
@@ -209,23 +237,27 @@ pub(crate) fn active_confine_allows(
         .contains(local.0.floor() as i32, local.1.floor() as i32)
 }
 
-fn warp_active_confine_into_region(state: &mut State, dispatcher: &mut Dispatcher) {
-    let Some(id) = state.seats.seat0.active_pointer_confine else {
+fn warp_active_confine_into_region(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) {
+    let Some(id) = state.seats[seat].active_pointer_confine else {
         return;
     };
     let Some(fields) = confine_fields(state, id) else {
         return;
     };
-    let Some(pointer_focus) = state.seats.seat0.pointer_focus else {
+    let Some(pointer_focus) = state.seats[seat].pointer_focus else {
         return;
     };
     if pointer_focus.target.surface != fields.surface {
         return;
     }
-    let Some(placed) = placed_region(state, &fields) else {
+    let Some(placed) = placed_region(state, seat, &fields) else {
         return;
     };
-    let local = local_from_origin(placed.origin, state.seats.seat0.pointer_pos);
+    let local = local_from_origin(placed.origin, state.seats[seat].pointer_pos);
     if placed
         .effective
         .contains(local.0.floor() as i32, local.1.floor() as i32)
@@ -233,23 +265,24 @@ fn warp_active_confine_into_region(state: &mut State, dispatcher: &mut Dispatche
         return;
     }
     let Some(point) = placed.effective.nearest_point(local) else {
-        end_confine(state, dispatcher, fields, true, true);
+        end_confine(state, dispatcher, seat, fields, true, true);
         return;
     };
-    warp_pointer(state, dispatcher, pointer_focus, point);
+    warp_pointer(state, dispatcher, seat, pointer_focus, point);
 }
 
 fn end_confine(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     fields: ConfineFields,
     send_unconfined: bool,
     update_object: bool,
 ) {
-    if state.seats.seat0.active_pointer_confine != Some(fields.id) {
+    if state.seats[seat].active_pointer_confine != Some(fields.id) {
         return;
     }
-    state.seats.seat0.active_pointer_confine = None;
+    state.seats[seat].active_pointer_confine = None;
     if update_object {
         if let Some(confine) = fields.id.try_ref_mut(state) {
             let status = match fields.lifetime {
@@ -262,7 +295,7 @@ fn end_confine(
     if send_unconfined {
         dispatch_client_event(
             dispatcher,
-            crate::seats::SeatId::SEAT0,
+            seat,
             fields.surface.client_id(),
             SeatClientEvent::PointerConfineUnconfined { confine: fields.id },
         );
@@ -274,12 +307,14 @@ struct PlacedRegion {
     effective: RegionValue,
 }
 
-fn placed_region(state: &State, fields: &ConfineFields) -> Option<PlacedRegion> {
+fn placed_region(
+    state: &State,
+    seat: crate::seats::SeatId,
+    fields: &ConfineFields,
+) -> Option<PlacedRegion> {
     let surface = fields.surface.try_ref(state)?;
     let input = surface.committed_input_region().clone();
-    let origin = state
-        .seats
-        .seat0
+    let origin = state.seats[seat]
         .pointer_focus
         .filter(|focus| focus.target.surface == fields.surface)
         .map(|focus| (focus.rect.x, focus.rect.y))
@@ -316,16 +351,17 @@ fn global_from_origin(origin: (i32, i32), local: (f64, f64)) -> (f64, f64) {
 pub(crate) fn warp_pointer(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     focus: SurfaceFocusPick,
     local: (f64, f64),
 ) {
     let logical_global = global_from_origin((focus.rect.x, focus.rect.y), local);
-    state.seats.seat0.pointer_pos =
+    state.seats[seat].pointer_pos =
         state.visual_pointer_for_surface(focus.target.surface, logical_global);
-    crate::seat::clamp_pointer_to_outputs(state, crate::seats::SeatId::SEAT0);
+    crate::seat::clamp_pointer_to_outputs(state, seat);
     dispatch_client_event(
         dispatcher,
-        crate::seats::SeatId::SEAT0,
+        seat,
         focus.target.client_id(),
         SeatClientEvent::PointerWarp {
             time: crate::seat::InputTime::now(),
@@ -335,7 +371,7 @@ pub(crate) fn warp_pointer(
     );
     dispatch_client_event(
         dispatcher,
-        crate::seats::SeatId::SEAT0,
+        seat,
         focus.target.client_id(),
         SeatClientEvent::PointerFrame,
     );
@@ -564,7 +600,11 @@ mod tests {
             .unwrap()
             .core_mut()
             .apply_region(Some(rect_region(0, 0, 50, 50)));
-        recheck_pointer_confinement(&mut setup.state, &mut setup.dispatcher);
+        recheck_pointer_confinement(
+            &mut setup.state,
+            &mut setup.dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
         assert_eq!(setup.state.seats.seat0.pointer_pos, (10.0, 10.0));
         assert_eq!(relative_events(&setup.dispatcher), 0);
         assert_eq!(
@@ -587,7 +627,11 @@ mod tests {
             .unwrap()
             .core_mut()
             .apply_region(Some(rect_region(0, 0, 5, 5)));
-        recheck_pointer_confinement(&mut setup.state, &mut setup.dispatcher);
+        recheck_pointer_confinement(
+            &mut setup.state,
+            &mut setup.dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
         let (x, y) = setup.state.seats.seat0.pointer_pos;
         assert!(x < 5.0 && y < 5.0);
         assert!(setup.state.seats.seat0.active_pointer_confine.is_some());

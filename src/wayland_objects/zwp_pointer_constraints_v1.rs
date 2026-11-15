@@ -151,8 +151,10 @@ impl Object for ZwpPointerConstraintsV1 {
             }
         };
         surface.ref_mut(state).set_pointer_constraint(slot);
-        crate::input::pointer_lock::maybe_activate_pointer_lock(state, dispatcher);
-        crate::input::pointer_confine::maybe_activate_pointer_confine(state, dispatcher);
+        if let Some(seat) = crate::seats::seat_of_wl_pointer(state, pointer) {
+            crate::input::pointer_lock::maybe_activate_pointer_lock(state, dispatcher, seat);
+            crate::input::pointer_confine::maybe_activate_pointer_confine(state, dispatcher, seat);
+        }
         Ok(())
     }
 }

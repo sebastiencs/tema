@@ -87,6 +87,7 @@ fn local_in(state: &State, pick: SurfaceFocusPick, destination: (f64, f64)) -> (
 pub(crate) fn warp_pointer_for_client(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     surface: Resolved<WlSurfaceId>,
     local: (f64, f64),
     serial: u32,
@@ -97,25 +98,21 @@ pub(crate) fn warp_pointer_for_client(
     if state.session_lock.input_gated() {
         return Err(WarpRefusal::SessionLocked);
     }
-    if state.seats.seat0.pointer_interactive_grab.is_some()
-        || state.seats.seat0.active_drag().is_some()
+    if state.seats[seat].pointer_interactive_grab.is_some()
+        || state.seats[seat].active_drag().is_some()
     {
         return Err(WarpRefusal::CompositorGrab);
     }
-    let Some(focus) = state.seats.seat0.pointer_focus else {
+    let Some(focus) = state.seats[seat].pointer_focus else {
         return Err(WarpRefusal::NotPointerFocus);
     };
     if !same_tree(state, surface, focus.target.surface) {
         return Err(WarpRefusal::NotPointerFocus);
     }
-    if !state
-        .seats
-        .seat0
-        .pointer_enter_serial_matches(surface.client_id(), serial)
-    {
+    if !state.seats[seat].pointer_enter_serial_matches(surface.client_id(), serial) {
         return Err(WarpRefusal::WrongSerial);
     }
-    if state.seats.seat0.active_pointer_lock.is_some() {
+    if state.seats[seat].active_pointer_lock.is_some() {
         return Err(WarpRefusal::PointerLocked);
     }
     let rect = if surface == focus.target.surface {
@@ -134,9 +131,7 @@ pub(crate) fn warp_pointer_for_client(
     if !inside {
         return Err(WarpRefusal::OutsideSurface);
     }
-    let Some(hit) =
-        crate::input::pick::surface_focus_pick_at(state, crate::seats::SeatId::SEAT0, destination)
-    else {
+    let Some(hit) = crate::input::pick::surface_focus_pick_at(state, seat, destination) else {
         return Err(WarpRefusal::NotTopmostAtPoint);
     };
     if !same_tree(state, hit.target.surface, surface)
@@ -145,31 +140,31 @@ pub(crate) fn warp_pointer_for_client(
         return Err(WarpRefusal::NotTopmostAtPoint);
     }
     let hit_local = local_in(state, hit, destination);
-    if !crate::input::pointer_confine::active_confine_allows(state, hit.target.surface, hit_local) {
+    if !crate::input::pointer_confine::active_confine_allows(
+        state,
+        seat,
+        hit.target.surface,
+        hit_local,
+    ) {
         return Err(WarpRefusal::OutsideConfinement);
     }
-    let old_pointer_pos = state.seats.seat0.pointer_position();
+    let old_pointer_pos = state.seats[seat].pointer_position();
     if hit.target.surface == focus.target.surface {
-        state.seats.seat0.pointer_focus = Some(hit);
-        crate::input::pointer_confine::warp_pointer(state, dispatcher, hit, hit_local);
+        state.seats[seat].pointer_focus = Some(hit);
+        crate::input::pointer_confine::warp_pointer(state, dispatcher, seat, hit, hit_local);
     } else {
-        state.seats.seat0.pointer_pos = destination;
-        crate::seat::clamp_pointer_to_outputs(state, crate::seats::SeatId::SEAT0);
+        state.seats[seat].pointer_pos = destination;
+        crate::seat::clamp_pointer_to_outputs(state, seat);
         crate::input::refresh_pointer_focus_at(
             state,
             dispatcher,
-            crate::seats::SeatId::SEAT0,
+            seat,
             crate::seat::InputTime::now(),
             false,
         );
     }
-    crate::seat::after_pointer_warp(
-        state,
-        dispatcher,
-        crate::seats::SeatId::SEAT0,
-        old_pointer_pos,
-    );
-    crate::input::pointer_lock::recheck_pointer_capture(state, dispatcher);
+    crate::seat::after_pointer_warp(state, dispatcher, seat, old_pointer_pos);
+    crate::input::pointer_lock::recheck_pointer_capture(state, dispatcher, seat);
     Ok(())
 }
 
@@ -291,7 +286,14 @@ mod tests {
         local: (f64, f64),
         serial: u32,
     ) -> Result<(), WarpRefusal> {
-        warp_pointer_for_client(&mut s.state, &mut s.dispatcher, surface, local, serial)
+        warp_pointer_for_client(
+            &mut s.state,
+            &mut s.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            surface,
+            local,
+            serial,
+        )
     }
 
     fn global(rect: crate::input::SurfaceRect, local: (f64, f64)) -> (f64, f64) {
