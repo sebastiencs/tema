@@ -111,6 +111,11 @@ pub trait Global {
     fn xwayland_only(&self) -> bool {
         false
     }
+    /// Sandboxed (security-context) clients may not see or bind this global,
+    /// whatever its interface. The `wl_seat` of a transient seat uses it.
+    fn sandbox_hidden(&self) -> bool {
+        false
+    }
     fn bind(
         &mut self,
         client: &mut Client,
@@ -133,7 +138,9 @@ pub struct ClientClass {
 impl ClientClass {
     pub fn may_see(self, global: &dyn Global) -> bool {
         (self.xwayland || !global.xwayland_only())
-            && (!self.sandboxed || crate::security_context::sandbox_may_see(global.interface().0))
+            && (!self.sandboxed
+                || (!global.sandbox_hidden()
+                    && crate::security_context::sandbox_may_see(global.interface().0)))
     }
 }
 

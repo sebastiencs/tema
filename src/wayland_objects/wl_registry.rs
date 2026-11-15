@@ -529,4 +529,135 @@ mod tests {
         // No `global` (and no `global_remove`) event was written for it.
         assert_eq!(sendmsg_count(&normal_dispatcher), initial_sends);
     }
+
+    fn sent_count(dispatcher: &Dispatcher, text: &str) -> usize {
+        let mut count = 0;
+        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
+            if let IoUringAction::Sendmsg { buffer, .. } = action {
+                count += buffer
+                    .windows(text.len())
+                    .filter(|window| *window == text.as_bytes())
+                    .count();
+            }
+        });
+        count
+    }
+
+    #[test]
+    fn a_global_announced_early_is_not_announced_again() {
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+        registry(&mut client, &mut state, &mut dispatcher);
+        let name = state.insert_global(Box::new(UnlistedGlobal));
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            client.announce_global_now(&mut state, &mut client_dispatcher, name);
+        }
+        assert_eq!(sent_count(&dispatcher, "test-global"), 1);
+        assert!(offered(&client, &state, name));
+
+        client
+            .process(
+                &mut state,
+                ClientAction::RegistryGlobalAdded {
+                    name: name.as_u32(),
+                    interface: "test-global".to_string(),
+                    version: 1,
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(sent_count(&dispatcher, "test-global"), 1);
+    }
+
+    #[test]
+    fn a_registry_that_listed_a_global_is_not_told_again() {
+        let mut state = state_for_tests();
+        let name = state.insert_global(Box::new(UnlistedGlobal));
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+        registry(&mut client, &mut state, &mut dispatcher);
+        assert_eq!(sent_count(&dispatcher, "test-global"), 1);
+
+        client
+            .process(
+                &mut state,
+                ClientAction::RegistryGlobalAdded {
+                    name: name.as_u32(),
+                    interface: "test-global".to_string(),
+                    version: 1,
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(sent_count(&dispatcher, "test-global"), 1);
+    }
+
+    #[test]
+    fn a_transient_wl_seat_is_hidden_from_sandboxed_clients_only() {
+        let mut state = state_for_tests();
+        let mut d = Dispatcher::default();
+        let desk =
+            crate::seats::create_seat(&mut state, &mut d, "desk", crate::seats::SeatOrigin::Config)
+                .unwrap();
+        let transient =
+            crate::seats::create_transient_seat(&mut state, &mut d, ClientId::from_raw(9)).unwrap();
+        let desk_name = state.seats[desk].global().unwrap();
+        let transient_name = state.seats[transient].global().unwrap();
+
+        let mut sandboxed = sandboxed_client(1);
+        let mut normal = Client::new_for_tests(ClientId::from_raw(2));
+        let mut xwayland = Client::new_xwayland_for_tests(ClientId::from_raw(3));
+        let mut sandboxed_dispatcher = Dispatcher::default();
+        let mut normal_dispatcher = Dispatcher::default();
+        let mut xwayland_dispatcher = Dispatcher::default();
+        let registry_id = registry(&mut sandboxed, &mut state, &mut sandboxed_dispatcher);
+        registry(&mut normal, &mut state, &mut normal_dispatcher);
+        registry(&mut xwayland, &mut state, &mut xwayland_dispatcher);
+
+        assert!(offered(&sandboxed, &state, desk_name));
+        assert!(!offered(&sandboxed, &state, transient_name));
+        assert!(offered(&normal, &state, transient_name));
+        assert!(offered(&xwayland, &state, transient_name));
+
+        let mut bind = request(u32::from(registry_id), 0);
+        bind.uint(transient_name.as_u32());
+        bind.string("wl_seat");
+        bind.uint(1);
+        bind.id(9u32);
+        dispatch_request(&mut sandboxed, &mut state, &mut sandboxed_dispatcher, registry_id, bind);
+        assert!(sandboxed_dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
+            matches!(action, ClientManagerAction::Close { id } if *id == sandboxed.client_id())
+        }));
+    }
+
+    #[test]
+    fn a_transient_wl_seat_added_later_is_not_sent_to_a_sandboxed_client() {
+        let mut state = state_for_tests();
+        let mut sandboxed = sandboxed_client(1);
+        let mut normal = Client::new_for_tests(ClientId::from_raw(2));
+        let mut sandboxed_dispatcher = Dispatcher::default();
+        let mut normal_dispatcher = Dispatcher::default();
+        registry(&mut sandboxed, &mut state, &mut sandboxed_dispatcher);
+        registry(&mut normal, &mut state, &mut normal_dispatcher);
+        let mut d = Dispatcher::default();
+        let transient =
+            crate::seats::create_transient_seat(&mut state, &mut d, ClientId::from_raw(9)).unwrap();
+        let name = state.seats[transient].global().unwrap();
+        let action = || ClientAction::RegistryGlobalAdded {
+            name: name.as_u32(),
+            interface: "wl_seat".to_string(),
+            version: 1,
+        };
+        sandboxed
+            .process(&mut state, action(), &mut sandboxed_dispatcher)
+            .unwrap();
+        normal
+            .process(&mut state, action(), &mut normal_dispatcher)
+            .unwrap();
+
+        assert!(!offered(&sandboxed, &state, name));
+        assert!(offered(&normal, &state, name));
+    }
 }

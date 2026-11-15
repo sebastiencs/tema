@@ -16,21 +16,32 @@ use crate::{
 #[derive(Debug)]
 pub struct WlSeatGlobal {
     seat: SeatId,
+    /// Hidden from sandboxed clients: the wl_seat of a transient seat.
+    sandbox_hidden: bool,
 }
 
 impl WlSeatGlobal {
     pub fn new() -> Box<dyn Global> {
-        Box::new(Self { seat: SeatId::SEAT0 })
+        Box::new(Self { seat: SeatId::SEAT0, sandbox_hidden: false })
     }
 
     pub(crate) fn for_seat(seat: SeatId) -> Box<dyn Global> {
-        Box::new(Self { seat })
+        Box::new(Self { seat, sandbox_hidden: false })
+    }
+
+    /// The wl_seat global of an ext-transient-seat seat. Sandboxed clients
+    /// never see it; Xwayland and other clients do.
+    pub(crate) fn for_transient_seat(seat: SeatId) -> Box<dyn Global> {
+        Box::new(Self { seat, sandbox_hidden: true })
     }
 }
 
 impl Global for WlSeatGlobal {
     fn interface(&self) -> (&'static str, u32) {
         (WlSeat::INTERFACE_NAME, WlSeat::INTERFACE_VERSION)
+    }
+    fn sandbox_hidden(&self) -> bool {
+        self.sandbox_hidden
     }
     fn bind(
         &mut self,

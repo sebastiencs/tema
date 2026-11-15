@@ -2900,6 +2900,11 @@ impl Client {
             .iter_resolved_of::<WlRegistryId>(state)
             .collect::<Vec<_>>();
         for registry in registries {
+            // A registry hears of a global once: its initial listing or
+            // `announce_global_now` may already have sent it.
+            if state.globals.was_offered(global_name, registry) {
+                continue;
+            }
             registry
                 .rref(state)
                 .send_global(dispatcher, name, interface.clone(), version);
@@ -2907,6 +2912,30 @@ impl Client {
                 .globals
                 .note_offer(crate::globals::GlobalName::from_raw(name), registry);
         }
+    }
+
+    /// Announce global `name` to this client's registries now, instead of
+    /// waiting for the `ClientAction::RegistryGlobalAdded` broadcast (which
+    /// then skips these registries). Used when the next event names the
+    /// global, like `ext_transient_seat_v1.ready`.
+    pub(crate) fn announce_global_now(
+        &self,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+        name: crate::globals::GlobalName,
+    ) {
+        let Some((interface, version)) = state
+            .globals
+            .iter()
+            .find(|(global_name, _)| *global_name == name)
+            .map(|(_, global)| {
+                let (interface, version) = crate::globals::Global::interface(&**global);
+                (interface.to_string(), version)
+            })
+        else {
+            return;
+        };
+        self.handle_registry_global_added(state, dispatcher, name.as_u32(), interface, version);
     }
 
     fn handle_registry_global_removed(

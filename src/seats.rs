@@ -583,7 +583,11 @@ pub(crate) fn create_seat(
         let _ = seat.set_cursor_theme(general.cursor_theme, general.cursor_size);
         seat.pointer_pos = start;
     }
-    let global = crate::wayland_objects::wl_seat::WlSeatGlobal::for_seat(id);
+    let global = if origin == SeatOrigin::Transient {
+        crate::wayland_objects::wl_seat::WlSeatGlobal::for_transient_seat(id)
+    } else {
+        crate::wayland_objects::wl_seat::WlSeatGlobal::for_seat(id)
+    };
     let (interface, version) = global.interface();
     let global_name = state.insert_global(global);
     state.seats[id].set_global(Some(global_name));
