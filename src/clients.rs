@@ -4583,29 +4583,42 @@ impl Buffer {
         Some([object_id, word])
     }
 
-    fn get_whole_message(&self) -> Option<&[u8]> {
+    /// The length a complete header declares for the message at the start of the buffer.
+    /// `Err` when it is not a possible Wayland message length: shorter than the header
+    /// itself, or not a whole number of words.
+    fn message_len(&self) -> Option<Result<usize, ()>> {
         let [_obj_id, word] = self.get_header()?;
         let len = (word >> 16) as usize;
-        // let req = (word & 0xFFFF) as usize;
-        // dbg!(obj_id, len, req);
-        self.data.get(..len)
+        if len < 8 || len % 4 != 0 {
+            return Some(Err(()));
+        }
+        Some(Ok(len))
+    }
+
+    /// The message at the start of the buffer once all of its bytes were received.
+    /// `Ok(None)` means more data is needed; `Err` means the header is malformed.
+    fn get_whole_message(&self) -> Result<Option<&[u8]>, ()> {
+        let Some(len) = self.message_len() else {
+            return Ok(None);
+        };
+        let len = len?;
+        if self.pos < len {
+            return Ok(None);
+        }
+        Ok(Some(&self.data[..len]))
     }
 
     fn len(&self) -> usize {
         self.pos
     }
 
+    /// Drop the message `get_whole_message` returned.
     fn consume_msg(&mut self) {
-        let [_obj_id, word] = self.get_header().unwrap();
-        let len = (word >> 16) as usize;
-
-        if self.pos == len {
-            self.pos = 0;
-        } else {
-            assert!(self.pos > len);
-            self.data.copy_within(len..self.pos, 0);
-            self.pos -= len;
-        }
+        let Ok(Some(len)) = self.get_whole_message().map(|msg| msg.map(<[u8]>::len)) else {
+            return;
+        };
+        self.data.copy_within(len..self.pos, 0);
+        self.pos -= len;
     }
 }
 
@@ -4709,9 +4722,17 @@ impl Model for ClientReader {
                 self.read_buffer.append(&buffer);
                 loop {
                     let msg: &[u8] = match self.read_buffer.get_whole_message() {
-                        Some(msg) => msg,
-                        None => {
+                        Ok(Some(msg)) => msg,
+                        Ok(None) => {
                             self.dispatch_recvmsg(dispatcher);
+                            return Ok(());
+                        }
+                        Err(()) => {
+                            log::warn!(
+                                "malformed Wayland message header from client {:?}, disconnecting",
+                                self.client_id
+                            );
+                            self.dispatch_close(dispatcher);
                             return Ok(());
                         }
                     };
@@ -5045,9 +5066,78 @@ mod clients_wire_tests {
     };
 
     use {
-        super::{Arguments, ParserError, RawEvent, RawRequest},
+        super::{Arguments, Buffer, ParserError, RawEvent, RawRequest},
         crate::protocol_generated::{Array, WaylandId},
     };
+
+    /// The wire bytes of a message for `object_id` with `opcode` and `args`.
+    fn wire_message(object_id: u32, opcode: u16, args: &[u32]) -> Vec<u8> {
+        let len = (8 + args.len() * 4) as u32;
+        let mut words = vec![object_id, len << 16 | opcode as u32];
+        words.extend_from_slice(args);
+        words.into_iter().flat_map(u32::to_ne_bytes).collect()
+    }
+
+    #[test]
+    fn buffer_waits_for_the_rest_of_a_split_message() {
+        let mut buffer = Buffer::new();
+        // Stale bytes from an earlier, longer message must not be taken for the tail.
+        buffer.append(&wire_message(9, 9, &[0xdead_beef; 4]));
+        buffer.consume_msg();
+        assert_eq!(buffer.len(), 0);
+
+        let message = wire_message(3, 1, &[11, 22, 33]);
+        buffer.append(&message[..12]);
+        assert_eq!(buffer.get_whole_message(), Ok(None));
+        // Nothing to consume yet: this used to abort the compositor.
+        buffer.consume_msg();
+        assert_eq!(buffer.len(), 12);
+
+        buffer.append(&message[12..]);
+        assert_eq!(buffer.get_whole_message(), Ok(Some(message.as_slice())));
+        let request = RawRequest::try_from(buffer.get_whole_message().unwrap().unwrap()).unwrap();
+        assert_eq!(request.arguments, Arguments { args: VecDeque::from([11, 22, 33]) });
+        buffer.consume_msg();
+        assert_eq!(buffer.len(), 0);
+    }
+
+    #[test]
+    fn buffer_waits_for_a_split_header() {
+        let mut buffer = Buffer::new();
+        let message = wire_message(3, 1, &[]);
+        buffer.append(&message[..5]);
+        assert_eq!(buffer.get_whole_message(), Ok(None));
+        buffer.append(&message[5..]);
+        assert_eq!(buffer.get_whole_message(), Ok(Some(message.as_slice())));
+    }
+
+    #[test]
+    fn buffer_keeps_the_messages_following_a_consumed_one() {
+        let mut buffer = Buffer::new();
+        let first = wire_message(3, 1, &[1]);
+        let second = wire_message(4, 2, &[2, 3]);
+        let mut bytes = first.clone();
+        bytes.extend_from_slice(&second);
+        buffer.append(&bytes[..bytes.len() - 4]);
+        assert_eq!(buffer.get_whole_message(), Ok(Some(first.as_slice())));
+        buffer.consume_msg();
+        assert_eq!(buffer.get_whole_message(), Ok(None));
+        buffer.append(&bytes[bytes.len() - 4..]);
+        assert_eq!(buffer.get_whole_message(), Ok(Some(second.as_slice())));
+    }
+
+    #[test]
+    fn buffer_rejects_an_impossible_message_length() {
+        for len in [0u32, 4, 7, 10] {
+            let mut buffer = Buffer::new();
+            let header: Vec<u8> = [1u32, len << 16]
+                .into_iter()
+                .flat_map(u32::to_ne_bytes)
+                .collect();
+            buffer.append(&header);
+            assert_eq!(buffer.get_whole_message(), Err(()), "length {len}");
+        }
+    }
 
     #[test]
     fn arguments_array_reads_padded_words() {
