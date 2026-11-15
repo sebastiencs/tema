@@ -1,4 +1,5 @@
-//! Shared lifecycle and SHM capture queue for both screenshot protocols.
+//! Shared lifecycle and capture queue (SHM readback or GPU copy into a dma-buf) for both
+//! screenshot protocols. The dma-buf side is in `capture_dmabuf` (ARCHITECTURE.md 5.8).
 //!
 //! Output and toplevel copies record pixels, damage, and completion here. Screencopy and
 //! ext-image-copy-capture copy the output framebuffer in the output's encoding and do not

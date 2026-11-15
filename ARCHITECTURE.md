@@ -251,6 +251,16 @@ Manual check: `wlr-randr`; `wlr-randr --output DP-1 --pos 1920,0 --scale 1.5`;
 
 Known limitation: a DRM device that is re-taken (`Udev::on_drm_taken`) builds new `Output` values, so a client-disabled output on it comes back enabled. Clients see it reappear and may disable it again.
 
+## 5.8 DMA-BUF capture
+
+Both capture protocols share `capture.rs`. A job's destination is SHM (CPU readback, as before) or a client dma-buf (`CaptureBufferKind::Dmabuf`). `capture_dmabuf::dmabuf_constraints` decides what a dma-buf destination may be: the device that draws the source (the output's DRM device; for a toplevel, the device of its primary output) advertised by its render node like linux-dmabuf `main_device`, and ARGB8888 and XRGB8888, plus XRGB2101010 and XBGR2101010 when the output renders 10-bit and is not PQ, each with the modifiers the renderer can both render and sample. An output whose render buffer cannot be sampled (probed once per buffer) stays SHM-only. ext-image-copy sends the constraints as `dmabuf_device` / `dmabuf_format` and checks size, format and modifier (`buffer_constraints` otherwise); a change is resent on the next capture. Cursor sessions stay SHM.
+
+An output copy runs right after `render_output`: the output's render buffer is imported once as a texture (`RenderBuffer::capture_source`), the renderer waits on the frame's render fence and on the client buffer's earlier users, and one render draws the requested rect, then the painted cursor (rotated by `oriented_cursor_pixels`), into the client buffer imported as a render target (`import_output_target`; GLES EGLImage + FBO, Vulkan VkImage on imported memory). A toplevel copy draws the toplevel's recipe straight into the client buffer on a powered output of its device, with the output size as blur reference like the SHM path. The pixels are the output's encoding, as with SHM: a PQ output yields PQ-encoded pixels. Imported targets live in `Drm::capture_targets`, at most 16 per device, pruned at the end of every frame once their `wl_buffer` content is gone and their last fence signaled (a Vulkan target's drop waits for the device to be idle).
+
+With an explicit render fence the job is `Rendering`: the fence is attached to the client buffer as an implicit write fence and `CaptureFenceWaiter` polls it; `ready` is sent when it signals. Without one the render blocked and the frame is published at once. Damage, presentation time and transform follow the SHM rules. A job and its sample are forgotten once the frame got `ready` or `failed`. An import failure reports `buffer_constraints`, any other GPU failure `unknown`. There is no GPU-reset handling: a fence signaled with an error still yields `ready`.
+
+The cursor comes from `drm::capture_cursor_overlay` (outputs) and `capture::cursor_snapshot` via `toplevel_cursor_image` (toplevels); those are the only seat lookups of the capture path.
+
 ## 6. Linux Graphics Stack: The Lower Half
 
 This is the part that usually feels like a wall of acronyms:
