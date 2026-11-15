@@ -1061,12 +1061,46 @@ mod tests {
         let mut state = state_for_tests();
         let mut d = Dispatcher::default();
         let input = mouse(&mut state, SeatId::SEAT0);
+        state.seats[SeatId::SEAT0].pointer_devices = 1;
         state.config.seats = sysname_rule("seat1", "event3");
         apply_seat_config(&mut state, &mut d, true);
         let seat1 = state.seats.by_name("seat1").expect("seat1");
         assert_eq!(state.inputs.try_get(input).unwrap().seat(), seat1);
         assert_eq!(state.seats[seat1].pointer_devices, 1);
         assert_eq!(state.seats[SeatId::SEAT0].pointer_devices, 0);
+    }
+
+    #[test]
+    fn remove_seat_moves_its_devices_to_seat0() {
+        let mut state = state_for_tests();
+        let mut d = Dispatcher::default();
+        let seat1 = create_seat(&mut state, &mut d, "seat1", SeatOrigin::Ipc).unwrap();
+        let input = mouse(&mut state, seat1);
+        state.seats[seat1].pointer_devices = 1;
+        assert!(remove_seat(&mut state, &mut d, seat1));
+        assert_eq!(state.inputs.try_get(input).unwrap().seat(), SeatId::SEAT0);
+        assert_eq!(state.seats[SeatId::SEAT0].pointer_devices, 1);
+        assert_eq!(state.seats.get(seat1).unwrap().pointer_devices, 0);
+    }
+
+    #[test]
+    fn moving_a_device_releases_keys_held_on_the_old_seat() {
+        let mut state = state_for_tests();
+        let mut d = Dispatcher::default();
+        let seat1 = create_seat(&mut state, &mut d, "seat1", SeatOrigin::Ipc).unwrap();
+        let input = mouse(&mut state, SeatId::SEAT0);
+        crate::seat::handle_keyboard_key(&mut state, &mut d, SeatId::SEAT0, 30, 1, 10);
+        assert!(!state.seats[SeatId::SEAT0]
+            .keyboard
+            .pressed_keys()
+            .0
+            .is_empty());
+        move_input_to_seat(&mut state, &mut d, input, seat1);
+        assert!(state.seats[SeatId::SEAT0]
+            .keyboard
+            .pressed_keys()
+            .0
+            .is_empty());
     }
 
     #[test]

@@ -3173,6 +3173,28 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_naming_several_fields_needs_all_of_them() {
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::parse_for_test(
+            r#"
+            [[seat]]
+            name = "seat1"
+            devices = [{ name = "Kbd", sysname = "event7" }]
+            "#,
+            &xkb,
+        )
+        .unwrap();
+        let info = |name: &str, sysname: &str| InputDeviceInfo {
+            name: name.into(),
+            sysname: sysname.into(),
+            id_path: None,
+        };
+        assert_eq!(config.seat_name_for_device(&info("Kbd", "event7")), "seat1");
+        assert_eq!(config.seat_name_for_device(&info("Kbd", "event9")), "seat0");
+        assert_eq!(config.seat_name_for_device(&info("Mouse", "event7")), "seat0");
+    }
+
+    #[test]
     fn id_path_rule_needs_an_id_path() {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(

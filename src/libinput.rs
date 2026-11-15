@@ -223,6 +223,10 @@ impl Libinput {
         );
         if pointer {
             state.seats[seat].pointer_devices += 1;
+            if seat != crate::seats::SeatId::SEAT0 && state.seats[seat].pointer_devices == 1 {
+                let position = state.seats[seat].pointer_position();
+                crate::drm::request_outputs_for_points(state, [position], dispatcher);
+            }
         }
         let input_id = state.inputs.insert(Input {
             device: Some(device),
