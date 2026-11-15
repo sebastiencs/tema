@@ -27,9 +27,16 @@ pub struct WlShmPool {
 }
 
 impl WlShmPool {
-    pub fn new(id: WlShmPoolId, fd: Rc<OwnedFd>, size: usize, shm_version: u32) -> Self {
-        let mem = SharedMemory::mmap(fd.as_raw_fd(), size);
-        Self { id, fd, size, mem, shm_version }
+    /// Maps `size` bytes of `fd`. Fails when the fd cannot be mapped
+    /// read-write, which is the client's `wl_shm.invalid_fd` error.
+    pub fn new(
+        id: WlShmPoolId,
+        fd: Rc<OwnedFd>,
+        size: usize,
+        shm_version: u32,
+    ) -> std::io::Result<Self> {
+        let mem = SharedMemory::try_mmap(fd.as_raw_fd(), size)?;
+        Ok(Self { id, fd, size, mem, shm_version })
     }
 
     fn format_error(&self) -> u32 {
@@ -210,10 +217,6 @@ impl Drop for SharedMemory {
 }
 
 impl SharedMemory {
-    fn mmap(fd: RawFd, size: usize) -> Rc<Self> {
-        Self::try_mmap(fd, size).unwrap()
-    }
-
     fn try_mmap(fd: RawFd, size: usize) -> std::io::Result<Rc<Self>> {
         let ptr = sys::mmap(fd, size)?;
         Ok(Rc::new(Self { ptr, length: size }))

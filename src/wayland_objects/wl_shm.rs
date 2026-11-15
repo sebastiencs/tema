@@ -100,13 +100,156 @@ impl Object for WlShm {
 
         match client.parse::<Self>(req, dispatcher)? {
             CreatePool { id, fd, size } => {
-                let pool = WlShmPool::new(id, fd, size as usize, self.version);
-                client.insert_object(state, pool);
+                if size <= 0 {
+                    client.send_protocol_error(
+                        dispatcher,
+                        self.id(),
+                        wl_shm::Error::InvalidStride as u32,
+                        "invalid SHM pool size",
+                    );
+                    return Ok(());
+                }
+                let size = usize::try_from(size).unwrap();
+                match WlShmPool::new(id, fd, size, self.version) {
+                    Ok(pool) => {
+                        client.insert_object(state, pool);
+                    }
+                    Err(err) => {
+                        log::warn!("failed to map SHM pool {:?}: {:?}", id, err);
+                        client.send_protocol_error(
+                            dispatcher,
+                            self.id(),
+                            wl_shm::Error::InvalidFd as u32,
+                            "failed to map SHM pool",
+                        );
+                    }
+                }
             }
             Release => {
                 client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::VecDeque,
+        os::fd::{AsRawFd, OwnedFd},
+    };
+
+    use crate::{
+        clients::{Arguments, Client, RawRequest},
+        io_uring::model::IoUringAction,
+        object::Object,
+        protocol_generated::{wl_shm, WlShmId, WlShmPoolId},
+        runner::Dispatcher,
+        state::State,
+        test_support::{memfd_with_bytes, state_for_tests, test_client_and_dispatcher},
+    };
+
+    use super::WlShm;
+
+    struct Fixture {
+        state: State,
+        client: Client,
+        dispatcher: Dispatcher,
+    }
+
+    fn new_fixture() -> Fixture {
+        let mut state = state_for_tests();
+        let (mut client, dispatcher) = test_client_and_dispatcher(1);
+        client.insert_object(&mut state, WlShm::new(WlShmId::from(5), 2));
+        Fixture { state, client, dispatcher }
+    }
+
+    fn create_pool(fixture: &mut Fixture, fd: OwnedFd, size: i32) {
+        let mut fds = VecDeque::from([fd]);
+        let request = RawRequest {
+            object_id: 5,
+            request_id: 0,
+            arguments: Arguments::from_words(VecDeque::from([9, size as u32])),
+            fds: Some(&mut fds),
+        };
+        let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
+        client_dispatcher.set_requester_object_id_for_tests(5.into());
+        let object = fixture
+            .client
+            .grab_object(WlShmId::from(5), &mut fixture.state);
+        object
+            .on(&mut fixture.client, &mut fixture.state, request, &mut client_dispatcher)
+            .unwrap();
+    }
+
+    /// `(object, code)` of every `wl_display.error` queued for the client.
+    fn errors(fixture: &Fixture) -> Vec<(u32, u32)> {
+        let mut errors = Vec::new();
+        fixture
+            .dispatcher
+            .test_for_each_queued_action::<IoUringAction>(|action| {
+                let IoUringAction::Sendmsg { buffer, .. } = action else {
+                    return;
+                };
+                let word = |at: usize| u32::from_ne_bytes(buffer[at..at + 4].try_into().unwrap());
+                let mut offset = 0;
+                while offset + 8 <= buffer.len() {
+                    let size = (word(offset + 4) >> 16) as usize;
+                    if size < 8 || offset + size > buffer.len() {
+                        break;
+                    }
+                    if word(offset) == 1 && word(offset + 4) as u16 == 0 && size >= 16 {
+                        errors.push((word(offset + 8), word(offset + 12)));
+                    }
+                    offset += size;
+                }
+            });
+        errors
+    }
+
+    fn has_pool(fixture: &Fixture) -> bool {
+        fixture
+            .client
+            .resolve(WlShmPoolId::from(9), &fixture.state)
+            .is_some()
+    }
+
+    #[test]
+    fn create_pool_maps_a_writable_file() {
+        let mut fixture = new_fixture();
+        create_pool(&mut fixture, memfd_with_bytes(&[0; 4096]), 4096);
+        assert_eq!(errors(&fixture), []);
+        assert!(has_pool(&fixture));
+    }
+
+    #[test]
+    fn create_pool_with_a_non_positive_size_is_invalid_stride() {
+        for size in [0, -1, i32::MIN] {
+            let mut fixture = new_fixture();
+            create_pool(&mut fixture, memfd_with_bytes(&[0; 4096]), size);
+            assert_eq!(errors(&fixture), [(5, wl_shm::Error::InvalidStride as u32)]);
+            assert!(!has_pool(&fixture));
+        }
+    }
+
+    #[test]
+    fn create_pool_with_a_read_only_fd_is_invalid_fd() {
+        let writable = memfd_with_bytes(&[0; 4096]);
+        let path = format!("/proc/self/fd/{}", writable.as_raw_fd());
+        let read_only = OwnedFd::from(std::fs::File::open(path).unwrap());
+        let mut fixture = new_fixture();
+        create_pool(&mut fixture, read_only, 4096);
+        assert_eq!(errors(&fixture), [(5, wl_shm::Error::InvalidFd as u32)]);
+        assert!(!has_pool(&fixture));
+    }
+
+    #[test]
+    fn create_pool_with_an_unmappable_fd_is_invalid_fd() {
+        let (read_end, _write_end) = std::io::pipe().unwrap();
+        let mut fixture = new_fixture();
+        create_pool(&mut fixture, OwnedFd::from(read_end), 4096);
+        assert_eq!(errors(&fixture), [(5, wl_shm::Error::InvalidFd as u32)]);
+        assert!(!has_pool(&fixture));
     }
 }
