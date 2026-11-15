@@ -537,8 +537,8 @@ impl Drop for Drm {
             let _ = self.fd.destroy_property_blob(blob_id);
         }
         self.renderer.make_current();
-        self.outputs.clear();
         self.capture_targets.clear_blocking();
+        self.outputs.clear();
     }
 }
 
@@ -7593,26 +7593,29 @@ impl DrmOutputModel {
                         &state.objects,
                         self.output_id,
                     );
-                    if !dmabuf_jobs.is_empty() {
-                        let results = copy_output_capture_dmabufs(
+                    let results = if dmabuf_jobs.is_empty() {
+                        Vec::new()
+                    } else {
+                        copy_output_capture_dmabufs(
                             drm,
                             drm_crtc_id,
                             render_completion.in_fence_fd.as_ref(),
                             dmabuf_jobs,
                             capture_cursor.as_ref(),
-                        );
-                        crate::capture::apply_dmabuf_output_copies(
-                            &mut state.capture,
-                            self.output_id,
-                            mode_width,
-                            mode_height,
-                            scale,
-                            transform,
-                            &frame_damage,
-                            results,
-                            crate::capture::capture_timestamp_now(),
-                        );
-                    }
+                        )
+                    };
+                    // Always run: a queued dma-buf job whose buffer is gone is skipped by output_dmabuf_jobs and must still be failed here.
+                    crate::capture::apply_dmabuf_output_copies(
+                        &mut state.capture,
+                        self.output_id,
+                        mode_width,
+                        mode_height,
+                        scale,
+                        transform,
+                        &frame_damage,
+                        results,
+                        crate::capture::capture_timestamp_now(),
+                    );
                 }
                 let submit_had_cursor_plane = cursor_plane.is_some();
                 if submit_had_cursor_plane && crate::logger::ENABLE_NOISY_LOG {

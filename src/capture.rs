@@ -815,7 +815,7 @@ fn outputs_for_toplevel(state: &State, key: ToplevelKey) -> Vec<OutputId> {
 /// Output that renders a dma-buf toplevel copy: one the toplevel is on, of `device`, else
 /// any enabled and powered output of `device`. Its scanout is never sampled; only the
 /// device matters. Powered matters: `render_frame` does nothing for an unlit output.
-fn toplevel_dmabuf_render_output(
+pub(crate) fn toplevel_dmabuf_render_output(
     state: &State,
     key: ToplevelKey,
     device: DrmId,
@@ -5820,6 +5820,53 @@ mod tests {
         assert_eq!(jobs[0].job_id, job);
         assert_eq!(jobs[0].rect, CapturePixelRect { x: 0, y: 0, width: 640, height: 480 });
         assert_eq!(jobs[0].cursor, CaptureCursor::Painted);
+    }
+
+    #[test]
+    fn a_queued_dmabuf_job_with_a_destroyed_buffer_fails() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let buffer = insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        let job = submit_output_capture(
+            &mut state,
+            &mut dispatcher,
+            output_id,
+            buffer,
+            CaptureCursor::Hidden,
+            None,
+            true,
+        )
+        .unwrap();
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            WlBufferId::from(40),
+            test_request(40, 0, 0),
+        );
+        assert!(output_dmabuf_jobs(&state.capture, &state.objects, output_id).is_empty());
+        assert_eq!(state.capture.jobs[&job].status, CaptureJobStatus::Queued);
+        apply_dmabuf_output_copies(
+            &mut state.capture,
+            output_id,
+            640,
+            480,
+            crate::state::FractionalScale::ONE,
+            0,
+            &[],
+            vec![],
+            CaptureTimestamp { sec: 1, nsec: 0 },
+        );
+        assert_eq!(state.capture.jobs[&job].status, CaptureJobStatus::Failed);
     }
 
     #[test]

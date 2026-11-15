@@ -246,7 +246,12 @@ pub(crate) fn dmabuf_constraints(
                     .is_some_and(|format| format.kind == FormatKind::Rgb10);
             (drm_id, ten_bit)
         }
-        CaptureTarget::Toplevel(key) => (toplevel_dmabuf_device(state, key)?, false),
+        CaptureTarget::Toplevel(key) => {
+            let drm_id = toplevel_dmabuf_device(state, key)?;
+            // No enabled, powered output on this device: SHM only.
+            crate::capture::toplevel_dmabuf_render_output(state, key, drm_id)?;
+            (drm_id, false)
+        }
     };
     let drm = state.drm.try_get(drm_id)?;
     let device = crate::dmabuf_feedback::render_dev_t(drm)?;
