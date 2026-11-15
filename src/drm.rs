@@ -6905,6 +6905,10 @@ struct PreparedToplevelCapture {
     scale: crate::state::FractionalScale,
     snapshots: Vec<crate::wayland_objects::wl_surface::SurfaceRenderState>,
     visual: Option<RootSurfaceVisualState>,
+    /// Client dma-buf of a dma-buf job. `None` for SHM.
+    dmabuf: Option<Rc<crate::buffer_content::BufferContent>>,
+    /// Painted cursor for a dma-buf job. SHM jobs blend it on the CPU later.
+    cursor: Option<crate::capture::CaptureCursorImage>,
 }
 
 struct RenderedToplevelCapture {
@@ -6913,6 +6917,8 @@ struct RenderedToplevelCapture {
     bounds_height: i32,
     damage: Vec<crate::capture::CapturePixelRect>,
     copy: crate::capture::RenderedOutputCopy,
+    /// Result of a GPU copy into a client dma-buf. `None` for the SHM readback path.
+    gpu: Option<Result<Option<std::os::fd::OwnedFd>, crate::render::RendererError>>,
 }
 
 fn sample_pending_toplevel_captures(
@@ -6943,6 +6949,15 @@ fn sample_pending_toplevel_captures(
         let snapshots = crate::capture::peek_toplevel_snapshots(state, key);
         let visual = crate::capture::toplevel_root_surface(state, key)
             .and_then(|root| state.root_surface_visual_state(root));
+        let dmabuf = crate::capture::job_dmabuf_content(state, job_id);
+        let cursor = if dmabuf.is_some()
+            && crate::capture::capture_job_cursor(state, job_id)
+                == Some(crate::capture::CaptureCursor::Painted)
+        {
+            crate::capture::toplevel_cursor_image(state, key)
+        } else {
+            None
+        };
         prepared.push(PreparedToplevelCapture {
             job_id,
             key,
@@ -6952,6 +6967,8 @@ fn sample_pending_toplevel_captures(
             scale,
             snapshots,
             visual,
+            dmabuf,
+            cursor,
         });
     }
     let rendered = {
@@ -6961,6 +6978,19 @@ fn sample_pending_toplevel_captures(
     };
     let timestamp = crate::capture::capture_timestamp_now();
     for mut item in rendered {
+        if let Some(gpu) = item.gpu.take() {
+            crate::capture::apply_dmabuf_toplevel(
+                &mut state.capture,
+                item.key,
+                item.bounds_width,
+                item.bounds_height,
+                &item.damage,
+                item.copy.job_id,
+                gpu,
+                timestamp,
+            );
+            continue;
+        }
         if crate::capture::capture_job_cursor(state, item.copy.job_id)
             == Some(crate::capture::CaptureCursor::Painted)
         {
@@ -6982,6 +7012,27 @@ fn sample_pending_toplevel_captures(
             timestamp,
         );
     }
+}
+
+/// Snapshot damage of a toplevel in its capture buffer pixels.
+fn toplevel_snapshot_damage(
+    snapshots: &[crate::wayland_objects::wl_surface::SurfaceRenderState],
+    bounds: RectI,
+    scale: crate::state::FractionalScale,
+) -> Vec<crate::capture::CapturePixelRect> {
+    snapshots
+        .iter()
+        .flat_map(|snapshot| snapshot.damage.rects().iter().copied())
+        .filter_map(|rect| {
+            let physical = rect.translate(-bounds.x, -bounds.y).scaled_out(scale)?;
+            Some(crate::capture::CapturePixelRect {
+                x: physical.x,
+                y: physical.y,
+                width: physical.width,
+                height: physical.height,
+            })
+        })
+        .collect()
 }
 
 fn render_prepared_toplevels(
@@ -7006,6 +7057,7 @@ fn render_prepared_toplevels(
                     stride: 0,
                     read_ok: false,
                 },
+                gpu: None,
             };
             let Some(bounds) = item.bounds else {
                 return failed(0, 0);
@@ -7073,6 +7125,32 @@ fn render_prepared_toplevels(
                     (buffer.width, buffer.height)
                 })
                 .unwrap_or((pixel_width, pixel_height));
+            if let Some(content) = item.dmabuf.as_ref() {
+                let sync_mode = crate::capture_dmabuf::capture_sync_mode(&*drm.renderer);
+                let Drm { renderer, capture_targets, .. } = &mut *drm;
+                let gpu = crate::capture_dmabuf::render_toplevel_to_dmabuf(
+                    &mut **renderer,
+                    &mut *capture_targets,
+                    content,
+                    recipe,
+                    item.cursor.as_ref(),
+                    sync_mode,
+                    (reference_width, reference_height),
+                );
+                return RenderedToplevelCapture {
+                    key: item.key,
+                    bounds_width: pixel_width,
+                    bounds_height: pixel_height,
+                    damage: toplevel_snapshot_damage(&item.snapshots, bounds, item.scale),
+                    copy: crate::capture::RenderedOutputCopy {
+                        job_id: item.job_id,
+                        bytes: Vec::new(),
+                        stride: 0,
+                        read_ok: gpu.is_ok(),
+                    },
+                    gpu: Some(gpu),
+                };
+            }
             let mut target = match drm
                 .renderer
                 .create_offscreen_target(pixel_width, pixel_height)
@@ -7109,22 +7187,7 @@ fn render_prepared_toplevels(
                 .renderer
                 .readback(&*target, capture_rect, stride, &mut bytes)
                 .is_ok();
-            let damage = item
-                .snapshots
-                .iter()
-                .flat_map(|snapshot| snapshot.damage.rects().iter().copied())
-                .filter_map(|rect| {
-                    let physical = rect
-                        .translate(-bounds.x, -bounds.y)
-                        .scaled_out(item.scale)?;
-                    Some(crate::capture::CapturePixelRect {
-                        x: physical.x,
-                        y: physical.y,
-                        width: physical.width,
-                        height: physical.height,
-                    })
-                })
-                .collect();
+            let damage = toplevel_snapshot_damage(&item.snapshots, bounds, item.scale);
             RenderedToplevelCapture {
                 key: item.key,
                 bounds_width: pixel_width,
@@ -7136,6 +7199,7 @@ fn render_prepared_toplevels(
                     stride,
                     read_ok,
                 },
+                gpu: None,
             }
         })
         .collect()

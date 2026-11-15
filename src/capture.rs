@@ -1083,27 +1083,20 @@ pub(crate) fn cursor_placement(
     Some(CursorPlacement { image, inside, position })
 }
 
-/// Blend a painted cursor into a toplevel capture. The desktop frame is not modified.
-pub(crate) fn paint_toplevel_cursor(
+/// The cursor over a toplevel capture, in toplevel buffer pixels. The seat is read only
+/// through `cursor_snapshot` (MULTI_SEAT_PLAN.md replaces that lookup).
+pub(crate) fn toplevel_cursor_image(
     state: &mut State,
     key: ToplevelKey,
-    bytes: &mut [u8],
-    stride: usize,
-) {
+) -> Option<CaptureCursorImage> {
     if state.session_lock.input_gated() {
-        return;
+        return None;
     }
-    let Some(bounds) = toplevel_rendered_bounds(state, key) else {
-        return;
-    };
+    let bounds = toplevel_rendered_bounds(state, key)?;
     let scale = toplevel_capture_scale(state, bounds);
-    let Some((pixel_width, pixel_height)) = bounds.capture_pixel_size(scale) else {
-        return;
-    };
-    let Some(image) = cursor_snapshot(state, scale) else {
-        return;
-    };
-    let cursor = CaptureCursorImage {
+    let (pixel_width, pixel_height) = bounds.capture_pixel_size(scale)?;
+    let image = cursor_snapshot(state, scale)?;
+    Some(CaptureCursorImage {
         local_x: image.origin_x.saturating_sub(bounds.x),
         local_y: image.origin_y.saturating_sub(bounds.y),
         width: image.logical_width,
@@ -1116,11 +1109,28 @@ pub(crate) fn paint_toplevel_cursor(
         mode_height: pixel_height,
         scale,
         transform: 0,
+    })
+}
+
+/// Blend a painted cursor into a toplevel capture. The desktop frame is not modified.
+pub(crate) fn paint_toplevel_cursor(
+    state: &mut State,
+    key: ToplevelKey,
+    bytes: &mut [u8],
+    stride: usize,
+) {
+    let Some(cursor) = toplevel_cursor_image(state, key) else {
+        return;
     };
     blend_cursor_into_copy(
         bytes,
         stride,
-        CapturePixelRect { x: 0, y: 0, width: pixel_width, height: pixel_height },
+        CapturePixelRect {
+            x: 0,
+            y: 0,
+            width: cursor.mode_width,
+            height: cursor.mode_height,
+        },
         &cursor,
     );
 }
@@ -1984,6 +1994,20 @@ pub(crate) fn queued_toplevel_job(
     Some((key, job.width, job.height))
 }
 
+/// The client dma-buf of a dma-buf job, while its `wl_buffer` lives.
+pub(crate) fn job_dmabuf_content(
+    state: &State,
+    job_id: CaptureJobId,
+) -> Option<Rc<crate::buffer_content::BufferContent>> {
+    let job = state.capture.jobs.get(&job_id)?;
+    if job.kind == CaptureBufferKind::Shm {
+        return None;
+    }
+    let content = job.buffer.try_ref(state)?.content().clone();
+    content.dmabuf()?;
+    Some(content)
+}
+
 pub(crate) fn toplevel_jobs_for_output(
     capture: &CaptureRegistry,
     output_id: OutputId,
@@ -2281,6 +2305,45 @@ pub(crate) fn apply_rendered_toplevel(
             damage,
         },
     );
+}
+
+/// Record a GPU toplevel copy. Same size and damage rules as `apply_rendered_toplevel`.
+pub(crate) fn apply_dmabuf_toplevel(
+    capture: &mut CaptureRegistry,
+    key: ToplevelKey,
+    bounds_width: i32,
+    bounds_height: i32,
+    frame_damage: &[CapturePixelRect],
+    job_id: CaptureJobId,
+    result: Result<Option<OwnedFd>, crate::render::RendererError>,
+    timestamp: CaptureTimestamp,
+) {
+    let Some(job) = capture.jobs.get(&job_id) else {
+        return;
+    };
+    if job.status != CaptureJobStatus::Queued || job.target != CaptureTarget::Toplevel(key) {
+        return;
+    }
+    let cursor = job.cursor;
+    let with_damage = job.with_damage;
+    let client_id = job.buffer.client_id();
+    let Some(stored) = job.pixel_rect else {
+        return;
+    };
+    if bounds_width != stored.width || bounds_height != stored.height {
+        mark_failed(capture, job_id, false);
+        return;
+    }
+    let fence = match result {
+        Ok(fence) => fence,
+        Err(error) => {
+            mark_failed(capture, job_id, rejects_buffer(&error));
+            return;
+        }
+    };
+    let damage =
+        take_toplevel_damage(capture, client_id, key, cursor, stored, with_damage, frame_damage);
+    finish_gpu_job(capture, job_id, stored, damage, fence, timestamp);
 }
 
 fn take_toplevel_damage(
@@ -5832,6 +5895,114 @@ mod tests {
         state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
         let job = submit_capture(&mut state, &mut dispatcher, request).unwrap();
         assert_eq!(state.capture.jobs[&job].outputs, vec![output_id]);
+    }
+
+    #[test]
+    fn a_toplevel_dmabuf_copy_checks_its_size_and_records_the_sample() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let _output_id = insert_output(&mut client, &mut state);
+        let key = announce_toplevel(&mut state, &mut dispatcher, "Terminal", "app");
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let mut jobs = Vec::new();
+        for id in [41, 42, 43] {
+            let buffer = insert_dmabuf_buffer(
+                &mut client,
+                &mut state,
+                id,
+                1,
+                1,
+                crate::drm::XRGB8888,
+                crate::drm::Modifier::LINEAR,
+            );
+            let job = submit_capture(
+                &mut state,
+                &mut dispatcher,
+                CaptureJobRequest {
+                    target: CaptureTarget::Toplevel(key),
+                    buffer,
+                    width: 1,
+                    height: 1,
+                    cursor: CaptureCursor::Hidden,
+                },
+            )
+            .unwrap();
+            state.capture.jobs.get_mut(&job).unwrap().pixel_rect =
+                Some(CapturePixelRect { x: 0, y: 0, width: 1, height: 1 });
+            jobs.push(job);
+        }
+        let (a, b, c) = (jobs[0], jobs[1], jobs[2]);
+        let timestamp = CaptureTimestamp { sec: 1, nsec: 0 };
+        apply_dmabuf_toplevel(&mut state.capture, key, 2, 2, &[], a, Ok(None), timestamp);
+        assert_eq!(state.capture.jobs[&a].status, CaptureJobStatus::Failed);
+        apply_dmabuf_toplevel(&mut state.capture, key, 1, 1, &[], b, Ok(None), timestamp);
+        assert_eq!(state.capture.jobs[&b].status, CaptureJobStatus::Written);
+        assert!(state.capture.samples[&b].damage.is_empty());
+        apply_dmabuf_toplevel(
+            &mut state.capture,
+            key,
+            1,
+            1,
+            &[],
+            c,
+            Err(crate::render::RendererError::TargetFailed),
+            timestamp,
+        );
+        assert_eq!(state.capture.jobs[&c].status, CaptureJobStatus::Failed);
+        assert!(state.capture.jobs[&c].buffer_rejected);
+    }
+
+    #[test]
+    fn job_dmabuf_content_is_only_for_dmabuf_jobs() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let _output_id = insert_output(&mut client, &mut state);
+        let key = announce_toplevel(&mut state, &mut dispatcher, "Terminal", "app");
+        let shm = shm_capture_buffer(
+            &mut client,
+            &mut state,
+            44,
+            1,
+            1,
+            4,
+            vec![0; 4],
+            crate::drm::ARGB8888,
+        );
+        let shm_job = submit_capture(
+            &mut state,
+            &mut dispatcher,
+            CaptureJobRequest {
+                target: CaptureTarget::Toplevel(key),
+                buffer: shm,
+                width: 1,
+                height: 1,
+                cursor: CaptureCursor::Hidden,
+            },
+        )
+        .unwrap();
+        assert!(job_dmabuf_content(&state, shm_job).is_none());
+
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let buffer = insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            45,
+            1,
+            1,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        let dmabuf_job = submit_capture(
+            &mut state,
+            &mut dispatcher,
+            CaptureJobRequest {
+                target: CaptureTarget::Toplevel(key),
+                buffer,
+                width: 1,
+                height: 1,
+                cursor: CaptureCursor::Hidden,
+            },
+        )
+        .unwrap();
+        assert!(job_dmabuf_content(&state, dmabuf_job).is_some());
     }
 
     #[test]
