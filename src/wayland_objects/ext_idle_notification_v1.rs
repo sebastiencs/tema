@@ -6,6 +6,8 @@
 //! here sends `idled` immediately. Activity restarts the full timeout from
 //! that event. `resumed` is sent only after `idled`, and never twice in a row.
 //!
+//! A notification belongs to the seat of its `wl_seat` argument; only activity on that seat restarts it.
+//!
 //! wlroots, Smithay, and Hyprland arm one timer per notification. Those
 //! deadlines share this compositor's single idle timerfd. When inhibitors are
 //! honored, an inhibitor-aware notification stays resumed with no deadline.

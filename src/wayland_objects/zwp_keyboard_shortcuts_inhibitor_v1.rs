@@ -1,4 +1,4 @@
-//! `zwp_keyboard_shortcuts_inhibitor_v1`. One per surface (tema has one seat).
+//! `zwp_keyboard_shortcuts_inhibitor_v1`. One per surface. The inhibitor belongs to the seat of its `wl_seat` argument.
 
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
