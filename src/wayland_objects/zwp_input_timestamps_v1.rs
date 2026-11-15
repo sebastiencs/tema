@@ -48,18 +48,13 @@ impl ZwpInputTimestampsV1 {
     }
 
     fn unregister(&self, state: &mut State) {
-        match self.target {
-            TimestampsTarget::Keyboard(keyboard) => state
-                .seats
-                .seat0
-                .input_timestamps
-                .remove_keyboard(keyboard, self.id),
-            TimestampsTarget::Pointer(pointer) => state
-                .seats
-                .seat0
-                .input_timestamps
-                .remove_pointer(pointer, self.id),
-            TimestampsTarget::Touch => {}
+        for seat in state.seats.ids() {
+            let registry = &mut state.seats[seat].input_timestamps;
+            match self.target {
+                TimestampsTarget::Keyboard(keyboard) => registry.remove_keyboard(keyboard, self.id),
+                TimestampsTarget::Pointer(pointer) => registry.remove_pointer(pointer, self.id),
+                TimestampsTarget::Touch => {}
+            }
         }
     }
 }
@@ -205,7 +200,11 @@ mod tests {
 
     fn deliver(f: &mut Fixture, event: SeatClientEvent) {
         f.client
-            .process(&mut f.state, ClientAction::SeatEvent { event }, &mut f.dispatcher)
+            .process(
+                &mut f.state,
+                ClientAction::SeatEvent { seat: crate::seats::SeatId::SEAT0, event },
+                &mut f.dispatcher,
+            )
             .unwrap();
     }
 

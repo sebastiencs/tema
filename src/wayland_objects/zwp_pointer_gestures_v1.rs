@@ -448,7 +448,11 @@ mod tests {
     fn send(fixture: &mut WriterFixture, event: SeatClientEvent) {
         fixture
             .client
-            .process(&mut fixture.state, ClientAction::SeatEvent { event }, &mut fixture.dispatcher)
+            .process(
+                &mut fixture.state,
+                ClientAction::SeatEvent { seat: crate::seats::SeatId::SEAT0, event },
+                &mut fixture.dispatcher,
+            )
             .unwrap();
     }
 

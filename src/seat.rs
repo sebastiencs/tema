@@ -1956,11 +1956,13 @@ pub fn handle_pointer_button_at(
 
     dispatch_client_event(
         dispatcher,
+        crate::seats::SeatId::SEAT0,
         pointer_focus.target.client_id(),
         SeatClientEvent::PointerButton { serial, time: input_time, button, state: button_state },
     );
     dispatch_client_event(
         dispatcher,
+        crate::seats::SeatId::SEAT0,
         pointer_focus.target.client_id(),
         SeatClientEvent::PointerFrame,
     );
@@ -1986,6 +1988,7 @@ pub fn handle_pointer_scroll(
     };
     dispatch_client_event(
         dispatcher,
+        crate::seats::SeatId::SEAT0,
         pointer_focus.target.client_id(),
         SeatClientEvent::PointerScroll(frame),
     );
@@ -2115,10 +2118,16 @@ fn clear_pointer_focus(state: &mut State, dispatcher: &mut Dispatcher) {
     let serial = state.seats.seat0.next_serial();
     dispatch_client_event(
         dispatcher,
+        crate::seats::SeatId::SEAT0,
         old_focus.target.client_id(),
         SeatClientEvent::PointerLeave { serial, surface: old_focus.target.surface },
     );
-    dispatch_client_event(dispatcher, old_focus.target.client_id(), SeatClientEvent::PointerFrame);
+    dispatch_client_event(
+        dispatcher,
+        crate::seats::SeatId::SEAT0,
+        old_focus.target.client_id(),
+        SeatClientEvent::PointerFrame,
+    );
     state.seats.seat0.clear_pointer_enter();
 }
 
@@ -2241,6 +2250,7 @@ pub fn handle_keyboard_key_at(
     );
     dispatch_client_event(
         dispatcher,
+        crate::seats::SeatId::SEAT0,
         focus.client_id(),
         SeatClientEvent::KeyboardKey { serial, time: input_time, key, state: key_state },
     );
@@ -2349,6 +2359,7 @@ pub(crate) fn ensure_client_keymap(
     let serial = state.seats.seat0.next_serial();
     dispatch_client_event(
         dispatcher,
+        crate::seats::SeatId::SEAT0,
         focus.client_id(),
         SeatClientEvent::KeyboardKeymap {
             serial,
@@ -2403,7 +2414,10 @@ pub fn finish_active_drag(state: &mut State, dispatcher: &mut Dispatcher) {
         request_outputs_for_points(state, [state.seats.seat0.pointer_position()], dispatcher);
     }
     if let Some(target) = drag.target {
-        dispatcher.dispatch_to(target.client_id(), ClientAction::DataDeviceDragLeave);
+        dispatcher.dispatch_to(
+            target.client_id(),
+            ClientAction::DataDeviceDragLeave { seat: crate::seats::SeatId::SEAT0 },
+        );
     }
     crate::input::pointer_lock::recheck_pointer_capture(state, dispatcher);
 }
@@ -2427,7 +2441,10 @@ pub fn cancel_active_drag(
         request_outputs_for_points(state, [state.seats.seat0.pointer_position()], dispatcher);
     }
     if let Some(target) = drag.target {
-        dispatcher.dispatch_to(target.client_id(), ClientAction::DataDeviceDragLeave);
+        dispatcher.dispatch_to(
+            target.client_id(),
+            ClientAction::DataDeviceDragLeave { seat: crate::seats::SeatId::SEAT0 },
+        );
     }
     let source = source.or(drag.source.resolved());
     if let Some(source) = source {
@@ -2559,6 +2576,7 @@ fn send_relative_pointer_motion(
     }
     dispatch_client_event(
         dispatcher,
+        crate::seats::SeatId::SEAT0,
         client_id,
         SeatClientEvent::RelativePointerMotion {
             utime_hi: (time_usec >> 32) as u32,
@@ -2607,7 +2625,10 @@ pub(crate) fn complete_drag_drop(state: &mut State, dispatcher: &mut Dispatcher)
         let target = drag.target.expect("validated active drag target");
         state.seats.seat0.set_active_drag_phase(DragPhase::DropSent);
         crate::input::toplevel_drag::end(state, dispatcher, ToplevelDragEnd::Dropped);
-        dispatcher.dispatch_to(target.client_id(), ClientAction::DataDeviceDragDrop);
+        dispatcher.dispatch_to(
+            target.client_id(),
+            ClientAction::DataDeviceDragDrop { seat: crate::seats::SeatId::SEAT0 },
+        );
         if let Some(source) = drag.source.resolved() {
             dispatcher.dispatch_to(
                 source.client_id(),
@@ -2627,10 +2648,11 @@ pub(crate) fn complete_drag_drop(state: &mut State, dispatcher: &mut Dispatcher)
 
 pub(crate) fn dispatch_client_event(
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     client_id: ClientId,
     event: SeatClientEvent,
 ) {
-    dispatcher.dispatch_to(client_id, ClientAction::SeatEvent { event });
+    dispatcher.dispatch_to(client_id, ClientAction::SeatEvent { seat, event });
 }
 
 pub(crate) fn dispatch_client_action(
@@ -2864,6 +2886,7 @@ fn dispatch_modifiers(
 ) {
     dispatch_client_event(
         dispatcher,
+        crate::seats::SeatId::SEAT0,
         client_id,
         SeatClientEvent::KeyboardModifiers {
             serial,
@@ -3818,6 +3841,7 @@ mod xdg_seat_tests {
             |action| matches!(
                 action,
                 ClientAction::SeatEvent {
+                    seat: _,
                     event: SeatClientEvent::PointerButton { button: 0x110, state: 1, .. },
                 }
             )
@@ -3826,7 +3850,7 @@ mod xdg_seat_tests {
             client.client_id(),
             |action| matches!(
                 action,
-                ClientAction::SeatEvent { event: SeatClientEvent::KeyboardLeave { .. } }
+                ClientAction::SeatEvent { seat: _, event: SeatClientEvent::KeyboardLeave { .. } }
             )
         ));
     }
@@ -3898,6 +3922,7 @@ mod xdg_seat_tests {
             |action| matches!(
                 action,
                 ClientAction::SeatEvent {
+                    seat: _,
                     event: SeatClientEvent::PointerButton { button: 0x110, state: 1, .. },
                 }
             )
@@ -3970,6 +3995,7 @@ mod xdg_seat_tests {
             |action| matches!(
                 action,
                 ClientAction::SeatEvent {
+                    seat: _,
                     event: SeatClientEvent::PointerButton { button: 0x110, state: 1, .. },
                 }
             )
@@ -4009,6 +4035,7 @@ mod xdg_seat_tests {
             |action| matches!(
                 action,
                 ClientAction::SeatEvent {
+                    seat: _,
                     event: SeatClientEvent::PointerButton { button: 0x110, state: 1, .. },
                 }
             )
@@ -4087,7 +4114,7 @@ mod xdg_seat_tests {
             |action| {
                 matches!(
                     action,
-                    ClientAction::SeatEvent {
+                    ClientAction::SeatEvent { seat: _,
                         event: SeatClientEvent::PointerLeave { surface, .. },
                     } if surface.wayland_id() == WlSurfaceId::from(170)
                 )
@@ -4103,7 +4130,7 @@ mod xdg_seat_tests {
             |action| {
                 matches!(
                     action,
-                    ClientAction::SeatEvent {
+                    ClientAction::SeatEvent { seat: _,
                         event: SeatClientEvent::PointerButton { button, .. },
                     } if *button == 0x110
                 )
@@ -4118,7 +4145,7 @@ mod xdg_seat_tests {
             |action| {
                 matches!(
                     action,
-                    ClientAction::SeatEvent {
+                    ClientAction::SeatEvent { seat: _,
                         event: SeatClientEvent::PointerButton { button, .. },
                     } if *button == 0x111
                 )
@@ -4134,7 +4161,7 @@ mod xdg_seat_tests {
             |action| {
                 matches!(
                     action,
-                    ClientAction::SeatEvent {
+                    ClientAction::SeatEvent { seat: _,
                         event: SeatClientEvent::PointerButton { button, state, .. },
                     } if *button == 0x110 && *state == 0
                 )
@@ -7024,7 +7051,7 @@ mod xdg_seat_tests {
             |action| {
                 matches!(
                     action,
-                    ClientAction::SeatEvent {
+                    ClientAction::SeatEvent { seat: _,
                         event: SeatClientEvent::PointerButton { button, state, .. },
                     } if *button == 0x111 && *state == 1
                 )
@@ -7313,7 +7340,7 @@ mod xdg_seat_tests {
             |action| {
                 matches!(
                     action,
-                    ClientAction::SeatEvent {
+                    ClientAction::SeatEvent { seat: _,
                         event: SeatClientEvent::KeyboardKey { key, .. },
                     } if *key == 28
                 )
@@ -7337,7 +7364,7 @@ mod xdg_seat_tests {
             |action| {
                 matches!(
                     action,
-                    ClientAction::SeatEvent {
+                    ClientAction::SeatEvent { seat: _,
                         event: SeatClientEvent::KeyboardKey { key: event_key, .. },
                     } if *event_key == key
                 )
@@ -7411,7 +7438,10 @@ mod xdg_seat_tests {
             dispatcher.test_count_queued_action::<ClientAction>(|action| {
                 matches!(
                     action,
-                    ClientAction::SeatEvent { event: SeatClientEvent::KeyboardKey { key: 28, .. } }
+                    ClientAction::SeatEvent {
+                        seat: _,
+                        event: SeatClientEvent::KeyboardKey { key: 28, .. }
+                    }
                 )
             }),
             2
@@ -7638,7 +7668,10 @@ mod xdg_seat_tests {
             dispatcher.test_count_queued_action::<ClientAction>(|action| {
                 matches!(
                     action,
-                    ClientAction::SeatEvent { event: SeatClientEvent::KeyboardKey { key: 28, .. } }
+                    ClientAction::SeatEvent {
+                        seat: _,
+                        event: SeatClientEvent::KeyboardKey { key: 28, .. }
+                    }
                 )
             }),
             2
@@ -8389,7 +8422,7 @@ mod xdg_seat_tests {
         assert!(state.seats.seat0.active_drag().is_none());
         assert!(dispatcher
             .test_has_queued_action_for::<ClientAction, ClientId>(target_client_id, |action| {
-                matches!(action, ClientAction::DataDeviceDragDrop)
+                matches!(action, ClientAction::DataDeviceDragDrop { .. })
             }));
     }
 
@@ -8754,7 +8787,7 @@ mod xdg_seat_tests {
         handle_pointer_scroll(&mut state, &mut dispatcher, frame);
         assert!(!dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
             client_id,
-            |action| matches!(action, ClientAction::SeatEvent { .. })
+            |action| matches!(action, ClientAction::SeatEvent { seat: _, .. })
         ));
 
         state.seats.seat0.pointer_focus = Some(super::PointerFocus {
@@ -8767,7 +8800,7 @@ mod xdg_seat_tests {
             |action| {
                 matches!(
                     action,
-                    ClientAction::SeatEvent { event: SeatClientEvent::PointerScroll(scroll) }
+                    ClientAction::SeatEvent { seat: _, event: SeatClientEvent::PointerScroll(scroll) }
                         if *scroll == frame
                 )
             }
@@ -8776,7 +8809,7 @@ mod xdg_seat_tests {
             client_id,
             |action| matches!(
                 action,
-                ClientAction::SeatEvent { event: SeatClientEvent::PointerFrame }
+                ClientAction::SeatEvent { seat: _, event: SeatClientEvent::PointerFrame }
             )
         ));
     }
@@ -8831,7 +8864,7 @@ mod xdg_seat_tests {
             ClientId::from_raw(7),
             |action| matches!(
                 action,
-                ClientAction::SeatEvent {
+                ClientAction::SeatEvent { seat: _,
                     event: SeatClientEvent::RelativePointerMotion {
                         utime_hi: 1,
                         utime_lo: 5,
@@ -8847,7 +8880,10 @@ mod xdg_seat_tests {
             ClientId::from_raw(8),
             |action| matches!(
                 action,
-                ClientAction::SeatEvent { event: SeatClientEvent::RelativePointerMotion { .. } }
+                ClientAction::SeatEvent {
+                    seat: _,
+                    event: SeatClientEvent::RelativePointerMotion { .. }
+                }
             )
         ));
     }
@@ -8868,7 +8904,10 @@ mod xdg_seat_tests {
             ClientId::from_raw(7),
             |action| matches!(
                 action,
-                ClientAction::SeatEvent { event: SeatClientEvent::RelativePointerMotion { .. } }
+                ClientAction::SeatEvent {
+                    seat: _,
+                    event: SeatClientEvent::RelativePointerMotion { .. }
+                }
             )
         ));
     }
@@ -8907,7 +8946,10 @@ mod xdg_seat_tests {
             ClientId::from_raw(7),
             |action| matches!(
                 action,
-                ClientAction::SeatEvent { event: SeatClientEvent::RelativePointerMotion { .. } }
+                ClientAction::SeatEvent {
+                    seat: _,
+                    event: SeatClientEvent::RelativePointerMotion { .. }
+                }
             )
         ));
 
@@ -8926,6 +8968,7 @@ mod xdg_seat_tests {
         assert!(!dispatcher.test_has_queued_action(|action: &ClientAction| matches!(
             action,
             ClientAction::SeatEvent {
+                seat: _,
                 event: SeatClientEvent::RelativePointerMotion { utime_lo: 21, .. }
             }
         )));
@@ -8963,14 +9006,14 @@ mod xdg_seat_tests {
             client_id,
             |action| matches!(
                 action,
-                ClientAction::SeatEvent { event: SeatClientEvent::KeyboardLeave { .. } }
+                ClientAction::SeatEvent { seat: _, event: SeatClientEvent::KeyboardLeave { .. } }
             )
         ));
         assert!(dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
             client_id,
             |action| matches!(
                 action,
-                ClientAction::SeatEvent { event: SeatClientEvent::PointerLeave { .. } }
+                ClientAction::SeatEvent { seat: _, event: SeatClientEvent::PointerLeave { .. } }
             )
         ));
     }
@@ -9004,7 +9047,7 @@ mod input_time_tests {
     ) -> bool {
         dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
             ClientId::from_raw(client),
-            |action| matches!(action, ClientAction::SeatEvent { event } if wanted(event)),
+            |action| matches!(action, ClientAction::SeatEvent { seat: _, event } if wanted(event)),
         )
     }
 

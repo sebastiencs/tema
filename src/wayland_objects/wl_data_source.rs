@@ -478,7 +478,7 @@ mod tests {
         assert!(state.seats.seat0.active_drag().is_none());
         assert!(dispatcher
             .test_has_queued_action_for::<ClientAction, ClientId>(target_client_id, |action| {
-                matches!(action, ClientAction::DataDeviceDragLeave)
+                matches!(action, ClientAction::DataDeviceDragLeave { .. })
             }));
         assert!(dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
             owner_client_id,

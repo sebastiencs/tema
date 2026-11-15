@@ -81,11 +81,11 @@ impl Object for ZwpInputTimestampsManagerV1 {
                         TimestampsTarget::Keyboard(keyboard),
                     ),
                 );
-                state
-                    .seats
-                    .seat0
-                    .input_timestamps
-                    .add_keyboard(keyboard, stamps);
+                if let Some(seat) = crate::seats::seat_of_wl_keyboard(state, keyboard) {
+                    state.seats[seat]
+                        .input_timestamps
+                        .add_keyboard(keyboard, stamps);
+                }
             }
             GetPointerTimestamps { id, pointer } => {
                 let pointer =
@@ -97,11 +97,11 @@ impl Object for ZwpInputTimestampsManagerV1 {
                         TimestampsTarget::Pointer(pointer),
                     ),
                 );
-                state
-                    .seats
-                    .seat0
-                    .input_timestamps
-                    .add_pointer(pointer, stamps);
+                if let Some(seat) = crate::seats::seat_of_wl_pointer(state, pointer) {
+                    state.seats[seat]
+                        .input_timestamps
+                        .add_pointer(pointer, stamps);
+                }
             }
             GetTouchTimestamps { id, touch } => {
                 // tema's wl_touch is inert: the object is valid and never sends.

@@ -123,11 +123,12 @@ impl InputTimestampsRegistry {
 /// `wl_keyboard` event that carries `time`.
 pub(crate) fn send_keyboard_timestamps(
     state: &State,
+    seat: crate::seats::SeatId,
     keyboard: Resolved<WlKeyboardId>,
     time: InputTime,
     dispatcher: &mut ClientDispatcher,
 ) {
-    for &stamps in state.seats.seat0.input_timestamps.for_keyboard(keyboard) {
+    for &stamps in state.seats[seat].input_timestamps.for_keyboard(keyboard) {
         if let Some(stamps) = stamps.try_ref(state) {
             stamps.send_timestamp(time, dispatcher);
         }
@@ -138,11 +139,12 @@ pub(crate) fn send_keyboard_timestamps(
 /// `wl_pointer` event that carries `time`.
 pub(crate) fn send_pointer_timestamps(
     state: &State,
+    seat: crate::seats::SeatId,
     pointer: Resolved<WlPointerId>,
     time: InputTime,
     dispatcher: &mut ClientDispatcher,
 ) {
-    for &stamps in state.seats.seat0.input_timestamps.for_pointer(pointer) {
+    for &stamps in state.seats[seat].input_timestamps.for_pointer(pointer) {
         if let Some(stamps) = stamps.try_ref(state) {
             stamps.send_timestamp(time, dispatcher);
         }

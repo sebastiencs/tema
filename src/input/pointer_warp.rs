@@ -292,8 +292,10 @@ mod tests {
     fn warp_events(dispatcher: &Dispatcher) -> Vec<(f32, f32)> {
         let mut events = Vec::new();
         dispatcher.test_for_each_queued_action::<ClientAction>(|action| {
-            if let ClientAction::SeatEvent { event: SeatClientEvent::PointerWarp { x, y, .. } } =
-                action
+            if let ClientAction::SeatEvent {
+                seat: _,
+                event: SeatClientEvent::PointerWarp { x, y, .. },
+            } = action
             {
                 events.push((*x, *y));
             }
@@ -304,8 +306,10 @@ mod tests {
     fn enter_events(dispatcher: &Dispatcher) -> Vec<(f32, f32)> {
         let mut events = Vec::new();
         dispatcher.test_for_each_queued_action::<ClientAction>(|action| {
-            if let ClientAction::SeatEvent { event: SeatClientEvent::PointerEnter { x, y, .. } } =
-                action
+            if let ClientAction::SeatEvent {
+                seat: _,
+                event: SeatClientEvent::PointerEnter { x, y, .. },
+            } = action
             {
                 events.push((*x, *y));
             }
@@ -315,7 +319,7 @@ mod tests {
 
     fn count(dispatcher: &Dispatcher, pick: fn(&SeatClientEvent) -> bool) -> usize {
         dispatcher.test_count_queued_action::<ClientAction>(|action| match action {
-            ClientAction::SeatEvent { event } => pick(event),
+            ClientAction::SeatEvent { seat: _, event } => pick(event),
             _ => false,
         })
     }

@@ -8,7 +8,12 @@ use std::{
     rc::Rc,
 };
 
-use crate::seat::SeatState;
+use crate::{
+    clients::Resolved,
+    protocol_generated::{WlKeyboardId, WlPointerId, WlSeatId},
+    seat::SeatState,
+    state::State,
+};
 
 /// Name of the default seat. Devices no `[[seat]]` rule matches go here.
 pub const SEAT0_NAME: &str = "seat0";
@@ -25,6 +30,11 @@ impl SeatId {
 
     pub fn as_u32(self) -> u32 {
         self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_raw(raw: u32) -> SeatId {
+        SeatId(raw)
     }
 }
 
@@ -177,6 +187,27 @@ impl IndexMut<SeatId> for Seats {
         log::trace!("seat {id:?} is gone; using the inert tombstone seat");
         &mut self.tombstone
     }
+}
+
+/// Seat of a `wl_seat` resource, when that seat is still live.
+pub(crate) fn seat_of_wl_seat(state: &State, seat: Resolved<WlSeatId>) -> Option<SeatId> {
+    let id = seat.try_ref(state)?.seat();
+    state.seats.contains(id).then_some(id)
+}
+
+/// Seat of a `wl_pointer` resource, when that seat is still live.
+pub(crate) fn seat_of_wl_pointer(state: &State, pointer: Resolved<WlPointerId>) -> Option<SeatId> {
+    let id = pointer.try_ref(state)?.seat();
+    state.seats.contains(id).then_some(id)
+}
+
+/// Seat of a `wl_keyboard` resource, when that seat is still live.
+pub(crate) fn seat_of_wl_keyboard(
+    state: &State,
+    keyboard: Resolved<WlKeyboardId>,
+) -> Option<SeatId> {
+    let id = keyboard.try_ref(state)?.seat();
+    state.seats.contains(id).then_some(id)
 }
 
 #[cfg(test)]

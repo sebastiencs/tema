@@ -135,6 +135,7 @@ pub(crate) fn maybe_activate_pointer_lock(state: &mut State, dispatcher: &mut Di
     state.seats.seat0.active_pointer_lock = Some(lock_id);
     dispatch_client_event(
         dispatcher,
+        crate::seats::SeatId::SEAT0,
         pointer_focus.target.client_id(),
         SeatClientEvent::PointerLockLocked { lock: lock_id },
     );
@@ -250,6 +251,7 @@ fn end_lock(
     if release.send_unlocked {
         dispatch_client_event(
             dispatcher,
+            crate::seats::SeatId::SEAT0,
             fields.surface.client_id(),
             SeatClientEvent::PointerLockUnlocked { lock: fields.id },
         );
@@ -318,10 +320,16 @@ fn warp_pointer(
     let (x, y) = (local_x as f32, local_y as f32);
     dispatch_client_event(
         dispatcher,
+        crate::seats::SeatId::SEAT0,
         focus.target.client_id(),
         SeatClientEvent::PointerWarp { time: crate::seat::InputTime::now(), x, y },
     );
-    dispatch_client_event(dispatcher, focus.target.client_id(), SeatClientEvent::PointerFrame);
+    dispatch_client_event(
+        dispatcher,
+        crate::seats::SeatId::SEAT0,
+        focus.target.client_id(),
+        SeatClientEvent::PointerFrame,
+    );
 }
 
 fn fullscreen_warp_target(
@@ -443,10 +451,14 @@ mod tests {
 
     fn lock_events(dispatcher: &Dispatcher, locked: bool) -> usize {
         dispatcher.test_count_queued_action::<ClientAction>(|action| match action {
-            ClientAction::SeatEvent { event: SeatClientEvent::PointerLockLocked { .. } } => locked,
-            ClientAction::SeatEvent { event: SeatClientEvent::PointerLockUnlocked { .. } } => {
-                !locked
-            }
+            ClientAction::SeatEvent {
+                seat: _,
+                event: SeatClientEvent::PointerLockLocked { .. },
+            } => locked,
+            ClientAction::SeatEvent {
+                seat: _,
+                event: SeatClientEvent::PointerLockUnlocked { .. },
+            } => !locked,
             _ => false,
         })
     }
@@ -533,7 +545,7 @@ mod tests {
                 ClientId::from_raw(3),
                 |action| matches!(
                     action,
-                    ClientAction::SeatEvent { event: SeatClientEvent::PointerWarp { x, y, .. } }
+                    ClientAction::SeatEvent { seat: _, event: SeatClientEvent::PointerWarp { x, y, .. } }
                         if *x == 20.0 && *y == 20.0
                 ),
             ));
@@ -544,6 +556,7 @@ mod tests {
                     matches!(
                         action,
                         ClientAction::SeatEvent {
+                            seat: _,
                             event: SeatClientEvent::RelativePointerMotion { .. }
                         }
                     )
@@ -574,7 +587,10 @@ mod tests {
             .test_count_queued_action::<ClientAction>(|action| {
                 matches!(
                     action,
-                    ClientAction::SeatEvent { event: SeatClientEvent::PointerMotion { .. } }
+                    ClientAction::SeatEvent {
+                        seat: _,
+                        event: SeatClientEvent::PointerMotion { .. }
+                    }
                 )
             });
 
@@ -595,7 +611,7 @@ mod tests {
                 ClientId::from_raw(3),
                 |action| matches!(
                     action,
-                    ClientAction::SeatEvent {
+                    ClientAction::SeatEvent { seat: _,
                         event: SeatClientEvent::RelativePointerMotion { dx, dy, .. }
                     } if *dx == 30.0 && *dy == -4.0
                 ),
@@ -606,7 +622,10 @@ mod tests {
                 .test_count_queued_action::<ClientAction>(|action| {
                     matches!(
                         action,
-                        ClientAction::SeatEvent { event: SeatClientEvent::PointerMotion { .. } }
+                        ClientAction::SeatEvent {
+                            seat: _,
+                            event: SeatClientEvent::PointerMotion { .. }
+                        }
                     )
                 }),
             motion_before
@@ -620,6 +639,7 @@ mod tests {
                 |action| matches!(
                     action,
                     ClientAction::SeatEvent {
+                        seat: _,
                         event: SeatClientEvent::PointerButton { button: 0x111, state: 1, .. }
                     }
                 ),
@@ -645,7 +665,7 @@ mod tests {
                 ClientId::from_raw(3),
                 |action| matches!(
                     action,
-                    ClientAction::SeatEvent { event: SeatClientEvent::PointerScroll(_) }
+                    ClientAction::SeatEvent { seat: _, event: SeatClientEvent::PointerScroll(_) }
                 ),
             ));
 
@@ -676,7 +696,10 @@ mod tests {
             .test_count_queued_action::<ClientAction>(|action| {
                 matches!(
                     action,
-                    ClientAction::SeatEvent { event: SeatClientEvent::PointerMotion { .. } }
+                    ClientAction::SeatEvent {
+                        seat: _,
+                        event: SeatClientEvent::PointerMotion { .. }
+                    }
                 )
             });
 
@@ -700,6 +723,7 @@ mod tests {
                     matches!(
                         action,
                         ClientAction::SeatEvent {
+                            seat: _,
                             event: SeatClientEvent::RelativePointerMotion { .. }
                         }
                     )
@@ -712,7 +736,10 @@ mod tests {
                 .test_count_queued_action::<ClientAction>(|action| {
                     matches!(
                         action,
-                        ClientAction::SeatEvent { event: SeatClientEvent::PointerMotion { .. } }
+                        ClientAction::SeatEvent {
+                            seat: _,
+                            event: SeatClientEvent::PointerMotion { .. }
+                        }
                     )
                 }),
             absolute_before
@@ -742,6 +769,7 @@ mod tests {
                     matches!(
                         action,
                         ClientAction::SeatEvent {
+                            seat: _,
                             event: SeatClientEvent::RelativePointerMotion { .. }
                         }
                     )

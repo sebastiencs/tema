@@ -968,10 +968,16 @@ fn clear_pointer_focus_for_compositor_grab(state: &mut State, dispatcher: &mut D
     let serial = state.seats.seat0.next_serial();
     dispatch_client_event(
         dispatcher,
+        crate::seats::SeatId::SEAT0,
         old_focus.target.client_id(),
         SeatClientEvent::PointerLeave { serial, surface: old_focus.target.surface },
     );
-    dispatch_client_event(dispatcher, old_focus.target.client_id(), SeatClientEvent::PointerFrame);
+    dispatch_client_event(
+        dispatcher,
+        crate::seats::SeatId::SEAT0,
+        old_focus.target.client_id(),
+        SeatClientEvent::PointerFrame,
+    );
     state.seats.seat0.clear_pointer_enter();
 }
 

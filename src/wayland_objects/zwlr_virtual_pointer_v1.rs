@@ -736,9 +736,10 @@ mod tests {
             .test_take_actions_for::<ClientAction, ClientId>(ClientId::from_raw(1))
             .into_iter()
             .filter_map(|action| match action {
-                ClientAction::SeatEvent { event: SeatClientEvent::PointerScroll(frame) } => {
-                    Some(frame)
-                }
+                ClientAction::SeatEvent {
+                    seat: _,
+                    event: SeatClientEvent::PointerScroll(frame),
+                } => Some(frame),
                 _ => None,
             })
             .collect()

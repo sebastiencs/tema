@@ -130,7 +130,11 @@ mod tests {
             dy_unaccel: -0.5,
         };
         client
-            .process(&mut state, ClientAction::SeatEvent { event: motion() }, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::SeatEvent { seat: crate::seats::SeatId::SEAT0, event: motion() },
+                &mut dispatcher,
+            )
             .unwrap();
 
         let expected = |object_id: u32, buffer: &[u8]| {
@@ -176,7 +180,11 @@ mod tests {
 
         let mut dispatcher = crate::runner::Dispatcher::default();
         client
-            .process(&mut state, ClientAction::SeatEvent { event: motion() }, &mut dispatcher)
+            .process(
+                &mut state,
+                ClientAction::SeatEvent { seat: crate::seats::SeatId::SEAT0, event: motion() },
+                &mut dispatcher,
+            )
             .unwrap();
         assert_eq!(
             dispatcher.test_count_queued_action::<IoUringAction>(|action| matches!(

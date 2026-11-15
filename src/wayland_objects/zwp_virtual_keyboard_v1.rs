@@ -66,6 +66,7 @@ impl ZwpVirtualKeyboardV1 {
             let serial = state.seats.seat0.next_serial();
             seat::dispatch_client_event(
                 dispatcher,
+                crate::seats::SeatId::SEAT0,
                 focus.client_id(),
                 seat::SeatClientEvent::KeyboardKey { serial, time, key, state: 0 },
             );
@@ -169,6 +170,7 @@ impl Object for ZwpVirtualKeyboardV1 {
                 let serial = state.seats.seat0.next_serial();
                 seat::dispatch_client_event(
                     dispatcher,
+                    crate::seats::SeatId::SEAT0,
                     focus.client_id(),
                     seat::SeatClientEvent::KeyboardKey {
                         serial,
@@ -207,6 +209,7 @@ impl Object for ZwpVirtualKeyboardV1 {
                 let serial = state.seats.seat0.next_serial();
                 seat::dispatch_client_event(
                     dispatcher,
+                    crate::seats::SeatId::SEAT0,
                     focus.client_id(),
                     seat::SeatClientEvent::KeyboardModifiers {
                         serial,
@@ -391,7 +394,7 @@ xkb_symbols "(unnamed)" {
         let actions =
             dispatcher.test_take_actions_for::<ClientAction, ClientId>(client.client_id());
         for action in actions {
-            if matches!(action, ClientAction::SeatEvent { .. }) {
+            if matches!(action, ClientAction::SeatEvent { seat: _, .. }) {
                 client.process(state, action, dispatcher).unwrap();
             }
         }

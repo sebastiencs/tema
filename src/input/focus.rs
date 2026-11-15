@@ -60,6 +60,7 @@ fn set_keyboard_focus_with_snapshot(
     if let Some(old_focus) = state.seats.seat0.keyboard_focus {
         dispatch_client_event(
             dispatcher,
+            crate::seats::SeatId::SEAT0,
             old_focus.client_id(),
             SeatClientEvent::KeyboardLeave { serial, surface: old_focus.surface },
         );
@@ -79,6 +80,7 @@ fn set_keyboard_focus_with_snapshot(
         let keys = state.seats.seat0.keyboard.pressed_keys();
         dispatch_client_event(
             dispatcher,
+            crate::seats::SeatId::SEAT0,
             new_focus.client_id(),
             SeatClientEvent::KeyboardEnter { serial, surface: new_focus.surface, keys },
         );
@@ -775,11 +777,13 @@ pub(crate) fn refresh_pointer_focus_at(
         if let Some(old_focus) = old_focus {
             dispatch_client_event(
                 dispatcher,
+                crate::seats::SeatId::SEAT0,
                 old_focus.target.client_id(),
                 SeatClientEvent::PointerLeave { serial, surface: old_focus.target.surface },
             );
             dispatch_client_event(
                 dispatcher,
+                crate::seats::SeatId::SEAT0,
                 old_focus.target.client_id(),
                 SeatClientEvent::PointerFrame,
             );
@@ -798,18 +802,21 @@ pub(crate) fn refresh_pointer_focus_at(
                 .record_pointer_enter(new_focus.target.client_id(), serial);
             dispatch_client_event(
                 dispatcher,
+                crate::seats::SeatId::SEAT0,
                 new_focus.target.client_id(),
                 SeatClientEvent::PointerEnter { serial, surface: new_focus.target.surface, x, y },
             );
             if send_motion {
                 dispatch_client_event(
                     dispatcher,
+                    crate::seats::SeatId::SEAT0,
                     new_focus.target.client_id(),
                     SeatClientEvent::PointerMotion { time: input_time, x, y },
                 );
             }
             dispatch_client_event(
                 dispatcher,
+                crate::seats::SeatId::SEAT0,
                 new_focus.target.client_id(),
                 SeatClientEvent::PointerFrame,
             );
@@ -826,11 +833,13 @@ pub(crate) fn refresh_pointer_focus_at(
             );
             dispatch_client_event(
                 dispatcher,
+                crate::seats::SeatId::SEAT0,
                 new_focus.target.client_id(),
                 SeatClientEvent::PointerMotion { time: input_time, x, y },
             );
             dispatch_client_event(
                 dispatcher,
+                crate::seats::SeatId::SEAT0,
                 new_focus.target.client_id(),
                 SeatClientEvent::PointerFrame,
             );
@@ -851,11 +860,13 @@ pub(crate) fn refresh_pointer_focus_at(
         if old_local != new_local {
             dispatch_client_event(
                 dispatcher,
+                crate::seats::SeatId::SEAT0,
                 new_focus.target.client_id(),
                 SeatClientEvent::PointerWarp { time: input_time, x: new_local.0, y: new_local.1 },
             );
             dispatch_client_event(
                 dispatcher,
+                crate::seats::SeatId::SEAT0,
                 new_focus.target.client_id(),
                 SeatClientEvent::PointerFrame,
             );
@@ -896,7 +907,10 @@ pub(crate) fn refresh_drag_focus(
     let old_target = active_drag.target;
     if old_target != new_target {
         if let Some(old_target) = old_target {
-            dispatcher.dispatch_to(old_target.client_id(), ClientAction::DataDeviceDragLeave);
+            dispatcher.dispatch_to(
+                old_target.client_id(),
+                ClientAction::DataDeviceDragLeave { seat: crate::seats::SeatId::SEAT0 },
+            );
         }
         if let Some(source) = active_drag.source.resolved() {
             dispatcher.dispatch_to(
@@ -922,6 +936,7 @@ pub(crate) fn refresh_drag_focus(
             dispatcher.dispatch_to(
                 new_target.client_id(),
                 ClientAction::DataDeviceDragEnter {
+                    seat: crate::seats::SeatId::SEAT0,
                     serial,
                     surface: new_target.surface,
                     x,
@@ -932,7 +947,12 @@ pub(crate) fn refresh_drag_focus(
             if send_motion {
                 dispatcher.dispatch_to(
                     new_target.client_id(),
-                    ClientAction::DataDeviceDragMotion { time, x, y },
+                    ClientAction::DataDeviceDragMotion {
+                        seat: crate::seats::SeatId::SEAT0,
+                        time,
+                        x,
+                        y,
+                    },
                 );
             }
         }
@@ -945,8 +965,15 @@ pub(crate) fn refresh_drag_focus(
         if let (Some(hit), Some(target)) = (hit, new_target) {
             let (x, y) =
                 local_coords(state, hit.target.surface, hit.rect, state.seats.seat0.pointer_pos);
-            dispatcher
-                .dispatch_to(target.client_id(), ClientAction::DataDeviceDragMotion { time, x, y });
+            dispatcher.dispatch_to(
+                target.client_id(),
+                ClientAction::DataDeviceDragMotion {
+                    seat: crate::seats::SeatId::SEAT0,
+                    time,
+                    x,
+                    y,
+                },
+            );
         }
     }
 
@@ -1653,6 +1680,7 @@ fn dispatch_modifiers(
 ) {
     dispatch_client_event(
         dispatcher,
+        crate::seats::SeatId::SEAT0,
         client_id,
         SeatClientEvent::KeyboardModifiers {
             serial,

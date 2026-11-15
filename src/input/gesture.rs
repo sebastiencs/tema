@@ -201,6 +201,7 @@ pub(crate) fn handle_pointer_gesture_begin(
     let serial = state.seats.seat0.next_serial();
     dispatch_client_event(
         dispatcher,
+        crate::seats::SeatId::SEAT0,
         surface.client_id(),
         SeatClientEvent::PointerGestureBegin { kind, serial, time, surface, fingers },
     );
@@ -247,6 +248,7 @@ pub(crate) fn handle_pointer_gesture_swipe_update(
     };
     dispatch_client_event(
         dispatcher,
+        crate::seats::SeatId::SEAT0,
         client_id,
         SeatClientEvent::PointerGestureSwipeUpdate { time, dx: dx as f32, dy: dy as f32 },
     );
@@ -266,6 +268,7 @@ pub(crate) fn handle_pointer_gesture_pinch_update(
     };
     dispatch_client_event(
         dispatcher,
+        crate::seats::SeatId::SEAT0,
         client_id,
         SeatClientEvent::PointerGesturePinchUpdate {
             time,
@@ -311,6 +314,7 @@ pub(crate) fn handle_pointer_gesture_end(
     let serial = state.seats.seat0.next_serial();
     dispatch_client_event(
         dispatcher,
+        crate::seats::SeatId::SEAT0,
         client_id,
         SeatClientEvent::PointerGestureEnd { kind, serial, time, cancelled },
     );
@@ -329,6 +333,7 @@ pub(crate) fn cancel_pointer_gesture(state: &mut State, dispatcher: &mut Dispatc
     let serial = state.seats.seat0.next_serial();
     dispatch_client_event(
         dispatcher,
+        crate::seats::SeatId::SEAT0,
         surface.client_id(),
         SeatClientEvent::PointerGestureEnd { kind, serial, time, cancelled: true },
     );
@@ -583,7 +588,7 @@ mod tests {
             .test_take_actions_for::<ClientAction, ClientId>(ClientId::from_raw(client))
             .into_iter()
             .filter_map(|action| match action {
-                ClientAction::SeatEvent { event } => Some(event),
+                ClientAction::SeatEvent { seat: _, event } => Some(event),
                 _ => None,
             })
             .collect()

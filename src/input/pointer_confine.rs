@@ -88,6 +88,7 @@ pub(crate) fn maybe_activate_pointer_confine(state: &mut State, dispatcher: &mut
     state.seats.seat0.active_pointer_confine = Some(confine_id);
     dispatch_client_event(
         dispatcher,
+        crate::seats::SeatId::SEAT0,
         pointer_focus.target.client_id(),
         SeatClientEvent::PointerConfineConfined { confine: confine_id },
     );
@@ -261,6 +262,7 @@ fn end_confine(
     if send_unconfined {
         dispatch_client_event(
             dispatcher,
+            crate::seats::SeatId::SEAT0,
             fields.surface.client_id(),
             SeatClientEvent::PointerConfineUnconfined { confine: fields.id },
         );
@@ -323,6 +325,7 @@ pub(crate) fn warp_pointer(
     crate::seat::clamp_pointer_to_outputs(state);
     dispatch_client_event(
         dispatcher,
+        crate::seats::SeatId::SEAT0,
         focus.target.client_id(),
         SeatClientEvent::PointerWarp {
             time: crate::seat::InputTime::now(),
@@ -330,7 +333,12 @@ pub(crate) fn warp_pointer(
             y: local.1 as f32,
         },
     );
-    dispatch_client_event(dispatcher, focus.target.client_id(), SeatClientEvent::PointerFrame);
+    dispatch_client_event(
+        dispatcher,
+        crate::seats::SeatId::SEAT0,
+        focus.target.client_id(),
+        SeatClientEvent::PointerFrame,
+    );
 }
 
 fn surface_is_fullscreen(state: &State, surface: Resolved<WlSurfaceId>) -> bool {
@@ -439,12 +447,14 @@ mod tests {
 
     fn confine_events(dispatcher: &Dispatcher, confined: bool) -> usize {
         dispatcher.test_count_queued_action::<ClientAction>(|action| match action {
-            ClientAction::SeatEvent { event: SeatClientEvent::PointerConfineConfined { .. } } => {
-                confined
-            }
-            ClientAction::SeatEvent { event: SeatClientEvent::PointerConfineUnconfined { .. } } => {
-                !confined
-            }
+            ClientAction::SeatEvent {
+                seat: _,
+                event: SeatClientEvent::PointerConfineConfined { .. },
+            } => confined,
+            ClientAction::SeatEvent {
+                seat: _,
+                event: SeatClientEvent::PointerConfineUnconfined { .. },
+            } => !confined,
             _ => false,
         })
     }
@@ -453,7 +463,10 @@ mod tests {
         dispatcher.test_count_queued_action::<ClientAction>(|action| {
             matches!(
                 action,
-                ClientAction::SeatEvent { event: SeatClientEvent::RelativePointerMotion { .. } }
+                ClientAction::SeatEvent {
+                    seat: _,
+                    event: SeatClientEvent::RelativePointerMotion { .. }
+                }
             )
         })
     }
@@ -527,7 +540,7 @@ mod tests {
                 ClientId::from_raw(4),
                 |action| matches!(
                     action,
-                    ClientAction::SeatEvent {
+                    ClientAction::SeatEvent { seat: _,
                         event: SeatClientEvent::RelativePointerMotion { dx, dy, .. }
                     } if *dx == 30.0 && *dy == -30.0
                 ),
@@ -558,7 +571,10 @@ mod tests {
                 .test_count_queued_action::<ClientAction>(|action| {
                     matches!(
                         action,
-                        ClientAction::SeatEvent { event: SeatClientEvent::PointerMotion { .. } }
+                        ClientAction::SeatEvent {
+                            seat: _,
+                            event: SeatClientEvent::PointerMotion { .. }
+                        }
                     )
                 }),
             0
@@ -580,7 +596,10 @@ mod tests {
                 .test_count_queued_action::<ClientAction>(|action| {
                     matches!(
                         action,
-                        ClientAction::SeatEvent { event: SeatClientEvent::PointerWarp { .. } }
+                        ClientAction::SeatEvent {
+                            seat: _,
+                            event: SeatClientEvent::PointerWarp { .. }
+                        }
                     )
                 })
                 >= 1

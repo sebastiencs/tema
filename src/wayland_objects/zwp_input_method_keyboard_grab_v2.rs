@@ -270,7 +270,7 @@ mod tests {
             dispatcher.test_take_actions_for::<ClientAction, ClientId>(client.client_id());
         for action in actions {
             match &action {
-                ClientAction::SeatEvent { .. }
+                ClientAction::SeatEvent { seat: _, .. }
                 | ClientAction::KeyboardGrabEvent { .. }
                 | ClientAction::InputMethodEvent { .. } => {
                     client.process(state, action, dispatcher).unwrap();
