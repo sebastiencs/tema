@@ -434,7 +434,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_grab_and_a_grab_on_an_inert_input_method_are_errors() {
+    fn a_second_grab_is_an_error() {
         let mut fixture = new_fixture();
         grab(&mut fixture);
         call(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher, 40, 5, &[51]).unwrap();
@@ -443,7 +443,10 @@ mod tests {
             .into_iter()
             .find_map(|(opcode, args)| (opcode == 0 && args.len() >= 2).then_some(args[1]));
         assert_eq!(code, Some(wl_display::Error::InvalidMethod as u32));
+    }
 
+    #[test]
+    fn a_grab_on_an_inert_input_method_is_ignored() {
         let mut fixture = new_fixture();
         grab(&mut fixture);
         let mut other = Client::new_for_tests(ClientId::from_raw(3));
@@ -458,7 +461,23 @@ mod tests {
             .0;
         call(&mut other, &mut fixture.state, &mut fixture.dispatcher, 6, 0, &[4, 41]).unwrap();
         call(&mut other, &mut fixture.state, &mut fixture.dispatcher, 41, 5, &[60]).unwrap();
-        assert!(closed(&fixture.dispatcher, other.client_id()));
+        assert!(!closed(&fixture.dispatcher, other.client_id()));
+        assert!(other.object_id_for_wayland(60).is_some());
+        assert_eq!(
+            fixture
+                .state
+                .seat
+                .ime
+                .keyboard_grab()
+                .map(|grab| u32::from(grab.wayland_id())),
+            Some(50)
+        );
+
+        crate::seat::handle_keyboard_key(&mut fixture.state, &mut fixture.dispatcher, 20, 1, 8);
+        drain(&mut other, &mut fixture.state, &mut fixture.dispatcher);
+        assert!(events(&fixture.dispatcher, 60).is_empty());
+
+        call(&mut other, &mut fixture.state, &mut fixture.dispatcher, 60, 0, &[]).unwrap();
         assert!(fixture.state.seat.ime.keyboard_grab().is_some());
     }
 }

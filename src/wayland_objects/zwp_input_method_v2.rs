@@ -250,12 +250,11 @@ impl Object for ZwpInputMethodV2 {
             }
             GrabKeyboard { keyboard } => {
                 if !live {
-                    client.protocol_violation_disconnect(
-                        dispatcher,
-                        self.id.into(),
-                        wl_display::Error::InvalidMethod as u32,
-                        "zwp_input_method_v2.grab_keyboard requires the seat's input method",
-                    );
+                    // `unavailable`: requests other than destroy are ignored.
+                    // The grab object exists but is never registered, so it gets
+                    // no events and its release changes nothing.
+                    client.insert_object(state, ZwpInputMethodKeyboardGrabV2::new(keyboard));
+                    log::debug!("input-method ignored grab_keyboard on an inert input method");
                     return Ok(());
                 }
                 if state.seat.ime.keyboard_grab().is_some() {
