@@ -1743,6 +1743,9 @@ impl Client {
                     if !pointer.exists(state) {
                         continue;
                     }
+                    crate::input::timestamps::send_pointer_timestamps(
+                        state, pointer, time, dispatcher,
+                    );
                     pointer
                         .ref_mut(state)
                         .send_motion(time.msec(), x, y, dispatcher);
@@ -1754,11 +1757,16 @@ impl Client {
                     if !pointer.exists(state) {
                         continue;
                     }
-                    let pointer = pointer.ref_mut(state);
-                    if pointer.version() >= wl_pointer::WARP_SINCE {
-                        pointer.send_warp(x, y, dispatcher);
+                    if pointer.rref(state).version() >= wl_pointer::WARP_SINCE {
+                        // `warp` carries no time, so it gets no timestamp.
+                        pointer.rref(state).send_warp(x, y, dispatcher);
                     } else {
-                        pointer.send_motion(time.msec(), x, y, dispatcher);
+                        crate::input::timestamps::send_pointer_timestamps(
+                            state, pointer, time, dispatcher,
+                        );
+                        pointer
+                            .rref(state)
+                            .send_motion(time.msec(), x, y, dispatcher);
                     }
                 }
             }
@@ -1768,6 +1776,9 @@ impl Client {
                         continue;
                     }
                     state.seat.record_client_serial(self.id, serial);
+                    crate::input::timestamps::send_pointer_timestamps(
+                        state, pointer, time, dispatcher,
+                    );
                     pointer.ref_mut(state).send_button(
                         serial,
                         time.msec(),
@@ -1882,7 +1893,21 @@ impl Client {
                     if !pointer.exists(state) {
                         continue;
                     }
-                    pointer.ref_mut(state).send_scroll(&frame, dispatcher);
+                    let version = pointer.rref(state).version();
+                    for event in crate::seat::pointer_scroll_protocol_events(version, &frame) {
+                        if matches!(
+                            event,
+                            crate::seat::PointerScrollWireEvent::Axis { .. }
+                                | crate::seat::PointerScrollWireEvent::Stop { .. }
+                        ) {
+                            crate::input::timestamps::send_pointer_timestamps(
+                                state, pointer, frame.time, dispatcher,
+                            );
+                        }
+                        pointer
+                            .rref(state)
+                            .send_scroll_wire_event(event, dispatcher);
+                    }
                 }
             }
             SeatClientEvent::KeyboardEnter { serial, surface, keys } => {
@@ -1915,6 +1940,9 @@ impl Client {
                         continue;
                     }
                     state.seat.record_client_serial(self.id, serial);
+                    crate::input::timestamps::send_keyboard_timestamps(
+                        state, keyboard, time, dispatcher,
+                    );
                     keyboard.ref_mut(state).send_key(
                         serial,
                         time.msec(),

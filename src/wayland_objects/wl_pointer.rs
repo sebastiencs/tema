@@ -85,8 +85,16 @@ impl WlPointer {
 
     pub fn send_scroll(&self, frame: &PointerScrollFrame, dispatcher: &mut ClientDispatcher) {
         for event in pointer_scroll_protocol_events(self.version, frame) {
-            self.send_event(scroll_wire_event(event), dispatcher);
+            self.send_scroll_wire_event(event, dispatcher);
         }
+    }
+
+    pub(crate) fn send_scroll_wire_event(
+        &self,
+        event: PointerScrollWireEvent,
+        dispatcher: &mut ClientDispatcher,
+    ) {
+        self.send_event(scroll_wire_event(event), dispatcher);
     }
 }
 

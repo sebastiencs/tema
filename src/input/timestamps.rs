@@ -9,8 +9,10 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    clients::{ClientId, Resolved},
+    clients::{ClientDispatcher, ClientId, Resolved},
     protocol_generated::{WlKeyboardId, WlPointerId, ZwpInputTimestampsV1Id},
+    seat::InputTime,
+    state::State,
 };
 
 type Subscribers = Vec<Resolved<ZwpInputTimestampsV1Id>>;
@@ -114,6 +116,36 @@ impl InputTimestampsRegistry {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.keyboards.is_empty() && self.pointers.is_empty()
+    }
+}
+
+/// One `timestamp` on every subscription of `keyboard`, right before a
+/// `wl_keyboard` event that carries `time`.
+pub(crate) fn send_keyboard_timestamps(
+    state: &State,
+    keyboard: Resolved<WlKeyboardId>,
+    time: InputTime,
+    dispatcher: &mut ClientDispatcher,
+) {
+    for &stamps in state.seat.input_timestamps.for_keyboard(keyboard) {
+        if let Some(stamps) = stamps.try_ref(state) {
+            stamps.send_timestamp(time, dispatcher);
+        }
+    }
+}
+
+/// One `timestamp` on every subscription of `pointer`, right before a
+/// `wl_pointer` event that carries `time`.
+pub(crate) fn send_pointer_timestamps(
+    state: &State,
+    pointer: Resolved<WlPointerId>,
+    time: InputTime,
+    dispatcher: &mut ClientDispatcher,
+) {
+    for &stamps in state.seat.input_timestamps.for_pointer(pointer) {
+        if let Some(stamps) = stamps.try_ref(state) {
+            stamps.send_timestamp(time, dispatcher);
+        }
     }
 }
 
