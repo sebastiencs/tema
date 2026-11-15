@@ -65,10 +65,14 @@ pub enum DbusError {
     TakeSession(String),
 }
 
+const BUS_NAME: &str = "org.freedesktop.DBus";
+const LOGIN_NAME: &str = "org.freedesktop.login1";
+
 #[derive(Debug)]
 enum Pending {
     TakeDevice { devnum: libc::dev_t },
     SubscribeSessionSignals,
+    GetLoginOwner,
     GetSessionActive,
     SwitchVt { vt: u32 },
 }
@@ -96,6 +100,9 @@ pub struct Dbus {
     devices: BTreeMap<libc::dev_t, DeviceLease>,
     took_control: bool,
     released_control: bool,
+    /// Unique name of the connection that owns `org.freedesktop.login1`. Signals
+    /// from any other sender are dropped. `None` until the bus has answered.
+    login_owner: Option<String>,
 }
 
 fn session_ownership_lost(error_name: Option<&str>) -> bool {
@@ -484,6 +491,7 @@ pub fn init() -> Result<Dbus, DbusError> {
         devices: BTreeMap::new(),
         took_control,
         released_control: false,
+        login_owner: None,
     })
 }
 
@@ -550,6 +558,13 @@ impl Dbus {
                         self.accept_take_device(devnum, &msg, &mut fds, dispatcher);
                     }
                     Pending::SubscribeSessionSignals => {}
+                    Pending::GetLoginOwner => {
+                        if let [String(owner)] = msg.get_body() {
+                            self.login_owner = Some(owner.clone());
+                        } else {
+                            log::warn!("GetNameOwner reply is missing the owner");
+                        }
+                    }
                     Pending::GetSessionActive => {
                         if let [Variant(value)] = msg.get_body() {
                             if let Boolean(active) = value.as_ref() {
@@ -639,6 +654,20 @@ impl Dbus {
         fds: Vec<OwnedFd>,
         dispatcher: &mut Dispatcher,
     ) {
+        // The match rules only filter broadcasts. Any connection on the bus can
+        // send a signal straight to our unique name, but the bus fills in the
+        // sender, so only the owner of the logind name is believed.
+        let sender = msg.get_sender().map(|sender| sender.as_ref().to_string());
+        if sender.as_deref() == Some(BUS_NAME) {
+            self.handle_name_owner_changed(&msg);
+            return;
+        }
+        if sender.is_none() || sender != self.login_owner {
+            log::warn!("dropping a dbus signal from {sender:?}: not the logind connection");
+            // Closes whatever fds the message carried.
+            drop(fds);
+            return;
+        }
         let member = msg.get_member().map(|member| member.as_ref().to_string());
         match member.as_deref() {
             Some("PropertiesChanged") => self.handle_properties_changed(state, msg, dispatcher),
@@ -650,6 +679,30 @@ impl Dbus {
             }
             _ => {}
         }
+    }
+
+    /// `NameOwnerChanged` from the bus itself: logind restarted or went away.
+    fn handle_name_owner_changed(&mut self, msg: &Message) {
+        let is_owner_change = msg
+            .get_path()
+            .is_some_and(|path| path.as_ref() == "/org/freedesktop/DBus")
+            && msg
+                .get_interface()
+                .is_some_and(|interface| interface.as_ref() == BUS_NAME)
+            && msg
+                .get_member()
+                .is_some_and(|member| member.as_ref() == "NameOwnerChanged");
+        if !is_owner_change {
+            return;
+        }
+        let [Value::String(name), Value::String(_), Value::String(new_owner)] = msg.get_body()
+        else {
+            return;
+        };
+        if name != LOGIN_NAME {
+            return;
+        }
+        self.login_owner = (!new_owner.is_empty()).then(|| new_owner.clone());
     }
 
     fn is_login_session_signal(&self, msg: &Message) -> bool {
@@ -937,6 +990,33 @@ impl Dbus {
         self.pending.insert(serial, pending);
     }
 
+    /// Learn which connection owns the logind name, and follow its changes.
+    /// Sent before the session matches, so the owner is known before the first
+    /// session signal can arrive.
+    fn track_login_owner(&mut self, dispatcher: &mut Dispatcher) {
+        let mut changes = make_method_call(MethodCallParams {
+            destination: BUS_NAME.into(),
+            object_path: "/org/freedesktop/DBus".into(),
+            interface: BUS_NAME.into(),
+            member: "AddMatch".into(),
+        });
+        changes.set_serial(self.next_serial().as_u32());
+        changes.add_value(Value::String(format!(
+            "type='signal',sender='{BUS_NAME}',path='/org/freedesktop/DBus',interface='{BUS_NAME}',member='NameOwnerChanged',arg0='{LOGIN_NAME}'"
+        )));
+        self.send_message(changes, Pending::SubscribeSessionSignals, dispatcher);
+
+        let mut owner = make_method_call(MethodCallParams {
+            destination: BUS_NAME.into(),
+            object_path: "/org/freedesktop/DBus".into(),
+            interface: BUS_NAME.into(),
+            member: "GetNameOwner".into(),
+        });
+        owner.set_serial(self.next_serial().as_u32());
+        owner.add_value(Value::String(LOGIN_NAME.into()));
+        self.send_message(owner, Pending::GetLoginOwner, dispatcher);
+    }
+
     fn subscribe_session_signals(&mut self, dispatcher: &mut Dispatcher) {
         let mut msg = make_method_call(MethodCallParams {
             destination: "org.freedesktop.DBus".into(),
@@ -1079,6 +1159,7 @@ impl Model for Dbus {
             Start => {
                 let fd = self.socket.as_raw_fd();
                 dispatcher.start_model(DBUS_READER_ID, DbusReader::new(fd));
+                self.track_login_owner(dispatcher);
                 self.subscribe_session_signals(dispatcher);
                 self.request_session_active(dispatcher);
             }
@@ -1394,6 +1475,7 @@ mod session_release_tests {
                 devices: Default::default(),
                 took_control: true,
                 released_control: false,
+                login_owner: Some(LOGIN_OWNER.into()),
             },
             peer,
         )
@@ -1409,11 +1491,45 @@ mod session_release_tests {
         devnum
     }
 
+    /// Unique name of logind in these tests.
+    const LOGIN_OWNER: &str = ":1.5";
+
+    /// A signal as the bus delivers it, with the sender filled in.
+    fn signal_from(
+        sender: &str,
+        path: &str,
+        interface: &str,
+        member: &str,
+    ) -> dbus_message_parser::message::Message {
+        use dbus_message_parser::message::{
+            Message, MessageFlags, MessageHeader, MessageHeaderFields, MessageType,
+        };
+
+        let fields = MessageHeaderFields {
+            path: Some(path.try_into().unwrap()),
+            interface: Some(interface.try_into().unwrap()),
+            member: Some(member.try_into().unwrap()),
+            sender: Some(sender.try_into().unwrap()),
+            ..Default::default()
+        };
+        let header = MessageHeader::new(
+            true,
+            MessageType::Signal,
+            MessageFlags::NO_REPLY_EXPECTED,
+            1,
+            0,
+            fields,
+        )
+        .unwrap();
+        Message::new(header, Vec::new())
+    }
+
     fn session_signal(member: &str) -> dbus_message_parser::message::Message {
-        dbus_message_parser::message::Message::signal(
-            "/org/freedesktop/login1/session/self".try_into().unwrap(),
-            "org.freedesktop.login1.Session".try_into().unwrap(),
-            member.try_into().unwrap(),
+        signal_from(
+            LOGIN_OWNER,
+            "/org/freedesktop/login1/session/self",
+            "org.freedesktop.login1.Session",
+            member,
         )
     }
 
@@ -1587,10 +1703,11 @@ mod session_release_tests {
             &mut dispatcher,
         );
         session.handle_message(&mut state, pause_signal("sleep"), Vec::new(), &mut dispatcher);
-        let foreign = dbus_message_parser::message::Message::signal(
-            "/org/freedesktop/login1/session/other".try_into().unwrap(),
-            "org.freedesktop.login1.Session".try_into().unwrap(),
-            "PauseDevice".try_into().unwrap(),
+        let foreign = signal_from(
+            LOGIN_OWNER,
+            "/org/freedesktop/login1/session/other",
+            "org.freedesktop.login1.Session",
+            "PauseDevice",
         );
         session.handle_message(&mut state, foreign, Vec::new(), &mut dispatcher);
         assert_eq!(pause_routes(&dispatcher), 0);
@@ -1805,6 +1922,182 @@ mod session_release_tests {
         };
         assert_eq!(contains(b"member='PropertiesChanged'"), 1);
         assert_eq!(contains(b"interface='org.freedesktop.login1.Session'"), 1);
+        assert_eq!(contains(b"member='NameOwnerChanged',arg0='org.freedesktop.login1'"), 1);
+        assert_eq!(contains(b"GetNameOwner"), 1);
+        assert!(session
+            .pending
+            .values()
+            .any(|pending| matches!(pending, super::Pending::GetLoginOwner)));
+    }
+
+    /// `PropertiesChanged` of the session with `Active` set to `active`.
+    fn active_changed(sender: &str, active: bool) -> dbus_message_parser::message::Message {
+        use dbus_message_parser::value::{Array, Type, Value};
+
+        let mut message = signal_from(
+            sender,
+            "/org/freedesktop/login1/session/self",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        );
+        let entry = Value::DictEntry(Box::new((
+            Value::String("Active".into()),
+            Value::Variant(Box::new(Value::Boolean(active))),
+        )));
+        let entry_type = Type::DictEntry(Box::new((Type::String, Type::Variant)));
+        message.add_value(Value::String("org.freedesktop.login1.Session".into()));
+        message.add_value(Value::Array(Array::new(vec![entry], entry_type).unwrap()));
+        message.add_value(Value::Array(Array::new(Vec::new(), Type::String).unwrap()));
+        message
+    }
+
+    /// Whether every copy of the write end of `reader`'s pipe is closed.
+    fn pipe_is_closed(reader: std::os::fd::OwnedFd) -> bool {
+        use std::io::Read;
+
+        let mut byte = [0u8; 1];
+        matches!(std::fs::File::from(reader).read(&mut byte), Ok(0))
+    }
+
+    #[test]
+    fn session_signals_from_another_sender_are_dropped_with_their_fds() {
+        use crate::udev::UdevAction;
+
+        const INTRUDER: &str = ":1.99";
+        let intruder_signal = |member: &str| {
+            let mut message = signal_from(
+                INTRUDER,
+                "/org/freedesktop/login1/session/self",
+                "org.freedesktop.login1.Session",
+                member,
+            );
+            message.add_value(dbus_message_parser::value::Value::Uint32(8));
+            message.add_value(dbus_message_parser::value::Value::Uint32(3));
+            message
+        };
+        let mut session = dbus_for_tests();
+        let devnum = hold_device(&mut session);
+        let mut state = crate::test_support::state_for_tests();
+        let mut dispatcher = crate::runner::Dispatcher::default();
+
+        let mut pause = intruder_signal("PauseDevice");
+        pause.add_value(dbus_message_parser::value::Value::String("pause".into()));
+        session.handle_message(&mut state, pause, Vec::new(), &mut dispatcher);
+        // A signal that names no sender at all is not from logind either.
+        let mut unsigned = dbus_message_parser::message::Message::signal(
+            "/org/freedesktop/login1/session/self".try_into().unwrap(),
+            "org.freedesktop.login1.Session".try_into().unwrap(),
+            "PauseDevice".try_into().unwrap(),
+        );
+        unsigned.add_value(dbus_message_parser::value::Value::Uint32(8));
+        unsigned.add_value(dbus_message_parser::value::Value::Uint32(3));
+        unsigned.add_value(dbus_message_parser::value::Value::String("pause".into()));
+        session.handle_message(&mut state, unsigned, Vec::new(), &mut dispatcher);
+        assert_eq!(pause_routes(&dispatcher), 0);
+        assert_eq!(session.devices.get(&devnum).unwrap().phase, super::DevicePhase::Active);
+
+        session.handle_message(
+            &mut state,
+            active_changed(INTRUDER, false),
+            Vec::new(),
+            &mut dispatcher,
+        );
+        assert!(state.session_active);
+
+        // The intruder's fd is closed, not kept and not handed to the backend.
+        let (reader, writer) = nix::unistd::pipe().unwrap();
+        session.handle_message(
+            &mut state,
+            intruder_signal("ResumeDevice"),
+            vec![writer],
+            &mut dispatcher,
+        );
+        assert!(pipe_is_closed(reader));
+        assert!(!dispatcher.test_has_queued_action(|action: &UdevAction| {
+            matches!(action, UdevAction::ResumeDevice { .. })
+        }));
+        assert_eq!(session.devices.get(&devnum).unwrap().phase, super::DevicePhase::Active);
+
+        // The same signals from logind are obeyed.
+        deliver_pause(&mut session, "pause", &mut dispatcher);
+        assert_eq!(pause_routes(&dispatcher), 1);
+        session.handle_message(
+            &mut state,
+            active_changed(LOGIN_OWNER, false),
+            Vec::new(),
+            &mut dispatcher,
+        );
+        assert!(!state.session_active);
+    }
+
+    #[test]
+    fn the_logind_owner_comes_from_the_bus_only() {
+        use dbus_message_parser::value::Value;
+
+        let owner_changed = |sender: &str, new_owner: &str| {
+            let mut message = signal_from(
+                sender,
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameOwnerChanged",
+            );
+            message.add_value(Value::String("org.freedesktop.login1".into()));
+            message.add_value(Value::String(String::new()));
+            message.add_value(Value::String(new_owner.into()));
+            message
+        };
+        let mut session = dbus_for_tests();
+        session.login_owner = None;
+        hold_device(&mut session);
+        let mut state = crate::test_support::state_for_tests();
+        let mut dispatcher = crate::runner::Dispatcher::default();
+
+        // Until the bus names the owner, nobody is logind.
+        deliver_pause(&mut session, "pause", &mut dispatcher);
+        assert_eq!(pause_routes(&dispatcher), 0);
+
+        let mut call = dbus_message_parser::message::Message::method_call(
+            "org.freedesktop.DBus".try_into().unwrap(),
+            "/org/freedesktop/DBus".try_into().unwrap(),
+            "org.freedesktop.DBus".try_into().unwrap(),
+            "GetNameOwner".try_into().unwrap(),
+        );
+        call.set_serial(9);
+        session
+            .pending
+            .insert(super::DbusSerial(9), super::Pending::GetLoginOwner);
+        let mut reply = call.method_return().unwrap();
+        reply.add_value(Value::String(LOGIN_OWNER.into()));
+        session.handle_message(&mut state, reply, Vec::new(), &mut dispatcher);
+        assert_eq!(session.login_owner.as_deref(), Some(LOGIN_OWNER));
+
+        // Only the bus may announce a new owner.
+        session.handle_message(
+            &mut state,
+            owner_changed(":1.99", ":1.99"),
+            Vec::new(),
+            &mut dispatcher,
+        );
+        assert_eq!(session.login_owner.as_deref(), Some(LOGIN_OWNER));
+        session.handle_message(
+            &mut state,
+            owner_changed("org.freedesktop.DBus", ":1.8"),
+            Vec::new(),
+            &mut dispatcher,
+        );
+        assert_eq!(session.login_owner.as_deref(), Some(":1.8"));
+
+        // The previous owner is no longer believed.
+        deliver_pause(&mut session, "pause", &mut dispatcher);
+        assert_eq!(pause_routes(&dispatcher), 0);
+
+        session.handle_message(
+            &mut state,
+            owner_changed("org.freedesktop.DBus", ""),
+            Vec::new(),
+            &mut dispatcher,
+        );
+        assert_eq!(session.login_owner, None);
     }
 
     fn error_reply(serial: u32, name: &str) -> dbus_message_parser::message::Message {
