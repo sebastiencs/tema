@@ -250,6 +250,8 @@ wayland_id! {
   ZwlrOutputPowerV1Id,
   ZwlrVirtualPointerV1Id,
   ZwlrVirtualPointerManagerV1Id,
+  OrgKdeKwinServerDecorationManagerId,
+  OrgKdeKwinServerDecorationId,
   ZwpInputMethodV2Id,
   ZwpInputPopupSurfaceV2Id,
   ZwpInputMethodKeyboardGrabV2Id,
@@ -257,6 +259,18 @@ wayland_id! {
   ZwpVirtualKeyboardV1Id,
   ZwpVirtualKeyboardManagerV1Id,
   HyprlandCtmControlManagerV1Id,
+  HyprlandGlobalShortcutsManagerV1Id,
+  HyprlandGlobalShortcutV1Id,
+  HyprlandLockNotifierV1Id,
+  HyprlandLockNotificationV1Id,
+  HyprlandToplevelExportManagerV1Id,
+  HyprlandToplevelExportFrameV1Id,
+  HyprlandFocusGrabManagerV1Id,
+  HyprlandFocusGrabV1Id,
+  HyprlandSurfaceManagerV1Id,
+  HyprlandSurfaceV1Id,
+  HyprlandToplevelMappingManagerV1Id,
+  HyprlandToplevelWindowMappingHandleV1Id,
 }
 
 pub trait Constants {
@@ -25726,6 +25740,200 @@ pub mod zwlr_virtual_pointer_manager_v1 {
     }
 }
 
+/// Server side window decoration manager
+///
+/// This interface allows to coordinate whether the server should create
+/// a server-side window decoration around a wl_surface representing a
+/// shell surface (wl_shell_surface or similar). By announcing support
+/// for this interface the server indicates that it supports server
+/// side decorations.
+pub mod org_kde_kwin_server_decoration_manager {
+    use super::*;
+    impl Constants for crate::wayland_objects::org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager {
+    const INTERFACE_NAME: &'static str = "org_kde_kwin_server_decoration_manager";
+    const INTERFACE_VERSION: u32 = 1;
+  }
+    impl crate::object::IdToObject for OrgKdeKwinServerDecorationManagerId {
+        type Object = crate::wayland_objects::org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager;
+    }
+    impl crate::object::ObjectWithId for crate::wayland_objects::org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager {
+    type Id = OrgKdeKwinServerDecorationManagerId;
+  }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Create a server-side decoration object for a given surface
+        ///
+        /// When a client creates a server-side decoration object it indicates
+        /// that it supports the protocol. The client is supposed to tell the
+        /// server whether it wants server-side decorations or will provide
+        /// client-side decorations.
+        ///
+        /// If the client does not create a server-side decoration object for
+        /// a surface the server interprets this as lack of support for this
+        /// protocol and considers it as client-side decorated. Nevertheless a
+        /// client-side decorated surface should use this protocol to indicate
+        /// to the server that it does not want a server-side deco.
+        Create { id: OrgKdeKwinServerDecorationId, surface: WlSurfaceId },
+    }
+    impl Parser for crate::wayland_objects::org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager {
+    type Request = Request;
+    fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+      use Request::*;
+      let request = match req.request_id {
+        0 => Create {
+          id: req.id()?,
+          surface: req.id()?,
+        },
+        _ => return Err(ParserError::InvalidRequest),
+      };
+      Ok(request)
+    }
+  }
+    #[derive(Debug)]
+    pub enum Event {
+        /// The default mode used on the server
+        ///
+        /// This event is emitted directly after binding the interface. It contains
+        /// the default mode for the decoration. When a new server decoration object
+        /// is created this new object will be in the default mode until the first
+        /// request_mode is requested.
+        ///
+        /// The server may change the default mode at any time.
+        DefaultMode {
+            /// The default decoration mode applied to newly created server decorations.,
+            mode: u32,
+        },
+    }
+    impl EventWriter for crate::wayland_objects::org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager {
+    type Event = Event;
+    fn object_id(&self) -> WaylandId {
+      use crate::object::Object;
+      self.id()
+    }
+    fn to_raw_event(&self, event: Event) -> RawEvent {
+      use Event::*;
+      use crate::object::Object;
+      match event {
+        DefaultMode { mode } => {
+          let mut raw = RawEvent::new(self.id(), 0, 1);
+          raw.uint(mode);
+        raw
+        },
+      }
+    }
+  }
+    /// Possible values to use in request_mode and the event mode.
+    ///
+    ///
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+    pub enum Mode {
+        /// Undecorated: The surface is not decorated at all, neither server nor client-side. An example is a popup surface which should not be decorated.,
+        None = 0,
+        /// Client-side decoration: The decoration is part of the surface and the client.,
+        Client = 1,
+        /// Server-side decoration: The server embeds the surface into a decoration frame.,
+        Server = 2,
+    }
+}
+
+pub mod org_kde_kwin_server_decoration {
+    use super::*;
+    impl Constants
+        for crate::wayland_objects::org_kde_kwin_server_decoration::OrgKdeKwinServerDecoration
+    {
+        const INTERFACE_NAME: &'static str = "org_kde_kwin_server_decoration";
+        const INTERFACE_VERSION: u32 = 1;
+    }
+    impl crate::object::IdToObject for OrgKdeKwinServerDecorationId {
+        type Object =
+            crate::wayland_objects::org_kde_kwin_server_decoration::OrgKdeKwinServerDecoration;
+    }
+    impl crate::object::ObjectWithId
+        for crate::wayland_objects::org_kde_kwin_server_decoration::OrgKdeKwinServerDecoration
+    {
+        type Id = OrgKdeKwinServerDecorationId;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Release the server decoration object
+        ///
+        ///
+        Release,
+        /// The decoration mode the surface wants to use.
+        ///
+        ///
+        RequestMode {
+            /// The mode this surface wants to use.,
+            mode: u32,
+        },
+    }
+    impl Parser for crate::wayland_objects::org_kde_kwin_server_decoration::OrgKdeKwinServerDecoration {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => Release,
+                1 => RequestMode { mode: req.uint()? },
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+    #[derive(Debug)]
+    pub enum Event {
+        /// The new decoration mode applied by the server
+        ///
+        /// This event is emitted directly after the decoration is created and
+        /// represents the base decoration policy by the server. E.g. a server
+        /// which wants all surfaces to be client-side decorated will send Client,
+        /// a server which wants server-side decoration will send Server.
+        ///
+        /// The client can request a different mode through the decoration request.
+        /// The server will acknowledge this by another event with the same mode. So
+        /// even if a server prefers server-side decoration it's possible to force a
+        /// client-side decoration.
+        ///
+        /// The server may emit this event at any time. In this case the client can
+        /// again request a different mode. It's the responsibility of the server to
+        /// prevent a feedback loop.
+        Mode {
+            /// The decoration mode applied to the surface by the server.,
+            mode: u32,
+        },
+    }
+    impl EventWriter
+        for crate::wayland_objects::org_kde_kwin_server_decoration::OrgKdeKwinServerDecoration
+    {
+        type Event = Event;
+        fn object_id(&self) -> WaylandId {
+            use crate::object::Object;
+            self.id()
+        }
+        fn to_raw_event(&self, event: Event) -> RawEvent {
+            use {crate::object::Object, Event::*};
+            match event {
+                Mode { mode } => {
+                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    raw.uint(mode);
+                    raw
+                }
+            }
+        }
+    }
+    /// Possible values to use in request_mode and the event mode.
+    ///
+    ///
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+    pub enum Mode {
+        /// Undecorated: The surface is not decorated at all, neither server nor client-side. An example is a popup surface which should not be decorated.,
+        None = 0,
+        /// Client-side decoration: The decoration is part of the surface and the client.,
+        Client = 1,
+        /// Server-side decoration: The server embeds the surface into a decoration frame.,
+        Server = 2,
+    }
+}
+
 /// Input method
 ///
 /// An input method object allows for clients to compose text.
@@ -26643,4 +26851,1041 @@ pub mod hyprland_ctm_control_manager_v1 {
         /// The matrix values are invalid.,
         InvalidMatrix = 0,
     }
+}
+
+/// Manager to register global shortcuts
+///
+/// This object is a manager which offers requests to create global shortcuts.
+pub mod hyprland_global_shortcuts_manager_v1 {
+    use super::*;
+    impl Constants for crate::wayland_objects::hyprland_global_shortcuts_manager_v1::HyprlandGlobalShortcutsManagerV1 {
+    const INTERFACE_NAME: &'static str = "hyprland_global_shortcuts_manager_v1";
+    const INTERFACE_VERSION: u32 = 1;
+  }
+    impl crate::object::IdToObject for HyprlandGlobalShortcutsManagerV1Id {
+        type Object = crate::wayland_objects::hyprland_global_shortcuts_manager_v1::HyprlandGlobalShortcutsManagerV1;
+    }
+    impl crate::object::ObjectWithId for crate::wayland_objects::hyprland_global_shortcuts_manager_v1::HyprlandGlobalShortcutsManagerV1 {
+    type Id = HyprlandGlobalShortcutsManagerV1Id;
+  }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Register a shortcut
+        ///
+        /// Register a new global shortcut.
+        ///
+        /// A global shortcut is anonymous, meaning the app does not know what key(s) trigger it.
+        ///
+        /// The shortcut's keybinding shall be dealt with by the compositor.
+        ///
+        /// In the case of a duplicate app_id + id combination, the already_taken protocol error is raised.
+        RegisterShortcut {
+            shortcut: HyprlandGlobalShortcutV1Id,
+            /// A unique id for the shortcut,
+            id: String,
+            /// The app_id of the application requesting the shortcut,
+            app_id: String,
+            /// User-readable text describing what the shortcut does.,
+            description: String,
+            /// User-readable text describing how to trigger the shortcut for the client to render.,
+            trigger_description: String,
+        },
+        /// Destroy the manager
+        ///
+        /// All objects created by the manager will still remain valid, until their
+        /// appropriate destroy request has been called.
+        Destroy,
+    }
+    impl Parser for crate::wayland_objects::hyprland_global_shortcuts_manager_v1::HyprlandGlobalShortcutsManagerV1 {
+    type Request = Request;
+    fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+      use Request::*;
+      let request = match req.request_id {
+        0 => RegisterShortcut {
+          shortcut: req.id()?,
+          id: req.string()?,
+          app_id: req.string()?,
+          description: req.string()?,
+          trigger_description: req.string()?,
+        },
+        1 => Destroy,
+        _ => return Err(ParserError::InvalidRequest),
+      };
+      Ok(request)
+    }
+  }
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+    pub enum Error {
+        /// The app_id + id combination has already been registered.,
+        AlreadyTaken = 0,
+    }
+}
+
+/// A shortcut
+///
+/// This object represents a single shortcut.
+pub mod hyprland_global_shortcut_v1 {
+    use super::*;
+    impl Constants for crate::wayland_objects::hyprland_global_shortcut_v1::HyprlandGlobalShortcutV1 {
+        const INTERFACE_NAME: &'static str = "hyprland_global_shortcut_v1";
+        const INTERFACE_VERSION: u32 = 1;
+    }
+    impl crate::object::IdToObject for HyprlandGlobalShortcutV1Id {
+        type Object = crate::wayland_objects::hyprland_global_shortcut_v1::HyprlandGlobalShortcutV1;
+    }
+    impl crate::object::ObjectWithId
+        for crate::wayland_objects::hyprland_global_shortcut_v1::HyprlandGlobalShortcutV1
+    {
+        type Id = HyprlandGlobalShortcutV1Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Delete this object, used or not
+        ///
+        /// Destroys the shortcut. Can be sent at any time by the client.
+        Destroy,
+    }
+    impl Parser for crate::wayland_objects::hyprland_global_shortcut_v1::HyprlandGlobalShortcutV1 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => Destroy,
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+    #[derive(Debug)]
+    pub enum Event {
+        /// Keystroke pressed
+        ///
+        /// The keystroke was pressed.
+        ///
+        /// tv_ values hold the timestamp of the occurrence.
+        Pressed {
+            /// High 32 bits of the seconds part of the timestamp,
+            tv_sec_hi: u32,
+            /// Low 32 bits of the seconds part of the timestamp,
+            tv_sec_lo: u32,
+            /// Nanoseconds part of the timestamp,
+            tv_nsec: u32,
+        },
+        /// Keystroke released
+        ///
+        /// The keystroke was released.
+        ///
+        /// tv_ values hold the timestamp of the occurrence.
+        Released {
+            /// High 32 bits of the seconds part of the timestamp,
+            tv_sec_hi: u32,
+            /// Low 32 bits of the seconds part of the timestamp,
+            tv_sec_lo: u32,
+            /// Nanoseconds part of the timestamp,
+            tv_nsec: u32,
+        },
+    }
+    impl EventWriter for crate::wayland_objects::hyprland_global_shortcut_v1::HyprlandGlobalShortcutV1 {
+        type Event = Event;
+        fn object_id(&self) -> WaylandId {
+            use crate::object::Object;
+            self.id()
+        }
+        fn to_raw_event(&self, event: Event) -> RawEvent {
+            use {crate::object::Object, Event::*};
+            match event {
+                Pressed { tv_sec_hi, tv_sec_lo, tv_nsec } => {
+                    let mut raw = RawEvent::new(self.id(), 0, 3);
+                    raw.uint(tv_sec_hi);
+                    raw.uint(tv_sec_lo);
+                    raw.uint(tv_nsec);
+                    raw
+                }
+                Released { tv_sec_hi, tv_sec_lo, tv_nsec } => {
+                    let mut raw = RawEvent::new(self.id(), 1, 3);
+                    raw.uint(tv_sec_hi);
+                    raw.uint(tv_sec_lo);
+                    raw.uint(tv_nsec);
+                    raw
+                }
+            }
+        }
+    }
+}
+
+/// Lock notification manager
+///
+/// This interface allows clients to monitor whether the wayland session is
+/// locked or unlocked.
+pub mod hyprland_lock_notifier_v1 {
+    use super::*;
+    impl Constants for crate::wayland_objects::hyprland_lock_notifier_v1::HyprlandLockNotifierV1 {
+        const INTERFACE_NAME: &'static str = "hyprland_lock_notifier_v1";
+        const INTERFACE_VERSION: u32 = 1;
+    }
+    impl crate::object::IdToObject for HyprlandLockNotifierV1Id {
+        type Object = crate::wayland_objects::hyprland_lock_notifier_v1::HyprlandLockNotifierV1;
+    }
+    impl crate::object::ObjectWithId
+        for crate::wayland_objects::hyprland_lock_notifier_v1::HyprlandLockNotifierV1
+    {
+        type Id = HyprlandLockNotifierV1Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Destroy the manager
+        ///
+        /// Destroy the manager object. All objects created via this interface
+        /// remain valid.
+        Destroy,
+        /// Create a notification object
+        ///
+        /// Create a new lock notification object.
+        ///
+        /// If the session is already locked when calling this method,
+        /// the locked event shall be sent immediately.
+        GetLockNotification { id: HyprlandLockNotificationV1Id },
+    }
+    impl Parser for crate::wayland_objects::hyprland_lock_notifier_v1::HyprlandLockNotifierV1 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => Destroy,
+                1 => GetLockNotification { id: req.id()? },
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+}
+
+/// Lock notification
+///
+/// This interface is used by the compositor to send lock notification events
+/// to clients.
+///
+/// Typically the "locked" and "unlocked" events are emitted when a client
+/// locks/unlocks the session via ext-session-lock, but the compositor may
+/// choose to send notifications for any other locking mechanisms.
+///
+/// The compositor must notfiy after possible transition periods
+/// between locked and unlocked states of the session.
+/// In the context of ext-session-lock, that means the "locked" event is
+/// expected to be sent after the session-lock client has presented
+/// a lock screen frame on every output, which corresponds to the "locked"
+/// event of ext-session-lock.
+pub mod hyprland_lock_notification_v1 {
+    use super::*;
+    impl Constants
+        for crate::wayland_objects::hyprland_lock_notification_v1::HyprlandLockNotificationV1
+    {
+        const INTERFACE_NAME: &'static str = "hyprland_lock_notification_v1";
+        const INTERFACE_VERSION: u32 = 1;
+    }
+    impl crate::object::IdToObject for HyprlandLockNotificationV1Id {
+        type Object =
+            crate::wayland_objects::hyprland_lock_notification_v1::HyprlandLockNotificationV1;
+    }
+    impl crate::object::ObjectWithId
+        for crate::wayland_objects::hyprland_lock_notification_v1::HyprlandLockNotificationV1
+    {
+        type Id = HyprlandLockNotificationV1Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Destroy the notification object
+        ///
+        /// Destroy the notification object.
+        Destroy,
+    }
+    impl Parser for crate::wayland_objects::hyprland_lock_notification_v1::HyprlandLockNotificationV1 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => Destroy,
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+    #[derive(Debug)]
+    pub enum Event {
+        /// Session is locked
+        ///
+        /// This event is sent when the wayland session is locked.
+        ///
+        /// It's a compositor protocol error to send this event twice without an
+        /// unlock event in-between.
+        Locked,
+        /// Session is no longer locked
+        ///
+        /// This event is sent when the wayland session is unlocked.
+        ///
+        /// It's a compositor protocol error to send this event twice without an
+        /// locked event in-between. It's a compositor protocol error to send this
+        /// event prior to any locked event.
+        Unlocked,
+    }
+    impl EventWriter
+        for crate::wayland_objects::hyprland_lock_notification_v1::HyprlandLockNotificationV1
+    {
+        type Event = Event;
+        fn object_id(&self) -> WaylandId {
+            use crate::object::Object;
+            self.id()
+        }
+        fn to_raw_event(&self, event: Event) -> RawEvent {
+            use {crate::object::Object, Event::*};
+            match event {
+                Locked {} => {
+                    let mut raw = RawEvent::new(self.id(), 0, 0);
+                    raw
+                }
+                Unlocked {} => {
+                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    raw
+                }
+            }
+        }
+    }
+}
+
+/// Manager to inform clients and begin capturing
+///
+/// This object is a manager which offers requests to start capturing from a
+/// source.
+pub mod hyprland_toplevel_export_manager_v1 {
+    use super::*;
+    impl Constants for crate::wayland_objects::hyprland_toplevel_export_manager_v1::HyprlandToplevelExportManagerV1 {
+    const INTERFACE_NAME: &'static str = "hyprland_toplevel_export_manager_v1";
+    const INTERFACE_VERSION: u32 = 2;
+  }
+    impl crate::object::IdToObject for HyprlandToplevelExportManagerV1Id {
+        type Object = crate::wayland_objects::hyprland_toplevel_export_manager_v1::HyprlandToplevelExportManagerV1;
+    }
+    impl crate::object::ObjectWithId for crate::wayland_objects::hyprland_toplevel_export_manager_v1::HyprlandToplevelExportManagerV1 {
+    type Id = HyprlandToplevelExportManagerV1Id;
+  }
+    /// Minimum interface version for the `capture_toplevel_with_wlr_toplevel_handle` message (XML `since` / `version`).
+    pub const CAPTURE_TOPLEVEL_WITH_WLR_TOPLEVEL_HANDLE_SINCE: u32 = 2;
+    #[derive(Debug)]
+    pub enum Request {
+        /// Capture a toplevel
+        ///
+        /// Capture the next frame of a toplevel. (window)
+        ///
+        /// The captured frame will not contain any server-side decorations and will
+        /// ignore the compositor-set geometry, like e.g. rounded corners.
+        ///
+        /// It will contain all the subsurfaces and popups, however the latter will be clipped
+        /// to the geometry of the base surface.
+        ///
+        /// The handle parameter refers to the address of the window as seen in `hyprctl clients`.
+        /// For example, for d161e7b0 it would be 3512854448.
+        CaptureToplevel {
+            frame: HyprlandToplevelExportFrameV1Id,
+            /// Composite cursor onto the frame,
+            overlay_cursor: i32,
+            /// The handle of the toplevel (window) to be captured,
+            handle: u32,
+        },
+        /// Destroy the manager
+        ///
+        /// All objects created by the manager will still remain valid, until their
+        /// appropriate destroy request has been called.
+        Destroy,
+        /// Capture a toplevel
+        ///
+        /// Same as capture_toplevel, but with a zwlr_foreign_toplevel_handle_v1 handle.
+        CaptureToplevelWithWlrToplevelHandle {
+            frame: HyprlandToplevelExportFrameV1Id,
+            /// Composite cursor onto the frame,
+            overlay_cursor: i32,
+            /// The zwlr_foreign_toplevel_handle_v1 handle of the toplevel to be captured,
+            handle: ZwlrForeignToplevelHandleV1Id,
+        },
+    }
+    impl Parser for crate::wayland_objects::hyprland_toplevel_export_manager_v1::HyprlandToplevelExportManagerV1 {
+    type Request = Request;
+    fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+      use Request::*;
+      let request = match req.request_id {
+        0 => CaptureToplevel {
+          frame: req.id()?,
+          overlay_cursor: req.int()?,
+          handle: req.uint()?,
+        },
+        1 => Destroy,
+        2 => CaptureToplevelWithWlrToplevelHandle {
+          frame: req.id()?,
+          overlay_cursor: req.int()?,
+          handle: req.id()?,
+        },
+        _ => return Err(ParserError::InvalidRequest),
+      };
+      Ok(request)
+    }
+  }
+}
+
+/// A frame ready for copy
+///
+/// This object represents a single frame.
+///
+/// When created, a series of buffer events will be sent, each representing a
+/// supported buffer type. The "buffer_done" event is sent afterwards to
+/// indicate that all supported buffer types have been enumerated. The client
+/// will then be able to send a "copy" request. If the capture is successful,
+/// the compositor will send a "flags" followed by a "ready" event.
+///
+/// wl_shm buffers are always supported, ie. the "buffer" event is guaranteed to be sent.
+///
+/// If the capture failed, the "failed" event is sent. This can happen anytime
+/// before the "ready" event.
+///
+/// Once either a "ready" or a "failed" event is received, the client should
+/// destroy the frame.
+pub mod hyprland_toplevel_export_frame_v1 {
+    use super::*;
+    impl Constants
+        for crate::wayland_objects::hyprland_toplevel_export_frame_v1::HyprlandToplevelExportFrameV1
+    {
+        const INTERFACE_NAME: &'static str = "hyprland_toplevel_export_frame_v1";
+        const INTERFACE_VERSION: u32 = 2;
+    }
+    impl crate::object::IdToObject for HyprlandToplevelExportFrameV1Id {
+        type Object = crate::wayland_objects::hyprland_toplevel_export_frame_v1::HyprlandToplevelExportFrameV1;
+    }
+    impl crate::object::ObjectWithId
+        for crate::wayland_objects::hyprland_toplevel_export_frame_v1::HyprlandToplevelExportFrameV1
+    {
+        type Id = HyprlandToplevelExportFrameV1Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Copy the frame
+        ///
+        /// Copy the frame to the supplied buffer. The buffer must have the
+        /// correct size, see hyprland_toplevel_export_frame_v1.buffer and
+        /// hyprland_toplevel_export_frame_v1.linux_dmabuf. The buffer needs to have a
+        /// supported format.
+        ///
+        /// If the frame is successfully copied, a "flags" and a "ready" event is
+        /// sent. Otherwise, a "failed" event is sent.
+        ///
+        /// This event will wait for appropriate damage to be copied, unless the ignore_damage
+        /// arg is set to a non-zero value.
+        Copy { buffer: WlBufferId, ignore_damage: i32 },
+        /// Delete this object, used or not
+        ///
+        /// Destroys the frame. This request can be sent at any time by the client.
+        Destroy,
+    }
+    impl Parser
+        for crate::wayland_objects::hyprland_toplevel_export_frame_v1::HyprlandToplevelExportFrameV1
+    {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => Copy { buffer: req.id()?, ignore_damage: req.int()? },
+                1 => Destroy,
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+    #[derive(Debug)]
+    pub enum Event {
+        /// Wl_shm buffer information
+        ///
+        /// Provides information about wl_shm buffer parameters that need to be
+        /// used for this frame. This event is sent once after the frame is created
+        /// if wl_shm buffers are supported.
+        Buffer {
+            /// Buffer format,
+            format: u32,
+            /// Buffer width,
+            width: u32,
+            /// Buffer height,
+            height: u32,
+            /// Buffer stride,
+            stride: u32,
+        },
+        /// Carries the coordinates of the damaged region
+        ///
+        /// This event is sent right before the ready event when ignore_damage was
+        /// not set. It may be generated multiple times for each copy
+        /// request.
+        ///
+        /// The arguments describe a box around an area that has changed since the
+        /// last copy request that was derived from the current screencopy manager
+        /// instance.
+        ///
+        /// The union of all regions received between the call to copy
+        /// and a ready event is the total damage since the prior ready event.
+        Damage {
+            /// Damaged x coordinates,
+            x: u32,
+            /// Damaged y coordinates,
+            y: u32,
+            /// Current width,
+            width: u32,
+            /// Current height,
+            height: u32,
+        },
+        /// Frame flags
+        ///
+        /// Provides flags about the frame. This event is sent once before the
+        /// "ready" event.
+        Flags {
+            /// Frame flags,
+            flags: u32,
+        },
+        /// Indicates frame is available for reading
+        ///
+        /// Called as soon as the frame is copied, indicating it is available
+        /// for reading. This event includes the time at which presentation happened
+        /// at.
+        ///
+        /// The timestamp is expressed as tv_sec_hi, tv_sec_lo, tv_nsec triples,
+        /// each component being an unsigned 32-bit value. Whole seconds are in
+        /// tv_sec which is a 64-bit value combined from tv_sec_hi and tv_sec_lo,
+        /// and the additional fractional part in tv_nsec as nanoseconds. Hence,
+        /// for valid timestamps tv_nsec must be in [0, 999999999]. The seconds part
+        /// may have an arbitrary offset at start.
+        ///
+        /// After receiving this event, the client should destroy the object.
+        Ready {
+            /// High 32 bits of the seconds part of the timestamp,
+            tv_sec_hi: u32,
+            /// Low 32 bits of the seconds part of the timestamp,
+            tv_sec_lo: u32,
+            /// Nanoseconds part of the timestamp,
+            tv_nsec: u32,
+        },
+        /// Frame copy failed
+        ///
+        /// This event indicates that the attempted frame copy has failed.
+        ///
+        /// After receiving this event, the client should destroy the object.
+        Failed,
+        /// Linux-dmabuf buffer information
+        ///
+        /// Provides information about linux-dmabuf buffer parameters that need to
+        /// be used for this frame. This event is sent once after the frame is
+        /// created if linux-dmabuf buffers are supported.
+        LinuxDmabuf {
+            /// Fourcc pixel format,
+            format: u32,
+            /// Buffer width,
+            width: u32,
+            /// Buffer height,
+            height: u32,
+        },
+        /// All buffer types reported
+        ///
+        /// This event is sent once after all buffer events have been sent.
+        ///
+        /// The client should proceed to create a buffer of one of the supported
+        /// types, and send a "copy" request.
+        BufferDone,
+    }
+    impl EventWriter
+        for crate::wayland_objects::hyprland_toplevel_export_frame_v1::HyprlandToplevelExportFrameV1
+    {
+        type Event = Event;
+        fn object_id(&self) -> WaylandId {
+            use crate::object::Object;
+            self.id()
+        }
+        fn to_raw_event(&self, event: Event) -> RawEvent {
+            use {crate::object::Object, Event::*};
+            match event {
+                Buffer { format, width, height, stride } => {
+                    let mut raw = RawEvent::new(self.id(), 0, 4);
+                    raw.uint(format);
+                    raw.uint(width);
+                    raw.uint(height);
+                    raw.uint(stride);
+                    raw
+                }
+                Damage { x, y, width, height } => {
+                    let mut raw = RawEvent::new(self.id(), 1, 4);
+                    raw.uint(x);
+                    raw.uint(y);
+                    raw.uint(width);
+                    raw.uint(height);
+                    raw
+                }
+                Flags { flags } => {
+                    let mut raw = RawEvent::new(self.id(), 2, 1);
+                    raw.uint(flags);
+                    raw
+                }
+                Ready { tv_sec_hi, tv_sec_lo, tv_nsec } => {
+                    let mut raw = RawEvent::new(self.id(), 3, 3);
+                    raw.uint(tv_sec_hi);
+                    raw.uint(tv_sec_lo);
+                    raw.uint(tv_nsec);
+                    raw
+                }
+                Failed {} => {
+                    let mut raw = RawEvent::new(self.id(), 4, 0);
+                    raw
+                }
+                LinuxDmabuf { format, width, height } => {
+                    let mut raw = RawEvent::new(self.id(), 5, 3);
+                    raw.uint(format);
+                    raw.uint(width);
+                    raw.uint(height);
+                    raw
+                }
+                BufferDone {} => {
+                    let mut raw = RawEvent::new(self.id(), 6, 0);
+                    raw
+                }
+            }
+        }
+    }
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+    pub enum Error {
+        /// The object has already been used to copy a wl_buffer,
+        AlreadyUsed = 0,
+        /// Buffer attributes are invalid,
+        InvalidBuffer = 1,
+    }
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+    pub enum Flags {
+        /// Contents are y-inverted,
+        YInvert = 1,
+    }
+}
+
+/// Manager for focus grab objects
+///
+/// This interface allows a client to create surface grab objects.
+pub mod hyprland_focus_grab_manager_v1 {
+    use super::*;
+    impl Constants
+        for crate::wayland_objects::hyprland_focus_grab_manager_v1::HyprlandFocusGrabManagerV1
+    {
+        const INTERFACE_NAME: &'static str = "hyprland_focus_grab_manager_v1";
+        const INTERFACE_VERSION: u32 = 1;
+    }
+    impl crate::object::IdToObject for HyprlandFocusGrabManagerV1Id {
+        type Object =
+            crate::wayland_objects::hyprland_focus_grab_manager_v1::HyprlandFocusGrabManagerV1;
+    }
+    impl crate::object::ObjectWithId
+        for crate::wayland_objects::hyprland_focus_grab_manager_v1::HyprlandFocusGrabManagerV1
+    {
+        type Id = HyprlandFocusGrabManagerV1Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Create a focus grab object
+        ///
+        /// Create a surface grab object.
+        CreateGrab { grab: HyprlandFocusGrabV1Id },
+        /// Destroy the focus grab manager
+        ///
+        /// Destroy the focus grab manager.
+        /// This doesn't destroy existing focus grab objects.
+        Destroy,
+    }
+    impl Parser for crate::wayland_objects::hyprland_focus_grab_manager_v1::HyprlandFocusGrabManagerV1 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => CreateGrab { grab: req.id()? },
+                1 => Destroy,
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+}
+
+/// Input focus limiter
+///
+/// This interface restricts input focus to a specified whitelist of
+/// surfaces as long as the focus grab object exists and has at least
+/// one comitted surface.
+///
+/// Mouse and touch events inside a whitelisted surface will be passed
+/// to the surface normally, while events outside of a whitelisted surface
+/// will clear the grab object. Keyboard events will be passed to the client
+/// and a compositor-picked surface in the whitelist will receive a
+/// wl_keyboard::enter event if a whitelisted surface is not already entered.
+///
+/// Upon meeting implementation-defined criteria usually meaning a mouse or
+/// touch input outside of any whitelisted surfaces, the compositor will
+/// clear the whitelist, rendering the grab inert and sending the cleared
+/// event. The same will happen if another focus grab or similar action
+/// is started at the compositor's discretion.
+pub mod hyprland_focus_grab_v1 {
+    use super::*;
+    impl Constants for crate::wayland_objects::hyprland_focus_grab_v1::HyprlandFocusGrabV1 {
+        const INTERFACE_NAME: &'static str = "hyprland_focus_grab_v1";
+        const INTERFACE_VERSION: u32 = 1;
+    }
+    impl crate::object::IdToObject for HyprlandFocusGrabV1Id {
+        type Object = crate::wayland_objects::hyprland_focus_grab_v1::HyprlandFocusGrabV1;
+    }
+    impl crate::object::ObjectWithId
+        for crate::wayland_objects::hyprland_focus_grab_v1::HyprlandFocusGrabV1
+    {
+        type Id = HyprlandFocusGrabV1Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Add a surface to the focus whitelist
+        ///
+        /// Add a surface to the whitelist. Destroying the surface is treated the
+        /// same as an explicit call to remove_surface and duplicate additions are
+        /// ignored.
+        ///
+        /// Does not take effect until commit is called.
+        AddSurface { surface: WlSurfaceId },
+        /// Remove a surface from the focus whitelist
+        ///
+        /// Remove a surface from the whitelist. Destroying the surface is treated
+        /// the same as an explicit call to this function.
+        ///
+        /// If the grab was active and the removed surface was entered by the
+        /// keyboard, another surface will be entered on commit.
+        ///
+        /// Does not take effect until commit is called.
+        RemoveSurface { surface: WlSurfaceId },
+        /// Commit the focus whitelist
+        ///
+        /// Commit pending changes to the surface whitelist.
+        ///
+        /// If the list previously had no entries and now has at least one, the grab
+        /// will start. If it previously had entries and now has none, the grab will
+        /// become inert.
+        Commit,
+        /// Destroy the focus grab
+        ///
+        /// Destroy the grab object and remove the grab if active.
+        Destroy,
+    }
+    impl Parser for crate::wayland_objects::hyprland_focus_grab_v1::HyprlandFocusGrabV1 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => AddSurface { surface: req.id()? },
+                1 => RemoveSurface { surface: req.id()? },
+                2 => Commit,
+                3 => Destroy,
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+    #[derive(Debug)]
+    pub enum Event {
+        /// The focus grab was cleared
+        ///
+        /// Sent when an active grab is cancelled by the compositor,
+        /// regardless of cause.
+        Cleared,
+    }
+    impl EventWriter for crate::wayland_objects::hyprland_focus_grab_v1::HyprlandFocusGrabV1 {
+        type Event = Event;
+        fn object_id(&self) -> WaylandId {
+            use crate::object::Object;
+            self.id()
+        }
+        fn to_raw_event(&self, event: Event) -> RawEvent {
+            use {crate::object::Object, Event::*};
+            match event {
+                Cleared {} => {
+                    let mut raw = RawEvent::new(self.id(), 0, 0);
+                    raw
+                }
+            }
+        }
+    }
+}
+
+/// Manager for hyprland surface objects
+///
+/// This interface allows a client to create hyprland surface objects.
+pub mod hyprland_surface_manager_v1 {
+    use super::*;
+    impl Constants for crate::wayland_objects::hyprland_surface_manager_v1::HyprlandSurfaceManagerV1 {
+        const INTERFACE_NAME: &'static str = "hyprland_surface_manager_v1";
+        const INTERFACE_VERSION: u32 = 2;
+    }
+    impl crate::object::IdToObject for HyprlandSurfaceManagerV1Id {
+        type Object = crate::wayland_objects::hyprland_surface_manager_v1::HyprlandSurfaceManagerV1;
+    }
+    impl crate::object::ObjectWithId
+        for crate::wayland_objects::hyprland_surface_manager_v1::HyprlandSurfaceManagerV1
+    {
+        type Id = HyprlandSurfaceManagerV1Id;
+    }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Create a hyprland surface object
+        ///
+        /// Create a hyprland surface object for the given wayland surface.
+        ///
+        /// If the wl_surface already has an associated hyprland_surface_v1 object,
+        /// even from a different manager, creation is a protocol error.
+        GetHyprlandSurface { id: HyprlandSurfaceV1Id, surface: WlSurfaceId },
+        /// Destroy the hyprland surface manager
+        ///
+        /// Destroy the surface manager.
+        /// This does not destroy existing surface objects.
+        Destroy,
+    }
+    impl Parser for crate::wayland_objects::hyprland_surface_manager_v1::HyprlandSurfaceManagerV1 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => GetHyprlandSurface { id: req.id()?, surface: req.id()? },
+                1 => Destroy,
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+    pub enum Error {
+        /// Wl_surface already has a hyprland surface object,
+        AlreadyConstructed = 0,
+    }
+}
+
+/// Hyprland-specific wl_surface properties
+///
+/// This interface allows access to hyprland-specific properties of a wl_surface.
+///
+/// Once the wl_surface has been destroyed, the hyprland surface object must be
+/// destroyed as well. All other operations are a protocol error.
+pub mod hyprland_surface_v1 {
+    use super::*;
+    impl Constants for crate::wayland_objects::hyprland_surface_v1::HyprlandSurfaceV1 {
+        const INTERFACE_NAME: &'static str = "hyprland_surface_v1";
+        const INTERFACE_VERSION: u32 = 2;
+    }
+    impl crate::object::IdToObject for HyprlandSurfaceV1Id {
+        type Object = crate::wayland_objects::hyprland_surface_v1::HyprlandSurfaceV1;
+    }
+    impl crate::object::ObjectWithId
+        for crate::wayland_objects::hyprland_surface_v1::HyprlandSurfaceV1
+    {
+        type Id = HyprlandSurfaceV1Id;
+    }
+    /// Minimum interface version for the `set_visible_region` message (XML `since` / `version`).
+    pub const SET_VISIBLE_REGION_SINCE: u32 = 2;
+    #[derive(Debug)]
+    pub enum Request {
+        /// Set the overall opacity of the surface
+        ///
+        /// Sets a multiplier for the overall opacity of the surface.
+        /// This multiplier applies to visual effects such as blur behind the surface
+        /// in addition to the surface's content.
+        ///
+        /// The default value is 1.0.
+        /// Setting a value outside of the range 0.0 - 1.0 (inclusive) is a protocol error.
+        /// Does not take effect until wl_surface.commit is called.
+        SetOpacity { opacity: f32 },
+        /// Destroy the hyprland surface interface
+        ///
+        /// Destroy the hyprland surface object, resetting properties provided
+        /// by this interface to their default values on the next wl_surface.commit.
+        Destroy,
+        /// Set the visible region of the surface
+        ///
+        /// This request sets the region of the surface that contains visible content.
+        /// Visible content refers to content that has an alpha value greater than zero.
+        ///
+        /// The visible region is an optimization hint for the compositor that lets it
+        /// avoid drawing parts of the surface that are not visible. Setting a visible region
+        /// that does not contain all content in the surface may result in missing content
+        /// not being drawn.
+        ///
+        /// The visible region is specified in buffer-local coordinates.
+        ///
+        /// The compositor ignores the parts of the visible region that fall outside of the surface.
+        /// When all parts of the region fall outside of the buffer geometry, the compositor may
+        /// avoid rendering the surface entirely.
+        ///
+        /// The initial value for the visible region is empty. Setting the
+        /// visible region has copy semantics, and the wl_region object can be destroyed immediately.
+        /// A NULL wl_region causes the visible region to be set to empty.
+        ///
+        /// Does not take effect until wl_surface.commit is called.
+        SetVisibleRegion { region: WlRegionId },
+    }
+    impl Parser for crate::wayland_objects::hyprland_surface_v1::HyprlandSurfaceV1 {
+        type Request = Request;
+        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+            use Request::*;
+            let request = match req.request_id {
+                0 => SetOpacity { opacity: req.fixed()? },
+                1 => Destroy,
+                2 => SetVisibleRegion { region: req.id()? },
+                _ => return Err(ParserError::InvalidRequest),
+            };
+            Ok(request)
+        }
+    }
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+    pub enum Error {
+        /// Wl_surface was destroyed,
+        NoSurface = 0,
+        /// Given opacity was not in the range 0.0 - 1.0 (inclusive),
+        OutOfRange = 1,
+    }
+}
+
+/// Manager to request toplevel mappings
+///
+/// This object is a manager which offers requests to retrieve a window address
+/// for a toplevel.
+pub mod hyprland_toplevel_mapping_manager_v1 {
+    use super::*;
+    impl Constants for crate::wayland_objects::hyprland_toplevel_mapping_manager_v1::HyprlandToplevelMappingManagerV1 {
+    const INTERFACE_NAME: &'static str = "hyprland_toplevel_mapping_manager_v1";
+    const INTERFACE_VERSION: u32 = 1;
+  }
+    impl crate::object::IdToObject for HyprlandToplevelMappingManagerV1Id {
+        type Object = crate::wayland_objects::hyprland_toplevel_mapping_manager_v1::HyprlandToplevelMappingManagerV1;
+    }
+    impl crate::object::ObjectWithId for crate::wayland_objects::hyprland_toplevel_mapping_manager_v1::HyprlandToplevelMappingManagerV1 {
+    type Id = HyprlandToplevelMappingManagerV1Id;
+  }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Get window address for toplevel
+        ///
+        /// Get the window address for a toplevel.
+        GetWindowForToplevel {
+            handle: HyprlandToplevelWindowMappingHandleV1Id,
+            /// Toplevel to get the window address for,
+            toplevel: ExtForeignToplevelHandleV1Id,
+        },
+        /// Get window address for wlr toplevel
+        ///
+        /// Get the window address for a wlr toplevel.
+        GetWindowForToplevelWlr {
+            handle: HyprlandToplevelWindowMappingHandleV1Id,
+            /// Wlr toplevel to get the window address for,
+            toplevel: ZwlrForeignToplevelHandleV1Id,
+        },
+        /// Destroy the manager
+        ///
+        /// All objects created by the manager will still remain valid, until their appropriate destroy
+        /// request has been called.
+        Destroy,
+    }
+    impl Parser for crate::wayland_objects::hyprland_toplevel_mapping_manager_v1::HyprlandToplevelMappingManagerV1 {
+    type Request = Request;
+    fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+      use Request::*;
+      let request = match req.request_id {
+        0 => GetWindowForToplevel {
+          handle: req.id()?,
+          toplevel: req.id()?,
+        },
+        1 => GetWindowForToplevelWlr {
+          handle: req.id()?,
+          toplevel: req.id()?,
+        },
+        2 => Destroy,
+        _ => return Err(ParserError::InvalidRequest),
+      };
+      Ok(request)
+    }
+  }
+}
+
+/// Toplevel to window mapping
+///
+/// This object represents a mapping of a (wlr) toplevel to a window address.
+///
+/// Once created, the `window_address` event will be sent containing the address of the window
+/// associated with the toplevel.
+/// Should the mapping fail, the `failed` event will be sent.
+pub mod hyprland_toplevel_window_mapping_handle_v1 {
+    use super::*;
+    impl Constants for crate::wayland_objects::hyprland_toplevel_window_mapping_handle_v1::HyprlandToplevelWindowMappingHandleV1 {
+    const INTERFACE_NAME: &'static str = "hyprland_toplevel_window_mapping_handle_v1";
+    const INTERFACE_VERSION: u32 = 1;
+  }
+    impl crate::object::IdToObject for HyprlandToplevelWindowMappingHandleV1Id {
+        type Object = crate::wayland_objects::hyprland_toplevel_window_mapping_handle_v1::HyprlandToplevelWindowMappingHandleV1;
+    }
+    impl crate::object::ObjectWithId for crate::wayland_objects::hyprland_toplevel_window_mapping_handle_v1::HyprlandToplevelWindowMappingHandleV1 {
+    type Id = HyprlandToplevelWindowMappingHandleV1Id;
+  }
+    #[derive(Debug)]
+    pub enum Request {
+        /// Destroy handle
+        ///
+        /// Destroy the handle. This request can be sent at any time by the client.
+        Destroy,
+    }
+    impl Parser for crate::wayland_objects::hyprland_toplevel_window_mapping_handle_v1::HyprlandToplevelWindowMappingHandleV1 {
+    type Request = Request;
+    fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+      use Request::*;
+      let request = match req.request_id {
+        0 => Destroy,
+        _ => return Err(ParserError::InvalidRequest),
+      };
+      Ok(request)
+    }
+  }
+    #[derive(Debug)]
+    pub enum Event {
+        /// Address of the window
+        ///
+        /// The full 64bit window address. The `address` field contains the lower 32 bits whilst the
+        /// `address_hi` contains the upper 32 bits
+        WindowAddress {
+            /// Upper 32 bits of the window address,
+            address_hi: u32,
+            /// Lower 32 bits of the window address,
+            address: u32,
+        },
+        /// Mapping failed
+        ///
+        /// The mapping of the toplevel to a window address failed. Most likely the window does not
+        /// exist (anymore).
+        Failed,
+    }
+    impl EventWriter for crate::wayland_objects::hyprland_toplevel_window_mapping_handle_v1::HyprlandToplevelWindowMappingHandleV1 {
+    type Event = Event;
+    fn object_id(&self) -> WaylandId {
+      use crate::object::Object;
+      self.id()
+    }
+    fn to_raw_event(&self, event: Event) -> RawEvent {
+      use Event::*;
+      use crate::object::Object;
+      match event {
+        WindowAddress { address_hi,address } => {
+          let mut raw = RawEvent::new(self.id(), 0, 2);
+          raw.uint(address_hi);
+          raw.uint(address);
+        raw
+        },
+        Failed {  } => {
+          let mut raw = RawEvent::new(self.id(), 1, 0);
+        raw
+        },
+      }
+    }
+  }
 }

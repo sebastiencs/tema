@@ -221,6 +221,9 @@ impl Globals {
             WpContentTypeManagerV1Global::new,
             ZwpInputTimestampsManagerV1Global::new,
             ExtTransientSeatManagerV1Global::new,
+            // Round 4, track A: TOPLEVEL_MAPPING_PLAN.md, TOPLEVEL_EXPORT_PLAN.md
+            // Round 4, track B: LOCK_NOTIFY_PLAN.md, FOCUS_GRAB_PLAN.md, GLOBAL_SHORTCUTS_PLAN.md
+            // Round 4, track C: SERVER_DECORATION_PLAN.md, HYPRLAND_SURFACE_PLAN.md
         ] {
             self.insert(fun());
         }

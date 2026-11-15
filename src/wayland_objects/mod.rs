@@ -245,6 +245,23 @@ fake_obj! {
     { zwp_tablet_v2, ZwpTabletV2 },
     { zwp_tablet_tool_v2, ZwpTabletToolV2 },
     { zwp_tablet_seat_v2, ZwpTabletSeatV2 },
+    // Round 4, track A (TOPLEVEL_MAPPING_PLAN.md, TOPLEVEL_EXPORT_PLAN.md)
+    { hyprland_toplevel_mapping_manager_v1, HyprlandToplevelMappingManagerV1 },
+    { hyprland_toplevel_window_mapping_handle_v1, HyprlandToplevelWindowMappingHandleV1 },
+    { hyprland_toplevel_export_manager_v1, HyprlandToplevelExportManagerV1 },
+    { hyprland_toplevel_export_frame_v1, HyprlandToplevelExportFrameV1 },
+    // Round 4, track B (LOCK_NOTIFY_PLAN.md, FOCUS_GRAB_PLAN.md, GLOBAL_SHORTCUTS_PLAN.md)
+    { hyprland_lock_notifier_v1, HyprlandLockNotifierV1 },
+    { hyprland_lock_notification_v1, HyprlandLockNotificationV1 },
+    { hyprland_focus_grab_manager_v1, HyprlandFocusGrabManagerV1 },
+    { hyprland_focus_grab_v1, HyprlandFocusGrabV1 },
+    { hyprland_global_shortcuts_manager_v1, HyprlandGlobalShortcutsManagerV1 },
+    { hyprland_global_shortcut_v1, HyprlandGlobalShortcutV1 },
+    // Round 4, track C (SERVER_DECORATION_PLAN.md, HYPRLAND_SURFACE_PLAN.md)
+    { org_kde_kwin_server_decoration_manager, OrgKdeKwinServerDecorationManager },
+    { org_kde_kwin_server_decoration, OrgKdeKwinServerDecoration },
+    { hyprland_surface_manager_v1, HyprlandSurfaceManagerV1 },
+    { hyprland_surface_v1, HyprlandSurfaceV1 },
 }
 
 pub mod xdg_wm_dialog_v1 {

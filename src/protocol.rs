@@ -463,18 +463,19 @@ pub fn gen() -> std::io::Result<()> {
         "wlr-protocols/unstable/wlr-layer-shell-unstable-v1.xml",
         "wlr-protocols/unstable/wlr-output-power-management-unstable-v1.xml",
         "wlr-protocols/unstable/wlr-virtual-pointer-unstable-v1.xml",
+        "wlr-protocols/unstable/server-decoration.xml",
 
         "misc/input-method-unstable-v2.xml",
         "misc/virtual-keyboard-unstable-v1.xml",
 
         "hyprland-protocols/protocols/hyprland-ctm-control-v1.xml",
-        // "hyprland-protocols/protocols/hyprland-global-shortcuts-v1.xml",
-        // "hyprland-protocols/protocols/hyprland-lock-notify-v1.xml",
-        // "hyprland-protocols/protocols/hyprland-toplevel-export-v1.xml",
-        // "hyprland-protocols/protocols/hyprland-focus-grab-v1.xml",
+        "hyprland-protocols/protocols/hyprland-global-shortcuts-v1.xml",
+        "hyprland-protocols/protocols/hyprland-lock-notify-v1.xml",
+        "hyprland-protocols/protocols/hyprland-toplevel-export-v1.xml",
+        "hyprland-protocols/protocols/hyprland-focus-grab-v1.xml",
         // "hyprland-protocols/protocols/hyprland-input-capture-v1.xml",
-        // "hyprland-protocols/protocols/hyprland-surface-v1.xml",
-        // "hyprland-protocols/protocols/hyprland-toplevel-mapping-v1.xml",
+        "hyprland-protocols/protocols/hyprland-surface-v1.xml",
+        "hyprland-protocols/protocols/hyprland-toplevel-mapping-v1.xml",
     ];
 
     let out_path =
