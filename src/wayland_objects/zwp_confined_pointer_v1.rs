@@ -119,8 +119,15 @@ impl Object for ZwpConfinedPointerV1 {
                     return Ok(());
                 }
                 let region = self.snapshot_region(client, state, dispatcher, region)?;
-                if let Some(mut surface) = self.core.surface.try_ref_mut(state) {
-                    surface.set_pending_pointer_constraint_region(region);
+                let seat = self
+                    .core
+                    .pointer
+                    .try_ref(state)
+                    .map(|pointer| pointer.seat());
+                if let (Some(seat), Some(mut surface)) =
+                    (seat, self.core.surface.try_ref_mut(state))
+                {
+                    surface.set_pending_pointer_constraint_region(seat, region);
                 }
             }
         }

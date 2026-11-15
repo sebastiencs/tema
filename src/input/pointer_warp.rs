@@ -354,7 +354,10 @@ mod tests {
         );
         on.try_ref_mut(&mut s.state)
             .unwrap()
-            .set_pointer_constraint(SurfacePointerConstraint::Confine(confine));
+            .set_pointer_constraint(
+                crate::seats::SeatId::SEAT0,
+                SurfacePointerConstraint::Confine(confine),
+            );
         set_keyboard_focus(
             &mut s.state,
             &mut s.dispatcher,

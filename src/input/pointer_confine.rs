@@ -59,7 +59,8 @@ pub(crate) fn maybe_activate_pointer_confine(
         if surface.logical_size().is_none() {
             return None;
         }
-        let SurfacePointerConstraint::Confine(confine_id) = surface.pointer_constraint()? else {
+        let SurfacePointerConstraint::Confine(confine_id) = surface.pointer_constraint(seat)?
+        else {
             return None;
         };
         Some((surface.committed_input_region().clone(), confine_id))
@@ -459,7 +460,10 @@ mod tests {
         surface
             .try_ref_mut(&mut state)
             .unwrap()
-            .set_pointer_constraint(SurfacePointerConstraint::Confine(confine));
+            .set_pointer_constraint(
+                crate::seats::SeatId::SEAT0,
+                SurfacePointerConstraint::Confine(confine),
+            );
         state.register_root_surface(surface);
         state.seats.seat0.pointer_pos = pointer;
         state.seats.seat0.pointer_focus = Some(SurfaceFocusPick {

@@ -124,7 +124,10 @@ impl Object for ZwpPointerConstraintsV1 {
             );
             return Ok(());
         };
-        if surface.rref(state).pointer_constraint().is_some() {
+        // A pointer of a removed seat gets an inert constraint under the tombstone seat.
+        let seat = crate::seats::seat_of_wl_pointer(state, pointer)
+            .unwrap_or(crate::seats::SeatId::TOMBSTONE);
+        if surface.rref(state).pointer_constraint(seat).is_some() {
             self.reject_constraint(
                 client,
                 dispatcher,
@@ -150,8 +153,8 @@ impl Object for ZwpPointerConstraintsV1 {
                 SurfacePointerConstraint::Confine(resolved)
             }
         };
-        surface.ref_mut(state).set_pointer_constraint(slot);
-        if let Some(seat) = crate::seats::seat_of_wl_pointer(state, pointer) {
+        surface.ref_mut(state).set_pointer_constraint(seat, slot);
+        if state.seats.contains(seat) {
             crate::input::pointer_lock::maybe_activate_pointer_lock(state, dispatcher, seat);
             crate::input::pointer_confine::maybe_activate_pointer_confine(state, dispatcher, seat);
         }
@@ -161,12 +164,13 @@ impl Object for ZwpPointerConstraintsV1 {
 
 pub(crate) fn apply_pointer_constraint_commit(
     surface: &WlSurface,
+    seat: crate::seats::SeatId,
     expected: SurfacePointerConstraint,
     state: &mut State,
     region: Option<Option<RegionValue>>,
     hint: Option<(f32, f32)>,
 ) {
-    if surface.pointer_constraint() != Some(expected) {
+    if surface.pointer_constraint(seat) != Some(expected) {
         return;
     }
     let constraint = expected;
@@ -340,6 +344,60 @@ mod tests {
     }
 
     #[test]
+    fn two_seats_can_each_constrain_the_same_surface() {
+        let mut fixture = fixture();
+        let seat1 = fixture.state.seats.insert_test_seat("seat1");
+        fixture.client.insert_object(
+            &mut fixture.state,
+            WlPointer::new(WlPointerId::from(9), 9).on_seat(seat1),
+        );
+        lock(&mut fixture, 7, 0, zwp_pointer_constraints_v1::Lifetime::Persistent as u32);
+        let object = fixture.constraints.object_id();
+        dispatch(
+            &mut fixture.state,
+            &mut fixture.client,
+            &mut fixture.dispatcher,
+            object,
+            request(6, 1, &[8, 4, 9, 0, zwp_pointer_constraints_v1::Lifetime::Persistent as u32]),
+        );
+        let first = fixture
+            .client
+            .resolve(ZwpLockedPointerV1Id::from(7), &fixture.state)
+            .unwrap();
+        let second = fixture
+            .client
+            .resolve(ZwpLockedPointerV1Id::from(8), &fixture.state)
+            .expect("the second seat's lock is created");
+        let surface = fixture.surface.rref(&fixture.state);
+        assert_eq!(
+            surface.pointer_constraint(crate::seats::SeatId::SEAT0),
+            Some(SurfacePointerConstraint::Lock(first))
+        );
+        assert_eq!(surface.pointer_constraint(seat1), Some(SurfacePointerConstraint::Lock(second)));
+        assert!(!fixture
+            .dispatcher
+            .test_has_queued_action(|action: &ClientManagerAction| {
+                matches!(action, ClientManagerAction::Close { .. })
+            }));
+        // The same seat asking again is the protocol error.
+        dispatch(
+            &mut fixture.state,
+            &mut fixture.client,
+            &mut fixture.dispatcher,
+            object,
+            request(6, 1, &[10, 4, 9, 0, zwp_pointer_constraints_v1::Lifetime::Persistent as u32]),
+        );
+        assert!(!fixture
+            .client
+            .contains_object(ZwpLockedPointerV1Id::from(10), &fixture.state));
+        assert!(fixture
+            .dispatcher
+            .test_has_queued_action(|action: &ClientManagerAction| {
+                matches!(action, ClientManagerAction::Close { .. })
+            }));
+    }
+
+    #[test]
     fn a_second_constraint_on_the_same_surface_is_already_constrained() {
         let mut fixture = fixture();
         lock(&mut fixture, 7, 0, zwp_pointer_constraints_v1::Lifetime::Oneshot as u32);
@@ -365,7 +423,10 @@ mod tests {
         assert_eq!(lock.rref(&fixture.state).status(), ConstraintStatus::Inactive);
         assert_eq!(lock.rref(&fixture.state).lifetime(), ConstraintLifetime::Oneshot);
         assert_eq!(
-            fixture.surface.rref(&fixture.state).pointer_constraint(),
+            fixture
+                .surface
+                .rref(&fixture.state)
+                .pointer_constraint(crate::seats::SeatId::SEAT0),
             Some(SurfacePointerConstraint::Lock(lock))
         );
     }
@@ -380,7 +441,7 @@ mod tests {
         assert!(fixture
             .surface
             .rref(&fixture.state)
-            .pointer_constraint()
+            .pointer_constraint(crate::seats::SeatId::SEAT0)
             .is_none());
         assert!(fixture
             .dispatcher
@@ -497,7 +558,7 @@ mod tests {
         assert!(fixture
             .surface
             .rref(&fixture.state)
-            .pointer_constraint()
+            .pointer_constraint(crate::seats::SeatId::SEAT0)
             .is_none());
         assert!(!fixture
             .client

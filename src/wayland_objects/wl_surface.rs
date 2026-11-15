@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     rc::Rc,
     time::Instant,
 };
@@ -362,12 +362,15 @@ pub struct WlSurface {
     preferred_fractional_scale_sent: Option<u32>,
     preferred_buffer_scale_sent: Option<i32>,
     preferred_buffer_transform_sent: Option<u32>,
-    pointer_constraint: Option<SurfacePointerConstraint>,
+    /// At most one lock or confine per seat.
+    pointer_constraints: BTreeMap<crate::seats::SeatId, SurfacePointerConstraint>,
     idle_inhibitors: Vec<Resolved<ZwpIdleInhibitorV1Id>>,
-    shortcuts_inhibitor: Option<Resolved<ZwpKeyboardShortcutsInhibitorV1Id>>,
-    /// The user toggled shortcuts back on for this surface; a re-created inhibitor
-    /// starts disabled until the user grants it again.
-    shortcuts_inhibit_denied: bool,
+    /// At most one inhibitor per seat.
+    shortcuts_inhibitors:
+        BTreeMap<crate::seats::SeatId, Resolved<ZwpKeyboardShortcutsInhibitorV1Id>>,
+    /// Seats whose user toggled shortcuts back on for this surface; a re-created
+    /// inhibitor of that seat starts disabled until the user grants it again.
+    shortcuts_inhibit_denied: BTreeSet<crate::seats::SeatId>,
     lock_surface: Option<Resolved<ExtSessionLockSurfaceV1Id>>,
     xwayland_surface_object: Option<Resolved<XwaylandSurfaceV1Id>>,
     /// Serial applied by a successful commit. `None` until then.
@@ -449,11 +452,12 @@ struct Pending {
     input_region: Option<RegionValue>,
     opaque_region: Option<RegionValue>,
     /// `None` means `set_region` was not called. `Some(None)` is a null region.
-    pointer_constraint_region: Option<Option<RegionValue>>,
+    /// Per seat. A missing entry means `set_region` was not called; `Some(None)` is a null region.
+    pointer_constraint_region: BTreeMap<crate::seats::SeatId, Option<RegionValue>>,
     /// `None` means this commit does not change the blur region.
     /// `Some(None)` removes it. `Some(Some(_))` sets the copied region.
     blur_region: Option<Option<RegionValue>>,
-    pointer_constraint_hint: Option<(f32, f32)>,
+    pointer_constraint_hint: BTreeMap<crate::seats::SeatId, (f32, f32)>,
     xwayland_serial: Option<u64>,
     /// `wp_fifo_v1.set_barrier` of this commit.
     fifo_set_barrier: bool,
@@ -481,8 +485,8 @@ impl Default for Pending {
             damage_buffer: Vec::new(),
             input_region: None,
             opaque_region: None,
-            pointer_constraint_region: None,
-            pointer_constraint_hint: None,
+            pointer_constraint_region: BTreeMap::new(),
+            pointer_constraint_hint: BTreeMap::new(),
             blur_region: None,
             xwayland_serial: None,
             fifo_set_barrier: false,
@@ -824,10 +828,10 @@ impl WlSurface {
             preferred_fractional_scale_sent: None,
             preferred_buffer_scale_sent: None,
             preferred_buffer_transform_sent: None,
-            pointer_constraint: None,
+            pointer_constraints: BTreeMap::new(),
             idle_inhibitors: Vec::new(),
-            shortcuts_inhibitor: None,
-            shortcuts_inhibit_denied: false,
+            shortcuts_inhibitors: BTreeMap::new(),
+            shortcuts_inhibit_denied: BTreeSet::new(),
             lock_surface: None,
             xwayland_surface_object: None,
             xwayland_serial: None,
@@ -863,26 +867,37 @@ impl WlSurface {
         detach_destroyed_surface(std::mem::take(&mut self.idle_inhibitors), state);
     }
 
+    /// The inhibitor `seat` holds on this surface.
     pub(crate) fn shortcuts_inhibitor(
         &self,
+        seat: crate::seats::SeatId,
     ) -> Option<Resolved<ZwpKeyboardShortcutsInhibitorV1Id>> {
-        self.shortcuts_inhibitor
+        self.shortcuts_inhibitors.get(&seat).copied()
     }
 
-    pub(crate) fn shortcuts_inhibit_denied(&self) -> bool {
-        self.shortcuts_inhibit_denied
+    pub(crate) fn shortcuts_inhibit_denied(&self, seat: crate::seats::SeatId) -> bool {
+        self.shortcuts_inhibit_denied.contains(&seat)
     }
 
-    pub(crate) fn set_shortcuts_inhibit_denied(&mut self, denied: bool) {
-        self.shortcuts_inhibit_denied = denied;
+    pub(crate) fn set_shortcuts_inhibit_denied(
+        &mut self,
+        seat: crate::seats::SeatId,
+        denied: bool,
+    ) {
+        if denied {
+            self.shortcuts_inhibit_denied.insert(seat);
+        } else {
+            self.shortcuts_inhibit_denied.remove(&seat);
+        }
     }
 
     pub(crate) fn set_shortcuts_inhibitor(
         &mut self,
+        seat: crate::seats::SeatId,
         inhibitor: Resolved<ZwpKeyboardShortcutsInhibitorV1Id>,
     ) {
-        debug_assert!(self.shortcuts_inhibitor.is_none());
-        self.shortcuts_inhibitor = Some(inhibitor);
+        debug_assert!(!self.shortcuts_inhibitors.contains_key(&seat));
+        self.shortcuts_inhibitors.insert(seat, inhibitor);
     }
 
     /// Only clears when `inhibitor` is the attached one.
@@ -890,40 +905,66 @@ impl WlSurface {
         &mut self,
         inhibitor: Resolved<ZwpKeyboardShortcutsInhibitorV1Id>,
     ) {
-        if self.shortcuts_inhibitor == Some(inhibitor) {
-            self.shortcuts_inhibitor = None;
-        }
+        self.shortcuts_inhibitors
+            .retain(|_, attached| *attached != inhibitor);
     }
 
     fn release_shortcuts_inhibitor(&mut self, state: &mut State) {
-        crate::wayland_objects::zwp_keyboard_shortcuts_inhibitor_v1::detach_destroyed_surface(
-            self.shortcuts_inhibitor.take(),
-            state,
-        );
-    }
-
-    pub(crate) fn pointer_constraint(&self) -> Option<SurfacePointerConstraint> {
-        self.pointer_constraint
-    }
-
-    pub(crate) fn set_pointer_constraint(&mut self, constraint: SurfacePointerConstraint) {
-        self.pointer_constraint = Some(constraint);
-    }
-
-    pub(crate) fn clear_pointer_constraint(&mut self, expected: SurfacePointerConstraint) {
-        if self.pointer_constraint == Some(expected) {
-            self.pointer_constraint = None;
-            self.pending.pointer_constraint_region = None;
-            self.pending.pointer_constraint_hint = None;
+        for inhibitor in std::mem::take(&mut self.shortcuts_inhibitors).into_values() {
+            crate::wayland_objects::zwp_keyboard_shortcuts_inhibitor_v1::detach_destroyed_surface(
+                Some(inhibitor),
+                state,
+            );
         }
     }
 
-    pub(crate) fn set_pending_pointer_constraint_region(&mut self, region: Option<RegionValue>) {
-        self.pending.pointer_constraint_region = Some(region);
+    /// The lock or confine `seat` holds on this surface.
+    pub(crate) fn pointer_constraint(
+        &self,
+        seat: crate::seats::SeatId,
+    ) -> Option<SurfacePointerConstraint> {
+        self.pointer_constraints.get(&seat).copied()
     }
 
-    pub(crate) fn set_pending_pointer_constraint_hint(&mut self, hint: (f32, f32)) {
-        self.pending.pointer_constraint_hint = Some(hint);
+    pub(crate) fn has_pointer_constraints(&self) -> bool {
+        !self.pointer_constraints.is_empty()
+    }
+
+    pub(crate) fn set_pointer_constraint(
+        &mut self,
+        seat: crate::seats::SeatId,
+        constraint: SurfacePointerConstraint,
+    ) {
+        self.pointer_constraints.insert(seat, constraint);
+    }
+
+    pub(crate) fn clear_pointer_constraint(&mut self, expected: SurfacePointerConstraint) {
+        let Some(seat) = self
+            .pointer_constraints
+            .iter()
+            .find_map(|(seat, constraint)| (*constraint == expected).then_some(*seat))
+        else {
+            return;
+        };
+        self.pointer_constraints.remove(&seat);
+        self.pending.pointer_constraint_region.remove(&seat);
+        self.pending.pointer_constraint_hint.remove(&seat);
+    }
+
+    pub(crate) fn set_pending_pointer_constraint_region(
+        &mut self,
+        seat: crate::seats::SeatId,
+        region: Option<RegionValue>,
+    ) {
+        self.pending.pointer_constraint_region.insert(seat, region);
+    }
+
+    pub(crate) fn set_pending_pointer_constraint_hint(
+        &mut self,
+        seat: crate::seats::SeatId,
+        hint: (f32, f32),
+    ) {
+        self.pending.pointer_constraint_hint.insert(seat, hint);
     }
 
     pub fn set_syncobj_surface_object(
@@ -3034,7 +3075,7 @@ impl WlSurface {
 
         Self::discard_feedbacks(client, state, dispatcher, previous_feedbacks);
 
-        if self.pointer_constraint().is_some() {
+        if self.has_pointer_constraints() {
             dispatcher.dispatch_post_action(crate::input::pointer_lock::RecheckPointerLock);
         }
 
@@ -3095,16 +3136,17 @@ impl WlSurface {
             self.committed_content_type = update.content_type;
             dispatcher.dispatch_post_action(PostWlSurface::ContentTypeChanged { surface: this });
         }
-        if let Some(pointer_constraint) = &update.pointer_constraint {
+        for pointer_constraint in &update.pointer_constraints {
             apply_pointer_constraint_commit(
                 self,
+                pointer_constraint.seat,
                 pointer_constraint.constraint,
                 state,
                 pointer_constraint.region.clone(),
                 pointer_constraint.hint,
             );
         }
-        if self.pointer_constraint().is_some() {
+        if self.has_pointer_constraints() {
             dispatcher.dispatch_post_action(crate::input::pointer_lock::RecheckPointerLock);
         }
         let last_seq = update.last_seq;
@@ -3302,11 +3344,18 @@ impl WlSurface {
             std::mem::take(&mut self.pending_frame_callbacks),
             std::mem::take(&mut self.pending_presentation_feedbacks),
         );
-        let region = self.pending.pointer_constraint_region.take();
-        let hint = self.pending.pointer_constraint_hint.take();
-        update.pointer_constraint = self
-            .pointer_constraint()
-            .map(|constraint| PointerConstraintUpdate { constraint, region, hint });
+        let mut regions = std::mem::take(&mut self.pending.pointer_constraint_region);
+        let mut hints = std::mem::take(&mut self.pending.pointer_constraint_hint);
+        update.pointer_constraints = self
+            .pointer_constraints
+            .iter()
+            .map(|(seat, constraint)| PointerConstraintUpdate {
+                seat: *seat,
+                constraint: *constraint,
+                region: regions.remove(seat),
+                hint: hints.remove(seat),
+            })
+            .collect();
         update.xwayland_serial = self.pending.xwayland_serial.take();
         update.fifo_set_barrier = std::mem::take(&mut self.pending.fifo_set_barrier);
         update.fifo_wait_barrier = std::mem::take(&mut self.pending.fifo_wait_barrier);
@@ -4381,8 +4430,15 @@ impl WlSurface {
             state.seats[seat].clear_cursor_surface(object);
         }
         let geometry = self.pointer_lock_warp_geometry();
-        let constraint = self.pointer_constraint.take();
-        defunct_pointer_constraint(constraint, state, dispatcher, true, Some(geometry));
+        for constraint in std::mem::take(&mut self.pointer_constraints).into_values() {
+            defunct_pointer_constraint(
+                Some(constraint),
+                state,
+                dispatcher,
+                true,
+                Some(geometry.clone()),
+            );
+        }
         self.release_idle_inhibitors(state);
         self.release_shortcuts_inhibitor(state);
         crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::retire_surface(state, object);
@@ -4605,8 +4661,9 @@ impl Object for WlSurface {
                 begin_managed_toplevel_close_surface(state, window, resolved, self, dispatcher);
             }
         }
-        let constraint = self.pointer_constraint.take();
-        defunct_pointer_constraint(constraint, state, dispatcher, false, None);
+        for constraint in std::mem::take(&mut self.pointer_constraints).into_values() {
+            defunct_pointer_constraint(Some(constraint), state, dispatcher, false, None);
+        }
         self.release_idle_inhibitors(state);
         self.release_shortcuts_inhibitor(state);
         if let Some(waiter) = self.acquire_waiter.take() {
@@ -5256,27 +5313,36 @@ mod tests {
         );
 
         // Captured for lock A, applied after the surface switched to lock B.
+        surface.grab(&mut state).set_pointer_constraint(
+            crate::seats::SeatId::SEAT0,
+            SurfacePointerConstraint::Lock(lock_a),
+        );
         surface
             .grab(&mut state)
-            .set_pointer_constraint(SurfacePointerConstraint::Lock(lock_a));
-        surface
-            .grab(&mut state)
-            .set_pending_pointer_constraint_region(Some(region_value(1, 1, 5, 5)));
+            .set_pending_pointer_constraint_region(
+                crate::seats::SeatId::SEAT0,
+                Some(region_value(1, 1, 5, 5)),
+            );
         let update = capture_update(&mut client, &mut state, &mut dispatcher, surface);
-        surface
-            .grab(&mut state)
-            .set_pointer_constraint(SurfacePointerConstraint::Lock(lock_b));
+        surface.grab(&mut state).set_pointer_constraint(
+            crate::seats::SeatId::SEAT0,
+            SurfacePointerConstraint::Lock(lock_b),
+        );
         apply_captured(&mut client, &mut state, &mut dispatcher, surface, update);
         assert!(lock_a.try_ref(&state).unwrap().region().is_none());
         assert!(lock_b.try_ref(&state).unwrap().region().is_none());
 
         // The same constraint at apply time takes the region.
+        surface.grab(&mut state).set_pointer_constraint(
+            crate::seats::SeatId::SEAT0,
+            SurfacePointerConstraint::Lock(lock_b),
+        );
         surface
             .grab(&mut state)
-            .set_pointer_constraint(SurfacePointerConstraint::Lock(lock_b));
-        surface
-            .grab(&mut state)
-            .set_pending_pointer_constraint_region(Some(region_value(2, 2, 3, 3)));
+            .set_pending_pointer_constraint_region(
+                crate::seats::SeatId::SEAT0,
+                Some(region_value(2, 2, 3, 3)),
+            );
         let update = capture_update(&mut client, &mut state, &mut dispatcher, surface);
         apply_captured(&mut client, &mut state, &mut dispatcher, surface, update);
         assert!(lock_b.try_ref(&state).unwrap().region().is_some());
@@ -5312,12 +5378,16 @@ mod tests {
         parent.grab(&mut state).add_pending_child(child);
         child.grab(&mut state).assign_subsurface(subsurface, parent);
         child.grab(&mut state).set_subsurface_sync_mode(true);
+        child.grab(&mut state).set_pointer_constraint(
+            crate::seats::SeatId::SEAT0,
+            SurfacePointerConstraint::Lock(lock),
+        );
         child
             .grab(&mut state)
-            .set_pointer_constraint(SurfacePointerConstraint::Lock(lock));
-        child
-            .grab(&mut state)
-            .set_pending_pointer_constraint_region(Some(region_value(1, 1, 5, 5)));
+            .set_pending_pointer_constraint_region(
+                crate::seats::SeatId::SEAT0,
+                Some(region_value(1, 1, 5, 5)),
+            );
 
         // A synchronized child's commit is cached, so the lock is untouched.
         commit_surface(&mut client, &mut state, &mut dispatcher, child);
@@ -11376,12 +11446,16 @@ mod tests {
 
         // Held for lock A: the region is taken at capture and applied at release.
         surface.grab(&mut state).test_hold_next_commit();
+        surface.grab(&mut state).set_pointer_constraint(
+            crate::seats::SeatId::SEAT0,
+            SurfacePointerConstraint::Lock(lock_a),
+        );
         surface
             .grab(&mut state)
-            .set_pointer_constraint(SurfacePointerConstraint::Lock(lock_a));
-        surface
-            .grab(&mut state)
-            .set_pending_pointer_constraint_region(Some(region_value(1, 1, 5, 5)));
+            .set_pending_pointer_constraint_region(
+                crate::seats::SeatId::SEAT0,
+                Some(region_value(1, 1, 5, 5)),
+            );
         commit_surface(&mut client, &mut state, &mut dispatcher, surface);
         assert!(lock_a.try_ref(&state).unwrap().region().is_none());
         release_held_head(&mut client, &mut state, &mut dispatcher, surface);
@@ -11391,11 +11465,15 @@ mod tests {
         surface.grab(&mut state).test_hold_next_commit();
         surface
             .grab(&mut state)
-            .set_pending_pointer_constraint_region(Some(region_value(2, 2, 3, 3)));
+            .set_pending_pointer_constraint_region(
+                crate::seats::SeatId::SEAT0,
+                Some(region_value(2, 2, 3, 3)),
+            );
         commit_surface(&mut client, &mut state, &mut dispatcher, surface);
-        surface
-            .grab(&mut state)
-            .set_pointer_constraint(SurfacePointerConstraint::Lock(lock_b));
+        surface.grab(&mut state).set_pointer_constraint(
+            crate::seats::SeatId::SEAT0,
+            SurfacePointerConstraint::Lock(lock_b),
+        );
         release_held_head(&mut client, &mut state, &mut dispatcher, surface);
         assert!(lock_b.try_ref(&state).unwrap().region().is_none());
     }

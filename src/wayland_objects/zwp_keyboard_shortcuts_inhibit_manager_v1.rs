@@ -80,7 +80,7 @@ impl Object for ZwpKeyboardShortcutsInhibitManagerV1 {
                     .try_ref(state)
                     .map(|seat| seat.seat())
                     .unwrap_or(SeatId::TOMBSTONE);
-                if surface.rref(state).shortcuts_inhibitor().is_some() {
+                if surface.rref(state).shortcuts_inhibitor(seat).is_some() {
                     client.protocol_violation_disconnect(
                         dispatcher,
                         self.id.into(),
@@ -89,7 +89,7 @@ impl Object for ZwpKeyboardShortcutsInhibitManagerV1 {
                     );
                     return Ok(());
                 }
-                let granted = !surface.rref(state).shortcuts_inhibit_denied();
+                let granted = !surface.rref(state).shortcuts_inhibit_denied(seat);
                 let (inhibitor, _) = client.insert_object(
                     state,
                     ZwpKeyboardShortcutsInhibitorV1::new(
@@ -102,7 +102,7 @@ impl Object for ZwpKeyboardShortcutsInhibitManagerV1 {
                 surface
                     .try_ref_mut(state)
                     .expect("shortcuts inhibitor surface")
-                    .set_shortcuts_inhibitor(inhibitor);
+                    .set_shortcuts_inhibitor(seat, inhibitor);
                 if granted {
                     inhibitor.rref(state).send_state(true, dispatcher);
                 }
@@ -262,7 +262,13 @@ mod tests {
             .client
             .resolve(ZwpKeyboardShortcutsInhibitorV1Id::from(7), &fixture.state)
             .unwrap();
-        assert_eq!(fixture.surface.rref(&fixture.state).shortcuts_inhibitor(), Some(inhibitor));
+        assert_eq!(
+            fixture
+                .surface
+                .rref(&fixture.state)
+                .shortcuts_inhibitor(crate::seats::SeatId::SEAT0),
+            Some(inhibitor)
+        );
         assert!(inhibitor.rref(&fixture.state).user_enabled());
         assert_eq!(sent(&fixture.dispatcher), vec![(7, 0, 0, 0)]);
         assert!(!closed(&fixture));
@@ -281,8 +287,41 @@ mod tests {
             .client
             .resolve(ZwpKeyboardShortcutsInhibitorV1Id::from(7), &fixture.state)
             .unwrap();
-        assert_eq!(fixture.surface.rref(&fixture.state).shortcuts_inhibitor(), Some(attached));
+        assert_eq!(
+            fixture
+                .surface
+                .rref(&fixture.state)
+                .shortcuts_inhibitor(crate::seats::SeatId::SEAT0),
+            Some(attached)
+        );
         assert!(sent(&fixture.dispatcher).contains(&(1, 0, 6, 0)));
+    }
+
+    #[test]
+    fn two_seats_can_each_inhibit_the_same_surface() {
+        let mut fixture = new_fixture();
+        let seat1 = fixture.state.seats.insert_test_seat("seat1");
+        fixture
+            .client
+            .insert_object(&mut fixture.state, WlSeat::new_on(WlSeatId::from(4), seat1));
+        inhibit(&mut fixture, 7).unwrap();
+        let manager = fixture.manager.object_id();
+        dispatch(&mut fixture, manager, 6, 1, &[8, 5, 4]).unwrap();
+        assert!(!closed(&fixture));
+        let first = fixture
+            .client
+            .resolve(ZwpKeyboardShortcutsInhibitorV1Id::from(7), &fixture.state)
+            .unwrap();
+        let second = fixture
+            .client
+            .resolve(ZwpKeyboardShortcutsInhibitorV1Id::from(8), &fixture.state)
+            .unwrap();
+        let surface = fixture.surface.rref(&fixture.state);
+        assert_eq!(surface.shortcuts_inhibitor(crate::seats::SeatId::SEAT0), Some(first));
+        assert_eq!(surface.shortcuts_inhibitor(seat1), Some(second));
+        // The same seat again is already_inhibited.
+        dispatch(&mut fixture, manager, 6, 1, &[9, 5, 4]).unwrap();
+        assert!(closed(&fixture));
     }
 
     #[test]
@@ -300,7 +339,13 @@ mod tests {
             .client
             .resolve(ZwpKeyboardShortcutsInhibitorV1Id::from(8), &fixture.state)
             .unwrap();
-        assert_eq!(fixture.surface.rref(&fixture.state).shortcuts_inhibitor(), Some(second));
+        assert_eq!(
+            fixture
+                .surface
+                .rref(&fixture.state)
+                .shortcuts_inhibitor(crate::seats::SeatId::SEAT0),
+            Some(second)
+        );
         assert!(sent(&fixture.dispatcher).contains(&(8, 0, 0, 0)));
         assert!(!closed(&fixture));
     }
@@ -318,7 +363,7 @@ mod tests {
         assert!(fixture
             .surface
             .rref(&fixture.state)
-            .shortcuts_inhibitor()
+            .shortcuts_inhibitor(crate::seats::SeatId::SEAT0)
             .is_none());
         assert!(!sent(&fixture.dispatcher)
             .iter()
@@ -338,7 +383,7 @@ mod tests {
         assert!(fixture
             .surface
             .rref(&fixture.state)
-            .shortcuts_inhibitor()
+            .shortcuts_inhibitor(crate::seats::SeatId::SEAT0)
             .is_none());
         assert!(!sent(&fixture.dispatcher)
             .iter()
@@ -360,7 +405,7 @@ mod tests {
         assert!(fixture
             .surface
             .rref(&fixture.state)
-            .shortcuts_inhibitor()
+            .shortcuts_inhibitor(crate::seats::SeatId::SEAT0)
             .is_some());
         assert!(!closed(&fixture));
     }
@@ -418,7 +463,7 @@ mod tests {
         assert!(fixture
             .surface
             .rref(&fixture.state)
-            .shortcuts_inhibitor()
+            .shortcuts_inhibitor(crate::seats::SeatId::SEAT0)
             .is_none());
     }
 
@@ -428,13 +473,19 @@ mod tests {
         fixture
             .surface
             .ref_mut(&mut fixture.state)
-            .set_shortcuts_inhibit_denied(true);
+            .set_shortcuts_inhibit_denied(crate::seats::SeatId::SEAT0, true);
         inhibit(&mut fixture, 7).unwrap();
         let inhibitor = fixture
             .client
             .resolve(ZwpKeyboardShortcutsInhibitorV1Id::from(7), &fixture.state)
             .unwrap();
-        assert_eq!(fixture.surface.rref(&fixture.state).shortcuts_inhibitor(), Some(inhibitor));
+        assert_eq!(
+            fixture
+                .surface
+                .rref(&fixture.state)
+                .shortcuts_inhibitor(crate::seats::SeatId::SEAT0),
+            Some(inhibitor)
+        );
         assert!(!inhibitor.rref(&fixture.state).user_enabled());
         assert!(sent(&fixture.dispatcher).is_empty());
     }

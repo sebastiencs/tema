@@ -1,4 +1,4 @@
-//! `zwp_keyboard_shortcuts_inhibitor_v1`. One per surface. The inhibitor belongs to the seat of its `wl_seat` argument.
+//! `zwp_keyboard_shortcuts_inhibitor_v1`. One per surface and seat. The inhibitor belongs to the seat of its `wl_seat` argument.
 
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
@@ -98,7 +98,7 @@ pub(crate) fn focused_inhibitor(
 ) -> Option<Resolved<ZwpKeyboardShortcutsInhibitorV1Id>> {
     let focus = state.seats.get(seat)?.keyboard_focus?;
     state.window_for_root(focus.surface)?;
-    let inhibitor = focus.surface.try_ref(state)?.shortcuts_inhibitor()?;
+    let inhibitor = focus.surface.try_ref(state)?.shortcuts_inhibitor(seat)?;
     inhibitor
         .try_ref(state)
         .is_some_and(|object| object.seat() == seat)
@@ -130,7 +130,7 @@ pub(crate) fn toggle_focused(
     // `focused_inhibitor` returned Some, so the focus surface exists.
     if let Some(focus) = state.seats[seat].keyboard_focus {
         if let Some(surface) = focus.surface.try_ref_mut(state) {
-            surface.set_shortcuts_inhibit_denied(!active);
+            surface.set_shortcuts_inhibit_denied(seat, !active);
         }
     }
     log::info!("keyboard shortcuts inhibitor {:?} active={}", resolved, active);

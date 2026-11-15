@@ -8266,7 +8266,9 @@ mod xdg_seat_tests {
                 enabled,
             ),
         );
-        surface.ref_mut(state).set_shortcuts_inhibitor(inhibitor);
+        surface
+            .ref_mut(state)
+            .set_shortcuts_inhibitor(crate::seats::SeatId::SEAT0, inhibitor);
         (surface, inhibitor)
     }
 
@@ -8427,7 +8429,9 @@ mod xdg_seat_tests {
         toggle_chord(&mut state, &mut dispatcher, 10);
 
         assert!(!inhibitor.rref(&state).user_enabled());
-        assert!(surface.rref(&state).shortcuts_inhibit_denied());
+        assert!(surface
+            .rref(&state)
+            .shortcuts_inhibit_denied(crate::seats::SeatId::SEAT0));
         assert_eq!(queued_inhibitor_states(&dispatcher), vec![false]);
         assert!(!client_saw_key(&dispatcher, 1));
 
@@ -8447,7 +8451,9 @@ mod xdg_seat_tests {
         toggle_chord(&mut state, &mut dispatcher, 20);
 
         assert!(inhibitor.rref(&state).user_enabled());
-        assert!(!surface.rref(&state).shortcuts_inhibit_denied());
+        assert!(!surface
+            .rref(&state)
+            .shortcuts_inhibit_denied(crate::seats::SeatId::SEAT0));
         assert_eq!(queued_inhibitor_states(&dispatcher), vec![false, true]);
 
         handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 125, 1, 30);
@@ -8467,7 +8473,9 @@ mod xdg_seat_tests {
 
         assert!(queued_inhibitor_states(&dispatcher).is_empty());
         assert!(!client_saw_key(&dispatcher, 1));
-        assert!(!surface.rref(&state).shortcuts_inhibit_denied());
+        assert!(!surface
+            .rref(&state)
+            .shortcuts_inhibit_denied(crate::seats::SeatId::SEAT0));
     }
 
     #[test]
@@ -8482,7 +8490,9 @@ mod xdg_seat_tests {
         surface
             .ref_mut(&mut state)
             .clear_shortcuts_inhibitor(inhibitor11);
-        let granted = !surface.rref(&state).shortcuts_inhibit_denied();
+        let granted = !surface
+            .rref(&state)
+            .shortcuts_inhibit_denied(crate::seats::SeatId::SEAT0);
         assert!(!granted);
         let (inhibitor12, _) = client.insert_object(
             &mut state,
@@ -8494,7 +8504,7 @@ mod xdg_seat_tests {
         );
         surface
             .ref_mut(&mut state)
-            .set_shortcuts_inhibitor(inhibitor12);
+            .set_shortcuts_inhibitor(crate::seats::SeatId::SEAT0, inhibitor12);
 
         handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 125, 1, 20);
         handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 28, 1, 21);

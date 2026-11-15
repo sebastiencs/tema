@@ -103,7 +103,7 @@ pub(crate) fn maybe_activate_pointer_lock(
         if surface.logical_size().is_none() {
             return None;
         }
-        let SurfacePointerConstraint::Lock(lock_id) = surface.pointer_constraint()? else {
+        let SurfacePointerConstraint::Lock(lock_id) = surface.pointer_constraint(seat)? else {
             return None;
         };
         Some((surface.committed_input_region().clone(), lock_id))
@@ -466,7 +466,10 @@ mod tests {
         surface
             .try_ref_mut(&mut state)
             .unwrap()
-            .set_pointer_constraint(SurfacePointerConstraint::Lock(lock));
+            .set_pointer_constraint(
+                crate::seats::SeatId::SEAT0,
+                SurfacePointerConstraint::Lock(lock),
+            );
         state.register_root_surface(surface);
         state.seats.seat0.pointer_pos = pointer;
         state.seats.seat0.pointer_focus = Some(SurfaceFocusPick {
@@ -500,7 +503,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lock_from_a_seat1_pointer_does_not_activate_on_seat0() {
+    fn each_seat_activates_only_its_own_lock_on_a_shared_surface() {
         let mut setup = prepare(ConstraintLifetime::Persistent, None, (4.0, 6.0));
         let seat1 = setup.state.seats.insert_test_seat("seat1");
         let (seat1_pointer, _) = setup.client.insert_object(
@@ -521,7 +524,7 @@ mod tests {
             .surface
             .try_ref_mut(&mut setup.state)
             .unwrap()
-            .set_pointer_constraint(SurfacePointerConstraint::Lock(lock));
+            .set_pointer_constraint(seat1, SurfacePointerConstraint::Lock(lock));
         focus_keyboard(&mut setup);
 
         maybe_activate_pointer_lock(
@@ -529,7 +532,8 @@ mod tests {
             &mut setup.dispatcher,
             crate::seats::SeatId::SEAT0,
         );
-        assert!(setup.state.seats.seat0.active_pointer_lock.is_none());
+        assert_eq!(setup.state.seats.seat0.active_pointer_lock, Some(setup.lock));
+        assert!(setup.state.seats[seat1].active_pointer_lock.is_none());
 
         setup.state.seats[seat1].pointer_pos = (4.0, 6.0);
         setup.state.seats[seat1].pointer_focus = Some(SurfaceFocusPick {
@@ -544,7 +548,7 @@ mod tests {
         );
         maybe_activate_pointer_lock(&mut setup.state, &mut setup.dispatcher, seat1);
         assert_eq!(setup.state.seats[seat1].active_pointer_lock, Some(lock));
-        assert!(setup.state.seats.seat0.active_pointer_lock.is_none());
+        assert_eq!(setup.state.seats.seat0.active_pointer_lock, Some(setup.lock));
     }
 
     #[test]
