@@ -240,3 +240,65 @@ impl Object for HyprlandCtmControlManagerV1 {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::{
+            state::{BackendOutputRef, DrmId},
+            test_support::{state_for_tests, test_client_and_dispatcher, test_output},
+        },
+    };
+
+    #[test]
+    fn ctm_forget_output_clears_only_that_output_on_owner() {
+        let mut state = state_for_tests();
+        let kept = state.insert_output(test_output(
+            BackendOutputRef::new(DrmId::from(1usize)),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "kept",
+        ));
+        let forgotten = state.insert_output(test_output(
+            BackendOutputRef::new(DrmId::from(2usize)),
+            2,
+            1920,
+            0,
+            1920,
+            1080,
+            "forgotten",
+        ));
+        let (mut client, _dispatcher) = test_client_and_dispatcher(1);
+        let matrix = ColorTransformMatrix::identity();
+        let owner = {
+            let (owner, manager) = client.insert_object(
+                &mut state,
+                HyprlandCtmControlManagerV1::new(
+                    HyprlandCtmControlManagerV1Id::from(5u32),
+                    1,
+                    false,
+                ),
+            );
+            manager.pending_ctms.insert(forgotten, matrix);
+            manager.current_ctms.insert(forgotten, matrix);
+            manager.applied_outputs.insert(forgotten);
+            manager.current_ctms.insert(kept, matrix);
+            manager.applied_outputs.insert(kept);
+            owner
+        };
+        state.ctm_control_owner = Some(owner);
+
+        state.forget_ctm_output(forgotten);
+
+        let manager = owner.rref(&state);
+        assert!(!manager.pending_ctms.contains_key(&forgotten));
+        assert!(!manager.current_ctms.contains_key(&forgotten));
+        assert!(!manager.applied_outputs.contains(&forgotten));
+        assert_eq!(manager.current_ctms.get(&kept), Some(&matrix));
+        assert!(manager.applied_outputs.contains(&kept));
+    }
+}

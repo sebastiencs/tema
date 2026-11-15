@@ -24,12 +24,12 @@ use crate::{
     object::{AbortRequest, IdToObject, Object, ObjectWithId, Parser, ParserError, PostAction},
     protocol_generated::{
         wl_data_device_manager::DndAction, wl_data_offer, wl_display, wl_pointer, Array, Constants,
-        ExtDataControlSourceV1Id, ExtWorkspaceManagerV1Id, HyprlandCtmControlManagerV1Id,
-        WaylandId, WlCallbackId, WlDataOfferId, WlDataSourceId, WlOutputId, WlRegistryId,
-        WlSurfaceId, WpPresentationFeedbackId, XdgPopupId, XdgToplevelId,
-        ZwlrDataControlSourceV1Id, ZwlrGammaControlV1Id, ZwlrLayerSurfaceV1Id,
-        ZwlrOutputManagerV1Id, ZwpInputMethodKeyboardGrabV2Id, ZwpInputMethodV2Id,
-        ZwpInputPopupSurfaceV2Id, ZwpPrimarySelectionSourceV1Id, ZwpTextInputV3Id, ZxdgOutputV1Id,
+        ExtDataControlSourceV1Id, ExtWorkspaceManagerV1Id, WaylandId, WlCallbackId, WlDataOfferId,
+        WlDataSourceId, WlOutputId, WlRegistryId, WlSurfaceId, WpPresentationFeedbackId,
+        XdgPopupId, XdgToplevelId, ZwlrDataControlSourceV1Id, ZwlrGammaControlV1Id,
+        ZwlrLayerSurfaceV1Id, ZwlrOutputManagerV1Id, ZwpInputMethodKeyboardGrabV2Id,
+        ZwpInputMethodV2Id, ZwpInputPopupSurfaceV2Id, ZwpPrimarySelectionSourceV1Id,
+        ZwpTextInputV3Id, ZxdgOutputV1Id,
     },
     region::RectI,
     runner::{Dispatcher, Model, ModelInstanceId, Redispatcher},
@@ -45,7 +45,6 @@ use crate::{
             inert_ext_data_control_offer,
         },
         ext_workspace_manager_v1::publish_workspace_state_changed,
-        hyprland_ctm_control_manager_v1::HyprlandCtmControlManagerV1,
         wl_data_offer::WlDataOffer,
         wl_display::WlDisplay,
         wl_output::WlOutput,
@@ -725,6 +724,7 @@ impl Model for ClientManager {
                 // The output has already left the layout. Recompute S before the
                 // clients are told it is gone.
                 self.queue_xwayland_wire_scale(state, dispatcher);
+                state.forget_ctm_output(output_id);
                 for client_id in self.set.iter().copied() {
                     dispatcher.dispatch_to(client_id, ClientAction::OutputRemoved { output_id });
                 }
@@ -3472,7 +3472,6 @@ impl Client {
     ) {
         self.fail_output_power_for_output(state, dispatcher, output_id);
         self.invalidate_gamma_control_for_output(state, dispatcher, output_id);
-        self.forget_ctm_state_for_output(state, output_id);
         self.refresh_surface_outputs(state, dispatcher);
         let wl_output_ids = self
             .iter_object_ids_of::<WlOutput>(state)
@@ -3577,29 +3576,6 @@ impl Client {
             };
             if control.output_id() == Some(output_id) {
                 control.fail(dispatcher);
-            }
-        }
-    }
-
-    fn forget_ctm_state_for_output(&mut self, state: &mut State, output_id: OutputId) {
-        let ctm_manager_ids = self
-            .objects
-            .iter()
-            .filter_map(|(wayland_id, entry)| {
-                (entry.type_id == TypeId::of::<HyprlandCtmControlManagerV1>())
-                    .then_some(HyprlandCtmControlManagerV1Id::from(u32::from(*wayland_id)))
-            })
-            .collect::<Vec<_>>();
-        for ctm_manager_id in ctm_manager_ids {
-            if !self.contains_object(ctm_manager_id, state) {
-                continue;
-            }
-            let ctm_manager_object_id = self.object_id(ctm_manager_id);
-            if let Some(ctm_manager) = state
-                .objects
-                .try_ref_object_mut::<HyprlandCtmControlManagerV1>(ctm_manager_object_id)
-            {
-                ctm_manager.forget_output(output_id);
             }
         }
     }

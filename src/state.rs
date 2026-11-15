@@ -4698,6 +4698,17 @@ impl State {
         }
     }
 
+    /// Drop `output_id` from the CTM owner's state. Only the owner holds any:
+    /// blocked managers ignore `set_ctm_for_output`.
+    pub fn forget_ctm_output(&mut self, output_id: OutputId) {
+        let Some(owner) = self.ctm_control_owner else {
+            return;
+        };
+        if let Some(manager) = owner.try_ref_mut(self) {
+            manager.forget_output(output_id);
+        }
+    }
+
     pub fn register_data_offer_for_source(
         &mut self,
         source: ObjectId,
