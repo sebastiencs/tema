@@ -815,6 +815,34 @@ pub(crate) fn refresh_pointer_focus(
     refresh_pointer_focus_at(state, dispatcher, seat, InputTime::from_msec(time), send_motion);
 }
 
+/// The surface holding the implicit pointer grab, with its current rect: it
+/// took the first button press and keeps the pointer until the last release.
+///
+/// A drag, an interactive move or resize, and the session lock own the pointer
+/// themselves. Under one of them, with no button held, or once the surface is
+/// destroyed or unmapped, the grab is dropped and focus follows the scene again.
+fn implicit_pointer_grab_pick(
+    state: &mut State,
+    seat: crate::seats::SeatId,
+) -> Option<crate::input::SurfaceFocusPick> {
+    let target = state.seats[seat].implicit_pointer_grab?;
+    let seat_state = &state.seats[seat];
+    let held = seat_state.pointer_button_count > 0
+        && seat_state.pointer_interactive_grab.is_none()
+        && seat_state.active_drag().is_none()
+        && !state.session_lock.input_gated();
+    let rect = if held {
+        crate::input::pointer_warp::surface_pick_rect(state, target.surface, 0)
+    } else {
+        None
+    };
+    let Some(rect) = rect else {
+        state.seats[seat].implicit_pointer_grab = None;
+        return None;
+    };
+    Some(crate::input::SurfaceFocusPick { target, rect })
+}
+
 pub(crate) fn refresh_pointer_focus_at(
     state: &mut State,
     dispatcher: &mut Dispatcher,
@@ -835,6 +863,18 @@ pub(crate) fn refresh_pointer_focus_at(
     if let Some(grab_client_id) = state.seats[seat].popup_grab_client() {
         if new_focus.is_some_and(|focus| focus.target.client_id() != grab_client_id) {
             new_focus = None;
+        }
+    }
+    if let Some(grabbed) = implicit_pointer_grab_pick(state, seat) {
+        match state.seats[seat].popup_grab_client() {
+            // A popup grab owns the pointer: focus still moves between that
+            // client's surfaces, and stays on the pressed one outside of them.
+            Some(grab_client_id) => {
+                if new_focus.is_none() && grabbed.target.client_id() == grab_client_id {
+                    new_focus = Some(grabbed);
+                }
+            }
+            None => new_focus = Some(grabbed),
         }
     }
     // A seat without a pointer must not re-enter a surface (seat0 is not gated).

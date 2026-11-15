@@ -50,7 +50,7 @@ fn same_tree(state: &State, a: Resolved<WlSurfaceId>, b: Resolved<WlSurfaceId>) 
 /// origin (root: (0, 0); popup: its scene origin; subsurface: parent rect origin
 /// plus its subsurface position) plus the surface's own `on_screen` offset,
 /// with its logical size. `None` when unmapped.
-fn surface_pick_rect(
+pub(crate) fn surface_pick_rect(
     state: &State,
     surface: Resolved<WlSurfaceId>,
     depth: u32,

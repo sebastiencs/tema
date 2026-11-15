@@ -428,6 +428,10 @@ pub struct SeatState {
     pub(crate) keyboard_focus: Option<SurfaceFocus>,
     keyboard_focus_history: VecDeque<SurfaceFocus>,
     pub(crate) pointer_button_count: u32,
+    /// Surface that received the first button press and keeps pointer focus
+    /// until the last release, wherever the pointer goes. Read through
+    /// `input::focus::implicit_pointer_grab_pick`, which drops a stale one.
+    pub(crate) implicit_pointer_grab: Option<SurfaceFocus>,
     /// Buttons held on this seat, each with the press id that took it down.
     pressed_buttons: BTreeMap<u32, u64>,
     /// Source of press ids. Bumped for every press the seat accepts.
@@ -517,6 +521,7 @@ impl SeatState {
             keyboard_focus: None,
             keyboard_focus_history: VecDeque::new(),
             pointer_button_count: 0,
+            implicit_pointer_grab: None,
             pressed_buttons: BTreeMap::new(),
             button_press_epoch: 0,
             last_pointer_press: None,
@@ -1355,6 +1360,12 @@ impl SeatState {
             self.pointer_focus = None;
         }
         if self
+            .implicit_pointer_grab
+            .is_some_and(|focus| focus.client_id() == client_id)
+        {
+            self.implicit_pointer_grab = None;
+        }
+        if self
             .last_pointer_enter
             .is_some_and(|enter| enter.client_id == client_id)
         {
@@ -2006,6 +2017,28 @@ pub fn handle_pointer_button_at(
     if !state.seats.contains(seat) {
         return;
     }
+    let grabbed = state.seats[seat].implicit_pointer_grab.is_some();
+    dispatch_pointer_button(state, dispatcher, seat, button, button_state, input_time);
+    // The last release ends the implicit grab: focus goes to what is under the pointer.
+    if grabbed
+        && state.seats.contains(seat)
+        && state.seats[seat].pointer_button_count == 0
+        && state.seats[seat].pointer_interactive_grab.is_none()
+        && state.seats[seat].active_drag().is_none()
+    {
+        state.seats[seat].implicit_pointer_grab = None;
+        refresh_pointer_focus_at(state, dispatcher, seat, input_time, false);
+    }
+}
+
+fn dispatch_pointer_button(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+    button: u32,
+    button_state: u32,
+    input_time: InputTime,
+) {
     let time = input_time.msec();
     if !state.session_lock.input_gated() {
         if let Some(focus) = popup_keyboard_focus(state, seat) {
@@ -2123,6 +2156,16 @@ pub fn handle_pointer_button_at(
         pointer_focus.target.client_id(),
         SeatClientEvent::PointerFrame,
     );
+
+    // The first press a client receives starts the implicit grab. A lock
+    // surface covers its output and is never grabbed.
+    if button_state == 1
+        && !duplicate_press
+        && state.seats[seat].pointer_button_count == 1
+        && !state.session_lock.input_gated()
+    {
+        state.seats[seat].implicit_pointer_grab = Some(pointer_focus.target);
+    }
 
     if button_state != 1 {
         finish_pointer_interactive_grab(state, dispatcher, seat, time);
@@ -10771,5 +10814,258 @@ mod input_time_tests {
             event,
             SeatClientEvent::PointerButton { button: 0x111, state: 1, time, .. } if *time == PRECISE
         )));
+    }
+}
+
+#[cfg(test)]
+mod implicit_pointer_grab_tests {
+    use {
+        super::{begin_popup_grab, handle_pointer_button, handle_pointer_motion, SeatClientEvent},
+        crate::{
+            clients::{Client, ClientAction, ClientId, Resolved},
+            input::SurfaceFocus,
+            protocol_generated::{WlSurfaceId, XdgPopupId},
+            runner::Dispatcher,
+            seats::SeatId,
+            session_lock::SessionLockPhase,
+            state::{ObjectId, State},
+            test_support::{state_for_tests, test_client_and_dispatcher},
+            wayland_objects::wl_surface::WlSurface,
+        },
+    };
+
+    const FIRST: u64 = 3;
+    const SECOND: u64 = 4;
+
+    fn got(
+        dispatcher: &Dispatcher,
+        client: u64,
+        wanted: impl Fn(&SeatClientEvent) -> bool,
+    ) -> bool {
+        dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
+            ClientId::from_raw(client),
+            |action| matches!(action, ClientAction::SeatEvent { seat: _, event } if wanted(event)),
+        )
+    }
+
+    /// A mapped 100x80 root surface of `client` with its left edge at `x`.
+    fn map_surface(
+        state: &mut State,
+        client: &mut Client,
+        id: u32,
+        x: i32,
+    ) -> Resolved<WlSurfaceId> {
+        let (surface, _) = client
+            .insert_object(state, WlSurface::new(WlSurfaceId::from(id), client.client_id(), 6));
+        surface
+            .try_ref_mut(state)
+            .unwrap()
+            .test_map(ObjectId::from(id as usize), x, 0, 100, 80);
+        state.register_root_surface(surface);
+        surface
+    }
+
+    struct Scene {
+        state: State,
+        dispatcher: Dispatcher,
+        first_client: Client,
+        /// Client `FIRST`, at x 0..100.
+        first: Resolved<WlSurfaceId>,
+        /// Client `SECOND`, at x 200..300.
+        second: Resolved<WlSurfaceId>,
+    }
+
+    /// Two windows of two clients side by side, the pointer at (10, 12) on the first.
+    fn scene() -> Scene {
+        let mut state = state_for_tests();
+        let (mut first_client, _) = test_client_and_dispatcher(FIRST);
+        let (mut second_client, _) = test_client_and_dispatcher(SECOND);
+        let first = map_surface(&mut state, &mut first_client, 40, 0);
+        let second = map_surface(&mut state, &mut second_client, 41, 200);
+        state.seats.seat0.pointer_pos = (10.0, 12.0);
+        Scene {
+            state,
+            dispatcher: Dispatcher::default(),
+            first_client,
+            first,
+            second,
+        }
+    }
+
+    fn press(scene: &mut Scene) {
+        handle_pointer_button(&mut scene.state, &mut scene.dispatcher, SeatId::SEAT0, 0x110, 1, 10);
+    }
+
+    fn release(scene: &mut Scene) {
+        handle_pointer_button(&mut scene.state, &mut scene.dispatcher, SeatId::SEAT0, 0x110, 0, 30);
+    }
+
+    fn move_by(scene: &mut Scene, dx: f64) {
+        handle_pointer_motion(
+            &mut scene.state,
+            &mut scene.dispatcher,
+            SeatId::SEAT0,
+            dx,
+            0.0,
+            dx,
+            0.0,
+            20,
+            20_000,
+        );
+    }
+
+    fn pointer_surface(scene: &Scene) -> Option<Resolved<WlSurfaceId>> {
+        scene
+            .state
+            .seats
+            .seat0
+            .pointer_focus
+            .map(|focus| focus.target.surface)
+    }
+
+    #[test]
+    fn a_held_button_keeps_the_pointer_on_the_pressed_surface() {
+        let mut scene = scene();
+        press(&mut scene);
+        assert_eq!(pointer_surface(&scene), Some(scene.first));
+
+        // Over the second window with the button down: the first keeps the
+        // pointer and gets the motion in its own coordinates, outside its bounds.
+        move_by(&mut scene, 205.0);
+        assert_eq!(pointer_surface(&scene), Some(scene.first));
+        assert!(!got(&scene.dispatcher, FIRST, |event| matches!(
+            event,
+            SeatClientEvent::PointerLeave { .. }
+        )));
+        assert!(!got(&scene.dispatcher, SECOND, |_| true));
+        assert!(got(&scene.dispatcher, FIRST, |event| matches!(
+            event,
+            SeatClientEvent::PointerMotion { x, y, .. } if *x == 215.0 && *y == 12.0
+        )));
+
+        // The release goes to the pressed surface, then focus follows the pointer.
+        release(&mut scene);
+        assert!(got(&scene.dispatcher, FIRST, |event| matches!(
+            event,
+            SeatClientEvent::PointerButton { button: 0x110, state: 0, .. }
+        )));
+        assert!(got(&scene.dispatcher, FIRST, |event| matches!(
+            event,
+            SeatClientEvent::PointerLeave { .. }
+        )));
+        assert!(got(&scene.dispatcher, SECOND, |event| matches!(
+            event,
+            SeatClientEvent::PointerEnter { .. }
+        )));
+        assert!(!got(&scene.dispatcher, SECOND, |event| matches!(
+            event,
+            SeatClientEvent::PointerButton { .. }
+        )));
+        assert_eq!(pointer_surface(&scene), Some(scene.second));
+        assert!(scene.state.seats.seat0.implicit_pointer_grab.is_none());
+    }
+
+    #[test]
+    fn the_grab_lasts_until_the_last_button_is_released() {
+        let mut scene = scene();
+        press(&mut scene);
+        handle_pointer_button(&mut scene.state, &mut scene.dispatcher, SeatId::SEAT0, 0x111, 1, 11);
+        release(&mut scene);
+        move_by(&mut scene, 205.0);
+        assert_eq!(pointer_surface(&scene), Some(scene.first));
+
+        handle_pointer_button(&mut scene.state, &mut scene.dispatcher, SeatId::SEAT0, 0x111, 0, 31);
+        assert!(got(&scene.dispatcher, FIRST, |event| matches!(
+            event,
+            SeatClientEvent::PointerButton { button: 0x111, state: 0, .. }
+        )));
+        assert_eq!(pointer_surface(&scene), Some(scene.second));
+    }
+
+    #[test]
+    fn a_press_on_no_surface_does_not_grab() {
+        let mut scene = scene();
+        move_by(&mut scene, 140.0);
+        assert_eq!(pointer_surface(&scene), None);
+        press(&mut scene);
+        assert!(scene.state.seats.seat0.implicit_pointer_grab.is_none());
+
+        move_by(&mut scene, 65.0);
+        assert_eq!(pointer_surface(&scene), Some(scene.second));
+        release(&mut scene);
+        assert_eq!(pointer_surface(&scene), Some(scene.second));
+    }
+
+    #[test]
+    fn unmapping_the_pressed_surface_ends_the_grab() {
+        let mut scene = scene();
+        press(&mut scene);
+        scene
+            .first
+            .try_ref_mut(&mut scene.state)
+            .unwrap()
+            .test_clear_committed_buffer();
+
+        move_by(&mut scene, 205.0);
+        assert!(scene.state.seats.seat0.implicit_pointer_grab.is_none());
+        assert_eq!(pointer_surface(&scene), Some(scene.second));
+    }
+
+    #[test]
+    fn a_client_that_goes_away_takes_its_grab_with_it() {
+        let mut scene = scene();
+        press(&mut scene);
+        let _ = scene
+            .state
+            .seats
+            .seat0
+            .remove_client(scene.first_client.client_id());
+        assert!(scene.state.seats.seat0.implicit_pointer_grab.is_none());
+    }
+
+    #[test]
+    fn the_session_lock_takes_the_pointer_from_the_grab() {
+        let mut scene = scene();
+        press(&mut scene);
+        scene
+            .state
+            .session_lock
+            .set_phase_for_tests(SessionLockPhase::Locking);
+
+        move_by(&mut scene, 20.0);
+        assert_eq!(pointer_surface(&scene), None);
+        assert!(scene.state.seats.seat0.implicit_pointer_grab.is_none());
+        assert!(got(&scene.dispatcher, FIRST, |event| matches!(
+            event,
+            SeatClientEvent::PointerLeave { .. }
+        )));
+    }
+
+    #[test]
+    fn a_popup_grab_still_moves_the_pointer_between_its_client_surfaces() {
+        let mut scene = scene();
+        // A popup of the first client at x 400..500, opened by the press.
+        let popup = map_surface(&mut scene.state, &mut scene.first_client, 42, 400);
+        press(&mut scene);
+        begin_popup_grab(
+            &mut scene.state,
+            &mut scene.dispatcher,
+            SeatId::SEAT0,
+            ClientId::from_raw(FIRST),
+            Resolved::new(ClientId::from_raw(FIRST), XdgPopupId::from(60), ObjectId::from(60usize)),
+            popup,
+        );
+
+        // Button still down: the popup is entered, as press-drag-release needs.
+        move_by(&mut scene, 400.0);
+        assert_eq!(pointer_surface(&scene), Some(popup));
+        // Over another client the pointer returns to the pressed surface.
+        move_by(&mut scene, -200.0);
+        assert_eq!(pointer_surface(&scene), Some(scene.first));
+        assert!(!got(&scene.dispatcher, SECOND, |_| true));
+        assert_eq!(
+            scene.state.seats.seat0.implicit_pointer_grab,
+            Some(SurfaceFocus::new(scene.first))
+        );
     }
 }
