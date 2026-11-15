@@ -1011,6 +1011,17 @@ impl Object for XdgSurface {
 
                 let parent = match parent.to_opt() {
                     None => None,
+                    // This surface is the one becoming a popup; it is grabbed while its
+                    // request runs, so it must not be looked up as the parent.
+                    Some(parent) if parent == self.id => {
+                        self.send_wm_base_error(
+                            client,
+                            dispatcher,
+                            xdg_wm_base::Error::InvalidPopupParent,
+                            "a popup cannot be its own parent",
+                        );
+                        return Ok(());
+                    }
                     Some(parent) => Some(client.resolve_or_disconnect(parent, state, dispatcher)?),
                 };
 
@@ -2541,6 +2552,15 @@ pub mod xdg_toplevel {
                     let modal_before = self.dialog_modal_parent();
                     let parent = match parent.to_opt() {
                         None => None,
+                        Some(parent) if parent == self.id => {
+                            self.send_error(
+                                client,
+                                dispatcher,
+                                proto_xdg_toplevel::Error::InvalidParent,
+                                "xdg_toplevel cannot be its own parent",
+                            );
+                            return Ok(());
+                        }
                         Some(parent) => {
                             Some(client.resolve_or_disconnect(parent, state, dispatcher)?)
                         }
@@ -4885,6 +4905,112 @@ mod tests {
 
         assert!(!wl_surface.rref(&state).test_latest_buffer_is_some());
         assert_eq!(xdg_surface.rref(&state).pending_window_geometry, Some(geometry));
+    }
+
+    /// The `(object, code)` of every `wl_display.error` queued for the client.
+    fn queued_protocol_errors(dispatcher: &Dispatcher) -> Vec<(u32, u32)> {
+        use crate::io_uring::model::IoUringAction;
+        let mut errors = Vec::new();
+        dispatcher.test_for_each_queued_action(|action: &IoUringAction| {
+            let IoUringAction::Sendmsg { buffer, .. } = action else {
+                return;
+            };
+            let word = |index: usize| {
+                u32::from_ne_bytes(buffer[index * 4..index * 4 + 4].try_into().unwrap())
+            };
+            if word(0) == 1 && word(1) & 0xffff == 0 {
+                errors.push((word(2), word(3)));
+            }
+        });
+        errors
+    }
+
+    #[test]
+    fn get_popup_with_itself_as_parent_is_an_invalid_popup_parent() {
+        use std::collections::VecDeque;
+
+        use crate::{
+            clients::{Arguments, RawRequest},
+            protocol_generated::XdgPositionerId,
+            wayland_objects::xdg_positioner::XdgPositioner,
+        };
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+        let (wl_surface, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(10), client.client_id(), 6),
+        );
+        let (xdg_surface, _) = client.insert_object(
+            &mut state,
+            XdgSurface::new(
+                XdgSurfaceId::from(11),
+                Resolved::new(client.client_id(), XdgWmBaseId::from(2), ObjectId::from(2usize)),
+                wl_surface,
+                7,
+            ),
+        );
+        client.insert_object(&mut state, XdgPositioner::new(XdgPositionerId::from(20)));
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        client_dispatcher.set_requester_object_id_for_tests(11.into());
+        let request = RawRequest {
+            object_id: 11,
+            request_id: 2,
+            arguments: Arguments::from_words(VecDeque::from([30, 11, 20])),
+            fds: None,
+        };
+        state
+            .objects
+            .grab(xdg_surface.object_id())
+            .on(&mut client, &mut state, request, &mut client_dispatcher)
+            .unwrap();
+        assert_eq!(
+            queued_protocol_errors(&dispatcher),
+            vec![(2, xdg_wm_base::Error::InvalidPopupParent as u32)]
+        );
+        assert!(client.resolve(XdgPopupId::from(30), &state).is_none());
+    }
+
+    #[test]
+    fn set_parent_to_itself_is_an_invalid_parent() {
+        use std::collections::VecDeque;
+
+        use crate::clients::{Arguments, RawRequest};
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+        let (_, xdg_surface) = insert_test_xdg_surface(
+            &mut state,
+            client.client_id(),
+            WlSurfaceId::from(10),
+            XdgSurfaceId::from(11),
+        );
+        let (toplevel, _) = client.insert_object(
+            &mut state,
+            XdgToplevel::new(
+                XdgToplevelId::from(12),
+                xdg_surface,
+                7,
+                crate::window::WindowId::for_tests(1),
+            ),
+        );
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        client_dispatcher.set_requester_object_id_for_tests(12.into());
+        let request = RawRequest {
+            object_id: 12,
+            request_id: 1,
+            arguments: Arguments::from_words(VecDeque::from([12])),
+            fds: None,
+        };
+        state
+            .objects
+            .grab(toplevel.object_id())
+            .on(&mut client, &mut state, request, &mut client_dispatcher)
+            .unwrap();
+        assert_eq!(
+            queued_protocol_errors(&dispatcher),
+            vec![(12, crate::protocol_generated::xdg_toplevel::Error::InvalidParent as u32)]
+        );
     }
 
     #[test]

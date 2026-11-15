@@ -191,6 +191,13 @@ fn write_event_writer(
     Ok(())
 }
 
+/// Requests with an object argument that can name the receiver itself. The receiver is
+/// grabbed out of the object table while its request runs, so dereferencing a handle to it
+/// aborts: each handler listed here compares the argument with its own id and answers with
+/// the protocol's error before resolving it.
+const RECEIVER_CHECKED_REQUESTS: [(&str, &str); 2] =
+    [("xdg_surface", "get_popup"), ("xdg_toplevel", "set_parent")];
+
 fn write_parser(f: &mut impl Write, this_interface: &str, msgs: &[Message]) -> std::io::Result<()> {
     writeln!(
         f,
@@ -208,6 +215,22 @@ fn write_parser(f: &mut impl Write, this_interface: &str, msgs: &[Message]) -> s
 
     for (index, msg) in msgs.iter().enumerate() {
         let name = msg.name.to_upper_camel_case();
+        let takes_own_interface = msg.args.iter().any(|arg| {
+            arg.typ == protocol::Type::Object
+                && arg
+                    .interface
+                    .as_deref()
+                    .is_none_or(|interface| interface == this_interface)
+        });
+        if takes_own_interface && !RECEIVER_CHECKED_REQUESTS.contains(&(this_interface, &msg.name))
+        {
+            panic!(
+                "protocol codegen: request `{}::{}` takes an object of its own interface; its \
+                 handler must reject the receiver's own id before resolving it, then be added \
+                 to RECEIVER_CHECKED_REQUESTS",
+                this_interface, msg.name
+            );
+        }
         if msg.args.is_empty() {
             writeln!(f, "        {} => {},", index, name)?;
         } else {
