@@ -85,6 +85,9 @@ pub struct Udev {
     resumed_fds: BTreeMap<libc::dev_t, OwnedFd>,
     /// Live or parked DRM devices waiting for a resume fd before they are modeset.
     awaiting_drm_resume: BTreeSet<libc::dev_t>,
+    /// Live DRM devices whose last monitor was unplugged. They keep the session up
+    /// until a monitor returns.
+    awaiting_monitor: BTreeSet<libc::dev_t>,
     poll_op_id: Option<RingId>,
 }
 
@@ -124,6 +127,11 @@ pub enum UdevAction {
     },
     FinalizeBackendRemoval {
         drm_id: DrmId,
+    },
+    /// The models of an unplugged output have stopped: release its CRTC and buffers.
+    FinalizeOutputRemoval {
+        drm_id: DrmId,
+        drm_crtc_id: u32,
     },
     /// Logind asked this session to stop using `devnum`.
     PauseDevice {
@@ -201,6 +209,18 @@ impl Model for Udev {
                     state, dispatcher,
                 );
             }
+            UdevAction::FinalizeOutputRemoval { drm_id, drm_crtc_id } => {
+                let Some(drm) = state.drm.try_get_mut(drm_id) else {
+                    return Ok(());
+                };
+                drm.drop_unplugged_output(drm_crtc_id);
+                // A monitor plugged in with the same event had to wait for this CRTC.
+                if let Some(devnum) = drm.devnum() {
+                    if self.drm_change_allowed(devnum, state) && !dispatcher.shutdown_requested() {
+                        self.add_plugged_outputs(drm_id, devnum, state, dispatcher);
+                    }
+                }
+            }
             UdevAction::PauseDevice { devnum, kind } => {
                 self.resumed_fds.remove(&devnum);
                 match kind {
@@ -209,6 +229,7 @@ impl Model for Udev {
                         self.retained_inputs.remove(&devnum);
                         self.parked.remove(&devnum);
                         self.awaiting_drm_resume.remove(&devnum);
+                        self.awaiting_monitor.remove(&devnum);
                         dispatcher.dispatch(LibinputAction::Quiesce { devnum: devnum as u64 });
                         if let Some(drm_id) = Self::find_drm_id_for_devnum(state, devnum) {
                             self.remove_drm_backend(drm_id, state, dispatcher);
@@ -322,6 +343,7 @@ impl Udev {
             parked: BTreeMap::new(),
             resumed_fds: BTreeMap::new(),
             awaiting_drm_resume: BTreeSet::new(),
+            awaiting_monitor: BTreeSet::new(),
             poll_op_id: None,
         }))
     }
@@ -394,25 +416,33 @@ impl Udev {
         self.handle_drm_change_for_devnum(devnum, state, dispatcher);
     }
 
-    /// A DRM change while the session is paused, or before the resume modeset,
-    /// must not republish output state. An accepted change notifies clients only
-    /// for outputs whose published state actually moved.
+    /// A DRM change while the session is paused, or before the resume modeset, must
+    /// not touch KMS or republish output state.
+    fn drm_change_allowed(&self, devnum: libc::dev_t, state: &State) -> bool {
+        state.session_active
+            && !self.awaiting_drm_resume.contains(&devnum)
+            && !self.parked.contains_key(&devnum)
+    }
+
+    /// Connector hotplug: outputs whose monitor left are removed, connected connectors
+    /// without an output get one, and the outputs that stay refresh their EDID and
+    /// modes. An accepted change notifies clients only for outputs whose published
+    /// state actually moved.
     fn handle_drm_change_for_devnum(
         &mut self,
         devnum: libc::dev_t,
         state: &mut State,
         dispatcher: &mut Dispatcher,
     ) {
-        if !state.session_active
-            || self.awaiting_drm_resume.contains(&devnum)
-            || self.parked.contains_key(&devnum)
-        {
+        if !self.drm_change_allowed(devnum, state) {
             return;
         }
         let Some(drm_id) = Self::find_drm_id_for_devnum(state, devnum) else {
             log::trace!("Ignored change event for unmanaged DRM device {devnum}");
             return;
         };
+        self.remove_unplugged_outputs(drm_id, devnum, state, dispatcher);
+        self.add_plugged_outputs(drm_id, devnum, state, dispatcher);
         let changed_outputs = sync_output_nodes_for_backend(state, drm_id);
         crate::drm::request_output_color_redraws(state, dispatcher);
         for output_id in changed_outputs {
@@ -423,6 +453,155 @@ impl Udev {
             dispatcher.dispatch(ClientManagerAction::OutputStateChanged { output_id });
         }
         sync_color_control_globals(state, dispatcher);
+    }
+
+    /// Probe the connectors again and tear down every output whose monitor is gone,
+    /// the way a removed device's outputs are. Its CRTC is switched off now and
+    /// released by `FinalizeOutputRemoval`, once the output's models have stopped.
+    fn remove_unplugged_outputs(
+        &mut self,
+        drm_id: DrmId,
+        devnum: libc::dev_t,
+        state: &mut State,
+        dispatcher: &mut Dispatcher,
+    ) {
+        let gone = match state.drm.get_mut(drm_id).reprobe_connectors() {
+            Ok(gone) => gone,
+            Err(error) => {
+                log::warn!("DRM device {devnum}: connector probe failed: {error}");
+                return;
+            }
+        };
+        if gone.is_empty() {
+            return;
+        }
+        for drm_crtc_id in gone {
+            let output_id = state.output_id_for_drm_crtc(drm_id, drm_crtc_id);
+            log::info!("DRM device {devnum}: the monitor on CRTC {drm_crtc_id} was unplugged");
+            if let Some(output_id) = output_id {
+                crate::drm::quiesce_output(state, dispatcher, drm_id, output_id);
+            }
+            state
+                .drm
+                .get_mut(drm_id)
+                .disable_unplugged_output(drm_crtc_id);
+            if let Some(output_id) = output_id {
+                self.unplug_output_node(output_id, devnum, state, dispatcher);
+            }
+            dispatcher.dispatch(UdevAction::FinalizeOutputRemoval { drm_id, drm_crtc_id });
+        }
+        self.publish_outputs_unplugged(state, dispatcher);
+    }
+
+    /// State side of one unplugged output. Unlike a removed device, a backend left
+    /// without an output stays and keeps the session up until a monitor returns.
+    fn unplug_output_node(
+        &mut self,
+        output_id: OutputId,
+        devnum: libc::dev_t,
+        state: &mut State,
+        dispatcher: &mut Dispatcher,
+    ) {
+        let backend = state
+            .outputs
+            .try_get(output_id)
+            .map(|output| output.backend);
+        self.remove_output_node(output_id, state, dispatcher);
+        if backend.is_some_and(|backend| state.output_ids_for_backend(backend).is_empty()) {
+            log::info!("DRM device {devnum} has no monitor left; waiting for one");
+            self.awaiting_monitor.insert(devnum);
+        }
+    }
+
+    /// Windows and workspaces moved to the outputs that remain: relayout, clamp the
+    /// pointers, republish the heads and paint.
+    fn publish_outputs_unplugged(&self, state: &mut State, dispatcher: &mut Dispatcher) {
+        crate::output_management::publish_layout_after_disable(state, dispatcher);
+        dispatcher.dispatch(ClientManagerAction::OutputHeadsChanged);
+        sync_color_control_globals(state, dispatcher);
+        let remaining: Vec<OutputId> = state
+            .outputs
+            .iter()
+            .filter(|(_, output)| output.enabled)
+            .map(|(output_id, _)| output_id)
+            .collect();
+        for output_id in remaining {
+            crate::drm::request_output(state, output_id, dispatcher);
+        }
+    }
+
+    /// Create an output for every connected connector of the backend that has none,
+    /// through the same steps startup uses.
+    fn add_plugged_outputs(
+        &mut self,
+        drm_id: DrmId,
+        devnum: libc::dev_t,
+        state: &mut State,
+        dispatcher: &mut Dispatcher,
+    ) {
+        let drm_output_ids = state
+            .drm
+            .get_mut(drm_id)
+            .add_connected_outputs(|name| state.config.output_color(name));
+        if drm_output_ids.is_empty() {
+            return;
+        }
+        self.awaiting_monitor.remove(&devnum);
+        let output_ids = self.add_output_nodes(drm_id, drm_output_ids, state, dispatcher);
+        sync_color_control_globals(state, dispatcher);
+        crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::refresh_dmabuf_feedback(
+            state, dispatcher,
+        );
+        crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::reorder_surface_feedback(
+            state, dispatcher,
+        );
+        crate::output_management::publish_output_changes(state, dispatcher, &output_ids);
+    }
+
+    /// Publish the backend's new DRM outputs: state output, automatic placement,
+    /// `wl_output` global, scheduler and output model, then a first frame.
+    fn add_output_nodes(
+        &self,
+        drm_id: DrmId,
+        drm_output_ids: Vec<u32>,
+        state: &mut State,
+        dispatcher: &mut Dispatcher,
+    ) -> Vec<OutputId> {
+        let mut output_ids = Vec::with_capacity(drm_output_ids.len());
+        for drm_output_id in drm_output_ids {
+            let output = Output::new(
+                BackendOutputRef::new(drm_id),
+                drm_output_id,
+                state.drm.get(drm_id),
+                &state.color_manager,
+            );
+            let output_id = state.insert_output(output);
+            self.place_output_automatically(output_id, state);
+            publish_output_global(state, dispatcher, output_id);
+            let output_scheduler = state
+                .drm
+                .get(drm_id)
+                .make_output_scheduler(drm_id, output_id);
+            let drm_model = state.drm.get(drm_id).make_output_model(drm_id, output_id);
+            dispatcher
+                .start_model(crate::scheduler::output_scheduler_id(output_id), output_scheduler);
+            dispatcher.start_model(output_id, drm_model);
+            output_ids.push(output_id);
+        }
+        sync_output_nodes_for_backend(state, drm_id);
+        dispatcher.dispatch(ClientManagerAction::OutputHeadsChanged);
+        // Both output models are queued to start, and the layout now has the
+        // refreshed mode. The first frame is a full clear; nothing else asks
+        // for one until input arrives.
+        for output_id in &output_ids {
+            crate::drm::request_output_frame(
+                state,
+                *output_id,
+                crate::scheduler::RequestFrameReason::ModeChange,
+                dispatcher,
+            );
+        }
+        output_ids
     }
 
     fn handle_remove_device(
@@ -455,11 +634,19 @@ impl Udev {
     /// Disable the backend, then follow the hot-remove order: stop schedulers,
     /// discard presentation feedback, remove globals, stop output and reader
     /// models, release the logind device, and drop the backend.
-    fn remove_drm_backend(&self, drm_id: DrmId, state: &mut State, dispatcher: &mut Dispatcher) {
+    fn remove_drm_backend(
+        &mut self,
+        drm_id: DrmId,
+        state: &mut State,
+        dispatcher: &mut Dispatcher,
+    ) {
         if state.drm.try_get(drm_id).is_none() {
             return;
         }
         let devnum = state.drm.try_get(drm_id).and_then(|drm| drm.devnum());
+        if let Some(devnum) = devnum {
+            self.awaiting_monitor.remove(&devnum);
+        }
         if let Some(drm) = state.drm.try_get_mut(drm_id) {
             drm.disable_outputs();
         }
@@ -649,6 +836,9 @@ impl Udev {
             log::info!(
                 "resumed primary DRM device {devnum}: kept the primary fd; allocator {allocator} remains open"
             );
+            // A monitor unplugged while the session was away is a hotplug, not a
+            // failed restore.
+            self.remove_unplugged_outputs(drm_id, devnum, state, dispatcher);
             let failed = resume_drm_backend(state, dispatcher, drm_id);
             crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::refresh_dmabuf_feedback(
                 state, dispatcher,
@@ -661,8 +851,12 @@ impl Udev {
             if state
                 .output_ids_for_backend(BackendOutputRef::new(drm_id))
                 .is_empty()
+                && !self.awaiting_monitor.contains(&devnum)
             {
                 self.remove_drm_backend(drm_id, state, dispatcher);
+            } else {
+                // And one plugged in meanwhile gets its output.
+                self.add_plugged_outputs(drm_id, devnum, state, dispatcher);
             }
             self.confirm_ready_outputs(state, dispatcher);
             return self.finish_drm_restore(state);
@@ -739,6 +933,7 @@ impl Udev {
     fn drm_restore_pending(&self) -> bool {
         !self.initial_drm.is_empty()
             || !self.awaiting_drm_resume.is_empty()
+            || !self.awaiting_monitor.is_empty()
             || self
                 .parked
                 .values()
@@ -796,40 +991,7 @@ impl Udev {
             .collect::<Vec<_>>();
         let fd = state.drm.get(drm_id).fd();
         dispatcher.start_model(drm_id, DrmReader::new(drm_id, fd));
-        let mut output_ids = Vec::with_capacity(drm_output_ids.len());
-        for drm_output_id in drm_output_ids {
-            let output = Output::new(
-                BackendOutputRef::new(drm_id),
-                drm_output_id,
-                state.drm.get(drm_id),
-                &state.color_manager,
-            );
-            let output_id = state.insert_output(output);
-            self.place_output_automatically(output_id, state);
-            publish_output_global(state, dispatcher, output_id);
-            let output_scheduler = state
-                .drm
-                .get(drm_id)
-                .make_output_scheduler(drm_id, output_id);
-            let drm_model = state.drm.get(drm_id).make_output_model(drm_id, output_id);
-            dispatcher
-                .start_model(crate::scheduler::output_scheduler_id(output_id), output_scheduler);
-            dispatcher.start_model(output_id, drm_model);
-            output_ids.push(output_id);
-        }
-        sync_output_nodes_for_backend(state, drm_id);
-        dispatcher.dispatch(ClientManagerAction::OutputHeadsChanged);
-        // Both output models are queued to start, and the layout now has the
-        // refreshed mode. The first frame is a full clear; nothing else asks
-        // for one until input arrives.
-        for output_id in output_ids {
-            crate::drm::request_output_frame(
-                state,
-                output_id,
-                crate::scheduler::RequestFrameReason::ModeChange,
-                dispatcher,
-            );
-        }
+        self.add_output_nodes(drm_id, drm_output_ids, state, dispatcher);
         let _ = state.take_output_color_redraws();
         if state.drm.get(drm_id).supports_linux_drm_syncobj() {
             let global = WpLinuxDrmSyncobjManagerV1Global::new(drm_id);
@@ -1597,6 +1759,64 @@ mod tests {
         state.session_active = true;
         let mut dispatcher = crate::runner::Dispatcher::default();
         udev.handle_drm_change_for_devnum(42, &mut state, &mut dispatcher);
+        assert!(!output_change_was_broadcast(&dispatcher));
+    }
+
+    #[test]
+    fn unplugging_the_last_monitor_keeps_the_session_waiting_for_one() {
+        use crate::{
+            clients::ClientManagerAction, state::BackendOutputRef, test_support::test_output,
+        };
+
+        let mut udev = Udev::new().expect("udev monitor");
+        let mut state = crate::test_support::state_for_tests();
+        state.session_active = true;
+        let backend = BackendOutputRef::new(crate::state::DrmId::from(0usize));
+        let first = state.insert_output(test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
+        let second = state.insert_output(test_output(backend, 2, 1920, 0, 1920, 1080, "DP-2"));
+        let devnum = 7;
+        let mut dispatcher = crate::runner::Dispatcher::default();
+
+        udev.unplug_output_node(first, devnum, &mut state, &mut dispatcher);
+        assert!(state.outputs.try_get(first).is_none());
+        assert!(dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
+            matches!(action, ClientManagerAction::OutputRemoved { output_id } if *output_id == first)
+        }));
+        // Another monitor of the device is still there.
+        assert!(udev.awaiting_monitor.is_empty());
+        assert_eq!(state.active_output, Some(second));
+
+        udev.unplug_output_node(second, devnum, &mut state, &mut dispatcher);
+        assert_eq!(state.outputs.iter().count(), 0);
+        assert_eq!(state.active_output, None);
+        assert!(udev.awaiting_monitor.contains(&devnum));
+        assert!(!dispatcher.shutdown_requested());
+        udev.fatal_if_no_output(&state)
+            .expect("a device waiting for a monitor keeps the session");
+
+        // Without the device (it was removed too) nothing can bring an output back.
+        udev.awaiting_monitor.remove(&devnum);
+        udev.fatal_if_no_output(&state)
+            .expect_err("no output and no device left");
+    }
+
+    #[test]
+    fn finalizing_an_unplugged_output_of_a_removed_backend_does_nothing() {
+        use crate::runner::Model;
+
+        let mut udev = Udev::new().expect("udev monitor");
+        let mut state = crate::test_support::state_for_tests();
+        state.session_active = true;
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        udev.process(
+            &mut state,
+            super::UdevAction::FinalizeOutputRemoval {
+                drm_id: crate::state::DrmId::from(3usize),
+                drm_crtc_id: 40,
+            },
+            &mut dispatcher,
+        )
+        .expect("the backend is gone");
         assert!(!output_change_was_broadcast(&dispatcher));
     }
 

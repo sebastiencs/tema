@@ -606,6 +606,9 @@ pub struct DrmOutput {
     /// A client disabled this output (wlr-output-management): the CRTC is fully off and
     /// VT resume leaves it alone.
     layout_disabled: bool,
+    /// The connector was unplugged: the CRTC is off and `drop_unplugged_output` removes
+    /// this entry once the output's models have stopped.
+    unplugged: bool,
 }
 
 /// HDR KMS state after a successful commit.
@@ -2067,6 +2070,30 @@ fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {
 impl drm::Device for DrmFd {}
 impl drm::control::Device for DrmFd {}
 
+/// Outputs a connector re-probe no longer supports, by the rule the VT restore uses:
+/// the connector is gone or disconnected, or it stopped advertising the output's mode
+/// (another monitor was plugged into it).
+fn unplugged_outputs(
+    outputs: impl Iterator<Item = (u32, connector::Handle, control::Mode)>,
+    connectors: &BTreeMap<connector::Handle, Connector>,
+) -> Vec<u32> {
+    outputs
+        .filter(|(_, handle, mode)| {
+            let connector = connectors.get(handle);
+            let connected = connector
+                .is_some_and(|connector| matches!(connector.state, connector::State::Connected));
+            let advertised = connector.is_some_and(|connector| {
+                connector
+                    .modes
+                    .iter()
+                    .any(|candidate| candidate.size() == mode.size())
+            });
+            Drm::retained_assignment_failure(connected, true, advertised).is_some()
+        })
+        .map(|(crtc_id, _, _)| crtc_id)
+        .collect()
+}
+
 fn apply_output_disables(crtc_ids: &[u32], mut disable: impl FnMut(u32) -> Result<(), String>) {
     for &crtc_id in crtc_ids {
         if let Err(error) = disable(crtc_id) {
@@ -3001,7 +3028,14 @@ impl Drm {
 
         let gbm = GbmDevice::new(&drm).map_err(|error| format!("gbm: {error}"))?;
         let mut renderer = create_renderer(selection, &gbm)?;
-        let outputs = Self::init_drm_outputs(&drm, renderer.as_mut(), &gbm, &resources, &color);
+        let outputs = Self::init_drm_outputs(
+            &drm,
+            renderer.as_mut(),
+            &gbm,
+            &resources,
+            &BTreeMap::new(),
+            &color,
+        );
         if outputs.is_empty() {
             return Err("no usable connector".into());
         }
@@ -3079,6 +3113,97 @@ impl Drm {
         dmabuf: &crate::dmabuf::DmaBuf,
     ) -> Result<(), crate::render::RendererError> {
         self.renderer.test_import_dmabuf(dmabuf)
+    }
+
+    /// Probe every connector again (forced probe) and return the outputs whose monitor
+    /// is gone. Outputs that stay take the connector's new EDID and mode list.
+    pub(crate) fn reprobe_connectors(&mut self) -> Result<Vec<u32>, String> {
+        self.resources = Self::list_resources(&self.fd)?;
+        let connectors = &self.resources.connectors;
+        let gone = unplugged_outputs(
+            self.outputs
+                .iter()
+                .filter(|(_, output)| !output.unplugged)
+                .map(|(id, output)| (*id, output.in_use.connector.handler, output.drm_mode)),
+            connectors,
+        );
+        for (crtc_id, output) in &mut self.outputs {
+            if output.unplugged || gone.contains(crtc_id) {
+                continue;
+            }
+            if let Some(connector) = connectors.get(&output.in_use.connector.handler) {
+                output.in_use.connector = connector.clone();
+            }
+        }
+        Ok(gone)
+    }
+
+    /// Switch an unplugged output's CRTC off. The entry stays until
+    /// `drop_unplugged_output`, after the output's models have stopped.
+    pub(crate) fn disable_unplugged_output(&mut self, drm_crtc_id: u32) {
+        if let Some(output) = self.output_mut(drm_crtc_id) {
+            output.unplugged = true;
+        }
+        if let Err(error) = self.deactivate_output_crtc(drm_crtc_id) {
+            log::warn!("failed to disable the CRTC {drm_crtc_id} of an unplugged output: {error}");
+        }
+    }
+
+    /// Release the buffers, cursor planes and blobs of an output `disable_unplugged_output`
+    /// switched off, which frees its CRTC for another connector.
+    pub(crate) fn drop_unplugged_output(&mut self, drm_crtc_id: u32) {
+        if !self
+            .output(drm_crtc_id)
+            .is_some_and(|output| output.unplugged)
+        {
+            return;
+        }
+        let staged = self
+            .output_mut(drm_crtc_id)
+            .and_then(|output| output.staged_mode.take());
+        if let Some(staged) = staged {
+            self.discard_prepared_mode(staged);
+        }
+        self.renderer.make_current();
+        let Some(output) = self.outputs.remove(&drm_crtc_id) else {
+            return;
+        };
+        let blobs = [
+            output.held_hdr_blob,
+            output.color_state.gamma_blob_id,
+            output.color_state.ctm_blob_id,
+        ];
+        for blob in blobs.into_iter().flatten() {
+            let _ = self.fd.destroy_property_blob(blob);
+        }
+        drop(output);
+        self.scanout_feedback_dirty = true;
+    }
+
+    /// Create an output for every connected connector that has none, on a CRTC no
+    /// output uses, the way startup does. Returns the CRTC ids of the new outputs.
+    pub(crate) fn add_connected_outputs(
+        &mut self,
+        color: impl Fn(&str) -> crate::config::OutputColorConfig,
+    ) -> Vec<u32> {
+        self.renderer.make_current();
+        let added = Self::init_drm_outputs(
+            &self.fd,
+            self.renderer.as_mut(),
+            &self.gbm,
+            &self.resources,
+            &self.outputs,
+            &color,
+        );
+        let crtc_ids: Vec<u32> = added.keys().copied().collect();
+        self.outputs.extend(added);
+        for drm_crtc_id in &crtc_ids {
+            self.initialize_cursor_plane_slots(*drm_crtc_id);
+        }
+        if !crtc_ids.is_empty() {
+            self.scanout_feedback_dirty = true;
+        }
+        crtc_ids
     }
 
     /// Best-effort atomic disable of every active output. A failed commit does
@@ -5193,12 +5318,34 @@ impl Drm {
         renderer: &mut dyn Renderer,
         gbm: &GbmDevice,
         drm_resources: &DrmResources,
+        existing: &BTreeMap<u32, DrmOutput>,
         color_for: &impl Fn(&str) -> crate::config::OutputColorConfig,
     ) -> BTreeMap<u32, DrmOutput> {
-        let DrmResources { planes, crtcs, connectors, .. } = drm_resources;
+        // Startup has no output yet. A hotplug leaves the outputs that exist alone:
+        // their connectors are not candidates and their CRTCs are not free.
+        let connectors: BTreeMap<_, _> = drm_resources
+            .connectors
+            .iter()
+            .filter(|(handle, _)| {
+                !existing
+                    .values()
+                    .any(|output| !output.unplugged && output.in_use.connector.handler == **handle)
+            })
+            .map(|(handle, connector)| (*handle, connector.clone()))
+            .collect();
+        let crtcs: BTreeMap<_, _> = drm_resources
+            .crtcs
+            .iter()
+            .filter(|(handle, _)| {
+                !existing
+                    .values()
+                    .any(|output| output.in_use.crtc.handle == **handle)
+            })
+            .map(|(handle, crtc)| (*handle, crtc.clone()))
+            .collect();
         let mut outputs = BTreeMap::new();
-        let selected = Self::find_valid_connectors(connectors, crtcs, planes);
-        Self::reset_stale_pipelines(drm, drm_resources, &selected);
+        let selected = Self::find_valid_connectors(&connectors, &crtcs, &drm_resources.planes);
+        Self::reset_stale_pipelines(drm, drm_resources, &crtcs, &selected);
         for in_use in selected {
             let drm_crtc_id = in_use.crtc_id();
             let name = in_use.connector.interface_name.clone();
@@ -5380,6 +5527,7 @@ impl Drm {
             last_content_type_write: None,
             crtc_powered: true,
             layout_disabled: false,
+            unplugged: false,
         })
     }
 
@@ -5695,9 +5843,11 @@ impl Drm {
     fn reset_stale_pipelines(
         drm: &DrmFd,
         drm_resources: &DrmResources,
+        free_crtcs: &BTreeMap<crtc::Handle, Crtc>,
         selected: &[ConnectorInUse],
     ) {
-        let reset = crtcs_to_reset(selected);
+        let mut reset = crtcs_to_reset(selected);
+        reset.retain(|crtc| free_crtcs.contains_key(crtc));
         if reset.is_empty() {
             return;
         }
@@ -8492,7 +8642,7 @@ pub(crate) fn quiesce_backend(state: &mut State, dispatcher: &mut Dispatcher, dr
     }
 }
 
-fn quiesce_output(
+pub(crate) fn quiesce_output(
     state: &mut State,
     dispatcher: &mut Dispatcher,
     drm_id: DrmId,
@@ -16033,6 +16183,42 @@ mod crtc_assignment_tests {
         .collect();
         let selected = Drm::find_valid_connectors(&connectors, &crtcs, &planes);
         assert_eq!(crtcs_to_reset(&selected), BTreeSet::from([crtc_handle(40), crtc_handle(41)]));
+    }
+
+    fn test_mode(width: u16, height: u16) -> drm::control::Mode {
+        let mut raw: drm_ffi::drm_sys::drm_mode_modeinfo = unsafe { std::mem::zeroed() };
+        raw.hdisplay = width;
+        raw.vdisplay = height;
+        // `Mode` wraps the same C struct from the drm crate's own bindings.
+        unsafe { std::mem::transmute::<_, drm::control::Mode>(raw) }
+    }
+
+    #[test]
+    fn a_reprobe_reports_outputs_whose_monitor_left_or_changed() {
+        use connector::State::{Connected, Disconnected};
+
+        let with_modes = |(handle, mut connector): (connector::Handle, Connector),
+                          modes: &[(u16, u16)]| {
+            connector.modes = modes.iter().map(|(w, h)| test_mode(*w, *h)).collect();
+            (handle, connector)
+        };
+        let connectors: BTreeMap<_, _> = [
+            with_modes(test_connector(7, Connected, &[40], Some(40)), &[(1920, 1080), (1280, 720)]),
+            with_modes(test_connector(8, Disconnected, &[41], Some(41)), &[]),
+            // Another monitor on the same connector: the old mode is not offered.
+            with_modes(test_connector(9, Connected, &[42], Some(42)), &[(2560, 1440)]),
+        ]
+        .into_iter()
+        .collect();
+        let handle = |id| connector::Handle::from(raw(id));
+        let outputs = [
+            (40, handle(7), test_mode(1920, 1080)),
+            (41, handle(8), test_mode(1920, 1080)),
+            (42, handle(9), test_mode(1920, 1080)),
+            // The connector object itself is gone (MST).
+            (43, handle(10), test_mode(1920, 1080)),
+        ];
+        assert_eq!(super::unplugged_outputs(outputs.into_iter(), &connectors), [41, 42, 43]);
     }
 
     #[test]

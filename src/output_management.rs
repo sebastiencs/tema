@@ -418,7 +418,7 @@ fn discard_all(state: &State, tested: &[(OutputId, u64)]) {
 
 /// Relayout and pointer clamp after outputs left the layout (they are not in the
 /// `changed` list given to `publish_output_changes`).
-fn publish_layout_after_disable(state: &mut State, dispatcher: &mut Dispatcher) {
+pub(crate) fn publish_layout_after_disable(state: &mut State, dispatcher: &mut Dispatcher) {
     state.mark_all_workspaces_dirty();
     for seat in state.seats.ids() {
         crate::seat::clamp_pointer_to_outputs(state, seat);
