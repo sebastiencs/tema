@@ -8,7 +8,11 @@
 //! queued copy once. The five capture globals are advertised at their implemented versions. Hyprland's screencopy
 //! permission prompt is intentionally not copied.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    os::fd::OwnedFd,
+    rc::Rc,
+};
 
 use crate::{
     clients::{Client, ClientAction, ClientDispatcher, ClientId, Resolved},
@@ -19,7 +23,7 @@ use crate::{
     },
     region::RectI,
     runner::Dispatcher,
-    state::{OutputId, State},
+    state::{DrmId, OutputId, State},
     wayland_objects::{
         ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
         zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1,
@@ -94,8 +98,19 @@ pub struct CaptureJobRequest {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CaptureJobStatus {
     Queued,
+    /// A dma-buf copy is on the GPU. `CaptureJob::fence` signals when it is done.
+    Rendering,
     Written,
     Failed,
+}
+
+/// Where a job's pixels go.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CaptureBufferKind {
+    /// Written on the CPU from a readback.
+    Shm,
+    /// Drawn on the GPU by the device that advertised the constraints.
+    Dmabuf { device: DrmId },
 }
 
 #[derive(Clone, Debug)]
@@ -111,6 +126,12 @@ struct CaptureJob {
     pixel_rect: Option<CapturePixelRect>,
     logical_region: Option<(i32, i32, i32, i32)>,
     with_damage: bool,
+    kind: CaptureBufferKind,
+    /// Fence of a dma-buf copy still on the GPU. `start_capture_fence_waiters` takes it.
+    fence: Option<Rc<OwnedFd>>,
+    /// The dma-buf could not be used as a render target: ext-image-copy reports
+    /// `buffer_constraints`.
+    buffer_rejected: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -386,11 +407,41 @@ impl CaptureRegistry {
     }
 
     pub(crate) fn forget_ext_frame(&mut self, frame: Resolved<ExtImageCopyCaptureFrameV1Id>) {
+        let finished: Vec<CaptureJobId> = self
+            .ext_frames
+            .iter()
+            .filter(|slot| slot.frame == frame)
+            .filter_map(|slot| slot.job)
+            .filter(|job| {
+                self.jobs.get(job).is_some_and(|job| {
+                    !matches!(job.status, CaptureJobStatus::Queued | CaptureJobStatus::Rendering)
+                })
+            })
+            .collect();
+        for job in finished {
+            self.jobs.remove(&job);
+            self.samples.remove(&job);
+        }
         self.ext_frames.retain(|slot| slot.frame != frame);
         self.retain_pending(|item| !matches!(item, Pending::FailExtFrame(id) if *id == frame));
     }
 
     pub(crate) fn forget_screencopy(&mut self, frame: Resolved<ZwlrScreencopyFrameV1Id>) {
+        let finished: Vec<CaptureJobId> = self
+            .screencopy
+            .iter()
+            .filter(|slot| slot.frame == frame)
+            .filter_map(|slot| slot.job)
+            .filter(|job| {
+                self.jobs.get(job).is_some_and(|job| {
+                    !matches!(job.status, CaptureJobStatus::Queued | CaptureJobStatus::Rendering)
+                })
+            })
+            .collect();
+        for job in finished {
+            self.jobs.remove(&job);
+            self.samples.remove(&job);
+        }
         self.screencopy.retain(|slot| slot.frame != frame);
         self.retain_pending(|item| !matches!(item, Pending::FailScreencopy(id) if *id == frame));
     }
@@ -498,6 +549,8 @@ pub enum CaptureQueueError {
     EmptyRegion,
     /// The session is protected, so a toplevel image would expose the hidden desktop.
     Protected,
+    /// The dma-buf does not fit this source's constraints, or no device can draw it.
+    Dmabuf(crate::capture_dmabuf::CaptureDmabufError),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -519,22 +572,50 @@ pub(crate) fn submit_capture(
     if !target_is_live(state, request.target) {
         return Err(CaptureQueueError::SourceGone);
     }
-    if state
-        .capture
-        .jobs
-        .values()
-        .any(|job| job.status == CaptureJobStatus::Queued && job.buffer == request.buffer)
-    {
+    if state.capture.jobs.values().any(|job| {
+        matches!(job.status, CaptureJobStatus::Queued | CaptureJobStatus::Rendering)
+            && job.buffer == request.buffer
+    }) {
         return Err(CaptureQueueError::BufferBusy);
     }
     let Some(buffer) = request.buffer.try_ref(state) else {
         return Err(CaptureQueueError::BufferGone);
     };
-    buffer
-        .content()
-        .begin_capture_write(request.width, request.height)
-        .map_err(CaptureQueueError::Buffer)?;
-    let outputs = schedule_capture(state, dispatcher, request.target);
+    let content = buffer.content().clone();
+    let kind = if content.dmabuf().is_some() {
+        let Some(constraints) = crate::capture_dmabuf::dmabuf_constraints(state, request.target)
+        else {
+            return Err(CaptureQueueError::Dmabuf(
+                crate::capture_dmabuf::CaptureDmabufError::NoDevice,
+            ));
+        };
+        crate::capture_dmabuf::validate_capture_dmabuf(
+            &content,
+            request.width,
+            request.height,
+            &constraints,
+            false,
+        )
+        .map_err(CaptureQueueError::Dmabuf)?;
+        CaptureBufferKind::Dmabuf { device: constraints.drm_id }
+    } else {
+        content
+            .begin_capture_write(request.width, request.height)
+            .map_err(CaptureQueueError::Buffer)?;
+        CaptureBufferKind::Shm
+    };
+    let outputs = match (kind, request.target) {
+        (CaptureBufferKind::Dmabuf { device }, CaptureTarget::Toplevel(key)) => {
+            let Some(output_id) = toplevel_dmabuf_render_output(state, key, device) else {
+                return Err(CaptureQueueError::Dmabuf(
+                    crate::capture_dmabuf::CaptureDmabufError::NoDevice,
+                ));
+            };
+            crate::drm::request_outputs(state, [output_id], dispatcher);
+            vec![output_id]
+        }
+        _ => schedule_capture(state, dispatcher, request.target),
+    };
     state.capture.next_job = state.capture.next_job.saturating_add(1);
     let id = CaptureJobId(state.capture.next_job);
     state.capture.jobs.insert(
@@ -550,6 +631,9 @@ pub(crate) fn submit_capture(
             pixel_rect: None,
             logical_region: None,
             with_damage: false,
+            kind,
+            fence: None,
+            buffer_rejected: false,
         },
     );
     Ok(id)
@@ -621,6 +705,57 @@ pub(crate) fn fail_capture(state: &mut State, job_id: CaptureJobId) -> CaptureFi
     CaptureFinish::Failed
 }
 
+/// A dma-buf copy's fence signaled (`ok`) or could not be waited on. Publishes the frame.
+pub(crate) fn finish_dmabuf_capture(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    job_id: CaptureJobId,
+    ok: bool,
+) {
+    let Some(job) = state.capture.jobs.get_mut(&job_id) else {
+        return;
+    };
+    if job.status != CaptureJobStatus::Rendering {
+        return;
+    }
+    job.status = if ok { CaptureJobStatus::Written } else { CaptureJobStatus::Failed };
+    job.fence = None;
+    publish_screencopy(state, dispatcher);
+    publish_ext_frames(state, dispatcher);
+}
+
+/// Start one fence waiter for every dma-buf copy whose fence nobody polls yet.
+pub(crate) fn start_capture_fence_waiters(state: &mut State, dispatcher: &mut Dispatcher) {
+    let mut waits = Vec::new();
+    for (job_id, job) in state.capture.jobs.iter_mut() {
+        if job.status != CaptureJobStatus::Rendering {
+            continue;
+        }
+        let Some(fence) = job.fence.take() else {
+            continue;
+        };
+        match fence.try_clone() {
+            Ok(fence) => waits.push((*job_id, fence)),
+            Err(error) => {
+                log::warn!("capture fence dup failed ({error}); waiting on the CPU");
+                if let Err(error) =
+                    crate::sync::wait_sync_file_cpu(std::os::fd::AsFd::as_fd(&*fence))
+                {
+                    log::warn!("capture fence CPU wait failed: {error}");
+                }
+                job.status = CaptureJobStatus::Written;
+            }
+        }
+    }
+    for (job_id, fence) in waits {
+        let waiter_id = crate::capture_dmabuf::fresh_fence_waiter_id();
+        dispatcher.start_model(
+            waiter_id,
+            crate::capture_dmabuf::CaptureFenceWaiter::new(waiter_id, job_id, fence),
+        );
+    }
+}
+
 fn fail_queued_jobs(state: &mut State, target: CaptureTarget) {
     for job in state.capture.jobs.values_mut() {
         if job.status == CaptureJobStatus::Queued && job.target == target {
@@ -674,6 +809,33 @@ fn outputs_for_toplevel(state: &State, key: ToplevelKey) -> Vec<OutputId> {
         return Vec::new();
     };
     state.outputs_intersecting_rect(bounds)
+}
+
+/// Output that renders a dma-buf toplevel copy: one the toplevel is on, of `device`, else
+/// any enabled and powered output of `device`. Its scanout is never sampled; only the
+/// device matters. Powered matters: `render_frame` does nothing for an unlit output.
+fn toplevel_dmabuf_render_output(
+    state: &State,
+    key: ToplevelKey,
+    device: DrmId,
+) -> Option<OutputId> {
+    outputs_for_toplevel(state, key)
+        .into_iter()
+        .find(|output_id| {
+            state
+                .outputs
+                .try_get(*output_id)
+                .is_some_and(|output| output.powered && output.backend.drm_id == device)
+        })
+        .or_else(|| {
+            state
+                .outputs
+                .iter()
+                .find(|(_, output)| {
+                    output.enabled && output.powered && output.backend.drm_id == device
+                })
+                .map(|(output_id, _)| output_id)
+        })
 }
 
 pub(crate) fn output_sample_pending(capture: &CaptureRegistry, output_id: OutputId) -> bool {
@@ -745,7 +907,7 @@ pub(crate) fn publish_screencopy(state: &mut State, dispatcher: &mut Dispatcher)
             }
             let job = slot.job?;
             let status = state.capture.jobs.get(&job)?.status;
-            if status == CaptureJobStatus::Queued {
+            if matches!(status, CaptureJobStatus::Queued | CaptureJobStatus::Rendering) {
                 return None;
             }
             Some((slot.frame, job))
@@ -782,7 +944,7 @@ pub(crate) fn publish_ext_frames(state: &mut State, dispatcher: &mut Dispatcher)
             }
             let job = slot.job?;
             let status = state.capture.jobs.get(&job)?.status;
-            if status == CaptureJobStatus::Queued {
+            if matches!(status, CaptureJobStatus::Queued | CaptureJobStatus::Rendering) {
                 return None;
             }
             Some((slot.frame, job))
@@ -813,6 +975,9 @@ fn ext_failure_reason(state: &State, job_id: CaptureJobId) -> u32 {
     let Some(job) = state.capture.jobs.get(&job_id) else {
         return FailureReason::Unknown as u32;
     };
+    if job.buffer_rejected {
+        return FailureReason::BufferConstraints as u32;
+    }
     if !target_is_live(state, job.target) {
         return FailureReason::Stopped as u32;
     }
@@ -2514,6 +2679,8 @@ pub fn deliver(client: &mut Client, state: &mut State, dispatcher: &mut ClientDi
                         frame.fail_reason(reason, dispatcher);
                     }
                 }
+                state.capture.jobs.remove(&job);
+                state.capture.samples.remove(&job);
             }
             Pending::CursorLeft(cursor) => {
                 if let Some(cursor) = cursor.try_ref_mut(state) {
@@ -2535,6 +2702,8 @@ pub fn deliver(client: &mut Client, state: &mut State, dispatcher: &mut ClientDi
                         frame.fail(dispatcher);
                     }
                 }
+                state.capture.jobs.remove(&job);
+                state.capture.samples.remove(&job);
             }
             Pending::CloseHandle(handle) => {
                 if let Some(handle) = handle.try_ref_mut(state) {
@@ -3666,6 +3835,8 @@ mod tests {
         );
         publish_screencopy(&mut state, &mut dispatcher);
         test_deliver(&mut client, &mut state, &mut dispatcher);
+        assert!(state.capture.jobs.is_empty());
+        assert!(state.capture.samples.is_empty());
         assert!(test_sent_arg(&dispatcher, 9, 1, 0));
         assert!(test_sent_arg(&dispatcher, 9, 4, 0));
         assert!(test_sent(&dispatcher, 9, 2));
@@ -4338,6 +4509,8 @@ mod tests {
             .begin_capture_write(2, 2)
             .unwrap();
         assert_eq!(stored.as_slice()[..4], [4, 5, 6, 7]);
+        assert!(state.capture.jobs.is_empty());
+        assert!(state.capture.samples.is_empty());
     }
 
     #[test]
@@ -4881,6 +5054,381 @@ mod tests {
                 .unwrap(),
             )
             .0
+    }
+
+    fn insert_dmabuf_buffer(
+        client: &mut crate::clients::Client,
+        state: &mut State,
+        id: u32,
+        width: i32,
+        height: i32,
+        format: &'static crate::drm::Format,
+        modifier: crate::drm::Modifier,
+    ) -> Resolved<WlBufferId> {
+        let fd = std::os::fd::OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let dmabuf = crate::dmabuf::DmaBuf {
+            id: crate::dmabuf::DmaBufId::next(),
+            width,
+            height,
+            format,
+            modifier,
+            planes: Box::new([crate::dmabuf::DmaBufPlane {
+                offset: 0,
+                stride: (width as u32) * 4,
+                fd,
+            }]),
+            sampling_device: None,
+        };
+        client
+            .insert_object(
+                state,
+                WlBuffer::new_dmabuf(crate::wayland_objects::wl_buffer::NewDmabufWlBufferParams {
+                    id: WlBufferId::from(id),
+                    dmabuf,
+                    y_inverted: false,
+                    import_rejected: false,
+                })
+                .unwrap(),
+            )
+            .0
+    }
+
+    fn pipe_pair() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        unsafe {
+            (std::os::fd::OwnedFd::from_raw_fd(fds[0]), std::os::fd::OwnedFd::from_raw_fd(fds[1]))
+        }
+    }
+
+    fn xrgb_constraints(modifiers: &[u64]) -> crate::capture_dmabuf::CaptureDmabufConstraints {
+        crate::capture_dmabuf::test_constraints(&[(drm::buffer::DrmFourcc::Xrgb8888, modifiers)])
+    }
+
+    #[test]
+    fn submit_capture_checks_a_dmabuf_against_the_device() {
+        use crate::capture_dmabuf::CaptureDmabufError;
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        let buffer = insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        let request = CaptureJobRequest {
+            target: CaptureTarget::Output(output_id),
+            buffer,
+            width: 640,
+            height: 480,
+            cursor: CaptureCursor::Hidden,
+        };
+        assert_eq!(
+            submit_capture(&mut state, &mut dispatcher, request),
+            Err(CaptureQueueError::Dmabuf(CaptureDmabufError::NoDevice))
+        );
+        state.capture_dmabuf_override = Some(crate::capture_dmabuf::test_constraints(&[(
+            drm::buffer::DrmFourcc::Argb8888,
+            &[0],
+        )]));
+        assert_eq!(
+            submit_capture(&mut state, &mut dispatcher, request),
+            Err(CaptureQueueError::Dmabuf(CaptureDmabufError::Format))
+        );
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let small = CaptureJobRequest { width: 320, ..request };
+        assert_eq!(
+            submit_capture(&mut state, &mut dispatcher, small),
+            Err(CaptureQueueError::Dmabuf(CaptureDmabufError::Size))
+        );
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0x0100_0000_0000_0001]));
+        let job = submit_capture(&mut state, &mut dispatcher, request).unwrap();
+        assert_eq!(
+            state.capture.jobs[&job].kind,
+            CaptureBufferKind::Dmabuf { device: DrmId::from(1usize) }
+        );
+        assert_eq!(
+            submit_capture(&mut state, &mut dispatcher, request),
+            Err(CaptureQueueError::BufferBusy)
+        );
+    }
+
+    #[test]
+    fn a_rendering_dmabuf_job_is_busy_unpublished_and_finished_by_its_fence() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        let buffer = insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let request = CaptureJobRequest {
+            target: CaptureTarget::Output(output_id),
+            buffer,
+            width: 640,
+            height: 480,
+            cursor: CaptureCursor::Hidden,
+        };
+        let job = submit_capture(&mut state, &mut dispatcher, request).unwrap();
+        let (read, _write) = pipe_pair();
+        {
+            let entry = state.capture.jobs.get_mut(&job).unwrap();
+            entry.status = CaptureJobStatus::Rendering;
+            entry.fence = Some(Rc::new(read));
+        }
+        assert_eq!(
+            submit_capture(&mut state, &mut dispatcher, request),
+            Err(CaptureQueueError::BufferBusy)
+        );
+        start_capture_fence_waiters(&mut state, &mut dispatcher);
+        assert!(dispatcher
+            .test_has_queued_action::<crate::capture_dmabuf::CaptureFenceWaiterAction>(
+                |action| matches!(action, crate::capture_dmabuf::CaptureFenceWaiterAction::Start)
+            ));
+        assert!(state.capture.jobs[&job].fence.is_none());
+        start_capture_fence_waiters(&mut state, &mut dispatcher);
+        assert_eq!(
+            dispatcher.test_count_queued_action::<crate::capture_dmabuf::CaptureFenceWaiterAction>(
+                |action| matches!(action, crate::capture_dmabuf::CaptureFenceWaiterAction::Start)
+            ),
+            1
+        );
+        finish_dmabuf_capture(&mut state, &mut dispatcher, job, true);
+        assert_eq!(state.capture.jobs[&job].status, CaptureJobStatus::Written);
+        finish_dmabuf_capture(&mut state, &mut dispatcher, job, false);
+        assert_eq!(state.capture.jobs[&job].status, CaptureJobStatus::Written);
+    }
+
+    #[test]
+    fn a_capture_fence_waiter_polls_and_fails_its_job_on_error() {
+        use crate::capture_dmabuf::{
+            CaptureFenceWaiter, CaptureFenceWaiterAction, CaptureFenceWaiterId,
+        };
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        let buffer = insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let request = CaptureJobRequest {
+            target: CaptureTarget::Output(output_id),
+            buffer,
+            width: 640,
+            height: 480,
+            cursor: CaptureCursor::Hidden,
+        };
+        let job = submit_capture(&mut state, &mut dispatcher, request).unwrap();
+        let (read, _write) = pipe_pair();
+        state.capture.jobs.get_mut(&job).unwrap().status = CaptureJobStatus::Rendering;
+        let id = CaptureFenceWaiterId::from(9u64);
+        let mut waiter = CaptureFenceWaiter::new(id, job, read);
+        waiter
+            .process(&mut state, CaptureFenceWaiterAction::Start, &mut dispatcher)
+            .unwrap();
+        assert!(dispatcher.test_has_queued_action::<crate::io_uring::model::IoUringAction>(
+            |action| matches!(action, crate::io_uring::model::IoUringAction::Poll { .. })
+        ));
+        waiter
+            .process(&mut state, CaptureFenceWaiterAction::Failed, &mut dispatcher)
+            .unwrap();
+        assert_eq!(state.capture.jobs[&job].status, CaptureJobStatus::Failed);
+        assert!(dispatcher.test_stop_queued(id));
+
+        let second = submit_capture(&mut state, &mut dispatcher, request).unwrap();
+        state.capture.jobs.get_mut(&second).unwrap().status = CaptureJobStatus::Rendering;
+        let (read, _write) = pipe_pair();
+        let second_id = CaptureFenceWaiterId::from(10u64);
+        let mut waiter = CaptureFenceWaiter::new(second_id, second, read);
+        waiter
+            .process(&mut state, CaptureFenceWaiterAction::Start, &mut dispatcher)
+            .unwrap();
+        waiter
+            .process(&mut state, CaptureFenceWaiterAction::Ready, &mut dispatcher)
+            .unwrap();
+        assert!(dispatcher.test_has_queued_action::<crate::io_uring::model::IoUringAction>(
+            |action| matches!(action, crate::io_uring::model::IoUringAction::PollRemove { .. })
+        ));
+        assert_eq!(state.capture.jobs[&second].status, CaptureJobStatus::Written);
+    }
+
+    #[test]
+    fn destroying_a_finished_frame_drops_its_job() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = state.insert_output(test_output_drm1(0, 0, 2, 2));
+        client.insert_object(
+            &mut state,
+            WlOutput::new(WlOutputId::from(OUTPUT_OBJECT), output_id, 4),
+        );
+        client.insert_object(
+            &mut state,
+            ExtOutputImageCaptureSourceManagerV1::new(
+                ExtOutputImageCaptureSourceManagerV1Id::from(30),
+            ),
+        );
+        let mut event = test_request(30, 0, 2);
+        event.id(ExtImageCaptureSourceV1Id::from(31));
+        event.id(WlOutputId::from(OUTPUT_OBJECT));
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ExtOutputImageCaptureSourceManagerV1Id::from(30),
+            event,
+        );
+        insert_buffer(&mut client, &mut state);
+        client.insert_object(
+            &mut state,
+            ExtImageCopyCaptureManagerV1::new(ExtImageCopyCaptureManagerV1Id::from(32)),
+        );
+        let mut event = test_request(32, 0, 3);
+        event.id(ExtImageCopyCaptureSessionV1Id::from(33));
+        event.id(ExtImageCaptureSourceV1Id::from(31));
+        event.uint(1);
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ExtImageCopyCaptureManagerV1Id::from(32),
+            event,
+        );
+        let mut frame = test_request(33, 0, 1);
+        frame.id(ExtImageCopyCaptureFrameV1Id::from(34));
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ExtImageCopyCaptureSessionV1Id::from(33),
+            frame,
+        );
+        let attach = with_id(test_request(34, 1, 1), WlBufferId::from(BUFFER));
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ExtImageCopyCaptureFrameV1Id::from(34),
+            attach,
+        );
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ExtImageCopyCaptureFrameV1Id::from(34),
+            test_request(34, 3, 0),
+        );
+        let specs = output_copy_specs(&state.capture, &state.objects, output_id);
+        assert_eq!(specs.len(), 1);
+        apply_rendered_output(
+            &mut state.capture,
+            &state.objects,
+            output_id,
+            2,
+            2,
+            crate::state::FractionalScale::ONE,
+            0,
+            &[CapturePixelRect { x: 0, y: 0, width: 2, height: 2 }],
+            vec![RenderedOutputCopy {
+                job_id: specs[0].job_id,
+                bytes: vec![4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7],
+                stride: specs[0].stride,
+                read_ok: true,
+            }],
+            CaptureTimestamp { sec: 9, nsec: 8 },
+        );
+        assert!(!state.capture.jobs.is_empty());
+        test_dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ExtImageCopyCaptureFrameV1Id::from(34),
+            test_request(34, 0, 0),
+        );
+        assert!(state.capture.jobs.is_empty());
+        assert!(state.capture.samples.is_empty());
+    }
+
+    #[test]
+    fn a_rejected_dmabuf_reports_buffer_constraints() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        let buffer = insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            40,
+            640,
+            480,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let job = submit_capture(
+            &mut state,
+            &mut dispatcher,
+            CaptureJobRequest {
+                target: CaptureTarget::Output(output_id),
+                buffer,
+                width: 640,
+                height: 480,
+                cursor: CaptureCursor::Hidden,
+            },
+        )
+        .unwrap();
+        let entry = state.capture.jobs.get_mut(&job).unwrap();
+        entry.status = CaptureJobStatus::Failed;
+        entry.buffer_rejected = true;
+        assert_eq!(
+            ext_failure_reason(&state, job),
+            crate::protocol_generated::ext_image_copy_capture_frame_v1::FailureReason::BufferConstraints
+                as u32
+        );
+    }
+
+    #[test]
+    fn a_dmabuf_toplevel_job_renders_on_an_output_of_its_device() {
+        let (mut client, mut dispatcher, mut state) = client_state();
+        let output_id = insert_output(&mut client, &mut state);
+        let key = announce_toplevel(&mut state, &mut dispatcher, "Terminal", "app");
+        let buffer = insert_dmabuf_buffer(
+            &mut client,
+            &mut state,
+            41,
+            1,
+            1,
+            crate::drm::XRGB8888,
+            crate::drm::Modifier::LINEAR,
+        );
+        let request = CaptureJobRequest {
+            target: CaptureTarget::Toplevel(key),
+            buffer,
+            width: 1,
+            height: 1,
+            cursor: CaptureCursor::Hidden,
+        };
+        state.capture_dmabuf_override = Some(crate::capture_dmabuf::CaptureDmabufConstraints {
+            drm_id: DrmId::from(2usize),
+            ..xrgb_constraints(&[0])
+        });
+        assert_eq!(
+            submit_capture(&mut state, &mut dispatcher, request),
+            Err(CaptureQueueError::Dmabuf(crate::capture_dmabuf::CaptureDmabufError::NoDevice))
+        );
+        state.capture_dmabuf_override = Some(xrgb_constraints(&[0]));
+        let job = submit_capture(&mut state, &mut dispatcher, request).unwrap();
+        assert_eq!(state.capture.jobs[&job].outputs, vec![output_id]);
     }
 
     #[test]

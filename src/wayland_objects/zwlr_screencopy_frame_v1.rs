@@ -221,7 +221,11 @@ impl ZwlrScreencopyFrameV1 {
                 self.buffer = Some(buffer);
                 state.capture.bind_screencopy_job(self.id, job);
             }
-            Err(CaptureQueueError::Buffer(_) | CaptureQueueError::BufferGone) => {
+            Err(
+                CaptureQueueError::Buffer(_)
+                | CaptureQueueError::BufferGone
+                | CaptureQueueError::Dmabuf(_),
+            ) => {
                 client.protocol_violation_disconnect(
                     dispatcher,
                     self.id.into(),

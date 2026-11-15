@@ -6,17 +6,113 @@
 //! `ScreenshareFrame.cpp` `copyDmabuf`). A toplevel copy draws the toplevel's recipe straight
 //! into the client's buffer. See ARCHITECTURE.md 5.8.
 
+use std::{
+    io,
+    os::fd::{AsRawFd, OwnedFd},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
 use drm::buffer::DrmFourcc;
 
 use crate::{
     buffer_content::BufferContent,
-    capture::{CaptureTarget, ToplevelKey},
+    capture::{CaptureJobId, CaptureTarget, ToplevelKey},
     dmabuf::DmaBuf,
     drm::FormatKind,
+    io_uring::{model::IoUringAction, ring::RingId},
     protocol_generated::Array,
     render::{FormatSupport, Renderer},
+    runner::{Dispatcher, Model, Redispatcher},
     state::{DrmId, State},
 };
+
+model_instance_id!(pub(crate) CaptureFenceWaiterId => CaptureFenceWaiter);
+
+pub(crate) fn fresh_fence_waiter_id() -> CaptureFenceWaiterId {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    CaptureFenceWaiterId::from(NEXT_ID.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Polls the fence of one dma-buf capture copy, then completes the job.
+pub(crate) struct CaptureFenceWaiter {
+    waiter_id: CaptureFenceWaiterId,
+    job_id: CaptureJobId,
+    fence: OwnedFd,
+    /// The pending poll.
+    op_id: Option<RingId>,
+}
+
+#[derive(Debug)]
+pub(crate) enum CaptureFenceWaiterAction {
+    Start,
+    Ready,
+    Failed,
+    Stop,
+}
+
+impl CaptureFenceWaiter {
+    pub(crate) fn new(
+        waiter_id: CaptureFenceWaiterId,
+        job_id: CaptureJobId,
+        fence: OwnedFd,
+    ) -> Self {
+        Self { waiter_id, job_id, fence, op_id: None }
+    }
+}
+
+impl Model for CaptureFenceWaiter {
+    type Action = CaptureFenceWaiterAction;
+
+    const START: Option<Self::Action> = Some(CaptureFenceWaiterAction::Start);
+    const STOP: Option<Self::Action> = Some(CaptureFenceWaiterAction::Stop);
+
+    fn process(
+        &mut self,
+        state: &mut State,
+        action: Self::Action,
+        dispatcher: &mut Dispatcher,
+    ) -> std::result::Result<(), crate::runner::ModelFailure> {
+        match action {
+            CaptureFenceWaiterAction::Start => {
+                let op_id = RingId::fresh();
+                self.op_id = Some(op_id);
+                dispatcher.dispatch(IoUringAction::Poll {
+                    id: Some(op_id),
+                    fd: self.fence.as_raw_fd(),
+                    dispatch_to: Redispatcher::to_instance(
+                        self.waiter_id,
+                        |result: io::Result<crate::io_uring::ring::PollCompleted>| match result {
+                            Ok(_) => CaptureFenceWaiterAction::Ready,
+                            Err(error) => {
+                                log::warn!("capture fence poll failed: {:?}", error);
+                                CaptureFenceWaiterAction::Failed
+                            }
+                        },
+                    ),
+                });
+            }
+            CaptureFenceWaiterAction::Ready => {
+                // A poll is multishot: remove it.
+                if let Some(op_id) = self.op_id.take() {
+                    dispatcher.dispatch(IoUringAction::PollRemove { target: op_id });
+                }
+                crate::capture::finish_dmabuf_capture(state, dispatcher, self.job_id, true);
+                dispatcher.stop_model(self.waiter_id);
+            }
+            CaptureFenceWaiterAction::Failed => {
+                self.op_id = None;
+                crate::capture::finish_dmabuf_capture(state, dispatcher, self.job_id, false);
+                dispatcher.stop_model(self.waiter_id);
+            }
+            CaptureFenceWaiterAction::Stop => {
+                if let Some(op_id) = self.op_id.take() {
+                    dispatcher.dispatch(IoUringAction::PollRemove { target: op_id });
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Formats every capture can write, in advertising order. Same pair and order as
 /// `crate::drm::shm_capture_formats`.

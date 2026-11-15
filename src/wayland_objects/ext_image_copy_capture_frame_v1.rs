@@ -158,7 +158,8 @@ impl ExtImageCopyCaptureFrameV1 {
             Err(
                 CaptureQueueError::Buffer(_)
                 | CaptureQueueError::BufferGone
-                | CaptureQueueError::EmptyRegion,
+                | CaptureQueueError::EmptyRegion
+                | CaptureQueueError::Dmabuf(_),
             ) => {
                 self.fail_reason(
                     ext_image_copy_capture_frame_v1::FailureReason::BufferConstraints as u32,
