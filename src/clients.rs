@@ -3712,15 +3712,17 @@ fn refresh_surface_tree_outputs(
             .map(|render_state| (render_state.x, render_state.y))
             .unwrap_or_else(|| {
                 let (x, y) = surface_obj.root_position();
-                (base_x + x, base_y + y)
+                (base_x.saturating_add(x), base_y.saturating_add(y))
             });
         let current_position = surface_obj.current_subsurface_position();
         let next_outputs = render_state
             .as_ref()
             .map(|render_state| surface_intersecting_outputs(state, render_state))
             .unwrap_or_default();
-        let child_base =
-            (surface_origin.0 + current_position.0, surface_origin.1 + current_position.1);
+        let child_base = (
+            surface_origin.0.saturating_add(current_position.0),
+            surface_origin.1.saturating_add(current_position.1),
+        );
         log::debug!(
             "surface output refresh surface={:?} render={:?} child_base={:?} next_outputs={:?}",
             surface.object_id(),

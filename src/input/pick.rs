@@ -583,8 +583,8 @@ fn hit_test_subtree(
                 if let Some(hit) = hit_test_subtree(
                     state,
                     child_surface_id,
-                    surface_state.x + child_x,
-                    surface_state.y + child_y,
+                    surface_state.x.saturating_add(child_x),
+                    surface_state.y.saturating_add(child_y),
                     x,
                     y,
                 ) {
@@ -663,8 +663,8 @@ fn hit_test_lock_tree(
                 if let Some(hit) = hit_test_lock_tree(
                     state,
                     child_surface_id,
-                    surface_state.x + child_x,
-                    surface_state.y + child_y,
+                    surface_state.x.saturating_add(child_x),
+                    surface_state.y.saturating_add(child_y),
                     x,
                     y,
                 ) {

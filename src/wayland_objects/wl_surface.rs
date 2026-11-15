@@ -742,8 +742,16 @@ pub struct SurfaceOutputDelta {
 
 impl WlSurface {
     fn union_local_bounds(a: RectI, b: RectI) -> RectI {
-        RectI::from_extents(a.x.min(b.x), a.y.min(b.y), a.x2().max(b.x2()), a.y2().max(b.y2()))
-            .expect("union of non-empty rects should stay valid")
+        // Subsurface offsets are client controlled: the extents saturate
+        // instead of overflowing.
+        let x = a.x.min(b.x);
+        let y = a.y.min(b.y);
+        RectI {
+            x,
+            y,
+            width: a.x2().max(b.x2()).saturating_sub(x),
+            height: a.y2().max(b.y2()).saturating_sub(y),
+        }
     }
 
     pub(crate) fn local_surface_tree_bounds_from_ref(
@@ -9202,6 +9210,17 @@ mod tests {
             let mut parent = state.objects.grab_object::<WlSurface>(parent_object_id);
             assert!(!parent.apply_pending_tree_state(&mut state));
         }
+    }
+
+    #[test]
+    fn union_of_bounds_saturates_for_extreme_subsurface_offsets() {
+        let parent = RectI { x: 0, y: 0, width: 100, height: 100 };
+        let far_left = parent.translate(i32::MIN, 0).translate(0, i32::MAX);
+        let union = WlSurface::union_local_bounds(parent, far_left);
+        assert_eq!((union.x, union.y), (i32::MIN, 0));
+        assert_eq!((union.width, union.height), (i32::MAX, i32::MAX));
+        let union = WlSurface::union_local_bounds(far_left, parent);
+        assert_eq!((union.x, union.y), (i32::MIN, 0));
     }
 
     #[test]

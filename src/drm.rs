@@ -8670,7 +8670,7 @@ fn collect_lock_surface_snapshots(
                     continue;
                 };
                 let (x, y) = child_surface.current_subsurface_position();
-                (surface_state.x + x, surface_state.y + y)
+                (surface_state.x.saturating_add(x), surface_state.y.saturating_add(y))
             };
             collect_lock_surface_snapshots(
                 state,
@@ -8712,7 +8712,7 @@ fn collect_surface_snapshots(
                     continue;
                 };
                 let (x, y) = child_surface.current_subsurface_position();
-                (surface_state.x + x, surface_state.y + y)
+                (surface_state.x.saturating_add(x), surface_state.y.saturating_add(y))
             };
             collect_surface_snapshots(
                 state,

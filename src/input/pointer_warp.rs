@@ -64,15 +64,15 @@ fn surface_pick_rect(
     let (base_x, base_y) = if let Some(parent) = wl_surface.parent_surface().copied() {
         let (dx, dy) = wl_surface.current_subsurface_position();
         let parent_rect = surface_pick_rect(state, parent, depth + 1)?;
-        (parent_rect.x + dx, parent_rect.y + dy)
+        (parent_rect.x.saturating_add(dx), parent_rect.y.saturating_add(dy))
     } else if state.popup_parent_surface(surface).is_some() {
         state.surface_scene_origin(surface)?
     } else {
         (0, 0)
     };
     Some(SurfaceRect {
-        x: base_x + offset_x,
-        y: base_y + offset_y,
+        x: base_x.saturating_add(offset_x),
+        y: base_y.saturating_add(offset_y),
         width: size.width,
         height: size.height,
     })
