@@ -319,6 +319,41 @@ IPC: `{"request":"seats"}` lists seats, their focused window and devices;
 reports one seat (no `seat` means seat0). `temactl seats`,
 `temactl move-device DEVICE SEAT`, `temactl focused-window --seat NAME`.
 
+## 5.10 Transient seats
+
+`ext_transient_seat_manager_v1` lets a remote-desktop server such as wayvnc
+give each remote user a seat of their own. The manager and the `wl_seat` of
+every transient seat are hidden from sandboxed clients (`Global::sandbox_hidden`);
+Xwayland and other clients see them. `create` calls
+`seats::create_transient_seat`, which makes a seat named `transient-<n>` (`n`
+is never reused) with origin `Transient`. The `transient-` prefix is reserved:
+`[[seat]]` tables and IPC `move_device` reject it. A client may hold 8 live
+transient seats, and all clients together 32. Past either limit, when
+`State::client_allows_transient_seat` refuses, or when `create_seat` fails,
+the object gets `denied` and stays inert.
+
+The client's own registries receive the new `wl_seat` global
+(`Client::announce_global_now`) before `ready(global_name)`, so a roundtrip
+after `create` finds it. Every other client gets the global from the normal
+broadcast. A registry never hears of the same global twice.
+
+A transient seat starts with no device and no focus. Its pointer starts at the
+center of seat0's output. tema advertises pointer and keyboard capabilities
+from the start, although the spec says only virtual devices add them. The
+client binds the new `wl_seat` and creates `zwp_virtual_keyboard_v1` and
+`zwlr_virtual_pointer_v1` on it. Their input then reaches that seat only. The
+seat's cursor is drawn while it has a virtual pointer, and its keyboard focus
+follows its own clicks. Input on it also counts as activity on seat0, so
+idle clients bound to seat0 (swayidle) do not lock or blank under a remote
+user. Focus, the lock gate, clipboard and bindings follow the rules of 5.9;
+X focus stays seat0's. libinput devices never join a transient seat:
+`seat_for_device`, `apply_seat_config` and `move_input_to_seat` skip it, and
+a config reload leaves it alone.
+
+Destroying the `ext_transient_seat_v1`, or the client disconnecting, calls
+`remove_seat`. Destroying the manager keeps its seats. A virtual device left
+on a removed seat goes inert. IPC `seats` shows `"origin":"transient"`.
+
 ## 6. Linux Graphics Stack: The Lower Half
 
 This is the part that usually feels like a wall of acronyms:
