@@ -674,6 +674,7 @@ mod tests {
         crate::config::execute_action(
             &mut state,
             &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
             crate::config::CompositorAction::Close,
         );
 
@@ -713,6 +714,7 @@ mod tests {
         crate::config::execute_action(
             &mut state,
             &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
             crate::config::CompositorAction::Close,
         );
 

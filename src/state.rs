@@ -2046,13 +2046,14 @@ impl State {
 
     pub fn activate_adjacent_workspace(
         &mut self,
+        seat: SeatId,
         direction: WorkspaceTransitionDirection,
     ) -> Option<WorkspaceGroupId> {
         if self.session_lock.input_gated() {
             return None;
         }
         let output_id = self
-            .active_output_id()
+            .active_output_id_for_seat(seat)
             .or_else(|| self.fallback_output_id())?;
         let group_id = self.workspace_group_for_output(output_id)?;
         let (index, len) = {

@@ -26,6 +26,7 @@ use crate::{
     process::{ChildExit, ProcessEvent, ProcessManager, ProcessManagerAction, SpawnRequest},
     protocol_generated::WlSurfaceId,
     runner::{Dispatcher, Model, Redispatcher, ShutdownReason},
+    seats::SeatId,
     state::{FractionalScale, ManagedWindowMode, State, WorkspaceGroupId, WorkspaceId},
     window::WindowId,
     xkb::{KeyboardState, Xkb},
@@ -1750,15 +1751,20 @@ pub fn reload_from_disk(
 
 pub fn apply_general_settings(state: &mut State, dispatcher: &mut Dispatcher) {
     let general = state.config.general.clone();
-    let changed = state
-        .seats
-        .seat0
-        .set_cursor_theme(general.cursor_theme.clone(), general.cursor_size);
-    if changed {
-        dispatcher.dispatch(crate::xwayland::XwaylandAction::RefreshHints);
+    let mut changed_seat0 = false;
+    for seat in state.seats.ids() {
+        let changed =
+            state.seats[seat].set_cursor_theme(general.cursor_theme.clone(), general.cursor_size);
+        if seat == SeatId::SEAT0 {
+            changed_seat0 = changed;
+        }
+        if changed && state.seats[seat].cursor_is_visible() {
+            let position = state.seats[seat].pointer_position();
+            request_outputs_for_points(state, [position], dispatcher);
+        }
     }
-    if changed && state.seats.seat0.cursor_is_visible() {
-        request_outputs_for_points(state, [state.seats.seat0.pointer_position()], dispatcher);
+    if changed_seat0 {
+        dispatcher.dispatch(crate::xwayland::XwaylandAction::RefreshHints);
     }
 }
 
@@ -1786,7 +1792,12 @@ fn log_spawn(command: &str, event: &ProcessEvent) {
     }
 }
 
-pub fn execute_action(state: &mut State, dispatcher: &mut Dispatcher, action: CompositorAction) {
+pub fn execute_action(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+    action: CompositorAction,
+) {
     match action {
         CompositorAction::Spawn { command } => {
             let logged = command.clone();
@@ -1814,6 +1825,7 @@ pub fn execute_action(state: &mut State, dispatcher: &mut Dispatcher, action: Co
             activate_adjacent_workspace(
                 state,
                 dispatcher,
+                seat,
                 crate::visual_animation::WorkspaceTransitionDirection::Next,
             );
         }
@@ -1821,11 +1833,12 @@ pub fn execute_action(state: &mut State, dispatcher: &mut Dispatcher, action: Co
             activate_adjacent_workspace(
                 state,
                 dispatcher,
+                seat,
                 crate::visual_animation::WorkspaceTransitionDirection::Previous,
             );
         }
         CompositorAction::Close => {
-            let Some(window) = require_focused_window(state, "close") else {
+            let Some(window) = require_focused_window(state, seat, "close") else {
                 return;
             };
             if !state.request_window_close(window, dispatcher) {
@@ -1833,13 +1846,13 @@ pub fn execute_action(state: &mut State, dispatcher: &mut Dispatcher, action: Co
             }
         }
         CompositorAction::FocusNext => {
-            cycle_focused_workspace(state, dispatcher, FocusCycle::Next);
+            cycle_focused_workspace(state, dispatcher, seat, FocusCycle::Next);
         }
         CompositorAction::FocusPrevious => {
-            cycle_focused_workspace(state, dispatcher, FocusCycle::Previous);
+            cycle_focused_workspace(state, dispatcher, seat, FocusCycle::Previous);
         }
         CompositorAction::ToggleFloating => {
-            let Some(window) = require_focused_window(state, "toggle-floating") else {
+            let Some(window) = require_focused_window(state, seat, "toggle-floating") else {
                 return;
             };
             let floating = state
@@ -1847,12 +1860,12 @@ pub fn execute_action(state: &mut State, dispatcher: &mut Dispatcher, action: Co
                 .is_some_and(|managed| managed.mode == ManagedWindowMode::Floating);
             if state.set_window_floating(window, !floating) {
                 if let Some(root) = state.window_root_surface(window) {
-                    finish_root_mode_change(state, dispatcher, root);
+                    finish_root_mode_change(state, dispatcher, seat, root);
                 }
             }
         }
         CompositorAction::ToggleFullscreen => {
-            let Some(window) = require_focused_window(state, "toggle-fullscreen") else {
+            let Some(window) = require_focused_window(state, seat, "toggle-fullscreen") else {
                 return;
             };
             let fullscreen = state
@@ -1860,13 +1873,13 @@ pub fn execute_action(state: &mut State, dispatcher: &mut Dispatcher, action: Co
                 .is_some_and(|managed| managed.fullscreen);
             if state.set_window_fullscreen(window, !fullscreen) {
                 if let Some(root) = state.window_root_surface(window) {
-                    finish_root_mode_change(state, dispatcher, root);
+                    finish_root_mode_change(state, dispatcher, seat, root);
                 }
             }
         }
         CompositorAction::ToggleShortcutsInhibit => {
             crate::wayland_objects::zwp_keyboard_shortcuts_inhibitor_v1::toggle_focused(
-                state, dispatcher,
+                state, dispatcher, seat,
             );
         }
         CompositorAction::PowerOffOutputs => {
@@ -1876,10 +1889,10 @@ pub fn execute_action(state: &mut State, dispatcher: &mut Dispatcher, action: Co
             crate::output_power::set_all_outputs_power(state, dispatcher, true);
         }
         CompositorAction::WorkspaceIndex { index } => {
-            select_workspace_index(state, dispatcher, index);
+            select_workspace_index(state, dispatcher, seat, index);
         }
         CompositorAction::MoveToWorkspace { index } => {
-            move_focused_window_to_workspace(state, dispatcher, index);
+            move_focused_window_to_workspace(state, dispatcher, seat, index);
         }
     }
 }
@@ -1993,8 +2006,11 @@ pub(crate) struct ActiveWorkspaceGroup {
     pub workspace_id: WorkspaceId,
 }
 
-pub(crate) fn active_workspace_group(state: &State) -> Option<ActiveWorkspaceGroup> {
-    let output_id = state.active_output_id()?;
+pub(crate) fn active_workspace_group(
+    state: &State,
+    seat: crate::seats::SeatId,
+) -> Option<ActiveWorkspaceGroup> {
+    let output_id = state.active_output_id_for_seat(seat)?;
     let group_id = state.workspace_group_for_output(output_id)?;
     let workspace_id = state.active_workspace_for_group(group_id)?;
     Some(ActiveWorkspaceGroup { group_id, workspace_id })
@@ -2004,8 +2020,8 @@ pub(crate) fn active_workspace_group(state: &State) -> Option<ActiveWorkspaceGro
 ///
 /// Sway commands use the seat's focused container. A popup or subsurface here resolves to
 /// its managed toplevel. Layer-shell focus and a missing focus have no window.
-pub(crate) fn focused_managed_root(state: &State) -> Option<WindowId> {
-    let focus = state.seats.seat0.keyboard_focus()?;
+pub(crate) fn focused_managed_root(state: &State, seat: crate::seats::SeatId) -> Option<WindowId> {
+    let focus = state.seats[seat].keyboard_focus()?;
     let root = state.root_surface_for_surface(focus.surface)?;
     let window = state.window_for_root(root)?;
     state
@@ -2018,8 +2034,12 @@ pub(crate) fn focused_managed_root(state: &State) -> Option<WindowId> {
 ///
 /// Sway creates a workspace when a binding names one that does not exist. This compositor
 /// keeps the output's existing list, so index 0 and an index past that list are absent.
-pub(crate) fn workspace_at_index(state: &State, index: u32) -> Option<WorkspaceId> {
-    let active = active_workspace_group(state)?;
+pub(crate) fn workspace_at_index(
+    state: &State,
+    seat: crate::seats::SeatId,
+    index: u32,
+) -> Option<WorkspaceId> {
+    let active = active_workspace_group(state, seat)?;
     let zero_based = usize::try_from(index.checked_sub(1)?).ok()?;
     state
         .workspace_groups
@@ -2029,8 +2049,12 @@ pub(crate) fn workspace_at_index(state: &State, index: u32) -> Option<WorkspaceI
         .copied()
 }
 
-pub(crate) fn require_focused_window(state: &State, action: &str) -> Option<WindowId> {
-    let window = focused_managed_root(state);
+pub(crate) fn require_focused_window(
+    state: &State,
+    seat: crate::seats::SeatId,
+    action: &str,
+) -> Option<WindowId> {
+    let window = focused_managed_root(state, seat);
     if window.is_none() {
         log::info!("{action} ignored; no focused window");
     }
@@ -2039,10 +2063,11 @@ pub(crate) fn require_focused_window(state: &State, action: &str) -> Option<Wind
 
 pub(crate) fn require_workspace_index(
     state: &State,
+    seat: crate::seats::SeatId,
     action: &str,
     index: u32,
 ) -> Option<WorkspaceId> {
-    let workspace_id = workspace_at_index(state, index);
+    let workspace_id = workspace_at_index(state, seat, index);
     if workspace_id.is_none() {
         log::info!("{action} ignored; workspace index {index} is unavailable");
     }
@@ -2062,12 +2087,17 @@ enum FocusCycle {
 /// to the back of its band, so repeated previous walks floating windows when any exist.
 /// A floating raise-to-top would bounce between the top two windows, so the whole band
 /// rotates. Tiled windows keep their split slots and move through them.
-fn cycle_focused_workspace(state: &mut State, dispatcher: &mut Dispatcher, cycle: FocusCycle) {
+fn cycle_focused_workspace(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+    cycle: FocusCycle,
+) {
     let action = match cycle {
         FocusCycle::Next => "focus-next",
         FocusCycle::Previous => "focus-previous",
     };
-    let Some(focused) = require_focused_window(state, action) else {
+    let Some(focused) = require_focused_window(state, seat, action) else {
         return;
     };
     let Some(workspace_id) = state
@@ -2125,18 +2155,12 @@ fn cycle_focused_workspace(state: &mut State, dispatcher: &mut Dispatcher, cycle
     let Some(target_root) = state.window_root_surface(target) else {
         return;
     };
-    if state
-        .seats
-        .seat0
+    if state.seats[seat]
         .keyboard_focus()
         .map(|focus| focus.surface)
         != Some(target_root)
     {
-        crate::input::pointer_lock::release_pointer_capture(
-            state,
-            dispatcher,
-            crate::seats::SeatId::SEAT0,
-        );
+        crate::input::pointer_lock::release_pointer_capture(state, dispatcher, seat);
     }
     let outputs = state.workspace_output_ids(workspace_id);
     if !outputs.is_empty() {
@@ -2146,7 +2170,7 @@ fn cycle_focused_workspace(state: &mut State, dispatcher: &mut Dispatcher, cycle
     crate::input::set_keyboard_focus(
         state,
         dispatcher,
-        crate::seats::SeatId::SEAT0,
+        seat,
         Some(crate::input::SurfaceFocus::new(target_root)),
     );
 }
@@ -2172,6 +2196,7 @@ fn rotate_front_to_back<T>(order: &mut Vec<T>) {
 fn finish_root_mode_change(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     root: Resolved<WlSurfaceId>,
 ) {
     let outputs = state
@@ -2183,17 +2208,9 @@ fn finish_root_mode_change(
     }
     // A keybinding keeps the focused window. `refresh_scene_focus` would replace keyboard
     // focus with whatever is under the pointer.
-    crate::input::pointer_lock::release_pointer_capture(
-        state,
-        dispatcher,
-        crate::seats::SeatId::SEAT0,
-    );
+    crate::input::pointer_lock::release_pointer_capture(state, dispatcher, seat);
     dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
-    crate::input::pointer_lock::recheck_pointer_capture(
-        state,
-        dispatcher,
-        crate::seats::SeatId::SEAT0,
-    );
+    crate::input::pointer_lock::recheck_pointer_capture(state, dispatcher, seat);
 }
 
 fn publish_workspace_group(
@@ -2216,8 +2233,13 @@ fn publish_workspace_outputs(
     kick_visual_animation_pump(dispatcher);
 }
 
-fn select_workspace_index(state: &mut State, dispatcher: &mut Dispatcher, index: u32) {
-    let Some(workspace_id) = require_workspace_index(state, "workspace-index", index) else {
+fn select_workspace_index(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+    index: u32,
+) {
+    let Some(workspace_id) = require_workspace_index(state, seat, "workspace-index", index) else {
         return;
     };
     let Some(group_id) = state
@@ -2232,19 +2254,21 @@ fn select_workspace_index(state: &mut State, dispatcher: &mut Dispatcher, index:
         return;
     }
     log::info!("workspace index {index} on group {group_id:?}");
-    crate::input::pointer_lock::release_pointer_capture(
-        state,
-        dispatcher,
-        crate::seats::SeatId::SEAT0,
-    );
+    crate::input::pointer_lock::release_pointer_capture(state, dispatcher, seat);
     publish_workspace_group(state, dispatcher, group_id);
 }
 
-fn move_focused_window_to_workspace(state: &mut State, dispatcher: &mut Dispatcher, index: u32) {
-    let Some(window) = require_focused_window(state, "move-to-workspace") else {
+fn move_focused_window_to_workspace(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+    index: u32,
+) {
+    let Some(window) = require_focused_window(state, seat, "move-to-workspace") else {
         return;
     };
-    let Some(workspace_id) = require_workspace_index(state, "move-to-workspace", index) else {
+    let Some(workspace_id) = require_workspace_index(state, seat, "move-to-workspace", index)
+    else {
         return;
     };
     let source_workspace = state
@@ -2259,11 +2283,7 @@ fn move_focused_window_to_workspace(state: &mut State, dispatcher: &mut Dispatch
     if already_there && !activated {
         return;
     }
-    crate::input::pointer_lock::release_pointer_capture(
-        state,
-        dispatcher,
-        crate::seats::SeatId::SEAT0,
-    );
+    crate::input::pointer_lock::release_pointer_capture(state, dispatcher, seat);
     // Sway's `move container to workspace` can leave the seat on the source workspace.
     // This binding follows the window, then puts keyboard focus back after publication.
     // Publication refreshes focus from the pointer, so the moved window is focused last.
@@ -2280,40 +2300,34 @@ fn move_focused_window_to_workspace(state: &mut State, dispatcher: &mut Dispatch
     crate::input::set_keyboard_focus(
         state,
         dispatcher,
-        crate::seats::SeatId::SEAT0,
+        seat,
         Some(crate::input::SurfaceFocus::new(root)),
     );
-    crate::input::pointer_lock::recheck_pointer_capture(
-        state,
-        dispatcher,
-        crate::seats::SeatId::SEAT0,
-    );
+    crate::input::pointer_lock::recheck_pointer_capture(state, dispatcher, seat);
 }
 
 fn activate_adjacent_workspace(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     direction: crate::visual_animation::WorkspaceTransitionDirection,
 ) {
-    let Some(group_id) = state.activate_adjacent_workspace(direction) else {
+    let Some(group_id) = state.activate_adjacent_workspace(seat, direction) else {
         log::info!("workspace {direction:?} ignored; this output has only one workspace");
         return;
     };
     log::info!("workspace {direction:?} on group {group_id:?}");
-    finish_workspace_activation(state, dispatcher, group_id);
+    finish_workspace_activation(state, dispatcher, seat, group_id);
 }
 
 /// What a workspace switch by binding does after `active_workspace` changed.
 pub(crate) fn finish_workspace_activation(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     group_id: WorkspaceGroupId,
 ) {
-    crate::input::pointer_lock::release_pointer_capture(
-        state,
-        dispatcher,
-        crate::seats::SeatId::SEAT0,
-    );
+    crate::input::pointer_lock::release_pointer_capture(state, dispatcher, seat);
     publish_workspace_group(state, dispatcher, group_id);
 }
 
@@ -4633,16 +4647,19 @@ mod tests {
     #[test]
     fn focused_window_actions_need_a_managed_root() {
         let mut state = state_for_tests();
-        assert!(focused_managed_root(&state).is_none());
+        assert!(focused_managed_root(&state, crate::seats::SeatId::SEAT0).is_none());
 
         let (_output, surface) = insert_managed_root(&mut state);
-        assert!(focused_managed_root(&state).is_none());
+        assert!(focused_managed_root(&state, crate::seats::SeatId::SEAT0).is_none());
 
         state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(surface));
-        assert_eq!(focused_managed_root(&state), state.window_for_root(surface));
+        assert_eq!(
+            focused_managed_root(&state, crate::seats::SeatId::SEAT0),
+            state.window_for_root(surface)
+        );
 
         state.remove_managed_window(surface);
-        assert!(focused_managed_root(&state).is_none());
+        assert!(focused_managed_root(&state, crate::seats::SeatId::SEAT0).is_none());
     }
 
     #[test]
@@ -4652,6 +4669,7 @@ mod tests {
         execute_action(
             &mut state,
             &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
             CompositorAction::Spawn { command: "foo".into() },
         );
         assert!(dispatcher.test_has_queued_action::<ProcessManagerAction>(|action| {
@@ -4672,7 +4690,7 @@ mod tests {
     #[test]
     fn workspace_index_uses_the_active_output_and_ignores_invalid_slots() {
         let mut state = state_for_tests();
-        assert!(workspace_at_index(&state, 1).is_none());
+        assert!(workspace_at_index(&state, crate::seats::SeatId::SEAT0, 1).is_none());
 
         let (output, _surface) = insert_managed_root(&mut state);
         let group_id = state.workspace_group_for_output(output).unwrap();
@@ -4683,15 +4701,16 @@ mod tests {
             .workspaces
             .clone();
         assert_eq!(workspaces.len(), 4);
-        assert_eq!(workspace_at_index(&state, 1), Some(workspaces[0]));
-        assert_eq!(workspace_at_index(&state, 4), Some(workspaces[3]));
-        assert!(workspace_at_index(&state, 0).is_none());
-        assert!(workspace_at_index(&state, 5).is_none());
+        assert_eq!(workspace_at_index(&state, crate::seats::SeatId::SEAT0, 1), Some(workspaces[0]));
+        assert_eq!(workspace_at_index(&state, crate::seats::SeatId::SEAT0, 4), Some(workspaces[3]));
+        assert!(workspace_at_index(&state, crate::seats::SeatId::SEAT0, 0).is_none());
+        assert!(workspace_at_index(&state, crate::seats::SeatId::SEAT0, 5).is_none());
 
         let before = state.active_workspace_for_output(output);
         execute_action(
             &mut state,
             &mut Dispatcher::default(),
+            crate::seats::SeatId::SEAT0,
             CompositorAction::WorkspaceIndex { index: 5 },
         );
         assert_eq!(state.active_workspace_for_output(output), before);
@@ -4708,7 +4727,12 @@ mod tests {
         let mut state = state_for_tests();
         let surface = focus_managed_root(&mut state);
         let mut dispatcher = Dispatcher::default();
-        execute_action(&mut state, &mut dispatcher, CompositorAction::Close);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::Close,
+        );
         assert!(!dispatcher.test_has_queued_action::<crate::clients::ClientAction>(|action| {
             matches!(action, crate::clients::ClientAction::RequestToplevelClose { .. })
         }));
@@ -4721,25 +4745,45 @@ mod tests {
         let surface = focus_managed_root(&mut state);
         let mut dispatcher = Dispatcher::default();
 
-        execute_action(&mut state, &mut dispatcher, CompositorAction::ToggleFloating);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::ToggleFloating,
+        );
         assert_eq!(
             state.managed_root_surface_state(surface).unwrap().mode,
             crate::state::ManagedWindowMode::Floating
         );
-        execute_action(&mut state, &mut dispatcher, CompositorAction::ToggleFloating);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::ToggleFloating,
+        );
         assert_eq!(
             state.managed_root_surface_state(surface).unwrap().mode,
             crate::state::ManagedWindowMode::Tiled
         );
 
-        execute_action(&mut state, &mut dispatcher, CompositorAction::ToggleFullscreen);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::ToggleFullscreen,
+        );
         assert!(
             state
                 .managed_root_surface_state(surface)
                 .unwrap()
                 .fullscreen
         );
-        execute_action(&mut state, &mut dispatcher, CompositorAction::ToggleFullscreen);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::ToggleFullscreen,
+        );
         assert!(
             !state
                 .managed_root_surface_state(surface)
@@ -4810,11 +4854,21 @@ mod tests {
         place_tiled(&mut state, surface);
         let mut dispatcher = Dispatcher::default();
 
-        execute_action(&mut state, &mut dispatcher, CompositorAction::FocusNext);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::FocusNext,
+        );
         assert_eq!(keyboard_surface(&state), Some(surface));
         assert_eq!(scene_orders(&state, surface).0, vec![surface]);
 
-        execute_action(&mut state, &mut dispatcher, CompositorAction::FocusPrevious);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::FocusPrevious,
+        );
         assert_eq!(keyboard_surface(&state), Some(surface));
         assert_eq!(scene_orders(&state, surface).0, vec![surface]);
     }
@@ -4831,23 +4885,48 @@ mod tests {
         }
         let mut dispatcher = Dispatcher::default();
 
-        execute_action(&mut state, &mut dispatcher, CompositorAction::FocusNext);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::FocusNext,
+        );
         assert_eq!(scene_orders(&state, first).1, vec![second, third, fourth, first]);
         assert_eq!(keyboard_surface(&state), Some(first));
 
-        execute_action(&mut state, &mut dispatcher, CompositorAction::FocusNext);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::FocusNext,
+        );
         assert_eq!(scene_orders(&state, first).1, vec![third, fourth, first, second]);
         assert_eq!(keyboard_surface(&state), Some(second));
 
-        execute_action(&mut state, &mut dispatcher, CompositorAction::FocusNext);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::FocusNext,
+        );
         assert_eq!(scene_orders(&state, first).1, vec![fourth, first, second, third]);
         assert_eq!(keyboard_surface(&state), Some(third));
 
-        execute_action(&mut state, &mut dispatcher, CompositorAction::FocusNext);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::FocusNext,
+        );
         assert_eq!(scene_orders(&state, first).1, vec![first, second, third, fourth]);
         assert_eq!(keyboard_surface(&state), Some(fourth));
 
-        execute_action(&mut state, &mut dispatcher, CompositorAction::FocusPrevious);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::FocusPrevious,
+        );
         assert_eq!(scene_orders(&state, first).1, vec![fourth, first, second, third]);
         assert_eq!(keyboard_surface(&state), Some(third));
     }
@@ -4861,11 +4940,21 @@ mod tests {
         place_floating(&mut state, front);
         let mut dispatcher = Dispatcher::default();
 
-        execute_action(&mut state, &mut dispatcher, CompositorAction::FocusNext);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::FocusNext,
+        );
         assert_eq!(scene_orders(&state, back).1, vec![front, back]);
         assert_eq!(keyboard_surface(&state), Some(back));
 
-        execute_action(&mut state, &mut dispatcher, CompositorAction::FocusPrevious);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::FocusPrevious,
+        );
         assert_eq!(scene_orders(&state, back).1, vec![back, front]);
         assert_eq!(keyboard_surface(&state), Some(front));
     }
@@ -4883,21 +4972,41 @@ mod tests {
         place_floating(&mut state, floating_front);
         let mut dispatcher = Dispatcher::default();
 
-        execute_action(&mut state, &mut dispatcher, CompositorAction::FocusNext);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::FocusNext,
+        );
         assert_eq!(scene_orders(&state, tiled_back).0, vec![tiled_front, tiled_back]);
         assert_eq!(scene_orders(&state, tiled_back).1, vec![floating_back, floating_front]);
         assert_eq!(keyboard_surface(&state), Some(tiled_back));
 
-        execute_action(&mut state, &mut dispatcher, CompositorAction::FocusNext);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::FocusNext,
+        );
         assert_eq!(scene_orders(&state, tiled_back).0, vec![tiled_back, tiled_front]);
         assert_eq!(keyboard_surface(&state), Some(tiled_front));
 
-        execute_action(&mut state, &mut dispatcher, CompositorAction::FocusPrevious);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::FocusPrevious,
+        );
         assert_eq!(scene_orders(&state, tiled_back).0, vec![tiled_back, tiled_front]);
         assert_eq!(scene_orders(&state, tiled_back).1, vec![floating_front, floating_back]);
         assert_eq!(keyboard_surface(&state), Some(floating_back));
 
-        execute_action(&mut state, &mut dispatcher, CompositorAction::FocusPrevious);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::FocusPrevious,
+        );
         assert_eq!(scene_orders(&state, tiled_back).1, vec![floating_back, floating_front]);
         assert_eq!(keyboard_surface(&state), Some(floating_front));
     }
@@ -4913,15 +5022,30 @@ mod tests {
         place_tiled(&mut state, third);
         let mut dispatcher = Dispatcher::default();
 
-        execute_action(&mut state, &mut dispatcher, CompositorAction::FocusPrevious);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::FocusPrevious,
+        );
         assert_eq!(scene_orders(&state, first).0, vec![third, first, second]);
         assert_eq!(keyboard_surface(&state), Some(second));
 
-        execute_action(&mut state, &mut dispatcher, CompositorAction::FocusPrevious);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::FocusPrevious,
+        );
         assert_eq!(scene_orders(&state, first).0, vec![second, third, first]);
         assert_eq!(keyboard_surface(&state), Some(first));
 
-        execute_action(&mut state, &mut dispatcher, CompositorAction::FocusPrevious);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::FocusPrevious,
+        );
         assert_eq!(scene_orders(&state, first).0, vec![first, second, third]);
         assert_eq!(keyboard_surface(&state), Some(third));
     }
@@ -4966,16 +5090,31 @@ mod tests {
         let workspaces = group_workspaces(&state, left);
         let mut dispatcher = Dispatcher::default();
 
-        execute_action(&mut state, &mut dispatcher, CompositorAction::WorkspaceIndex { index: 1 });
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::WorkspaceIndex { index: 1 },
+        );
         assert_eq!(state.active_workspace_for_output(left), Some(workspaces[0]));
         assert!(group_transition(&state, left).is_none());
         assert!(!output_frame_requested(&dispatcher, left));
 
-        execute_action(&mut state, &mut dispatcher, CompositorAction::WorkspaceIndex { index: 0 });
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::WorkspaceIndex { index: 0 },
+        );
         assert_eq!(state.active_workspace_for_output(left), Some(workspaces[0]));
 
         for index in 2..=4 {
-            execute_action(&mut state, &mut dispatcher, CompositorAction::WorkspaceIndex { index });
+            execute_action(
+                &mut state,
+                &mut dispatcher,
+                crate::seats::SeatId::SEAT0,
+                CompositorAction::WorkspaceIndex { index },
+            );
             let slot = (index - 1) as usize;
             assert_eq!(state.active_workspace_for_output(left), Some(workspaces[slot]));
             let transition = group_transition(&state, left).unwrap();
@@ -4986,13 +5125,23 @@ mod tests {
             assert_eq!(transition.to_workspace(), workspaces[slot]);
         }
         let stayed = group_transition(&state, left).unwrap();
-        execute_action(&mut state, &mut dispatcher, CompositorAction::WorkspaceIndex { index: 4 });
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::WorkspaceIndex { index: 4 },
+        );
         let still = group_transition(&state, left).unwrap();
         assert_eq!(still.from_workspace(), stayed.from_workspace());
         assert_eq!(still.to_workspace(), stayed.to_workspace());
         assert_eq!(still.direction(), stayed.direction());
 
-        execute_action(&mut state, &mut dispatcher, CompositorAction::WorkspaceIndex { index: 1 });
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::WorkspaceIndex { index: 1 },
+        );
         let back = group_transition(&state, left).unwrap();
         assert_eq!(
             back.direction(),
@@ -5023,7 +5172,12 @@ mod tests {
         let workspaces = group_workspaces(&state, output);
         let mut dispatcher = Dispatcher::default();
 
-        execute_action(&mut state, &mut dispatcher, CompositorAction::MoveToWorkspace { index: 4 });
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::MoveToWorkspace { index: 4 },
+        );
         assert_eq!(state.root_surface_workspace(surface), Some(workspaces[3]));
         assert_eq!(state.active_workspace_for_output(output), Some(workspaces[3]));
         assert_eq!(keyboard_surface(&state), Some(surface));
@@ -5045,7 +5199,12 @@ mod tests {
         assert_eq!(transition.from_workspace(), workspaces[0]);
         assert_eq!(transition.to_workspace(), workspaces[3]);
 
-        execute_action(&mut state, &mut dispatcher, CompositorAction::MoveToWorkspace { index: 4 });
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::MoveToWorkspace { index: 4 },
+        );
         assert_eq!(state.root_surface_workspace(surface), Some(workspaces[3]));
         assert_eq!(state.active_workspace_for_output(output), Some(workspaces[3]));
         assert_eq!(keyboard_surface(&state), Some(surface));
@@ -5071,13 +5230,41 @@ mod tests {
         let right_workspaces = group_workspaces(&state, right);
         let mut dispatcher = Dispatcher::default();
 
-        execute_action(&mut state, &mut dispatcher, CompositorAction::MoveToWorkspace { index: 1 });
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::MoveToWorkspace { index: 1 },
+        );
         assert_eq!(state.root_surface_workspace(surface), Some(right_workspaces[0]));
         assert_eq!(state.active_workspace_for_output(left), Some(source));
         assert_eq!(state.active_workspace_for_output(right), Some(right_workspaces[0]));
         assert_eq!(keyboard_surface(&state), Some(surface));
         assert!(output_frame_requested(&dispatcher, left));
         assert!(output_frame_requested(&dispatcher, right));
+    }
+
+    #[test]
+    fn workspace_index_uses_the_triggering_seats_output() {
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let left = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 100, 100));
+        let right = state.insert_output(test_output_with_crtc_name(backend, 2, 100, 0, 100, 100));
+        let seat1 = state.seats.insert_test_seat("seat1");
+        state.seats.seat0.pointer_pos = (10.0, 10.0);
+        state.seats[seat1].pointer_pos = (150.0, 10.0);
+        let right_workspaces = group_workspaces(&state, right);
+        let left_before = state.active_workspace_for_output(left);
+        let mut dispatcher = Dispatcher::default();
+
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            seat1,
+            CompositorAction::WorkspaceIndex { index: 2 },
+        );
+        assert_eq!(state.active_workspace_for_output(right), Some(right_workspaces[1]));
+        assert_eq!(state.active_workspace_for_output(left), left_before);
     }
 
     #[test]

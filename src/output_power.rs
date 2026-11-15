@@ -235,10 +235,20 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let first = state.insert_output(test_output_drm1(0, 0, 800, 600));
         let second = state.insert_output(test_output_drm1_crtc(2, 800, 0, 800, 600));
-        execute_action(&mut state, &mut dispatcher, CompositorAction::PowerOffOutputs);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::PowerOffOutputs,
+        );
         assert!(!state.output_powered(first));
         assert!(!state.output_powered(second));
-        execute_action(&mut state, &mut dispatcher, CompositorAction::PowerOnOutputs);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::PowerOnOutputs,
+        );
         assert!(state.output_powered(first));
         assert!(state.output_powered(second));
     }

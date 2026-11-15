@@ -2264,7 +2264,7 @@ pub fn handle_keyboard_key_at(
                 matches!(action, config::CompositorAction::ToggleShortcutsInhibit);
             if !bypasses_inhibit
                 && crate::wayland_objects::zwp_keyboard_shortcuts_inhibitor_v1::shortcuts_inhibited(
-                    state,
+                    state, seat,
                 )
             {
                 log::debug!(
@@ -2275,7 +2275,7 @@ pub fn handle_keyboard_key_at(
             } else {
                 log::info!("seat executing compositor binding key={} action={:?}", key, action);
                 state.seats[seat].intercept_keyboard_key(key);
-                config::execute_action(state, dispatcher, action);
+                config::execute_action(state, dispatcher, seat, action);
                 return;
             }
         }
@@ -2497,9 +2497,7 @@ pub(crate) fn record_real_input(
     dispatcher: &mut Dispatcher,
     seat: crate::seats::SeatId,
 ) {
-    let now = Instant::now();
-    state.seats[seat].note_real_input(now);
-    crate::wayland_objects::ext_idle_notification_v1::on_activity(state, dispatcher, now);
+    crate::seats::note_seat_activity(state, dispatcher, seat, Instant::now());
 }
 
 pub fn finish_active_drag(

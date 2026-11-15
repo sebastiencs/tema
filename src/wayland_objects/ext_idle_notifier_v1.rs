@@ -254,13 +254,23 @@ mod tests {
             .unwrap();
         assert_eq!(notices(&fixture), vec![IdleNotice::Idled]);
 
-        on_activity(&mut fixture.state, &mut fixture.dispatcher, deadline);
+        on_activity(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            deadline,
+        );
         assert!(!notification(&fixture, 7).is_idle());
         assert_eq!(notices(&fixture), vec![IdleNotice::Idled, IdleNotice::Resumed]);
         let restarted = notification(&fixture, 7).deadline().unwrap();
         assert!(restarted > deadline);
 
-        on_activity(&mut fixture.state, &mut fixture.dispatcher, restarted);
+        on_activity(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            restarted,
+        );
         assert_eq!(notices(&fixture), vec![IdleNotice::Idled, IdleNotice::Resumed]);
         let restarted_again = notification(&fixture, 7).deadline().unwrap();
 
@@ -284,7 +294,12 @@ mod tests {
                 matches!(action, IdleSchedulerAction::SetDeadline { .. })
             }));
 
-        on_activity(&mut fixture.state, &mut fixture.dispatcher, std::time::Instant::now());
+        on_activity(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            std::time::Instant::now(),
+        );
         assert!(notification(&fixture, 7).is_idle());
         assert_eq!(
             notices(&fixture),
@@ -420,11 +435,37 @@ mod tests {
         );
         assert!(fixture.state.session_lock.input_gated());
         let later = before + Duration::from_secs(10);
-        on_activity(&mut fixture.state, &mut fixture.dispatcher, later);
+        on_activity(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            later,
+        );
         assert_eq!(
             notification(&fixture, 7).deadline(),
             Some(later + Duration::from_millis(5_000))
         );
+    }
+
+    #[test]
+    fn activity_on_another_seat_does_not_reset_a_notification() {
+        let mut fixture = new_fixture(2);
+        get_idle(&mut fixture, 7, 1_000);
+        let armed_at = notification(&fixture, 7).deadline().unwrap() - Duration::from_millis(1_000);
+        let seat1 = fixture.state.seats.insert_test_seat("seat1");
+        on_activity(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            seat1,
+            armed_at + Duration::from_millis(900),
+        );
+        evaluate(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            armed_at + Duration::from_millis(1_000),
+        );
+        assert!(notification(&fixture, 7).is_idle());
+        assert_eq!(notices(&fixture), vec![IdleNotice::Idled]);
     }
 
     #[test]

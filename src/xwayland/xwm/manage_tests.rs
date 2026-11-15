@@ -1361,6 +1361,7 @@ fn close_on_a_focused_x_window_queues_the_wm_close() {
     crate::config::execute_action(
         &mut state,
         &mut dispatcher,
+        crate::seats::SeatId::SEAT0,
         crate::config::CompositorAction::Close,
     );
 
@@ -1479,6 +1480,7 @@ fn a_compositor_fullscreen_toggle_writes_nothing_to_x() {
     crate::config::execute_action(
         &mut state,
         &mut dispatcher,
+        crate::seats::SeatId::SEAT0,
         crate::config::CompositorAction::ToggleFullscreen,
     );
 

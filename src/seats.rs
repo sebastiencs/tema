@@ -15,6 +15,7 @@ use crate::{
         ZwpInputMethodKeyboardGrabV2Id, ZwpInputMethodV2Id, ZwpInputPopupSurfaceV2Id,
         ZwpTextInputV3Id,
     },
+    runner::Dispatcher,
     seat::SeatState,
     state::{ObjectId, State},
 };
@@ -306,6 +307,18 @@ pub(crate) fn seat_with_input_popup(
         .ids()
         .into_iter()
         .find(|seat| state.seats[*seat].ime.has_popup(popup))
+}
+
+/// Real input on `seat` at `now`: the seat's idle clock and the idle
+/// notifications created for that seat.
+pub(crate) fn note_seat_activity(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: SeatId,
+    now: std::time::Instant,
+) {
+    state.seats[seat].note_real_input(now);
+    crate::wayland_objects::ext_idle_notification_v1::on_activity(state, dispatcher, seat, now);
 }
 
 #[cfg(test)]

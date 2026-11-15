@@ -6,6 +6,7 @@ use crate::{
         zwp_keyboard_shortcuts_inhibit_manager_v1, Constants, NewId, WaylandId, WlSeatId,
         WlSurfaceId, ZwpKeyboardShortcutsInhibitManagerV1Id, ZwpKeyboardShortcutsInhibitorV1Id,
     },
+    seats::SeatId,
     state::{GrabbedObject, State},
     wayland_objects::{
         wl_display::WlDisplay, zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1,
@@ -74,7 +75,11 @@ impl Object for ZwpKeyboardShortcutsInhibitManagerV1 {
             InhibitShortcuts { id, surface, seat } => {
                 let surface =
                     client.resolve_or_disconnect(WlSurfaceId::from(surface), state, dispatcher)?;
-                client.resolve_or_disconnect(WlSeatId::from(seat), state, dispatcher)?;
+                let seat = client.resolve_or_disconnect(WlSeatId::from(seat), state, dispatcher)?;
+                let seat = seat
+                    .try_ref(state)
+                    .map(|seat| seat.seat())
+                    .unwrap_or(SeatId::TOMBSTONE);
                 if surface.rref(state).shortcuts_inhibitor().is_some() {
                     client.protocol_violation_disconnect(
                         dispatcher,
@@ -91,7 +96,8 @@ impl Object for ZwpKeyboardShortcutsInhibitManagerV1 {
                         ZwpKeyboardShortcutsInhibitorV1Id::from(id),
                         surface,
                         granted,
-                    ),
+                    )
+                    .on_seat(seat),
                 );
                 surface
                     .try_ref_mut(state)

@@ -7,6 +7,7 @@ use crate::{
         zwp_keyboard_shortcuts_inhibitor_v1, WaylandId, WlSurfaceId,
         ZwpKeyboardShortcutsInhibitorV1Id,
     },
+    seats::SeatId,
     state::{GrabbedObject, State},
     wayland_objects::wl_display::WlDisplay,
 };
@@ -19,6 +20,8 @@ pub struct ZwpKeyboardShortcutsInhibitorV1 {
     surface: Option<Resolved<WlSurfaceId>>,
     /// Protocol "active" state. Flipped only by the user toggle; never by focus.
     user_enabled: bool,
+    /// Seat of the `wl_seat` the inhibitor was requested on.
+    seat: SeatId,
 }
 
 impl ZwpKeyboardShortcutsInhibitorV1 {
@@ -27,7 +30,21 @@ impl ZwpKeyboardShortcutsInhibitorV1 {
         surface: Resolved<WlSurfaceId>,
         user_enabled: bool,
     ) -> Self {
-        Self { id, surface: Some(surface), user_enabled }
+        Self {
+            id,
+            surface: Some(surface),
+            user_enabled,
+            seat: SeatId::SEAT0,
+        }
+    }
+
+    pub(crate) fn on_seat(mut self, seat: SeatId) -> Self {
+        self.seat = seat;
+        self
+    }
+
+    pub(crate) fn seat(&self) -> SeatId {
+        self.seat
     }
 
     /// Only tests read it; production code goes through the surface.
@@ -77,24 +94,33 @@ pub(crate) fn detach_destroyed_surface(
 /// focus can still sit on the role-less surface until the successor search runs.
 pub(crate) fn focused_inhibitor(
     state: &State,
+    seat: SeatId,
 ) -> Option<Resolved<ZwpKeyboardShortcutsInhibitorV1Id>> {
-    let focus = state.seats.seat0.keyboard_focus?;
+    let focus = state.seats.get(seat)?.keyboard_focus?;
     state.window_for_root(focus.surface)?;
-    focus.surface.try_ref(state)?.shortcuts_inhibitor()
+    let inhibitor = focus.surface.try_ref(state)?.shortcuts_inhibitor()?;
+    inhibitor
+        .try_ref(state)
+        .is_some_and(|object| object.seat() == seat)
+        .then_some(inhibitor)
 }
 
-/// True when compositor bindings must be skipped for the focused surface.
-pub(crate) fn shortcuts_inhibited(state: &State) -> bool {
-    focused_inhibitor(state)
+/// True when compositor bindings must be skipped for the focused surface of `seat`.
+pub(crate) fn shortcuts_inhibited(state: &State, seat: SeatId) -> bool {
+    focused_inhibitor(state, seat)
         .and_then(|inhibitor| inhibitor.try_ref(state))
         .is_some_and(|inhibitor| inhibitor.user_enabled())
 }
 
-/// `toggle-shortcuts-inhibit`: flip the focused surface's inhibitor. The state
+/// `toggle-shortcuts-inhibit`: flip the focused surface's inhibitor of `seat`. The state
 /// flips now, so the next key already uses it; the client gets the event when
 /// it processes the queued `ClientAction`.
-pub(crate) fn toggle_focused(state: &mut State, dispatcher: &mut crate::runner::Dispatcher) {
-    let Some(resolved) = focused_inhibitor(state) else {
+pub(crate) fn toggle_focused(
+    state: &mut State,
+    dispatcher: &mut crate::runner::Dispatcher,
+    seat: SeatId,
+) {
+    let Some(resolved) = focused_inhibitor(state, seat) else {
         log::debug!("toggle-shortcuts-inhibit ignored; focused surface has no inhibitor");
         return;
     };
@@ -102,7 +128,7 @@ pub(crate) fn toggle_focused(state: &mut State, dispatcher: &mut crate::runner::
     let active = !inhibitor.user_enabled();
     inhibitor.set_user_enabled(active);
     // `focused_inhibitor` returned Some, so the focus surface exists.
-    if let Some(focus) = state.seats.seat0.keyboard_focus {
+    if let Some(focus) = state.seats[seat].keyboard_focus {
         if let Some(surface) = focus.surface.try_ref_mut(state) {
             surface.set_shortcuts_inhibit_denied(!active);
         }

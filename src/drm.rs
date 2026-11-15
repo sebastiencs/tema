@@ -11602,6 +11602,7 @@ mod window_animation_tests {
         crate::config::execute_action(
             &mut state,
             &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
             crate::config::CompositorAction::WorkspaceNext,
         );
         assert!(state.workspace_is_active(workspaces[1]));
@@ -11615,6 +11616,7 @@ mod window_animation_tests {
         crate::config::execute_action(
             &mut state,
             &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
             crate::config::CompositorAction::WorkspacePrevious,
         );
         assert!(state.workspace_is_active(workspaces[0]));
@@ -11622,6 +11624,7 @@ mod window_animation_tests {
         assert!(state.activate_workspace(workspaces[3]));
         assert_eq!(
             state.activate_adjacent_workspace(
+                crate::seats::SeatId::SEAT0,
                 crate::visual_animation::WorkspaceTransitionDirection::Next
             ),
             Some(group_id)
@@ -11629,6 +11632,7 @@ mod window_animation_tests {
         assert!(state.workspace_is_active(workspaces[0]));
         assert_eq!(
             state.activate_adjacent_workspace(
+                crate::seats::SeatId::SEAT0,
                 crate::visual_animation::WorkspaceTransitionDirection::Previous
             ),
             Some(group_id)

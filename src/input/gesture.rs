@@ -300,10 +300,10 @@ pub(crate) fn handle_pointer_gesture_end(
         state.seats[seat].active_pointer_gesture = None;
         match owned.mode {
             OwnedSwipeMode::Workspace(swipe) => {
-                release_workspace_swipe(state, dispatcher, swipe, time, cancelled)
+                release_workspace_swipe(state, dispatcher, seat, swipe, time, cancelled)
             }
             OwnedSwipeMode::Trigger | OwnedSwipeMode::Undecided if !cancelled => {
-                run_swipe_binding(state, dispatcher, owned)
+                run_swipe_binding(state, dispatcher, seat, owned)
             }
             _ => {}
         }
@@ -365,7 +365,12 @@ fn swipe_direction(dx: f64, dy: f64) -> Option<crate::config::SwipeDirection> {
     })
 }
 
-fn run_swipe_binding(state: &mut State, dispatcher: &mut Dispatcher, owned: OwnedSwipe) {
+fn run_swipe_binding(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+    owned: OwnedSwipe,
+) {
     let Some(direction) = swipe_direction(owned.dx, owned.dy) else {
         return;
     };
@@ -376,7 +381,7 @@ fn run_swipe_binding(state: &mut State, dispatcher: &mut Dispatcher, owned: Owne
         "seat executing gesture binding fingers={} direction={direction:?} action={action:?}",
         owned.fingers
     );
-    crate::config::execute_action(state, dispatcher, action);
+    crate::config::execute_action(state, dispatcher, seat, action);
 }
 
 fn owned_swipe(state: &mut State, seat: crate::seats::SeatId) -> Option<&mut OwnedSwipe> {
@@ -499,6 +504,7 @@ fn track_workspace_swipe(
 fn release_workspace_swipe(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     swipe: WorkspaceSwipe,
     time: u32,
     cancelled: bool,
@@ -514,12 +520,13 @@ fn release_workspace_swipe(
         } else {
             swipe.progress >= WORKSPACE_SWIPE_COMMIT_PROGRESS
         };
-    settle_tracked_swipe(state, dispatcher, swipe, commit);
+    settle_tracked_swipe(state, dispatcher, seat, swipe, commit);
 }
 
 fn settle_tracked_swipe(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     swipe: WorkspaceSwipe,
     commit: bool,
 ) {
@@ -529,7 +536,7 @@ fn settle_tracked_swipe(
         None => {}
         Some(WorkspaceSwipeSettle::Committed) => {
             log::info!("workspace swipe committed on group {group_id:?}");
-            crate::config::finish_workspace_activation(state, dispatcher, group_id);
+            crate::config::finish_workspace_activation(state, dispatcher, seat, group_id);
         }
         Some(WorkspaceSwipeSettle::Returning) => {
             let outputs = state.workspace_group_output_ids(group_id);
@@ -560,7 +567,7 @@ pub(crate) fn abort_owned_swipe(
     };
     let mode = std::mem::replace(&mut owned.mode, OwnedSwipeMode::Aborted);
     if let OwnedSwipeMode::Workspace(swipe) = mode {
-        settle_tracked_swipe(state, dispatcher, swipe, false);
+        settle_tracked_swipe(state, dispatcher, seat, swipe, false);
     }
 }
 
@@ -1398,6 +1405,7 @@ mod tests {
         crate::config::execute_action(
             &mut state,
             &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
             CompositorAction::WorkspaceIndex { index: 3 },
         );
         swipe_update(&mut state, &mut dispatcher, 10, -30.0);
@@ -1453,7 +1461,12 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let output = workspace_setup(&mut state);
         let workspaces = workspaces_of(&state, output);
-        crate::config::execute_action(&mut state, &mut dispatcher, CompositorAction::WorkspaceNext);
+        crate::config::execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::WorkspaceNext,
+        );
         assert_eq!(active_of(&state, output), workspaces[1]);
 
         begin_swipe(&mut state, &mut dispatcher, 0, 3);

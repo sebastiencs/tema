@@ -995,6 +995,7 @@ mod tests {
         crate::config::execute_action(
             &mut setup.state,
             &mut setup.dispatcher,
+            crate::seats::SeatId::SEAT0,
             crate::config::CompositorAction::WorkspaceNext,
         );
         assert_eq!(setup.state.seats.seat0.active_pointer_lock, Some(setup.lock));
