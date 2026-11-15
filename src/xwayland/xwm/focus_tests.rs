@@ -400,7 +400,12 @@ fn set_keyboard_focus_queues_keyboard_focus() {
     let (wayland_id, object_id) =
         state.insert_object(WlSurface::new(WlSurfaceId::from(4), ClientId::from_raw(1), 1));
     let surface = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(wayland_id), object_id);
-    crate::input::set_keyboard_focus(&mut state, &mut dispatcher, Some(SurfaceFocus::new(surface)));
+    crate::input::set_keyboard_focus(
+        &mut state,
+        &mut dispatcher,
+        crate::seats::SeatId::SEAT0,
+        Some(SurfaceFocus::new(surface)),
+    );
     assert!(matches!(
         dispatcher
             .test_take_queued_actions::<XwaylandAction>()
@@ -408,7 +413,12 @@ fn set_keyboard_focus_queues_keyboard_focus() {
         [XwaylandAction::KeyboardFocus]
     ));
 
-    crate::input::set_keyboard_focus(&mut state, &mut dispatcher, Some(SurfaceFocus::new(surface)));
+    crate::input::set_keyboard_focus(
+        &mut state,
+        &mut dispatcher,
+        crate::seats::SeatId::SEAT0,
+        Some(SurfaceFocus::new(surface)),
+    );
     assert!(dispatcher
         .test_take_queued_actions::<XwaylandAction>()
         .is_empty());
@@ -493,7 +503,12 @@ fn a_new_x_window_does_not_take_focus_from_another_workspace() {
     let other = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(wayland_id), object_id);
     state.register_root_surface(other);
     state.assign_root_surface_to_workspace(other, hidden);
-    crate::input::set_keyboard_focus(&mut state, &mut dispatcher, Some(SurfaceFocus::new(other)));
+    crate::input::set_keyboard_focus(
+        &mut state,
+        &mut dispatcher,
+        crate::seats::SeatId::SEAT0,
+        Some(SurfaceFocus::new(other)),
+    );
 
     manage(
         &mut wm,
@@ -587,14 +602,26 @@ fn unlock_restores_focus_to_a_managed_x_window() {
     let saved = state.seats.seat0.keyboard_focus;
     state.seats.seat0.keyboard_focus = None;
 
-    crate::input::focus::restore_keyboard_focus_after_unlock(&mut state, &mut dispatcher, saved);
+    crate::input::focus::restore_keyboard_focus_after_unlock(
+        &mut state,
+        &mut dispatcher,
+        crate::seats::SeatId::SEAT0,
+        saved,
+    );
     assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(managed.surface));
 }
 
 fn press(state: &mut crate::State, dispatcher: &mut Dispatcher, surface: Resolved<WlSurfaceId>) {
     let (x, y) = root_position(state, surface);
     state.seats.seat0.pointer_pos = (f64::from(x) + 1.0, f64::from(y) + 1.0);
-    crate::seat::handle_pointer_button(state, dispatcher, 0x110, 1, 100);
+    crate::seat::handle_pointer_button(
+        state,
+        dispatcher,
+        crate::seats::SeatId::SEAT0,
+        0x110,
+        1,
+        100,
+    );
 }
 
 pub(super) fn show_menu(
@@ -633,7 +660,12 @@ pub(super) fn focus_surface(
     let (wayland_id, object_id) =
         state.insert_object(WlSurface::new(WlSurfaceId::from(raw), ClientId::from_raw(1), 1));
     let surface = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(wayland_id), object_id);
-    crate::input::set_keyboard_focus(state, dispatcher, Some(SurfaceFocus::new(surface)));
+    crate::input::set_keyboard_focus(
+        state,
+        dispatcher,
+        crate::seats::SeatId::SEAT0,
+        Some(SurfaceFocus::new(surface)),
+    );
     surface
 }
 
@@ -740,6 +772,7 @@ fn a_press_on_a_tooltip_or_utility_window_keeps_focus() {
     crate::input::set_keyboard_focus(
         &mut state,
         &mut dispatcher,
+        crate::seats::SeatId::SEAT0,
         Some(SurfaceFocus::new(focused.surface)),
     );
 
@@ -785,6 +818,7 @@ fn a_press_on_a_window_with_no_input_keeps_focus() {
     crate::input::set_keyboard_focus(
         &mut state,
         &mut dispatcher,
+        crate::seats::SeatId::SEAT0,
         Some(SurfaceFocus::new(focused.surface)),
     );
 

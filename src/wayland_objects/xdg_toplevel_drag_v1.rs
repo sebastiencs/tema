@@ -825,6 +825,7 @@ mod tests {
         crate::seat::set_keyboard_focus_from_surface(
             &mut fix.state,
             &mut setup,
+            crate::seats::SeatId::SEAT0,
             Some(SurfaceFocus::new(fix.surface)),
         );
         drop(setup);
@@ -1123,7 +1124,14 @@ mod tests {
             .seats
             .seat0
             .set_active_drag(droppable(fix.surface, fix.source));
-        crate::seat::handle_pointer_button(&mut fix.state, &mut fix.dispatcher, 0x110, 1, 0);
+        crate::seat::handle_pointer_button(
+            &mut fix.state,
+            &mut fix.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            0,
+        );
 
         crate::seat::quiesce_for_session_pause(&mut fix.state, &mut fix.dispatcher);
 
@@ -1251,6 +1259,7 @@ mod tests {
         crate::seat::handle_pointer_motion(
             &mut fix.state,
             &mut fix.dispatcher,
+            crate::seats::SeatId::SEAT0,
             10.0,
             -5.0,
             10.0,
@@ -1459,6 +1468,7 @@ mod tests {
         crate::seat::handle_pointer_motion(
             &mut fix.state,
             &mut fix.dispatcher,
+            crate::seats::SeatId::SEAT0,
             10.0,
             -5.0,
             10.0,
@@ -1516,6 +1526,7 @@ mod tests {
         crate::seat::handle_pointer_motion(
             &mut fix.state,
             &mut fix.dispatcher,
+            crate::seats::SeatId::SEAT0,
             30.0,
             -10.0,
             30.0,
@@ -1851,6 +1862,7 @@ mod tests {
         crate::seat::handle_pointer_motion(
             &mut fix.state,
             &mut fix.dispatcher,
+            crate::seats::SeatId::SEAT0,
             x - current.0,
             y - current.1,
             x - current.0,

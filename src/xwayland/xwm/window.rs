@@ -737,12 +737,15 @@ impl Wm {
         }
         if ctx.state.window_is_mapped(window_id)
             && crate::wayland_objects::wl_surface::should_focus_new_toplevel_on_map(
-                ctx.state, surface,
+                ctx.state,
+                crate::seats::SeatId::SEAT0,
+                surface,
             )
         {
             crate::input::set_keyboard_focus(
                 ctx.state,
                 ctx.dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(crate::input::SurfaceFocus::new(surface)),
             );
         }
@@ -1389,8 +1392,12 @@ fn release_unmanaged_keyboard_focus(surface: Option<Resolved<WlSurfaceId>>, ctx:
     if root != surface {
         return;
     }
-    crate::input::set_keyboard_focus(ctx.state, ctx.dispatcher, None);
-    crate::input::focus::focus_after_client_disconnect(ctx.state, ctx.dispatcher);
+    crate::input::set_keyboard_focus(ctx.state, ctx.dispatcher, crate::seats::SeatId::SEAT0, None);
+    crate::input::focus::focus_after_client_disconnect(
+        ctx.state,
+        ctx.dispatcher,
+        crate::seats::SeatId::SEAT0,
+    );
 }
 
 fn hide(surface: Option<Resolved<WlSurfaceId>>, geometry: Rect, ctx: &mut WmCtx<'_>) {

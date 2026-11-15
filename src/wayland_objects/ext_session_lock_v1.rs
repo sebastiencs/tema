@@ -226,6 +226,7 @@ fn release_lock(
         crate::input::focus::restore_keyboard_focus_after_unlock(
             state,
             dispatcher,
+            crate::seats::SeatId::SEAT0,
             saved_focus.keyboard,
         );
     } else {

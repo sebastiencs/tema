@@ -318,7 +318,7 @@ fn start_drag(
         dispatcher.dispatch_to(client_id, ClientAction::RefreshSurfaceOutputs);
         crate::drm::request_active_output(state, dispatcher);
     }
-    seat::refresh_active_drag_focus(state, dispatcher, 0);
+    seat::refresh_active_drag_focus(state, dispatcher, crate::seats::SeatId::SEAT0, 0);
 
     Ok(())
 }
@@ -399,6 +399,7 @@ mod tests {
         set_keyboard_focus_from_surface(
             &mut state,
             &mut setup_dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(SurfaceFocus::new(Resolved::new(
                 client.client_id(),
                 origin_id,
@@ -407,7 +408,7 @@ mod tests {
         );
         drop(setup_dispatcher);
 
-        handle_keyboard_key(&mut state, &mut dispatcher, 30, 1, 100);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 30, 1, 100);
         let serial = state.seats.seat0.last_keyboard_trigger_serial().unwrap();
 
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
@@ -439,6 +440,7 @@ mod tests {
         set_keyboard_focus_from_surface(
             &mut state,
             &mut setup_dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(SurfaceFocus::new(Resolved::new(
                 client.client_id(),
                 surface_id,
@@ -663,6 +665,7 @@ mod tests {
             set_keyboard_focus_from_surface(
                 &mut state,
                 &mut setup_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(SurfaceFocus::new(Resolved::new(
                     client.client_id(),
                     surface_id,

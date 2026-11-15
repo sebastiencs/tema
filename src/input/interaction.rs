@@ -27,9 +27,10 @@ pub(crate) fn window_allows_compositor_interaction(target: &WindowTarget) -> boo
 pub(crate) fn begin_pointer_binding(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     action: config::MouseBindingAction,
 ) -> bool {
-    let Some(hit) = window_hit_at(state, state.seats.seat0.pointer_position()) else {
+    let Some(hit) = window_hit_at(state, state.seats[seat].pointer_position()) else {
         return false;
     };
     let Some(intent) = interaction_intent_for_pointer_binding(action, &hit) else {
@@ -47,11 +48,12 @@ pub(crate) fn begin_pointer_binding(
 pub(crate) fn apply_pointer_press_keyboard_focus(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     pointer_focus: Option<SurfaceFocusPick>,
 ) {
     if !state.session_lock.input_gated() {
         // Focusing the popup sends `wl_keyboard.leave` to the parent. Firefox closes its menu on that leave.
-        if let Some(focus) = popup_keyboard_focus(state) {
+        if let Some(focus) = popup_keyboard_focus(state, seat) {
             apply_interaction_intent(
                 state,
                 dispatcher,
@@ -63,7 +65,7 @@ pub(crate) fn apply_pointer_press_keyboard_focus(
     }
 
     let Some(pointer_focus) = pointer_focus else {
-        set_keyboard_focus(state, dispatcher, None);
+        set_keyboard_focus(state, dispatcher, seat, None);
         return;
     };
     let focus = state
@@ -75,7 +77,7 @@ pub(crate) fn apply_pointer_press_keyboard_focus(
             state,
             focus.surface,
         ) == Some(crate::wayland_objects::zwlr_layer_surface_v1::LayerKeyboardFocus::None);
-    let intent = if layer_keeps_focus || press_keeps_keyboard_focus(state, focus) {
+    let intent = if layer_keeps_focus || press_keeps_keyboard_focus(state, seat, focus) {
         InteractionIntent::None
     } else {
         InteractionIntent::FocusSurface(focus)
@@ -85,12 +87,16 @@ pub(crate) fn apply_pointer_press_keyboard_focus(
 
 /// An unmanaged X root keeps the current focus when that focus already belongs to an X
 /// surface. A window that refuses keyboard focus keeps it too.
-fn press_keeps_keyboard_focus(state: &State, root: SurfaceFocus) -> bool {
+fn press_keeps_keyboard_focus(
+    state: &State,
+    seat: crate::seats::SeatId,
+    root: SurfaceFocus,
+) -> bool {
     let Some(surface) = root.surface.try_ref(state) else {
         return false;
     };
     if surface.has_xwayland_role() && state.window_for_root(root.surface).is_none() {
-        return keyboard_focus_root_has_xwayland_role(state);
+        return keyboard_focus_root_has_xwayland_role(state, seat);
     }
     let Some(window) = state.window_for_root(root.surface) else {
         return false;
@@ -100,8 +106,8 @@ fn press_keeps_keyboard_focus(state: &State, root: SurfaceFocus) -> bool {
         .is_some_and(|toplevel| !toplevel.accepts_keyboard_focus())
 }
 
-fn keyboard_focus_root_has_xwayland_role(state: &State) -> bool {
-    let Some(focus) = state.seats.seat0.keyboard_focus else {
+fn keyboard_focus_root_has_xwayland_role(state: &State, seat: crate::seats::SeatId) -> bool {
+    let Some(focus) = state.seats[seat].keyboard_focus else {
         return false;
     };
     let root = state
@@ -114,8 +120,9 @@ fn keyboard_focus_root_has_xwayland_role(state: &State) -> bool {
 pub(crate) fn begin_decoration_pointer_action(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
 ) -> bool {
-    let pointer_pos = state.seats.seat0.pointer_position();
+    let pointer_pos = state.seats[seat].pointer_position();
     let Some(intent) = window_interaction_intent_at(state, pointer_pos) else {
         return false;
     };
@@ -132,9 +139,12 @@ pub(crate) fn window_hit_at(state: &State, pointer_pos: (f64, f64)) -> Option<Wi
     Some(WindowHit { target, zone: pick.zone, binding_resize_edges })
 }
 
-pub(crate) fn decoration_hover_cursor_icon_names(state: &State) -> Option<&'static [&'static str]> {
+pub(crate) fn decoration_hover_cursor_icon_names(
+    state: &State,
+    seat: crate::seats::SeatId,
+) -> Option<&'static [&'static str]> {
     // A gap has a zone and no window. Mod+drag still goes through `window_hit_at`.
-    match scene_pick_at(state, state.seats.seat0.pointer_position()).zone? {
+    match scene_pick_at(state, state.seats[seat].pointer_position()).zone? {
         CompositorZone::WindowResize { edges, .. } => Some(resize_cursor_icon_names(edges)),
         CompositorZone::SplitResize { cursor_edges, .. } => {
             Some(resize_cursor_icon_names(cursor_edges))

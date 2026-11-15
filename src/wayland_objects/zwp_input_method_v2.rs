@@ -430,6 +430,7 @@ mod tests {
         crate::input::set_keyboard_focus(
             &mut fixture.state,
             &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(SurfaceFocus::new(surface)),
         );
         drain(&mut fixture.app.client, &mut fixture.state, &mut fixture.dispatcher);
@@ -617,7 +618,12 @@ mod tests {
         ime_request(&mut fixture, 40, 3, &[1]);
         drain(&mut fixture.app.client, &mut fixture.state, &mut fixture.dispatcher);
 
-        crate::input::set_keyboard_focus(&mut fixture.state, &mut fixture.dispatcher, None);
+        crate::input::set_keyboard_focus(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            None,
+        );
         drain(&mut fixture.app.client, &mut fixture.state, &mut fixture.dispatcher);
         drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
         let commit_lengths = first_args(&fixture.dispatcher, 20, 3);
@@ -731,7 +737,12 @@ mod tests {
         let mut fixture = new_fixture();
         bind_input_method(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher, 40);
         enable_with_state(&mut fixture);
-        crate::input::set_keyboard_focus(&mut fixture.state, &mut fixture.dispatcher, None);
+        crate::input::set_keyboard_focus(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            None,
+        );
         drain(&mut fixture.app.client, &mut fixture.state, &mut fixture.dispatcher);
         focus(&mut fixture);
         app_request(&mut fixture, 20, 1, &[]);

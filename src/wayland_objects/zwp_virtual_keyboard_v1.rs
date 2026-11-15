@@ -161,7 +161,15 @@ impl Object for ZwpVirtualKeyboardV1 {
                 };
                 let held = state.seats.seat0.keyboard.pressed_keys();
                 let modifiers = state.seats.seat0.keyboard.modifiers();
-                seat::ensure_client_keymap(state, dispatcher, focus, keymap, held, modifiers);
+                seat::ensure_client_keymap(
+                    state,
+                    dispatcher,
+                    crate::seats::SeatId::SEAT0,
+                    focus,
+                    keymap,
+                    held,
+                    modifiers,
+                );
                 if pressed {
                     self.pressed.insert(key);
                 } else {
@@ -196,6 +204,7 @@ impl Object for ZwpVirtualKeyboardV1 {
                 seat::ensure_client_keymap(
                     state,
                     dispatcher,
+                    crate::seats::SeatId::SEAT0,
                     focus,
                     keymap,
                     held,
@@ -350,6 +359,7 @@ xkb_symbols "(unnamed)" {
         crate::input::set_keyboard_focus(
             &mut fixture.state,
             &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(SurfaceFocus::new(surface)),
         );
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
@@ -576,7 +586,14 @@ xkb_symbols "(unnamed)" {
         assert_eq!(mods[0].1[1], 5);
 
         let before_hardware = events(&fixture.dispatcher, 8).len();
-        crate::seat::handle_keyboard_key(&mut fixture.state, &mut fixture.dispatcher, 30, 1, 20);
+        crate::seat::handle_keyboard_key(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            30,
+            1,
+            20,
+        );
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
         let back: Vec<u32> = events(&fixture.dispatcher, 8)[before_hardware..]
             .iter()
@@ -589,7 +606,14 @@ xkb_symbols "(unnamed)" {
     #[test]
     fn held_keys_wrap_the_keymap_in_leave_and_enter() {
         let mut fixture = new_fixture();
-        crate::seat::handle_keyboard_key(&mut fixture.state, &mut fixture.dispatcher, 30, 1, 5);
+        crate::seat::handle_keyboard_key(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            30,
+            1,
+            5,
+        );
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
         let before = events(&fixture.dispatcher, 8).len();
         send_keymap(&mut fixture, KEYMAP);
@@ -642,7 +666,12 @@ xkb_symbols "(unnamed)" {
     #[test]
     fn a_key_with_no_focus_is_dropped() {
         let mut fixture = new_fixture();
-        crate::input::set_keyboard_focus(&mut fixture.state, &mut fixture.dispatcher, None);
+        crate::input::set_keyboard_focus(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            None,
+        );
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
         send_keymap(&mut fixture, KEYMAP);
         let before = events(&fixture.dispatcher, 8).len();
@@ -669,6 +698,7 @@ xkb_symbols "(unnamed)" {
         crate::input::set_keyboard_focus(
             &mut fixture.state,
             &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(surface),
         );
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);

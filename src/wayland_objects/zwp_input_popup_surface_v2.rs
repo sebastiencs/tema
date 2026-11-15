@@ -379,6 +379,7 @@ mod tests {
         crate::input::set_keyboard_focus(
             &mut fixture.state,
             &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(SurfaceFocus::new(surface)),
         );
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
@@ -585,7 +586,12 @@ mod tests {
         drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
         assert_eq!(rectangles(&fixture.dispatcher, 70).last().copied(), Some((0, -4, 4, 4)));
 
-        crate::input::set_keyboard_focus(&mut fixture.state, &mut fixture.dispatcher, None);
+        crate::input::set_keyboard_focus(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            None,
+        );
         assert_eq!(fixture.state.seats.seat0.ime.popup_global(popup), None);
     }
 

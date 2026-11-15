@@ -163,7 +163,12 @@ impl ZwlrForeignToplevelHandleV1 {
         if !raised && !state.raise_root_surface(focus.surface) {
             return;
         }
-        set_keyboard_focus_from_surface(state, dispatcher, Some(focus));
+        set_keyboard_focus_from_surface(
+            state,
+            dispatcher,
+            crate::seats::SeatId::SEAT0,
+            Some(focus),
+        );
         if let Some(bounds) = state
             .root_surface_for_surface(focus.surface)
             .and_then(|root_surface| state.root_surface_surface_bounds_global(root_surface))
@@ -201,7 +206,9 @@ impl ZwlrForeignToplevelHandleV1 {
             if !affected_outputs.is_empty() {
                 request_outputs(state, affected_outputs.into_iter(), dispatcher);
             }
-            crate::input::focus::refresh_pointer_focus_only(state, dispatcher);
+            for seat in state.seats.ids() {
+                crate::input::focus::refresh_pointer_focus_only(state, dispatcher, seat);
+            }
             dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
             if fullscreen {
                 dispatcher

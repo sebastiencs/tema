@@ -2721,7 +2721,11 @@ pub mod xdg_toplevel {
                         if !affected_outputs.is_empty() {
                             request_outputs(state, affected_outputs.into_iter(), dispatcher);
                         }
-                        crate::input::focus::refresh_pointer_focus_only(state, dispatcher);
+                        for seat in state.seats.ids() {
+                            crate::input::focus::refresh_pointer_focus_only(
+                                state, dispatcher, seat,
+                            );
+                        }
                         dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
                         dispatcher.dispatch_post_action(
                             crate::input::focus::FocusFullscreenWindow { window },
@@ -2745,7 +2749,11 @@ pub mod xdg_toplevel {
                         if !affected_outputs.is_empty() {
                             request_outputs(state, affected_outputs.into_iter(), dispatcher);
                         }
-                        crate::input::focus::refresh_pointer_focus_only(state, dispatcher);
+                        for seat in state.seats.ids() {
+                            crate::input::focus::refresh_pointer_focus_only(
+                                state, dispatcher, seat,
+                            );
+                        }
                         dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
                     }
                 }
@@ -4436,11 +4444,13 @@ mod tests {
         crate::input::focus::set_keyboard_focus(
             &mut state,
             &mut client_dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(crate::input::SurfaceFocus::new(sibling)),
         );
         crate::input::focus::set_keyboard_focus(
             &mut state,
             &mut client_dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(crate::input::SurfaceFocus::new(surface_resolved)),
         );
         // The pointer sits in the corner the closed window used to occupy, so the

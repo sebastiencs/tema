@@ -65,7 +65,7 @@ pub(crate) fn apply_interaction_intent(
 ) -> bool {
     match intent {
         InteractionIntent::FocusSurface(focus) => {
-            set_keyboard_focus(state, dispatcher, Some(focus));
+            set_keyboard_focus(state, dispatcher, crate::seats::SeatId::SEAT0, Some(focus));
             true
         }
         InteractionIntent::StartMove(target) | InteractionIntent::StartResize(target, _) => {
@@ -509,7 +509,12 @@ fn prepare_window_for_pointer_grab(
         WindowRoleSnapshot::Unsupported => true,
     };
     if accepts_focus {
-        set_keyboard_focus(state, dispatcher, Some(SurfaceFocus::new(target.root_surface)));
+        set_keyboard_focus(
+            state,
+            dispatcher,
+            crate::seats::SeatId::SEAT0,
+            Some(SurfaceFocus::new(target.root_surface)),
+        );
     }
     target
 }
@@ -1010,7 +1015,7 @@ fn begin_compositor_pointer_grab(
 
 fn end_compositor_pointer_grab(state: &mut State, dispatcher: &mut Dispatcher, time: u32) {
     update_visible_cursor_for_grab_change(state, dispatcher, crate::seat::SeatState::clear_cursor);
-    refresh_pointer_focus(state, dispatcher, time, false);
+    refresh_pointer_focus(state, dispatcher, crate::seats::SeatId::SEAT0, time, false);
     update_visible_cursor_for_grab_change(
         state,
         dispatcher,

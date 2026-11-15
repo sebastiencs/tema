@@ -352,24 +352,26 @@ fn pointer_output(state: &State, pointer_pos: (f64, f64)) -> Option<crate::state
         .filter(|output_id| state.output_bounds(*output_id).is_some())
 }
 
-pub(crate) fn scene_pick_for_pointer(state: &State) -> ScenePick {
-    scene_pick_at(state, state.seats.seat0.pointer_position())
+pub(crate) fn scene_pick_for_pointer(state: &State, seat: crate::seats::SeatId) -> ScenePick {
+    scene_pick_at(state, state.seats[seat].pointer_position())
 }
 
 pub(crate) fn surface_focus_pick_at(
     state: &State,
+    seat: crate::seats::SeatId,
     pointer_pos: (f64, f64),
 ) -> Option<SurfaceFocusPick> {
-    surface_focus_pick_at_excluding(state, pointer_pos, None)
+    surface_focus_pick_at_excluding(state, seat, pointer_pos, None)
 }
 
 pub(crate) fn surface_focus_pick_at_excluding(
     state: &State,
+    seat: crate::seats::SeatId,
     pointer_pos: (f64, f64),
     excluded: Option<Resolved<WlSurfaceId>>,
 ) -> Option<SurfaceFocusPick> {
     let mut focus = scene_pick_at_excluding(state, pointer_pos, excluded).surface_focus;
-    if let Some(grab_client_id) = state.seats.seat0.popup_grab_client() {
+    if let Some(grab_client_id) = state.seats[seat].popup_grab_client() {
         if focus.is_some_and(|pick| pick.target.client_id() != grab_client_id) {
             focus = None;
         }

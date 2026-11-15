@@ -738,6 +738,7 @@ fn focus_on_an_override_redirect_menu_activates_nothing() {
     crate::input::set_keyboard_focus(
         &mut state,
         &mut dispatcher,
+        crate::seats::SeatId::SEAT0,
         Some(crate::input::SurfaceFocus::new(menu)),
     );
 

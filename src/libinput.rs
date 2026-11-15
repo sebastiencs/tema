@@ -251,7 +251,7 @@ impl Model for Libinput {
                     match event {
                         input::Event::Pointer(pointer) => match pointer {
                             PointerEvent::Motion(motion) => {
-                                record_real_input(state, dispatcher);
+                                record_real_input(state, dispatcher, crate::seats::SeatId::SEAT0);
                                 crate::output_power::wake_on_input(state, dispatcher);
                                 log::debug!(
                                     "libinput pointer motion dx={} dy={} time={}",
@@ -262,6 +262,7 @@ impl Model for Libinput {
                                 seat::handle_pointer_motion(
                                     state,
                                     dispatcher,
+                                    crate::seats::SeatId::SEAT0,
                                     motion.dx(),
                                     motion.dy(),
                                     motion.dx_unaccelerated(),
@@ -271,7 +272,7 @@ impl Model for Libinput {
                                 )
                             }
                             PointerEvent::MotionAbsolute(motion) => {
-                                record_real_input(state, dispatcher);
+                                record_real_input(state, dispatcher, crate::seats::SeatId::SEAT0);
                                 crate::output_power::wake_on_input(state, dispatcher);
                                 let Some(bounds) = current_output_layout_bounds(state) else {
                                     continue;
@@ -296,13 +297,14 @@ impl Model for Libinput {
                                 seat::handle_pointer_motion_absolute_at(
                                     state,
                                     dispatcher,
+                                    crate::seats::SeatId::SEAT0,
                                     x,
                                     y,
                                     InputTime::from_usec(motion.time_usec()),
                                 );
                             }
                             PointerEvent::Button(button) => {
-                                record_real_input(state, dispatcher);
+                                record_real_input(state, dispatcher, crate::seats::SeatId::SEAT0);
                                 let button_state = match button.button_state() {
                                     ButtonState::Pressed => 1,
                                     ButtonState::Released => 0,
@@ -319,18 +321,19 @@ impl Model for Libinput {
                                 seat::handle_pointer_button_at(
                                     state,
                                     dispatcher,
+                                    crate::seats::SeatId::SEAT0,
                                     button.button(),
                                     button_state,
                                     InputTime::from_usec(button.time_usec()),
                                 );
                             }
                             PointerEvent::ScrollWheel(wheel) => {
-                                record_real_input(state, dispatcher);
+                                record_real_input(state, dispatcher, crate::seats::SeatId::SEAT0);
                                 crate::output_power::wake_on_input(state, dispatcher);
                                 deliver_wheel_scroll(state, dispatcher, &wheel)
                             }
                             PointerEvent::ScrollFinger(finger) => {
-                                record_real_input(state, dispatcher);
+                                record_real_input(state, dispatcher, crate::seats::SeatId::SEAT0);
                                 crate::output_power::wake_on_input(state, dispatcher);
                                 deliver_smooth_scroll(
                                     state,
@@ -340,7 +343,7 @@ impl Model for Libinput {
                                 );
                             }
                             PointerEvent::ScrollContinuous(continuous) => {
-                                record_real_input(state, dispatcher);
+                                record_real_input(state, dispatcher, crate::seats::SeatId::SEAT0);
                                 crate::output_power::wake_on_input(state, dispatcher);
                                 deliver_smooth_scroll(
                                     state,
@@ -357,7 +360,7 @@ impl Model for Libinput {
                         },
                         input::Event::Keyboard(keyboard) => match keyboard {
                             KeyboardEvent::Key(key) => {
-                                record_real_input(state, dispatcher);
+                                record_real_input(state, dispatcher, crate::seats::SeatId::SEAT0);
                                 let key_state = match key.key_state() {
                                     KeyState::Pressed => 1,
                                     KeyState::Released => 0,
@@ -374,6 +377,7 @@ impl Model for Libinput {
                                 seat::handle_keyboard_key_at(
                                     state,
                                     dispatcher,
+                                    crate::seats::SeatId::SEAT0,
                                     key.key(),
                                     key_state,
                                     InputTime::from_usec(key.time_usec()),
@@ -382,7 +386,7 @@ impl Model for Libinput {
                             _ => {}
                         },
                         input::Event::Gesture(gesture) => {
-                            record_real_input(state, dispatcher);
+                            record_real_input(state, dispatcher, crate::seats::SeatId::SEAT0);
                             crate::output_power::wake_on_input(state, dispatcher);
                             deliver_gesture(state, dispatcher, gesture);
                         }
@@ -710,7 +714,7 @@ fn deliver_pointer_scroll(
         frame.horizontal,
         frame.time.msec()
     );
-    seat::handle_pointer_scroll(state, dispatcher, frame);
+    seat::handle_pointer_scroll(state, dispatcher, crate::seats::SeatId::SEAT0, frame);
 }
 
 fn wheel_axis(

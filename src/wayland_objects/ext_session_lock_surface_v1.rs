@@ -547,7 +547,11 @@ mod tests {
         assert_eq!(fixture.state.seats.seat0.keyboard_focus_history(), vec![desktop_focus]);
 
         fixture.state.seats.seat0.keyboard_focus = Some(desktop_focus);
-        crate::seat::refresh_scene_focus(&mut fixture.state, &mut fixture.dispatcher);
+        crate::seat::refresh_scene_focus(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
         assert_eq!(
             fixture
                 .state
@@ -573,6 +577,7 @@ mod tests {
         assert!(!crate::seat::request_popup_grab(
             &mut fixture.state,
             &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
             fixture.client.client_id(),
             fixture.surface,
             1,
@@ -588,6 +593,7 @@ mod tests {
         crate::input::focus::focus_after_client_disconnect(
             &mut fixture.state,
             &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
         );
         assert_eq!(
             fixture
@@ -822,6 +828,7 @@ mod tests {
         crate::input::focus::set_keyboard_focus_from_surface(
             &mut fixture.state,
             &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(crate::input::SurfaceFocus::new(other_surface)),
         );
         assert_eq!(
@@ -846,7 +853,14 @@ mod tests {
             false,
         ));
 
-        crate::seat::handle_keyboard_key(&mut fixture.state, &mut fixture.dispatcher, 30, 1, 0);
+        crate::seat::handle_keyboard_key(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            30,
+            1,
+            0,
+        );
         let mut other_actions = 0;
         fixture
             .dispatcher

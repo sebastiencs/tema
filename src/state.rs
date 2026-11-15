@@ -25,6 +25,7 @@ use crate::{
         frame_clock::VrrRange, output_scheduler::OutputSchedulerSnapshot,
         presentation::PresentationSubsystem,
     },
+    seats::SeatId,
     tiling::{self, SplitDragPair, SplitPair, WorkspaceLayout},
     visual_animation::{
         lifecycle_pose, resolve_window_visual, FocusVisualAnimation, GeometryTiming,
@@ -2357,8 +2358,8 @@ impl State {
     /// Clears urgency on the window that owns keyboard focus.
     ///
     /// Returns that window's workspace when the flag changed, so the caller can republish it.
-    pub fn clear_urgency_for_focused_window(&mut self) -> Option<WorkspaceId> {
-        let window = self.focused_window()?;
+    pub fn clear_urgency_for_focused_window(&mut self, seat: SeatId) -> Option<WorkspaceId> {
+        let window = self.focused_window_for_seat(seat)?;
         if !self.set_window_urgent(window, false) {
             return None;
         }
@@ -2367,14 +2368,19 @@ impl State {
     }
 
     fn clear_focused_window_urgency_on(&mut self, workspace_id: WorkspaceId) {
-        let Some(window) = self.focused_window() else {
-            return;
-        };
-        let on_workspace = self
-            .managed_window_state(window)
-            .is_some_and(|managed| managed.workspace_id == workspace_id);
-        if on_workspace {
-            let _ = self.set_window_urgent(window, false);
+        let windows: Vec<WindowId> = self
+            .seats
+            .ids()
+            .into_iter()
+            .filter_map(|seat| self.focused_window_for_seat(seat))
+            .collect();
+        for window in windows {
+            let on_workspace = self
+                .managed_window_state(window)
+                .is_some_and(|managed| managed.workspace_id == workspace_id);
+            if on_workspace {
+                let _ = self.set_window_urgent(window, false);
+            }
         }
     }
 
@@ -3969,14 +3975,30 @@ impl State {
             .map(|bounds| bounds.translate(origin.0, origin.1))
     }
 
-    pub fn focused_root_surface(&self) -> Option<Resolved<WlSurfaceId>> {
-        let focus = self.seats.seat0.keyboard_focus()?;
+    pub fn focused_root_surface_for_seat(&self, seat: SeatId) -> Option<Resolved<WlSurfaceId>> {
+        let focus = self.seats.get(seat)?.keyboard_focus()?;
         focus.exists(self).then_some(())?;
         self.root_surface_for_surface(focus.surface)
     }
 
+    /// seat0's focused root: borders, opacity and IPC default to seat0.
+    pub fn focused_root_surface(&self) -> Option<Resolved<WlSurfaceId>> {
+        self.focused_root_surface_for_seat(SeatId::SEAT0)
+    }
+
+    pub fn focused_window_for_seat(&self, seat: SeatId) -> Option<WindowId> {
+        self.window_for_root(self.focused_root_surface_for_seat(seat)?)
+    }
+
     pub fn focused_window(&self) -> Option<WindowId> {
-        self.window_for_root(self.focused_root_surface()?)
+        self.focused_window_for_seat(SeatId::SEAT0)
+    }
+
+    /// xdg `activated`: any live seat's keyboard focus is on `window`.
+    pub fn window_focused_by_any_seat(&self, window: WindowId) -> bool {
+        self.seats
+            .iter()
+            .any(|(seat, _)| self.focused_window_for_seat(seat) == Some(window))
     }
 
     pub fn window_is_fullscreen(&self, window: WindowId) -> bool {
@@ -4924,21 +4946,26 @@ impl State {
         Some(removed)
     }
 
-    pub fn active_output_id(&self) -> Option<OutputId> {
-        let (pointer_x, pointer_y) = self.seats.seat0.pointer_position();
+    /// The output under `seat`'s pointer, else under its keyboard focus, else the stored fallback.
+    pub fn active_output_id_for_seat(&self, seat: SeatId) -> Option<OutputId> {
+        let (pointer_x, pointer_y) = self.seats[seat].pointer_position();
         self.output_at_point(pointer_x.round() as i32, pointer_y.round() as i32)
             .or_else(|| {
                 self.clamp_point_to_outputs(pointer_x.round() as i32, pointer_y.round() as i32)
                     .and_then(|(x, y)| self.output_at_point(x, y))
             })
             .or_else(|| {
-                self.seats.seat0.keyboard_focus().and_then(|focus| {
+                self.seats[seat].keyboard_focus().and_then(|focus| {
                     focus.try_ref(self).and_then(|surface| {
                         self.layout_output_id_for_surface(focus.surface, surface)
                     })
                 })
             })
             .or_else(|| self.fallback_output_id())
+    }
+
+    pub fn active_output_id(&self) -> Option<OutputId> {
+        self.active_output_id_for_seat(SeatId::SEAT0)
     }
 
     pub fn output_layout(&self) -> OutputLayout {

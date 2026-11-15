@@ -101,7 +101,12 @@ impl Object for XdgActivationV1 {
                 if !raised && !state.raise_root_surface(focus.surface) {
                     return Ok(());
                 }
-                set_keyboard_focus_from_surface(state, dispatcher, Some(focus));
+                set_keyboard_focus_from_surface(
+                    state,
+                    dispatcher,
+                    crate::seats::SeatId::SEAT0,
+                    Some(focus),
+                );
                 if let Some(bounds) = state
                     .root_surface_for_surface(focus.surface)
                     .and_then(|root_surface| state.root_surface_surface_bounds_global(root_surface))
@@ -244,9 +249,10 @@ mod tests {
         set_keyboard_focus_from_surface(
             state,
             &mut client_dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(focus_for_surface(client.client_id(), surface_id, object_id)),
         );
-        handle_keyboard_key(state, &mut client_dispatcher, 30, 1, 100);
+        handle_keyboard_key(state, &mut client_dispatcher, crate::seats::SeatId::SEAT0, 30, 1, 100);
         state.seats.seat0.last_keyboard_trigger_serial().unwrap()
     }
 
@@ -373,13 +379,21 @@ mod tests {
             set_keyboard_focus_from_surface(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(focus_for_surface(
                     client.client_id(),
                     requester_surface_id,
                     requester_object_id,
                 )),
             );
-            handle_keyboard_key(&mut state, &mut client_dispatcher, 30, 1, 100);
+            handle_keyboard_key(
+                &mut state,
+                &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
+                30,
+                1,
+                100,
+            );
         }
         let serial = state.seats.seat0.last_keyboard_trigger_serial().unwrap();
 
@@ -544,13 +558,21 @@ mod tests {
             set_keyboard_focus_from_surface(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(focus_for_surface(
                     client.client_id(),
                     surface_id,
                     client.object_id(surface_id),
                 )),
             );
-            handle_keyboard_key(&mut state, &mut client_dispatcher, 30, 1, 100);
+            handle_keyboard_key(
+                &mut state,
+                &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
+                30,
+                1,
+                100,
+            );
         }
         let serial = state.seats.seat0.last_keyboard_trigger_serial().unwrap();
 
@@ -637,13 +659,21 @@ mod tests {
             set_keyboard_focus_from_surface(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(focus_for_surface(
                     client.client_id(),
                     requester_surface_id,
                     requester_object_id,
                 )),
             );
-            handle_keyboard_key(&mut state, &mut client_dispatcher, 30, 1, 100);
+            handle_keyboard_key(
+                &mut state,
+                &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
+                30,
+                1,
+                100,
+            );
         }
         let serial = state.seats.seat0.last_keyboard_trigger_serial().unwrap();
 
@@ -744,6 +774,7 @@ mod tests {
             set_keyboard_focus_from_surface(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(focus_for_surface(
                     client.client_id(),
                     requester_surface_id,
@@ -854,6 +885,7 @@ mod tests {
         set_keyboard_focus_from_surface(
             &mut state,
             &mut client.test_dispatcher(&mut dispatcher),
+            crate::seats::SeatId::SEAT0,
             Some(focus_for_surface(client.client_id(), target_surface_id, target_object_id)),
         );
         assert!(!state.managed_window_state(window).unwrap().urgent);

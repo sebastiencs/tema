@@ -2104,6 +2104,7 @@ fn focus_data_device(
     set_keyboard_focus_from_surface(
         state,
         dispatcher,
+        crate::seats::SeatId::SEAT0,
         Some(SurfaceFocus::new(Resolved::new(
             client.client_id(),
             WlSurfaceId::from(40),

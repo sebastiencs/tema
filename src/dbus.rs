@@ -724,7 +724,9 @@ impl Dbus {
                     .map(|(output_id, _)| output_id)
                     .collect::<Vec<_>>();
                 crate::drm::request_outputs(state, outputs, dispatcher);
-                crate::seat::refresh_scene_focus(state, dispatcher);
+                for seat in state.seats.ids() {
+                    crate::seat::refresh_scene_focus(state, dispatcher, seat);
+                }
             }
             dispatcher.dispatch(UdevAction::SessionActive);
             dispatcher.dispatch(crate::libinput::LibinputAction::SessionActive);

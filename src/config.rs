@@ -2142,6 +2142,7 @@ fn cycle_focused_workspace(state: &mut State, dispatcher: &mut Dispatcher, cycle
     crate::input::set_keyboard_focus(
         state,
         dispatcher,
+        crate::seats::SeatId::SEAT0,
         Some(crate::input::SurfaceFocus::new(target_root)),
     );
 }
@@ -2259,6 +2260,7 @@ fn move_focused_window_to_workspace(state: &mut State, dispatcher: &mut Dispatch
     crate::input::set_keyboard_focus(
         state,
         dispatcher,
+        crate::seats::SeatId::SEAT0,
         Some(crate::input::SurfaceFocus::new(root)),
     );
     crate::input::pointer_lock::recheck_pointer_capture(state, dispatcher);

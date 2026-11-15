@@ -76,6 +76,7 @@ fn monotonic_time_msec() -> u32 {
 
 pub(crate) fn should_focus_new_toplevel_on_map(
     state: &State,
+    seat: crate::seats::SeatId,
     root_surface: Resolved<WlSurfaceId>,
 ) -> bool {
     if !root_surface.exists(state) {
@@ -84,14 +85,14 @@ pub(crate) fn should_focus_new_toplevel_on_map(
     if !root_participates_in_input(state, root_surface) {
         return false;
     }
-    if state.seats.seat0.popup_grab_client().is_some() {
+    if state.seats[seat].popup_grab_client().is_some() {
         return false;
     }
     let Some(new_workspace_id) = state.root_surface_workspace(root_surface) else {
         return false;
     };
     let focused_workspace_id = state
-        .focused_root_surface()
+        .focused_root_surface_for_seat(seat)
         .and_then(|focused_root| state.root_surface_workspace(focused_root));
     focused_workspace_id
         .map(|workspace_id| workspace_id == new_workspace_id)
@@ -104,7 +105,7 @@ enum PostWlSurface {
     },
     ClearFocusAfterDestroy {
         closed_window: Option<crate::input::focus::ClosedWindowFocus>,
-        released_keyboard: Option<crate::input::SurfaceFocus>,
+        released_keyboard: Vec<(crate::seats::SeatId, crate::input::SurfaceFocus)>,
     },
     FocusSuccessorAfterClose(crate::input::focus::ClosedWindowFocus),
     CancelTiledDrag {
@@ -133,12 +134,15 @@ impl PostAction for PostWlSurface {
     ) {
         match *self {
             PostWlSurface::FocusNewToplevel { root_surface } => {
-                if should_focus_new_toplevel_on_map(state, root_surface) {
-                    set_keyboard_focus_from_surface(
-                        state,
-                        dispatcher,
-                        Some(SurfaceFocus::new(root_surface)),
-                    );
+                for seat in state.seats.ids() {
+                    if should_focus_new_toplevel_on_map(state, seat, root_surface) {
+                        set_keyboard_focus_from_surface(
+                            state,
+                            dispatcher,
+                            seat,
+                            Some(SurfaceFocus::new(root_surface)),
+                        );
+                    }
                 }
             }
             PostWlSurface::ClearFocusAfterDestroy { closed_window, released_keyboard } => {
@@ -4380,15 +4384,17 @@ impl WlSurface {
         // is the only one that still names the focused close. It is used only
         // while this surface still owns the keyboard.
         let remembered = self.closed_window_focus.take();
-        let closed_window = if let Some(close) = remembered {
-            // This surface is grabbed, and `destroy_window` already dropped the
-            // managed window, so resolving its root would try_ref a grabbed id.
-            let still_focused = state
-                .seats
-                .seat0
-                .keyboard_focus()
-                .is_some_and(|focus| focus.surface == object);
-            still_focused.then_some(close)
+        let closed_window = if let Some(mut close) = remembered {
+            // This surface is grabbed and `destroy_window` already dropped the
+            // managed window, so keep only seats whose focus is still this surface.
+            close.seats.retain(|seat| {
+                state
+                    .seats
+                    .get(*seat)
+                    .and_then(|seat_state| seat_state.keyboard_focus())
+                    .is_some_and(|focus| focus.surface == object)
+            });
+            (!close.seats.is_empty()).then_some(close)
         } else {
             crate::input::focus::focused_window_close(state, object)
         };
@@ -6343,7 +6349,12 @@ mod tests {
         }
         let before = pending_toplevel_configures(&state, &client, xdg_surface_id);
         let root_surface = root(&state, surface_object_id);
-        set_keyboard_focus(&mut state, &mut dispatcher, Some(SurfaceFocus::new(root_surface)));
+        set_keyboard_focus(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            Some(SurfaceFocus::new(root_surface)),
+        );
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             client.test_reconfigure_mapped_toplevels(&mut state, &mut client_dispatcher);
@@ -6938,11 +6949,13 @@ mod tests {
             set_keyboard_focus(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(SurfaceFocus::new(remaining)),
             );
             set_keyboard_focus(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(SurfaceFocus::new(closing)),
             );
         }
@@ -6988,11 +7001,13 @@ mod tests {
             set_keyboard_focus(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(SurfaceFocus::new(remaining)),
             );
             set_keyboard_focus(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(SurfaceFocus::new(closing)),
             );
         }
@@ -7079,6 +7094,7 @@ mod tests {
             set_keyboard_focus(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(SurfaceFocus::new(closing)),
             );
         }
@@ -7117,6 +7133,7 @@ mod tests {
             set_keyboard_focus(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(SurfaceFocus::new(focused)),
             );
         }
@@ -7156,11 +7173,13 @@ mod tests {
             set_keyboard_focus(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(SurfaceFocus::new(remaining)),
             );
             set_keyboard_focus(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(SurfaceFocus::new(closing)),
             );
         }
@@ -9400,9 +9419,17 @@ mod tests {
             .floating
             .stack = vec![window];
 
-        assert!(!super::should_focus_new_toplevel_on_map(&state, surface_resolved));
+        assert!(!super::should_focus_new_toplevel_on_map(
+            &state,
+            crate::seats::SeatId::SEAT0,
+            surface_resolved
+        ));
         state.managed_window_mut(surface_resolved).unwrap().mapped = true;
-        assert!(super::should_focus_new_toplevel_on_map(&state, surface_resolved));
+        assert!(super::should_focus_new_toplevel_on_map(
+            &state,
+            crate::seats::SeatId::SEAT0,
+            surface_resolved
+        ));
     }
 
     struct BufferLifetime {

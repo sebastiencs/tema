@@ -440,6 +440,7 @@ impl PostAction for PostXdgPopup {
                 if crate::seat::request_popup_grab(
                     state,
                     dispatcher,
+                    crate::seats::SeatId::SEAT0,
                     client_id,
                     parent_wl_surface,
                     serial,

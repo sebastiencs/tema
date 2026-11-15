@@ -392,7 +392,7 @@ pub(crate) fn release_keyboard_grab(
     if skip_client == Some(focus.client_id()) {
         return;
     }
-    crate::seat::resend_keyboard_modifiers(state, dispatcher);
+    crate::seat::resend_keyboard_modifiers(state, dispatcher, crate::seats::SeatId::SEAT0);
 }
 
 /// Route one hardware key to the grab. Returns whether the focused client
@@ -429,7 +429,7 @@ pub(crate) fn forward_hardware_key(
             send_grab_modifiers(state, dispatcher, grab, modifiers);
         }
     } else if changed_modifiers.is_some() {
-        crate::seat::resend_keyboard_modifiers(state, dispatcher);
+        crate::seat::resend_keyboard_modifiers(state, dispatcher, crate::seats::SeatId::SEAT0);
     }
     true
 }

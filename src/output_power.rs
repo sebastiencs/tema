@@ -202,7 +202,14 @@ mod tests {
                 .binding_for_key(&state.seats.seat0.keyboard, 59),
             Some(CompositorAction::PowerOffOutputs)
         );
-        crate::seat::handle_keyboard_key(&mut state, &mut dispatcher, 59, 1, 20);
+        crate::seat::handle_keyboard_key(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            59,
+            1,
+            20,
+        );
         assert!(state.output_powered(id));
     }
 

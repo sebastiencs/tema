@@ -404,6 +404,9 @@ const MAX_KEYBOARD_FOCUS_HISTORY: usize = 64;
 pub struct SeatState {
     id: crate::seats::SeatId,
     name: String,
+    /// Set while `remove_seat` releases this seat: focus normalization yields
+    /// `None` and pointer focus refresh does nothing.
+    pub(crate) retiring: bool,
     /// Shared with every other seat, see `Seats::serial_counter`.
     serial: Rc<std::cell::Cell<u32>>,
     /// xkb state, pressed keys and modifiers of this seat. Keymap: `State::xkb`.
@@ -482,6 +485,7 @@ impl SeatState {
         Self {
             id,
             name,
+            retiring: false,
             serial,
             keyboard,
             pointer_pos: (0.0, 0.0),
@@ -1363,6 +1367,12 @@ impl SeatState {
         self.id
     }
 
+    pub(crate) fn popup_grab_contains_popup(&self, popup: Resolved<XdgPopupId>) -> bool {
+        self.popup_grab
+            .as_ref()
+            .is_some_and(|grab| grab.popup_stack.iter().any(|(entry, _)| *entry == popup))
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -1790,6 +1800,7 @@ impl SeatState {
 pub fn handle_pointer_motion(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     dx: f64,
     dy: f64,
     dx_unaccel: f64,
@@ -1799,30 +1810,35 @@ pub fn handle_pointer_motion(
 ) {
     let input_time = InputTime::from_msec_and_usec(time, time_usec);
     // The focused client receives the device delta before the pointer is clipped to an output.
-    send_relative_pointer_motion(state, dispatcher, dx, dy, dx_unaccel, dy_unaccel, time_usec);
-    if state.seats.seat0.active_pointer_lock.is_some() {
+    send_relative_pointer_motion(
+        state, dispatcher, seat, dx, dy, dx_unaccel, dy_unaccel, time_usec,
+    );
+    if state.seats[seat].active_pointer_lock.is_some() {
         return;
     }
-    let old_pointer_pos = state.seats.seat0.pointer_position();
-    let seat = &mut state.seats.seat0;
-    seat.pointer_pos.0 += dx;
-    seat.pointer_pos.1 += dy;
+    let old_pointer_pos = state.seats[seat].pointer_position();
+    let seat_state = &mut state.seats[seat];
+    seat_state.pointer_pos.0 += dx;
+    seat_state.pointer_pos.1 += dy;
     crate::input::pointer_confine::confine_pointer_motion(state, old_pointer_pos);
-    clamp_pointer_to_outputs(state);
-    let new_pointer_pos = state.seats.seat0.pointer_position();
+    clamp_pointer_to_outputs(state, seat);
+    let new_pointer_pos = state.seats[seat].pointer_position();
     log::debug!(
         "seat pointer motion pos=({:.1}, {:.1}) time={}",
-        state.seats.seat0.pointer_pos.0,
-        state.seats.seat0.pointer_pos.1,
+        state.seats[seat].pointer_pos.0,
+        state.seats[seat].pointer_pos.1,
         time
     );
     if !state.session_lock.input_gated() {
         crate::input::toplevel_drag::motion(state, dispatcher);
     }
-    if !state.session_lock.input_gated() && refresh_drag_focus(state, dispatcher, time, true) {
-        refresh_visible_cursor_surface_outputs(state, dispatcher);
-        refresh_visible_dnd_icon_surface_outputs(state, dispatcher);
-        if state.seats.seat0.cursor_is_visible() || visible_dnd_icon_owner_client(state).is_some() {
+    if !state.session_lock.input_gated() && refresh_drag_focus(state, dispatcher, seat, time, true)
+    {
+        refresh_visible_cursor_surface_outputs(state, dispatcher, seat);
+        refresh_visible_dnd_icon_surface_outputs(state, dispatcher, seat);
+        if state.seats[seat].cursor_is_visible()
+            || visible_dnd_icon_owner_client(state, seat).is_some()
+        {
             request_outputs_for_points(state, [old_pointer_pos, new_pointer_pos], dispatcher);
         }
         return;
@@ -1830,10 +1846,11 @@ pub fn handle_pointer_motion(
     if !state.session_lock.input_gated() && apply_pointer_interactive_grab(state, dispatcher) {
         return;
     }
-    refresh_pointer_focus_at(state, dispatcher, input_time, true);
-    refresh_visible_cursor_surface_outputs(state, dispatcher);
-    refresh_visible_dnd_icon_surface_outputs(state, dispatcher);
-    if state.seats.seat0.cursor_is_visible() || visible_dnd_icon_owner_client(state).is_some() {
+    refresh_pointer_focus_at(state, dispatcher, seat, input_time, true);
+    refresh_visible_cursor_surface_outputs(state, dispatcher, seat);
+    refresh_visible_dnd_icon_surface_outputs(state, dispatcher, seat);
+    if state.seats[seat].cursor_is_visible() || visible_dnd_icon_owner_client(state, seat).is_some()
+    {
         request_outputs_for_points(state, [old_pointer_pos, new_pointer_pos], dispatcher);
     }
 }
@@ -1841,32 +1858,41 @@ pub fn handle_pointer_motion(
 pub fn handle_pointer_button(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     button: u32,
     button_state: u32,
     time: u32,
 ) {
-    handle_pointer_button_at(state, dispatcher, button, button_state, InputTime::from_msec(time));
+    handle_pointer_button_at(
+        state,
+        dispatcher,
+        seat,
+        button,
+        button_state,
+        InputTime::from_msec(time),
+    );
 }
 
 pub fn handle_pointer_button_at(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     button: u32,
     button_state: u32,
     input_time: InputTime,
 ) {
     let time = input_time.msec();
     if !state.session_lock.input_gated() {
-        if let Some(focus) = popup_keyboard_focus(state) {
-            set_keyboard_focus(state, dispatcher, Some(focus));
+        if let Some(focus) = popup_keyboard_focus(state, seat) {
+            set_keyboard_focus(state, dispatcher, seat, Some(focus));
         }
     }
     let interactive_grab_active =
-        !state.session_lock.input_gated() && state.seats.seat0.pointer_interactive_grab.is_some();
+        !state.session_lock.input_gated() && state.seats[seat].pointer_interactive_grab.is_some();
     if !interactive_grab_active {
-        refresh_pointer_focus_at(state, dispatcher, input_time, false);
+        refresh_pointer_focus_at(state, dispatcher, seat, input_time, false);
     }
-    let pointer_focus = state.seats.seat0.pointer_focus;
+    let pointer_focus = state.seats[seat].pointer_focus;
     log::debug!(
         "seat pointer button button={} state={} time={} focus={:?}",
         button,
@@ -1875,34 +1901,34 @@ pub fn handle_pointer_button_at(
         pointer_focus.map(|focus| focus.target)
     );
 
-    let serial = state.seats.seat0.next_serial();
+    let serial = state.seats[seat].next_serial();
     // A press of a button another device already holds is not a new press. It
     // must not add to the press count, so the one release that follows balances.
-    let duplicate_press = button_state == 1 && state.seats.seat0.pointer_button_pressed(button);
+    let duplicate_press = button_state == 1 && state.seats[seat].pointer_button_pressed(button);
     if !duplicate_press {
-        state.seats.seat0.record_pointer_button(
+        state.seats[seat].record_pointer_button(
             button_state,
             serial,
             pointer_focus.map(|focus| focus.target),
         );
         if button_state == 1 {
-            state.seats.seat0.button_press_epoch += 1;
-            let epoch = state.seats.seat0.button_press_epoch;
-            state.seats.seat0.pressed_buttons.insert(button, epoch);
+            state.seats[seat].button_press_epoch += 1;
+            let epoch = state.seats[seat].button_press_epoch;
+            state.seats[seat].pressed_buttons.insert(button, epoch);
         } else {
-            state.seats.seat0.pressed_buttons.remove(&button);
+            state.seats[seat].pressed_buttons.remove(&button);
         }
     }
 
-    if button_state != 1 && state.seats.seat0.take_intercepted_pointer_button(button) {
+    if button_state != 1 && state.seats[seat].take_intercepted_pointer_button(button) {
         finish_pointer_interactive_grab(state, dispatcher, time);
         return;
     }
 
-    if let Some(drag) = state.seats.seat0.active_drag() {
+    if let Some(drag) = state.seats[seat].active_drag() {
         if drag.phase == DragPhase::Dragging
             && button_state != 1
-            && state.seats.seat0.pointer_button_count == 0
+            && state.seats[seat].pointer_button_count == 0
         {
             complete_drag_drop(state, dispatcher);
         }
@@ -1910,14 +1936,14 @@ pub fn handle_pointer_button_at(
     }
 
     if interactive_grab_active {
-        if button_state != 1 && state.seats.seat0.pointer_button_count == 0 {
+        if button_state != 1 && state.seats[seat].pointer_button_count == 0 {
             finish_pointer_interactive_grab(state, dispatcher, time);
         }
         return;
     }
 
     if !state.session_lock.input_gated()
-        && maybe_dismiss_popup_grab_on_button(state, dispatcher, button_state, time)
+        && maybe_dismiss_popup_grab_on_button(state, dispatcher, seat, button_state, time)
     {
         return;
     }
@@ -1925,29 +1951,29 @@ pub fn handle_pointer_button_at(
     if !state.session_lock.input_gated()
         && button_state == 1
         && button == 0x110
-        && begin_decoration_pointer_action(state, dispatcher)
+        && begin_decoration_pointer_action(state, dispatcher, seat)
     {
-        state.seats.seat0.intercept_pointer_button(button);
+        state.seats[seat].intercept_pointer_button(button);
         return;
     }
 
     if button_state == 1 {
-        apply_pointer_press_keyboard_focus(state, dispatcher, pointer_focus);
+        apply_pointer_press_keyboard_focus(state, dispatcher, seat, pointer_focus);
     }
 
     if !state.session_lock.input_gated() && button_state == 1 {
         if let Some(action) = state
             .config
-            .binding_for_pointer_button(&state.seats.seat0.keyboard, button)
+            .binding_for_pointer_button(&state.seats[seat].keyboard, button)
         {
-            if begin_pointer_binding(state, dispatcher, action) {
-                state.seats.seat0.intercept_pointer_button(button);
+            if begin_pointer_binding(state, dispatcher, seat, action) {
+                state.seats[seat].intercept_pointer_button(button);
                 return;
             }
         }
     }
 
-    let Some(pointer_focus) = state.seats.seat0.pointer_focus else {
+    let Some(pointer_focus) = state.seats[seat].pointer_focus else {
         if button_state != 1 {
             finish_pointer_interactive_grab(state, dispatcher, time);
         }
@@ -1956,13 +1982,13 @@ pub fn handle_pointer_button_at(
 
     dispatch_client_event(
         dispatcher,
-        crate::seats::SeatId::SEAT0,
+        seat,
         pointer_focus.target.client_id(),
         SeatClientEvent::PointerButton { serial, time: input_time, button, state: button_state },
     );
     dispatch_client_event(
         dispatcher,
-        crate::seats::SeatId::SEAT0,
+        seat,
         pointer_focus.target.client_id(),
         SeatClientEvent::PointerFrame,
     );
@@ -1978,17 +2004,18 @@ pub fn handle_pointer_button_at(
 pub fn handle_pointer_scroll(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     frame: PointerScrollFrame,
 ) {
     if frame.vertical.is_none() && frame.horizontal.is_none() {
         return;
     }
-    let Some(pointer_focus) = state.seats.seat0.pointer_focus else {
+    let Some(pointer_focus) = state.seats[seat].pointer_focus else {
         return;
     };
     dispatch_client_event(
         dispatcher,
-        crate::seats::SeatId::SEAT0,
+        seat,
         pointer_focus.target.client_id(),
         SeatClientEvent::PointerScroll(frame),
     );
@@ -1997,42 +2024,47 @@ pub fn handle_pointer_scroll(
 pub fn handle_pointer_motion_absolute(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     x: f64,
     y: f64,
     time: u32,
 ) {
-    handle_pointer_motion_absolute_at(state, dispatcher, x, y, InputTime::from_msec(time));
+    handle_pointer_motion_absolute_at(state, dispatcher, seat, x, y, InputTime::from_msec(time));
 }
 
 pub fn handle_pointer_motion_absolute_at(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     x: f64,
     y: f64,
     input_time: InputTime,
 ) {
     let time = input_time.msec();
-    if state.seats.seat0.active_pointer_lock.is_some() {
+    if state.seats[seat].active_pointer_lock.is_some() {
         return;
     }
-    let old_pointer_pos = state.seats.seat0.pointer_position();
-    state.seats.seat0.pointer_pos = (x, y);
+    let old_pointer_pos = state.seats[seat].pointer_position();
+    state.seats[seat].pointer_pos = (x, y);
     crate::input::pointer_confine::confine_pointer_motion(state, old_pointer_pos);
-    clamp_pointer_to_outputs(state);
-    let new_pointer_pos = state.seats.seat0.pointer_position();
+    clamp_pointer_to_outputs(state, seat);
+    let new_pointer_pos = state.seats[seat].pointer_position();
     // log::debug!(
     //     "seat pointer motion absolute pos=({:.1}, {:.1}) time={}",
-    //     state.seats.seat0.pointer_pos.0,
-    //     state.seats.seat0.pointer_pos.1,
+    //     state.seats[seat].pointer_pos.0,
+    //     state.seats[seat].pointer_pos.1,
     //     time
     // );
     if !state.session_lock.input_gated() {
         crate::input::toplevel_drag::motion(state, dispatcher);
     }
-    if !state.session_lock.input_gated() && refresh_drag_focus(state, dispatcher, time, true) {
-        refresh_visible_cursor_surface_outputs(state, dispatcher);
-        refresh_visible_dnd_icon_surface_outputs(state, dispatcher);
-        if state.seats.seat0.cursor_is_visible() || visible_dnd_icon_owner_client(state).is_some() {
+    if !state.session_lock.input_gated() && refresh_drag_focus(state, dispatcher, seat, time, true)
+    {
+        refresh_visible_cursor_surface_outputs(state, dispatcher, seat);
+        refresh_visible_dnd_icon_surface_outputs(state, dispatcher, seat);
+        if state.seats[seat].cursor_is_visible()
+            || visible_dnd_icon_owner_client(state, seat).is_some()
+        {
             request_outputs_for_points(state, [old_pointer_pos, new_pointer_pos], dispatcher);
         }
         return;
@@ -2040,133 +2072,157 @@ pub fn handle_pointer_motion_absolute_at(
     if !state.session_lock.input_gated() && apply_pointer_interactive_grab(state, dispatcher) {
         return;
     }
-    refresh_pointer_focus_at(state, dispatcher, input_time, true);
-    refresh_visible_cursor_surface_outputs(state, dispatcher);
-    refresh_visible_dnd_icon_surface_outputs(state, dispatcher);
-    if state.seats.seat0.cursor_is_visible() || visible_dnd_icon_owner_client(state).is_some() {
+    refresh_pointer_focus_at(state, dispatcher, seat, input_time, true);
+    refresh_visible_cursor_surface_outputs(state, dispatcher, seat);
+    refresh_visible_dnd_icon_surface_outputs(state, dispatcher, seat);
+    if state.seats[seat].cursor_is_visible() || visible_dnd_icon_owner_client(state, seat).is_some()
+    {
         request_outputs_for_points(state, [old_pointer_pos, new_pointer_pos], dispatcher);
     }
 }
 
-/// Release stuck keys, buttons, focus, and grabs before a device pause.
+/// Release stuck keys, buttons, focus, and grabs of every seat before a device pause.
 pub fn gate_for_session_lock(state: &mut State, dispatcher: &mut Dispatcher) {
+    for seat in state.seats.ids() {
+        release_seat_input(state, dispatcher, seat);
+    }
+}
+
+/// Release one seat's keys, buttons, focus and grabs. Also used by `remove_seat`.
+pub(crate) fn release_seat_input(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) {
     crate::input::gesture::abort_owned_swipe(state, dispatcher);
     cancel_active_drag(state, dispatcher, None);
-    if let Some((client_id, popups)) = state.seats.seat0.dismiss_popup_grab() {
+    if let Some((client_id, popups)) = state.seats[seat].dismiss_popup_grab() {
         dispatcher.dispatch_to(client_id, ClientAction::DismissPopupGrab { popups });
     }
     let now = InputTime::now();
     let time = now.msec();
-    if state.seats.seat0.pointer_interactive_grab.is_some() {
+    if state.seats[seat].pointer_interactive_grab.is_some() {
         abort_pointer_interactive_grab(state, dispatcher, time);
     }
-    let keys = state.seats.seat0.keyboard.pressed_keys().to_u32s();
-    let buttons: Vec<u32> = state.seats.seat0.pressed_buttons.keys().copied().collect();
+    let keys = state.seats[seat].keyboard.pressed_keys().to_u32s();
+    let buttons: Vec<u32> = state.seats[seat].pressed_buttons.keys().copied().collect();
     for key in keys {
-        handle_keyboard_key_at(state, dispatcher, key, 0, now);
+        handle_keyboard_key_at(state, dispatcher, seat, key, 0, now);
     }
     for button in buttons {
-        handle_pointer_button_at(state, dispatcher, button, 0, now);
+        handle_pointer_button_at(state, dispatcher, seat, button, 0, now);
     }
     crate::input::pointer_lock::release_pointer_capture(state, dispatcher);
-    set_keyboard_focus(state, dispatcher, None);
-    clear_pointer_focus(state, dispatcher);
-    state.seats.seat0.set_default_cursor();
-    state.seats.seat0.invalidate_implicit_grabs();
+    set_keyboard_focus(state, dispatcher, seat, None);
+    clear_pointer_focus(state, dispatcher, seat);
+    state.seats[seat].set_default_cursor();
+    state.seats[seat].invalidate_implicit_grabs();
 }
 
 pub fn quiesce_for_session_pause(state: &mut State, dispatcher: &mut Dispatcher) {
+    for seat in state.seats.ids() {
+        quiesce_seat_for_session_pause(state, dispatcher, seat);
+    }
+}
+
+fn quiesce_seat_for_session_pause(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) {
     crate::input::gesture::abort_owned_swipe(state, dispatcher);
     // Cancel before replaying buttons. A release would otherwise complete a drop.
     cancel_active_drag(state, dispatcher, None);
     let now = InputTime::now();
     let time = now.msec();
-    if state.seats.seat0.pointer_interactive_grab.is_some() {
+    if state.seats[seat].pointer_interactive_grab.is_some() {
         abort_pointer_interactive_grab(state, dispatcher, time);
     }
-    let keys = state.seats.seat0.keyboard.pressed_keys().to_u32s();
-    let buttons: Vec<u32> = state.seats.seat0.pressed_buttons.keys().copied().collect();
+    let keys = state.seats[seat].keyboard.pressed_keys().to_u32s();
+    let buttons: Vec<u32> = state.seats[seat].pressed_buttons.keys().copied().collect();
     for key in keys {
-        handle_keyboard_key_at(state, dispatcher, key, 0, now);
+        handle_keyboard_key_at(state, dispatcher, seat, key, 0, now);
     }
     for button in buttons {
-        handle_pointer_button_at(state, dispatcher, button, 0, now);
+        handle_pointer_button_at(state, dispatcher, seat, button, 0, now);
     }
-    if let Some((client_id, popups)) = state.seats.seat0.dismiss_popup_grab() {
+    if let Some((client_id, popups)) = state.seats[seat].dismiss_popup_grab() {
         dispatcher.dispatch_to(client_id, ClientAction::DismissPopupGrab { popups });
     }
-    set_keyboard_focus(state, dispatcher, None);
-    clear_pointer_focus(state, dispatcher);
-    if !state.seats.seat0.cursor_is_visible() {
-        state.seats.seat0.set_default_cursor();
+    set_keyboard_focus(state, dispatcher, seat, None);
+    clear_pointer_focus(state, dispatcher, seat);
+    if !state.seats[seat].cursor_is_visible() {
+        state.seats[seat].set_default_cursor();
     }
-    state.seats.seat0.pointer_button_count = 0;
-    state.seats.seat0.pressed_buttons.clear();
-    state.seats.seat0.last_pointer_press = None;
-    state.seats.seat0.intercepted_keyboard_keys.clear();
-    state.seats.seat0.intercepted_pointer_buttons.clear();
+    state.seats[seat].pointer_button_count = 0;
+    state.seats[seat].pressed_buttons.clear();
+    state.seats[seat].last_pointer_press = None;
+    state.seats[seat].intercepted_keyboard_keys.clear();
+    state.seats[seat].intercepted_pointer_buttons.clear();
 }
 
-fn clear_pointer_focus(state: &mut State, dispatcher: &mut Dispatcher) {
+fn clear_pointer_focus(state: &mut State, dispatcher: &mut Dispatcher, seat: crate::seats::SeatId) {
     crate::input::gesture::cancel_pointer_gesture(state, dispatcher, monotonic_time_msec());
     crate::input::pointer_lock::release_pointer_lock_unless_surface(state, dispatcher, None);
     crate::input::pointer_confine::release_pointer_confine_unless_surface(state, dispatcher, None);
-    let Some(old_focus) = state.seats.seat0.pointer_focus.take() else {
-        state.seats.seat0.clear_pointer_enter();
+    let Some(old_focus) = state.seats[seat].pointer_focus.take() else {
+        state.seats[seat].clear_pointer_enter();
         return;
     };
-    let serial = state.seats.seat0.next_serial();
+    let serial = state.seats[seat].next_serial();
     dispatch_client_event(
         dispatcher,
-        crate::seats::SeatId::SEAT0,
+        seat,
         old_focus.target.client_id(),
         SeatClientEvent::PointerLeave { serial, surface: old_focus.target.surface },
     );
     dispatch_client_event(
         dispatcher,
-        crate::seats::SeatId::SEAT0,
+        seat,
         old_focus.target.client_id(),
         SeatClientEvent::PointerFrame,
     );
-    state.seats.seat0.clear_pointer_enter();
+    state.seats[seat].clear_pointer_enter();
 }
 
 pub fn handle_keyboard_key(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     key: u32,
     key_state: u32,
     time: u32,
 ) {
-    handle_keyboard_key_at(state, dispatcher, key, key_state, InputTime::from_msec(time));
+    handle_keyboard_key_at(state, dispatcher, seat, key, key_state, InputTime::from_msec(time));
 }
 
 pub fn handle_keyboard_key_at(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     key: u32,
     key_state: u32,
     input_time: InputTime,
 ) {
     let time = input_time.msec();
-    let changed_modifiers = state.seats.seat0.keyboard.update_key(key, key_state == 1);
+    let changed_modifiers = state.seats[seat].keyboard.update_key(key, key_state == 1);
     log::debug!(
         "seat keyboard key key={} state={} time={} focus_before={:?}",
         key,
         key_state,
         time,
-        state.seats.seat0.keyboard_focus
+        state.seats[seat].keyboard_focus
     );
 
-    if key_state == 0 && state.seats.seat0.take_intercepted_keyboard_key(key) {
+    if key_state == 0 && state.seats[seat].take_intercepted_keyboard_key(key) {
         log::debug!("seat swallowed intercepted key release key={} time={}", key, time);
         return;
     }
 
     if key_state == 1 && state.session_active {
-        if let Some(vt) = state.seats.seat0.keyboard.vt_for_key(key) {
+        if let Some(vt) = state.seats[seat].keyboard.vt_for_key(key) {
             log::info!("seat VT switch key={} vt={}", key, vt);
-            state.seats.seat0.intercept_keyboard_key(key);
+            state.seats[seat].intercept_keyboard_key(key);
             dispatcher.dispatch(crate::dbus::DbusAction::SwitchVt { vt });
             return;
         }
@@ -2175,7 +2231,7 @@ pub fn handle_keyboard_key_at(
     if key_state == 1 && !state.session_lock.input_gated() {
         if let Some(action) = state
             .config
-            .binding_for_key(&state.seats.seat0.keyboard, key)
+            .binding_for_key(&state.seats[seat].keyboard, key)
         {
             let bypasses_inhibit =
                 matches!(action, config::CompositorAction::ToggleShortcutsInhibit);
@@ -2191,7 +2247,7 @@ pub fn handle_keyboard_key_at(
                 );
             } else {
                 log::info!("seat executing compositor binding key={} action={:?}", key, action);
-                state.seats.seat0.intercept_keyboard_key(key);
+                state.seats[seat].intercept_keyboard_key(key);
                 config::execute_action(state, dispatcher, action);
                 return;
             }
@@ -2211,36 +2267,35 @@ pub fn handle_keyboard_key_at(
 
     if state.session_lock.input_gated() {
         if key_state == 1 {
-            let requested = state
-                .seats
-                .seat0
+            let requested = state.seats[seat]
                 .keyboard_focus
-                .or_else(|| state.seats.seat0.pointer_focus.map(|focus| focus.target));
-            set_keyboard_focus(state, dispatcher, requested);
+                .or_else(|| state.seats[seat].pointer_focus.map(|focus| focus.target));
+            set_keyboard_focus(state, dispatcher, seat, requested);
         }
-    } else if state.seats.seat0.keyboard_focus.is_none() {
+    } else if state.seats[seat].keyboard_focus.is_none() {
         set_keyboard_focus(
             state,
             dispatcher,
-            state.seats.seat0.pointer_focus.map(|focus| focus.target),
+            seat,
+            state.seats[seat].pointer_focus.map(|focus| focus.target),
         );
     }
 
-    let Some(focus) = state.seats.seat0.keyboard_focus else {
+    let Some(focus) = state.seats[seat].keyboard_focus else {
         return;
     };
 
     let keymap = state.xkb.keymap_blob();
-    let modifiers = state.seats.seat0.keyboard.modifiers();
-    let mut held_keys = state.seats.seat0.keyboard.pressed_keys().to_u32s();
+    let modifiers = state.seats[seat].keyboard.modifiers();
+    let mut held_keys = state.seats[seat].keyboard.pressed_keys().to_u32s();
     if key_state == 1 {
         held_keys.retain(|pressed| *pressed != key);
     }
     let held = Array::from_u32s(&held_keys);
-    ensure_client_keymap(state, dispatcher, focus, keymap, held, modifiers);
+    ensure_client_keymap(state, dispatcher, seat, focus, keymap, held, modifiers);
 
-    let serial = state.seats.seat0.next_serial();
-    state.seats.seat0.record_keyboard_trigger(serial, focus);
+    let serial = state.seats[seat].next_serial();
+    state.seats[seat].record_keyboard_trigger(serial, focus);
     log::debug!(
         "seat dispatch keyboard key client={:?} serial={} key={} state={}",
         focus.client_id(),
@@ -2250,7 +2305,7 @@ pub fn handle_keyboard_key_at(
     );
     dispatch_client_event(
         dispatcher,
-        crate::seats::SeatId::SEAT0,
+        seat,
         focus.client_id(),
         SeatClientEvent::KeyboardKey { serial, time: input_time, key, state: key_state },
     );
@@ -2259,7 +2314,7 @@ pub fn handle_keyboard_key_at(
         log::debug!(
             "seat modifiers changed client={:?} serial={} depressed={} latched={} locked={} group={}",
             focus.client_id(),
-            state.seats.seat0.current_serial(),
+            state.seats[seat].current_serial(),
             modifiers.mods_depressed,
             modifiers.mods_latched,
             modifiers.mods_locked,
@@ -2268,7 +2323,7 @@ pub fn handle_keyboard_key_at(
         dispatch_modifiers(
             dispatcher,
             focus.client_id(),
-            state.seats.seat0.next_serial(),
+            state.seats[seat].next_serial(),
             modifiers,
         );
     }
@@ -2294,34 +2349,53 @@ pub fn validate_activation_serial(
 pub fn set_keyboard_focus_from_surface(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     new_focus: Option<SurfaceFocus>,
 ) {
-    crate::input::set_keyboard_focus_from_surface(state, dispatcher, new_focus);
+    crate::input::set_keyboard_focus_from_surface(state, dispatcher, seat, new_focus);
 }
 
-pub fn refresh_keyboard_focus(state: &mut State, dispatcher: &mut Dispatcher) {
-    crate::input::refresh_keyboard_focus(state, dispatcher);
+pub fn refresh_keyboard_focus(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) {
+    crate::input::refresh_keyboard_focus(state, dispatcher, seat);
 }
 
 pub fn refresh_keyboard_focus_with_snapshot(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     snapshot: Option<LayerLayoutObjectSnapshot<'_>>,
 ) {
-    crate::input::refresh_keyboard_focus_with_snapshot(state, dispatcher, snapshot);
+    crate::input::refresh_keyboard_focus_with_snapshot(state, dispatcher, seat, snapshot);
 }
 
-pub fn refresh_scene_focus(state: &mut State, dispatcher: &mut Dispatcher) {
-    refresh_pointer_focus_at(state, dispatcher, InputTime::now(), false);
-    refresh_keyboard_focus(state, dispatcher);
+pub fn refresh_scene_focus(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) {
+    refresh_pointer_focus_at(state, dispatcher, seat, InputTime::now(), false);
+    refresh_keyboard_focus(state, dispatcher, seat);
 }
 
-pub fn focus_after_client_disconnect(state: &mut State, dispatcher: &mut Dispatcher) {
-    crate::input::focus_after_client_disconnect(state, dispatcher);
+pub fn focus_after_client_disconnect(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) {
+    crate::input::focus_after_client_disconnect(state, dispatcher, seat);
 }
 
-pub fn refresh_active_drag_focus(state: &mut State, dispatcher: &mut Dispatcher, time: u32) {
-    crate::input::refresh_active_drag_focus(state, dispatcher, time);
+pub fn refresh_active_drag_focus(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+    time: u32,
+) {
+    crate::input::refresh_active_drag_focus(state, dispatcher, seat, time);
 }
 
 /// Send `keymap` to `focus` when that client still has a different one.
@@ -2332,14 +2406,13 @@ pub fn refresh_active_drag_focus(state: &mut State, dispatcher: &mut Dispatcher,
 pub(crate) fn ensure_client_keymap(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     focus: SurfaceFocus,
     keymap: Rc<KeymapBlob>,
     keys: Array,
     modifiers: KeyboardModifiers,
 ) {
-    let current = state
-        .seats
-        .seat0
+    let current = state.seats[seat]
         .client_keymap(focus.client_id())
         .map(|keymap| keymap.id)
         .unwrap_or(0);
@@ -2352,14 +2425,11 @@ pub(crate) fn ensure_client_keymap(
         current,
         keymap.id
     );
-    state
-        .seats
-        .seat0
-        .remember_client_keymap(focus.client_id(), Rc::clone(&keymap));
-    let serial = state.seats.seat0.next_serial();
+    state.seats[seat].remember_client_keymap(focus.client_id(), Rc::clone(&keymap));
+    let serial = state.seats[seat].next_serial();
     dispatch_client_event(
         dispatcher,
-        crate::seats::SeatId::SEAT0,
+        seat,
         focus.client_id(),
         SeatClientEvent::KeyboardKeymap {
             serial,
@@ -2393,9 +2463,13 @@ pub(crate) fn monotonic_time_usec() -> u64 {
 /// Record one real input event: a libinput event, or input from a virtual
 /// pointer. Idle time starts here. Synthetic releases (session pause, a
 /// destroyed virtual pointer) never call this.
-pub(crate) fn record_real_input(state: &mut State, dispatcher: &mut Dispatcher) {
+pub(crate) fn record_real_input(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) {
     let now = Instant::now();
-    state.seats.seat0.note_real_input(now);
+    state.seats[seat].note_real_input(now);
     crate::wayland_objects::ext_idle_notification_v1::on_activity(state, dispatcher, now);
 }
 
@@ -2492,13 +2566,18 @@ pub(crate) fn recover_pointer_after_interactive_grab_loss(
 fn begin_pointer_binding(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     action: config::MouseBindingAction,
 ) -> bool {
-    crate::input::begin_pointer_binding(state, dispatcher, action)
+    crate::input::begin_pointer_binding(state, dispatcher, seat, action)
 }
 
-fn begin_decoration_pointer_action(state: &mut State, dispatcher: &mut Dispatcher) -> bool {
-    crate::input::begin_decoration_pointer_action(state, dispatcher)
+fn begin_decoration_pointer_action(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) -> bool {
+    crate::input::begin_decoration_pointer_action(state, dispatcher, seat)
 }
 
 fn scene_pick_at(state: &State, pointer_pos: (f64, f64)) -> ScenePick {
@@ -2509,20 +2588,27 @@ fn window_hit_at(state: &State, pointer_pos: (f64, f64)) -> Option<WindowHit> {
     crate::input::window_hit_at(state, pointer_pos)
 }
 
-fn decoration_hover_cursor_icon_names(state: &State) -> Option<&'static [&'static str]> {
-    crate::input::decoration_hover_cursor_icon_names(state)
+fn decoration_hover_cursor_icon_names(
+    state: &State,
+    seat: crate::seats::SeatId,
+) -> Option<&'static [&'static str]> {
+    crate::input::decoration_hover_cursor_icon_names(state, seat)
 }
 
-fn update_idle_pointer_cursor(state: &mut State, dispatcher: &mut Dispatcher) {
-    if state.seats.seat0.pointer_focus.is_some() {
+fn update_idle_pointer_cursor(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) {
+    if state.seats[seat].pointer_focus.is_some() {
         return;
     }
 
-    let previous_cursor_owner = visible_cursor_owner_client(state);
-    let changed = if let Some(icon_names) = decoration_hover_cursor_icon_names(state) {
-        state.seats.seat0.set_compositor_named_cursor(icon_names)
+    let previous_cursor_owner = visible_cursor_owner_client(state, seat);
+    let changed = if let Some(icon_names) = decoration_hover_cursor_icon_names(state, seat) {
+        state.seats[seat].set_compositor_named_cursor(icon_names)
     } else {
-        state.seats.seat0.set_default_cursor()
+        state.seats[seat].set_default_cursor()
     };
     if !changed {
         return;
@@ -2531,44 +2617,45 @@ fn update_idle_pointer_cursor(state: &mut State, dispatcher: &mut Dispatcher) {
     if let Some(client_id) = previous_cursor_owner {
         dispatch_client_action(dispatcher, client_id, ClientAction::RefreshSurfaceOutputs);
     }
-    request_outputs_for_points(state, [state.seats.seat0.pointer_position()], dispatcher);
+    request_outputs_for_points(state, [state.seats[seat].pointer_position()], dispatcher);
 }
 
 pub(crate) fn refresh_pointer_focus(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     time: u32,
     send_motion: bool,
 ) {
-    refresh_pointer_focus_at(state, dispatcher, InputTime::from_msec(time), send_motion);
+    refresh_pointer_focus_at(state, dispatcher, seat, InputTime::from_msec(time), send_motion);
 }
 
 pub(crate) fn refresh_pointer_focus_at(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     time: InputTime,
     send_motion: bool,
 ) {
-    crate::input::refresh_pointer_focus_at(state, dispatcher, time, send_motion);
-    update_idle_pointer_cursor(state, dispatcher);
+    crate::input::refresh_pointer_focus_at(state, dispatcher, seat, time, send_motion);
+    update_idle_pointer_cursor(state, dispatcher, seat);
 }
 
 fn send_relative_pointer_motion(
     state: &State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     dx: f64,
     dy: f64,
     dx_unaccel: f64,
     dy_unaccel: f64,
     time_usec: u64,
 ) {
-    let Some(focus) = state.seats.seat0.pointer_focus else {
+    let Some(focus) = state.seats[seat].pointer_focus else {
         return;
     };
     let client_id = focus.target.client_id();
-    if state
-        .seats
-        .seat0
+    if state.seats[seat]
         .relative_pointers_for_client(client_id)
         .is_empty()
     {
@@ -2576,7 +2663,7 @@ fn send_relative_pointer_motion(
     }
     dispatch_client_event(
         dispatcher,
-        crate::seats::SeatId::SEAT0,
+        seat,
         client_id,
         SeatClientEvent::RelativePointerMotion {
             utime_hi: (time_usec >> 32) as u32,
@@ -2589,14 +2676,14 @@ fn send_relative_pointer_motion(
     );
 }
 
-pub(crate) fn clamp_pointer_to_outputs(state: &mut State) {
-    let x = state.seats.seat0.pointer_pos.0.round() as i32;
-    let y = state.seats.seat0.pointer_pos.1.round() as i32;
+pub(crate) fn clamp_pointer_to_outputs(state: &mut State, seat: crate::seats::SeatId) {
+    let x = state.seats[seat].pointer_pos.0.round() as i32;
+    let y = state.seats[seat].pointer_pos.1.round() as i32;
     let Some((clamped_x, clamped_y)) = state.clamp_point_to_outputs(x, y) else {
         return;
     };
-    state.seats.seat0.pointer_pos.0 = clamped_x as f64;
-    state.seats.seat0.pointer_pos.1 = clamped_y as f64;
+    state.seats[seat].pointer_pos.0 = clamped_x as f64;
+    state.seats[seat].pointer_pos.1 = clamped_y as f64;
 }
 
 /// Cursor bookkeeping after the compositor moved the pointer without device
@@ -2604,11 +2691,12 @@ pub(crate) fn clamp_pointer_to_outputs(state: &mut State) {
 pub(crate) fn after_pointer_warp(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     old_pointer_pos: (f64, f64),
 ) {
-    refresh_visible_cursor_surface_outputs(state, dispatcher);
-    if state.seats.seat0.cursor_is_visible() {
-        let new_pointer_pos = state.seats.seat0.pointer_position();
+    refresh_visible_cursor_surface_outputs(state, dispatcher, seat);
+    if state.seats[seat].cursor_is_visible() {
+        let new_pointer_pos = state.seats[seat].pointer_position();
         request_outputs_for_points(state, [old_pointer_pos, new_pointer_pos], dispatcher);
     }
 }
@@ -2663,17 +2751,15 @@ pub(crate) fn dispatch_client_action(
     dispatcher.dispatch_to(client_id, action);
 }
 
-fn visible_cursor_owner_client(state: &State) -> Option<ClientId> {
-    match state.seats.seat0.visible_cursor_source()? {
+fn visible_cursor_owner_client(state: &State, seat: crate::seats::SeatId) -> Option<ClientId> {
+    match state.seats[seat].visible_cursor_source()? {
         CursorSourceRef::Named { owner_client_id, .. } => owner_client_id,
         CursorSourceRef::Surface { cursor } => Some(cursor.surface.client_id()),
     }
 }
 
-fn visible_dnd_icon_owner_client(state: &State) -> Option<ClientId> {
-    state
-        .seats
-        .seat0
+fn visible_dnd_icon_owner_client(state: &State, seat: crate::seats::SeatId) -> Option<ClientId> {
+    state.seats[seat]
         .active_drag()
         .and_then(|drag| drag.icon_surface.map(|_| drag.source.initiator_client_id()))
 }
@@ -2681,27 +2767,27 @@ fn visible_dnd_icon_owner_client(state: &State) -> Option<ClientId> {
 /// Root bounds only, the same rectangle `collect_dnd_render_items` uses for the
 /// icon. A subsurface that sticks out of the icon or cursor can get `enter` /
 /// `leave` late, until its next commit. Commits already trigger a full refresh.
-fn refresh_visible_cursor_surface_outputs(state: &mut State, dispatcher: &mut Dispatcher) {
-    let cursor_surface = match state.seats.seat0.visible_cursor_source() {
+fn refresh_visible_cursor_surface_outputs(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) {
+    let cursor_surface = match state.seats[seat].visible_cursor_source() {
         Some(CursorSourceRef::Surface { cursor }) => Some(cursor.surface),
         _ => None,
     };
     let Some(cursor_surface) = cursor_surface else {
-        state.seats.seat0.replace_cursor_outputs_hint(None);
+        state.seats[seat].replace_cursor_outputs_hint(None);
         return;
     };
     let Some((surface, base_x, base_y)) =
         active_cursor_surface_refresh_params(state, cursor_surface.client_id())
     else {
-        state.seats.seat0.replace_cursor_outputs_hint(None);
+        state.seats[seat].replace_cursor_outputs_hint(None);
         return;
     };
     let outputs = root_surface_outputs_at(state, surface, base_x, base_y);
-    if !state
-        .seats
-        .seat0
-        .replace_cursor_outputs_hint(Some((surface, outputs)))
-    {
+    if !state.seats[seat].replace_cursor_outputs_hint(Some((surface, outputs))) {
         return;
     }
     dispatch_client_action(
@@ -2712,26 +2798,26 @@ fn refresh_visible_cursor_surface_outputs(state: &mut State, dispatcher: &mut Di
 }
 
 /// See [`refresh_visible_cursor_surface_outputs`] for the root-bounds limitation.
-fn refresh_visible_dnd_icon_surface_outputs(state: &mut State, dispatcher: &mut Dispatcher) {
-    let icon_and_owner = state.seats.seat0.active_drag().and_then(|drag| {
+fn refresh_visible_dnd_icon_surface_outputs(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) {
+    let icon_and_owner = state.seats[seat].active_drag().and_then(|drag| {
         drag.icon_surface
             .map(|icon| (icon, drag.source.initiator_client_id()))
     });
     let Some((icon, owner)) = icon_and_owner else {
-        state.seats.seat0.replace_dnd_icon_outputs_hint(None);
+        state.seats[seat].replace_dnd_icon_outputs_hint(None);
         return;
     };
     let Some((surface, base_x, base_y)) = active_dnd_icon_surface_refresh_params(state, owner)
     else {
-        state.seats.seat0.replace_dnd_icon_outputs_hint(None);
+        state.seats[seat].replace_dnd_icon_outputs_hint(None);
         return;
     };
     let outputs = root_surface_outputs_at(state, surface, base_x, base_y);
-    if !state
-        .seats
-        .seat0
-        .replace_dnd_icon_outputs_hint(Some((surface, outputs)))
-    {
+    if !state.seats[seat].replace_dnd_icon_outputs_hint(Some((surface, outputs))) {
         return;
     }
     dispatch_client_action(
@@ -2744,23 +2830,22 @@ fn refresh_visible_dnd_icon_surface_outputs(state: &mut State, dispatcher: &mut 
 pub fn begin_popup_grab(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     client_id: ClientId,
     popup: Resolved<XdgPopupId>,
     popup_surface: Resolved<WlSurfaceId>,
 ) {
     crate::input::pointer_lock::release_pointer_capture(state, dispatcher);
-    state
-        .seats
-        .seat0
-        .start_popup_grab(client_id, popup, popup_surface);
-    if let Some(focus) = popup_keyboard_focus(state) {
-        set_keyboard_focus(state, dispatcher, Some(focus));
+    state.seats[seat].start_popup_grab(client_id, popup, popup_surface);
+    if let Some(focus) = popup_keyboard_focus(state, seat) {
+        set_keyboard_focus(state, dispatcher, seat, Some(focus));
     }
 }
 
 pub fn request_popup_grab(
     state: &mut State,
     dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
     client_id: ClientId,
     _parent_surface: Resolved<WlSurfaceId>,
     _serial: u32,
@@ -2773,7 +2858,7 @@ pub fn request_popup_grab(
     if popup_surface.client_id() != client_id || !popup_surface.exists(state) {
         return false;
     }
-    begin_popup_grab(state, dispatcher, client_id, popup, popup_surface);
+    begin_popup_grab(state, dispatcher, seat, client_id, popup, popup_surface);
     true
 }
 
@@ -2783,17 +2868,32 @@ pub fn remove_popup_grab(
     popup: Resolved<XdgPopupId>,
     fallback_focus: Option<SurfaceFocus>,
 ) {
-    state.seats.seat0.remove_popup_grab(popup);
-    if let Some(focus) = popup_keyboard_focus(state) {
-        set_keyboard_focus(state, dispatcher, Some(focus));
-    } else if state.seats.seat0.popup_grab.is_none() {
-        set_keyboard_focus(
-            state,
-            dispatcher,
-            fallback_focus.or_else(|| state.seats.seat0.pointer_focus.map(|focus| focus.target)),
-        );
+    // The popup object still exists in both callers (DestroyPopup checks
+    // `popup.exists`, dismiss_popup_ids checks it too).
+    let popup_surface = popup
+        .try_ref(state)
+        .and_then(|popup| popup.xdg_surface().try_ref(state))
+        .map(|xdg_surface| xdg_surface.wl_surface());
+    for seat in state.seats.ids() {
+        let held_grab = state.seats[seat].popup_grab_contains_popup(popup);
+        let focused_popup = popup_surface.is_some_and(|surface| {
+            state.seats[seat]
+                .keyboard_focus()
+                .is_some_and(|focus| focus.surface == surface)
+        });
+        if !held_grab && !focused_popup {
+            continue;
+        }
+        state.seats[seat].remove_popup_grab(popup);
+        if let Some(focus) = popup_keyboard_focus(state, seat) {
+            set_keyboard_focus(state, dispatcher, seat, Some(focus));
+        } else if state.seats[seat].popup_grab.is_none() {
+            let fallback = fallback_focus
+                .or_else(|| state.seats[seat].pointer_focus.map(|focus| focus.target));
+            set_keyboard_focus(state, dispatcher, seat, fallback);
+        }
+        crate::input::pointer_lock::recheck_pointer_capture(state, dispatcher);
     }
-    crate::input::pointer_lock::recheck_pointer_capture(state, dispatcher);
 }
 
 pub fn request_toplevel_move(
@@ -2870,12 +2970,16 @@ pub fn empty_keys() -> Array {
     Array::from_u32s(&[])
 }
 
-pub(crate) fn resend_keyboard_modifiers(state: &mut State, dispatcher: &mut Dispatcher) {
-    let Some(focus) = state.seats.seat0.keyboard_focus else {
+pub(crate) fn resend_keyboard_modifiers(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) {
+    let Some(focus) = state.seats[seat].keyboard_focus else {
         return;
     };
-    let modifiers = state.seats.seat0.keyboard.modifiers();
-    dispatch_modifiers(dispatcher, focus.client_id(), state.seats.seat0.next_serial(), modifiers);
+    let modifiers = state.seats[seat].keyboard.modifiers();
+    dispatch_modifiers(dispatcher, focus.client_id(), state.seats[seat].next_serial(), modifiers);
 }
 
 fn dispatch_modifiers(
@@ -2965,7 +3069,7 @@ mod surface_tree_hit_test_tests {
             assert!(root_surface.apply_pending_tree_state(&mut state));
         }
 
-        let hit = surface_focus_pick_at(&state, (5.0, 5.0)).unwrap();
+        let hit = surface_focus_pick_at(&state, crate::seats::SeatId::SEAT0, (5.0, 5.0)).unwrap();
         assert_eq!(hit.target.surface_id(), WlSurfaceId::from(3));
     }
 
@@ -3024,10 +3128,12 @@ mod surface_tree_hit_test_tests {
             assert!(child_surface.apply_pending_tree_state(&mut state));
         }
 
-        let fallback_hit = surface_focus_pick_at(&state, (66.0, 77.0)).unwrap();
+        let fallback_hit =
+            surface_focus_pick_at(&state, crate::seats::SeatId::SEAT0, (66.0, 77.0)).unwrap();
         assert_eq!(fallback_hit.target.surface_id(), WlSurfaceId::from(2));
 
-        let parent_hit = surface_focus_pick_at(&state, (145.0, 145.0)).unwrap();
+        let parent_hit =
+            surface_focus_pick_at(&state, crate::seats::SeatId::SEAT0, (145.0, 145.0)).unwrap();
         assert_eq!(parent_hit.target.surface_id(), WlSurfaceId::from(1));
     }
 
@@ -3056,7 +3162,7 @@ mod surface_tree_hit_test_tests {
 
         state.register_root_surface(root(&state, root_a));
 
-        let hit = surface_focus_pick_at(&state, (5.0, 5.0)).unwrap();
+        let hit = surface_focus_pick_at(&state, crate::seats::SeatId::SEAT0, (5.0, 5.0)).unwrap();
         assert_eq!(hit.target.surface_id(), WlSurfaceId::from(1));
     }
 
@@ -3109,7 +3215,7 @@ mod surface_tree_hit_test_tests {
             .unwrap()
             .mapped = true;
 
-        let hit = surface_focus_pick_at(&state, (5.0, 5.0)).unwrap();
+        let hit = surface_focus_pick_at(&state, crate::seats::SeatId::SEAT0, (5.0, 5.0)).unwrap();
         assert_eq!(hit.target.surface_id(), WlSurfaceId::from(12));
     }
 }
@@ -3354,6 +3460,34 @@ mod xdg_seat_tests {
             .unwrap();
         toplevel.test_set_maximized(maximized);
         toplevel.test_set_fullscreen(fullscreen);
+    }
+
+    #[test]
+    fn keys_on_one_seat_do_not_change_the_other_seats_modifiers() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let seat1 = state.seats.insert_test_seat("seat1");
+        handle_keyboard_key(&mut state, &mut dispatcher, seat1, 42, 1, 1);
+        assert_ne!(state.seats[seat1].keyboard.modifiers().mods_depressed, 0);
+        assert_eq!(state.seats.seat0.keyboard.modifiers().mods_depressed, 0);
+    }
+
+    #[test]
+    fn pointer_motion_moves_only_its_seat() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        state.insert_output(test_output_with_crtc_name(
+            BackendOutputRef::new(DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            200,
+            200,
+        ));
+        let seat1 = state.seats.insert_test_seat("seat1");
+        handle_pointer_motion(&mut state, &mut dispatcher, seat1, 10.0, 5.0, 10.0, 5.0, 1, 1000);
+        assert_eq!(state.seats[seat1].pointer_position(), (10.0, 5.0));
+        assert_eq!(state.seats.seat0.pointer_position(), (0.0, 0.0));
     }
 
     #[test]
@@ -3696,6 +3830,7 @@ mod xdg_seat_tests {
         begin_popup_grab(
             &mut state,
             &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
             parent_focus.client_id(),
             crate::clients::Resolved::new(
                 parent_focus.client_id(),
@@ -3709,7 +3844,13 @@ mod xdg_seat_tests {
             rect: super::SurfaceRect { x: 0, y: 0, width: 100, height: 100 },
         });
 
-        assert!(super::maybe_dismiss_popup_grab_on_button(&mut state, &mut dispatcher, 1, 1000));
+        assert!(super::maybe_dismiss_popup_grab_on_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            1,
+            1000
+        ));
         assert!(state.seats.seat0.popup_grab.is_none());
     }
 
@@ -3822,10 +3963,22 @@ mod xdg_seat_tests {
         let mapped = map_toplevel_popup(&mut state, &mut client, &mut dispatcher);
         let parent_focus =
             focus_for_surface(client.client_id(), WlSurfaceId::from(170), mapped.parent_object_id);
-        set_keyboard_focus(&mut state, &mut dispatcher, Some(parent_focus));
+        set_keyboard_focus(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            Some(parent_focus),
+        );
         state.seats.seat0.pointer_pos = (120.0, 100.0);
 
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            100,
+        );
 
         assert_eq!(state.seats.seat0.keyboard_focus, Some(parent_focus));
         assert_eq!(
@@ -3876,7 +4029,12 @@ mod xdg_seat_tests {
             40,
         );
         let window_focus = focus_for_surface(app.client_id(), WlSurfaceId::from(5), window_object);
-        set_keyboard_focus(&mut state, &mut dispatcher, Some(window_focus));
+        set_keyboard_focus(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            Some(window_focus),
+        );
 
         let (mut osk, _) = test_client_and_dispatcher(2);
         let layer_object = insert_surface(&mut state, &mut osk, WlSurfaceId::from(7));
@@ -3901,12 +4059,29 @@ mod xdg_seat_tests {
             .set_layer_surface_impl(layer_resolved);
 
         let layer_focus = focus_for_surface(osk.client_id(), WlSurfaceId::from(7), layer_object);
-        set_keyboard_focus(&mut state, &mut dispatcher, Some(layer_focus));
+        set_keyboard_focus(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            Some(layer_focus),
+        );
         assert_eq!(state.seats.seat0.keyboard_focus, None);
-        set_keyboard_focus(&mut state, &mut dispatcher, Some(window_focus));
+        set_keyboard_focus(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            Some(window_focus),
+        );
 
         state.seats.seat0.pointer_pos = (20.0, 90.0);
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            100,
+        );
 
         assert_eq!(state.seats.seat0.keyboard_focus, Some(window_focus));
         assert_eq!(
@@ -3933,7 +4108,14 @@ mod xdg_seat_tests {
             .test_set_keyboard_interactivity(
                 zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand as u32,
             );
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 120);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            120,
+        );
         assert_eq!(state.seats.seat0.keyboard_focus.map(|focus| focus.surface), Some(layer_root));
     }
 
@@ -3976,10 +4158,22 @@ mod xdg_seat_tests {
 
         let parent_focus =
             focus_for_surface(client.client_id(), WlSurfaceId::from(170), mapped.parent_object_id);
-        set_keyboard_focus(&mut state, &mut dispatcher, Some(parent_focus));
+        set_keyboard_focus(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            Some(parent_focus),
+        );
         state.seats.seat0.pointer_pos = (120.0, 100.0);
 
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            100,
+        );
 
         assert_eq!(state.seats.seat0.keyboard_focus, Some(parent_focus));
         assert_eq!(
@@ -4010,13 +4204,21 @@ mod xdg_seat_tests {
         begin_popup_grab(
             &mut state,
             &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
             client.client_id(),
             mapped.popup_role,
             mapped.popup_surface,
         );
         state.seats.seat0.pointer_pos = (120.0, 100.0);
 
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            100,
+        );
 
         assert_eq!(
             state.seats.seat0.keyboard_focus.map(|focus| focus.surface),
@@ -4094,7 +4296,14 @@ mod xdg_seat_tests {
             3,
         ));
 
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            100,
+        );
 
         assert!(matches!(
             state.seats.seat0.pointer_interactive_grab,
@@ -4137,8 +4346,22 @@ mod xdg_seat_tests {
             }
         ));
 
-        handle_pointer_button(&mut state, &mut dispatcher, 0x111, 1, 105);
-        handle_pointer_button(&mut state, &mut dispatcher, 0x111, 0, 106);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x111,
+            1,
+            105,
+        );
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x111,
+            0,
+            106,
+        );
 
         assert!(!dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
             client.client_id(),
@@ -4152,7 +4375,14 @@ mod xdg_seat_tests {
             }
         ));
 
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 0, 110);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            0,
+            110,
+        );
 
         assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         assert!(state.seats.seat0.pointer_focus.is_some());
@@ -4210,7 +4440,14 @@ mod xdg_seat_tests {
         ensure_test_root_geometry(&mut state, wl_surface_object_id);
 
         state.seats.seat0.pointer_pos = (80.0, 44.0);
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            100,
+        );
 
         assert!(matches!(
             state.seats.seat0.pointer_interactive_grab,
@@ -4276,7 +4513,14 @@ mod xdg_seat_tests {
         state.seats.seat0.keyboard.update_key(125, true);
         state.seats.seat0.pointer_pos = (85.0, 50.0);
 
-        handle_pointer_button(&mut state, &mut dispatcher, 0x111, 1, 100);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x111,
+            1,
+            100,
+        );
 
         assert!(matches!(
             state.seats.seat0.pointer_interactive_grab,
@@ -4326,7 +4570,14 @@ mod xdg_seat_tests {
         ensure_test_root_geometry(&mut state, wl_surface_object_id);
 
         state.seats.seat0.pointer_pos = (35.0, 90.0);
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            100,
+        );
 
         assert!(matches!(
             state.seats.seat0.pointer_interactive_grab,
@@ -4787,7 +5038,14 @@ mod xdg_seat_tests {
         );
 
         state.seats.seat0.pointer_pos = (34.0, 90.0);
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            100,
+        );
         assert!(matches!(
             state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::Resize { edges, .. })
@@ -4972,9 +5230,14 @@ mod xdg_seat_tests {
             let mut x = f64::from(frame.x) + 0.5;
             while x < f64::from(frame.x2()) {
                 state.seats.seat0.pointer_pos = (x, y);
-                let hover = super::decoration_hover_cursor_icon_names(&state);
+                let hover =
+                    super::decoration_hover_cursor_icon_names(&state, crate::seats::SeatId::SEAT0);
                 let zone = window_hit_at(&state, (x, y)).and_then(|hit| hit.zone);
-                let started = super::begin_decoration_pointer_action(&mut state, &mut dispatcher);
+                let started = super::begin_decoration_pointer_action(
+                    &mut state,
+                    &mut dispatcher,
+                    crate::seats::SeatId::SEAT0,
+                );
                 match zone {
                     None => {
                         assert!(hover.is_none());
@@ -5045,7 +5308,11 @@ mod xdg_seat_tests {
         let outer_hit = window_hit_at(&state, outer).expect("outer border");
         assert!(outer_hit.zone.is_none());
         state.seats.seat0.pointer_pos = outer;
-        assert!(!super::begin_decoration_pointer_action(&mut state, &mut dispatcher));
+        assert!(!super::begin_decoration_pointer_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0
+        ));
 
         let content = (
             f64::from(layout.client_window_rect.x) + 4.0,
@@ -5304,9 +5571,14 @@ mod xdg_seat_tests {
         assert!(pick.window_target.is_none());
         assert!(matches!(pick.zone, Some(CompositorZone::SplitResize { .. })));
         state.seats.seat0.pointer_pos = gap;
-        assert!(super::decoration_hover_cursor_icon_names(&state).is_some());
+        assert!(super::decoration_hover_cursor_icon_names(&state, crate::seats::SeatId::SEAT0)
+            .is_some());
         drop(client_dispatcher);
-        assert!(super::begin_decoration_pointer_action(&mut state, &mut dispatcher));
+        assert!(super::begin_decoration_pointer_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0
+        ));
         assert!(matches!(
             state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::ResizeSplit { origin_window: None, .. })
@@ -5508,31 +5780,66 @@ mod xdg_seat_tests {
         }
         ensure_test_root_geometry(&mut state, wl_surface_object_id);
 
-        handle_pointer_motion_absolute(&mut state, &mut dispatcher, 35.0, 90.0, 100);
+        handle_pointer_motion_absolute(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            35.0,
+            90.0,
+            100,
+        );
         assert_named_cursor_matches_any(
             &state.seats.seat0,
             super::POINTER_RESIZE_W_CURSOR_ICON_NAMES,
         );
 
-        handle_pointer_motion_absolute(&mut state, &mut dispatcher, 80.0, 40.0, 110);
+        handle_pointer_motion_absolute(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            80.0,
+            40.0,
+            110,
+        );
         assert_named_cursor_matches_any(
             &state.seats.seat0,
             super::POINTER_RESIZE_N_CURSOR_ICON_NAMES,
         );
 
-        handle_pointer_motion_absolute(&mut state, &mut dispatcher, 162.0, 90.0, 120);
+        handle_pointer_motion_absolute(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            162.0,
+            90.0,
+            120,
+        );
         assert_named_cursor_matches_any(
             &state.seats.seat0,
             super::POINTER_RESIZE_E_CURSOR_ICON_NAMES,
         );
 
-        handle_pointer_motion_absolute(&mut state, &mut dispatcher, 80.0, 132.0, 130);
+        handle_pointer_motion_absolute(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            80.0,
+            132.0,
+            130,
+        );
         assert_named_cursor_matches_any(
             &state.seats.seat0,
             super::POINTER_RESIZE_S_CURSOR_ICON_NAMES,
         );
 
-        handle_pointer_motion_absolute(&mut state, &mut dispatcher, 80.0, 44.0, 140);
+        handle_pointer_motion_absolute(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            80.0,
+            44.0,
+            140,
+        );
         assert_named_cursor_matches_any(
             &state.seats.seat0,
             super::POINTER_RESIZE_N_CURSOR_ICON_NAMES,
@@ -5584,7 +5891,14 @@ mod xdg_seat_tests {
         state.seats.seat0.keyboard.update_key(125, true);
         state.seats.seat0.pointer_pos = (60.0, 55.0);
 
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            100,
+        );
 
         assert!(state.seats.seat0.pointer_focus.is_none());
         assert!(matches!(
@@ -5636,7 +5950,14 @@ mod xdg_seat_tests {
         state.seats.seat0.keyboard.update_key(125, true);
         state.seats.seat0.pointer_pos = (80.0, 70.0);
 
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            100,
+        );
 
         assert!(matches!(
             state.seats.seat0.pointer_interactive_grab,
@@ -5703,7 +6024,14 @@ mod xdg_seat_tests {
         state.seats.seat0.keyboard.update_key(125, true);
         state.seats.seat0.pointer_pos = (60.0, 55.0);
 
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            100,
+        );
 
         assert!(matches!(
             state.seats.seat0.pointer_interactive_grab,
@@ -5778,7 +6106,14 @@ mod xdg_seat_tests {
             .committed_root_geometry(root(&state, wl_surface_object_id))
             .unwrap()
             .layout_rect_global;
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            100,
+        );
 
         let preview_width = ((tile.width as f64) * 0.8489).floor() as i32;
         let preview_height = ((tile.height as f64) * 0.8489).floor() as i32;
@@ -5932,6 +6267,7 @@ mod xdg_seat_tests {
         handle_pointer_motion(
             state,
             dispatcher,
+            crate::seats::SeatId::SEAT0,
             x - current.0,
             y - current.1,
             x - current.0,
@@ -6015,7 +6351,7 @@ mod xdg_seat_tests {
     fn press_tiled_window(state: &mut State, dispatcher: &mut Dispatcher, object_id: ObjectId) {
         let tile = layout_rect(state, object_id);
         state.seats.seat0.pointer_pos = (tile.x as f64 + 10.0, tile.y as f64 + 10.0);
-        handle_pointer_button(state, dispatcher, 0x110, 1, 100);
+        handle_pointer_button(state, dispatcher, crate::seats::SeatId::SEAT0, 0x110, 1, 100);
     }
 
     #[test]
@@ -6044,17 +6380,44 @@ mod xdg_seat_tests {
             .layout_rect_global;
         state.seats.seat0.pointer_pos = (tile.x as f64 + 30.0, tile.y as f64 + 30.0);
 
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            100,
+        );
         assert!(matches!(
             state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::MoveTiled(session)) if !session.picked_up
         ));
         assert!(state.is_tiled_root_surface(root(&state, wl_surface_object_id)));
 
-        handle_pointer_motion(&mut state, &mut dispatcher, 10.0, 0.0, 10.0, 0.0, 101, 101_000);
+        handle_pointer_motion(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            10.0,
+            0.0,
+            10.0,
+            0.0,
+            101,
+            101_000,
+        );
         assert!(state.is_tiled_root_surface(root(&state, wl_surface_object_id)));
 
-        handle_pointer_motion(&mut state, &mut dispatcher, 25.0, 0.0, 25.0, 0.0, 102, 102_000);
+        handle_pointer_motion(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            25.0,
+            0.0,
+            25.0,
+            0.0,
+            102,
+            102_000,
+        );
         assert!(matches!(
             state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::MoveTiled(session)) if session.picked_up
@@ -6080,6 +6443,7 @@ mod xdg_seat_tests {
         handle_pointer_motion(
             &mut state,
             &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
             center.0 - current.0,
             center.1 - current.1,
             center.0 - current.0,
@@ -6087,7 +6451,17 @@ mod xdg_seat_tests {
             103,
             103_000,
         );
-        handle_pointer_motion(&mut state, &mut dispatcher, 8.0, -3.0, 8.0, -3.0, 104, 104_000);
+        handle_pointer_motion(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            8.0,
+            -3.0,
+            8.0,
+            -3.0,
+            104,
+            104_000,
+        );
         let pointer = state.seats.seat0.pointer_pos;
         let surface = state
             .objects
@@ -6125,9 +6499,33 @@ mod xdg_seat_tests {
             .layout_rect_global;
         state.seats.seat0.pointer_pos = (tile.x as f64 + 20.0, tile.y as f64 + 20.0);
 
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
-        handle_pointer_motion(&mut state, &mut dispatcher, 12.0, 9.0, 12.0, 9.0, 101, 101_000);
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 0, 110);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            100,
+        );
+        handle_pointer_motion(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            12.0,
+            9.0,
+            12.0,
+            9.0,
+            101,
+            101_000,
+        );
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            0,
+            110,
+        );
 
         assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         assert!(state.is_tiled_root_surface(root(&state, wl_surface_object_id)));
@@ -6200,7 +6598,14 @@ mod xdg_seat_tests {
             stayed_tile.y as f64 + stayed_tile.height as f64 / 2.0,
             130,
         );
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 0, 140);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            0,
+            140,
+        );
 
         assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         assert!(state.seats.seat0.tiled_drag_origin.is_none());
@@ -6236,7 +6641,14 @@ mod xdg_seat_tests {
             stayed_tile.y as f64 + 5.0,
             150,
         );
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 0, 160);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            0,
+            160,
+        );
 
         let (axis, children) = tiled_split(&state, root(&state, dragged));
         assert_eq!(axis, crate::tiling::SplitAxis::Vertical);
@@ -6259,7 +6671,14 @@ mod xdg_seat_tests {
         ensure_test_root_geometry(&mut state, dragged);
         press_tiled_window(&mut state, &mut dispatcher, dragged);
         move_pointer_to(&mut state, &mut dispatcher, 1.0, 1.0, 170);
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 0, 180);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            0,
+            180,
+        );
 
         assert!(state.is_tiled_root_surface(root(&state, dragged)));
         let (axis, children) = tiled_split(&state, root(&state, dragged));
@@ -6421,7 +6840,14 @@ mod xdg_seat_tests {
         state.advance_visual_animations(now);
         state.advance_visual_animations(now + Duration::from_millis(100));
         let midway = window_visual(&state, window);
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 0, 180);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            0,
+            180,
+        );
 
         assert!(state.is_tiled_root_surface(root(&state, window)));
         assert_eq!(layout_rect(&state, window), tile);
@@ -6537,7 +6963,14 @@ mod xdg_seat_tests {
         let now = std::time::Instant::now();
         state.advance_visual_animations(now);
         state.advance_visual_animations(now + std::time::Duration::from_millis(100));
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 0, 180);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            0,
+            180,
+        );
         let geometry = state.committed_root_geometry(root(&state, window)).unwrap();
         let surface = geometry.surface_bounds_global().unwrap();
         let visual_now = window_visual(&state, window);
@@ -6548,7 +6981,14 @@ mod xdg_seat_tests {
                     surface.y as f64 + surface.height as f64 / 2.0,
                 ));
         state.seats.seat0.pointer_pos = pointer;
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 200);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            200,
+        );
         assert!(
             state.seats.seat0.pointer_interactive_grab.is_some(),
             "second press missed the window"
@@ -6600,7 +7040,14 @@ mod xdg_seat_tests {
         enable_move_window_binding(&mut state);
         press_tiled_window(&mut state, &mut dispatcher, window);
         assert!(state.is_floating_root_surface(root(&state, window)));
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 0, 200);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            0,
+            200,
+        );
 
         assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         assert!(state.is_tiled_root_surface(root(&state, window)));
@@ -6628,7 +7075,14 @@ mod xdg_seat_tests {
         let frame = layout_rect(&state, dragged);
         state.seats.seat0.pointer_pos =
             (frame.x as f64 + frame.width as f64 / 2.0, frame.y as f64 + frame.height as f64 / 2.0);
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 210);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            210,
+        );
 
         assert!(matches!(
             state.seats.seat0.pointer_interactive_grab,
@@ -6642,7 +7096,14 @@ mod xdg_seat_tests {
             stayed_tile.y as f64 + stayed_tile.height as f64 / 2.0,
             220,
         );
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 0, 230);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            0,
+            230,
+        );
 
         assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         assert!(state.is_tiled_root_surface(root(&state, dragged)));
@@ -6709,7 +7170,14 @@ mod xdg_seat_tests {
             destination.y as f64 + destination.height as f64 - 10.0,
             240,
         );
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 0, 250);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            0,
+            250,
+        );
 
         assert!(state.is_tiled_root_surface(root(&state, first)));
         assert!(state.is_tiled_root_surface(root(&state, second)));
@@ -6743,7 +7211,14 @@ mod xdg_seat_tests {
             stayed_tile.y as f64 + stayed_tile.height as f64 / 2.0,
             260,
         );
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 0, 270);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            0,
+            270,
+        );
 
         assert!(state.is_tiled_root_surface(root(&state, dragged)));
         let (axis, children) = tiled_split(&state, root(&state, dragged));
@@ -6777,7 +7252,14 @@ mod xdg_seat_tests {
             (bounds.y + bounds.height / 2) as f64,
             280,
         );
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 0, 290);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            0,
+            290,
+        );
 
         assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         assert_eq!(state.root_surface_workspace(root(&state, dragged)), Some(workspace_id));
@@ -6869,7 +7351,14 @@ mod xdg_seat_tests {
         state.seats.seat0.pointer_pos =
             (dragged_tile.x as f64 + 10.0, dragged_tile.y as f64 + 10.0);
 
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            100,
+        );
 
         assert!(state.is_floating_root_surface(root(&state, dragged)));
         assert!(state.is_tiled_root_surface(root(&state, stayed)));
@@ -6915,13 +7404,37 @@ mod xdg_seat_tests {
         enable_move_window_binding(&mut state);
         state.seats.seat0.pointer_pos = (50.0, 60.0);
 
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            100,
+        );
         assert!(matches!(
             state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::Move { .. })
         ));
-        handle_pointer_motion(&mut state, &mut dispatcher, 12.0, -4.0, 12.0, -4.0, 110, 110_000);
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 0, 120);
+        handle_pointer_motion(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            12.0,
+            -4.0,
+            12.0,
+            -4.0,
+            110,
+            110_000,
+        );
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            0,
+            120,
+        );
 
         assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         let surface = state
@@ -6979,12 +7492,29 @@ mod xdg_seat_tests {
             Some(super::PointerInteractiveGrab::Move { .. })
         ));
         assert!(state.is_tiled_root_surface(root(&state, wl_surface_object_id)));
-        handle_pointer_motion(&mut state, &mut dispatcher, 15.0, 8.0, 15.0, 8.0, 130, 130_000);
+        handle_pointer_motion(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            15.0,
+            8.0,
+            15.0,
+            8.0,
+            130,
+            130_000,
+        );
         assert!(matches!(
             state.seats.seat0.pointer_interactive_grab,
             Some(super::PointerInteractiveGrab::Move { .. })
         ));
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 0, 140);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            0,
+            140,
+        );
         assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         assert!(state.is_tiled_root_surface(root(&state, wl_surface_object_id)));
         assert!(!state.is_floating_root_surface(root(&state, wl_surface_object_id)));
@@ -7043,7 +7573,14 @@ mod xdg_seat_tests {
         state.seats.seat0.keyboard.update_key(125, true);
         state.seats.seat0.pointer_pos = (150.0, 100.0);
 
-        handle_pointer_button(&mut state, &mut dispatcher, 0x111, 1, 100);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x111,
+            1,
+            100,
+        );
 
         assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         assert!(dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
@@ -7143,7 +7680,14 @@ mod xdg_seat_tests {
         state.seats.seat0.keyboard.update_key(125, true);
         state.seats.seat0.pointer_pos = (150.0, 100.0);
 
-        handle_pointer_button(&mut state, &mut dispatcher, 0x111, 1, 100);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x111,
+            1,
+            100,
+        );
 
         assert!(matches!(
             state.seats.seat0.pointer_interactive_grab,
@@ -7193,11 +7737,28 @@ mod xdg_seat_tests {
         state.seats.seat0.keyboard.update_key(125, true);
         state.seats.seat0.pointer_pos = (60.0, 70.0);
 
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            100,
+        );
         assert!(state.seats.seat0.pointer_interactive_grab.is_some());
         assert!(state.remove_object(wl_surface_object_id).is_some());
 
-        handle_pointer_motion(&mut state, &mut dispatcher, 5.0, 0.0, 5.0, 0.0, 110, 110_000);
+        handle_pointer_motion(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            5.0,
+            0.0,
+            5.0,
+            0.0,
+            110,
+            110_000,
+        );
 
         assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         assert!(state.seats.seat0.intercepted_pointer_buttons.is_empty());
@@ -7250,7 +7811,14 @@ mod xdg_seat_tests {
         state.seats.seat0.keyboard.update_key(125, true);
         state.seats.seat0.pointer_pos = (50.0, 50.0);
 
-        handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
+        handle_pointer_button(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            100,
+        );
         assert!(state.seats.seat0.pointer_interactive_grab.is_some());
         assert!(!state.seats.seat0.intercepted_pointer_buttons.is_empty());
 
@@ -7331,9 +7899,9 @@ mod xdg_seat_tests {
         state.seats.seat0.keyboard_focus =
             Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(10)));
 
-        handle_keyboard_key(&mut state, &mut dispatcher, 125, 1, 10);
-        handle_keyboard_key(&mut state, &mut dispatcher, 28, 1, 20);
-        handle_keyboard_key(&mut state, &mut dispatcher, 28, 0, 30);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 125, 1, 10);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 28, 1, 20);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 28, 0, 30);
 
         assert!(!dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
             ClientId::from_raw(7),
@@ -7373,8 +7941,8 @@ mod xdg_seat_tests {
     }
 
     fn press_ctrl_alt(state: &mut State, dispatcher: &mut Dispatcher) {
-        handle_keyboard_key(state, dispatcher, 29, 1, 10);
-        handle_keyboard_key(state, dispatcher, 56, 1, 11);
+        handle_keyboard_key(state, dispatcher, crate::seats::SeatId::SEAT0, 29, 1, 10);
+        handle_keyboard_key(state, dispatcher, crate::seats::SeatId::SEAT0, 56, 1, 11);
     }
 
     /// Real surface `surface_id` of `client`, registered as a window root, focused.
@@ -7429,9 +7997,9 @@ mod xdg_seat_tests {
         quit_binding_state(&mut state);
         inhibited_focus(&mut state, &mut client, true);
 
-        handle_keyboard_key(&mut state, &mut dispatcher, 125, 1, 10);
-        handle_keyboard_key(&mut state, &mut dispatcher, 28, 1, 20);
-        handle_keyboard_key(&mut state, &mut dispatcher, 28, 0, 30);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 125, 1, 10);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 28, 1, 20);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 28, 0, 30);
 
         assert!(!dispatcher.shutdown_requested());
         assert_eq!(
@@ -7455,8 +8023,8 @@ mod xdg_seat_tests {
         quit_binding_state(&mut state);
         inhibited_focus(&mut state, &mut client, false);
 
-        handle_keyboard_key(&mut state, &mut dispatcher, 125, 1, 10);
-        handle_keyboard_key(&mut state, &mut dispatcher, 28, 1, 20);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 125, 1, 10);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 28, 1, 20);
 
         assert!(dispatcher.shutdown_requested());
         assert!(!client_saw_key(&dispatcher, 28));
@@ -7470,8 +8038,8 @@ mod xdg_seat_tests {
         inhibited_focus(&mut state, &mut client, true);
         focused_window_surface(&mut state, &mut client, 12);
 
-        handle_keyboard_key(&mut state, &mut dispatcher, 125, 1, 10);
-        handle_keyboard_key(&mut state, &mut dispatcher, 28, 1, 20);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 125, 1, 10);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 28, 1, 20);
 
         assert!(dispatcher.shutdown_requested());
     }
@@ -7484,7 +8052,7 @@ mod xdg_seat_tests {
         inhibited_focus(&mut state, &mut client, true);
 
         press_ctrl_alt(&mut state, &mut dispatcher);
-        handle_keyboard_key(&mut state, &mut dispatcher, 59, 1, 20);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 59, 1, 20);
 
         assert_eq!(queued_switch_vts(&dispatcher), vec![1]);
         assert!(!client_saw_key(&dispatcher, 59));
@@ -7500,8 +8068,8 @@ mod xdg_seat_tests {
             .ref_mut(&mut state)
             .clear_shortcuts_inhibitor(inhibitor);
 
-        handle_keyboard_key(&mut state, &mut dispatcher, 125, 1, 10);
-        handle_keyboard_key(&mut state, &mut dispatcher, 28, 1, 20);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 125, 1, 10);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 28, 1, 20);
 
         assert!(dispatcher.shutdown_requested());
         assert!(!client_saw_key(&dispatcher, 28));
@@ -7516,8 +8084,8 @@ mod xdg_seat_tests {
         let window = state.window_for_root(surface).unwrap();
         state.destroy_window(window);
 
-        handle_keyboard_key(&mut state, &mut dispatcher, 125, 1, 10);
-        handle_keyboard_key(&mut state, &mut dispatcher, 28, 1, 20);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 125, 1, 10);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 28, 1, 20);
 
         assert!(dispatcher.shutdown_requested());
     }
@@ -7549,12 +8117,13 @@ mod xdg_seat_tests {
     }
 
     fn toggle_chord(state: &mut State, dispatcher: &mut Dispatcher, time: u32) {
-        handle_keyboard_key(state, dispatcher, 125, 1, time); // Super down
-        handle_keyboard_key(state, dispatcher, 42, 1, time + 1); // Shift down
-        handle_keyboard_key(state, dispatcher, 1, 1, time + 2); // Escape down: toggle
-        handle_keyboard_key(state, dispatcher, 1, 0, time + 3); // Escape up (swallowed)
-        handle_keyboard_key(state, dispatcher, 42, 0, time + 4); // Shift up
-        handle_keyboard_key(state, dispatcher, 125, 0, time + 5); // Super up
+        handle_keyboard_key(state, dispatcher, crate::seats::SeatId::SEAT0, 125, 1, time); // Super down
+        handle_keyboard_key(state, dispatcher, crate::seats::SeatId::SEAT0, 42, 1, time + 1); // Shift down
+        handle_keyboard_key(state, dispatcher, crate::seats::SeatId::SEAT0, 1, 1, time + 2); // Escape down: toggle
+        handle_keyboard_key(state, dispatcher, crate::seats::SeatId::SEAT0, 1, 0, time + 3); // Escape up (swallowed)
+        handle_keyboard_key(state, dispatcher, crate::seats::SeatId::SEAT0, 42, 0, time + 4); // Shift up
+        handle_keyboard_key(state, dispatcher, crate::seats::SeatId::SEAT0, 125, 0, time + 5);
+        // Super up
     }
 
     #[test]
@@ -7571,8 +8140,8 @@ mod xdg_seat_tests {
         assert_eq!(queued_inhibitor_states(&dispatcher), vec![false]);
         assert!(!client_saw_key(&dispatcher, 1));
 
-        handle_keyboard_key(&mut state, &mut dispatcher, 125, 1, 20);
-        handle_keyboard_key(&mut state, &mut dispatcher, 28, 1, 21);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 125, 1, 20);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 28, 1, 21);
         assert!(dispatcher.shutdown_requested());
     }
 
@@ -7590,8 +8159,8 @@ mod xdg_seat_tests {
         assert!(!surface.rref(&state).shortcuts_inhibit_denied());
         assert_eq!(queued_inhibitor_states(&dispatcher), vec![false, true]);
 
-        handle_keyboard_key(&mut state, &mut dispatcher, 125, 1, 30);
-        handle_keyboard_key(&mut state, &mut dispatcher, 28, 1, 31);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 125, 1, 30);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 28, 1, 31);
         assert!(!dispatcher.shutdown_requested());
         assert!(client_saw_key(&dispatcher, 28));
     }
@@ -7636,11 +8205,11 @@ mod xdg_seat_tests {
             .ref_mut(&mut state)
             .set_shortcuts_inhibitor(inhibitor12);
 
-        handle_keyboard_key(&mut state, &mut dispatcher, 125, 1, 20);
-        handle_keyboard_key(&mut state, &mut dispatcher, 28, 1, 21);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 125, 1, 20);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 28, 1, 21);
         assert!(dispatcher.shutdown_requested());
-        handle_keyboard_key(&mut state, &mut dispatcher, 28, 0, 22);
-        handle_keyboard_key(&mut state, &mut dispatcher, 125, 0, 23);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 28, 0, 22);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 125, 0, 23);
 
         toggle_chord(&mut state, &mut dispatcher, 30);
         assert!(inhibitor12.rref(&state).user_enabled());
@@ -7654,15 +8223,15 @@ mod xdg_seat_tests {
         toggle_binding_state(&mut state);
         inhibited_focus(&mut state, &mut client, true);
 
-        handle_keyboard_key(&mut state, &mut dispatcher, 125, 1, 10);
-        handle_keyboard_key(&mut state, &mut dispatcher, 28, 1, 11);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 125, 1, 10);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 28, 1, 11);
         assert!(client_saw_key(&dispatcher, 28));
         assert!(!dispatcher.shutdown_requested());
 
         // Shift and Escape toggle the inhibitor off while Super and Return are held.
-        handle_keyboard_key(&mut state, &mut dispatcher, 42, 1, 12);
-        handle_keyboard_key(&mut state, &mut dispatcher, 1, 1, 13);
-        handle_keyboard_key(&mut state, &mut dispatcher, 28, 0, 14);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 42, 1, 12);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 1, 1, 13);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 28, 0, 14);
 
         assert_eq!(
             dispatcher.test_count_queued_action::<ClientAction>(|action| {
@@ -7687,11 +8256,11 @@ mod xdg_seat_tests {
             Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(10)));
 
         press_ctrl_alt(&mut state, &mut dispatcher);
-        handle_keyboard_key(&mut state, &mut dispatcher, 59, 1, 20);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 59, 1, 20);
         assert_eq!(queued_switch_vts(&dispatcher), vec![1]);
         assert!(!client_saw_key(&dispatcher, 59));
 
-        handle_keyboard_key(&mut state, &mut dispatcher, 59, 0, 30);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 59, 0, 30);
         assert_eq!(queued_switch_vts(&dispatcher), vec![1]);
         assert!(!client_saw_key(&dispatcher, 59));
     }
@@ -7707,7 +8276,7 @@ mod xdg_seat_tests {
             .set_phase_for_tests(crate::session_lock::SessionLockPhase::Locked);
 
         press_ctrl_alt(&mut state, &mut dispatcher);
-        handle_keyboard_key(&mut state, &mut dispatcher, 59, 1, 20);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 59, 1, 20);
         assert_eq!(queued_switch_vts(&dispatcher), vec![1]);
         assert!(!client_saw_key(&dispatcher, 59));
     }
@@ -7721,7 +8290,7 @@ mod xdg_seat_tests {
         state.session_active = false;
 
         press_ctrl_alt(&mut state, &mut dispatcher);
-        handle_keyboard_key(&mut state, &mut dispatcher, 59, 1, 20);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 59, 1, 20);
         assert!(queued_switch_vts(&dispatcher).is_empty());
         assert!(client_saw_key(&dispatcher, 59));
     }
@@ -7748,7 +8317,7 @@ mod xdg_seat_tests {
                 .binding_for_key(&state.seats.seat0.keyboard, 59),
             Some(crate::config::CompositorAction::Quit)
         );
-        handle_keyboard_key(&mut state, &mut dispatcher, 59, 1, 20);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 59, 1, 20);
         assert_eq!(queued_switch_vts(&dispatcher), vec![1]);
         assert!(!dispatcher.shutdown_requested());
         assert!(!client_saw_key(&dispatcher, 59));
@@ -7761,7 +8330,7 @@ mod xdg_seat_tests {
         state.seats.seat0.keyboard_focus =
             Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(10)));
 
-        handle_keyboard_key(&mut state, &mut dispatcher, 59, 1, 20);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 59, 1, 20);
         assert!(queued_switch_vts(&dispatcher).is_empty());
         assert!(client_saw_key(&dispatcher, 59));
     }
@@ -7770,15 +8339,33 @@ mod xdg_seat_tests {
     fn seat_input_handlers_do_not_record_activity() {
         let mut state = state_for_tests();
         let mut dispatcher = Dispatcher::default();
-        handle_keyboard_key(&mut state, &mut dispatcher, 30, 1, 10);
-        handle_keyboard_key(&mut state, &mut dispatcher, 30, 0, 20);
-        handle_pointer_button(&mut state, &mut dispatcher, 272, 1, 10);
-        handle_pointer_button(&mut state, &mut dispatcher, 272, 0, 20);
-        handle_pointer_motion(&mut state, &mut dispatcher, 4.0, -2.0, 4.0, -2.0, 10, 10_000);
-        handle_pointer_motion_absolute(&mut state, &mut dispatcher, 12.0, 8.0, 10);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 30, 1, 10);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 30, 0, 20);
+        handle_pointer_button(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 272, 1, 10);
+        handle_pointer_button(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 272, 0, 20);
+        handle_pointer_motion(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            4.0,
+            -2.0,
+            4.0,
+            -2.0,
+            10,
+            10_000,
+        );
+        handle_pointer_motion_absolute(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            12.0,
+            8.0,
+            10,
+        );
         handle_pointer_scroll(
             &mut state,
             &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
             PointerScrollFrame {
                 time: InputTime::from_msec(10),
                 source: PointerScrollSource::Wheel,
@@ -7789,6 +8376,7 @@ mod xdg_seat_tests {
         crate::input::set_keyboard_focus(
             &mut state,
             &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(10))),
         );
         assert!(state.seats.seat0.last_real_input().is_none());
@@ -7800,7 +8388,7 @@ mod xdg_seat_tests {
         let mut dispatcher = Dispatcher::default();
         let at = std::time::Instant::now() - std::time::Duration::from_secs(30);
         state.seats.seat0.note_real_input(at);
-        handle_pointer_button(&mut state, &mut dispatcher, 272, 1, 10);
+        handle_pointer_button(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 272, 1, 10);
         assert_eq!(state.seats.seat0.pointer_button_count, 1);
         assert_eq!(state.seats.seat0.last_real_input(), Some(at));
     }
@@ -7811,8 +8399,8 @@ mod xdg_seat_tests {
         let mut dispatcher = Dispatcher::default();
         let at = std::time::Instant::now();
         state.seats.seat0.note_real_input(at);
-        handle_keyboard_key(&mut state, &mut dispatcher, 30, 1, 10);
-        handle_pointer_button(&mut state, &mut dispatcher, 272, 1, 10);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 30, 1, 10);
+        handle_pointer_button(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 272, 1, 10);
         state.session_active = false;
         quiesce_for_session_pause(&mut state, &mut dispatcher);
         assert_eq!(state.seats.seat0.last_real_input(), Some(at));
@@ -7845,9 +8433,9 @@ mod xdg_seat_tests {
             Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(10)));
         let at = std::time::Instant::now();
         state.seats.seat0.note_real_input(at);
-        handle_keyboard_key(&mut state, &mut dispatcher, 125, 1, 10);
-        handle_keyboard_key(&mut state, &mut dispatcher, 28, 1, 20);
-        handle_keyboard_key(&mut state, &mut dispatcher, 28, 0, 30);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 125, 1, 10);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 28, 1, 20);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 28, 0, 30);
         assert_eq!(state.seats.seat0.last_real_input(), Some(at));
     }
 
@@ -7869,6 +8457,7 @@ mod xdg_seat_tests {
         begin_popup_grab(
             &mut state,
             &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
             parent_focus.client_id(),
             crate::clients::Resolved::new(
                 parent_focus.client_id(),
@@ -8158,7 +8747,17 @@ mod xdg_seat_tests {
         }
         client_dispatcher.drain_post_actions(&mut client, &mut state);
 
-        handle_pointer_motion(&mut state, &mut dispatcher, 60.0, 0.0, 60.0, 0.0, 110, 110_000);
+        handle_pointer_motion(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            60.0,
+            0.0,
+            60.0,
+            0.0,
+            110,
+            110_000,
+        );
 
         let surface = state
             .objects
@@ -8560,7 +9159,11 @@ mod xdg_seat_tests {
         state.seats.seat0.pointer_pos = (50.0, 50.0);
         drag_with_icon(&mut state, source_client_id, icon);
 
-        refresh_visible_dnd_icon_surface_outputs(&mut state, &mut dispatcher);
+        refresh_visible_dnd_icon_surface_outputs(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
 
         assert!(tree_refresh_queued(&dispatcher, source_client_id, icon));
         assert!(!dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
@@ -8579,12 +9182,20 @@ mod xdg_seat_tests {
         drag_with_icon(&mut state, source_client_id, icon);
 
         let mut dispatcher = Dispatcher::default();
-        refresh_visible_dnd_icon_surface_outputs(&mut state, &mut dispatcher);
+        refresh_visible_dnd_icon_surface_outputs(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
         assert!(tree_refresh_queued(&dispatcher, source_client_id, icon));
 
         state.seats.seat0.pointer_pos = (60.0, 60.0);
         let mut dispatcher = Dispatcher::default();
-        refresh_visible_dnd_icon_surface_outputs(&mut state, &mut dispatcher);
+        refresh_visible_dnd_icon_surface_outputs(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
         assert!(!tree_refresh_queued(&dispatcher, source_client_id, icon));
     }
 
@@ -8600,7 +9211,11 @@ mod xdg_seat_tests {
         for (x, expect_refresh) in [(50.0, true), (190.0, true), (300.0, true), (310.0, false)] {
             state.seats.seat0.pointer_pos = (x, 50.0);
             let mut dispatcher = Dispatcher::default();
-            refresh_visible_dnd_icon_surface_outputs(&mut state, &mut dispatcher);
+            refresh_visible_dnd_icon_surface_outputs(
+                &mut state,
+                &mut dispatcher,
+                crate::seats::SeatId::SEAT0,
+            );
             assert_eq!(
                 tree_refresh_queued(&dispatcher, source_client_id, icon),
                 expect_refresh,
@@ -8618,7 +9233,11 @@ mod xdg_seat_tests {
         let icon = mapped_pointer_surface(&mut state, source_client_id, 31, 20, 20);
         state.seats.seat0.pointer_pos = (50.0, 50.0);
         drag_with_icon(&mut state, source_client_id, icon);
-        refresh_visible_dnd_icon_surface_outputs(&mut state, &mut dispatcher);
+        refresh_visible_dnd_icon_surface_outputs(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
         assert!(tree_refresh_queued(&dispatcher, source_client_id, icon));
 
         cancel_active_drag(&mut state, &mut dispatcher, None);
@@ -8626,7 +9245,11 @@ mod xdg_seat_tests {
         state.seats.seat0.clear_dnd_icon_outputs_hint();
 
         let mut dispatcher = Dispatcher::default();
-        refresh_visible_dnd_icon_surface_outputs(&mut state, &mut dispatcher);
+        refresh_visible_dnd_icon_surface_outputs(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
         assert!(tree_refresh_queued(&dispatcher, source_client_id, icon));
     }
 
@@ -8640,12 +9263,20 @@ mod xdg_seat_tests {
         state.seats.seat0.pointer_pos = (50.0, 50.0);
 
         let mut dispatcher = Dispatcher::default();
-        refresh_visible_cursor_surface_outputs(&mut state, &mut dispatcher);
+        refresh_visible_cursor_surface_outputs(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
         assert!(tree_refresh_queued(&dispatcher, client_id, cursor));
 
         state.seats.seat0.pointer_pos = (60.0, 60.0);
         let mut dispatcher = Dispatcher::default();
-        refresh_visible_cursor_surface_outputs(&mut state, &mut dispatcher);
+        refresh_visible_cursor_surface_outputs(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+        );
         assert!(!tree_refresh_queued(&dispatcher, client_id, cursor));
     }
 
@@ -8784,7 +9415,7 @@ mod xdg_seat_tests {
         let client_id = ClientId::from_raw(7);
         let frame = wheel_scroll();
 
-        handle_pointer_scroll(&mut state, &mut dispatcher, frame);
+        handle_pointer_scroll(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, frame);
         assert!(!dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
             client_id,
             |action| matches!(action, ClientAction::SeatEvent { seat: _, .. })
@@ -8794,7 +9425,7 @@ mod xdg_seat_tests {
             target: fake_focus(client_id, WlSurfaceId::from(50)),
             rect: super::SurfaceRect { x: 0, y: 0, width: 10, height: 10 },
         });
-        handle_pointer_scroll(&mut state, &mut dispatcher, frame);
+        handle_pointer_scroll(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, frame);
         assert!(dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
             client_id,
             |action| {
@@ -8850,6 +9481,7 @@ mod xdg_seat_tests {
         handle_pointer_motion(
             &mut state,
             &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
             40.0,
             -2.25,
             3.0,
@@ -8898,7 +9530,14 @@ mod xdg_seat_tests {
             rect: super::SurfaceRect { x: 0, y: 0, width: 20, height: 20 },
         });
 
-        handle_pointer_motion_absolute(&mut state, &mut dispatcher, 12.0, 8.0, 20);
+        handle_pointer_motion_absolute(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            12.0,
+            8.0,
+            20,
+        );
 
         assert!(!dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
             ClientId::from_raw(7),
@@ -8941,7 +9580,17 @@ mod xdg_seat_tests {
             .unwrap();
         drop(client_dispatcher);
 
-        handle_pointer_motion(&mut state, &mut dispatcher, 4.0, 1.0, 4.0, 1.0, 20, 20);
+        handle_pointer_motion(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            4.0,
+            1.0,
+            4.0,
+            1.0,
+            20,
+            20,
+        );
         assert!(!dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
             ClientId::from_raw(7),
             |action| matches!(
@@ -8959,7 +9608,17 @@ mod xdg_seat_tests {
             target: fake_focus(ClientId::from_raw(7), WlSurfaceId::from(50)),
             rect: super::SurfaceRect { x: 0, y: 0, width: 20, height: 20 },
         });
-        handle_pointer_motion(&mut state, &mut dispatcher, 4.0, 1.0, 4.0, 1.0, 21, 21);
+        handle_pointer_motion(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            4.0,
+            1.0,
+            4.0,
+            1.0,
+            21,
+            21,
+        );
         assert!(state
             .seats
             .seat0
@@ -9120,8 +9779,15 @@ mod input_time_tests {
         state.seats.seat0.keyboard_focus =
             Some(fake_focus(ClientId::from_raw(7), WlSurfaceId::from(10)));
 
-        handle_keyboard_key_at(&mut state, &mut dispatcher, 30, 1, PRECISE);
-        handle_keyboard_key(&mut state, &mut dispatcher, 31, 1, 77);
+        handle_keyboard_key_at(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            30,
+            1,
+            PRECISE,
+        );
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 31, 1, 77);
 
         assert!(client_got(&dispatcher, 7, |event| matches!(
             event,
@@ -9142,6 +9808,7 @@ mod input_time_tests {
         handle_pointer_motion(
             &mut state,
             &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
             1.0,
             0.0,
             1.0,
@@ -9149,7 +9816,17 @@ mod input_time_tests {
             5_000_123,
             5_000_123_456,
         );
-        handle_pointer_motion(&mut state, &mut dispatcher, 1.0, 0.0, 1.0, 0.0, 77, 5_000_123_456);
+        handle_pointer_motion(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            1.0,
+            0.0,
+            1.0,
+            0.0,
+            77,
+            5_000_123_456,
+        );
 
         assert!(client_got(&dispatcher, 3, |event| matches!(
             event,
@@ -9167,7 +9844,14 @@ mod input_time_tests {
         let mut dispatcher = Dispatcher::default();
         let _client = pointer_on_surface(&mut state);
 
-        handle_pointer_button_at(&mut state, &mut dispatcher, 0x111, 1, PRECISE);
+        handle_pointer_button_at(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x111,
+            1,
+            PRECISE,
+        );
 
         assert!(client_got(&dispatcher, 3, |event| matches!(
             event,

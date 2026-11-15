@@ -903,6 +903,7 @@ mod tests {
         crate::input::refresh_pointer_focus_at(
             &mut state,
             &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
             crate::seat::InputTime::from_msec(5),
             false,
         );

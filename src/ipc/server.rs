@@ -504,6 +504,7 @@ mod tests {
         crate::input::set_keyboard_focus(
             &mut fixture.state,
             &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(SurfaceFocus::new(fixture.root)),
         );
         drain(&mut fixture.state, &mut fixture.dispatcher, &mut server, &mut manager);

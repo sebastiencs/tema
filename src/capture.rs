@@ -2383,17 +2383,18 @@ fn adopt_children_of(
 }
 
 pub(crate) fn sync_activated_from_keyboard_focus(state: &mut State, dispatcher: &mut Dispatcher) {
-    apply_activated(state, dispatcher, keyboard_activated_toplevel(state));
+    let active = keyboard_activated_toplevels(state);
+    apply_activated(state, dispatcher, &active);
 }
 
-fn apply_activated(state: &mut State, dispatcher: &mut Dispatcher, active: Option<ToplevelKey>) {
+fn apply_activated(state: &mut State, dispatcher: &mut Dispatcher, active: &[ToplevelKey]) {
     let changes: Vec<(ToplevelKey, bool)> = state
         .capture
         .toplevels
         .iter()
         .filter(|(_, record)| !record.closed)
         .filter_map(|(key, record)| {
-            let activated = Some(*key) == active;
+            let activated = active.contains(key);
             (record.activated != activated).then_some((*key, activated))
         })
         .collect();
@@ -2417,13 +2418,21 @@ fn apply_activated(state: &mut State, dispatcher: &mut Dispatcher, active: Optio
     }
 }
 
-fn keyboard_activated_toplevel(state: &State) -> Option<ToplevelKey> {
-    let focus = state.seats.seat0.keyboard_focus()?;
-    let root = state
-        .root_surface_for_surface(focus.surface)
-        .unwrap_or(focus.surface);
-    let window = state.window_for_root(root)?;
-    state.capture.by_window.get(&window).copied()
+/// Toplevels any live seat's keyboard focus is on.
+fn keyboard_activated_toplevels(state: &State) -> Vec<ToplevelKey> {
+    state
+        .seats
+        .ids()
+        .into_iter()
+        .filter_map(|seat| {
+            let focus = state.seats[seat].keyboard_focus()?;
+            let root = state
+                .root_surface_for_surface(focus.surface)
+                .unwrap_or(focus.surface);
+            let window = state.window_for_root(root)?;
+            state.capture.by_window.get(&window).copied()
+        })
+        .collect()
 }
 
 /// Copy the window root's `wl_surface` output membership.
@@ -5695,9 +5704,9 @@ mod tests {
         assert!(!state.capture.toplevels[&key].maximized);
         assert!(state.capture.toplevels[&key].fullscreen);
 
-        apply_activated(&mut state, &mut dispatcher, Some(key));
+        apply_activated(&mut state, &mut dispatcher, &[key]);
         assert!(state.capture.toplevels[&key].activated);
-        apply_activated(&mut state, &mut dispatcher, None);
+        apply_activated(&mut state, &mut dispatcher, &[]);
         assert!(!state.capture.toplevels[&key].activated);
 
         let parent = announce_toplevel(&mut state, &mut dispatcher, "Parent", "parent");

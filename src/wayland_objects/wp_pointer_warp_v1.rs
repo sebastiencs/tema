@@ -126,8 +126,12 @@ mod tests {
             client.insert_object(&mut state, WpPointerWarpV1 { id: WpPointerWarpV1Id::from(6) });
         client.insert_object(&mut state, WlPointer::new(WlPointerId::from(7), 9));
         state.seats.seat0.pointer_pos = (10.0, 10.0);
-        let focus = crate::input::pick::surface_focus_pick_at(&state, (10.0, 10.0))
-            .expect("a surface is under the pointer");
+        let focus = crate::input::pick::surface_focus_pick_at(
+            &state,
+            crate::seats::SeatId::SEAT0,
+            (10.0, 10.0),
+        )
+        .expect("a surface is under the pointer");
         assert_eq!(focus.target.surface, surface);
         state.seats.seat0.pointer_focus = Some(focus);
         state

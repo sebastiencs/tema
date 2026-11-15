@@ -3097,7 +3097,7 @@ impl Client {
             return;
         }
         let window = toplevel_ref.window();
-        let activated = state.focused_window() == Some(window);
+        let activated = state.window_focused_by_any_seat(window);
         let tiled_geometry = state.tiled_window_geometry(window);
         let resizing = tiled_resize_surfaces.contains(&root_surface);
         let surface_configure_bounds = state.configure_bounds_for_surface(wl_surface, None);
@@ -4321,7 +4321,7 @@ impl Model for Client {
                         crate::seat::cancel_active_drag(state, &mut dispatcher, None);
                     }
                     if seat_removal.keyboard_focus_cleared {
-                        crate::seat::focus_after_client_disconnect(state, &mut dispatcher);
+                        crate::seat::focus_after_client_disconnect(state, &mut dispatcher, seat);
                     }
                 }
                 crate::idle_inhibit::refresh(state, &mut dispatcher, std::time::Instant::now());

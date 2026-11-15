@@ -228,6 +228,7 @@ mod tests {
         crate::input::set_keyboard_focus(
             &mut fixture.state,
             &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(SurfaceFocus::new(surface)),
         );
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
@@ -342,7 +343,14 @@ mod tests {
 
         let app_keys = key_events(&fixture.dispatcher, 8, 3);
         let before = opcodes(&fixture.dispatcher, 50).len();
-        crate::seat::handle_keyboard_key(&mut fixture.state, &mut fixture.dispatcher, 42, 1, 9);
+        crate::seat::handle_keyboard_key(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            42,
+            1,
+            9,
+        );
         drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
         assert_eq!(key_events(&fixture.dispatcher, 50, 1), vec![(42, 1)]);
@@ -364,8 +372,22 @@ mod tests {
         });
         let grab_before = opcodes(&fixture.dispatcher, 50);
         let app_before = key_events(&fixture.dispatcher, 8, 3);
-        crate::seat::handle_keyboard_key(&mut fixture.state, &mut fixture.dispatcher, 1, 1, 4);
-        crate::seat::handle_keyboard_key(&mut fixture.state, &mut fixture.dispatcher, 1, 0, 5);
+        crate::seat::handle_keyboard_key(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            1,
+            1,
+            4,
+        );
+        crate::seat::handle_keyboard_key(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            1,
+            0,
+            5,
+        );
         drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
         assert_eq!(opcodes(&fixture.dispatcher, 50), grab_before);
@@ -375,10 +397,24 @@ mod tests {
     #[test]
     fn a_press_from_before_the_grab_is_released_to_the_client() {
         let mut fixture = new_fixture();
-        crate::seat::handle_keyboard_key(&mut fixture.state, &mut fixture.dispatcher, 30, 1, 3);
+        crate::seat::handle_keyboard_key(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            30,
+            1,
+            3,
+        );
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
         grab(&mut fixture);
-        crate::seat::handle_keyboard_key(&mut fixture.state, &mut fixture.dispatcher, 30, 0, 4);
+        crate::seat::handle_keyboard_key(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            30,
+            0,
+            4,
+        );
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
         drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
         assert_eq!(key_events(&fixture.dispatcher, 8, 3), vec![(30, 1), (30, 0)]);
@@ -389,7 +425,14 @@ mod tests {
     fn a_press_during_the_grab_is_swallowed_after_release() {
         let mut fixture = new_fixture();
         grab(&mut fixture);
-        crate::seat::handle_keyboard_key(&mut fixture.state, &mut fixture.dispatcher, 16, 1, 6);
+        crate::seat::handle_keyboard_key(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            16,
+            1,
+            6,
+        );
         drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
         assert_eq!(key_events(&fixture.dispatcher, 50, 1), vec![(16, 1)]);
         call(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher, 50, 0, &[]).unwrap();
@@ -397,7 +440,14 @@ mod tests {
         assert!(opcodes(&fixture.dispatcher, 8).contains(&4));
         let app_keys = key_events(&fixture.dispatcher, 8, 3);
         let grab_keys = key_events(&fixture.dispatcher, 50, 1);
-        crate::seat::handle_keyboard_key(&mut fixture.state, &mut fixture.dispatcher, 16, 0, 7);
+        crate::seat::handle_keyboard_key(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            16,
+            0,
+            7,
+        );
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
         drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
         assert_eq!(key_events(&fixture.dispatcher, 8, 3), app_keys);
@@ -420,7 +470,14 @@ mod tests {
             .session_lock
             .set_phase_for_tests(SessionLockPhase::Locked);
         let grab_keys = key_events(&fixture.dispatcher, 50, 1);
-        crate::seat::handle_keyboard_key(&mut fixture.state, &mut fixture.dispatcher, 20, 1, 8);
+        crate::seat::handle_keyboard_key(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            20,
+            1,
+            8,
+        );
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
         drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
         assert_eq!(key_events(&fixture.dispatcher, 50, 1), grab_keys);
@@ -432,10 +489,18 @@ mod tests {
         crate::input::set_keyboard_focus(
             &mut fixture.state,
             &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(surface),
         );
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
-        crate::seat::handle_keyboard_key(&mut fixture.state, &mut fixture.dispatcher, 20, 0, 9);
+        crate::seat::handle_keyboard_key(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            20,
+            0,
+            9,
+        );
         drain(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher);
         drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
         assert_eq!(key_events(&fixture.dispatcher, 8, 3).last().copied(), Some((20, 0)));
@@ -483,7 +548,14 @@ mod tests {
             Some(50)
         );
 
-        crate::seat::handle_keyboard_key(&mut fixture.state, &mut fixture.dispatcher, 20, 1, 8);
+        crate::seat::handle_keyboard_key(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            20,
+            1,
+            8,
+        );
         drain(&mut other, &mut fixture.state, &mut fixture.dispatcher);
         assert!(events(&fixture.dispatcher, 60).is_empty());
 

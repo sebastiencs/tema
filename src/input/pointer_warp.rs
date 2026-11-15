@@ -134,7 +134,9 @@ pub(crate) fn warp_pointer_for_client(
     if !inside {
         return Err(WarpRefusal::OutsideSurface);
     }
-    let Some(hit) = crate::input::pick::surface_focus_pick_at(state, destination) else {
+    let Some(hit) =
+        crate::input::pick::surface_focus_pick_at(state, crate::seats::SeatId::SEAT0, destination)
+    else {
         return Err(WarpRefusal::NotTopmostAtPoint);
     };
     if !same_tree(state, hit.target.surface, surface)
@@ -152,15 +154,21 @@ pub(crate) fn warp_pointer_for_client(
         crate::input::pointer_confine::warp_pointer(state, dispatcher, hit, hit_local);
     } else {
         state.seats.seat0.pointer_pos = destination;
-        crate::seat::clamp_pointer_to_outputs(state);
+        crate::seat::clamp_pointer_to_outputs(state, crate::seats::SeatId::SEAT0);
         crate::input::refresh_pointer_focus_at(
             state,
             dispatcher,
+            crate::seats::SeatId::SEAT0,
             crate::seat::InputTime::now(),
             false,
         );
     }
-    crate::seat::after_pointer_warp(state, dispatcher, old_pointer_pos);
+    crate::seat::after_pointer_warp(
+        state,
+        dispatcher,
+        crate::seats::SeatId::SEAT0,
+        old_pointer_pos,
+    );
     crate::input::pointer_lock::recheck_pointer_capture(state, dispatcher);
     Ok(())
 }
@@ -247,8 +255,9 @@ mod tests {
         pointer: (f64, f64),
     ) -> Setup {
         state.seats.seat0.pointer_pos = pointer;
-        let focus = crate::input::pick::surface_focus_pick_at(&state, pointer)
-            .expect("a surface is under the pointer");
+        let focus =
+            crate::input::pick::surface_focus_pick_at(&state, crate::seats::SeatId::SEAT0, pointer)
+                .expect("a surface is under the pointer");
         state.seats.seat0.pointer_focus = Some(focus);
         state
             .seats
@@ -344,7 +353,12 @@ mod tests {
         on.try_ref_mut(&mut s.state)
             .unwrap()
             .set_pointer_constraint(SurfacePointerConstraint::Confine(confine));
-        set_keyboard_focus(&mut s.state, &mut s.dispatcher, Some(SurfaceFocus::new(on)));
+        set_keyboard_focus(
+            &mut s.state,
+            &mut s.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            Some(SurfaceFocus::new(on)),
+        );
         confine
     }
 
@@ -795,8 +809,9 @@ mod tests {
 
         let rect = super::surface_pick_rect(&s.state, popup_wl, 0).expect("the popup is mapped");
         let point = (rect.x as f64 + 5.0, rect.y as f64 + 5.0);
-        let hit = crate::input::pick::surface_focus_pick_at(&s.state, point)
-            .expect("the popup is under the point");
+        let hit =
+            crate::input::pick::surface_focus_pick_at(&s.state, crate::seats::SeatId::SEAT0, point)
+                .expect("the popup is under the point");
         assert_eq!(hit.target.surface, popup_wl);
         assert_eq!(hit.rect, rect);
 

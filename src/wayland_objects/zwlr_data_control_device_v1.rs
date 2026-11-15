@@ -418,6 +418,7 @@ mod tests {
             set_keyboard_focus_from_surface(
                 &mut state,
                 &mut setup_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(SurfaceFocus::new(Resolved::new(
                     focused.client_id(),
                     WlSurfaceId::from(40),
@@ -752,6 +753,7 @@ mod tests {
             set_keyboard_focus_from_surface(
                 &mut state,
                 &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
                 Some(SurfaceFocus::new(Resolved::new(
                     focused.client_id(),
                     WlSurfaceId::from(40),
@@ -1093,6 +1095,7 @@ mod tests {
         set_keyboard_focus_from_surface(
             state,
             &mut client_dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(SurfaceFocus::new(Resolved::new(
                 client.client_id(),
                 WlSurfaceId::from(40),

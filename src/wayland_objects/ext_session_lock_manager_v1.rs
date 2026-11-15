@@ -179,7 +179,7 @@ mod tests {
         let focus = SurfaceFocus::new(surface);
         state.seats.seat0.keyboard_focus = Some(focus);
         state.seats.seat0.remember_keyboard_focus(focus);
-        handle_keyboard_key(&mut state, &mut dispatcher, 30, 1, 0);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 30, 1, 0);
         assert!(state.seats.seat0.last_keyboard_trigger_serial().is_some());
 
         let keysym = xkb::Keysym::from(xkb::keysyms::KEY_a);
@@ -193,7 +193,7 @@ mod tests {
         assert!(state.seats.seat0.keyboard_focus().is_none());
         assert!(state.seats.seat0.last_keyboard_trigger_serial().is_none());
         assert_eq!(state.seats.seat0.keyboard_focus_history(), vec![focus]);
-        handle_keyboard_key(&mut state, &mut dispatcher, 30, 1, 0);
+        handle_keyboard_key(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, 30, 1, 0);
         assert!(!dispatcher.shutdown_requested());
     }
 

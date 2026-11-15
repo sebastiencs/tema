@@ -322,7 +322,7 @@ pub(crate) fn warp_pointer(
     let logical_global = global_from_origin((focus.rect.x, focus.rect.y), local);
     state.seats.seat0.pointer_pos =
         state.visual_pointer_for_surface(focus.target.surface, logical_global);
-    crate::seat::clamp_pointer_to_outputs(state);
+    crate::seat::clamp_pointer_to_outputs(state, crate::seats::SeatId::SEAT0);
     dispatch_client_event(
         dispatcher,
         crate::seats::SeatId::SEAT0,
@@ -441,6 +441,7 @@ mod tests {
         set_keyboard_focus(
             &mut setup.state,
             &mut setup.dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(SurfaceFocus::new(setup.surface)),
         );
     }
@@ -524,6 +525,7 @@ mod tests {
         handle_pointer_motion(
             &mut setup.state,
             &mut setup.dispatcher,
+            crate::seats::SeatId::SEAT0,
             30.0,
             -30.0,
             3.0,
@@ -610,7 +612,12 @@ mod tests {
     fn oneshot_confinement_ends_on_focus_loss_and_persistent_returns() {
         let mut oneshot = prepare(ConstraintLifetime::Oneshot, None, (10.0, 10.0), (100, 80));
         focus_keyboard(&mut oneshot);
-        set_keyboard_focus(&mut oneshot.state, &mut oneshot.dispatcher, None);
+        set_keyboard_focus(
+            &mut oneshot.state,
+            &mut oneshot.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            None,
+        );
         assert!(oneshot.state.seats.seat0.active_pointer_confine.is_none());
         assert_eq!(
             oneshot.confine.try_ref(&oneshot.state).unwrap().status(),
@@ -620,6 +627,7 @@ mod tests {
         handle_pointer_motion(
             &mut oneshot.state,
             &mut oneshot.dispatcher,
+            crate::seats::SeatId::SEAT0,
             15.0,
             0.0,
             15.0,
@@ -631,7 +639,12 @@ mod tests {
 
         let mut persistent = prepare(ConstraintLifetime::Persistent, None, (10.0, 10.0), (100, 80));
         focus_keyboard(&mut persistent);
-        set_keyboard_focus(&mut persistent.state, &mut persistent.dispatcher, None);
+        set_keyboard_focus(
+            &mut persistent.state,
+            &mut persistent.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            None,
+        );
         assert_eq!(
             persistent
                 .confine
@@ -673,6 +686,7 @@ mod tests {
         handle_pointer_motion(
             &mut setup.state,
             &mut setup.dispatcher,
+            crate::seats::SeatId::SEAT0,
             40.0,
             0.0,
             40.0,
@@ -695,6 +709,7 @@ mod tests {
         handle_pointer_motion(
             &mut inner.state,
             &mut inner.dispatcher,
+            crate::seats::SeatId::SEAT0,
             30.0,
             0.0,
             30.0,
@@ -738,6 +753,7 @@ mod tests {
         handle_pointer_motion(
             &mut setup.state,
             &mut setup.dispatcher,
+            crate::seats::SeatId::SEAT0,
             30.0,
             0.0,
             30.0,
@@ -773,6 +789,7 @@ mod tests {
         handle_pointer_motion(
             &mut setup.state,
             &mut setup.dispatcher,
+            crate::seats::SeatId::SEAT0,
             30.0,
             0.0,
             30.0,

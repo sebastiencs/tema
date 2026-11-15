@@ -208,6 +208,7 @@ impl Wm {
                 crate::input::set_keyboard_focus(
                     ctx.state,
                     ctx.dispatcher,
+                    crate::seats::SeatId::SEAT0,
                     Some(crate::input::SurfaceFocus::new(surface)),
                 );
             }
@@ -232,6 +233,7 @@ impl Wm {
         crate::input::set_keyboard_focus(
             ctx.state,
             ctx.dispatcher,
+            crate::seats::SeatId::SEAT0,
             Some(crate::input::SurfaceFocus::new(surface)),
         );
         Ok(())

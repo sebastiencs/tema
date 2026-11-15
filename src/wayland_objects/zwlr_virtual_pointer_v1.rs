@@ -185,7 +185,14 @@ impl ZwlrVirtualPointerV1 {
         let time = monotonic_time_msec();
         for (button, id) in held {
             if Self::owns(state, button, id) {
-                seat::handle_pointer_button(state, dispatcher, button, 0, time);
+                seat::handle_pointer_button(
+                    state,
+                    dispatcher,
+                    crate::seats::SeatId::SEAT0,
+                    button,
+                    0,
+                    time,
+                );
             }
         }
     }
@@ -262,12 +269,13 @@ impl Object for ZwlrVirtualPointerV1 {
                 if !self.accepts_input(state, dispatcher) {
                     return Ok(());
                 }
-                seat::record_real_input(state, dispatcher);
+                seat::record_real_input(state, dispatcher, crate::seats::SeatId::SEAT0);
                 crate::output_power::wake_on_input(state, dispatcher);
                 let (dx, dy) = (f64::from(dx), f64::from(dy));
                 seat::handle_pointer_motion(
                     state,
                     dispatcher,
+                    crate::seats::SeatId::SEAT0,
                     dx,
                     dy,
                     dx,
@@ -286,11 +294,12 @@ impl Object for ZwlrVirtualPointerV1 {
                 let Some((x, y)) = absolute_position(state, rect, x, y, x_extent, y_extent) else {
                     return Ok(());
                 };
-                seat::record_real_input(state, dispatcher);
+                seat::record_real_input(state, dispatcher, crate::seats::SeatId::SEAT0);
                 crate::output_power::wake_on_input(state, dispatcher);
                 seat::handle_pointer_motion_absolute(
                     state,
                     dispatcher,
+                    crate::seats::SeatId::SEAT0,
                     x,
                     y,
                     monotonic_time_msec(),
@@ -321,11 +330,12 @@ impl Object for ZwlrVirtualPointerV1 {
                     }
                     // Only accepted presses wake: a duplicate press returned above,
                     // and releases never reach this branch.
-                    seat::record_real_input(state, dispatcher);
+                    seat::record_real_input(state, dispatcher, crate::seats::SeatId::SEAT0);
                     crate::output_power::wake_on_input(state, dispatcher);
                     seat::handle_pointer_button(
                         state,
                         dispatcher,
+                        crate::seats::SeatId::SEAT0,
                         button,
                         1,
                         monotonic_time_msec(),
@@ -343,10 +353,11 @@ impl Object for ZwlrVirtualPointerV1 {
                 if !Self::owns(state, button, id) {
                     return Ok(());
                 }
-                seat::record_real_input(state, dispatcher);
+                seat::record_real_input(state, dispatcher, crate::seats::SeatId::SEAT0);
                 seat::handle_pointer_button(
                     state,
                     dispatcher,
+                    crate::seats::SeatId::SEAT0,
                     button,
                     button_state,
                     monotonic_time_msec(),
@@ -407,9 +418,9 @@ impl Object for ZwlrVirtualPointerV1 {
                 if !self.accepts_input(state, dispatcher) {
                     return Ok(());
                 }
-                seat::record_real_input(state, dispatcher);
+                seat::record_real_input(state, dispatcher, crate::seats::SeatId::SEAT0);
                 crate::output_power::wake_on_input(state, dispatcher);
-                seat::handle_pointer_scroll(state, dispatcher, frame);
+                seat::handle_pointer_scroll(state, dispatcher, crate::seats::SeatId::SEAT0, frame);
             }
             Destroy => {
                 self.release_pressed(state, dispatcher);
@@ -637,13 +648,27 @@ mod tests {
     #[test]
     fn a_button_held_by_another_device_is_not_pressed_twice() {
         let mut f = new_fixture();
-        crate::seat::handle_pointer_button(&mut f.state, &mut f.dispatcher, 0x110, 1, 1);
+        crate::seat::handle_pointer_button(
+            &mut f.state,
+            &mut f.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            1,
+        );
         send(&mut f, 40, 2, &[5, 0x110, 1]).unwrap();
         assert_eq!(f.state.seats.seat0.pointer_button_count(), 1);
         send(&mut f, 40, 2, &[5, 0x110, 0]).unwrap();
         assert!(f.state.seats.seat0.pointer_button_pressed(0x110));
         assert_eq!(f.state.seats.seat0.pointer_button_count(), 1);
-        crate::seat::handle_pointer_button(&mut f.state, &mut f.dispatcher, 0x110, 0, 2);
+        crate::seat::handle_pointer_button(
+            &mut f.state,
+            &mut f.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            0,
+            2,
+        );
         assert_eq!(f.state.seats.seat0.pointer_button_count(), 0);
     }
 
@@ -858,8 +883,22 @@ mod tests {
     fn a_hardware_press_after_a_hardware_release_is_not_released_by_destroy() {
         let mut f = new_fixture();
         send(&mut f, 40, 2, &[5, 0x110, 1]).unwrap();
-        crate::seat::handle_pointer_button(&mut f.state, &mut f.dispatcher, 0x110, 0, 1);
-        crate::seat::handle_pointer_button(&mut f.state, &mut f.dispatcher, 0x110, 1, 2);
+        crate::seat::handle_pointer_button(
+            &mut f.state,
+            &mut f.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            0,
+            1,
+        );
+        crate::seat::handle_pointer_button(
+            &mut f.state,
+            &mut f.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            2,
+        );
         assert!(f.state.seats.seat0.pointer_button_pressed(0x110));
         send(&mut f, 40, 8, &[]).unwrap();
         assert!(f.state.seats.seat0.pointer_button_pressed(0x110));
@@ -870,7 +909,14 @@ mod tests {
     fn a_stale_press_is_forgotten_by_the_next_accepted_request() {
         let mut f = new_fixture();
         send(&mut f, 40, 2, &[5, 0x110, 1]).unwrap();
-        crate::seat::handle_pointer_button(&mut f.state, &mut f.dispatcher, 0x110, 0, 1);
+        crate::seat::handle_pointer_button(
+            &mut f.state,
+            &mut f.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            0,
+            1,
+        );
         send(&mut f, 40, 0, &[5, fixed(1.0), fixed(1.0)]).unwrap();
         let object_id = f.vp.object_id_for_wayland(40).unwrap();
         let pointer = f
@@ -925,7 +971,14 @@ mod tests {
     #[test]
     fn a_duplicate_press_of_a_held_button_is_not_counted_twice() {
         let mut f = new_fixture();
-        crate::seat::handle_pointer_button(&mut f.state, &mut f.dispatcher, 0x110, 1, 1);
+        crate::seat::handle_pointer_button(
+            &mut f.state,
+            &mut f.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            1,
+            1,
+        );
         send(&mut f, 40, 2, &[5, 0x110, 1]).unwrap();
         assert_eq!(f.state.seats.seat0.pointer_button_count(), 1);
         let object_id = f.vp.object_id_for_wayland(40).unwrap();
@@ -936,7 +989,14 @@ mod tests {
             .unwrap();
         assert!(pointer.pressed.is_empty());
         drop(pointer);
-        crate::seat::handle_pointer_button(&mut f.state, &mut f.dispatcher, 0x110, 0, 2);
+        crate::seat::handle_pointer_button(
+            &mut f.state,
+            &mut f.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            0x110,
+            0,
+            2,
+        );
         assert!(!f.state.seats.seat0.pointer_button_pressed(0x110));
         assert_eq!(f.state.seats.seat0.pointer_button_count(), 0);
     }

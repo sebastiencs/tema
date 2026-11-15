@@ -138,6 +138,21 @@ impl Seats {
         1 + self.others.len()
     }
 
+    /// A second live seat without a `wl_seat` global, for unit tests.
+    #[cfg(test)]
+    pub(crate) fn insert_test_seat(&mut self, name: &str) -> SeatId {
+        let id = SeatId(self.next_id);
+        self.next_id += 1;
+        let seat = SeatState::new(
+            id,
+            name.to_string(),
+            Rc::clone(&self.serial),
+            crate::xkb::Xkb::new().create_keyboard_state(),
+        );
+        self.others.insert(id, seat);
+        id
+    }
+
     pub(crate) fn serial_counter(&self) -> Rc<Cell<u32>> {
         Rc::clone(&self.serial)
     }
