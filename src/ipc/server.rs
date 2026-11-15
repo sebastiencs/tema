@@ -77,6 +77,7 @@ pub(crate) enum IpcServerAction {
     Refresh,
     Bell { window: Option<u64> },
     SetOutputPower { output: Option<String>, on: bool },
+    MoveDevice { device: String, seat: String },
     Stop,
 }
 
@@ -242,6 +243,13 @@ impl Model for IpcServer {
                     for output_id in output_ids {
                         crate::output_power::set_output_power(state, dispatcher, output_id, on);
                     }
+                }
+            }
+            IpcServerAction::MoveDevice { device, seat } => {
+                if let Err(error) =
+                    crate::seats::move_device_by_name(state, dispatcher, &device, &seat)
+                {
+                    log::warn!("ipc move_device: {error}");
                 }
             }
             IpcServerAction::Stop => {

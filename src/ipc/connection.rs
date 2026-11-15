@@ -203,6 +203,16 @@ impl IpcConnection {
             };
             return self.enqueue_or_close(&proto::encode_line(&reply));
         }
+        if let Ok(Request::MoveDevice { device, seat }) = serde_json::from_str::<Request>(line) {
+            let reply = match crate::seats::check_move_device(state, &device, &seat) {
+                Ok(()) => {
+                    dispatcher.dispatch(IpcServerAction::MoveDevice { device, seat });
+                    Reply::Ok(Response::Done)
+                }
+                Err(error) => Reply::Error(error),
+            };
+            return self.enqueue_or_close(&proto::encode_line(&reply));
+        }
         self.enqueue_or_close(&handle_line(state, line))
     }
 
@@ -287,8 +297,18 @@ pub(crate) fn handle_line(state: &State, line: &str) -> Vec<u8> {
         Ok(Request::Workspaces) => {
             Reply::Ok(Response::Workspaces(snapshot::build(state).workspaces))
         }
-        Ok(Request::FocusedWindow) => {
+        Ok(Request::FocusedWindow { seat: None }) => {
             Reply::Ok(Response::FocusedWindow(snapshot::build(state).focused_window))
+        }
+        Ok(Request::FocusedWindow { seat: Some(seat) }) => {
+            match snapshot::focused_window_on(state, &seat) {
+                Ok(window) => Reply::Ok(Response::FocusedWindow(window)),
+                Err(error) => Reply::Error(error),
+            }
+        }
+        Ok(Request::Seats) => Reply::Ok(Response::Seats(snapshot::seats(state))),
+        Ok(Request::MoveDevice { .. }) => {
+            Reply::Error("move_device needs a connection".to_string())
         }
         Ok(Request::Subscribe { .. }) => Reply::Ok(Response::Subscribed),
         Ok(Request::SetOutputPower { .. }) => {
@@ -328,7 +348,7 @@ fn request_error(line: &str) -> String {
     };
     match name {
         "version" | "outputs" | "workspaces" | "focused_window" | "subscribe" | "window_icon"
-        | "set_output_power" => "malformed request".to_string(),
+        | "set_output_power" | "seats" | "move_device" => "malformed request".to_string(),
         other => format!("unknown request `{other}`"),
     }
 }
@@ -491,6 +511,23 @@ mod tests {
             handle_line(&state, r#"{"request":"focused_window"}"#),
             proto::encode_line(&Reply::Ok(Response::FocusedWindow(snapshot.focused_window))),
         );
+    }
+
+    #[test]
+    fn focused_window_for_an_unknown_seat_is_an_error() {
+        let state = state_for_tests();
+        assert_eq!(
+            text(&handle_line(&state, r#"{"request":"focused_window","seat":"nope"}"#)),
+            "{\"error\":\"unknown seat `nope`\"}\n"
+        );
+    }
+
+    #[test]
+    fn seats_lists_seat0() {
+        let state = state_for_tests();
+        let bytes = handle_line(&state, r#"{"request":"seats"}"#);
+        assert!(text(&bytes).contains("\"name\":\"seat0\""));
+        assert!(bytes.ends_with(b"\n"));
     }
 
     #[test]

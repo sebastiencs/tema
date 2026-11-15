@@ -637,6 +637,68 @@ pub(crate) fn move_input_to_seat(
     crate::ipc::mark_dirty(state, dispatcher);
 }
 
+/// Inputs that `device` names: an exact sysname, else every device whose
+/// libinput name equals it.
+pub(crate) fn inputs_named(state: &State, device: &str) -> Vec<InputId> {
+    let by_sysname: Vec<InputId> = state
+        .inputs
+        .iter()
+        .filter(|(_, input)| input.info().sysname == device)
+        .map(|(id, _)| id)
+        .collect();
+    if !by_sysname.is_empty() {
+        return by_sysname;
+    }
+    state
+        .inputs
+        .iter()
+        .filter(|(_, input)| input.info().name == device)
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// IPC `move_device`: checks only, no change. Same errors as `move_device_by_name`.
+pub(crate) fn check_move_device(state: &State, device: &str, seat: &str) -> Result<(), String> {
+    if inputs_named(state, device).is_empty() {
+        return Err(format!("no input device `{device}`"));
+    }
+    if state.seats.by_name(seat).is_none() && !validate_seat_name(seat) {
+        return Err(format!("invalid seat name `{seat}`"));
+    }
+    Ok(())
+}
+
+/// IPC `move_device`. An unknown seat name creates that seat (origin `Ipc`).
+pub(crate) fn move_device_by_name(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    device: &str,
+    seat: &str,
+) -> Result<(), String> {
+    check_move_device(state, device, seat)?;
+    let seat = match state.seats.by_name(seat) {
+        Some(seat) => seat,
+        None => create_seat(state, dispatcher, seat, SeatOrigin::Ipc)
+            .map_err(|error| format!("cannot create seat `{seat}`: {error:?}"))?,
+    };
+    let seat_name = state.seats[seat].name().to_string();
+    for input in inputs_named(state, device) {
+        if let Some(info) = state
+            .inputs
+            .try_get(input)
+            .map(|input| input.info().clone())
+        {
+            // Remembered across re-open and unrelated reloads (Phase 11).
+            state
+                .seats
+                .device_overrides
+                .insert((info.sysname, info.name), seat_name.clone());
+        }
+        move_input_to_seat(state, dispatcher, input, seat);
+    }
+    Ok(())
+}
+
 /// Startup and reload: create configured seats, re-match every device,
 /// remove `Config` seats the config no longer names. `seat_rules_changed`
 /// is true when `[[seat]]` differs from the previous config; then the IPC
@@ -1113,11 +1175,7 @@ mod tests {
         let mut d = Dispatcher::default();
         let desk = create_seat(&mut state, &mut d, "desk", SeatOrigin::Ipc).unwrap();
         let input = mouse(&mut state, SeatId::SEAT0);
-        // Phase 13 adds move_device_by_name; until then the override is recorded by hand.
-        state
-            .seats
-            .device_overrides
-            .insert(("event3".into(), "Mouse".into()), "desk".into());
+        move_device_by_name(&mut state, &mut d, "event3", "desk").unwrap();
         move_input_to_seat(&mut state, &mut d, input, desk);
         assert_eq!(state.inputs.try_get(input).unwrap().seat(), desk);
         // A re-open: the device goes away and comes back on seat0.
@@ -1145,5 +1203,27 @@ mod tests {
         assert!(state.seats.device_overrides.is_empty());
         let seat1 = state.seats.by_name("seat1").expect("seat1");
         assert_eq!(state.inputs.try_get(input).unwrap().seat(), seat1);
+    }
+
+    #[test]
+    fn move_device_moves_and_remembers() {
+        let mut state = state_for_tests();
+        let mut d = Dispatcher::default();
+        let input = mouse(&mut state, SeatId::SEAT0);
+        move_device_by_name(&mut state, &mut d, "event3", "desk").unwrap();
+        let desk = state.seats.by_name("desk").expect("desk is created");
+        assert_eq!(state.seats[desk].origin(), SeatOrigin::Ipc);
+        assert_eq!(state.inputs.try_get(input).unwrap().seat(), desk);
+        assert_eq!(
+            state
+                .seats
+                .device_overrides
+                .get(&("event3".into(), "Mouse".into())),
+            Some(&"desk".to_string())
+        );
+        assert_eq!(
+            move_device_by_name(&mut state, &mut d, "nope", "desk"),
+            Err("no input device `nope`".to_string())
+        );
     }
 }

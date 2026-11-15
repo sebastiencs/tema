@@ -24,7 +24,9 @@ Commands:
   outputs [-j]
   output-power on|off [NAME]
   workspaces [-j]
-  focused-window [-j]
+  focused-window [-j] [--seat NAME]
+  seats [-j]
+  move-device DEVICE SEAT
   window-icon ID [--size N] [--scale S] [-o FILE] [-j]
   subscribe [TOPIC...]
   waybar window [--format FMT] [--tooltip-format FMT] [--empty TEXT]
@@ -37,6 +39,7 @@ to all of them.
 -j prints the ok value as one line of compact JSON.
 waybar window prints one Waybar custom JSON object per change.
 output-power without NAME turns every output on or off. Input turns them on.
+move-device takes a sysname (event7) or a device name; an unknown SEAT is created.
 ";
 
 const EX_REPLY: u8 = 1;
@@ -50,7 +53,9 @@ enum Command {
     Outputs { json: bool },
     OutputPower { on: bool, output: Option<String> },
     Workspaces { json: bool },
-    FocusedWindow { json: bool },
+    FocusedWindow { json: bool, seat: Option<String> },
+    Seats { json: bool },
+    MoveDevice { device: String, seat: String },
     WindowIcon(WindowIconCommand),
     Subscribe { topics: Vec<proto::Topic> },
     WaybarWindow(WaybarWindow),
@@ -134,8 +139,19 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Command, ()
         }
         ["workspaces"] => Ok(Command::Workspaces { json: false }),
         ["workspaces", "-j"] => Ok(Command::Workspaces { json: true }),
-        ["focused-window"] => Ok(Command::FocusedWindow { json: false }),
-        ["focused-window", "-j"] => Ok(Command::FocusedWindow { json: true }),
+        ["focused-window"] => Ok(Command::FocusedWindow { json: false, seat: None }),
+        ["focused-window", "-j"] => Ok(Command::FocusedWindow { json: true, seat: None }),
+        ["focused-window", "--seat", seat] => {
+            Ok(Command::FocusedWindow { json: false, seat: Some(seat.to_string()) })
+        }
+        ["focused-window", "-j", "--seat", seat] => {
+            Ok(Command::FocusedWindow { json: true, seat: Some(seat.to_string()) })
+        }
+        ["seats"] => Ok(Command::Seats { json: false }),
+        ["seats", "-j"] => Ok(Command::Seats { json: true }),
+        ["move-device", device, seat] => {
+            Ok(Command::MoveDevice { device: device.to_string(), seat: seat.to_string() })
+        }
         ["window-icon", id, flags @ ..] => {
             let id = id.parse().map_err(|_| ())?;
             Ok(Command::WindowIcon(parse_window_icon_flags(id, flags)?))
@@ -217,13 +233,24 @@ fn execute(command: Command) -> Result<(), Failure> {
                 _ => None,
             })
         }
-        Command::FocusedWindow { json } => {
-            show(request(&proto::Request::FocusedWindow)?, json, |response| match response {
+        Command::FocusedWindow { json, seat } => {
+            show(request(&proto::Request::FocusedWindow { seat })?, json, |response| match response
+            {
                 proto::Response::FocusedWindow(window) => {
                     Some(format_focused_window(window.as_ref()))
                 }
                 _ => None,
             })
+        }
+        Command::Seats { json } => {
+            show(request(&proto::Request::Seats)?, json, |response| match response {
+                proto::Response::Seats(seats) => Some(format_seats(seats)),
+                _ => None,
+            })
+        }
+        Command::MoveDevice { device, seat } => {
+            ok_response(request(&proto::Request::MoveDevice { device, seat })?)?;
+            Ok(())
         }
         Command::WindowIcon(command) => show_window_icon(command),
         Command::Subscribe { topics } => subscribe_at(&proto::socket_path(), &topics, emit_stdout),
@@ -290,6 +317,39 @@ fn format_version(client: &str, client_protocol: u32, version: &proto::Version) 
         format!("protocol {} (this client speaks {client_protocol})", version.protocol)
     };
     format!("client {client}\ncompositor {}\n{protocol}\n", version.compositor)
+}
+
+fn format_seats(seats: &[proto::Seat]) -> String {
+    let mut text = String::new();
+    for (index, seat) in seats.iter().enumerate() {
+        let mut block = format!(
+            "Seat {}\n  Focused window: {}\n",
+            seat.name,
+            seat.focused_window
+                .map_or("none".to_string(), |id| id.to_string())
+        );
+        for device in &seat.devices {
+            let mut kinds = Vec::new();
+            if device.pointer {
+                kinds.push("pointer");
+            }
+            if device.keyboard {
+                kinds.push("keyboard");
+            }
+            block.push_str(&format!(
+                "  Device {} ({}){}{}\n",
+                device.sysname,
+                device.name,
+                if kinds.is_empty() { String::new() } else { format!(" [{}]", kinds.join(", ")) },
+                device
+                    .id_path
+                    .as_ref()
+                    .map_or(String::new(), |path| format!(" id_path={path}")),
+            ));
+        }
+        push_block(&mut text, index, &block);
+    }
+    text
 }
 
 fn format_outputs(outputs: &[proto::Output]) -> String {
@@ -1004,6 +1064,62 @@ mod tests {
     }
 
     #[test]
+    fn parse_args_reads_the_seat_commands() {
+        assert_eq!(parse_args(["seats"]).unwrap(), Command::Seats { json: false });
+        assert_eq!(parse_args(["seats", "-j"]).unwrap(), Command::Seats { json: true });
+        assert_eq!(
+            parse_args(["move-device", "event7", "seat1"]).unwrap(),
+            Command::MoveDevice { device: "event7".into(), seat: "seat1".into() }
+        );
+        assert_eq!(
+            parse_args(["focused-window", "--seat", "seat1"]).unwrap(),
+            Command::FocusedWindow { json: false, seat: Some("seat1".into()) }
+        );
+        assert_eq!(
+            parse_args(["focused-window", "-j", "--seat", "seat1"]).unwrap(),
+            Command::FocusedWindow { json: true, seat: Some("seat1".into()) }
+        );
+    }
+
+    #[test]
+    fn format_seats_lists_each_seat_and_its_devices() {
+        let seats = vec![
+            proto::Seat {
+                name: "seat0".into(),
+                focused_window: Some(42),
+                devices: vec![proto::InputDevice {
+                    name: "Mouse".into(),
+                    sysname: "event3".into(),
+                    id_path: Some("pci-0000:00:14.0-usb-0:3:1.0".into()),
+                    pointer: true,
+                    keyboard: false,
+                }],
+            },
+            proto::Seat {
+                name: "seat1".into(),
+                focused_window: None,
+                devices: vec![proto::InputDevice {
+                    name: "Kbd".into(),
+                    sysname: "event7".into(),
+                    id_path: None,
+                    pointer: false,
+                    keyboard: true,
+                }],
+            },
+        ];
+        let expected = "\
+Seat seat0
+  Focused window: 42
+  Device event3 (Mouse) [pointer] id_path=pci-0000:00:14.0-usb-0:3:1.0
+
+Seat seat1
+  Focused window: none
+  Device event7 (Kbd) [keyboard]
+";
+        assert_eq!(format_seats(&seats), expected);
+    }
+
+    #[test]
     fn arguments_select_commands_and_reject_bad_usage() {
         assert_eq!(parse_args(["-h"]).unwrap(), Command::Help);
         assert_eq!(parse_args(["--help"]).unwrap(), Command::Help);
@@ -1013,7 +1129,7 @@ mod tests {
         assert_eq!(parse_args(["workspaces", "-j"]).unwrap(), Command::Workspaces { json: true });
         assert_eq!(
             parse_args(["focused-window", "-j"]).unwrap(),
-            Command::FocusedWindow { json: true }
+            Command::FocusedWindow { json: true, seat: None }
         );
         assert_eq!(parse_args(["subscribe"]).unwrap(), Command::Subscribe { topics: vec![] });
         assert_eq!(

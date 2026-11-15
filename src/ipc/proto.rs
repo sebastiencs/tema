@@ -27,7 +27,11 @@ pub enum Request {
     Version,
     Outputs,
     Workspaces,
-    FocusedWindow,
+    FocusedWindow {
+        /// Seat name. Absent or null is seat0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seat: Option<String>,
+    },
     Subscribe {
         events: Vec<Topic>,
     },
@@ -43,6 +47,13 @@ pub enum Request {
         #[serde(default)]
         output: Option<String>,
         on: bool,
+    },
+    Seats,
+    /// Move input devices to a seat. `device` is a sysname ("event7"), else
+    /// every device with that libinput name. An unknown seat is created.
+    MoveDevice {
+        device: String,
+        seat: String,
     },
 }
 
@@ -87,6 +98,7 @@ pub enum Response {
     Outputs(Vec<Output>),
     Workspaces(Vec<Workspace>),
     FocusedWindow(Option<Window>),
+    Seats(Vec<Seat>),
     WindowIcon(WindowIcon),
     Subscribed,
     /// `set_output_power` was accepted.
@@ -106,6 +118,23 @@ pub enum Event {
 pub struct Version {
     pub compositor: String,
     pub protocol: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Seat {
+    pub name: String,
+    /// `WindowId` of this seat's focused window.
+    pub focused_window: Option<u64>,
+    pub devices: Vec<InputDevice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InputDevice {
+    pub name: String,
+    pub sysname: String,
+    pub id_path: Option<String>,
+    pub pointer: bool,
+    pub keyboard: bool,
 }
 
 /// `id` is `WindowId` as `u64` and stays stable while the window lives.
@@ -453,7 +482,16 @@ mod tests {
         assert_json(&Request::Version, r#"{"request":"version"}"#);
         assert_json(&Request::Outputs, r#"{"request":"outputs"}"#);
         assert_json(&Request::Workspaces, r#"{"request":"workspaces"}"#);
-        assert_json(&Request::FocusedWindow, r#"{"request":"focused_window"}"#);
+        assert_json(&Request::FocusedWindow { seat: None }, r#"{"request":"focused_window"}"#);
+        assert_json(
+            &Request::FocusedWindow { seat: Some("seat1".into()) },
+            r#"{"request":"focused_window","seat":"seat1"}"#,
+        );
+        assert_json(&Request::Seats, r#"{"request":"seats"}"#);
+        assert_json(
+            &Request::MoveDevice { device: "event7".into(), seat: "seat1".into() },
+            r#"{"request":"move_device","device":"event7","seat":"seat1"}"#,
+        );
         assert_json(
             &Request::Subscribe {
                 events: vec![Topic::FocusedWindow, Topic::Workspaces, Topic::Outputs],
