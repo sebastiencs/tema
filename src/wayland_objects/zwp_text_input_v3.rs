@@ -267,10 +267,18 @@ impl Object for ZwpTextInputV3 {
             }
             Commit => self.commit(client, state, dispatcher),
             SetAvailableActions { .. } | ShowInputPanel | HideInputPanel => {
-                log::debug!(
-                    "text-input ignored version 2 request on version {} object",
-                    self.version
+                // Version 2 requests. The manager is advertised at version 1, so
+                // no text input reaches version 2.
+                client.protocol_violation_disconnect(
+                    dispatcher,
+                    self.id.into(),
+                    wl_display::Error::InvalidMethod as u32,
+                    format!(
+                        "zwp_text_input_v3 request needs version 2; this object is version {}",
+                        self.version
+                    ),
                 );
+                return Ok(());
             }
         }
         Ok(())
@@ -803,5 +811,30 @@ mod tests {
         assert!(fixture.dispatcher.test_has_queued_action(|action: &crate::clients::ClientManagerAction| {
             matches!(action, crate::clients::ClientManagerAction::Close { id } if *id == ClientId::from_raw(1))
         }));
+    }
+
+    #[test]
+    fn a_version_two_request_on_a_version_one_object_disconnects() {
+        let mut fixture = new_fixture();
+        get_text_input(&mut fixture, 7).unwrap();
+        let object = text_input(&fixture, 7).object_id();
+        dispatch(&mut fixture, object, 7, 9, &[]).unwrap();
+        assert!(fixture.dispatcher.test_has_queued_action(|action: &crate::clients::ClientManagerAction| {
+            matches!(action, crate::clients::ClientManagerAction::Close { id } if *id == ClientId::from_raw(1))
+        }));
+        let mut code = None;
+        fixture
+            .dispatcher
+            .test_for_each_queued_action::<crate::io_uring::model::IoUringAction>(|action| {
+                if let crate::io_uring::model::IoUringAction::Sendmsg { buffer, .. } = action {
+                    if buffer.len() >= 16
+                        && u32::from_ne_bytes(buffer[0..4].try_into().unwrap()) == 1
+                        && u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff == 0
+                    {
+                        code = Some(u32::from_ne_bytes(buffer[12..16].try_into().unwrap()));
+                    }
+                }
+            });
+        assert_eq!(code, Some(crate::protocol_generated::wl_display::Error::InvalidMethod as u32));
     }
 }

@@ -1,7 +1,7 @@
 //! `zwp_text_input_manager_v3`, advertised at version 1.
 //!
-//! The installed XML is version 2. Version 2 requests can still be parsed, and
-//! the text-input object ignores them.
+//! The installed XML is version 2. Version 2 requests still parse, and the
+//! text-input object answers them with `wl_display.invalid_method`.
 
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest},
