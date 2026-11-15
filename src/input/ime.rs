@@ -836,9 +836,9 @@ pub(crate) fn input_popup_visible(state: &State, surface: Resolved<WlSurfaceId>)
     }
     let Some(seat) = state
         .seats
-        .ids()
-        .into_iter()
-        .find(|seat| state.seats[*seat].ime.has_popup_surface(surface))
+        .iter()
+        .find(|(_, seat_state)| seat_state.ime.has_popup_surface(surface))
+        .map(|(seat, _)| seat)
     else {
         return false;
     };
@@ -1000,9 +1000,9 @@ pub(crate) fn popup_output_base(
 ) -> Option<(i32, i32)> {
     let seat = state
         .seats
-        .ids()
-        .into_iter()
-        .find(|seat| state.seats[*seat].ime.has_popup_surface(surface))?;
+        .iter()
+        .find(|(_, seat_state)| seat_state.ime.has_popup_surface(surface))
+        .map(|(seat, _)| seat)?;
     let global = state.seats[seat].ime.popup_global(surface)?;
     let wl_surface = surface.try_ref(state)?;
     let (root_x, root_y) = wl_surface.root_position();

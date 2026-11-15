@@ -3153,12 +3153,9 @@ impl WlSurface {
         let payload = update.payload;
         let mut changed = self.apply_surface_payload(client, state, dispatcher, &payload);
         let mut cursor_changed = false;
-        for seat in state.seats.ids() {
-            cursor_changed |= state.seats[seat].apply_cursor_surface_offset(
-                this,
-                payload.offset.0,
-                payload.offset.1,
-            );
+        for (_, seat_state) in state.seats.iter_mut() {
+            cursor_changed |=
+                seat_state.apply_cursor_surface_offset(this, payload.offset.0, payload.offset.1);
         }
         changed |= cursor_changed;
         changed |= self.apply_tree(state, &update.tree);
@@ -3730,8 +3727,7 @@ impl WlSurface {
 
         if this.role == Role::InputPopup {
             dispatcher.dispatch_post_action(crate::input::ime::RepositionInputPopups);
-        } else if state.seats.ids().into_iter().any(|seat| {
-            let seat_state = &state.seats[seat];
+        } else if state.seats.iter().any(|(_, seat_state)| {
             !seat_state.ime.input_popups().is_empty()
                 && seat_state.ime.active_text_input().is_some()
                 && seat_state

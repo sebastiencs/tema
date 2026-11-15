@@ -1558,8 +1558,8 @@ fn tiled_resize_snap_windows(state: &State) -> BTreeSet<WindowId> {
         return BTreeSet::new();
     }
     let mut windows = BTreeSet::new();
-    for seat in state.seats.ids() {
-        windows.extend(state.seats[seat].tiled_resize_snap_windows.iter().copied());
+    for (_, seat_state) in state.seats.iter() {
+        windows.extend(seat_state.tiled_resize_snap_windows.iter().copied());
     }
     windows.extend(active_split_resize_windows(state));
     windows
@@ -1567,8 +1567,8 @@ fn tiled_resize_snap_windows(state: &State) -> BTreeSet<WindowId> {
 
 pub(crate) fn active_split_resize_windows(state: &State) -> BTreeSet<WindowId> {
     let mut windows = BTreeSet::new();
-    for seat in state.seats.ids() {
-        let Some((workspace_id, drags)) = state.seats[seat].active_tiled_resize() else {
+    for (_, seat_state) in state.seats.iter() {
+        let Some((workspace_id, drags)) = seat_state.active_tiled_resize() else {
             continue;
         };
         if let Some(workspace) = state.workspaces.try_get(workspace_id) {

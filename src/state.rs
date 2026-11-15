@@ -3581,8 +3581,8 @@ impl State {
             })
             .collect::<Vec<_>>();
         for window in finished_snap {
-            for seat in self.seats.ids() {
-                self.seats[seat].tiled_resize_snap_windows.remove(&window);
+            for (_, seat_state) in self.seats.iter_mut() {
+                seat_state.tiled_resize_snap_windows.remove(&window);
             }
         }
         VisualAnimationAdvance {

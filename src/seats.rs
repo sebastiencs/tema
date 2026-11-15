@@ -121,6 +121,12 @@ impl Seats {
             .chain(self.others.iter().map(|(id, seat)| (*id, seat)))
     }
 
+    /// Live seats without allocating, mutably: seat0 first, then by id.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (SeatId, &mut SeatState)> + '_ {
+        std::iter::once((SeatId::SEAT0, &mut self.seat0))
+            .chain(self.others.iter_mut().map(|(id, seat)| (*id, seat)))
+    }
+
     /// Live seats only.
     pub fn contains(&self, id: SeatId) -> bool {
         id == SeatId::SEAT0 || self.others.contains_key(&id)
