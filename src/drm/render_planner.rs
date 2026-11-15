@@ -512,8 +512,9 @@ mod tests {
         let content =
             || item(1, content_bounds, 255, super::super::SceneItemMask::None, content_bounds);
         let secondary_cursor = |bounds: RectI| {
-            let mut cursor = cursor_item(bounds, 7);
-            cursor.state.key = super::super::SceneItemKey::SeatCursor(1, 0);
+            let mut items = [cursor_item(bounds, 7)];
+            super::super::assign_seat_cursor_keys(crate::seats::SeatId::from_raw(1), &mut items);
+            let [cursor] = items;
             cursor
         };
         let first = vec![content(), secondary_cursor(RectI::new(10, 10, 24, 24).unwrap())];

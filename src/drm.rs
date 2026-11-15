@@ -2378,19 +2378,14 @@ impl Drm {
     }
 
     pub(crate) fn forget_seat_cursor(&mut self, seat: SeatId) {
-        if !self
-            .seat_cursor_textures
-            .keys()
-            .any(|(id, _)| *id == seat.as_u32())
-        {
+        if !seat_cursor_cache_has_seat(&self.seat_cursor_textures, seat) {
             return;
         }
         // A GLES texture must be deleted with this device's context current
         // (`requires_device_context_on_drop`); this runs from IPC, reload or a
         // binding, where no context is current.
         self.bind_context();
-        self.seat_cursor_textures
-            .retain(|(id, _), _| *id != seat.as_u32());
+        seat_cursor_cache_drop_seat(&mut self.seat_cursor_textures, seat);
     }
 
     fn output(&self, drm_crtc_id: u32) -> Option<&DrmOutput> {
@@ -8678,10 +8673,9 @@ fn collect_named_cursor_render_item(
 
             let content_key = image.content_key();
             let drm = state.drm.get_mut(drm_id);
-            let cache_key = (seat.as_u32(), output_scale.as_v120());
-            let cached = (seat != SeatId::SEAT0)
-                .then(|| drm.seat_cursor_textures.get(&cache_key))
-                .flatten()
+            let cache_key = seat_cursor_cache_key(seat, output_scale);
+            let cached = cache_key
+                .and_then(|key| drm.seat_cursor_textures.get(&key))
                 .filter(|(key, _)| *key == content_key)
                 .map(|(_, texture)| Rc::clone(texture));
             let texture = match cached {
@@ -8691,9 +8685,9 @@ fn collect_named_cursor_render_item(
                         .renderer
                         .upload_rgba(&image.pixels_rgba, image.width, image.height)
                         .ok()?;
-                    if seat != SeatId::SEAT0 {
+                    if let Some(key) = cache_key {
                         drm.seat_cursor_textures
-                            .insert(cache_key, (content_key, Rc::clone(&texture)));
+                            .insert(key, (content_key, Rc::clone(&texture)));
                     }
                     texture
                 }
@@ -8795,6 +8789,43 @@ pub(crate) fn seat0_draws_cursor(state: &crate::state::State) -> bool {
         || !state.inputs.iter().any(|(_, input)| input.has_pointer())
 }
 
+/// Give every item of a secondary seat's cursor that seat's key, indexed so
+/// that keys stay unique across seats and across subsurfaces.
+fn assign_seat_cursor_keys(seat: SeatId, items: &mut [SceneItem]) {
+    for (index, item) in items.iter_mut().enumerate() {
+        item.state.key = SceneItemKey::SeatCursor(seat.as_u32(), index as u32);
+    }
+}
+
+/// Cache key of a secondary seat's named-cursor texture, or `None` for seat0,
+/// which bypasses the cache.
+fn seat_cursor_cache_key(seat: SeatId, scale: crate::state::FractionalScale) -> Option<(u32, u32)> {
+    (seat != SeatId::SEAT0).then(|| (seat.as_u32(), scale.as_v120()))
+}
+
+/// Whether the cache holds any entry of `seat`.
+fn seat_cursor_cache_has_seat<V>(cache: &BTreeMap<(u32, u32), V>, seat: SeatId) -> bool {
+    cache.keys().any(|(id, _)| *id == seat.as_u32())
+}
+
+/// Drop every cache entry of `seat`, keeping the other seats' entries.
+fn seat_cursor_cache_drop_seat<V>(cache: &mut BTreeMap<(u32, u32), V>, seat: SeatId) {
+    cache.retain(|(id, _), _| *id != seat.as_u32());
+}
+
+/// The seat0 cursor plane request for an output, `None` while seat0 does not
+/// draw a cursor (see `seat0_draws_cursor`).
+fn seat0_cursor_plane_request(
+    state: &mut crate::state::State,
+    output_id: OutputId,
+    frame_time_msec: u32,
+) -> Option<CursorPlaneRequest> {
+    if !seat0_draws_cursor(state) {
+        return None;
+    }
+    build_cursor_plane_request(state, SeatId::SEAT0, output_id, frame_time_msec)
+}
+
 /// Cursors of seats other than seat0, composited as overlay items.
 ///
 /// Consequences: on an output showing another seat's cursor, tearing is off
@@ -8833,9 +8864,7 @@ fn append_secondary_seat_cursors(
         // `Surface(..)`) alike, so two seats showing the same cursor
         // `wl_surface` never produce duplicate keys.
         // The index keeps keys unique when a cursor surface has subsurfaces.
-        for (index, item) in seat_items.iter_mut().enumerate() {
-            item.state.key = SceneItemKey::SeatCursor(seat.as_u32(), index as u32);
-        }
+        assign_seat_cursor_keys(seat, &mut seat_items);
         append_overlay_items(items, frame_elements, |items| items.extend(seat_items));
         next_frame_in_msec = match (next_frame_in_msec, delay) {
             (Some(current), Some(delay)) => Some(current.min(delay)),
@@ -8849,11 +8878,7 @@ fn capture_cursor_overlay(
     state: &mut crate::state::State,
     output_id: OutputId,
 ) -> Option<crate::capture::CaptureCursorImage> {
-    if !seat0_draws_cursor(state) {
-        return None;
-    }
-    let request =
-        build_cursor_plane_request(state, SeatId::SEAT0, output_id, monotonic_time_msec())?;
+    let request = seat0_cursor_plane_request(state, output_id, monotonic_time_msec())?;
     let output = state.outputs.try_get(output_id)?;
     let (argb, stride, pixel_width, pixel_height) = match &request.upload {
         CursorPlaneUploadSource::Named { image } => {
@@ -10377,9 +10402,7 @@ fn collect_render_items_for_output_view(
     // seat0 draws its cursor only while it has a pointer (see `seat0_draws_cursor`).
     let seat0_cursor = seat0_draws_cursor(state);
     let cursor_plane = {
-        let cursor_request = seat0_cursor
-            .then(|| build_cursor_plane_request(state, SeatId::SEAT0, output_id, frame_time_msec))
-            .flatten();
+        let cursor_request = seat0_cursor_plane_request(state, output_id, frame_time_msec);
         let allow_cursor_plane = {
             let drm = state.drm.get_mut(drm_id);
             cursor_request.is_some()
@@ -15465,6 +15488,46 @@ mod tearing_policy_tests {
     }
 
     #[test]
+    fn a_secondary_seat_cursor_blocks_tearing_but_the_seat0_cursor_does_not() {
+        let mut state = state_for_tests();
+        let (output_id, surface) = async_fullscreen(&mut state);
+        let mut secondary = cursor_item();
+        secondary.key = SceneItemKey::SeatCursor(1, 0);
+        assert!(!super::scene_blocks_tearing(&state, surface, &[cursor_item()]));
+        assert!(super::scene_blocks_tearing(&state, surface, &[secondary.clone()]));
+        assert!(!super::scene_blocks_tearing(
+            &state,
+            surface,
+            &[surface_item(surface), cursor_item()]
+        ));
+        assert!(super::scene_blocks_tearing(
+            &state,
+            surface,
+            &[surface_item(surface), secondary.clone()]
+        ));
+        assert!(frame_tearing_decision(
+            &state,
+            output_id,
+            &[surface_item(surface), cursor_item()],
+            &[],
+            false,
+            false
+        )
+        .is_ok());
+        assert_eq!(
+            frame_tearing_decision(
+                &state,
+                output_id,
+                &[surface_item(surface), secondary],
+                &[],
+                false,
+                false
+            ),
+            Err(TearingStopReason::CompositedContent)
+        );
+    }
+
+    #[test]
     fn an_async_hint_without_fullscreen_does_not_tear() {
         let mut state = state_for_tests();
         let (output_id, surface) = mapped_root(&mut state, 41);
@@ -15616,6 +15679,60 @@ mod overlay_tests {
             transform,
         },
     };
+
+    #[test]
+    fn secondary_seat_cursor_items_get_unique_per_seat_keys() {
+        let mut one = vec![scene_item(1), scene_item(2)];
+        let mut two = vec![scene_item(1), scene_item(2)];
+        for item in one.iter_mut().chain(two.iter_mut()) {
+            item.state.key = SceneItemKey::Cursor;
+        }
+        super::assign_seat_cursor_keys(crate::seats::SeatId::from_raw(1), &mut one);
+        super::assign_seat_cursor_keys(crate::seats::SeatId::from_raw(2), &mut two);
+        let keys: Vec<_> = one
+            .iter()
+            .chain(two.iter())
+            .map(|item| item.state.key)
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                SceneItemKey::SeatCursor(1, 0),
+                SceneItemKey::SeatCursor(1, 1),
+                SceneItemKey::SeatCursor(2, 0),
+                SceneItemKey::SeatCursor(2, 1),
+            ]
+        );
+        let unique: std::collections::BTreeSet<_> = keys.iter().collect();
+        assert_eq!(unique.len(), keys.len());
+    }
+
+    #[test]
+    fn seat_cursor_cache_bypasses_seat0_and_keys_by_seat_and_scale() {
+        use crate::{seats::SeatId, state::FractionalScale};
+        let scale = FractionalScale::from_v120(180);
+        assert_eq!(super::seat_cursor_cache_key(SeatId::SEAT0, scale), None);
+        assert_eq!(
+            super::seat_cursor_cache_key(SeatId::from_raw(2), scale),
+            Some((2, scale.as_v120()))
+        );
+    }
+
+    #[test]
+    fn forgetting_a_seat_drops_only_its_cache_entries() {
+        use crate::seats::SeatId;
+        let mut cache = std::collections::BTreeMap::new();
+        for key in [(1, 120), (1, 180), (2, 120), (3, 120)] {
+            cache.insert(key, ());
+        }
+        assert!(super::seat_cursor_cache_has_seat(&cache, SeatId::from_raw(1)));
+        assert!(!super::seat_cursor_cache_has_seat(&cache, SeatId::from_raw(4)));
+        super::seat_cursor_cache_drop_seat(&mut cache, SeatId::from_raw(1));
+        assert!(!super::seat_cursor_cache_has_seat(&cache, SeatId::from_raw(1)));
+        assert_eq!(cache.keys().copied().collect::<Vec<_>>(), vec![(2, 120), (3, 120)]);
+        super::seat_cursor_cache_drop_seat(&mut cache, SeatId::from_raw(4));
+        assert_eq!(cache.len(), 2);
+    }
 
     fn scene_item(surface_id: u32) -> SceneItem {
         let bounds = RectI::new(0, 0, 10, 10).unwrap();
@@ -15876,6 +15993,35 @@ mod overlay_tests {
 
         state.seats.seat0.virtual_pointers = 1;
         assert!(super::seat0_draws_cursor(&state));
+    }
+
+    #[test]
+    fn seat0_cursor_plane_request_is_withheld_while_seat0_has_no_pointer() {
+        let mut state = crate::test_support::state_for_tests();
+        let output_id = state.insert_output(crate::test_support::test_output_drm0_wh(100, 100));
+        assert!(state.seats.seat0.test_install_default_cursor());
+        // Ungated: the request exists, so the gate below is what removes it.
+        assert!(super::seat0_draws_cursor(&state));
+        assert!(super::seat0_cursor_plane_request(&mut state, output_id, 0).is_some());
+
+        let seat1 = state.seats.insert_test_seat("seat1");
+        state.inputs.insert(crate::libinput::Input::test_new(
+            crate::config::InputDeviceInfo {
+                name: "Mouse".into(),
+                sysname: "event3".into(),
+                id_path: None,
+            },
+            true,
+            false,
+            seat1,
+        ));
+        assert!(!super::seat0_draws_cursor(&state));
+        assert!(super::seat0_cursor_plane_request(&mut state, output_id, 0).is_none());
+        // capture_cursor_overlay goes through the same gate.
+        assert!(super::capture_cursor_overlay(&mut state, output_id).is_none());
+
+        state.seats.seat0.virtual_pointers = 1;
+        assert!(super::capture_cursor_overlay(&mut state, output_id).is_some());
     }
 
     #[test]

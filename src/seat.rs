@@ -1422,7 +1422,8 @@ impl SeatState {
         self.global = global;
     }
 
-    /// A cursor is drawn for this seat (seat0 always draws one, see Phase 12).
+    /// A device or virtual pointer is present; whether seat0 draws its cursor is
+    /// `drm::seat0_draws_cursor`.
     pub(crate) fn has_pointer(&self) -> bool {
         self.pointer_devices > 0 || self.virtual_pointers > 0
     }
@@ -1667,7 +1668,7 @@ impl SeatState {
     }
 
     #[cfg(test)]
-    fn test_install_default_cursor(&mut self) -> bool {
+    pub(crate) fn test_install_default_cursor(&mut self) -> bool {
         self.cursor.test_install_default_cursor()
     }
 
