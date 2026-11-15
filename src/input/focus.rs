@@ -67,7 +67,7 @@ fn set_keyboard_focus_with_snapshot(
 
     if let Some(new_focus) = new_focus {
         let keymap = state.xkb.keymap_blob();
-        let modifiers = state.keyboard.modifiers();
+        let modifiers = state.seats.seat0.keyboard.modifiers();
         crate::seat::ensure_client_keymap(
             state,
             dispatcher,
@@ -76,13 +76,18 @@ fn set_keyboard_focus_with_snapshot(
             crate::seat::empty_keys(),
             modifiers,
         );
-        let keys = state.keyboard.pressed_keys();
+        let keys = state.seats.seat0.keyboard.pressed_keys();
         dispatch_client_event(
             dispatcher,
             new_focus.client_id(),
             SeatClientEvent::KeyboardEnter { serial, surface: new_focus.surface, keys },
         );
-        dispatch_modifiers(dispatcher, new_focus.client_id(), serial, state.keyboard.modifiers());
+        dispatch_modifiers(
+            dispatcher,
+            new_focus.client_id(),
+            serial,
+            state.seats.seat0.keyboard.modifiers(),
+        );
     }
 
     let old_focus = state.seats.seat0.keyboard_focus;

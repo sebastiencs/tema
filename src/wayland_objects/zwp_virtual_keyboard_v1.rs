@@ -158,8 +158,8 @@ impl Object for ZwpVirtualKeyboardV1 {
                 let Some(focus) = state.seats.seat0.keyboard_focus() else {
                     return Ok(());
                 };
-                let held = state.keyboard.pressed_keys();
-                let modifiers = state.keyboard.modifiers();
+                let held = state.seats.seat0.keyboard.pressed_keys();
+                let modifiers = state.seats.seat0.keyboard.modifiers();
                 seat::ensure_client_keymap(state, dispatcher, focus, keymap, held, modifiers);
                 if pressed {
                     self.pressed.insert(key);
@@ -190,7 +190,7 @@ impl Object for ZwpVirtualKeyboardV1 {
                 let Some(focus) = state.seats.seat0.keyboard_focus() else {
                     return Ok(());
                 };
-                let held = state.keyboard.pressed_keys();
+                let held = state.seats.seat0.keyboard.pressed_keys();
                 seat::ensure_client_keymap(
                     state,
                     dispatcher,
@@ -546,7 +546,14 @@ xkb_symbols "(unnamed)" {
             .collect();
         assert_eq!(switched, vec![0, 4, 3]);
         assert_ne!(keymap_id(&fixture), 0);
-        assert!(fixture.state.keyboard.pressed_keys().0.is_empty());
+        assert!(fixture
+            .state
+            .seats
+            .seat0
+            .keyboard
+            .pressed_keys()
+            .0
+            .is_empty());
 
         let before_mods = events(&fixture.dispatcher, 8).len();
         call(

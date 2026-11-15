@@ -45,11 +45,19 @@ pub struct Seats {
 }
 
 impl Seats {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(
+        keyboard: crate::xkb::KeyboardState,
+        tombstone_keyboard: crate::xkb::KeyboardState,
+    ) -> Self {
         let serial = Rc::new(Cell::new(1));
-        let seat0 = SeatState::new(SeatId::SEAT0, SEAT0_NAME.to_string(), Rc::clone(&serial));
-        let tombstone =
-            SeatState::new(SeatId::TOMBSTONE, "(removed seat)".to_string(), Rc::clone(&serial));
+        let seat0 =
+            SeatState::new(SeatId::SEAT0, SEAT0_NAME.to_string(), Rc::clone(&serial), keyboard);
+        let tombstone = SeatState::new(
+            SeatId::TOMBSTONE,
+            "(removed seat)".to_string(),
+            Rc::clone(&serial),
+            tombstone_keyboard,
+        );
         Self {
             seat0,
             others: BTreeMap::new(),
@@ -177,7 +185,10 @@ mod tests {
 
     #[test]
     fn seat0_is_live_named_and_indexable() {
-        let seats = Seats::new();
+        let seats = Seats::new(
+            crate::xkb::Xkb::new().create_keyboard_state(),
+            crate::xkb::Xkb::new().create_keyboard_state(),
+        );
         assert!(seats.contains(SeatId::SEAT0));
         assert_eq!(seats.ids(), vec![SeatId::SEAT0]);
         assert_eq!(seats.len(), 1);
@@ -192,7 +203,10 @@ mod tests {
 
     #[test]
     fn a_dead_id_indexes_the_tombstone_instead_of_panicking() {
-        let seats = Seats::new();
+        let seats = Seats::new(
+            crate::xkb::Xkb::new().create_keyboard_state(),
+            crate::xkb::Xkb::new().create_keyboard_state(),
+        );
         assert_eq!(seats[SeatId(7)].id(), SeatId::TOMBSTONE);
         assert!(seats.tombstone_is_pristine());
         assert!(!seats.contains(SeatId::TOMBSTONE));
@@ -201,7 +215,10 @@ mod tests {
 
     #[test]
     fn the_seat_less_serial_uses_the_shared_counter() {
-        let mut seats = Seats::new();
+        let mut seats = Seats::new(
+            crate::xkb::Xkb::new().create_keyboard_state(),
+            crate::xkb::Xkb::new().create_keyboard_state(),
+        );
         let a = seats.seat0.next_serial();
         let b = seats.next_serial();
         let c = seats.seat0.next_serial();
@@ -210,8 +227,16 @@ mod tests {
 
     #[test]
     fn seats_sharing_the_counter_never_repeat_a_serial() {
-        let mut seats = Seats::new();
-        let mut other = SeatState::new(SeatId(1), "other".to_string(), seats.serial_counter());
+        let mut seats = Seats::new(
+            crate::xkb::Xkb::new().create_keyboard_state(),
+            crate::xkb::Xkb::new().create_keyboard_state(),
+        );
+        let mut other = SeatState::new(
+            SeatId(1),
+            "other".to_string(),
+            seats.serial_counter(),
+            crate::xkb::Xkb::new().create_keyboard_state(),
+        );
         let a = seats.seat0.next_serial();
         let b = other.next_serial();
         let c = seats.seat0.next_serial();

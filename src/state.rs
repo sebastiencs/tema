@@ -1256,7 +1256,6 @@ pub struct State {
     /// One integer scale for the Xwayland wire. `ONE` in `default` mode.
     pub(crate) xwayland_wire_scale: WireScale,
     pub seats: crate::seats::Seats,
-    pub keyboard: KeyboardState,
     pub xkb: Xkb,
     /// Set when a hook changed IPC state. Cleared when the IPC server handles `Refresh`.
     pub ipc_dirty: bool,
@@ -1408,8 +1407,7 @@ impl State {
             xdg_foreign: Default::default(),
             config,
             xwayland_wire_scale: WireScale::ONE,
-            seats: crate::seats::Seats::new(),
-            keyboard,
+            seats: crate::seats::Seats::new(keyboard, xkb.create_keyboard_state()),
             xkb,
             ipc_dirty: false,
             ipc_enabled: false,

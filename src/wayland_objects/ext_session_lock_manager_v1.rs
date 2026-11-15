@@ -183,7 +183,7 @@ mod tests {
         assert!(state.seats.seat0.last_keyboard_trigger_serial().is_some());
 
         let keysym = xkb::Keysym::from(xkb::keysyms::KEY_a);
-        assert_eq!(state.keyboard.key_get_one_sym(30), keysym);
+        assert_eq!(state.seats.seat0.keyboard.key_get_one_sym(30), keysym);
         state.config.bindings.push(Binding {
             trigger: KeyBinding { description: "quit".into(), keysym, modifiers: 0 },
             action: CompositorAction::Quit,

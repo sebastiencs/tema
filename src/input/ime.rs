@@ -465,7 +465,7 @@ pub(crate) fn announce_keyboard_grab(
     dispatcher: &mut Dispatcher,
     grab: Resolved<ZwpInputMethodKeyboardGrabV2Id>,
 ) {
-    let modifiers = state.keyboard.modifiers();
+    let modifiers = state.seats.seat0.keyboard.modifiers();
     dispatch_grab(dispatcher, grab, KeyboardGrabClientEvent::Initial { modifiers });
 }
 

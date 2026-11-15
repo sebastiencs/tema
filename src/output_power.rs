@@ -197,7 +197,9 @@ mod tests {
         .unwrap();
         state.session_lock.mark_locked_for_tests();
         assert_eq!(
-            state.config.binding_for_key(&state.keyboard, 59),
+            state
+                .config
+                .binding_for_key(&state.seats.seat0.keyboard, 59),
             Some(CompositorAction::PowerOffOutputs)
         );
         crate::seat::handle_keyboard_key(&mut state, &mut dispatcher, 59, 1, 20);

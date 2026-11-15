@@ -406,6 +406,8 @@ pub struct SeatState {
     name: String,
     /// Shared with every other seat, see `Seats::serial_counter`.
     serial: Rc<std::cell::Cell<u32>>,
+    /// xkb state, pressed keys and modifiers of this seat. Keymap: `State::xkb`.
+    pub(crate) keyboard: crate::xkb::KeyboardState,
     pub(crate) pointer_pos: (f64, f64),
     pub(crate) pointer_focus: Option<SurfaceFocusPick>,
     last_pointer_enter: Option<PointerEnterState>,
@@ -473,6 +475,7 @@ impl SeatState {
         id: crate::seats::SeatId,
         name: String,
         serial: Rc<std::cell::Cell<u32>>,
+        keyboard: crate::xkb::KeyboardState,
     ) -> Self {
         let mut cursor = CursorState::default();
         let _ = cursor.ensure_default_named_cursor();
@@ -480,6 +483,7 @@ impl SeatState {
             id,
             name,
             serial,
+            keyboard,
             pointer_pos: (0.0, 0.0),
             pointer_focus: None,
             last_pointer_enter: None,
@@ -532,6 +536,7 @@ impl Default for SeatState {
             crate::seats::SeatId::SEAT0,
             crate::seats::SEAT0_NAME.to_string(),
             Rc::new(std::cell::Cell::new(1)),
+            crate::xkb::Xkb::new().create_keyboard_state(),
         )
     }
 }
@@ -1933,7 +1938,7 @@ pub fn handle_pointer_button_at(
     if !state.session_lock.input_gated() && button_state == 1 {
         if let Some(action) = state
             .config
-            .binding_for_pointer_button(&state.keyboard, button)
+            .binding_for_pointer_button(&state.seats.seat0.keyboard, button)
         {
             if begin_pointer_binding(state, dispatcher, action) {
                 state.seats.seat0.intercept_pointer_button(button);
@@ -2052,7 +2057,7 @@ pub fn gate_for_session_lock(state: &mut State, dispatcher: &mut Dispatcher) {
     if state.seats.seat0.pointer_interactive_grab.is_some() {
         abort_pointer_interactive_grab(state, dispatcher, time);
     }
-    let keys = state.keyboard.pressed_keys().to_u32s();
+    let keys = state.seats.seat0.keyboard.pressed_keys().to_u32s();
     let buttons: Vec<u32> = state.seats.seat0.pressed_buttons.keys().copied().collect();
     for key in keys {
         handle_keyboard_key_at(state, dispatcher, key, 0, now);
@@ -2076,7 +2081,7 @@ pub fn quiesce_for_session_pause(state: &mut State, dispatcher: &mut Dispatcher)
     if state.seats.seat0.pointer_interactive_grab.is_some() {
         abort_pointer_interactive_grab(state, dispatcher, time);
     }
-    let keys = state.keyboard.pressed_keys().to_u32s();
+    let keys = state.seats.seat0.keyboard.pressed_keys().to_u32s();
     let buttons: Vec<u32> = state.seats.seat0.pressed_buttons.keys().copied().collect();
     for key in keys {
         handle_keyboard_key_at(state, dispatcher, key, 0, now);
@@ -2135,7 +2140,7 @@ pub fn handle_keyboard_key_at(
     input_time: InputTime,
 ) {
     let time = input_time.msec();
-    let changed_modifiers = state.keyboard.update_key(key, key_state == 1);
+    let changed_modifiers = state.seats.seat0.keyboard.update_key(key, key_state == 1);
     log::debug!(
         "seat keyboard key key={} state={} time={} focus_before={:?}",
         key,
@@ -2150,7 +2155,7 @@ pub fn handle_keyboard_key_at(
     }
 
     if key_state == 1 && state.session_active {
-        if let Some(vt) = state.keyboard.vt_for_key(key) {
+        if let Some(vt) = state.seats.seat0.keyboard.vt_for_key(key) {
             log::info!("seat VT switch key={} vt={}", key, vt);
             state.seats.seat0.intercept_keyboard_key(key);
             dispatcher.dispatch(crate::dbus::DbusAction::SwitchVt { vt });
@@ -2159,7 +2164,10 @@ pub fn handle_keyboard_key_at(
     }
 
     if key_state == 1 && !state.session_lock.input_gated() {
-        if let Some(action) = state.config.binding_for_key(&state.keyboard, key) {
+        if let Some(action) = state
+            .config
+            .binding_for_key(&state.seats.seat0.keyboard, key)
+        {
             let bypasses_inhibit =
                 matches!(action, config::CompositorAction::ToggleShortcutsInhibit);
             if !bypasses_inhibit
@@ -2214,8 +2222,8 @@ pub fn handle_keyboard_key_at(
     };
 
     let keymap = state.xkb.keymap_blob();
-    let modifiers = state.keyboard.modifiers();
-    let mut held_keys = state.keyboard.pressed_keys().to_u32s();
+    let modifiers = state.seats.seat0.keyboard.modifiers();
+    let mut held_keys = state.seats.seat0.keyboard.pressed_keys().to_u32s();
     if key_state == 1 {
         held_keys.retain(|pressed| *pressed != key);
     }
@@ -2844,7 +2852,7 @@ pub(crate) fn resend_keyboard_modifiers(state: &mut State, dispatcher: &mut Disp
     let Some(focus) = state.seats.seat0.keyboard_focus else {
         return;
     };
-    let modifiers = state.keyboard.modifiers();
+    let modifiers = state.seats.seat0.keyboard.modifiers();
     dispatch_modifiers(dispatcher, focus.client_id(), state.seats.seat0.next_serial(), modifiers);
 }
 
@@ -4047,7 +4055,7 @@ mod xdg_seat_tests {
             &state.xkb,
         )
         .unwrap();
-        state.keyboard.update_key(125, true);
+        state.seats.seat0.keyboard.update_key(125, true);
         state.seats.seat0.pointer_pos = (70.0, 80.0);
         assert!(state.seats.seat0.set_cursor_surface(
             crate::clients::Resolved::new(
@@ -4238,7 +4246,7 @@ mod xdg_seat_tests {
             &state.xkb,
         )
         .unwrap();
-        state.keyboard.update_key(125, true);
+        state.seats.seat0.keyboard.update_key(125, true);
         state.seats.seat0.pointer_pos = (85.0, 50.0);
 
         handle_pointer_button(&mut state, &mut dispatcher, 0x111, 1, 100);
@@ -5546,7 +5554,7 @@ mod xdg_seat_tests {
             &state.xkb,
         )
         .unwrap();
-        state.keyboard.update_key(125, true);
+        state.seats.seat0.keyboard.update_key(125, true);
         state.seats.seat0.pointer_pos = (60.0, 55.0);
 
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
@@ -5598,7 +5606,7 @@ mod xdg_seat_tests {
             &state.xkb,
         )
         .unwrap();
-        state.keyboard.update_key(125, true);
+        state.seats.seat0.keyboard.update_key(125, true);
         state.seats.seat0.pointer_pos = (80.0, 70.0);
 
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
@@ -5665,7 +5673,7 @@ mod xdg_seat_tests {
             &state.xkb,
         )
         .unwrap();
-        state.keyboard.update_key(125, true);
+        state.seats.seat0.keyboard.update_key(125, true);
         state.seats.seat0.pointer_pos = (60.0, 55.0);
 
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
@@ -5736,7 +5744,7 @@ mod xdg_seat_tests {
         )
         .unwrap();
         state.config.decorations.border.size = 0;
-        state.keyboard.update_key(125, true);
+        state.seats.seat0.keyboard.update_key(125, true);
         state.seats.seat0.pointer_pos = (70.0, 80.0);
 
         let tile = state
@@ -5793,7 +5801,7 @@ mod xdg_seat_tests {
         // Reloading the config restores the runtime 1px border. These drag tests
         // are about the move binding, so keep the zero-frame baseline.
         state.config.decorations.border.size = 0;
-        state.keyboard.update_key(125, true);
+        state.seats.seat0.keyboard.update_key(125, true);
     }
 
     fn map_toplevel_on_active_output(
@@ -7005,7 +7013,7 @@ mod xdg_seat_tests {
             &state.xkb,
         )
         .unwrap();
-        state.keyboard.update_key(125, true);
+        state.seats.seat0.keyboard.update_key(125, true);
         state.seats.seat0.pointer_pos = (150.0, 100.0);
 
         handle_pointer_button(&mut state, &mut dispatcher, 0x111, 1, 100);
@@ -7105,7 +7113,7 @@ mod xdg_seat_tests {
             &state.xkb,
         )
         .unwrap();
-        state.keyboard.update_key(125, true);
+        state.seats.seat0.keyboard.update_key(125, true);
         state.seats.seat0.pointer_pos = (150.0, 100.0);
 
         handle_pointer_button(&mut state, &mut dispatcher, 0x111, 1, 100);
@@ -7155,7 +7163,7 @@ mod xdg_seat_tests {
             &state.xkb,
         )
         .unwrap();
-        state.keyboard.update_key(125, true);
+        state.seats.seat0.keyboard.update_key(125, true);
         state.seats.seat0.pointer_pos = (60.0, 70.0);
 
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
@@ -7212,7 +7220,7 @@ mod xdg_seat_tests {
             &state.xkb,
         )
         .unwrap();
-        state.keyboard.update_key(125, true);
+        state.seats.seat0.keyboard.update_key(125, true);
         state.seats.seat0.pointer_pos = (50.0, 50.0);
 
         handle_pointer_button(&mut state, &mut dispatcher, 0x110, 1, 100);
@@ -7702,7 +7710,9 @@ mod xdg_seat_tests {
 
         press_ctrl_alt(&mut state, &mut dispatcher);
         assert_eq!(
-            state.config.binding_for_key(&state.keyboard, 59),
+            state
+                .config
+                .binding_for_key(&state.seats.seat0.keyboard, 59),
             Some(crate::config::CompositorAction::Quit)
         );
         handle_keyboard_key(&mut state, &mut dispatcher, 59, 1, 20);
@@ -7773,7 +7783,7 @@ mod xdg_seat_tests {
         state.session_active = false;
         quiesce_for_session_pause(&mut state, &mut dispatcher);
         assert_eq!(state.seats.seat0.last_real_input(), Some(at));
-        assert!(state.keyboard.pressed_keys().0.is_empty());
+        assert!(state.seats.seat0.keyboard.pressed_keys().0.is_empty());
         assert!(state.seats.seat0.pressed_buttons.is_empty());
     }
 
@@ -8927,7 +8937,7 @@ mod xdg_seat_tests {
         let mut dispatcher = crate::runner::Dispatcher::default();
         let client_id = ClientId::from_raw(7);
         let surface = fake_focus(client_id, WlSurfaceId::from(50));
-        state.keyboard.update_key(30, true);
+        state.seats.seat0.keyboard.update_key(30, true);
         state.seats.seat0.pressed_buttons.insert(0x110, 1);
         state.seats.seat0.pointer_button_count = 1;
         state.seats.seat0.keyboard_focus = Some(surface);
@@ -8939,7 +8949,7 @@ mod xdg_seat_tests {
 
         super::quiesce_for_session_pause(&mut state, &mut dispatcher);
 
-        assert!(state.keyboard.pressed_keys().0.is_empty());
+        assert!(state.seats.seat0.keyboard.pressed_keys().0.is_empty());
         assert!(state.seats.seat0.pressed_buttons.is_empty());
         assert_eq!(state.seats.seat0.pointer_button_count, 0);
         assert!(state.seats.seat0.keyboard_focus.is_none());
