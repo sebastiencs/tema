@@ -375,6 +375,27 @@ mod tests {
     }
 
     #[test]
+    fn create_past_the_global_limit_is_denied() {
+        let mut f = new_fixture();
+        let mut raw: u64 = 2;
+        while f.state.seats.transient_count() < crate::seats::MAX_TRANSIENT_SEATS {
+            let owner = ClientId::from_raw(raw);
+            for _ in 0..MAX_TRANSIENT_SEATS_PER_CLIENT {
+                if f.state.seats.transient_count() == crate::seats::MAX_TRANSIENT_SEATS {
+                    break;
+                }
+                crate::seats::create_transient_seat(&mut f.state, &mut f.dispatcher, owner)
+                    .unwrap();
+            }
+            raw += 1;
+        }
+        send(&mut f, 6, 0, &[30]).unwrap();
+        assert!(denied(&f.dispatcher, 30));
+        assert!(ready_name(&f.dispatcher, 30).is_none());
+        assert_eq!(f.state.seats.transient_count(), crate::seats::MAX_TRANSIENT_SEATS);
+    }
+
+    #[test]
     fn destroying_the_manager_keeps_transient_seats() {
         let mut f = new_fixture();
         let seat = create(&mut f, 7);

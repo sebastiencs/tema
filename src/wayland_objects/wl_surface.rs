@@ -88,6 +88,13 @@ pub(crate) fn should_focus_new_toplevel_on_map(
     if state.seats[seat].popup_grab_client().is_some() {
         return false;
     }
+    // A fresh transient seat (a remote user's) has no focus and its pointer starts on
+    // seat0's output: it must not grab every new window there.
+    if state.seats[seat].origin() == crate::seats::SeatOrigin::Transient
+        && state.seats[seat].keyboard_focus().is_none()
+    {
+        return false;
+    }
     let Some(new_workspace_id) = state.root_surface_workspace(root_surface) else {
         return false;
     };
@@ -9648,6 +9655,55 @@ mod tests {
         assert!(super::should_focus_new_toplevel_on_map(&state, SeatId::SEAT0, surface));
         assert!(super::should_focus_new_toplevel_on_map(&state, on_b, surface));
         assert!(!super::should_focus_new_toplevel_on_map(&state, on_c, surface));
+    }
+
+    #[test]
+    fn a_fresh_transient_seat_does_not_take_a_new_window() {
+        use crate::seats::SeatId;
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let out = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 100, 100));
+        let ws = state.active_workspace_for_output(out).unwrap();
+        let mut dispatcher = Dispatcher::default();
+        let mut make = |state: &mut State, id: u32| {
+            let (surface, _) = Client::new_for_tests(ClientId::from_raw(4)).insert_object(
+                state,
+                WlSurface::new(WlSurfaceId::from(id), ClientId::from_raw(4), 6),
+            );
+            state.register_root_surface(surface);
+            crate::test_support::insert_window(state, surface);
+            let _ = state.assign_root_surface_to_workspace(surface, ws);
+            let window = state.window_for_root(surface).unwrap();
+            state
+                .workspaces
+                .try_get_mut(ws)
+                .unwrap()
+                .layout
+                .floating
+                .stack = vec![window];
+            state.managed_window_mut(surface).unwrap().mapped = true;
+            surface
+        };
+        let new_window = make(&mut state, 44);
+        let transient =
+            crate::seats::create_transient_seat(&mut state, &mut dispatcher, ClientId::from_raw(9))
+                .unwrap();
+        let config = state.seats.insert_test_seat("desk");
+        state.seats[transient].pointer_pos = (10.0, 10.0);
+        state.seats[config].pointer_pos = (10.0, 10.0);
+        state.seats.seat0.pointer_pos = (10.0, 10.0);
+        assert!(super::should_focus_new_toplevel_on_map(&state, SeatId::SEAT0, new_window));
+        assert!(super::should_focus_new_toplevel_on_map(&state, config, new_window));
+        assert!(!super::should_focus_new_toplevel_on_map(&state, transient, new_window));
+        // Once it has focus, the normal rule applies.
+        let other = make(&mut state, 45);
+        crate::input::set_keyboard_focus(
+            &mut state,
+            &mut dispatcher,
+            transient,
+            Some(SurfaceFocus::new(other)),
+        );
+        assert!(super::should_focus_new_toplevel_on_map(&state, transient, new_window));
     }
 
     struct BufferLifetime {

@@ -357,7 +357,7 @@ seat's cursor is drawn while it has a virtual pointer, and its keyboard focus
 follows its own clicks. Input on it also counts as activity on seat0, so
 idle clients bound to seat0 (swayidle) do not lock or blank under a remote
 user. Focus, the lock gate, clipboard and bindings follow the rules of 5.9;
-X focus stays seat0's. libinput devices never join a transient seat:
+X focus stays seat0's. A newly mapped window does not give keyboard focus to a transient seat that has none yet, so a fresh remote seat does not grab every new window on seat0's output; once the seat has focus the normal rule applies. Exclusive layer surfaces (launchers) take a transient seat's keyboard too, as for every seat. libinput devices never join a transient seat:
 `seat_for_device`, `apply_seat_config` and `move_input_to_seat` skip it, and
 a config reload leaves it alone.
 
