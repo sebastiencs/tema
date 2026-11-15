@@ -3657,6 +3657,20 @@ impl WlSurface {
 
         if this.role == Role::InputPopup {
             dispatcher.dispatch_post_action(crate::input::ime::RepositionInputPopups);
+        } else if !state.seat.ime.input_popups().is_empty()
+            && state.seat.ime.active_text_input().is_some()
+            && state
+                .seat
+                .keyboard_focus()
+                .is_some_and(|focus| focus.surface == resolved_surface)
+        {
+            // The surface with the caret moved or resized: keep the candidate
+            // window next to the cursor rectangle. Only while a text input is
+            // active, and only for the focused surface: `reposition_popups`
+            // always damages and refreshes outputs, and an input method such as
+            // fcitx5 keeps a popup object alive from startup, so a looser test
+            // would add that work to every commit of every surface.
+            dispatcher.dispatch_post_action(crate::input::ime::RepositionInputPopups);
         }
 
         if matches!(this.shell_surface, Some(ShellSurfaceObject::LayerSurface(_))) {

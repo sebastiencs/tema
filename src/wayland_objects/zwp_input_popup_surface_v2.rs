@@ -486,6 +486,28 @@ mod tests {
         surface
     }
 
+    /// Popup 70 on IME surface 7 (40x30), text input 9 enabled on app surface 5
+    /// with cursor (10, 20, 8, 16). The popup ends at (110, 236).
+    fn popup_setup(fixture: &mut Fixture) -> Resolved<WlSurfaceId> {
+        let popup = popup_surface(fixture, 7);
+        call(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher, 40, 4, &[70, 7])
+            .unwrap();
+        popup
+            .ref_mut(&mut fixture.state)
+            .test_map(ObjectId::from(7usize), 0, 0, 40, 30);
+        call(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher, 3, 1, &[9, 4]).unwrap();
+        call(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher, 9, 1, &[]).unwrap();
+        call(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher, 9, 6, &[10, 20, 8, 16])
+            .unwrap();
+        call(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher, 9, 7, &[]).unwrap();
+        drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
+        assert_eq!(
+            fixture.state.seat.ime.popup_global(popup),
+            Some(RectI { x: 110, y: 236, width: 40, height: 30 })
+        );
+        popup
+    }
+
     fn role_error(fixture: &Fixture) -> (u32, u32) {
         let (_, args) = events(&fixture.dispatcher, 1)
             .into_iter()
@@ -565,5 +587,58 @@ mod tests {
 
         crate::input::set_keyboard_focus(&mut fixture.state, &mut fixture.dispatcher, None);
         assert_eq!(fixture.state.seat.ime.popup_global(popup), None);
+    }
+
+    #[test]
+    fn destroying_the_active_text_input_hides_the_popup() {
+        let mut fixture = new_fixture();
+        let popup = popup_setup(&mut fixture);
+        call(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher, 9, 0, &[]).unwrap();
+        assert_eq!(fixture.state.seat.ime.popup_global(popup), None);
+    }
+
+    #[test]
+    fn a_commit_of_the_focused_surface_moves_the_popup() {
+        let mut fixture = new_fixture();
+        let popup = popup_setup(&mut fixture);
+        let surface = fixture.surface;
+        surface
+            .ref_mut(&mut fixture.state)
+            .test_map(ObjectId::from(5usize), 300, 200, 80, 40);
+        // Nothing repositioned yet: the popup is still at the old caret.
+        assert_eq!(
+            fixture.state.seat.ime.popup_global(popup),
+            Some(RectI { x: 110, y: 236, width: 40, height: 30 })
+        );
+        call(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher, 5, 6, &[]).unwrap();
+        assert_eq!(
+            fixture.state.seat.ime.popup_global(popup),
+            Some(RectI { x: 310, y: 236, width: 40, height: 30 })
+        );
+        assert_eq!(rectangles(&fixture.dispatcher, 70).len(), 1);
+    }
+
+    #[test]
+    fn a_commit_of_another_surface_does_not_move_the_popup() {
+        let mut fixture = new_fixture();
+        let popup = popup_setup(&mut fixture);
+        let (other, _) = fixture.app.insert_object(
+            &mut fixture.state,
+            WlSurface::new(WlSurfaceId::from(8), fixture.app.client_id(), 6),
+        );
+        fixture.state.register_root_surface(other);
+        other
+            .ref_mut(&mut fixture.state)
+            .test_map(ObjectId::from(8usize), 0, 0, 10, 10);
+        let surface = fixture.surface;
+        surface
+            .ref_mut(&mut fixture.state)
+            .test_map(ObjectId::from(5usize), 300, 200, 80, 40);
+        call(&mut fixture.app, &mut fixture.state, &mut fixture.dispatcher, 8, 6, &[]).unwrap();
+        // Surface 8 is not the keyboard focus: the popup stays where it was.
+        assert_eq!(
+            fixture.state.seat.ime.popup_global(popup),
+            Some(RectI { x: 110, y: 236, width: 40, height: 30 })
+        );
     }
 }

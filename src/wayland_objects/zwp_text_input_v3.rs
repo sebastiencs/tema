@@ -195,6 +195,9 @@ impl ZwpTextInputV3 {
         if state.seat.ime.unregister_text_input(text_input) {
             let skip = disconnecting.then_some(client.client_id());
             ime::deactivate_input_method(state, dispatcher, skip);
+            // No active text input any more: hide the popups and damage where
+            // they were drawn.
+            ime::reposition_popups(state, dispatcher);
         }
     }
 }
