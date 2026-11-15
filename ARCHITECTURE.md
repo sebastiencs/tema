@@ -292,7 +292,8 @@ on that seat's output. Serials come from one counter shared by every seat. seat0
 hardware cursor plane; other seats' cursors are composited.
 
 A newly mapped toplevel takes keyboard focus only for the seats whose current
-output (`active_output_id_for_seat`) is the window's output and that either
+output (`active_output_id_for_seat`) is any output of the window's workspace
+group and that either
 have no focus or focus a window on the window's workspace. With one seat the
 output test is skipped, so a lone seat keeps the workspace-only rule.
 
@@ -300,10 +301,20 @@ A pointer lock, a pointer confine and a keyboard shortcuts inhibitor belong to
 a surface and a seat: the surface keeps one of each per `SeatId`, so two seats
 can lock or inhibit the same surface. `already_constrained` and
 `already_inhibited` fire only when the same seat already holds one. A
-committed region or cursor hint applies to the constraint of the seat whose
-`set_region` or `set_cursor_position_hint` made it, and toggling shortcuts back
-on records the denial for that seat only. An exclusive layer surface takes
-keyboard focus on every seat.
+committed region or cursor hint applies to the constraint it was set on,
+under the seat the constraint was created for (stored at creation, so it still
+works after `wl_pointer.release` or after the seat is removed), and toggling
+shortcuts back on records the denial for that seat only. Constraints and
+inhibitors of a removed seat are inert and share the tombstone key, so they
+never trigger `already_constrained` or `already_inhibited`.
+
+When the last pointer device or virtual pointer of a seat other than seat0
+goes away, that seat's pointer focus is cleared (the client gets
+`wl_pointer.leave`) and stays clear on later refreshes until the seat has a
+pointer again. seat0 keeps its pointer focus when its last device goes away,
+as a single-seat setup (or a test) may run without one.
+
+An exclusive layer surface takes keyboard focus on every seat.
 
 `create_seat` advertises a new `wl_seat` global. `remove_seat` moves the
 seat's devices to seat0, releases its keys, buttons, grabs, drags and focus,
