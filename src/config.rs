@@ -172,6 +172,62 @@ pub struct RuntimeConfig {
     output_vrr: BTreeMap<String, VrrMode>,
     output_color: BTreeMap<String, OutputColorConfig>,
     pub color_management: ColorManagementConfig,
+    pub seats: Vec<SeatConfig>,
+}
+
+/// Identity of one input device, used to match `[[seat]]` rules.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InputDeviceInfo {
+    /// libinput device name, for example "Logitech USB Receiver".
+    pub name: String,
+    /// Kernel node name, for example "event7".
+    pub sysname: String,
+    /// udev `ID_PATH`, absent for virtual devices.
+    pub id_path: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeatConfig {
+    pub name: String,
+    pub devices: Vec<DeviceMatch>,
+}
+
+/// Every field that is set must equal the device's value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceMatch {
+    pub name: Option<String>,
+    pub sysname: Option<String>,
+    pub id_path: Option<String>,
+}
+
+impl DeviceMatch {
+    pub fn matches(&self, info: &InputDeviceInfo) -> bool {
+        self.name.as_ref().is_none_or(|name| *name == info.name)
+            && self
+                .sysname
+                .as_ref()
+                .is_none_or(|sysname| *sysname == info.sysname)
+            && self
+                .id_path
+                .as_ref()
+                .is_none_or(|id_path| info.id_path.as_ref() == Some(id_path))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeatConfigFile {
+    name: String,
+    #[serde(default)]
+    devices: Vec<DeviceMatchFile>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct DeviceMatchFile {
+    name: Option<String>,
+    sysname: Option<String>,
+    id_path: Option<String>,
 }
 
 /// `wp_color_manager_v1` is advertised when `enabled` is true.
@@ -594,6 +650,7 @@ struct ConfigFile {
     gestures: BTreeMap<String, ActionFile>,
     output: OutputConfigFile,
     color_management: ColorManagementConfigFile,
+    seat: Vec<SeatConfigFile>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -983,6 +1040,34 @@ impl RuntimeConfig {
             },
         };
         let animations = compile_animations(parsed.animations)?;
+        let mut seats = Vec::with_capacity(parsed.seat.len());
+        let mut seen_seats = BTreeSet::new();
+        for seat in parsed.seat {
+            if !crate::seats::validate_seat_name(&seat.name) {
+                bail!(
+                    "invalid seat name `{}`: use 1 to 32 characters from A-Z a-z 0-9 _ -",
+                    seat.name
+                );
+            }
+            if !seen_seats.insert(seat.name.clone()) {
+                bail!("duplicate [[seat]] `{}`", seat.name);
+            }
+            let mut devices = Vec::with_capacity(seat.devices.len());
+            for device in seat.devices {
+                if device.name.is_none() && device.sysname.is_none() && device.id_path.is_none() {
+                    bail!(
+                        "a device rule of seat `{}` names no name, sysname or id_path",
+                        seat.name
+                    );
+                }
+                devices.push(DeviceMatch {
+                    name: device.name,
+                    sysname: device.sysname,
+                    id_path: device.id_path,
+                });
+            }
+            seats.push(SeatConfig { name: seat.name, devices });
+        }
 
         Ok(Self {
             path,
@@ -1030,6 +1115,7 @@ impl RuntimeConfig {
             output_vrr,
             output_color: output_colors_from_file(parsed.output.color)?,
             color_management: ColorManagementConfig { enabled: parsed.color_management.enabled },
+            seats,
         })
     }
 
@@ -1061,6 +1147,7 @@ impl RuntimeConfig {
             output_vrr: BTreeMap::new(),
             output_color: BTreeMap::new(),
             color_management: ColorManagementConfig::default(),
+            seats: Vec::new(),
         }
     }
 
@@ -1156,6 +1243,26 @@ impl RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self::defaults_with_path(default_config_path())
+    }
+}
+
+impl RuntimeConfig {
+    /// First `[[seat]]` (file order) with a matching rule, else seat0.
+    pub fn seat_name_for_device(&self, info: &InputDeviceInfo) -> &str {
+        self.seats
+            .iter()
+            .find(|seat| seat.devices.iter().any(|rule| rule.matches(info)))
+            .map(|seat| seat.name.as_str())
+            .unwrap_or(crate::seats::SEAT0_NAME)
+    }
+
+    /// Seat names the config asks for, without seat0.
+    pub fn configured_seat_names(&self) -> Vec<String> {
+        self.seats
+            .iter()
+            .map(|seat| seat.name.clone())
+            .filter(|name| name != crate::seats::SEAT0_NAME)
+            .collect()
     }
 }
 
@@ -1715,6 +1822,7 @@ pub fn reload_from_disk(
         crate::session::sync_session_manager_global(state, dispatcher);
     }
     apply_output_settings(state, dispatcher);
+    crate::seats::apply_seat_config(state, dispatcher, previous_config.seats != state.config.seats);
     if output_policy_changed {
         let output_ids: Vec<_> = state
             .outputs
@@ -1817,6 +1925,9 @@ pub fn execute_action(
             dispatcher.request_shutdown(ShutdownReason::Quit);
         }
         CompositorAction::ReloadConfig => {
+            // A reload may remove the seat whose key triggered it. Safe: remove_seat
+            // retires the state and handle_keyboard_key keeps indexing the retired seat
+            // until PurgeRetiredSeats runs from the queue.
             if let Err(error) = reload_from_disk(state, dispatcher, ReloadTrigger::ManualBinding) {
                 log::warn!("failed to reload config: {:#}", error);
             }
@@ -3032,6 +3143,68 @@ mod tests {
                 ("swipe:3:right", CompositorAction::WorkspacePrevious),
             ]
         );
+    }
+
+    #[test]
+    fn seat_rules_parse_and_match_in_file_order() {
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::parse_for_test(
+            r#"
+            [[seat]]
+            name = "seat1"
+            devices = [{ sysname = "event7" }]
+
+            [[seat]]
+            name = "seat2"
+            devices = [{ name = "Kbd" }]
+            "#,
+            &xkb,
+        )
+        .unwrap();
+        let info = |name: &str, sysname: &str| InputDeviceInfo {
+            name: name.into(),
+            sysname: sysname.into(),
+            id_path: None,
+        };
+        assert_eq!(config.seat_name_for_device(&info("Kbd", "event7")), "seat1");
+        assert_eq!(config.seat_name_for_device(&info("Kbd", "event9")), "seat2");
+        assert_eq!(config.seat_name_for_device(&info("Mouse", "event3")), "seat0");
+        assert_eq!(config.configured_seat_names(), vec!["seat1", "seat2"]);
+    }
+
+    #[test]
+    fn id_path_rule_needs_an_id_path() {
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::parse_for_test(
+            r#"
+            [[seat]]
+            name = "seat1"
+            devices = [{ id_path = "x" }]
+            "#,
+            &xkb,
+        )
+        .unwrap();
+        let without =
+            InputDeviceInfo { name: "Kbd".into(), sysname: "event7".into(), id_path: None };
+        let with = InputDeviceInfo { id_path: Some("x".into()), ..without.clone() };
+        assert_eq!(config.seat_name_for_device(&without), "seat0");
+        assert_eq!(config.seat_name_for_device(&with), "seat1");
+    }
+
+    #[test]
+    fn seat_rules_reject_bad_names_empty_rules_and_duplicates() {
+        let xkb = Xkb::new();
+        for (source, message) in [
+            ("[[seat]]\nname = \"a b\"\n", "invalid seat name"),
+            ("[[seat]]\nname = \"seat1\"\ndevices = [{}]\n", "names no name, sysname or id_path"),
+            (
+                "[[seat]]\nname = \"seat1\"\n[[seat]]\nname = \"seat1\"\n",
+                "duplicate [[seat]] `seat1`",
+            ),
+        ] {
+            let error = RuntimeConfig::parse_for_test(source, &xkb).unwrap_err();
+            assert!(format!("{error:#}").contains(message), "{source}: {error:#}");
+        }
     }
 
     #[test]

@@ -2162,6 +2162,23 @@ pub fn gate_for_session_lock(state: &mut State, dispatcher: &mut Dispatcher) {
     }
 }
 
+/// Release every key and button `seat` holds, keeping its focus.
+pub(crate) fn release_pressed_input(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+) {
+    let now = InputTime::now();
+    let keys = state.seats[seat].keyboard.pressed_keys().to_u32s();
+    let buttons: Vec<u32> = state.seats[seat].pressed_buttons.keys().copied().collect();
+    for key in keys {
+        handle_keyboard_key_at(state, dispatcher, seat, key, 0, now);
+    }
+    for button in buttons {
+        handle_pointer_button_at(state, dispatcher, seat, button, 0, now);
+    }
+}
+
 /// Release one seat's keys, buttons, focus and grabs. Also used by `remove_seat`.
 pub(crate) fn release_seat_input(
     state: &mut State,

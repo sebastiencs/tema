@@ -29,6 +29,8 @@ use crate::{
     drm::request_outputs_for_points,
 };
 
+use crate::{config::InputDeviceInfo, state::InputId};
+
 /// Name of the default seat. Devices no `[[seat]]` rule matches go here.
 pub const SEAT0_NAME: &str = "seat0";
 
@@ -71,6 +73,10 @@ pub struct Seats {
     /// Never in `ids()`, never registered on purpose; whatever code writes
     /// into it is ignored (no event is ever sent from it).
     tombstone: SeatState,
+    /// IPC `move_device` choices: (sysname, libinput name) -> seat name. They
+    /// survive a device re-open (VT switch, resume, replug) and config reloads
+    /// that leave `[[seat]]` unchanged; a change of `[[seat]]` clears them.
+    pub(crate) device_overrides: BTreeMap<(String, String), String>,
 }
 
 impl Seats {
@@ -97,6 +103,7 @@ impl Seats {
             next_id: 1,
             serial,
             tombstone,
+            device_overrides: BTreeMap::new(),
         }
     }
 
@@ -495,8 +502,17 @@ pub(crate) fn remove_seat(state: &mut State, dispatcher: &mut Dispatcher, seat: 
     if seat == SeatId::SEAT0 || !state.seats.contains(seat) {
         return false;
     }
+    let inputs: Vec<InputId> = state
+        .inputs
+        .iter()
+        .filter(|(_, input)| input.seat() == seat)
+        .map(|(id, _)| id)
+        .collect();
+    for input in inputs {
+        move_input_to_seat(state, dispatcher, input, SeatId::SEAT0);
+    }
     log::info!("removing seat {} ({seat:?})", state.seats[seat].name());
-    // Devices go back through seat0 (Phase 11 adds the device move here).
+    // Devices went back through seat0 above.
     // From here on, focus normalization yields None for this seat.
     state.seats[seat].retiring = true;
     crate::input::gesture::abort_owned_swipe(state, dispatcher, seat);
@@ -552,6 +568,124 @@ pub(crate) fn remove_seat(state: &mut State, dispatcher: &mut Dispatcher, seat: 
     crate::capture::sync_activated_from_keyboard_focus(state, dispatcher);
     crate::ipc::mark_dirty(state, dispatcher);
     true
+}
+
+/// Seat name a device should be on: an IPC override, else its `[[seat]]`
+/// rule, else seat0.
+fn wanted_seat_name(state: &State, info: &InputDeviceInfo) -> (String, SeatOrigin) {
+    let key = (info.sysname.clone(), info.name.clone());
+    match state.seats.device_overrides.get(&key) {
+        Some(name) => (name.clone(), SeatOrigin::Ipc),
+        None => (state.config.seat_name_for_device(info).to_string(), SeatOrigin::Config),
+    }
+}
+
+/// Seat for a device that just appeared. A missing seat is created (origin
+/// `Ipc` for an override, `Config` for a rule).
+pub(crate) fn seat_for_device(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    info: &InputDeviceInfo,
+) -> SeatId {
+    let (name, origin) = wanted_seat_name(state, info);
+    if let Some(seat) = state.seats.by_name(&name) {
+        return seat;
+    }
+    create_seat(state, dispatcher, &name, origin).unwrap_or(SeatId::SEAT0)
+}
+
+/// Move one device to `seat`. Keys and buttons held on the old seat are
+/// released (tema tracks pressed keys per seat, not per device).
+pub(crate) fn move_input_to_seat(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    input: InputId,
+    seat: SeatId,
+) {
+    let Some((old, pointer)) = state
+        .inputs
+        .try_get(input)
+        .map(|input| (input.seat(), input.has_pointer()))
+    else {
+        return;
+    };
+    if old == seat || !state.seats.contains(seat) {
+        return;
+    }
+    if state.seats.contains(old) {
+        crate::seat::release_pressed_input(state, dispatcher, old);
+    }
+    if pointer {
+        if state.seats.contains(old) {
+            let old_seat = &mut state.seats[old];
+            old_seat.pointer_devices = old_seat.pointer_devices.saturating_sub(1);
+            let position = old_seat.pointer_position();
+            request_outputs_for_points(state, [position], dispatcher);
+        }
+        state.seats[seat].pointer_devices += 1;
+        let position = state.seats[seat].pointer_position();
+        request_outputs_for_points(state, [position], dispatcher);
+    }
+    if let Some(input) = state.inputs.try_get_mut(input) {
+        input.set_seat(seat);
+    }
+    log::info!("input device moved to seat {}", state.seats[seat].name());
+    crate::ipc::mark_dirty(state, dispatcher);
+}
+
+/// Startup and reload: create configured seats, re-match every device,
+/// remove `Config` seats the config no longer names. `seat_rules_changed`
+/// is true when `[[seat]]` differs from the previous config; then the IPC
+/// overrides are dropped and the config wins.
+pub(crate) fn apply_seat_config(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat_rules_changed: bool,
+) {
+    if seat_rules_changed {
+        state.seats.device_overrides.clear();
+    }
+    let wanted = state.config.configured_seat_names();
+    for name in &wanted {
+        match state.seats.by_name(name) {
+            // A seat made by IPC under a name the config now lists becomes a
+            // config seat (a later config without it removes it).
+            Some(seat) => {
+                if state.seats[seat].origin() == SeatOrigin::Ipc {
+                    state.seats[seat].set_origin(SeatOrigin::Config);
+                }
+            }
+            None => {
+                if let Err(error) = create_seat(state, dispatcher, name, SeatOrigin::Config) {
+                    log::warn!("cannot create configured seat {name}: {error:?}");
+                }
+            }
+        }
+    }
+    let inputs: Vec<(InputId, (String, SeatOrigin))> = state
+        .inputs
+        .iter()
+        .map(|(id, input)| (id, wanted_seat_name(state, input.info())))
+        .collect();
+    for (input, (name, origin)) in inputs {
+        let seat = match state.seats.by_name(&name) {
+            Some(seat) => seat,
+            None => create_seat(state, dispatcher, &name, origin).unwrap_or(SeatId::SEAT0),
+        };
+        move_input_to_seat(state, dispatcher, input, seat);
+    }
+    let stale: Vec<SeatId> = state
+        .seats
+        .ids()
+        .into_iter()
+        .filter(|seat| {
+            state.seats[*seat].origin() == SeatOrigin::Config
+                && !wanted.iter().any(|name| name == state.seats[*seat].name())
+        })
+        .collect();
+    for seat in stale {
+        remove_seat(state, dispatcher, seat);
+    }
 }
 
 #[cfg(test)]
@@ -865,5 +999,113 @@ mod tests {
             1,
         ));
         assert!(state.seats.tombstone_is_pristine());
+    }
+
+    use crate::config::{DeviceMatch, SeatConfig};
+
+    fn info(name: &str, sysname: &str) -> InputDeviceInfo {
+        InputDeviceInfo { name: name.into(), sysname: sysname.into(), id_path: None }
+    }
+
+    fn mouse(state: &mut State, seat: SeatId) -> InputId {
+        state.inputs.insert(crate::libinput::Input::test_new(
+            info("Mouse", "event3"),
+            true,
+            false,
+            seat,
+        ))
+    }
+
+    fn sysname_rule(name: &str, sysname: &str) -> Vec<SeatConfig> {
+        vec![SeatConfig {
+            name: name.into(),
+            devices: vec![DeviceMatch { name: None, sysname: Some(sysname.into()), id_path: None }],
+        }]
+    }
+
+    #[test]
+    fn apply_seat_config_creates_and_removes_config_seats() {
+        let mut state = state_for_tests();
+        let mut d = Dispatcher::default();
+        state.config.seats = vec![SeatConfig { name: "seat1".into(), devices: vec![] }];
+        apply_seat_config(&mut state, &mut d, true);
+        let seat1 = state.seats.by_name("seat1").expect("created from config");
+        assert_eq!(state.seats[seat1].origin(), SeatOrigin::Config);
+        state.config.seats = vec![];
+        apply_seat_config(&mut state, &mut d, true);
+        assert_eq!(state.seats.by_name("seat1"), None);
+    }
+
+    #[test]
+    fn apply_seat_config_keeps_ipc_seats() {
+        let mut state = state_for_tests();
+        let mut d = Dispatcher::default();
+        let desk = create_seat(&mut state, &mut d, "desk", SeatOrigin::Ipc).unwrap();
+        apply_seat_config(&mut state, &mut d, true);
+        assert_eq!(state.seats.by_name("desk"), Some(desk));
+    }
+
+    #[test]
+    fn a_config_name_adopts_an_ipc_seat() {
+        let mut state = state_for_tests();
+        let mut d = Dispatcher::default();
+        let desk = create_seat(&mut state, &mut d, "desk", SeatOrigin::Ipc).unwrap();
+        state.config.seats = vec![SeatConfig { name: "desk".into(), devices: vec![] }];
+        apply_seat_config(&mut state, &mut d, true);
+        assert_eq!(state.seats.by_name("desk"), Some(desk));
+        assert_eq!(state.seats[desk].origin(), SeatOrigin::Config);
+    }
+
+    #[test]
+    fn rules_move_a_device_and_count_its_pointer() {
+        let mut state = state_for_tests();
+        let mut d = Dispatcher::default();
+        let input = mouse(&mut state, SeatId::SEAT0);
+        state.config.seats = sysname_rule("seat1", "event3");
+        apply_seat_config(&mut state, &mut d, true);
+        let seat1 = state.seats.by_name("seat1").expect("seat1");
+        assert_eq!(state.inputs.try_get(input).unwrap().seat(), seat1);
+        assert_eq!(state.seats[seat1].pointer_devices, 1);
+        assert_eq!(state.seats[SeatId::SEAT0].pointer_devices, 0);
+    }
+
+    #[test]
+    fn an_ipc_move_survives_a_reopen_and_an_unrelated_reload() {
+        let mut state = state_for_tests();
+        let mut d = Dispatcher::default();
+        let desk = create_seat(&mut state, &mut d, "desk", SeatOrigin::Ipc).unwrap();
+        let input = mouse(&mut state, SeatId::SEAT0);
+        // Phase 13 adds move_device_by_name; until then the override is recorded by hand.
+        state
+            .seats
+            .device_overrides
+            .insert(("event3".into(), "Mouse".into()), "desk".into());
+        move_input_to_seat(&mut state, &mut d, input, desk);
+        assert_eq!(state.inputs.try_get(input).unwrap().seat(), desk);
+        // A re-open: the device goes away and comes back on seat0.
+        state.inputs.remove(input);
+        assert_eq!(seat_for_device(&mut state, &mut d, &info("Mouse", "event3")), desk);
+        let input = mouse(&mut state, SeatId::SEAT0);
+        apply_seat_config(&mut state, &mut d, false);
+        assert_eq!(state.inputs.try_get(input).unwrap().seat(), desk);
+    }
+
+    #[test]
+    fn a_seat_rule_change_drops_ipc_overrides() {
+        let mut state = state_for_tests();
+        let mut d = Dispatcher::default();
+        let desk = create_seat(&mut state, &mut d, "desk", SeatOrigin::Ipc).unwrap();
+        let input = mouse(&mut state, SeatId::SEAT0);
+        state
+            .seats
+            .device_overrides
+            .insert(("event3".into(), "Mouse".into()), "desk".into());
+        apply_seat_config(&mut state, &mut d, false);
+        assert_eq!(state.inputs.try_get(input).unwrap().seat(), desk);
+        state.config.seats = sysname_rule("seat1", "event3");
+        apply_seat_config(&mut state, &mut d, true);
+        assert!(state.seats.device_overrides.is_empty());
+        let seat1 = state.seats.by_name("seat1").expect("seat1");
+        assert_eq!(state.inputs.try_get(input).unwrap().seat(), seat1);
     }
 }
