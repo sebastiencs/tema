@@ -51,6 +51,9 @@ pub struct SessionLock {
     outputs: BTreeMap<OutputId, LockOutput>,
     focus: PreLockFocus,
     locked_sent: bool,
+    /// The lock in `Locking` replaces an abandoned one. Cancelling it returns to
+    /// `Abandoned` instead of uncovering the desktop.
+    replaces_abandoned: bool,
     /// A required output left the barrier because it was powered off. Only then
     /// may a barrier with no required output confirm.
     released_unpowered: bool,
@@ -69,6 +72,7 @@ impl Default for SessionLock {
             outputs: BTreeMap::new(),
             focus: PreLockFocus::default(),
             locked_sent: false,
+            replaces_abandoned: false,
             released_unpowered: false,
             coverage_epoch: 0,
             coverage_applied: BTreeMap::new(),
@@ -120,7 +124,7 @@ impl SessionLock {
         !matches!(self.phase, SessionLockPhase::Unlocked)
     }
 
-    /// Accept the first lock, or the single replacement after the previous locker died.
+    /// Accept the first lock, or a replacement after the previous locker died.
     /// `keep_focus` preserves the desktop focus captured by the original lock.
     pub fn install(
         &mut self,
@@ -133,6 +137,7 @@ impl SessionLock {
         if !keep_focus {
             self.focus = focus;
         }
+        self.replaces_abandoned = self.phase == SessionLockPhase::Abandoned;
         self.phase = SessionLockPhase::Locking;
         self.owner = Some(client_id);
         self.lock = Some(lock);
@@ -162,9 +167,14 @@ impl SessionLock {
             .collect()
     }
 
-    /// `destroy` or a disconnect before `locked` uncovers the desktop.
+    /// `destroy` or a disconnect before `locked` uncovers the desktop, unless this
+    /// lock replaced an abandoned one: then the session goes back to `Abandoned`.
     pub fn cancel_pending(&mut self) {
         if self.phase != SessionLockPhase::Locking || self.locked_sent {
+            return;
+        }
+        if self.replaces_abandoned {
+            self.enter_abandoned();
             return;
         }
         let epoch = self.coverage_epoch.saturating_add(1);
@@ -172,12 +182,19 @@ impl SessionLock {
         self.coverage_epoch = epoch;
     }
 
-    /// The confirmed locker disconnected. The desktop stays covered for one replacement.
+    /// The confirmed locker disconnected. The desktop stays covered until a
+    /// replacement locker unlocks it.
     pub fn abandon(&mut self) {
         if !self.locked_sent {
             return;
         }
+        self.enter_abandoned();
+    }
+
+    /// Covered in red with no locker. Pre-lock focus is kept for the next replacement.
+    fn enter_abandoned(&mut self) {
         self.phase = SessionLockPhase::Abandoned;
+        self.replaces_abandoned = false;
         self.owner = None;
         self.lock = None;
         for output in self.outputs.values_mut() {

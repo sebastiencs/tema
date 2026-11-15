@@ -852,4 +852,152 @@ mod tests {
             |action| matches!(action, ClientAction::SendSessionLockLocked)
         ));
     }
+
+    /// A desktop window of client 3 has keyboard focus; client 1 locks, `locked` is
+    /// confirmed on the one output, then client 1 dies. Returns that output and focus.
+    fn abandon_a_confirmed_lock(
+        state: &mut State,
+        dispatcher: &mut Dispatcher,
+    ) -> (crate::state::OutputId, SurfaceFocus) {
+        let output = state.insert_output(test_output_drm1(0, 0, 640, 480));
+        let mut desktop = Client::new_for_tests(ClientId::from_raw(3));
+        let surface = desktop
+            .insert_object(state, WlSurface::new(WlSurfaceId::from(20), desktop.client_id(), 6))
+            .0;
+        surface
+            .ref_mut(state)
+            .test_map(ObjectId::from(40usize), 0, 0, 20, 20);
+        let focus = SurfaceFocus::new(surface);
+        state.seats.seat0.keyboard_focus = Some(focus);
+
+        let mut locker = Client::new_for_tests(ClientId::from_raw(1));
+        insert_manager(&mut locker, state);
+        lock(&mut locker, state, dispatcher, LOCK_ID);
+        on_protected_frame_presented(state, output, dispatcher);
+        assert_eq!(state.session_lock.phase(), SessionLockPhase::Locked);
+        locker
+            .process(state, ClientAction::Close, dispatcher)
+            .unwrap();
+        assert_eq!(state.session_lock.phase(), SessionLockPhase::Abandoned);
+        (output, focus)
+    }
+
+    /// What `Abandoned` must look like: red, no locker, open to a replacement,
+    /// the original focus kept, and the whole output repainted.
+    fn assert_abandoned(state: &mut State, output: crate::state::OutputId, focus: SurfaceFocus) {
+        assert_eq!(state.session_lock.phase(), SessionLockPhase::Abandoned);
+        assert_eq!(state.session_lock.blank(), Some(LockBlank::Red));
+        assert!(state.session_lock.input_gated());
+        assert!(state.session_lock.owner().is_none());
+        assert!(state.session_lock.lock().is_none());
+        assert!(state.session_lock.accepts_new_lock());
+        assert_eq!(state.session_lock.pre_lock_focus().keyboard, Some(focus));
+        assert!(state.seats.seat0.keyboard_focus().is_none());
+        assert!(state.session_lock.consume_full_damage(output));
+    }
+
+    #[test]
+    fn a_replacement_destroyed_before_locked_returns_to_abandoned() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let (output, focus) = abandon_a_confirmed_lock(&mut state, &mut dispatcher);
+        let mut replacement = Client::new_for_tests(ClientId::from_raw(2));
+        insert_manager(&mut replacement, &mut state);
+        lock(&mut replacement, &mut state, &mut dispatcher, LOCK_ID);
+        assert_eq!(state.session_lock.phase(), SessionLockPhase::Locking);
+        while state.session_lock.consume_full_damage(output) {}
+
+        dispatch(
+            &mut replacement,
+            &mut state,
+            &mut dispatcher,
+            ExtSessionLockV1Id::from(LOCK_ID),
+            request(LOCK_ID, 0, 0),
+        );
+        assert!(!closed(&dispatcher, &replacement));
+        assert!(!replacement.contains_object(ExtSessionLockV1Id::from(LOCK_ID), &state));
+        assert_abandoned(&mut state, output, focus);
+        assert_eq!(locked_hints(&dispatcher, false), 0);
+    }
+
+    #[test]
+    fn a_replacement_that_disconnects_before_locked_returns_to_abandoned() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let (output, focus) = abandon_a_confirmed_lock(&mut state, &mut dispatcher);
+        let mut replacement = Client::new_for_tests(ClientId::from_raw(2));
+        insert_manager(&mut replacement, &mut state);
+        lock(&mut replacement, &mut state, &mut dispatcher, LOCK_ID);
+        while state.session_lock.consume_full_damage(output) {}
+
+        replacement
+            .process(&mut state, ClientAction::Close, &mut dispatcher)
+            .unwrap();
+        assert_abandoned(&mut state, output, focus);
+        assert_eq!(locked_hints(&dispatcher, false), 0);
+    }
+
+    #[test]
+    fn a_later_replacement_after_a_cancelled_one_locks_and_unlocks() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let (output, focus) = abandon_a_confirmed_lock(&mut state, &mut dispatcher);
+        let mut cancelled = Client::new_for_tests(ClientId::from_raw(2));
+        insert_manager(&mut cancelled, &mut state);
+        lock(&mut cancelled, &mut state, &mut dispatcher, LOCK_ID);
+        cancelled
+            .process(&mut state, ClientAction::Close, &mut dispatcher)
+            .unwrap();
+
+        let mut replacement = Client::new_for_tests(ClientId::from_raw(4));
+        insert_manager(&mut replacement, &mut state);
+        lock(&mut replacement, &mut state, &mut dispatcher, LOCK_ID);
+        assert_eq!(state.session_lock.phase(), SessionLockPhase::Locking);
+        assert_eq!(state.session_lock.owner(), Some(ClientId::from_raw(4)));
+        on_protected_frame_presented(&mut state, output, &mut dispatcher);
+        assert_eq!(state.session_lock.phase(), SessionLockPhase::Locked);
+        dispatch(
+            &mut replacement,
+            &mut state,
+            &mut dispatcher,
+            ExtSessionLockV1Id::from(LOCK_ID),
+            request(LOCK_ID, 2, 0),
+        );
+        assert_eq!(state.session_lock.phase(), SessionLockPhase::Unlocked);
+        assert_eq!(state.seats.seat0.keyboard_focus(), Some(focus));
+        assert_eq!(locked_hints(&dispatcher, false), 1);
+    }
+
+    #[test]
+    fn a_replacement_with_no_output_that_disconnects_returns_to_abandoned() {
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+        insert_manager(&mut client, &mut state);
+        lock(&mut client, &mut state, &mut dispatcher, LOCK_ID);
+        state.session_lock.mark_locked_for_tests();
+        client
+            .resolve(ExtSessionLockV1Id::from(LOCK_ID), &state)
+            .unwrap()
+            .ref_mut(&mut state)
+            .mark_locked_sent();
+        client
+            .process(&mut state, ClientAction::Close, &mut dispatcher)
+            .unwrap();
+        assert_eq!(state.session_lock.phase(), SessionLockPhase::Abandoned);
+
+        // No output is enabled, so this lock can never be confirmed.
+        let mut replacement = Client::new_for_tests(ClientId::from_raw(2));
+        insert_manager(&mut replacement, &mut state);
+        lock(&mut replacement, &mut state, &mut dispatcher, LOCK_ID);
+        assert_eq!(state.session_lock.phase(), SessionLockPhase::Locking);
+        assert!(!state.session_lock.barrier_satisfied());
+        replacement
+            .process(&mut state, ClientAction::Close, &mut dispatcher)
+            .unwrap();
+        assert_eq!(state.session_lock.phase(), SessionLockPhase::Abandoned);
+        assert!(state.session_lock.input_gated());
+        assert_eq!(state.session_lock.blank(), Some(LockBlank::Red));
+        assert_eq!(locked_hints(&dispatcher, false), 0);
+    }
 }
