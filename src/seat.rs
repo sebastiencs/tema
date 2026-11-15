@@ -2896,7 +2896,7 @@ fn refresh_visible_cursor_surface_outputs(
         return;
     };
     let Some((surface, base_x, base_y)) =
-        active_cursor_surface_refresh_params(state, cursor_surface.client_id())
+        active_cursor_surface_refresh_params(state, seat, cursor_surface.client_id())
     else {
         state.seats[seat].replace_cursor_outputs_hint(None);
         return;
@@ -2926,7 +2926,8 @@ fn refresh_visible_dnd_icon_surface_outputs(
         state.seats[seat].replace_dnd_icon_outputs_hint(None);
         return;
     };
-    let Some((surface, base_x, base_y)) = active_dnd_icon_surface_refresh_params(state, owner)
+    let Some((surface, base_x, base_y)) =
+        active_dnd_icon_surface_refresh_params(state, seat, owner)
     else {
         state.seats[seat].replace_dnd_icon_outputs_hint(None);
         return;

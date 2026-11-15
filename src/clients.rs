@@ -3065,16 +3065,16 @@ impl Client {
         dispatcher: &mut ClientDispatcher,
     ) {
         let root_surface_ids = state.root_surfaces();
-        let active_cursor_surface = active_cursor_surface_refresh_params(state, self.id);
-        let active_dnd_icon_surface = active_dnd_icon_surface_refresh_params(state, self.id);
+        let active_cursor_surfaces = all_active_cursor_surfaces(state, self.id);
+        let active_dnd_icon_surfaces = all_active_dnd_icon_surfaces(state, self.id);
         log::debug!("refresh_surface_outputs client={:?} roots={:?}", self.id, root_surface_ids);
         for root_surface in root_surface_ids {
             self.refresh_root_surface_outputs(
                 state,
                 dispatcher,
                 root_surface,
-                active_cursor_surface,
-                active_dnd_icon_surface,
+                &active_cursor_surfaces,
+                &active_dnd_icon_surfaces,
             );
         }
     }
@@ -3084,8 +3084,8 @@ impl Client {
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         root_surface: Resolved<WlSurfaceId>,
-        active_cursor_surface: Option<(Resolved<WlSurfaceId>, i32, i32)>,
-        active_dnd_icon_surface: Option<(Resolved<WlSurfaceId>, i32, i32)>,
+        active_cursor_surfaces: &[(Resolved<WlSurfaceId>, i32, i32)],
+        active_dnd_icon_surfaces: &[(Resolved<WlSurfaceId>, i32, i32)],
     ) {
         let Some(surface) = root_surface.try_ref(state) else {
             return;
@@ -3103,19 +3103,11 @@ impl Client {
             return;
         }
         if surface.has_cursor_role() {
-            if let Some((active_surface, base_x, base_y)) = active_cursor_surface {
-                if active_surface == root_surface {
-                    refresh_surface_tree_outputs(
-                        self,
-                        state,
-                        dispatcher,
-                        root_surface,
-                        base_x,
-                        base_y,
-                    );
-                } else {
-                    clear_surface_tree_outputs(self, state, dispatcher, root_surface);
-                }
+            if let Some(&(_, base_x, base_y)) = active_cursor_surfaces
+                .iter()
+                .find(|(active_surface, _, _)| *active_surface == root_surface)
+            {
+                refresh_surface_tree_outputs(self, state, dispatcher, root_surface, base_x, base_y);
             } else {
                 clear_surface_tree_outputs(self, state, dispatcher, root_surface);
             }
@@ -3132,19 +3124,11 @@ impl Client {
             return;
         }
         if surface.has_dnd_icon_role() {
-            if let Some((active_surface, base_x, base_y)) = active_dnd_icon_surface {
-                if active_surface == root_surface {
-                    refresh_surface_tree_outputs(
-                        self,
-                        state,
-                        dispatcher,
-                        root_surface,
-                        base_x,
-                        base_y,
-                    );
-                } else {
-                    clear_surface_tree_outputs(self, state, dispatcher, root_surface);
-                }
+            if let Some(&(_, base_x, base_y)) = active_dnd_icon_surfaces
+                .iter()
+                .find(|(active_surface, _, _)| *active_surface == root_surface)
+            {
+                refresh_surface_tree_outputs(self, state, dispatcher, root_surface, base_x, base_y);
             } else {
                 clear_surface_tree_outputs(self, state, dispatcher, root_surface);
             }
@@ -3166,9 +3150,9 @@ impl Client {
         if root.client_id() != self.id || !root.exists(state) {
             return;
         }
-        let cursor = active_cursor_surface_refresh_params(state, self.id);
-        let dnd_icon = active_dnd_icon_surface_refresh_params(state, self.id);
-        self.refresh_root_surface_outputs(state, dispatcher, root, cursor, dnd_icon);
+        let cursors = all_active_cursor_surfaces(state, self.id);
+        let dnd_icons = all_active_dnd_icon_surfaces(state, self.id);
+        self.refresh_root_surface_outputs(state, dispatcher, root, &cursors, &dnd_icons);
     }
 
     fn reconfigure_mapped_toplevels(
@@ -3764,11 +3748,12 @@ pub(crate) fn root_surface_outputs_at(
 
 pub(crate) fn active_cursor_surface_refresh_params(
     state: &State,
+    seat: crate::seats::SeatId,
     client_id: ClientId,
 ) -> Option<(Resolved<WlSurfaceId>, i32, i32)> {
-    let (pointer_x, pointer_y) = state.seats.seat0.pointer_position();
+    let (pointer_x, pointer_y) = state.seats[seat].pointer_position();
     let crate::cursor::CursorSourceRef::Surface { cursor } =
-        state.seats.seat0.visible_cursor_source()?
+        state.seats[seat].visible_cursor_source()?
     else {
         return None;
     };
@@ -3784,17 +3769,42 @@ pub(crate) fn active_cursor_surface_refresh_params(
 
 pub(crate) fn active_dnd_icon_surface_refresh_params(
     state: &State,
+    seat: crate::seats::SeatId,
     client_id: ClientId,
 ) -> Option<(Resolved<WlSurfaceId>, i32, i32)> {
-    let drag = state.seats.seat0.active_drag()?;
+    let drag = state.seats[seat].active_drag()?;
     if drag.source.initiator_client_id() != client_id {
         return None;
     }
     let icon_surface = drag.icon_surface?;
     let surface = icon_surface.try_ref(state)?;
-    let (pointer_x, pointer_y) = state.seats.seat0.pointer_position();
+    let (pointer_x, pointer_y) = state.seats[seat].pointer_position();
     let (root_x, root_y) = surface.root_position();
     Some((icon_surface, pointer_x.round() as i32 - root_x, pointer_y.round() as i32 - root_y))
+}
+
+/// Cursor surfaces of `client_id` shown by any live seat.
+pub(crate) fn all_active_cursor_surfaces(
+    state: &State,
+    client_id: ClientId,
+) -> Vec<(Resolved<WlSurfaceId>, i32, i32)> {
+    state
+        .seats
+        .iter()
+        .filter_map(|(seat, _)| active_cursor_surface_refresh_params(state, seat, client_id))
+        .collect()
+}
+
+/// Drag icons of `client_id` shown by any live seat.
+pub(crate) fn all_active_dnd_icon_surfaces(
+    state: &State,
+    client_id: ClientId,
+) -> Vec<(Resolved<WlSurfaceId>, i32, i32)> {
+    state
+        .seats
+        .iter()
+        .filter_map(|(seat, _)| active_dnd_icon_surface_refresh_params(state, seat, client_id))
+        .collect()
 }
 
 /// A specialized `Dispatcher`

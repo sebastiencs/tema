@@ -563,6 +563,10 @@ pub(crate) fn remove_seat(state: &mut State, dispatcher: &mut Dispatcher, seat: 
         let _ = state.remove_global(name);
         dispatcher.dispatch(ClientManagerAction::RegistryGlobalRemoved { name: name.as_u32() });
     }
+    let drm_ids: Vec<_> = state.drm.iter().map(|(id, _)| id).collect();
+    for drm_id in drm_ids {
+        state.drm.get_mut(drm_id).forget_seat_cursor(seat);
+    }
     state.seats.retire(seat);
     dispatcher.dispatch(ClientManagerAction::PurgeRetiredSeats);
     crate::capture::sync_activated_from_keyboard_focus(state, dispatcher);

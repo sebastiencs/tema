@@ -3098,11 +3098,15 @@ impl WlSurface {
         let last_seq = update.last_seq;
         let payload = update.payload;
         let mut changed = self.apply_surface_payload(client, state, dispatcher, &payload);
-        changed |=
-            state
-                .seats
-                .seat0
-                .apply_cursor_surface_offset(this, payload.offset.0, payload.offset.1);
+        let mut cursor_changed = false;
+        for seat in state.seats.ids() {
+            cursor_changed |= state.seats[seat].apply_cursor_surface_offset(
+                this,
+                payload.offset.0,
+                payload.offset.1,
+            );
+        }
+        changed |= cursor_changed;
         changed |= self.apply_tree(state, &update.tree);
         changed |= self.apply_children(client, state, dispatcher, update.children);
         let (discarded_feedbacks, needs_presentation_frame) =
@@ -4361,7 +4365,9 @@ impl WlSurface {
             begin_managed_toplevel_close_surface(state, window, object, self, dispatcher);
         }
         let scene_bounds = state.surface_scene_bounds_with_ref(object, self);
-        state.seats.seat0.clear_cursor_surface(object);
+        for seat in state.seats.ids() {
+            state.seats[seat].clear_cursor_surface(object);
+        }
         let geometry = self.pointer_lock_warp_geometry();
         let constraint = self.pointer_constraint.take();
         defunct_pointer_constraint(constraint, state, dispatcher, true, Some(geometry));
