@@ -43,7 +43,6 @@ pub struct ZwpTextInputV3 {
     pending: TextInputState,
     current: TextInputState,
     enable_requested: bool,
-    disable_requested: bool,
     surrounding_set: bool,
     cause_set: bool,
     content_type_set: bool,
@@ -59,7 +58,6 @@ impl ZwpTextInputV3 {
             pending: TextInputState::default(),
             current: TextInputState::default(),
             enable_requested: false,
-            disable_requested: false,
             surrounding_set: false,
             cause_set: false,
             content_type_set: false,
@@ -212,7 +210,6 @@ impl Object for ZwpTextInputV3 {
             }
             Disable => {
                 self.pending.enabled = false;
-                self.disable_requested = true;
             }
             SetSurroundingText { text, cursor, anchor } => {
                 if let Err(message) = check_surrounding(&text, cursor, anchor) {
@@ -279,25 +276,18 @@ impl ZwpTextInputV3 {
         self.commit_count = self.commit_count.wrapping_add(1);
         self.current = self.pending.clone();
         let enable_requested = self.enable_requested;
-        let disable_requested = self.disable_requested;
         let changes = TextInputRelayChanges {
             surrounding: self.surrounding_set,
             change_cause: self.cause_set,
             content_type: self.content_type_set,
         };
         self.enable_requested = false;
-        self.disable_requested = false;
         self.surrounding_set = false;
         self.cause_set = false;
         self.content_type_set = false;
         self.pending.change_cause = zwp_text_input_v3::ChangeCause::InputMethod as u32;
 
-        let kind = ime::commit_kind(
-            was_enabled,
-            self.current.enabled,
-            enable_requested,
-            disable_requested,
-        );
+        let kind = ime::commit_kind(was_enabled, self.current.enabled, enable_requested);
         log::debug!(
             "text-input commit id={} count={} kind={:?} enabled={}",
             u32::from(WaylandId::from(self.id)),
@@ -502,26 +492,32 @@ mod tests {
 
     #[test]
     fn commit_kinds_follow_the_enabled_edge() {
-        assert_eq!(
-            crate::input::ime::commit_kind(false, true, true, false),
-            TextInputCommitKind::Enable
-        );
-        assert_eq!(
-            crate::input::ime::commit_kind(true, false, false, true),
-            TextInputCommitKind::Disable
-        );
-        assert_eq!(
-            crate::input::ime::commit_kind(true, true, true, true),
-            TextInputCommitKind::Reset
-        );
-        assert_eq!(
-            crate::input::ime::commit_kind(true, true, false, false),
-            TextInputCommitKind::Update
-        );
-        assert_eq!(
-            crate::input::ime::commit_kind(false, true, true, true),
-            TextInputCommitKind::Enable
-        );
+        use crate::input::ime::commit_kind;
+        assert_eq!(commit_kind(false, true, true), TextInputCommitKind::Enable);
+        assert_eq!(commit_kind(true, false, false), TextInputCommitKind::Disable);
+        assert_eq!(commit_kind(true, false, true), TextInputCommitKind::Disable);
+        assert_eq!(commit_kind(true, true, true), TextInputCommitKind::Reset);
+        assert_eq!(commit_kind(true, true, false), TextInputCommitKind::Update);
+        assert_eq!(commit_kind(false, false, false), TextInputCommitKind::Update);
+    }
+
+    #[test]
+    fn a_second_enable_while_enabled_keeps_the_slot_and_counts() {
+        let mut fixture = new_fixture();
+        let surface = fixture.surface;
+        focus_surface(&mut fixture, surface);
+        get_text_input(&mut fixture, 7).unwrap();
+        enable(&mut fixture, 7);
+        set_surrounding(&mut fixture, 7, "one", 0, 0);
+        commit(&mut fixture, 7);
+        enable(&mut fixture, 7);
+        commit(&mut fixture, 7);
+
+        let text_input = text_input(&fixture, 7);
+        assert_eq!(fixture.state.seat.ime.active_text_input(), Some(text_input));
+        assert_eq!(text_input.rref(&fixture.state).commit_count(), 2);
+        // `enable` reset the pending state, so the old surrounding text is gone.
+        assert!(text_input.rref(&fixture.state).surrounding().is_none());
     }
 
     #[test]

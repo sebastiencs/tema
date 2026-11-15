@@ -626,4 +626,44 @@ mod tests {
         assert!(fixture.state.seat.ime.input_method().is_none());
         assert!(fixture.state.seat.ime.active_text_input().is_some());
     }
+
+    #[test]
+    fn enable_again_while_enabled_resets_the_input_method() {
+        let mut fixture = new_fixture();
+        bind_input_method(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher, 40);
+        enable_with_state(&mut fixture);
+        drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
+        app_request(&mut fixture, 20, 1, &[]);
+        let mut surrounding = string_words("again");
+        surrounding.extend([0, 0]);
+        app_request(&mut fixture, 20, 3, &surrounding);
+        app_request(&mut fixture, 20, 7, &[]);
+        drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
+        let opcodes = opcodes(&fixture.dispatcher, 40);
+        assert_eq!(&opcodes[5..], &[1, 0, 2, 3, 5]);
+    }
+
+    #[test]
+    fn refocus_with_a_plain_enable_activates_the_input_method_again() {
+        let mut fixture = new_fixture();
+        bind_input_method(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher, 40);
+        enable_with_state(&mut fixture);
+        crate::input::set_keyboard_focus(&mut fixture.state, &mut fixture.dispatcher, None);
+        drain(&mut fixture.app.client, &mut fixture.state, &mut fixture.dispatcher);
+        focus(&mut fixture);
+        app_request(&mut fixture, 20, 1, &[]);
+        app_request(&mut fixture, 20, 7, &[]);
+        drain(&mut fixture.ime, &mut fixture.state, &mut fixture.dispatcher);
+        // enable batch, deactivate on focus loss, then a fresh activation.
+        assert_eq!(opcodes(&fixture.dispatcher, 40), vec![0, 2, 3, 4, 5, 1, 5, 0, 3, 5]);
+        assert_eq!(
+            fixture
+                .state
+                .seat
+                .ime
+                .active_text_input()
+                .map(|text_input| u32::from(text_input.wayland_id())),
+            Some(20)
+        );
+    }
 }

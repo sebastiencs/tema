@@ -23,8 +23,9 @@ use super::SurfaceFocus;
 
 /// How one `zwp_text_input_v3.commit` changed the enabled flag.
 ///
-/// `Enable` and `Disable` are the edges. `Reset` is a commit that disables and
-/// enables again while the object was already enabled. Anything else is `Update`.
+/// `Enable` and `Disable` are the edges. `Reset` is a committed `enable` on an
+/// object that was already enabled, with or without a `disable` before it: the
+/// spec makes every `enable` reset the state. Anything else is `Update`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TextInputCommitKind {
     Enable,
@@ -37,13 +38,12 @@ pub(crate) fn commit_kind(
     was_enabled: bool,
     enabled: bool,
     enable_requested: bool,
-    disable_requested: bool,
 ) -> TextInputCommitKind {
     if !was_enabled && enabled {
         TextInputCommitKind::Enable
     } else if was_enabled && !enabled {
         TextInputCommitKind::Disable
-    } else if enabled && enable_requested && disable_requested {
+    } else if enabled && enable_requested {
         TextInputCommitKind::Reset
     } else {
         TextInputCommitKind::Update
@@ -277,7 +277,11 @@ pub(crate) fn relay_text_input_commit(
             events.push(ImEvent::Done);
         }
         TextInputCommitKind::Reset if is_active => {
-            events.push(ImEvent::Deactivate);
+            // The input method only knows this text input when it already held
+            // the slot. Otherwise this is its first activation.
+            if was_active {
+                events.push(ImEvent::Deactivate);
+            }
             events.push(ImEvent::Activate);
             push_state(&mut events, relay, FULL_CHANGES);
             events.push(ImEvent::Done);
