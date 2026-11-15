@@ -81,10 +81,9 @@ impl Object for WpFractionalScaleManagerV1 {
                 let fractional = WpFractionalScaleV1::new(id, surface_resolved);
                 client.insert_object(state, fractional);
                 let object = client.resolve(id, state).unwrap();
-                {
-                    let mut surface = surface_resolved.grab(state);
-                    let _ = surface.set_fractional_scale_object(object);
-                }
+                let _ = surface_resolved
+                    .ref_mut(state)
+                    .set_fractional_scale_object(object);
                 let surface = surface_resolved.rref(state);
                 let preferred_output_id =
                     surface.preferred_output_id_for_object(&state, surface_resolved);

@@ -208,7 +208,7 @@ fn set_selection(
         None => None,
         Some(source) => {
             let source = client.resolve_or_disconnect(source, state, dispatcher)?;
-            let mut source_object = source.grab(state);
+            let source_object = source.ref_mut(state);
             if source_object.dnd_actions() != 0 {
                 client.protocol_violation_disconnect(
                     dispatcher,

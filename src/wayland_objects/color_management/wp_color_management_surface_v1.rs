@@ -53,19 +53,19 @@ impl Object for WpColorManagementSurfaceV1 {
         use wp_color_management_surface_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                let Some(mut surface) = self.surface.try_grab(state) else {
+                let this = client.resolve(self.id, state).unwrap();
+                let Some(surface) = self.surface.try_ref_mut(state) else {
                     self.inert(client, dispatcher);
                     return Ok(());
                 };
-                let this = client.resolve(self.id, state).unwrap();
                 surface.clear_color_management_surface(this);
                 client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
             }
             SetImageDescription { image_description, render_intent } => {
-                let Some(mut surface) = self.surface.try_grab(state) else {
+                if !self.surface.exists(state) {
                     self.inert(client, dispatcher);
                     return Ok(());
-                };
+                }
                 let Some(intent) = RenderIntent::from_wayland(render_intent, self.version) else {
                     client.send_protocol_error(
                         dispatcher,
@@ -85,10 +85,12 @@ impl Object for WpColorManagementSurfaceV1 {
                     );
                     return Ok(());
                 };
-                surface.set_pending_color(Some((description, intent)));
+                if let Some(surface) = self.surface.try_ref_mut(state) {
+                    surface.set_pending_color(Some((description, intent)));
+                }
             }
             UnsetImageDescription => {
-                let Some(mut surface) = self.surface.try_grab(state) else {
+                let Some(surface) = self.surface.try_ref_mut(state) else {
                     self.inert(client, dispatcher);
                     return Ok(());
                 };
@@ -107,7 +109,7 @@ impl Object for WpColorManagementSurfaceV1 {
         let Some(object) = client.resolve(self.id, state) else {
             return;
         };
-        if let Some(mut surface) = self.surface.try_grab(state) {
+        if let Some(surface) = self.surface.try_ref_mut(state) {
             surface.clear_color_management_surface(object);
         }
     }

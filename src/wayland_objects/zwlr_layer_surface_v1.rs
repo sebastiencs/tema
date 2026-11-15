@@ -507,7 +507,7 @@ impl ZwlrLayerSurfaceV1 {
     }
 
     fn unregister_from_manager(&self, state: &mut State) {
-        let Some(mut manager) = self.manager.try_grab(state) else {
+        let Some(manager) = self.manager.try_ref_mut(state) else {
             return;
         };
         manager.unregister_surface(self.id);
@@ -811,9 +811,8 @@ impl ZwlrLayerSurfaceV1 {
             return;
         };
 
-        if let Some(mut surface) = self.surface.try_grab(state) {
+        if let Some(surface) = self.surface.try_ref_mut(state) {
             surface.set_root_position(placement.rect.x, placement.rect.y);
-            drop(surface);
             state.mark_root_geometry_dirty(self.surface);
         }
 
@@ -1353,9 +1352,11 @@ impl Object for ZwlrLayerSurfaceV1 {
             }
             GetPopup { popup } => {
                 let popup = client.resolve_or_disconnect(popup, state, dispatcher)?;
-                let mut popup_object = popup.grab(state);
                 let this = client.resolve(self.id, state).unwrap();
-                if let Err(err) = popup_object.assign_layer_parent(this) {
+                let popup_object = popup.ref_mut(state);
+                let assigned = popup_object.assign_layer_parent(this);
+                let popup_xdg_surface = popup_object.xdg_surface();
+                if let Err(err) = assigned {
                     let message = match err {
                         AssignLayerParentError::AlreadyHasParent => {
                             "zwlr_layer_surface_v1.get_popup requires an unparented xdg_popup"
@@ -1373,7 +1374,7 @@ impl Object for ZwlrLayerSurfaceV1 {
                     return Ok(());
                 }
                 let popup_surface_id = {
-                    let xdg_surface = popup_object.xdg_surface().rref(state);
+                    let xdg_surface = popup_xdg_surface.rref(state);
                     xdg_surface.wl_surface()
                 };
                 let _ = state.clear_root_surface_workspace_assignment(popup_surface_id);

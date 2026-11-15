@@ -98,7 +98,7 @@ impl WpPresentation {
         client.insert_object(state, WpPresentationFeedback::new(callback, self.version));
         let feedback = client.resolve(callback, state).unwrap();
 
-        let mut surface = surface.grab(state);
+        let surface = surface.ref_mut(state);
         surface.queue_presentation_feedback(feedback, self.version, None);
 
         Ok(())

@@ -66,9 +66,8 @@ impl Object for XwaylandShellV1 {
             GetXwaylandSurface { id, surface } => {
                 let surface = client.resolve_or_disconnect(surface, state, dispatcher)?;
                 {
-                    let mut wl_surface = surface.grab(state);
+                    let wl_surface = surface.ref_mut(state);
                     if wl_surface.xwayland_surface_object().is_some() {
-                        drop(wl_surface);
                         client.protocol_violation_disconnect(
                             dispatcher,
                             self.id.into(),
@@ -78,7 +77,6 @@ impl Object for XwaylandShellV1 {
                         return Ok(());
                     }
                     if !wl_surface.assign_xwayland_role() {
-                        drop(wl_surface);
                         client.protocol_violation_disconnect(
                             dispatcher,
                             self.id.into(),
@@ -90,7 +88,7 @@ impl Object for XwaylandShellV1 {
                 }
                 let (xsurface, _) =
                     client.insert_object(state, XwaylandSurfaceV1::new(id, surface));
-                surface.grab(state).set_xwayland_surface_object(xsurface);
+                surface.ref_mut(state).set_xwayland_surface_object(xsurface);
             }
         }
         Ok(())

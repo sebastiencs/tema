@@ -90,7 +90,7 @@ impl Object for WpLinuxDrmSyncobjManagerV1 {
                 client.insert_object(state, WpLinuxDrmSyncobjSurfaceV1::new(id, surface));
                 let object = client.resolve(id, state).unwrap();
                 surface
-                    .grab(state)
+                    .ref_mut(state)
                     .set_syncobj_surface_object(object)
                     .expect("syncobj surface existence was checked before insertion");
             }

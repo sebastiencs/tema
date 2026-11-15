@@ -183,7 +183,7 @@ impl Object for WpColorManagerV1 {
                     WpColorManagementSurfaceV1::new(id, self.version, surface),
                 );
                 let object = client.resolve(id, state).unwrap();
-                surface.grab(state).set_color_management_surface(object);
+                surface.ref_mut(state).set_color_management_surface(object);
             }
             GetSurfaceFeedback { id, surface } => {
                 let surface = client.resolve_or_disconnect(surface, state, dispatcher)?;
@@ -193,7 +193,7 @@ impl Object for WpColorManagerV1 {
                     WpColorManagementSurfaceFeedbackV1::new(id, self.version, surface),
                 );
                 let object = client.resolve(id, state).unwrap();
-                surface.grab(state).add_color_feedback(object, preferred);
+                surface.ref_mut(state).add_color_feedback(object, preferred);
             }
             CreateIccCreator { obj } => {
                 client.insert_object(state, WpImageDescriptionCreatorIccV1::new(obj, self.version));

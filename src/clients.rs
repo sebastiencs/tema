@@ -1277,8 +1277,8 @@ impl Client {
             .collect::<Vec<_>>();
         for surface_id in surfaces {
             let changed = surface_id
-                .try_grab(state)
-                .is_some_and(|mut surface| surface.recompute_for_wire_scale(state, scale));
+                .try_ref_mut(state)
+                .is_some_and(|surface| surface.recompute_for_wire_scale(scale));
             if !changed {
                 continue;
             }
@@ -1644,16 +1644,16 @@ impl Client {
 
             if let Some(parent_surface_id) = parent_surface_id {
                 if parent_surface_id.exists(state) {
-                    let mut parent_surface = parent_surface_id.grab(state);
-                    parent_surface.remove_popup_child(popup);
+                    parent_surface_id.ref_mut(state).remove_popup_child(popup);
                 }
             }
             if let Some(parent_layer_surface) = parent_layer_surface {
                 if Some(parent_layer_surface.wayland_id()) != detached_parent_layer_surface_id
                     && parent_layer_surface.exists(state)
                 {
-                    let mut parent_surface = parent_layer_surface.grab(state);
-                    parent_surface.remove_popup_child(popup);
+                    parent_layer_surface
+                        .ref_mut(state)
+                        .remove_popup_child(popup);
                 }
             }
 
@@ -1668,10 +1668,7 @@ impl Client {
                 }
             }
 
-            {
-                let mut popup = popup.grab(state);
-                popup.dismiss(dispatcher);
-            }
+            popup.ref_mut(state).dismiss(dispatcher);
         }
     }
 
@@ -2626,7 +2623,7 @@ impl Client {
                 continue;
             }
             let callbacks = {
-                let Some(mut surface) = surface.try_grab(state) else {
+                let Some(surface) = surface.try_ref_mut(state) else {
                     continue;
                 };
                 surface.take_frame_callbacks()
@@ -3416,7 +3413,7 @@ impl Client {
             .iter_resolved_of::<crate::protocol_generated::ExtBackgroundEffectManagerV1Id>(state)
             .collect::<Vec<_>>();
         for manager in managers {
-            let Some(manager) = manager.try_grab(state) else {
+            let Some(manager) = manager.try_ref(state) else {
                 continue;
             };
             manager.send_event(
@@ -3597,8 +3594,13 @@ impl Client {
             if !self.contains_object(ctm_manager_id, state) {
                 continue;
             }
-            let mut ctm_manager = self.grab_object(ctm_manager_id, state);
-            ctm_manager.forget_output(output_id);
+            let ctm_manager_object_id = self.object_id(ctm_manager_id);
+            if let Some(ctm_manager) = state
+                .objects
+                .try_ref_object_mut::<HyprlandCtmControlManagerV1>(ctm_manager_object_id)
+            {
+                ctm_manager.forget_output(output_id);
+            }
         }
     }
 }
@@ -3628,7 +3630,7 @@ fn refresh_surface_tree_outputs(
     base_y: i32,
 ) {
     let (stack, child_base, delta) = {
-        let Some(mut surface_obj) = surface.try_grab(state) else {
+        let Some(surface_obj) = surface.try_ref(state) else {
             return;
         };
         let render_state = surface_obj.render_state_at(base_x, base_y);
@@ -3653,6 +3655,9 @@ fn refresh_surface_tree_outputs(
             child_base,
             next_outputs
         );
+        let Some(surface_obj) = surface.try_ref_mut(state) else {
+            return;
+        };
         let delta = surface_obj.update_output_membership(next_outputs);
         log::debug!(
             "surface output delta surface={:?} entered={:?} left={:?} active_changed={}",
@@ -3728,7 +3733,7 @@ fn clear_surface_tree_outputs(
     surface: Resolved<WlSurfaceId>,
 ) {
     let (stack, delta) = {
-        let Some(mut surface_obj) = surface.try_grab(state) else {
+        let Some(surface_obj) = surface.try_ref_mut(state) else {
             return;
         };
         let delta = surface_obj.update_output_membership(Vec::new());
@@ -4271,7 +4276,7 @@ impl Model for Client {
                 }
             }
             AcquireWaitDone { surface, waiter_id, failed } => {
-                if let Some(mut surface) = surface.try_grab(state) {
+                if let Some(surface) = surface.try_ref_mut(state) {
                     surface.acquire_wait_done(waiter_id, failed);
                 }
                 crate::wayland_objects::wl_surface::flush_client(self, state, &mut dispatcher);

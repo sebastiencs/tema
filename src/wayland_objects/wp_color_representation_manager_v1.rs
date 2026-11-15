@@ -116,7 +116,7 @@ impl Object for WpColorRepresentationManagerV1 {
                 let (representation, _) =
                     client.insert_object(state, WpColorRepresentationSurfaceV1::new(id, surface));
                 surface
-                    .grab(state)
+                    .ref_mut(state)
                     .set_color_representation_object(representation)
                     .expect("color representation existence was checked before insertion");
             }

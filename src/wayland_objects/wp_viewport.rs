@@ -36,14 +36,14 @@ impl Object for WpViewport {
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
                 let this = client.resolve(self.id, state).unwrap();
-                if let Some(mut surface) = self.surface.try_grab(state) {
+                if let Some(surface) = self.surface.try_ref_mut(state) {
                     surface.clear_viewport_object(this);
                 }
                 use crate::wayland_objects::wl_display::WlDisplay;
                 client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
             }
             SetSource { x, y, width, height } => {
-                let Some(mut surface) = self.surface.try_grab(state) else {
+                let Some(surface) = self.surface.try_ref_mut(state) else {
                     client.send_protocol_error(
                         dispatcher,
                         self.id.into(),
@@ -68,7 +68,7 @@ impl Object for WpViewport {
                 surface.pending_viewport_mut().src = Some(RectF { x, y, width, height });
             }
             SetDestination { width, height } => {
-                let Some(mut surface) = self.surface.try_grab(state) else {
+                let Some(surface) = self.surface.try_ref_mut(state) else {
                     client.send_protocol_error(
                         dispatcher,
                         self.id.into(),

@@ -73,7 +73,7 @@ impl Object for WpContentTypeManagerV1 {
                 }
                 let (content_type, _) =
                     client.insert_object(state, WpContentTypeV1::new(id, surface));
-                surface.grab(state).set_content_type_object(content_type);
+                surface.ref_mut(state).set_content_type_object(content_type);
             }
         }
         Ok(())

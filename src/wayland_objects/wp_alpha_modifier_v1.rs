@@ -76,7 +76,7 @@ impl Object for WpAlphaModifierV1 {
                 let (modifier, _) =
                     client.insert_object(state, WpAlphaModifierSurfaceV1::new(id, surface));
                 surface
-                    .grab(state)
+                    .ref_mut(state)
                     .set_alpha_modifier_object(modifier)
                     .expect("alpha modifier existence was checked before insertion");
             }

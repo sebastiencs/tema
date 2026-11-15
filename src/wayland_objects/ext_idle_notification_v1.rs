@@ -212,9 +212,9 @@ pub(crate) fn on_activity(
         .map(|notification| notification.object_id())
         .collect();
     for object_id in object_ids {
-        let Some(mut notification) = state
+        let Some(notification) = state
             .objects
-            .try_grab_object::<ExtIdleNotificationV1>(object_id)
+            .try_ref_object_mut::<ExtIdleNotificationV1>(object_id)
         else {
             continue;
         };
@@ -234,9 +234,9 @@ pub(crate) fn retire_seat(state: &mut State, dispatcher: &mut Dispatcher, seat: 
         .collect();
     let mut retired = Vec::new();
     for object_id in object_ids {
-        let Some(mut notification) = state
+        let Some(notification) = state
             .objects
-            .try_grab_object::<ExtIdleNotificationV1>(object_id)
+            .try_ref_object_mut::<ExtIdleNotificationV1>(object_id)
         else {
             continue;
         };
@@ -259,9 +259,9 @@ pub(crate) fn evaluate(state: &mut State, dispatcher: &mut Dispatcher, now: Inst
         .map(|notification| notification.object_id())
         .collect();
     for object_id in object_ids {
-        let Some(mut notification) = state
+        let Some(notification) = state
             .objects
-            .try_grab_object::<ExtIdleNotificationV1>(object_id)
+            .try_ref_object_mut::<ExtIdleNotificationV1>(object_id)
         else {
             continue;
         };

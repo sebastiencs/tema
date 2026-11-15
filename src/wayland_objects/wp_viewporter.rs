@@ -73,7 +73,7 @@ impl Object for WpViewporter {
                 }
                 let (viewport, _) = client.insert_object(state, WpViewport::new(id, surface));
                 surface
-                    .grab(state)
+                    .ref_mut(state)
                     .set_viewport_object(viewport)
                     .expect("viewport existence was checked before insertion");
             }

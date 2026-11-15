@@ -810,7 +810,7 @@ impl Wm {
             bounds.y,
             bounds.height,
         );
-        if let Some(mut wl_surface) = surface.try_grab(ctx.state) {
+        if let Some(wl_surface) = surface.try_ref_mut(ctx.state) {
             wl_surface.set_root_position(
                 frame_x.saturating_add(insets.left),
                 frame_y.saturating_add(insets.top),
@@ -888,7 +888,7 @@ impl Wm {
         self.shown_order = self.shown_order.saturating_add(1);
         let order = self.shown_order;
         if let Some(surface) = surface {
-            if let Some(mut wl_surface) = surface.try_grab(ctx.state) {
+            if let Some(wl_surface) = surface.try_ref_mut(ctx.state) {
                 wl_surface.set_xwayland_shown_order(order);
             }
         }
@@ -1352,7 +1352,7 @@ fn wanted(window: &XWindow) -> Presence {
 
 fn reveal(surface: Option<Resolved<WlSurfaceId>>, ctx: &mut WmCtx<'_>) {
     let Some(surface) = surface else { return };
-    if let Some(mut wl_surface) = surface.try_grab(ctx.state) {
+    if let Some(wl_surface) = surface.try_ref_mut(ctx.state) {
         wl_surface.set_xwayland_shown(true);
     }
     ctx.state.mark_root_geometry_dirty(surface);
@@ -1362,7 +1362,7 @@ fn place(surface: Option<Resolved<WlSurfaceId>>, geometry: Rect, ctx: &mut WmCtx
     reveal(surface, ctx);
     let Some(surface) = surface else { return };
     let scale = ctx.wire_scale();
-    if let Some(mut wl_surface) = surface.try_grab(ctx.state) {
+    if let Some(wl_surface) = surface.try_ref_mut(ctx.state) {
         wl_surface
             .set_root_position(scale.pos_to_logical(geometry.x), scale.pos_to_logical(geometry.y));
     }
@@ -1402,7 +1402,7 @@ fn release_unmanaged_keyboard_focus(surface: Option<Resolved<WlSurfaceId>>, ctx:
 
 fn hide(surface: Option<Resolved<WlSurfaceId>>, geometry: Rect, ctx: &mut WmCtx<'_>) {
     if let Some(surface) = surface {
-        if let Some(mut wl_surface) = surface.try_grab(ctx.state) {
+        if let Some(wl_surface) = surface.try_ref_mut(ctx.state) {
             wl_surface.set_xwayland_shown(false);
         }
     }

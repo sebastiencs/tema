@@ -49,14 +49,14 @@ impl Object for WpTearingControlV1 {
                     return Ok(());
                 };
                 // The surface may already be gone. The protocol makes this object inert then.
-                let Some(mut surface) = self.surface.try_grab(state) else {
+                let Some(surface) = self.surface.try_ref_mut(state) else {
                     return Ok(());
                 };
                 surface.set_pending_presentation_hint(hint);
             }
             Destroy => {
                 let this = client.resolve(self.id, state).unwrap();
-                if let Some(mut surface) = self.surface.try_grab(state) {
+                if let Some(surface) = self.surface.try_ref_mut(state) {
                     surface.clear_tearing_control_object(this);
                 }
                 client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
@@ -74,7 +74,7 @@ impl Object for WpTearingControlV1 {
         let Some(object) = client.resolve(self.id, state) else {
             return;
         };
-        if let Some(mut surface) = self.surface.try_grab(state) {
+        if let Some(surface) = self.surface.try_ref_mut(state) {
             surface.clear_tearing_control_object(object);
         }
     }

@@ -108,10 +108,9 @@ impl Object for ZxdgDecorationManagerV1 {
 
                 let decoration = ZxdgToplevelDecorationV1::new(id, toplevel, self.version);
                 let (decoration_resolved, _) = client.insert_object(state, decoration);
-                {
-                    let mut toplevel = toplevel.grab(state);
-                    assert!(toplevel.set_decoration_object(decoration_resolved));
-                }
+                assert!(toplevel
+                    .ref_mut(state)
+                    .set_decoration_object(decoration_resolved));
                 let mut decoration = client.grab_object(id, state);
                 if retain_previous_mode {
                     let mode = toplevel.rref(state).decoration_mode();

@@ -604,13 +604,13 @@ impl XdgSurface {
                 self.current_window_geometry = Some(geometry);
             }
             if let RoleObject::Toplevel(id) = self.role_object {
-                if let Some(mut toplevel) = id.try_grab(state) {
+                if let Some(toplevel) = id.try_ref_mut(state) {
                     toplevel.set_window_geometry(self.current_window_geometry);
                 }
             }
         }
         if let (RoleObject::Toplevel(id), Some(icon)) = (self.role_object, capture.icon.clone()) {
-            let applied = id.try_grab(state).map(|mut toplevel| {
+            let applied = id.try_ref_mut(state).map(|toplevel| {
                 toplevel.set_icon(icon);
                 let window = toplevel.window();
                 let metadata = toplevel.metadata();
@@ -632,8 +632,7 @@ impl XdgSurface {
         }
         if role_changes.reset_on_unmap {
             if let RoleObject::Toplevel(id) = self.role_object {
-                let mut toplevel = id.grab(state);
-                toplevel.reset_on_unmap();
+                id.ref_mut(state).reset_on_unmap();
             }
             self.reset_configure_state();
         }
@@ -743,8 +742,8 @@ impl XdgSurface {
         }
         let icon = match self.role_object {
             RoleObject::Toplevel(id) => id
-                .try_grab(state)
-                .and_then(|mut toplevel| toplevel.take_pending_icon()),
+                .try_ref_mut(state)
+                .and_then(|toplevel| toplevel.take_pending_icon()),
             RoleObject::None | RoleObject::Popup(_) => None,
         };
         XdgCommitCapture {
@@ -860,7 +859,7 @@ impl XdgSurface {
                         None
                     };
                     if let Some(session) = restored {
-                        if let Some(mut session) = session.try_grab(state) {
+                        if let Some(session) = session.try_ref(state) {
                             session.send_event(
                                 crate::protocol_generated::xdg_toplevel_session_v1::Event::Restored,
                                 dispatcher,
@@ -2478,7 +2477,7 @@ pub mod xdg_toplevel {
                         if let Some(close) =
                             crate::input::focus::focused_window_close(state, surface_id)
                         {
-                            if let Some(mut surface) = surface_id.try_grab(state) {
+                            if let Some(surface) = surface_id.try_ref_mut(state) {
                                 surface.remember_closed_window_focus(close);
                             }
                         }

@@ -47,15 +47,15 @@ impl Object for WpColorRepresentationSurfaceV1 {
         use wp_color_representation_surface_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                if let Some(mut surface) = self.surface.try_grab(state) {
-                    let this = client.resolve(self.id, state).unwrap();
+                let this = client.resolve(self.id, state).unwrap();
+                if let Some(surface) = self.surface.try_ref_mut(state) {
                     surface.clear_color_representation_object(this);
                     surface.unset_pending_representation();
                 }
                 client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
             }
             SetAlphaMode { alpha_mode } => {
-                let Some(mut surface) = self.surface.try_grab(state) else {
+                let Some(surface) = self.surface.try_ref_mut(state) else {
                     return self.inert(client, dispatcher);
                 };
                 let Some(mode) = alpha_from_wire(alpha_mode) else {
@@ -70,7 +70,7 @@ impl Object for WpColorRepresentationSurfaceV1 {
                 surface.set_pending_alpha_mode(Some(mode));
             }
             SetCoefficientsAndRange { coefficients, range } => {
-                let Some(mut surface) = self.surface.try_grab(state) else {
+                let Some(surface) = self.surface.try_ref_mut(state) else {
                     return self.inert(client, dispatcher);
                 };
                 let Some(coefficients) = coefficients_from_wire(coefficients, range) else {
@@ -85,7 +85,7 @@ impl Object for WpColorRepresentationSurfaceV1 {
                 surface.set_pending_coefficients(Some(coefficients));
             }
             SetChromaLocation { chroma_location } => {
-                let Some(mut surface) = self.surface.try_grab(state) else {
+                let Some(surface) = self.surface.try_ref_mut(state) else {
                     return self.inert(client, dispatcher);
                 };
                 let Some(site) = chroma_from_wire(chroma_location) else {
@@ -112,7 +112,7 @@ impl Object for WpColorRepresentationSurfaceV1 {
         let Some(object) = client.resolve(self.id, state) else {
             return;
         };
-        if let Some(mut surface) = self.surface.try_grab(state) {
+        if let Some(surface) = self.surface.try_ref_mut(state) {
             surface.clear_color_representation_object(object);
         }
     }

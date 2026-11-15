@@ -2357,7 +2357,7 @@ impl WlSurface {
     /// wire scale, without a new commit. A commit made at scale 1 has no stored
     /// raw inputs: the on-screen values are those inputs. Returns whether the
     /// on-screen state changed.
-    pub(crate) fn recompute_for_wire_scale(&mut self, _state: &State, scale: WireScale) -> bool {
+    pub(crate) fn recompute_for_wire_scale(&mut self, scale: WireScale) -> bool {
         if self
             .on_screen
             .wire_inputs
@@ -2887,7 +2887,7 @@ impl WlSurface {
             {
                 continue;
             }
-            let Some(mut child) = child_id.try_grab(state) else {
+            let Some(child) = child_id.try_ref_mut(state) else {
                 continue;
             };
             if child.subsurface_object() != Some(*subsurface) {
@@ -3282,10 +3282,7 @@ impl WlSurface {
                 RoleUpdate::Xdg { xdg_surface: xdg_surface_id, capture }
             }
             (None, Some((layer_surface_id, kind))) => {
-                let capture = {
-                    let mut layer_surface = layer_surface_id.grab(state);
-                    layer_surface.take_commit_capture(kind)
-                };
+                let capture = layer_surface_id.ref_mut(state).take_commit_capture(kind);
                 RoleUpdate::Layer { layer_surface: layer_surface_id, capture }
             }
             (None, None) => RoleUpdate::None,
@@ -3470,7 +3467,9 @@ impl WlSurface {
                 .chain(new_blur_bounds)
                 .collect::<Vec<_>>();
             crate::drm::queue_global_damage(state, &rects);
-            request_outputs_for_rects(state, rects.iter().copied(), dispatcher);
+            (this, _) = client.with_ungrabbed(this, state, |state| {
+                request_outputs_for_rects(state, rects.iter().copied(), dispatcher);
+            });
         }
         if mapped {
             dispatcher.dispatch_post_action(crate::input::focus::RefreshLockFocus);
@@ -3600,11 +3599,13 @@ impl WlSurface {
                     );
                     let blur_rects = old_blur.into_iter().chain(new_blur).collect::<Vec<_>>();
                     crate::drm::queue_global_damage(state, &blur_rects);
-                    request_outputs_for_rects(
-                        state,
-                        old_bounds.into_iter().chain(new_bounds).chain(blur_rects),
-                        dispatcher,
-                    );
+                    (this, _) = client.with_ungrabbed(this, state, |state| {
+                        request_outputs_for_rects(
+                            state,
+                            old_bounds.into_iter().chain(new_bounds).chain(blur_rects),
+                            dispatcher,
+                        );
+                    });
                 }
                 if snapped {
                     kick_visual_animation_pump(dispatcher);
@@ -3734,10 +3735,14 @@ impl WlSurface {
                 }
             } {
                 request_outputs(state, this.output_membership_ids(), dispatcher);
-                request_outputs_for_rect(state, bounds, dispatcher);
+                (this, _) = client.with_ungrabbed(this, state, |state| {
+                    request_outputs_for_rect(state, bounds, dispatcher);
+                });
             } else {
                 request_outputs(state, this.output_membership_ids(), dispatcher);
-                request_active_output(state, dispatcher);
+                (this, _) = client.with_ungrabbed(this, state, |state| {
+                    request_active_output(state, dispatcher);
+                });
             }
         }
 

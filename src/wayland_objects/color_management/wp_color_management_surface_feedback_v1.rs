@@ -94,11 +94,11 @@ impl Object for WpColorManagementSurfaceFeedbackV1 {
         use wp_color_management_surface_feedback_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                let Some(mut surface) = self.surface.try_grab(state) else {
+                let this = client.resolve(self.id, state).unwrap();
+                let Some(surface) = self.surface.try_ref_mut(state) else {
                     self.inert(client, dispatcher);
                     return Ok(());
                 };
-                let this = client.resolve(self.id, state).unwrap();
                 surface.remove_color_feedback(this);
                 client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
             }
@@ -122,7 +122,7 @@ impl Object for WpColorManagementSurfaceFeedbackV1 {
         let Some(object) = client.resolve(self.id, state) else {
             return;
         };
-        if let Some(mut surface) = self.surface.try_grab(state) {
+        if let Some(surface) = self.surface.try_ref_mut(state) {
             surface.remove_color_feedback(object);
         }
     }

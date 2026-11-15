@@ -308,7 +308,7 @@ fn try_apply_head(
             false
         }
         Readiness::WaitAcquire { acquire } => {
-            let mut this = surface.grab(state);
+            let this = surface.ref_mut(state);
             if this.acquire_waiter.is_none() {
                 #[cfg(test)]
                 let forced_error = this.test_force_waiter_error;

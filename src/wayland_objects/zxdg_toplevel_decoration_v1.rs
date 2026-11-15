@@ -231,8 +231,8 @@ impl Object for ZxdgToplevelDecorationV1 {
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
                 let version = self.version;
-                if let Some(mut toplevel) = self.toplevel.try_grab(state) {
-                    let this = client.resolve(self.id, state).unwrap();
+                let this = client.resolve(self.id, state).unwrap();
+                if let Some(toplevel) = self.toplevel.try_ref_mut(state) {
                     toplevel.clear_decoration_object(this);
                     if version >= 2 {
                         toplevel.mark_decoration_revert_on_commit();
@@ -273,7 +273,7 @@ impl Object for ZxdgToplevelDecorationV1 {
         let Some(decoration) = client.resolve(self.id, state) else {
             return;
         };
-        if let Some(mut toplevel) = self.toplevel.try_grab(state) {
+        if let Some(toplevel) = self.toplevel.try_ref_mut(state) {
             toplevel.clear_decoration_object(decoration);
         }
     }

@@ -258,17 +258,16 @@ impl Object for XdgPopup {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                let mut xdg_surface = self.xdg_surface.grab(state);
                 let mut fallback_focus = None;
                 let popup = client.resolve(self.id, state).unwrap();
                 match self.parent {
                     PopupParent::XdgSurface(parent_surface_id) => {
-                        let mut parent_surface = parent_surface_id.grab(state);
-                        if parent_surface.has_popup_child(popup)
-                            && !parent_surface.is_topmost_popup(popup)
-                        {
+                        let parent_surface = parent_surface_id.rref(state);
+                        let not_topmost = parent_surface.has_popup_child(popup)
+                            && !parent_surface.is_topmost_popup(popup);
+                        if not_topmost {
                             self.send_wm_base_error(
-                                &xdg_surface,
+                                self.xdg_surface.rref(state),
                                 client,
                                 dispatcher,
                                 xdg_wm_base::Error::NotTheTopmostPopup,
@@ -276,14 +275,15 @@ impl Object for XdgPopup {
                             );
                             return Ok(());
                         }
+                        let parent_surface = parent_surface_id.ref_mut(state);
                         fallback_focus = Some(SurfaceFocus::new(parent_surface.wl_surface()));
                         parent_surface.remove_popup_child(popup);
                     }
                     PopupParent::LayerSurface(parent_surface_id) => {
-                        let mut parent_surface = parent_surface_id.grab(state);
-                        if parent_surface.has_popup_child(popup)
-                            && !parent_surface.is_topmost_popup(popup)
-                        {
+                        let parent_surface = parent_surface_id.rref(state);
+                        let not_topmost = parent_surface.has_popup_child(popup)
+                            && !parent_surface.is_topmost_popup(popup);
+                        if not_topmost {
                             self.send_error(
                                 client,
                                 dispatcher,
@@ -292,12 +292,12 @@ impl Object for XdgPopup {
                             );
                             return Ok(());
                         }
+                        let parent_surface = parent_surface_id.ref_mut(state);
                         fallback_focus = Some(SurfaceFocus::new(parent_surface.surface()));
                         parent_surface.remove_popup_child(popup);
                     }
                     PopupParent::None => {}
                 }
-                drop(xdg_surface);
                 dispatcher.dispatch_post_action(PostXdgPopup::DestroyPopup {
                     popup,
                     xdg_surface: self.xdg_surface,

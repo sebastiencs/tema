@@ -161,7 +161,7 @@ impl ZwlrOutputHeadV1 {
                 kept.push(slot);
                 continue;
             }
-            if let Some(mut mode) = slot.object.and_then(|object| object.try_grab(state)) {
+            if let Some(mode) = slot.object.and_then(|object| object.try_ref_mut(state)) {
                 mode.finish(dispatcher);
             }
             changed = true;
@@ -270,7 +270,7 @@ impl ZwlrOutputHeadV1 {
     /// The output is gone: finish every live mode, then the head. The head becomes inert.
     pub(crate) fn finish(&mut self, state: &mut State, dispatcher: &mut ClientDispatcher) {
         for slot in std::mem::take(&mut self.modes) {
-            if let Some(mut mode) = slot.object.and_then(|object| object.try_grab(state)) {
+            if let Some(mode) = slot.object.and_then(|object| object.try_ref_mut(state)) {
                 mode.finish(dispatcher);
             }
         }
@@ -295,8 +295,8 @@ impl Object for ZwlrOutputHeadV1 {
         use zwlr_output_head_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
             Release => {
-                if let (Some(output_id), Some(mut manager)) =
-                    (self.output_id, self.manager.try_grab(state))
+                if let (Some(output_id), Some(manager)) =
+                    (self.output_id, self.manager.try_ref_mut(state))
                 {
                     manager.forget_head(output_id);
                 }

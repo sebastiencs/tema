@@ -77,7 +77,7 @@ impl Object for WpTearingControlManagerV1 {
                 let (control, _) =
                     client.insert_object(state, WpTearingControlV1::new(id, surface));
                 surface
-                    .grab(state)
+                    .ref_mut(state)
                     .set_tearing_control_object(control)
                     .expect("tearing control existence was checked before insertion");
             }

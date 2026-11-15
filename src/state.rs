@@ -2699,11 +2699,10 @@ impl State {
         let Some(geometry) = self.ensure_root_geometry_fresh(root) else {
             return false;
         };
-        let Some(mut surface) = root.try_grab(self) else {
+        let Some(surface) = root.try_ref_mut(self) else {
             return false;
         };
         surface.set_root_position(geometry.root_pos.0, geometry.root_pos.1);
-        drop(surface);
         self.mark_root_geometry_dirty(root);
         true
     }
@@ -2729,11 +2728,10 @@ impl State {
                 return self.apply_floating_frame_origin(root, new_origin);
             }
         }
-        let Some(mut surface) = root.try_grab(self) else {
+        let Some(surface) = root.try_ref_mut(self) else {
             return false;
         };
         surface.set_root_position(root_pos.0, root_pos.1);
-        drop(surface);
         self.mark_root_geometry_dirty(root);
         true
     }
@@ -2754,12 +2752,11 @@ impl State {
                 return self.apply_floating_frame_origin(root, (origin.0 + dx, origin.1 + dy));
             }
         }
-        let Some(mut surface) = root.try_grab(self) else {
+        let Some(surface) = root.try_ref_mut(self) else {
             return false;
         };
         let (x, y) = surface.root_position();
         surface.set_root_position(x + dx, y + dy);
-        drop(surface);
         self.mark_root_geometry_dirty(root);
         true
     }
@@ -2838,14 +2835,13 @@ impl State {
         let Some(geometry) = self.ensure_root_geometry_fresh(root) else {
             return false;
         };
-        let Some(mut surface) = root.try_grab(self) else {
+        let Some(surface) = root.try_ref_mut(self) else {
             return false;
         };
         if surface.root_position() == geometry.root_pos {
             return false;
         }
         surface.set_root_position(geometry.root_pos.0, geometry.root_pos.1);
-        drop(surface);
         self.mark_root_geometry_dirty(root);
         true
     }
@@ -2880,14 +2876,13 @@ impl State {
             self.mark_root_geometry_dirty(root);
             return false;
         }
-        let Some(mut surface) = root.try_grab(self) else {
+        let Some(surface) = root.try_ref_mut(self) else {
             return false;
         };
         if surface.root_position() == geometry.root_pos {
             return false;
         }
         surface.set_root_position(geometry.root_pos.0, geometry.root_pos.1);
-        drop(surface);
         self.mark_root_geometry_dirty(root);
         true
     }

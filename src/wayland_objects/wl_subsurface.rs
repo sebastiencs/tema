@@ -92,7 +92,7 @@ impl Object for WlSubsurface {
                     surface.unmap_due_to_parent_loss(client, state, dispatcher);
                     surface.destroy_subsurface_role(client, state, dispatcher);
                 }
-                if let Some(mut parent_surface) = self.parent.try_grab(state) {
+                if let Some(parent_surface) = self.parent.try_ref_mut(state) {
                     parent_surface.remove_child_from_tree(self.surface);
                 }
                 state.register_root_surface(self.surface);
@@ -113,7 +113,7 @@ impl Object for WlSubsurface {
                 }
             }
             SetPosition { x, y } => {
-                let Some(mut surface) = self.surface.try_grab(state) else {
+                let Some(surface) = self.surface.try_ref_mut(state) else {
                     return Ok(());
                 };
                 // A wire-scaled client sends X pixels. Converted once here and
@@ -121,7 +121,6 @@ impl Object for WlSubsurface {
                 // subsurfaces).
                 let scale = dispatcher.wire_scale();
                 surface.set_subsurface_position(scale.pos_to_logical(x), scale.pos_to_logical(y));
-                drop(surface);
                 state.mark_root_geometry_dirty_for_surface(self.parent);
             }
             PlaceAbove { sibling } => {
@@ -134,10 +133,12 @@ impl Object for WlSubsurface {
                     );
                     return Ok(());
                 };
-                let Some(mut parent_surface) = self.parent.try_grab(state) else {
+                let Some(parent_surface) = self.parent.try_ref_mut(state) else {
                     return Ok(());
                 };
-                if !parent_surface.restack_child_relative(self.surface, sibling_surface, true) {
+                let restacked =
+                    parent_surface.restack_child_relative(self.surface, sibling_surface, true);
+                if !restacked {
                     self.bad_surface(
                         client,
                         dispatcher,
@@ -155,10 +156,12 @@ impl Object for WlSubsurface {
                     );
                     return Ok(());
                 };
-                let Some(mut parent_surface) = self.parent.try_grab(state) else {
+                let Some(parent_surface) = self.parent.try_ref_mut(state) else {
                     return Ok(());
                 };
-                if !parent_surface.restack_child_relative(self.surface, sibling_surface, false) {
+                let restacked =
+                    parent_surface.restack_child_relative(self.surface, sibling_surface, false);
+                if !restacked {
                     self.bad_surface(
                         client,
                         dispatcher,
@@ -167,7 +170,7 @@ impl Object for WlSubsurface {
                 }
             }
             SetSync => {
-                let Some(mut surface) = self.surface.try_grab(state) else {
+                let Some(surface) = self.surface.try_ref_mut(state) else {
                     return Ok(());
                 };
                 surface.set_subsurface_sync_mode(true);

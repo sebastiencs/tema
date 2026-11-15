@@ -79,7 +79,7 @@ impl Object for ZwlrOutputModeV1 {
         use zwlr_output_mode_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
             Release => {
-                if let Some(mut head) = self.head.try_grab(state) {
+                if let Some(head) = self.head.try_ref_mut(state) {
                     head.forget_mode(self.id);
                 }
                 client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());

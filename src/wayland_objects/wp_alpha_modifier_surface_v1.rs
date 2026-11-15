@@ -36,7 +36,7 @@ impl Object for WpAlphaModifierSurfaceV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             SetMultiplier { factor } => {
-                let Some(mut surface) = self.surface.try_grab(state) else {
+                let Some(surface) = self.surface.try_ref_mut(state) else {
                     client.send_protocol_error(
                         dispatcher,
                         self.id.into(),
@@ -51,7 +51,8 @@ impl Object for WpAlphaModifierSurfaceV1 {
                 // The XML raises `no_surface` for every request once `wl_surface` is gone,
                 // including this destructor. The object stays so a later request still
                 // reports `no_surface` rather than an unknown object.
-                let Some(mut surface) = self.surface.try_grab(state) else {
+                let this = client.resolve(self.id, state).unwrap();
+                let Some(surface) = self.surface.try_ref_mut(state) else {
                     client.send_protocol_error(
                         dispatcher,
                         self.id.into(),
@@ -60,7 +61,6 @@ impl Object for WpAlphaModifierSurfaceV1 {
                     );
                     return Ok(());
                 };
-                let this = client.resolve(self.id, state).unwrap();
                 surface.clear_alpha_modifier_object(this);
                 client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
             }
@@ -77,7 +77,7 @@ impl Object for WpAlphaModifierSurfaceV1 {
         let Some(object) = client.resolve(self.id, state) else {
             return;
         };
-        if let Some(mut surface) = self.surface.try_grab(state) {
+        if let Some(surface) = self.surface.try_ref_mut(state) {
             surface.clear_alpha_modifier_object(object);
         }
     }

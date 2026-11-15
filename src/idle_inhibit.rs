@@ -87,9 +87,9 @@ pub(crate) fn refresh(state: &mut State, dispatcher: &mut Dispatcher, now: Insta
         .map(|notification| notification.object_id())
         .collect::<Vec<_>>();
     for object_id in object_ids {
-        let Some(mut notification) = state
+        let Some(notification) = state
             .objects
-            .try_grab_object::<ExtIdleNotificationV1>(object_id)
+            .try_ref_object_mut::<ExtIdleNotificationV1>(object_id)
         else {
             continue;
         };

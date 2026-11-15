@@ -39,7 +39,7 @@ impl Object for WpFractionalScaleV1 {
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
                 let object = client.resolve(self.id, state).unwrap();
-                if let Some(mut surface) = self.surface.try_grab(state) {
+                if let Some(surface) = self.surface.try_ref_mut(state) {
                     surface.clear_fractional_scale_object(object);
                 }
                 client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
@@ -57,7 +57,7 @@ impl Object for WpFractionalScaleV1 {
         let Some(object_id) = client.resolve(self.id, state) else {
             return;
         };
-        if let Some(mut surface) = self.surface.try_grab(state) {
+        if let Some(surface) = self.surface.try_ref_mut(state) {
             surface.clear_fractional_scale_object(object_id);
         }
     }

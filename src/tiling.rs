@@ -1507,14 +1507,14 @@ pub fn relayout_dirty_workspaces_with_motion(
             {
                 basis_roots.push(root);
             }
-            let Some(mut surface) = root.try_grab(state) else {
+            let Some(surface) = root.try_ref(state) else {
                 continue;
             };
             let previous_root_pos = surface.root_position();
             let Some(geometry) = root_geometry::build_committed_root_geometry(
                 state,
                 root,
-                &surface,
+                surface,
                 Some(operation.allocation),
                 root_geometry::GeometryBuildOverrides {
                     decoration_mode: None,
@@ -1525,8 +1525,9 @@ pub fn relayout_dirty_workspaces_with_motion(
             ) else {
                 continue;
             };
-            surface.set_root_position(geometry.root_pos.0, geometry.root_pos.1);
-            drop(surface);
+            if let Some(surface) = root.try_ref_mut(state) {
+                surface.set_root_position(geometry.root_pos.0, geometry.root_pos.1);
+            }
             state.mark_root_geometry_dirty(root);
         }
         for root in basis_roots {

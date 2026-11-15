@@ -37,7 +37,7 @@ impl Object for ExtBackgroundEffectSurfaceV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             SetBlurRegion { region } => {
-                if self.surface.try_grab(state).is_none() {
+                if !self.surface.exists(state) {
                     client.send_protocol_error(
                         dispatcher,
                         self.id.into(),
@@ -63,7 +63,7 @@ impl Object for ExtBackgroundEffectSurfaceV1 {
                         Some(region)
                     }
                 };
-                let Some(mut surface) = self.surface.try_grab(state) else {
+                let Some(surface) = self.surface.try_ref_mut(state) else {
                     client.send_protocol_error(
                         dispatcher,
                         self.id.into(),
@@ -78,8 +78,8 @@ impl Object for ExtBackgroundEffectSurfaceV1 {
                 // The spec makes this object inert once the surface is gone, and
                 // still removes the region on the next commit when the surface
                 // remains. Destroy itself is not a protocol error.
-                if let Some(mut surface) = self.surface.try_grab(state) {
-                    let this = client.resolve(self.id, state).unwrap();
+                let this = client.resolve(self.id, state).unwrap();
+                if let Some(surface) = self.surface.try_ref_mut(state) {
                     surface.clear_background_effect_object(this);
                 }
                 client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
@@ -97,7 +97,7 @@ impl Object for ExtBackgroundEffectSurfaceV1 {
         let Some(object) = client.resolve(self.id, state) else {
             return;
         };
-        if let Some(mut surface) = self.surface.try_grab(state) {
+        if let Some(surface) = self.surface.try_ref_mut(state) {
             surface.clear_background_effect_object(object);
         }
     }

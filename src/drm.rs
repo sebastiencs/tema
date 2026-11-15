@@ -8655,7 +8655,7 @@ fn collect_lock_surface_snapshots(
     snapshots: &mut Vec<crate::wayland_objects::wl_surface::SurfaceRenderState>,
 ) {
     let (stack, mut surface_state) = {
-        let mut surface_obj = state.objects.grab_object::<WlSurface>(surface.object_id());
+        let surface_obj = surface.ref_mut(state);
         retired_candidates.extend(surface_obj.take_retired_buffers());
         let Some(surface_state) = surface_obj.take_render_state_at(surface, base_x, base_y) else {
             return;
@@ -8696,7 +8696,7 @@ fn collect_surface_snapshots(
     snapshots: &mut Vec<crate::wayland_objects::wl_surface::SurfaceRenderState>,
 ) {
     let (stack, mut surface_state) = {
-        let mut surface_obj = state.objects.grab_object::<WlSurface>(surface.object_id());
+        let surface_obj = surface.ref_mut(state);
         retired_candidates.extend(surface_obj.take_retired_buffers());
         let Some(surface_state) = surface_obj.take_render_state_at(surface, base_x, base_y) else {
             return;

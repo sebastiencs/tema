@@ -126,7 +126,7 @@ pub(crate) fn destroy_primary_selection_offer(
     if offer.client_id() != client.client_id() || !offer.exists(state) {
         return;
     }
-    if let Some(mut offer_obj) = offer.try_grab(state) {
+    if let Some(offer_obj) = offer.try_ref_mut(state) {
         offer_obj.clear_source();
     }
     client.delete_id(&WlDisplay::default(), state, dispatcher, offer.wayland_id().into());

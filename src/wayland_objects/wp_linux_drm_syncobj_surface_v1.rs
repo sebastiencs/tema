@@ -39,7 +39,7 @@ impl Object for WpLinuxDrmSyncobjSurfaceV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                if let Some(mut surface) = self.surface.try_grab(state) {
+                if let Some(surface) = self.surface.try_ref_mut(state) {
                     surface.clear_syncobj_surface_object(Resolved::new(
                         self.surface.client_id(),
                         self.id,
@@ -50,7 +50,7 @@ impl Object for WpLinuxDrmSyncobjSurfaceV1 {
                 client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
             }
             SetAcquirePoint { timeline, point_hi, point_lo } => {
-                let Some(mut surface) = self.surface.try_grab(state) else {
+                if !self.surface.exists(state) {
                     client.send_protocol_error(
                         dispatcher,
                         self.id.into(),
@@ -58,7 +58,7 @@ impl Object for WpLinuxDrmSyncobjSurfaceV1 {
                         "associated wl_surface no longer exists",
                     );
                     return Ok(());
-                };
+                }
                 let Some(timeline) = client.resolve(timeline, state) else {
                     client.send_protocol_error(
                         dispatcher,
@@ -70,11 +70,14 @@ impl Object for WpLinuxDrmSyncobjSurfaceV1 {
                 };
                 let timeline: &mut WpLinuxDrmSyncobjTimelineV1 = timeline.ref_mut(state);
                 let point = ((point_hi as u64) << 32) | point_lo as u64;
-                surface.pending_sync_mut().acquire =
+                let value =
                     AcquireSync::TimelinePoint { timeline: timeline.timeline().clone(), point };
+                if let Some(surface) = self.surface.try_ref_mut(state) {
+                    surface.pending_sync_mut().acquire = value;
+                }
             }
             SetReleasePoint { timeline, point_hi, point_lo } => {
-                let Some(mut surface) = self.surface.try_grab(state) else {
+                if !self.surface.exists(state) {
                     client.send_protocol_error(
                         dispatcher,
                         self.id.into(),
@@ -82,7 +85,7 @@ impl Object for WpLinuxDrmSyncobjSurfaceV1 {
                         "associated wl_surface no longer exists",
                     );
                     return Ok(());
-                };
+                }
                 let Some(timeline) = client.resolve(timeline, state) else {
                     client.send_protocol_error(
                         dispatcher,
@@ -94,8 +97,11 @@ impl Object for WpLinuxDrmSyncobjSurfaceV1 {
                 };
                 let timeline: &mut WpLinuxDrmSyncobjTimelineV1 = timeline.ref_mut(state);
                 let point = ((point_hi as u64) << 32) | point_lo as u64;
-                surface.pending_sync_mut().release =
+                let value =
                     ReleasePoint::TimelinePoint { timeline: timeline.timeline().clone(), point };
+                if let Some(surface) = self.surface.try_ref_mut(state) {
+                    surface.pending_sync_mut().release = value;
+                }
             }
         }
         Ok(())

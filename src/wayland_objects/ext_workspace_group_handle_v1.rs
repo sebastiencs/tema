@@ -166,7 +166,7 @@ impl Object for ExtWorkspaceGroupHandleV1 {
                 if self.removed {
                     return Ok(());
                 }
-                let Some(mut manager) = self.manager.try_grab(state) else {
+                let Some(manager) = self.manager.try_ref_mut(state) else {
                     return Ok(());
                 };
                 manager.queue_request(PendingWorkspaceRequest::CreateWorkspace {
@@ -175,7 +175,7 @@ impl Object for ExtWorkspaceGroupHandleV1 {
                 });
             }
             Destroy => {
-                if let Some(mut manager) = self.manager.try_grab(state) {
+                if let Some(manager) = self.manager.try_ref_mut(state) {
                     manager.release_group_handle(self.group_id);
                 }
                 client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());

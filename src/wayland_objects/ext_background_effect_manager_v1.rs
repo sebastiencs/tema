@@ -53,11 +53,10 @@ impl Global for ExtBackgroundEffectManagerV1Global {
     ) {
         let id = ExtBackgroundEffectManagerV1Id::from(id);
         let (manager, _) = client.insert_object(state, ExtBackgroundEffectManagerV1 { id });
-        let manager = manager.grab(state);
+        let flags = background_effect_capabilities(state);
+        let manager = manager.rref(state);
         manager.send_event(
-            ext_background_effect_manager_v1::Event::Capabilities {
-                flags: background_effect_capabilities(state),
-            },
+            ext_background_effect_manager_v1::Event::Capabilities { flags },
             dispatcher,
         );
     }
@@ -103,7 +102,7 @@ impl Object for ExtBackgroundEffectManagerV1 {
                 let (effect, _) =
                     client.insert_object(state, ExtBackgroundEffectSurfaceV1::new(id, surface));
                 surface
-                    .grab(state)
+                    .ref_mut(state)
                     .set_background_effect_object(effect)
                     .expect("background effect existence was checked before insertion");
             }
