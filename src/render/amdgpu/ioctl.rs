@@ -975,6 +975,117 @@ pub(crate) fn syncobj_signal(fd: RawFd, handles: &[u32]) -> Result<(), String> {
     syncobj_array_ioctl(fd, DRM_IOCTL_SYNCOBJ_SIGNAL, "DRM_IOCTL_SYNCOBJ_SIGNAL", handles)
 }
 
+pub(crate) fn amdgpu_ctx_alloc(fd: RawFd) -> Result<u32, String> {
+    let mut arg = AmdGpuCtx {
+        in_: AmdGpuCtxIn {
+            op: AMDGPU_CTX_OP_ALLOC_CTX,
+            flags: 0,
+            ctx_id: 0,
+            priority: 0,
+        },
+    };
+    unsafe { ioctl_raw(fd, DRM_IOCTL_AMDGPU_CTX, &mut arg) }
+        .map_err(|e| format!("DRM_IOCTL_AMDGPU_CTX(ALLOC) failed: {e}"))?;
+    Ok(unsafe { arg.out.alloc.ctx_id })
+}
+
+pub(crate) fn amdgpu_ctx_free(fd: RawFd, ctx_id: u32) -> Result<(), String> {
+    let mut arg = AmdGpuCtx {
+        in_: AmdGpuCtxIn { op: AMDGPU_CTX_OP_FREE_CTX, flags: 0, ctx_id, priority: 0 },
+    };
+    unsafe { ioctl_raw(fd, DRM_IOCTL_AMDGPU_CTX, &mut arg) }
+        .map_err(|e| format!("DRM_IOCTL_AMDGPU_CTX(FREE, ctx_id={ctx_id}) failed: {e}"))
+}
+
+pub(crate) fn amdgpu_cs(
+    fd: RawFd,
+    ctx_id: u32,
+    bo_list_handle: u32,
+    chunk_ptrs: &[u64],
+) -> Result<u64, String> {
+    let num_chunks =
+        u32::try_from(chunk_ptrs.len()).map_err(|_| "too many AMDGPU CS chunks".to_string())?;
+    let chunks = if chunk_ptrs.is_empty() { 0 } else { chunk_ptrs.as_ptr() as u64 };
+    let mut arg = AmdGpuCs {
+        in_: AmdGpuCsIn { ctx_id, bo_list_handle, num_chunks, flags: 0, chunks },
+    };
+    unsafe { ioctl_raw(fd, DRM_IOCTL_AMDGPU_CS, &mut arg) }
+        .map_err(|e| format!("DRM_IOCTL_AMDGPU_CS failed (ctx_id={ctx_id}): {e}"))?;
+    Ok(unsafe { arg.out.handle })
+}
+
+pub(crate) fn amdgpu_info_uq_fw_areas_gfx(fd: RawFd) -> Result<AmdGpuInfoUqMetadataGfx, String> {
+    let mut out = AmdGpuInfoUqMetadataGfx::default();
+    let mut info = AmdGpuInfo {
+        return_pointer: (&raw mut out) as u64,
+        return_size: core::mem::size_of::<AmdGpuInfoUqMetadataGfx>() as u32,
+        query: AMDGPU_INFO_UQ_FW_AREAS,
+        query_data: AmdGpuInfoQuery {
+            query_hw_ip: AmdGpuInfoQueryHwIp { type_: AMDGPU_HW_IP_GFX, ip_instance: 0 },
+        },
+    };
+    unsafe { ioctl_raw(fd, DRM_IOCTL_AMDGPU_INFO, &mut info) }
+        .map_err(|e| format!("DRM_IOCTL_AMDGPU_INFO(UQ_FW_AREAS) failed: {e}"))?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn amdgpu_userq_create(
+    fd: RawFd,
+    ip_type: u32,
+    doorbell_handle: u32,
+    doorbell_offset: u32,
+    flags: u32,
+    queue_va: u64,
+    queue_size: u64,
+    rptr_va: u64,
+    wptr_va: u64,
+    mqd: &AmdGpuUserqMqdGfx11,
+) -> Result<u32, String> {
+    let mut arg = AmdGpuUserq {
+        in_: AmdGpuUserqIn {
+            op: AMDGPU_USERQ_OP_CREATE,
+            queue_id: 0,
+            ip_type,
+            doorbell_handle,
+            doorbell_offset,
+            flags,
+            queue_va,
+            queue_size,
+            rptr_va,
+            wptr_va,
+            mqd: (mqd as *const AmdGpuUserqMqdGfx11) as u64,
+            mqd_size: core::mem::size_of::<AmdGpuUserqMqdGfx11>() as u64,
+        },
+    };
+    unsafe { ioctl_raw(fd, DRM_IOCTL_AMDGPU_USERQ, &mut arg) }
+        .map_err(|e| format!("DRM_IOCTL_AMDGPU_USERQ(CREATE) failed: {e}"))?;
+    Ok(unsafe { arg.out.queue_id })
+}
+
+pub(crate) fn amdgpu_userq_free(fd: RawFd, queue_id: u32) -> Result<(), String> {
+    let mut arg = AmdGpuUserq {
+        in_: AmdGpuUserqIn {
+            op: AMDGPU_USERQ_OP_FREE,
+            queue_id,
+            ..AmdGpuUserqIn::default()
+        },
+    };
+    unsafe { ioctl_raw(fd, DRM_IOCTL_AMDGPU_USERQ, &mut arg) }
+        .map_err(|e| format!("DRM_IOCTL_AMDGPU_USERQ(FREE, queue_id={queue_id}) failed: {e}"))
+}
+
+pub(crate) fn amdgpu_userq_wait(fd: RawFd, arg: &mut AmdGpuUserqWait) -> Result<(), String> {
+    unsafe { ioctl_raw(fd, DRM_IOCTL_AMDGPU_USERQ_WAIT, arg) }
+        .map_err(|e| format!("DRM_IOCTL_AMDGPU_USERQ_WAIT failed (waitq_id={}): {e}", arg.waitq_id))
+}
+
+pub(crate) fn amdgpu_userq_signal(fd: RawFd, arg: &mut AmdGpuUserqSignal) -> Result<(), String> {
+    unsafe { ioctl_raw(fd, DRM_IOCTL_AMDGPU_USERQ_SIGNAL, arg) }.map_err(|e| {
+        format!("DRM_IOCTL_AMDGPU_USERQ_SIGNAL failed (queue_id={}): {e}", arg.queue_id)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
