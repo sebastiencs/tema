@@ -1,4 +1,4 @@
-//! AMDGPU linear textures, render targets, buffer import/upload, and sync helpers.
+//! AMDGPU linear and GFX11 tiled/DCC textures, render targets, buffer import/upload, and sync helpers.
 
 #![allow(dead_code)]
 
@@ -681,14 +681,12 @@ fn import_tiled_color_dmabuf_texture(
                     true,
                     &RendererError::ImportFailed,
                 )?;
-                let end =
-                    unsafe { libc::lseek(source.planes[1].fd.as_raw_fd(), 0, libc::SEEK_END) };
-                if end < 0 || (end as u64) < plane1_min_size {
-                    log::warn!(
-                        "amdgpu DCC_RETILE plane 1 dma-buf size check failed (end={end}, required={plane1_min_size})"
-                    );
-                    return Err(RendererError::ImportFailed);
-                }
+                let _display_dcc_bo = device
+                    .import_dmabuf_bo(source.planes[1].fd.as_fd(), plane1_min_size)
+                    .map_err(|e| {
+                        log::warn!("amdgpu DCC_RETILE plane 1 dma-buf validation failed: {e}");
+                        RendererError::ImportFailed
+                    })?;
                 (&source.planes[2], plane2_min_size, plane2_block_bytes)
             } else {
                 let (plane1_min_size, plane1_block_bytes) = validate_dcc_plane_layout(
@@ -1545,6 +1543,111 @@ mod tests {
             Err(RendererError::UnsupportedFormat)
         );
 
+        // Pure tiled & DCC layout validation without needing live BO import:
+        let (tiled_bw, _, tiled_blk) =
+            tiled_block_dimensions(AmdGfx11TileMode::Sw256KbRX, 4).unwrap();
+        let expected_tiled_stride = 256u32.next_multiple_of(tiled_bw) * 4;
+        assert_eq!(
+            validate_tiled_plane_layout(
+                &DmaBufPlane {
+                    offset: 0,
+                    stride: expected_tiled_stride + 256,
+                    fd: OwnedFd::from(File::open("/dev/null").expect("open /dev/null")),
+                },
+                256,
+                256,
+                AmdGfx11TileMode::Sw256KbRX,
+                4,
+                &RendererError::ImportFailed,
+            ),
+            Err(RendererError::UnsupportedFormat)
+        );
+        assert_eq!(
+            validate_tiled_plane_layout(
+                &DmaBufPlane {
+                    offset: (tiled_blk as u32) / 2,
+                    stride: expected_tiled_stride,
+                    fd: OwnedFd::from(File::open("/dev/null").expect("open /dev/null")),
+                },
+                256,
+                256,
+                AmdGfx11TileMode::Sw256KbRX,
+                4,
+                &RendererError::ImportFailed,
+            ),
+            Err(RendererError::UnsupportedFormat)
+        );
+        for pipe_aligned in [false, true] {
+            let (dcc_bw, _, dcc_blk) = dcc_block_layout(5, 5, pipe_aligned);
+            let min_dcc_stride = (dcc_bw * 2).next_multiple_of(dcc_bw);
+            assert_eq!(
+                validate_dcc_plane_layout(
+                    &DmaBufPlane {
+                        offset: (dcc_blk as u32) / 2,
+                        stride: min_dcc_stride,
+                        fd: OwnedFd::from(File::open("/dev/null").expect("open /dev/null")),
+                    },
+                    dcc_bw * 2,
+                    256,
+                    5,
+                    5,
+                    pipe_aligned,
+                    &RendererError::ImportFailed,
+                ),
+                Err(RendererError::UnsupportedFormat)
+            );
+            assert_eq!(
+                validate_dcc_plane_layout(
+                    &DmaBufPlane {
+                        offset: 0,
+                        stride: dcc_bw,
+                        fd: OwnedFd::from(File::open("/dev/null").expect("open /dev/null")),
+                    },
+                    dcc_bw * 2,
+                    256,
+                    5,
+                    5,
+                    pipe_aligned,
+                    &RendererError::ImportFailed,
+                ),
+                Err(RendererError::UnsupportedFormat)
+            );
+            assert_eq!(
+                validate_dcc_plane_layout(
+                    &DmaBufPlane {
+                        offset: 0,
+                        stride: min_dcc_stride + 64,
+                        fd: OwnedFd::from(File::open("/dev/null").expect("open /dev/null")),
+                    },
+                    dcc_bw * 2,
+                    256,
+                    5,
+                    5,
+                    pipe_aligned,
+                    &RendererError::ImportFailed,
+                ),
+                Err(RendererError::UnsupportedFormat)
+            );
+        }
+        // Displayable non-pipe-aligned DCC uses 4096-byte block alignment.
+        assert_eq!(dcc_block_layout(5, 5, false).2, 4096);
+        assert_eq!(
+            validate_dcc_plane_layout(
+                &DmaBufPlane {
+                    offset: 4096,
+                    stride: 512,
+                    fd: OwnedFd::from(File::open("/dev/null").expect("open /dev/null")),
+                },
+                256,
+                256,
+                5,
+                5,
+                false,
+                &RendererError::ImportFailed,
+            ),
+            Ok((8192, 4096))
+        );
+
         let Some(dev1) = open_test_navi31() else {
             return;
         };
@@ -1730,11 +1833,9 @@ mod tests {
             RendererError::UnsupportedFormat
         );
 
-        let (dcc_bw_disp, _) = (
-            dcc_block_layout(info.pipe_xor_bits, info.packers, false).0,
-            dcc_block_layout(info.pipe_xor_bits, info.packers, false).1,
-        );
-        let dcc_bw_pipe = dcc_block_layout(info.pipe_xor_bits, info.packers, true).0;
+        let dcc_bw_disp = dcc_block_layout(info.pipe_xor_bits, info.packers, false).0;
+        let (dcc_bw_pipe, _, dcc_blk_pipe) =
+            dcc_block_layout(info.pipe_xor_bits, info.packers, true);
         let truncated_retile = make_dummy_dmabuf(
             256,
             256,
@@ -1745,6 +1846,68 @@ mod tests {
         assert_eq!(
             import_dmabuf_texture(&dev1, &truncated_retile).unwrap_err(),
             RendererError::ImportFailed
+        );
+
+        // Over-padded tiled stride and unaligned tiled offset rejected for both texture and output target.
+        let overpadded_tiled = make_dummy_dmabuf(256, 256, ARGB8888, mod_256k, vec![(0, 2048)]);
+        assert_eq!(
+            import_dmabuf_texture(&dev1, &overpadded_tiled).unwrap_err(),
+            RendererError::UnsupportedFormat
+        );
+        assert_eq!(
+            import_dmabuf_output_target(&dev1, &overpadded_tiled).unwrap_err(),
+            RendererError::UnsupportedFormat
+        );
+
+        let unaligned_tiled_offset =
+            make_dummy_dmabuf(256, 256, ARGB8888, mod_256k, vec![(4096, 1024)]);
+        assert_eq!(
+            import_dmabuf_texture(&dev1, &unaligned_tiled_offset).unwrap_err(),
+            RendererError::UnsupportedFormat
+        );
+        assert_eq!(
+            import_dmabuf_output_target(&dev1, &unaligned_tiled_offset).unwrap_err(),
+            RendererError::UnsupportedFormat
+        );
+
+        // Unaligned DCC offset, undersized DCC stride (< min_stride), and non-multiple DCC stride.
+        let dcc_min_stride_256 = 256u32.next_multiple_of(dcc_bw_pipe);
+        let unaligned_dcc_offset = make_dummy_dmabuf(
+            256,
+            256,
+            ARGB8888,
+            mod_256k_dcc_pipe_align,
+            vec![(0, 1024), ((dcc_blk_pipe as u32) / 2, dcc_min_stride_256)],
+        );
+        assert_eq!(
+            import_dmabuf_texture(&dev1, &unaligned_dcc_offset).unwrap_err(),
+            RendererError::UnsupportedFormat
+        );
+
+        let wide_w = dcc_bw_pipe * 2;
+        let wide_tiled_stride = wide_w.next_multiple_of(tiled_bw) * 4;
+        let undersized_dcc_stride = make_dummy_dmabuf(
+            wide_w as i32,
+            256,
+            ARGB8888,
+            mod_256k_dcc_pipe_align,
+            vec![(0, wide_tiled_stride), (0, dcc_bw_pipe)],
+        );
+        assert_eq!(
+            import_dmabuf_texture(&dev1, &undersized_dcc_stride).unwrap_err(),
+            RendererError::UnsupportedFormat
+        );
+
+        let non_multiple_dcc_stride = make_dummy_dmabuf(
+            256,
+            256,
+            ARGB8888,
+            mod_256k_dcc_pipe_align,
+            vec![(0, 1024), (0, dcc_min_stride_256 + 64)],
+        );
+        assert_eq!(
+            import_dmabuf_texture(&dev1, &non_multiple_dcc_stride).unwrap_err(),
+            RendererError::UnsupportedFormat
         );
 
         // Invalid SHM / RGBA uploads.
@@ -2335,5 +2498,163 @@ mod tests {
         let chroma_rsrc = nv12_tex.chroma_img_rsrc.expect("chroma_img_rsrc");
         assert_eq!((chroma_rsrc[3] >> 20) & 0x1F, u32::from(nv12_tile.sw_mode()));
         assert_eq!(chroma_rsrc[4], 0);
+    }
+
+    #[test]
+    fn dcc_retile_rejects_non_dmabuf_plane1() {
+        let Some(dev) = open_test_navi31() else {
+            return;
+        };
+        let info = dev.info();
+        let tile = AmdGfx11TileMode::Sw256KbRX;
+        let dcc_retile = DecodedDccModifier {
+            retile: true,
+            pipe_aligned: true,
+            independent_64b: false,
+            independent_128b: true,
+            max_compressed_block: AMD_FMT_MOD_DCC_BLOCK_128B,
+        };
+        let modifier = Modifier(encode_amd_gfx11_modifier(
+            tile,
+            Some(dcc_retile),
+            info.pipe_xor_bits,
+            info.packers,
+        ));
+
+        let w = 256u32;
+        let h = 256u32;
+        let (bw0, bh0, blk0) = tiled_block_dimensions(tile, 4).unwrap();
+        let stride0 = w.next_multiple_of(bw0) * 4;
+        let size0 = u64::from(stride0 / (bw0 * 4)) * u64::from(h.div_ceil(bh0)) * blk0;
+
+        let (bw1, bh1, blk1) = dcc_block_layout(info.pipe_xor_bits, info.packers, false);
+        let stride1 = w.next_multiple_of(bw1);
+        let size1 = u64::from(stride1 / bw1) * u64::from(h.div_ceil(bh1)) * blk1;
+
+        let (bw2, bh2, blk2) = dcc_block_layout(info.pipe_xor_bits, info.packers, true);
+        let stride2 = w.next_multiple_of(bw2);
+        let size2 = u64::from(stride2 / bw2) * u64::from(h.div_ceil(bh2)) * blk2;
+
+        let fd0 = alloc_exportable_gtt_bo(dev.raw_fd(), size0, |_| {}).expect("plane 0 bo");
+        let fd2 = alloc_exportable_gtt_bo(dev.raw_fd(), size2, |_| {}).expect("plane 2 bo");
+
+        let memfd_raw = unsafe {
+            libc::memfd_create(b"dcc-retile-plane1\0".as_ptr().cast(), libc::MFD_CLOEXEC)
+        };
+        assert!(memfd_raw >= 0, "memfd_create failed");
+        let memfd = unsafe { OwnedFd::from_raw_fd(memfd_raw) };
+        let memfd_size = size1.next_multiple_of(4096);
+        assert_eq!(unsafe { libc::ftruncate(memfd.as_raw_fd(), memfd_size as libc::off_t) }, 0);
+
+        let dmabuf = DmaBuf {
+            id: DmaBufId::next(),
+            width: w as i32,
+            height: h as i32,
+            format: XRGB8888,
+            modifier,
+            planes: vec![
+                DmaBufPlane { offset: 0, stride: stride0, fd: fd0 },
+                DmaBufPlane { offset: 0, stride: stride1, fd: memfd },
+                DmaBufPlane { offset: 0, stride: stride2, fd: fd2 },
+            ]
+            .into_boxed_slice(),
+            sampling_device: None,
+        };
+
+        assert_eq!(import_dmabuf_texture(&dev, &dmabuf).unwrap_err(), RendererError::ImportFailed);
+    }
+
+    #[test]
+    fn live_import_displayable_non_pipe_aligned_dcc_on_navi31() {
+        let Some(dev) = open_test_navi31() else {
+            return;
+        };
+        let info = dev.info();
+        let tile = AmdGfx11TileMode::Sw256KbRX;
+        let dcc_disp = DecodedDccModifier {
+            retile: false,
+            pipe_aligned: false,
+            independent_64b: false,
+            independent_128b: true,
+            max_compressed_block: AMD_FMT_MOD_DCC_BLOCK_128B,
+        };
+        let modifier = Modifier(encode_amd_gfx11_modifier(
+            tile,
+            Some(dcc_disp),
+            info.pipe_xor_bits,
+            info.packers,
+        ));
+
+        let w = 256u32;
+        let h = 256u32;
+        let (bw0, bh0, blk0) = tiled_block_dimensions(tile, 4).unwrap();
+        let stride0 = w.next_multiple_of(bw0) * 4;
+        let size0 = u64::from(stride0 / (bw0 * 4)) * u64::from(h.div_ceil(bh0)) * blk0;
+
+        let (dcc_bw, dcc_bh, dcc_blk) = dcc_block_layout(info.pipe_xor_bits, info.packers, false);
+        assert_eq!(dcc_blk, 4096);
+        let dcc_stride = w.next_multiple_of(dcc_bw);
+        let dcc_bytes = u64::from(dcc_stride / dcc_bw) * u64::from(h.div_ceil(dcc_bh)) * dcc_blk;
+
+        let fd0 = alloc_exportable_gtt_bo(dev.raw_fd(), size0, |_| {}).expect("plane 0 bo");
+        let fd1 =
+            alloc_exportable_gtt_bo(dev.raw_fd(), 4096 + dcc_bytes, |_| {}).expect("plane 1 bo");
+
+        let bad_offset_dmabuf = DmaBuf {
+            id: DmaBufId::next(),
+            width: w as i32,
+            height: h as i32,
+            format: ARGB8888,
+            modifier,
+            planes: vec![
+                DmaBufPlane {
+                    offset: 0,
+                    stride: stride0,
+                    fd: fd0.try_clone().expect("dup fd0"),
+                },
+                DmaBufPlane {
+                    offset: 2048,
+                    stride: dcc_stride,
+                    fd: fd1.try_clone().expect("dup fd1"),
+                },
+            ]
+            .into_boxed_slice(),
+            sampling_device: None,
+        };
+        assert_eq!(
+            import_dmabuf_texture(&dev, &bad_offset_dmabuf).unwrap_err(),
+            RendererError::UnsupportedFormat
+        );
+
+        let dmabuf = DmaBuf {
+            id: DmaBufId::next(),
+            width: w as i32,
+            height: h as i32,
+            format: ARGB8888,
+            modifier,
+            planes: vec![
+                DmaBufPlane { offset: 0, stride: stride0, fd: fd0 },
+                DmaBufPlane { offset: 4096, stride: dcc_stride, fd: fd1 },
+            ]
+            .into_boxed_slice(),
+            sampling_device: None,
+        };
+        let tex = import_dmabuf_texture(&dev, &dmabuf)
+            .expect("import 2-plane non-pipe-aligned displayable DCC");
+        let meta_bo = tex.meta_bo.as_ref().expect("displayable DCC has meta_bo");
+        let dcc_va = meta_bo.va().expect("meta_bo VA") + 4096;
+        assert_eq!(dcc_va % 4096, 0);
+        assert_eq!((tex.img_rsrc[6] >> 19) & 1, 0, "pipe_aligned bit 19 must be 0");
+        let expected_w6 = ((((dcc_va >> 8) & 0xFF) as u32) << 24)
+            | (2 << 20)
+            | ((u32::from(dcc_disp.max_compressed_block) & 0x3) << 17)
+            | (1 << 16);
+        let expected_w7 = (dcc_va >> 16) as u32;
+        assert_eq!(tex.img_rsrc[6], expected_w6);
+        assert_eq!(tex.img_rsrc[7], expected_w7);
+        assert_eq!(
+            import_dmabuf_output_target(&dev, &dmabuf).unwrap_err(),
+            RendererError::UnsupportedFormat
+        );
     }
 }

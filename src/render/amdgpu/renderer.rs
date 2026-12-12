@@ -1,4 +1,4 @@
-//! Linear GFX1100 `AmdGpuRenderer` implementing [`crate::render::Renderer`].
+//! GFX1100 `AmdGpuRenderer` implementing [`crate::render::Renderer`] for linear and tiled/DCC buffers.
 
 use std::{
     any::Any,
@@ -815,11 +815,6 @@ impl Renderer for AmdGpuRenderer {
                 linear_blend: None,
             },
         )?;
-        let img_rsrc = build_sq_img_rsrc_linear(
-            target.surface,
-            LinearTexFormat::Color(LinearColorFormat::Argb8888),
-        )
-        .map_err(|_| RendererError::RenderFailed)?;
         Ok(Rc::new(AmdGpuTexture {
             device_id: self.ctx.device.device_id(),
             bo: target.bo,
@@ -827,7 +822,7 @@ impl Renderer for AmdGpuRenderer {
             meta_bo: None,
             surface: target.surface,
             format: LinearColorFormat::Argb8888,
-            img_rsrc,
+            img_rsrc: target.sample_img_rsrc,
             chroma_img_rsrc: None,
             is_opaque_format: false,
             yuv_mode: 0,
