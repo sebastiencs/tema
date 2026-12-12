@@ -2,6 +2,7 @@ pub mod descriptors;
 pub mod device;
 pub mod ioctl;
 pub mod memory;
+pub mod pipeline;
 pub mod pm4;
 pub mod regs;
 pub mod submit;
