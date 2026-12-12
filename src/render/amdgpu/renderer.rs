@@ -14,7 +14,6 @@ use drm::{buffer::DrmFourcc, control::Device as DrmControlDevice};
 use crate::{
     color::{ColorRepresentation, ColorTransform, TransferFunction, YuvConversion},
     dmabuf::{DmaBuf, DmaBufId, DMA_BUF_SYNC_READ, DMA_BUF_SYNC_WRITE},
-    drm::Modifier,
     region::{DamageRegion, RectI},
     render::{
         blend::{create_regions, encode_from_linear, intersect_damage, retarget_elements},
@@ -31,9 +30,9 @@ use crate::{
 
 use super::{
     descriptors::{
-        build_cb_color0_linear, build_sq_img_rsrc_linear, build_sq_img_samp_2d, CbColorTargetRegs,
-        LinearColorFormat, LinearSurfaceDesc, LinearTexFormat, SamplerFilter,
-        GFX11_LINEAR_ALIGN_BYTES, GFX11_MAX_DIM,
+        build_cb_color0_linear, build_sq_img_rsrc_linear, build_sq_img_samp_2d,
+        gfx11_render_modifiers, gfx11_sample_modifiers, CbColorTargetRegs, LinearColorFormat,
+        LinearSurfaceDesc, LinearTexFormat, SamplerFilter, GFX11_LINEAR_ALIGN_BYTES, GFX11_MAX_DIM,
     },
     device::AmdGpuDevice,
     effects::{
@@ -106,6 +105,12 @@ impl FrameResources {
                 self.foreign_read_bos.push(chroma_bo.handle());
             }
         }
+        if let Some(ref meta_bo) = tex.meta_bo {
+            self.sampled_bos.push(Rc::clone(meta_bo));
+            if meta_bo.is_foreign() {
+                self.foreign_read_bos.push(meta_bo.handle());
+            }
+        }
         let mut has_new_fd = false;
         for fd in tex.dmabuf_fds.iter() {
             if self.seen_raw_fds.insert(fd.as_raw_fd()) {
@@ -171,15 +176,27 @@ impl AmdGpuRenderer {
         let ctx = Basic3dContext::new(device)?;
         let effect_shaders = EffectShaders::compile_and_upload(&ctx.device)?;
         let color_shaders = ColorShaderCache::new(Rc::clone(&ctx.device));
-        let linear = vec![Modifier::LINEAR.as_u64()];
-        let format_list = |fourccs: &[DrmFourcc]| -> Vec<FormatSupport> {
+        let info = ctx.device.info();
+        let sample_format_list = |fourccs: &[DrmFourcc]| -> Vec<FormatSupport> {
             fourccs
                 .iter()
-                .map(|&fourcc| FormatSupport { fourcc, modifiers: linear.clone() })
+                .map(|&fourcc| FormatSupport {
+                    fourcc,
+                    modifiers: gfx11_sample_modifiers(fourcc, info.pipe_xor_bits, info.packers),
+                })
+                .collect()
+        };
+        let render_format_list = |fourccs: &[DrmFourcc]| -> Vec<FormatSupport> {
+            fourccs
+                .iter()
+                .map(|&fourcc| FormatSupport {
+                    fourcc,
+                    modifiers: gfx11_render_modifiers(fourcc, info.pipe_xor_bits, info.packers),
+                })
                 .collect()
         };
         let capabilities = RendererCapabilities {
-            sample_formats: format_list(&[
+            sample_formats: sample_format_list(&[
                 DrmFourcc::Argb8888,
                 DrmFourcc::Xrgb8888,
                 DrmFourcc::Argb2101010,
@@ -191,7 +208,7 @@ impl AmdGpuRenderer {
                 DrmFourcc::Nv12,
                 DrmFourcc::P010,
             ]),
-            render_formats: format_list(&[
+            render_formats: render_format_list(&[
                 DrmFourcc::Argb8888,
                 DrmFourcc::Xrgb8888,
                 DrmFourcc::Xrgb2101010,
@@ -645,17 +662,7 @@ impl Renderer for AmdGpuRenderer {
         };
         let wait_handles: Vec<u32> = wait_objs.iter().map(SyncObj::handle).collect();
 
-        let sample_fmt = match target_view.format {
-            LinearColorFormat::Argb8888 | LinearColorFormat::Xrgb8888 => {
-                LinearColorFormat::Argb8888
-            }
-            LinearColorFormat::Xrgb2101010 => LinearColorFormat::Xrgb2101010,
-            LinearColorFormat::Xbgr2101010 => LinearColorFormat::Xbgr2101010,
-            other => other,
-        };
-        let src_img_rsrc =
-            build_sq_img_rsrc_linear(target_view.surface, LinearTexFormat::Color(sample_fmt))
-                .map_err(|_| RendererError::ReadbackFailed)?;
+        let src_img_rsrc = target_view.sample_img_rsrc;
 
         let dst_stride = u32::try_from(
             u64::from(rect.width as u32)
@@ -1298,10 +1305,18 @@ pub(super) fn mat3_columns(transform: Mat3) -> [[f32; 4]; 3] {
 #[cfg(test)]
 mod tests {
     use {
-        super::*,
+        super::{
+            super::descriptors::{
+                decode_amd_gfx11_modifier, encode_amd_gfx11_modifier, AmdGfx11TileMode,
+                DecodedAmdModifier, DecodedDccModifier, AMD_FMT_MOD_DCC_BLOCK_128B,
+                AMD_FMT_MOD_DCC_BLOCK_64B,
+            },
+            *,
+        },
         crate::{
             color::{ColorTransform, TransferFunction},
             config::RoundingPower,
+            drm::Modifier,
             region::DamageRegion,
             render::{
                 amdgpu::open_test_navi31, EffectElement, FramePhase, OutputFrameRecipe,
@@ -1323,29 +1338,136 @@ mod tests {
 
         let caps = renderer.capabilities().clone();
         assert!(caps.explicit_sync);
-        let linear = vec![Modifier::LINEAR.as_u64()];
+        let pipe_xor_bits = renderer.ctx.device.info().pipe_xor_bits;
+        let packers = renderer.ctx.device.info().packers;
+        let linear = Modifier::LINEAR.as_u64();
+        let tile_order = if pipe_xor_bits > 4 {
+            [AmdGfx11TileMode::Sw256KbRX, AmdGfx11TileMode::Sw64KbRX]
+        } else {
+            [AmdGfx11TileMode::Sw64KbRX, AmdGfx11TileMode::Sw256KbRX]
+        };
+        let enc = |tile, dcc| encode_amd_gfx11_modifier(tile, dcc, pipe_xor_bits, packers);
+        let retile_128 = DecodedDccModifier {
+            retile: true,
+            pipe_aligned: true,
+            independent_64b: false,
+            independent_128b: true,
+            max_compressed_block: AMD_FMT_MOD_DCC_BLOCK_128B,
+        };
+        let retile_64 = DecodedDccModifier {
+            retile: true,
+            pipe_aligned: true,
+            independent_64b: true,
+            independent_128b: true,
+            max_compressed_block: AMD_FMT_MOD_DCC_BLOCK_64B,
+        };
+        let pipe_align_128 = DecodedDccModifier {
+            retile: false,
+            pipe_aligned: true,
+            independent_64b: false,
+            independent_128b: true,
+            max_compressed_block: AMD_FMT_MOD_DCC_BLOCK_128B,
+        };
+
+        let sample_4bpp_mods: Vec<u64> = tile_order
+            .into_iter()
+            .flat_map(|tile| {
+                [Some(retile_128), Some(retile_64), Some(pipe_align_128), None]
+                    .into_iter()
+                    .map(move |dcc| enc(tile, dcc))
+            })
+            .chain(std::iter::once(linear))
+            .collect();
+        let sample_fp16_mods: Vec<u64> = tile_order
+            .into_iter()
+            .map(|tile| enc(tile, None))
+            .chain([enc(AmdGfx11TileMode::Sw64KbD, None), linear])
+            .collect();
+        let sample_yuv_mods: Vec<u64> = tile_order
+            .into_iter()
+            .map(|tile| enc(tile, None))
+            .chain(std::iter::once(linear))
+            .collect();
+        let render_mods: Vec<u64> = tile_order
+            .into_iter()
+            .map(|tile| enc(tile, None))
+            .chain(std::iter::once(linear))
+            .collect();
+
+        for entry in caps.sample_formats.iter().chain(caps.render_formats.iter()) {
+            assert_eq!(
+                entry.modifiers.last().copied(),
+                Some(linear),
+                "{:?} must end with Modifier::LINEAR",
+                entry.fourcc
+            );
+            for &m in &entry.modifiers {
+                assert!(
+                    decode_amd_gfx11_modifier(m, pipe_xor_bits, packers).is_some(),
+                    "advertised modifier {m:#x} for {:?} must decode cleanly",
+                    entry.fourcc
+                );
+            }
+        }
+        for entry in &caps.render_formats {
+            for &m in &entry.modifiers {
+                assert!(
+                    !matches!(
+                        decode_amd_gfx11_modifier(m, pipe_xor_bits, packers),
+                        Some(DecodedAmdModifier::Tiled { dcc: Some(_), .. })
+                    ),
+                    "render_formats {:?} must never advertise DCC ({m:#x})",
+                    entry.fourcc
+                );
+            }
+        }
+
         assert_eq!(
             caps.sample_formats,
             vec![
-                FormatSupport { fourcc: DrmFourcc::Argb8888, modifiers: linear.clone() },
-                FormatSupport { fourcc: DrmFourcc::Xrgb8888, modifiers: linear.clone() },
-                FormatSupport { fourcc: DrmFourcc::Argb2101010, modifiers: linear.clone() },
-                FormatSupport { fourcc: DrmFourcc::Xrgb2101010, modifiers: linear.clone() },
-                FormatSupport { fourcc: DrmFourcc::Abgr2101010, modifiers: linear.clone() },
-                FormatSupport { fourcc: DrmFourcc::Xbgr2101010, modifiers: linear.clone() },
-                FormatSupport { fourcc: DrmFourcc::Abgr16161616f, modifiers: linear.clone() },
-                FormatSupport { fourcc: DrmFourcc::Xbgr16161616f, modifiers: linear.clone() },
-                FormatSupport { fourcc: DrmFourcc::Nv12, modifiers: linear.clone() },
-                FormatSupport { fourcc: DrmFourcc::P010, modifiers: linear.clone() },
+                FormatSupport {
+                    fourcc: DrmFourcc::Argb8888,
+                    modifiers: sample_4bpp_mods.clone()
+                },
+                FormatSupport {
+                    fourcc: DrmFourcc::Xrgb8888,
+                    modifiers: sample_4bpp_mods.clone()
+                },
+                FormatSupport {
+                    fourcc: DrmFourcc::Argb2101010,
+                    modifiers: sample_4bpp_mods.clone()
+                },
+                FormatSupport {
+                    fourcc: DrmFourcc::Xrgb2101010,
+                    modifiers: sample_4bpp_mods.clone()
+                },
+                FormatSupport {
+                    fourcc: DrmFourcc::Abgr2101010,
+                    modifiers: sample_4bpp_mods.clone()
+                },
+                FormatSupport { fourcc: DrmFourcc::Xbgr2101010, modifiers: sample_4bpp_mods },
+                FormatSupport {
+                    fourcc: DrmFourcc::Abgr16161616f,
+                    modifiers: sample_fp16_mods.clone()
+                },
+                FormatSupport {
+                    fourcc: DrmFourcc::Xbgr16161616f,
+                    modifiers: sample_fp16_mods
+                },
+                FormatSupport { fourcc: DrmFourcc::Nv12, modifiers: sample_yuv_mods.clone() },
+                FormatSupport { fourcc: DrmFourcc::P010, modifiers: sample_yuv_mods },
             ]
         );
         assert_eq!(
             caps.render_formats,
             vec![
-                FormatSupport { fourcc: DrmFourcc::Argb8888, modifiers: linear.clone() },
-                FormatSupport { fourcc: DrmFourcc::Xrgb8888, modifiers: linear.clone() },
-                FormatSupport { fourcc: DrmFourcc::Xrgb2101010, modifiers: linear.clone() },
-                FormatSupport { fourcc: DrmFourcc::Xbgr2101010, modifiers: linear },
+                FormatSupport { fourcc: DrmFourcc::Argb8888, modifiers: render_mods.clone() },
+                FormatSupport { fourcc: DrmFourcc::Xrgb8888, modifiers: render_mods.clone() },
+                FormatSupport {
+                    fourcc: DrmFourcc::Xrgb2101010,
+                    modifiers: render_mods.clone()
+                },
+                FormatSupport { fourcc: DrmFourcc::Xbgr2101010, modifiers: render_mods },
             ]
         );
 

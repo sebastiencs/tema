@@ -437,14 +437,7 @@ fn prepare_blur_common(
 
     let [input, scratch_a, scratch_b] =
         allocate_blur_scratch(&ctx.device, bw, bh, target_view.format)?;
-    let sample_fmt = if target_view.format == LinearColorFormat::Xrgb8888 {
-        LinearColorFormat::Argb8888
-    } else {
-        target_view.format
-    };
-    let target_sample_rsrc =
-        build_sq_img_rsrc_linear(target_view.surface, LinearTexFormat::Color(sample_fmt))
-            .map_err(|_| RendererError::RenderFailed)?;
+    let target_sample_rsrc = target_view.sample_img_rsrc;
 
     let copy_quad_ubo = QuadVertexUniforms {
         transform_c0: [2.0, 0.0, 0.0, 0.0],
