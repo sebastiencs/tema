@@ -341,6 +341,12 @@ pub fn encode_vop3(
 ) {
     let src0_9bit = src0.encode_9bit();
     let src1_9bit = src1.encode_9bit();
+    if matches!(op, Vop3Op::CndmaskB32E64 | Vop3Op::BfeU32 | Vop3Op::MulLoU32) {
+        assert!(
+            !clamp && mod0 == SrcMod::NONE && mod1 == SrcMod::NONE && mod2 == SrcMod::NONE,
+            "integer/mask VOP3 op does not support clamp or float modifiers"
+        );
+    }
     let (src2_9bit, literal) = if op.takes_src2() {
         let s2 = src2.expect("3-operand VOP3 op requires src2 = Some(...)");
         let s2_9bit = s2.encode_9bit();
@@ -370,6 +376,10 @@ pub fn encode_vop3(
 }
 
 pub fn v_cndmask_b32_e64(buf: &mut CodeBuf, vdst: u8, src0: VSrc, src1: VSrc, src2: SSrc) {
+    assert!(
+        !matches!(src2, SSrc::Literal(_) | SSrc::InlineFloat(_)),
+        "v_cndmask_b32_e64 src2 mask cannot be a literal or inline float"
+    );
     encode_vop3(
         buf,
         Vop3Op::CndmaskB32E64,
@@ -423,6 +433,7 @@ pub fn v_bfe_u32(buf: &mut CodeBuf, vdst: u8, src0: VSrc, src1: VSrc, src2: VSrc
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn v_fma_f32(
     buf: &mut CodeBuf,
     vdst: u8,

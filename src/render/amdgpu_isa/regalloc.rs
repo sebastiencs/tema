@@ -295,9 +295,9 @@ fn linear_scan<T: Copy>(
         // Strict `<` expiration rule: expire `I` only when `I.last_use < current.first_def`.
         active.retain(|a| {
             if a.end < iv.start {
-                for r in usize::from(a.base)..usize::from(a.base) + usize::from(a.width) {
-                    in_use[r] = false;
-                }
+                let start = usize::from(a.base);
+                let end = start + usize::from(a.width);
+                in_use[start..end].fill(false);
                 false
             } else {
                 true
@@ -766,13 +766,12 @@ pub fn allocate_registers(prog: &ShaderIr) -> Result<RegAllocation, CompileError
 
     // Reserved SGPR / VGPR overflow check in `usize`.
     let first_free_sgpr = pinned_sgpr_end
-        .checked_add(max_if_depth)
-        .and_then(|v| v.checked_add(2))
-        .unwrap_or(usize::MAX);
+        .saturating_add(max_if_depth)
+        .saturating_add(2);
     if first_free_sgpr > MAX_SGPRS {
         return Err(CompileError::OutOfSgprs { needed: first_free_sgpr });
     }
-    let first_free_vgpr = pinned_vgpr_end.checked_add(2).unwrap_or(usize::MAX);
+    let first_free_vgpr = pinned_vgpr_end.saturating_add(2);
     if first_free_vgpr > MAX_VGPRS {
         return Err(CompileError::OutOfVgprs { needed: first_free_vgpr });
     }

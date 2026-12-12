@@ -538,7 +538,7 @@ fn compute_pgm_rsrc(stage: ShaderStage, num_vgprs: u16) -> (u32, u32, u8, bool, 
             (user_sgpr_count, num_params, false, col_format_fp16_packed)
         }
     };
-    let vgpr_blocks = ((u32::from(num_vgprs.max(1)) + 7) / 8 - 1) & 0x3F;
+    let vgpr_blocks = (u32::from(num_vgprs.max(1)).div_ceil(8) - 1) & 0x3F;
     let pgm_rsrc1 =
         vgpr_blocks | (0xF0 << 12) | (1 << 21) | (1 << 25) | if is_gs { 1 << 27 } else { 0 };
     let pgm_rsrc2 = ((u32::from(user_sgpr_count) & 0x1F) << 1)
@@ -636,7 +636,7 @@ mod tests {
         assert_eq!(compiled.num_params, 2);
 
         // Verify pgm_rsrc1 and pgm_rsrc2 bits.
-        let expected_vgpr_blocks = ((u32::from(compiled.num_vgprs.max(1)) + 7) / 8 - 1) & 0x3F;
+        let expected_vgpr_blocks = (u32::from(compiled.num_vgprs.max(1)).div_ceil(8) - 1) & 0x3F;
         assert_eq!(compiled.pgm_rsrc1 & 0x3F, expected_vgpr_blocks);
         assert_eq!((compiled.pgm_rsrc1 >> 12) & 0xFF, 0xF0);
         assert_ne!(compiled.pgm_rsrc1 & (1 << 21), 0); // DX10_CLAMP
