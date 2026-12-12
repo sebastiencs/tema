@@ -19,6 +19,7 @@ use crate::{
     },
     drm::Modifier,
     render::{
+        color_pipeline::{YUV_BT709_LIMITED_10, YUV_BT709_LIMITED_8},
         OffscreenTarget, RenderDeviceId, RenderTarget, RendererError, ShmImage, Texture,
         OUTPUT_BACKGROUND,
     },
@@ -40,10 +41,14 @@ use super::{
 pub(crate) struct AmdGpuTexture {
     pub device_id: RenderDeviceId,
     pub bo: Rc<GpuBo>,
+    pub chroma_bo: Option<Rc<GpuBo>>,
     pub surface: LinearSurfaceDesc,
-    pub format: LinearColorFormat,
+    pub format: LinearColorFormat, // Argb8888 placeholder for YUV (unused when yuv_mode != 0)
     pub img_rsrc: [u32; 8],
+    pub chroma_img_rsrc: Option<[u32; 8]>,
     pub is_opaque_format: bool,
+    pub yuv_mode: u32,
+    pub yuv_size: [f32; 2],
     /// Deduplicated foreign dma-buf plane fds (empty for SHM/RGBA uploads).
     pub dmabuf_fds: Rc<Vec<OwnedFd>>,
 }
@@ -57,11 +62,22 @@ impl fmt::Debug for AmdGpuTexture {
             .field("is_opaque_format", &self.is_opaque_format)
             .field("bo_handle", &self.bo.handle())
             .field("bo_va", &self.bo.va())
+            .field("chroma_bo_handle", &self.chroma_bo.as_ref().map(|b| b.handle()))
+            .field("yuv_mode", &self.yuv_mode)
+            .field("yuv_size", &self.yuv_size)
             .finish()
     }
 }
 
-impl Texture for AmdGpuTexture {}
+impl Texture for AmdGpuTexture {
+    fn yuv_mode(&self) -> u32 {
+        self.yuv_mode
+    }
+
+    fn yuv_size(&self) -> [f32; 2] {
+        self.yuv_size
+    }
+}
 
 pub(crate) struct AmdGpuOutputTarget {
     pub device_id: RenderDeviceId,
@@ -248,6 +264,34 @@ fn parse_m3b_output_fourcc(fourcc: DrmFourcc) -> Result<LinearColorFormat, Rende
     }
 }
 
+fn validate_linear_plane_layout(
+    plane: &DmaBufPlane,
+    width: u32,
+    height: u32,
+    bpp: u32,
+    err_kind: &RendererError,
+) -> Result<u64, RendererError> {
+    if width == 0
+        || height == 0
+        || width > GFX11_MAX_DIM
+        || height > GFX11_MAX_DIM
+        || u64::from(plane.offset) % GFX11_LINEAR_ALIGN_BYTES != 0
+        || u64::from(plane.stride) % GFX11_LINEAR_ALIGN_BYTES != 0
+        || plane.stride % bpp != 0
+        || plane.stride / bpp < width
+        || plane.stride / bpp > GFX11_MAX_DIM
+    {
+        return Err(RendererError::UnsupportedFormat);
+    }
+
+    let row_bytes = u64::from(plane.stride)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| err_kind.clone())?;
+    u64::from(plane.offset)
+        .checked_add(row_bytes)
+        .ok_or_else(|| err_kind.clone())
+}
+
 fn validate_linear_dmabuf_layout(
     source: &DmaBuf,
     format: LinearColorFormat,
@@ -257,28 +301,10 @@ fn validate_linear_dmabuf_layout(
         return Err(RendererError::UnsupportedFormat);
     }
 
-    let plane = &source.planes[0];
     let w = source.width as u32;
     let h = source.height as u32;
-    let bpp = format.bytes_per_pixel();
-
-    if u64::from(plane.offset) % GFX11_LINEAR_ALIGN_BYTES != 0
-        || u64::from(plane.stride) % GFX11_LINEAR_ALIGN_BYTES != 0
-        || plane.stride % bpp != 0
-        || plane.stride / bpp < w
-        || w > GFX11_MAX_DIM
-        || h > GFX11_MAX_DIM
-        || plane.stride / bpp > GFX11_MAX_DIM
-    {
-        return Err(RendererError::UnsupportedFormat);
-    }
-
-    let row_bytes = u64::from(plane.stride)
-        .checked_mul(u64::from(h))
-        .ok_or_else(|| err_kind.clone())?;
-    let min_size = u64::from(plane.offset)
-        .checked_add(row_bytes)
-        .ok_or_else(|| err_kind.clone())?;
+    let min_size =
+        validate_linear_plane_layout(&source.planes[0], w, h, format.bytes_per_pixel(), err_kind)?;
 
     Ok((w, h, min_size))
 }
@@ -326,6 +352,90 @@ fn import_linear_dmabuf_common(
     Ok((bo, surface, dmabuf_fds))
 }
 
+fn import_linear_yuv_plane(
+    device: &Rc<AmdGpuDevice>,
+    plane: &DmaBufPlane,
+    width: u32,
+    height: u32,
+    tex_fmt: LinearTexFormat,
+    min_size: u64,
+) -> Result<(Rc<GpuBo>, LinearSurfaceDesc, [u32; 8]), RendererError> {
+    let bo = Rc::new(
+        device
+            .import_dmabuf_bo(plane.fd.as_fd(), min_size)
+            .map_err(|e| {
+                log::warn!("amdgpu YUV dma-buf plane BO import failed: {e}");
+                RendererError::ImportFailed
+            })?,
+    );
+    let base_va = bo.va().ok_or(RendererError::ImportFailed)?;
+    let surface_va = base_va
+        .checked_add(u64::from(plane.offset))
+        .ok_or(RendererError::ImportFailed)?;
+    let surface = LinearSurfaceDesc { va: surface_va, width, height, stride_bytes: plane.stride };
+    let img_rsrc =
+        build_sq_img_rsrc_linear(surface, tex_fmt).map_err(|_| RendererError::UnsupportedFormat)?;
+    Ok((bo, surface, img_rsrc))
+}
+
+fn import_linear_yuv_dmabuf_texture(
+    device: &Rc<AmdGpuDevice>,
+    source: &DmaBuf,
+    yuv_mode: u32,
+    luma_fmt: LinearTexFormat,
+    chroma_fmt: LinearTexFormat,
+) -> Result<AmdGpuTexture, RendererError> {
+    if source.planes.len() != 2 {
+        return Err(RendererError::UnsupportedFormat);
+    }
+    let w = source.width as u32;
+    let h = source.height as u32;
+    if w % 2 != 0 || h % 2 != 0 || w > GFX11_MAX_DIM || h > GFX11_MAX_DIM {
+        return Err(RendererError::UnsupportedFormat);
+    }
+    let cw = w / 2;
+    let ch = h / 2;
+
+    let luma_min_size = validate_linear_plane_layout(
+        &source.planes[0],
+        w,
+        h,
+        luma_fmt.bytes_per_pixel(),
+        &RendererError::ImportFailed,
+    )?;
+    let chroma_min_size = validate_linear_plane_layout(
+        &source.planes[1],
+        cw,
+        ch,
+        chroma_fmt.bytes_per_pixel(),
+        &RendererError::ImportFailed,
+    )?;
+
+    let (luma_bo, luma_surface, luma_img_rsrc) =
+        import_linear_yuv_plane(device, &source.planes[0], w, h, luma_fmt, luma_min_size)?;
+    let (chroma_bo, _, chroma_img_rsrc) =
+        import_linear_yuv_plane(device, &source.planes[1], cw, ch, chroma_fmt, chroma_min_size)?;
+
+    let dmabuf_fds = Rc::new(distinct_plane_fds(&source.planes).map_err(|e| {
+        log::warn!("amdgpu YUV dma-buf plane fd dedup failed: {e}");
+        RendererError::ImportFailed
+    })?);
+
+    Ok(AmdGpuTexture {
+        device_id: device.device_id(),
+        bo: luma_bo,
+        chroma_bo: Some(chroma_bo),
+        surface: luma_surface,
+        format: LinearColorFormat::Argb8888,
+        img_rsrc: luma_img_rsrc,
+        chroma_img_rsrc: Some(chroma_img_rsrc),
+        is_opaque_format: true,
+        yuv_mode,
+        yuv_size: [w as f32, h as f32],
+        dmabuf_fds,
+    })
+}
+
 pub(crate) fn import_dmabuf_texture(
     device: &Rc<AmdGpuDevice>,
     source: &DmaBuf,
@@ -336,6 +446,29 @@ pub(crate) fn import_dmabuf_texture(
     if source.modifier != Modifier::LINEAR {
         return Err(RendererError::UnsupportedFormat);
     }
+
+    match source.format.drm {
+        DrmFourcc::Nv12 => {
+            return import_linear_yuv_dmabuf_texture(
+                device,
+                source,
+                YUV_BT709_LIMITED_8,
+                LinearTexFormat::R8Unorm,
+                LinearTexFormat::Rg88Unorm,
+            );
+        }
+        DrmFourcc::P010 => {
+            return import_linear_yuv_dmabuf_texture(
+                device,
+                source,
+                YUV_BT709_LIMITED_10,
+                LinearTexFormat::R16Unorm,
+                LinearTexFormat::Rg1616Unorm,
+            );
+        }
+        _ => {}
+    }
+
     let (format, _) = parse_m3b_color_fourcc(source.format.drm)?;
     let (bo, surface, dmabuf_fds) =
         import_linear_dmabuf_common(device, source, format, RendererError::ImportFailed)?;
@@ -345,10 +478,14 @@ pub(crate) fn import_dmabuf_texture(
     Ok(AmdGpuTexture {
         device_id: device.device_id(),
         bo,
+        chroma_bo: None,
         surface,
         format,
         img_rsrc,
+        chroma_img_rsrc: None,
         is_opaque_format: !source.format.has_alpha,
+        yuv_mode: 0,
+        yuv_size: [0.0, 0.0],
         dmabuf_fds,
     })
 }
@@ -459,10 +596,14 @@ fn upload_linear_texture(
     Ok(AmdGpuTexture {
         device_id: device.device_id(),
         bo: Rc::new(bo),
+        chroma_bo: None,
         surface,
         format,
         img_rsrc,
+        chroma_img_rsrc: None,
         is_opaque_format,
+        yuv_mode: 0,
+        yuv_size: [0.0, 0.0],
         dmabuf_fds: Rc::new(Vec::new()),
     })
 }
@@ -640,6 +781,212 @@ pub(crate) fn attach_implicit_fence(
 }
 
 #[cfg(test)]
+fn copy_plane_rows(
+    dst: &mut [u8],
+    offset: usize,
+    stride: usize,
+    rows: &[u8],
+    row_bytes: usize,
+    height: usize,
+) {
+    for y in 0..height {
+        let src_off = y * row_bytes;
+        let dst_off = offset + y * stride;
+        dst[dst_off..dst_off + row_bytes].copy_from_slice(&rows[src_off..src_off + row_bytes]);
+    }
+}
+
+#[cfg(test)]
+fn alloc_exportable_gtt_bo(
+    drm_fd: std::os::fd::RawFd,
+    bo_size: u64,
+    write_fn: impl FnOnce(&mut [u8]),
+) -> Result<OwnedFd, String> {
+    use std::os::fd::{BorrowedFd, FromRawFd};
+    let map_len =
+        usize::try_from(bo_size).map_err(|_| format!("bo_size {bo_size} overflows usize"))?;
+    let handle = super::ioctl::gem_create(
+        drm_fd,
+        bo_size,
+        4096,
+        super::ioctl::AMDGPU_GEM_DOMAIN_GTT,
+        super::ioctl::AMDGPU_GEM_CREATE_CPU_GTT_USWC,
+    )?;
+
+    let res = (|| -> Result<OwnedFd, String> {
+        let mmap_offset = super::ioctl::gem_mmap_offset(drm_fd, handle)?;
+        let off = libc::off_t::try_from(mmap_offset).map_err(|_| {
+            format!("mmap offset {mmap_offset:#x} overflows libc::off_t for handle={handle}")
+        })?;
+        let ptr = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                drm_fd,
+                off,
+            )
+        };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            return Err(format!(
+                "mmap failed for handle={handle}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        {
+            let buf = unsafe { core::slice::from_raw_parts_mut(ptr.cast::<u8>(), map_len) };
+            buf.fill(0);
+            write_fn(buf);
+        }
+        if unsafe { libc::munmap(ptr, map_len) } != 0 {
+            return Err(format!(
+                "munmap failed for handle={handle}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        let prime = unsafe {
+            drm_ffi::gem::handle_to_fd(
+                BorrowedFd::borrow_raw(drm_fd),
+                handle,
+                libc::O_CLOEXEC as u32,
+            )
+        }
+        .map_err(|e| format!("drm_ffi::gem::handle_to_fd failed (handle={handle}): {e}"))?;
+        if prime.fd < 0 {
+            return Err(format!("handle_to_fd returned invalid fd {}", prime.fd));
+        }
+        Ok(unsafe { OwnedFd::from_raw_fd(prime.fd) })
+    })();
+
+    let _ = super::ioctl::gem_close(drm_fd, handle);
+    res
+}
+
+/// Allocates exportable linear GTT BO(s) on `/dev/dri/renderD*` and wraps them in a two-plane YUV `DmaBuf`.
+#[cfg(test)]
+pub(crate) fn make_test_linear_yuv_dmabuf(
+    drm_fd: std::os::fd::RawFd,
+    fourcc: DrmFourcc,
+    width: u32,
+    height: u32,
+    luma_rows: &[u8],
+    chroma_rows: &[u8],
+    disjoint: bool,
+) -> Result<DmaBuf, String> {
+    let (format, luma_bpp, chroma_bpp) = match fourcc {
+        DrmFourcc::Nv12 => (crate::drm::NV12, 1u32, 2u32),
+        DrmFourcc::P010 => (crate::drm::P010, 2u32, 4u32),
+        _ => return Err(format!("unsupported test YUV fourcc: {fourcc:?}")),
+    };
+    if width == 0
+        || height == 0
+        || width % 2 != 0
+        || height % 2 != 0
+        || width > GFX11_MAX_DIM
+        || height > GFX11_MAX_DIM
+    {
+        return Err(format!("invalid YUV dimensions {width}x{height}"));
+    }
+
+    let cw = width / 2;
+    let ch = height / 2;
+    let luma_row_bytes = (width * luma_bpp) as usize;
+    let chroma_row_bytes = (cw * chroma_bpp) as usize;
+    let expected_luma_len = luma_row_bytes * height as usize;
+    let expected_chroma_len = chroma_row_bytes * ch as usize;
+    if luma_rows.len() != expected_luma_len {
+        return Err(format!(
+            "luma_rows length {} does not match expected {}",
+            luma_rows.len(),
+            expected_luma_len
+        ));
+    }
+    if chroma_rows.len() != expected_chroma_len {
+        return Err(format!(
+            "chroma_rows length {} does not match expected {}",
+            chroma_rows.len(),
+            expected_chroma_len
+        ));
+    }
+
+    let luma_stride = (width * luma_bpp).next_multiple_of(256);
+    let chroma_stride = (cw * chroma_bpp).next_multiple_of(256);
+    let luma_plane_bytes = u64::from(luma_stride) * u64::from(height);
+    let chroma_plane_bytes = u64::from(chroma_stride) * u64::from(ch);
+
+    let planes = if disjoint {
+        let luma_bo_size = luma_plane_bytes.next_multiple_of(4096);
+        let chroma_bo_size = chroma_plane_bytes.next_multiple_of(4096);
+        let fd0 = alloc_exportable_gtt_bo(drm_fd, luma_bo_size, |buf| {
+            copy_plane_rows(
+                buf,
+                0,
+                luma_stride as usize,
+                luma_rows,
+                luma_row_bytes,
+                height as usize,
+            );
+        })?;
+        let fd1 = alloc_exportable_gtt_bo(drm_fd, chroma_bo_size, |buf| {
+            copy_plane_rows(
+                buf,
+                0,
+                chroma_stride as usize,
+                chroma_rows,
+                chroma_row_bytes,
+                ch as usize,
+            );
+        })?;
+        vec![
+            DmaBufPlane { offset: 0, stride: luma_stride, fd: fd0 },
+            DmaBufPlane { offset: 0, stride: chroma_stride, fd: fd1 },
+        ]
+    } else {
+        let chroma_offset = luma_plane_bytes.next_multiple_of(256);
+        let chroma_offset_u32 = u32::try_from(chroma_offset)
+            .map_err(|_| format!("chroma offset {chroma_offset} overflows u32"))?;
+        let bo_size = (chroma_offset + chroma_plane_bytes).next_multiple_of(4096);
+        let fd0 = alloc_exportable_gtt_bo(drm_fd, bo_size, |buf| {
+            copy_plane_rows(
+                buf,
+                0,
+                luma_stride as usize,
+                luma_rows,
+                luma_row_bytes,
+                height as usize,
+            );
+            copy_plane_rows(
+                buf,
+                chroma_offset as usize,
+                chroma_stride as usize,
+                chroma_rows,
+                chroma_row_bytes,
+                ch as usize,
+            );
+        })?;
+        let fd1 = fd0
+            .try_clone()
+            .map_err(|e| format!("dup dma-buf fd failed: {e}"))?;
+        vec![
+            DmaBufPlane { offset: 0, stride: luma_stride, fd: fd0 },
+            DmaBufPlane { offset: chroma_offset_u32, stride: chroma_stride, fd: fd1 },
+        ]
+    };
+
+    Ok(DmaBuf {
+        id: crate::dmabuf::DmaBufId::next(),
+        width: width as i32,
+        height: height as i32,
+        format,
+        modifier: Modifier::LINEAR,
+        planes: planes.into_boxed_slice(),
+        sampling_device: None,
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use std::{fs::File, os::fd::FromRawFd};
 
@@ -647,7 +994,7 @@ mod tests {
         super::*,
         crate::{
             dmabuf::DmaBufId,
-            drm::{node::open_matching_render_node, DrmFd, ARGB2101010, ARGB8888, NV12},
+            drm::{node::open_matching_render_node, DrmFd, ARGB2101010, ARGB8888, NV12, P010},
             gbm::{GbmDevice, UseFlags},
             render::{amdgpu::open_test_navi31, inert_texture},
         },
@@ -814,11 +1161,25 @@ mod tests {
             RendererError::UnsupportedFormat
         );
 
-        let nv12 = make_dummy_dmabuf(64, 64, NV12, Modifier::LINEAR, vec![(0, 256), (16384, 256)]);
-        assert_eq!(
-            import_dmabuf_texture(&dev1, &nv12).unwrap_err(),
-            RendererError::UnsupportedFormat
-        );
+        // Invalid two-plane linear YUV dma-bufs: odd dimensions, wrong plane count, unaligned chroma offset/stride.
+        for (w, h, planes) in [
+            (63, 64, vec![(0, 256), (16384, 256)]),
+            (64, 63, vec![(0, 256), (16384, 256)]),
+            (64, 64, vec![(0, 256)]),
+            (64, 64, vec![(0, 256), (16384 + 128, 256)]),
+            (64, 64, vec![(0, 256), (16384, 260)]),
+        ] {
+            let bad_nv12 = make_dummy_dmabuf(w, h, NV12, Modifier::LINEAR, planes.clone());
+            assert_eq!(
+                import_dmabuf_texture(&dev1, &bad_nv12).unwrap_err(),
+                RendererError::UnsupportedFormat
+            );
+            let bad_p010 = make_dummy_dmabuf(w, h, P010, Modifier::LINEAR, planes);
+            assert_eq!(
+                import_dmabuf_texture(&dev1, &bad_p010).unwrap_err(),
+                RendererError::UnsupportedFormat
+            );
+        }
 
         let unsupported_out =
             make_dummy_dmabuf(64, 64, ARGB2101010, Modifier::LINEAR, vec![(0, 256)]);
@@ -1012,5 +1373,108 @@ mod tests {
         assert!(!view.is_external);
         assert_eq!(view.default_clear_color, [0.0, 0.0, 0.0, 0.0]);
         assert!(view.dmabuf_fds.is_none());
+    }
+
+    #[test]
+    fn live_import_linear_nv12_and_p010_dmabuf_on_navi31() {
+        let Some(dev) = open_test_navi31() else {
+            return;
+        };
+
+        let w = 64u32;
+        let h = 32u32;
+        let cw = w / 2;
+        let ch = h / 2;
+
+        let nv12_luma: Vec<u8> = (0..(w * h) as usize)
+            .map(|i| ((i * 7) & 0xFF) as u8)
+            .collect();
+        let nv12_chroma: Vec<u8> = (0..(cw * ch * 2) as usize)
+            .map(|i| ((i * 11 + 3) & 0xFF) as u8)
+            .collect();
+
+        let mut p010_luma = Vec::with_capacity((w * h * 2) as usize);
+        for i in 0..(w * h) as usize {
+            let sample = (((i * 13) & 0x3FF) as u16) << 6;
+            p010_luma.extend_from_slice(&sample.to_le_bytes());
+        }
+        let mut p010_chroma = Vec::with_capacity((cw * ch * 4) as usize);
+        for i in 0..(cw * ch * 2) as usize {
+            let sample = (((i * 19 + 5) & 0x3FF) as u16) << 6;
+            p010_chroma.extend_from_slice(&sample.to_le_bytes());
+        }
+
+        let cases = [
+            (
+                DrmFourcc::Nv12,
+                YUV_BT709_LIMITED_8,
+                LinearTexFormat::R8Unorm,
+                LinearTexFormat::Rg88Unorm,
+                &nv12_luma[..],
+                &nv12_chroma[..],
+            ),
+            (
+                DrmFourcc::P010,
+                YUV_BT709_LIMITED_10,
+                LinearTexFormat::R16Unorm,
+                LinearTexFormat::Rg1616Unorm,
+                &p010_luma[..],
+                &p010_chroma[..],
+            ),
+        ];
+
+        for (fourcc, expected_yuv_mode, luma_fmt, chroma_fmt, luma_rows, chroma_rows) in cases {
+            for disjoint in [false, true] {
+                let dmabuf = make_test_linear_yuv_dmabuf(
+                    dev.raw_fd(),
+                    fourcc,
+                    w,
+                    h,
+                    luma_rows,
+                    chroma_rows,
+                    disjoint,
+                )
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "make_test_linear_yuv_dmabuf({fourcc:?}, disjoint={disjoint}) failed: {e}"
+                    )
+                });
+
+                let tex = import_dmabuf_texture(&dev, &dmabuf).unwrap_or_else(|e| {
+                    panic!("import_dmabuf_texture({fourcc:?}, disjoint={disjoint}) failed: {e}")
+                });
+
+                assert_eq!(tex.device_id, dev.device_id());
+                assert!(tex.bo.is_foreign());
+                assert!(tex.is_opaque_format);
+                assert_eq!(tex.yuv_mode(), expected_yuv_mode);
+                assert_eq!(tex.yuv_size(), [w as f32, h as f32]);
+                assert_eq!(tex.dmabuf_fds.len(), if disjoint { 2 } else { 1 });
+                assert_eq!(tex.surface.width, w);
+                assert_eq!(tex.surface.height, h);
+                assert_eq!(tex.surface.va % GFX11_LINEAR_ALIGN_BYTES, 0);
+                assert_eq!(tex.surface.stride_bytes % 256, 0);
+                assert_eq!(tex.img_rsrc, build_sq_img_rsrc_linear(tex.surface, luma_fmt).unwrap());
+
+                let chroma_bo = tex.chroma_bo.as_ref().expect("YUV texture has chroma_bo");
+                assert!(chroma_bo.is_foreign());
+                if disjoint {
+                    assert_ne!(tex.bo.handle(), chroma_bo.handle());
+                } else {
+                    assert_eq!(tex.bo.handle(), chroma_bo.handle());
+                }
+                let chroma_surface = LinearSurfaceDesc {
+                    va: chroma_bo.va().expect("chroma_bo VA") + u64::from(dmabuf.planes[1].offset),
+                    width: cw,
+                    height: ch,
+                    stride_bytes: dmabuf.planes[1].stride,
+                };
+                assert_eq!(
+                    tex.chroma_img_rsrc,
+                    Some(build_sq_img_rsrc_linear(chroma_surface, chroma_fmt).unwrap())
+                );
+                assert!(downcast_texture(&tex, dev.device_id()).is_some());
+            }
+        }
     }
 }

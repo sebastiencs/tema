@@ -787,10 +787,14 @@ impl Renderer for AmdGpuRenderer {
         Ok(Rc::new(AmdGpuTexture {
             device_id: self.ctx.device.device_id(),
             bo: target.bo,
+            chroma_bo: None,
             surface: target.surface,
             format: LinearColorFormat::Argb8888,
             img_rsrc,
+            chroma_img_rsrc: None,
             is_opaque_format: false,
+            yuv_mode: 0,
+            yuv_size: [0.0, 0.0],
             dmabuf_fds: Rc::new(Vec::new()),
         }))
     }
