@@ -27,7 +27,7 @@ use super::{
     memory::{BoDomain, GpuBo},
     pipeline::{
         emit_bind_color_target, emit_bind_shaders, emit_blend_mode, emit_draw_quad,
-        emit_gs_user_data, emit_ps_user_data, emit_scissor, ScissorRect,
+        emit_gs_user_data, emit_ps_user_data, emit_scissor, GpuShader, ScissorRect,
     },
     pm4::Pm4Builder,
     regs::BlendMode,
@@ -46,6 +46,14 @@ pub(super) struct PreparedTexturedDraw {
     pub ps_ubo_va: Option<u64>,
     pub img_rsrc: [u32; 8],
     pub alpha: f32,
+    pub scissors: Vec<ScissorRect>,
+}
+
+pub(super) struct PreparedColorTexturedDraw {
+    pub shader: Rc<GpuShader>,
+    pub quad_ubo_va: u64,
+    pub ps_ubo_va: u64,
+    pub img_rsrc: [u32; 8],
     pub scissors: Vec<ScissorRect>,
 }
 
@@ -86,6 +94,7 @@ pub(super) struct PreparedBlurOp {
 
 pub(super) enum RenderOp {
     Textured(PreparedTexturedDraw),
+    ColorTextured(PreparedColorTexturedDraw),
     Border(PreparedEffectDraw),
     Shadow(PreparedEffectDraw),
     Dim(PreparedEffectDraw),

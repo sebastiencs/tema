@@ -12,10 +12,15 @@ use std::{
 use drm::{buffer::DrmFourcc, control::Device as DrmControlDevice};
 
 use crate::{
+    color::{ColorRepresentation, ColorTransform, TransferFunction, YuvConversion},
     dmabuf::{DmaBuf, DmaBufId, DMA_BUF_SYNC_READ, DMA_BUF_SYNC_WRITE},
     drm::Modifier,
     region::{DamageRegion, RectI},
     render::{
+        blend::{create_regions, encode_from_linear, intersect_damage, retarget_elements},
+        color_pipeline::{
+            color_uniforms, TexturePipelineKey, ALPHA_PREMUL_ELECTRICAL, YUV_BT709_LIMITED_10,
+        },
         effective_alpha, FormatSupport, FrameElement, GraphicsApi, OffscreenTarget,
         OutputFrameRecipe, RenderCompletion, RenderFrame, RenderSyncMode, RenderTarget, Renderer,
         RendererCapabilities, RendererError, ShmImage, Texture, TextureMask,
@@ -26,14 +31,16 @@ use crate::{
 
 use super::{
     descriptors::{
-        build_cb_color0_linear, build_sq_img_rsrc_linear, build_sq_img_samp_2d, LinearColorFormat,
-        LinearSurfaceDesc, LinearTexFormat, SamplerFilter, GFX11_LINEAR_ALIGN_BYTES,
+        build_cb_color0_linear, build_sq_img_rsrc_linear, build_sq_img_samp_2d, CbColorTargetRegs,
+        LinearColorFormat, LinearSurfaceDesc, LinearTexFormat, SamplerFilter,
+        GFX11_LINEAR_ALIGN_BYTES, GFX11_MAX_DIM,
     },
     device::AmdGpuDevice,
     effects::{
         emit_blur_op, emit_gs_user_data_ubo, emit_ps_img_ubo_user_data, emit_ps_tex_user_data,
         make_quad_uniforms, masked_texture_ps_uniforms, prepare_effect, upload_quad_ubo_with_va,
-        upload_ubo_bytes_with_va, PreparedEffectDraw, PreparedTexturedDraw, RenderOp,
+        upload_ubo_bytes_with_va, PreparedColorTexturedDraw, PreparedEffectDraw,
+        PreparedTexturedDraw, RenderOp,
     },
     ioctl::monotonic_deadline_nsec,
     memory::{BoDomain, GpuBo},
@@ -46,9 +53,10 @@ use super::{
     resources::{
         attach_implicit_fence, create_offscreen_target, downcast_texture,
         export_implicit_read_waits, import_dmabuf_output_target, import_dmabuf_texture,
-        import_shm_texture, resolve_target, upload_rgba_texture, AmdGpuTexture,
+        import_shm_texture, resolve_target, upload_rgba_texture, AmdGpuTexture, TargetView,
     },
     shaders_basic::{Basic3dContext, QuadVertexUniforms},
+    shaders_color::{ColorShaderCache, ColorShaderKey, ColorTexturePsUniforms},
     shaders_effects::EffectShaders,
     submit::{PendingFrame, SubmitRequest},
     sync::SyncObj,
@@ -59,8 +67,73 @@ const DROP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const SYNC_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const ACQUIRE_CPU_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
 
+struct BlendTarget {
+    bo: Rc<GpuBo>,
+    surface: LinearSurfaceDesc,
+    cb_regs: CbColorTargetRegs,
+    img_rsrc: [u32; 8],
+}
+
+struct FrameResources {
+    ubo_bos: Vec<GpuBo>,
+    scratch_bos: Vec<GpuBo>,
+    sampled_bos: Vec<Rc<GpuBo>>,
+    foreign_read_bos: Vec<u32>,
+    sampled_dmabuf_fds: Vec<Rc<Vec<OwnedFd>>>,
+    seen_raw_fds: HashSet<RawFd>,
+}
+
+impl FrameResources {
+    fn with_capacity(element_count: usize) -> Self {
+        Self {
+            ubo_bos: Vec::with_capacity(element_count + 1),
+            scratch_bos: Vec::new(),
+            sampled_bos: Vec::with_capacity(element_count),
+            foreign_read_bos: Vec::new(),
+            sampled_dmabuf_fds: Vec::new(),
+            seen_raw_fds: HashSet::new(),
+        }
+    }
+
+    fn record_texture(&mut self, tex: &AmdGpuTexture) {
+        self.sampled_bos.push(Rc::clone(&tex.bo));
+        if tex.bo.is_foreign() {
+            self.foreign_read_bos.push(tex.bo.handle());
+        }
+        if let Some(ref chroma_bo) = tex.chroma_bo {
+            self.sampled_bos.push(Rc::clone(chroma_bo));
+            if chroma_bo.is_foreign() {
+                self.foreign_read_bos.push(chroma_bo.handle());
+            }
+        }
+        let mut has_new_fd = false;
+        for fd in tex.dmabuf_fds.iter() {
+            if self.seen_raw_fds.insert(fd.as_raw_fd()) {
+                has_new_fd = true;
+            }
+        }
+        if has_new_fd {
+            self.sampled_dmabuf_fds.push(Rc::clone(&tex.dmabuf_fds));
+        }
+    }
+}
+
+fn collect_sampled_fd_refs(sampled_dmabuf_fds: &[Rc<Vec<OwnedFd>>]) -> Vec<&OwnedFd> {
+    let mut seen = HashSet::new();
+    let mut refs = Vec::new();
+    for fds in sampled_dmabuf_fds {
+        for fd in fds.iter() {
+            if seen.insert(fd.as_raw_fd()) {
+                refs.push(fd);
+            }
+        }
+    }
+    refs
+}
+
 pub struct AmdGpuRenderer {
-    // Field order matters for Drop! `pending_frames` drops BEFORE `ctx` and `effect_shaders` (and we also drain in Drop::drop).
+    // Field order matters for Drop! `pending_frames` drops BEFORE `ctx`, `effect_shaders`,
+    // `color_shaders`, and `blend_target` (and we also drain in Drop::drop).
     pending_frames: Vec<PendingFrame>,
     pending_acquires: Vec<SyncObj>,
     dmabuf_textures: HashMap<DmaBufId, Weak<dyn Texture>>,
@@ -68,6 +141,8 @@ pub struct AmdGpuRenderer {
     implicit_sync_supported: bool,
     ctx: Basic3dContext,
     effect_shaders: EffectShaders,
+    color_shaders: ColorShaderCache,
+    blend_target: Option<BlendTarget>,
 }
 
 impl Drop for AmdGpuRenderer {
@@ -95,6 +170,7 @@ impl AmdGpuRenderer {
         let device = AmdGpuDevice::open_from_drm(drm.as_fd().as_raw_fd())?;
         let ctx = Basic3dContext::new(device)?;
         let effect_shaders = EffectShaders::compile_and_upload(&ctx.device)?;
+        let color_shaders = ColorShaderCache::new(Rc::clone(&ctx.device));
         let linear = vec![Modifier::LINEAR.as_u64()];
         let format_list = |fourccs: &[DrmFourcc]| -> Vec<FormatSupport> {
             fourccs
@@ -112,6 +188,8 @@ impl AmdGpuRenderer {
                 DrmFourcc::Xbgr2101010,
                 DrmFourcc::Abgr16161616f,
                 DrmFourcc::Xbgr16161616f,
+                DrmFourcc::Nv12,
+                DrmFourcc::P010,
             ]),
             render_formats: format_list(&[
                 DrmFourcc::Argb8888,
@@ -130,6 +208,8 @@ impl AmdGpuRenderer {
             implicit_sync_supported: true,
             ctx,
             effect_shaders,
+            color_shaders,
+            blend_target: None,
         })
     }
 
@@ -259,251 +339,193 @@ impl Renderer for AmdGpuRenderer {
             resolve_target(target, self.ctx.device.device_id(), RendererError::RenderFailed)?;
         let w = target_view.surface.width;
         let h = target_view.surface.height;
-        let w_i32 = w as i32;
         let h_i32 = h as i32;
-        let Some(output_bounds) = RectI::new(0, 0, w_i32, h_i32) else {
+        let Some(output_bounds) = RectI::new(0, 0, w as i32, h_i32) else {
             return Err(RendererError::RenderFailed);
         };
 
-        if frame.linear_blend.is_some() {
-            return Err(RendererError::NotImplemented("amdgpu linear_blend"));
-        }
+        let clear_scissors = compute_clear_scissors(
+            w,
+            h,
+            output_bounds,
+            frame.damage,
+            frame.preserve_contents,
+            frame.presentation_transform,
+        );
+        let clear_color = frame.clear_color.unwrap_or(target_view.default_clear_color);
 
-        let device_id = self.ctx.device.device_id();
-        let mut resolved_textures: Vec<Option<&AmdGpuTexture>> =
-            Vec::with_capacity(frame.recipe.elements.len());
-        for frame_elem in &frame.recipe.elements {
-            match frame_elem {
-                FrameElement::Texture { element, .. } => {
-                    if element.color.is_some() {
-                        return Err(RendererError::NotImplemented("amdgpu color transform"));
-                    }
-                    if element.yuv.is_some() {
-                        return Err(RendererError::NotImplemented("amdgpu yuv"));
-                    }
-                    let tex = downcast_texture(element.texture.as_ref(), device_id);
-                    if let Some(tex) = tex {
-                        if !tex.is_opaque_format && element.alpha_mode != 0 {
-                            return Err(RendererError::NotImplemented("amdgpu alpha_mode"));
-                        }
-                    }
-                    resolved_textures.push(tex);
-                }
-                FrameElement::Effect { .. } => resolved_textures.push(None),
-            }
-        }
+        let mut resources = FrameResources::with_capacity(frame.recipe.elements.len());
+        let mut pm4 = Pm4Builder::new();
+        emit_3d_preamble(&mut pm4, &self.ctx.attr_ring);
 
-        let mut clear_clipped = frame.damage.clone();
-        clear_clipped.intersect_rect(output_bounds);
-        let clear_scissors: Vec<ScissorRect> =
-            if !frame.preserve_contents || clear_clipped.extents() == Some(output_bounds) {
-                vec![ScissorRect { x: 0, y: 0, width: w, height: h }]
-            } else {
-                clear_clipped
+        let sync_mode = frame.sync_mode;
+        let use_linear_blend =
+            matches!(frame.linear_blend, Some(tf) if tf != TransferFunction::ExtLinear);
+
+        if use_linear_blend {
+            let output_tf = frame.linear_blend.unwrap();
+            let regions = create_regions(&frame.recipe.elements, output_bounds, true);
+            let blend_damage = intersect_damage(&regions.blend, frame.damage);
+
+            if !blend_damage.is_empty() {
+                let bt = ensure_blend_target(&self.ctx.device, &mut self.blend_target, w, h)?;
+                let blend_view = TargetView {
+                    bo: Rc::clone(&bt.bo),
+                    surface: bt.surface,
+                    format: LinearColorFormat::Abgr16161616F,
+                    cb_regs: bt.cb_regs,
+                    default_clear_color: [0.0; 4],
+                    dmabuf_fds: None,
+                    is_external: false,
+                };
+                let blend_img_rsrc = bt.img_rsrc;
+                resources.sampled_bos.push(Rc::clone(&bt.bo));
+
+                let mut blend_clipped = blend_damage.clone();
+                blend_clipped.intersect_rect(output_bounds);
+                let blend_clear_scissors: Vec<ScissorRect> = blend_clipped
                     .rects()
                     .iter()
                     .filter_map(|rect| framebuffer_rect(h_i32, *rect, frame.presentation_transform))
                     .filter_map(amdgpu_scissor)
-                    .collect()
-            };
-        let clear_color = frame.clear_color.unwrap_or(target_view.default_clear_color);
+                    .collect();
 
-        let projection = output_projection(w as f32, h as f32, frame.presentation_transform);
-        let mut ubo_bos: Vec<GpuBo> = Vec::with_capacity(frame.recipe.elements.len() + 1);
-        let mut scratch_bos: Vec<GpuBo> = Vec::new();
-        let mut ops: Vec<RenderOp> = Vec::with_capacity(frame.recipe.elements.len());
-        let mut sampled_bos: Vec<Rc<GpuBo>> = Vec::with_capacity(frame.recipe.elements.len());
-        let mut foreign_read_bos: Vec<u32> = Vec::new();
-        let mut sampled_fd_refs: Vec<&OwnedFd> = Vec::new();
-        let mut seen_raw_fds: HashSet<RawFd> = HashSet::new();
+                let retargeted = retarget_elements(&frame.recipe.elements, output_tf);
+                let blend_recipe = OutputFrameRecipe { elements: retargeted };
+                let blend_frame = RenderFrame {
+                    recipe: &blend_recipe,
+                    damage: &blend_damage,
+                    preserve_contents: true,
+                    presentation_transform: frame.presentation_transform,
+                    sync_mode,
+                    clear_color: Some([0.0, 0.0, 0.0, 0.0]),
+                    blur_reference: frame.blur_reference,
+                    linear_blend: Some(output_tf),
+                };
+                prepare_and_emit_pass(
+                    &self.ctx,
+                    &self.effect_shaders,
+                    &mut self.color_shaders,
+                    &mut pm4,
+                    &blend_view,
+                    &blend_frame,
+                    &blend_clear_scissors,
+                    [0.0, 0.0, 0.0, 0.0],
+                    &mut resources,
+                )?;
+                pm4.pws_cb_flush_and_wait(false, false);
 
-        for (frame_elem, resolved_tex) in frame.recipe.elements.iter().zip(resolved_textures) {
-            match frame_elem {
-                FrameElement::Texture { element, .. } => {
-                    let Some(tex) = resolved_tex else {
-                        continue;
-                    };
-                    let Some(item_bounds) =
-                        RectI::new(element.x, element.y, element.width, element.height)
-                    else {
-                        continue;
-                    };
-                    let mut elem_clipped = frame.damage.clone();
-                    elem_clipped.intersect_rect(output_bounds);
-                    elem_clipped.intersect_rect(item_bounds);
-                    elem_clipped.intersect_rect(element.damage.extents().unwrap_or(item_bounds));
-                    if elem_clipped.is_empty() {
-                        continue;
-                    }
-                    let scissors: Vec<ScissorRect> = elem_clipped
-                        .rects()
-                        .iter()
-                        .filter_map(|rect| {
-                            framebuffer_rect(h_i32, *rect, frame.presentation_transform)
-                        })
-                        .filter_map(amdgpu_scissor)
-                        .collect();
-                    if scissors.is_empty() {
-                        continue;
-                    }
+                let direct_damage = intersect_damage(&regions.direct, frame.damage);
+                let direct_frame = RenderFrame {
+                    recipe: frame.recipe,
+                    damage: &direct_damage,
+                    preserve_contents: frame.preserve_contents,
+                    presentation_transform: frame.presentation_transform,
+                    sync_mode,
+                    clear_color: frame.clear_color,
+                    blur_reference: frame.blur_reference,
+                    linear_blend: None,
+                };
+                prepare_and_emit_pass(
+                    &self.ctx,
+                    &self.effect_shaders,
+                    &mut self.color_shaders,
+                    &mut pm4,
+                    &target_view,
+                    &direct_frame,
+                    &clear_scissors,
+                    clear_color,
+                    &mut resources,
+                )?;
 
-                    let ubo = make_quad_uniforms(
-                        element.x as f32,
-                        element.y as f32,
-                        element.width as f32,
-                        element.height as f32,
-                        projection,
-                        element.tex_transform,
-                    );
-                    let quad_ubo_va =
-                        upload_quad_ubo_with_va(&self.ctx, &ubo, &mut ubo_bos, "quad")?;
-                    let alpha = effective_alpha(element.alpha, element.alpha_multiplier);
-                    let ps_ubo_va = if element.mask != TextureMask::None {
-                        let mask_ubo = masked_texture_ps_uniforms(&element.mask, alpha);
-                        Some(upload_ubo_bytes_with_va(
-                            &self.ctx,
-                            &mask_ubo.to_le_bytes(),
-                            &mut ubo_bos,
-                            "masked texture",
-                        )?)
-                    } else {
-                        None
-                    };
-
-                    ops.push(RenderOp::Textured(PreparedTexturedDraw {
-                        quad_ubo_va,
-                        ps_ubo_va,
-                        img_rsrc: tex.img_rsrc,
-                        alpha,
-                        scissors,
-                    }));
-
-                    sampled_bos.push(Rc::clone(&tex.bo));
-                    if tex.bo.is_foreign() {
-                        foreign_read_bos.push(tex.bo.handle());
-                    }
-                    for fd in tex.dmabuf_fds.iter() {
-                        if seen_raw_fds.insert(fd.as_raw_fd()) {
-                            sampled_fd_refs.push(fd);
-                        }
-                    }
-                }
-                FrameElement::Effect { element, .. } => {
-                    if let Some(op) = prepare_effect(
+                if !blend_clear_scissors.is_empty() {
+                    let encode_ct = encode_from_linear(output_tf);
+                    let mut transfer_pk = TexturePipelineKey::from_color(Some(&encode_ct), true);
+                    transfer_pk.alpha_mode = ALPHA_PREMUL_ELECTRICAL;
+                    let transfer_key = ColorShaderKey::from_pipeline_key(transfer_pk, false)
+                        .map_err(|e| {
+                            log::warn!("amdgpu transfer key failed: {e}");
+                            RendererError::RenderFailed
+                        })?;
+                    let transfer_shader =
+                        self.color_shaders
+                            .get_or_compile(transfer_key)
+                            .map_err(|e| {
+                                log::warn!("amdgpu transfer shader failed: {e}");
+                                RendererError::RenderFailed
+                            })?;
+                    let quad_ubo_va = upload_quad_ubo_with_va(
                         &self.ctx,
-                        &target_view,
-                        projection,
-                        &frame,
-                        element,
-                        &mut ubo_bos,
-                        &mut scratch_bos,
-                    )? {
-                        ops.push(op);
+                        &QuadVertexUniforms::fullscreen(),
+                        &mut resources.ubo_bos,
+                        "linear_blend transfer quad",
+                    )?;
+                    let ps_ubo = build_color_ps_uniforms(
+                        &TextureMask::None,
+                        1.0,
+                        Some(&encode_ct),
+                        [0.0, 0.0],
+                        ColorRepresentation::default().yuv_conversion(false),
+                        [0; 8],
+                    );
+                    let ps_ubo_va = upload_ubo_bytes_with_va(
+                        &self.ctx,
+                        &ps_ubo.to_le_bytes(),
+                        &mut resources.ubo_bos,
+                        "linear_blend transfer ps",
+                    )?;
+                    let attr_rsrc = self.ctx.attr_ring.buf_rsrc();
+                    let samp_linear = build_sq_img_samp_2d(SamplerFilter::Linear);
+
+                    emit_bind_shaders(&mut pm4, &self.ctx.gs_1_param, &transfer_shader);
+                    emit_blend_mode(&mut pm4, BlendMode::Premultiplied);
+                    emit_gs_user_data_ubo(&mut pm4, &attr_rsrc, quad_ubo_va);
+                    emit_ps_img_ubo_user_data(&mut pm4, &blend_img_rsrc, &samp_linear, ps_ubo_va);
+                    for &scissor in &blend_clear_scissors {
+                        emit_scissor(&mut pm4, scissor);
+                        emit_draw_quad(&mut pm4);
                     }
                 }
+            } else {
+                let elided_frame = RenderFrame {
+                    recipe: frame.recipe,
+                    damage: frame.damage,
+                    preserve_contents: frame.preserve_contents,
+                    presentation_transform: frame.presentation_transform,
+                    sync_mode,
+                    clear_color: frame.clear_color,
+                    blur_reference: frame.blur_reference,
+                    linear_blend: None,
+                };
+                prepare_and_emit_pass(
+                    &self.ctx,
+                    &self.effect_shaders,
+                    &mut self.color_shaders,
+                    &mut pm4,
+                    &target_view,
+                    &elided_frame,
+                    &clear_scissors,
+                    clear_color,
+                    &mut resources,
+                )?;
             }
-        }
-
-        let mut pm4 = Pm4Builder::new();
-        emit_3d_preamble(&mut pm4, &self.ctx.attr_ring);
-        emit_bind_color_target(&mut pm4, &target_view.cb_regs, w, h);
-
-        let attr_rsrc = self.ctx.attr_ring.buf_rsrc();
-
-        if !clear_scissors.is_empty() {
-            let clear_ubo_bo = self
-                .ctx
-                .upload_quad_ubo(&QuadVertexUniforms::fullscreen())
-                .map_err(|e| {
-                    log::warn!("amdgpu clear UBO upload failed: {e}");
-                    RendererError::RenderFailed
-                })?;
-            let clear_ubo_va = clear_ubo_bo.va().ok_or(RendererError::RenderFailed)?;
-            ubo_bos.push(clear_ubo_bo);
-
-            emit_bind_shaders(&mut pm4, &self.ctx.gs_no_param, &self.ctx.ps_solid_fp16);
-            emit_blend_mode(&mut pm4, BlendMode::None);
-            emit_gs_user_data_ubo(&mut pm4, &attr_rsrc, clear_ubo_va);
-            emit_ps_user_data(
+        } else {
+            prepare_and_emit_pass(
+                &self.ctx,
+                &self.effect_shaders,
+                &mut self.color_shaders,
                 &mut pm4,
-                0,
-                &[
-                    clear_color[0].to_bits(),
-                    clear_color[1].to_bits(),
-                    clear_color[2].to_bits(),
-                    clear_color[3].to_bits(),
-                ],
-            );
-            for scissor in clear_scissors {
-                emit_scissor(&mut pm4, scissor);
-                emit_draw_quad(&mut pm4);
-            }
-        }
-
-        if !ops.is_empty() {
-            let samp_linear = build_sq_img_samp_2d(SamplerFilter::Linear);
-            for op in &ops {
-                match op {
-                    RenderOp::Textured(draw) => {
-                        let ps = if draw.ps_ubo_va.is_some() {
-                            &self.effect_shaders.ps_masked_tex
-                        } else {
-                            &self.ctx.ps_tex_fp16
-                        };
-                        emit_bind_shaders(&mut pm4, &self.ctx.gs_1_param, ps);
-                        emit_blend_mode(&mut pm4, BlendMode::Premultiplied);
-                        emit_gs_user_data_ubo(&mut pm4, &attr_rsrc, draw.quad_ubo_va);
-                        if let Some(ps_ubo_va) = draw.ps_ubo_va {
-                            emit_ps_img_ubo_user_data(
-                                &mut pm4,
-                                &draw.img_rsrc,
-                                &samp_linear,
-                                ps_ubo_va,
-                            );
-                        } else {
-                            emit_ps_tex_user_data(
-                                &mut pm4,
-                                &draw.img_rsrc,
-                                &samp_linear,
-                                draw.alpha,
-                                0,
-                            );
-                        }
-                        for &scissor in &draw.scissors {
-                            emit_scissor(&mut pm4, scissor);
-                            emit_draw_quad(&mut pm4);
-                        }
-                    }
-                    RenderOp::Border(draw) => emit_solid_effect_draw(
-                        &mut pm4,
-                        &self.ctx.gs_1_param,
-                        &self.effect_shaders.ps_border,
-                        &attr_rsrc,
-                        draw,
-                    ),
-                    RenderOp::Shadow(draw) => emit_solid_effect_draw(
-                        &mut pm4,
-                        &self.ctx.gs_1_param,
-                        &self.effect_shaders.ps_shadow,
-                        &attr_rsrc,
-                        draw,
-                    ),
-                    RenderOp::Dim(draw) => emit_solid_effect_draw(
-                        &mut pm4,
-                        &self.ctx.gs_1_param,
-                        &self.effect_shaders.ps_dim,
-                        &attr_rsrc,
-                        draw,
-                    ),
-                    RenderOp::Blur(blur) => {
-                        emit_blur_op(&mut pm4, &self.ctx, &self.effect_shaders, &target_view, blur);
-                    }
-                }
-            }
+                &target_view,
+                &frame,
+                &clear_scissors,
+                clear_color,
+                &mut resources,
+            )?;
         }
 
         pm4.pws_cb_flush_and_wait(false, false);
 
+        let sampled_fd_refs = collect_sampled_fd_refs(&resources.sampled_dmabuf_fds);
         let implicit_waits = export_implicit_read_waits(
             &self.ctx.device,
             &sampled_fd_refs,
@@ -520,14 +542,20 @@ impl Renderer for AmdGpuRenderer {
         let target_dmabuf_fds = target_view.dmabuf_fds;
         let pending = self.submit_pm4_with_sync(
             &mut pm4,
-            &foreign_read_bos,
+            &resources.foreign_read_bos,
             foreign_write_bos,
             &wait_handles,
-            Box::new((ubo_bos, scratch_bos, sampled_bos, target_view.bo, wait_objs)),
+            Box::new((
+                resources.ubo_bos,
+                resources.scratch_bos,
+                resources.sampled_bos,
+                target_view.bo,
+                wait_objs,
+            )),
             RendererError::RenderFailed,
         )?;
 
-        match frame.sync_mode {
+        match sync_mode {
             RenderSyncMode::BlockingFinishFallback => {
                 pending.wait_cpu(SYNC_WAIT_TIMEOUT).map_err(|e| {
                     log::warn!("amdgpu blocking finish wait failed: {e}");
@@ -857,6 +885,360 @@ fn wait_acquire_on_cpu(acquire: &AcquireSync) -> Result<(), RendererError> {
     }
 }
 
+fn ensure_blend_target<'a>(
+    device: &Rc<AmdGpuDevice>,
+    slot: &'a mut Option<BlendTarget>,
+    width: u32,
+    height: u32,
+) -> Result<&'a BlendTarget, RendererError> {
+    let needs_alloc = match slot.as_ref() {
+        Some(bt) => bt.surface.width != width || bt.surface.height != height,
+        None => true,
+    };
+    if needs_alloc {
+        if width == 0 || height == 0 || width > GFX11_MAX_DIM || height > GFX11_MAX_DIM {
+            return Err(RendererError::RenderFailed);
+        }
+        let stride_u64 = u64::from(width)
+            .checked_mul(8)
+            .ok_or(RendererError::RenderFailed)?
+            .next_multiple_of(GFX11_LINEAR_ALIGN_BYTES);
+        let stride_bytes = u32::try_from(stride_u64).map_err(|_| RendererError::RenderFailed)?;
+        let size = u64::from(stride_bytes)
+            .checked_mul(u64::from(height))
+            .ok_or(RendererError::RenderFailed)?
+            .max(4096);
+        let bo = device
+            .alloc_bo(BoDomain::Vram, VaZone::Main, size, GFX11_LINEAR_ALIGN_BYTES, false, false)
+            .map_err(|e| {
+                log::warn!("amdgpu blend target BO allocation failed: {e}");
+                RendererError::RenderFailed
+            })?;
+        let va = bo.va().ok_or(RendererError::RenderFailed)?;
+        let surface = LinearSurfaceDesc { va, width, height, stride_bytes };
+        let cb_regs =
+            build_cb_color0_linear(surface, LinearColorFormat::Abgr16161616F).map_err(|e| {
+                log::warn!("amdgpu blend target CB descriptor failed: {e}");
+                RendererError::RenderFailed
+            })?;
+        let img_rsrc = build_sq_img_rsrc_linear(
+            surface,
+            LinearTexFormat::Color(LinearColorFormat::Abgr16161616F),
+        )
+        .map_err(|e| {
+            log::warn!("amdgpu blend target SQ_IMG_RSRC failed: {e}");
+            RendererError::RenderFailed
+        })?;
+        *slot = Some(BlendTarget { bo: Rc::new(bo), surface, cb_regs, img_rsrc });
+    }
+    Ok(slot.as_ref().expect("blend target just initialized"))
+}
+
+fn compute_clear_scissors(
+    w: u32,
+    h: u32,
+    output_bounds: RectI,
+    damage: &DamageRegion,
+    preserve_contents: bool,
+    presentation_transform: OutputPresentationTransform,
+) -> Vec<ScissorRect> {
+    let mut clear_clipped = damage.clone();
+    clear_clipped.intersect_rect(output_bounds);
+    if !preserve_contents || clear_clipped.extents() == Some(output_bounds) {
+        vec![ScissorRect { x: 0, y: 0, width: w, height: h }]
+    } else {
+        let h_i32 = h as i32;
+        clear_clipped
+            .rects()
+            .iter()
+            .filter_map(|rect| framebuffer_rect(h_i32, *rect, presentation_transform))
+            .filter_map(amdgpu_scissor)
+            .collect()
+    }
+}
+
+fn build_color_ps_uniforms(
+    mask: &TextureMask,
+    alpha: f32,
+    color: Option<&ColorTransform>,
+    yuv_size: [f32; 2],
+    yuv_conversion: YuvConversion,
+    chroma_img_rsrc: [u32; 8],
+) -> ColorTexturePsUniforms {
+    let mask_ubo = masked_texture_ps_uniforms(mask, alpha);
+    let cu = color_uniforms(color);
+    ColorTexturePsUniforms {
+        outer_rect: mask_ubo.outer_rect,
+        inner_rect: mask_ubo.inner_rect,
+        radii_powers: mask_ubo.radii_powers,
+        alpha_pad: mask_ubo.params,
+        clip_mode_pad: mask_ubo.clip_mode_pad,
+        color_matrix: cu.matrix,
+        tf_params: [
+            cu.src_bt1886_lb_over_lw,
+            cu.dst_bt1886_lb_over_lw,
+            cu.src_power_exponent,
+            cu.dst_power_exponent,
+        ],
+        tonemap_params: [
+            cu.tonemap_max,
+            cu.tonemap_dst_max,
+            cu.tonemap_dst_min,
+            cu.tonemap_dst_ref,
+        ],
+        tonemap_to_lms: cu.tonemap_to_lms,
+        tonemap_from_lms: cu.tonemap_from_lms,
+        yuv_size_site: [yuv_size[0], yuv_size[1], yuv_conversion.site[0], yuv_conversion.site[1]],
+        yuv_rows: yuv_conversion.rows,
+        chroma_img_rsrc,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_and_emit_pass(
+    ctx: &Basic3dContext,
+    effect_shaders: &EffectShaders,
+    color_shaders: &mut ColorShaderCache,
+    pm4: &mut Pm4Builder,
+    target_view: &TargetView,
+    pass_frame: &RenderFrame<'_>,
+    clear_scissors: &[ScissorRect],
+    clear_color: [f32; 4],
+    resources: &mut FrameResources,
+) -> Result<(), RendererError> {
+    let device_id = ctx.device.device_id();
+    let w = target_view.surface.width;
+    let h = target_view.surface.height;
+    let w_i32 = w as i32;
+    let h_i32 = h as i32;
+    let Some(output_bounds) = RectI::new(0, 0, w_i32, h_i32) else {
+        return Err(RendererError::RenderFailed);
+    };
+    let projection = output_projection(w as f32, h as f32, pass_frame.presentation_transform);
+    let mut ops: Vec<RenderOp> = Vec::with_capacity(pass_frame.recipe.elements.len());
+
+    for frame_elem in &pass_frame.recipe.elements {
+        match frame_elem {
+            FrameElement::Texture { element, .. } => {
+                let Some(tex) = downcast_texture(element.texture.as_ref(), device_id) else {
+                    continue;
+                };
+                let mut key = TexturePipelineKey::from_color(element.color.as_deref(), true);
+                key.yuv_mode = tex.yuv_mode;
+                if !tex.is_opaque_format {
+                    key.alpha_mode = element.alpha_mode;
+                }
+                if !key.is_admitted() {
+                    return Err(RendererError::RenderFailed);
+                }
+
+                let Some(item_bounds) =
+                    RectI::new(element.x, element.y, element.width, element.height)
+                else {
+                    continue;
+                };
+                let mut elem_clipped = pass_frame.damage.clone();
+                elem_clipped.intersect_rect(output_bounds);
+                elem_clipped.intersect_rect(item_bounds);
+                elem_clipped.intersect_rect(element.damage.extents().unwrap_or(item_bounds));
+                if elem_clipped.is_empty() {
+                    continue;
+                }
+                let scissors: Vec<ScissorRect> = elem_clipped
+                    .rects()
+                    .iter()
+                    .filter_map(|rect| {
+                        framebuffer_rect(h_i32, *rect, pass_frame.presentation_transform)
+                    })
+                    .filter_map(amdgpu_scissor)
+                    .collect();
+                if scissors.is_empty() {
+                    continue;
+                }
+
+                let ubo = make_quad_uniforms(
+                    element.x as f32,
+                    element.y as f32,
+                    element.width as f32,
+                    element.height as f32,
+                    projection,
+                    element.tex_transform,
+                );
+                let quad_ubo_va =
+                    upload_quad_ubo_with_va(ctx, &ubo, &mut resources.ubo_bos, "quad")?;
+                let alpha = effective_alpha(element.alpha, element.alpha_multiplier);
+
+                if key.selects_current_shader() {
+                    let ps_ubo_va = if element.mask != TextureMask::None {
+                        let mask_ubo = masked_texture_ps_uniforms(&element.mask, alpha);
+                        Some(upload_ubo_bytes_with_va(
+                            ctx,
+                            &mask_ubo.to_le_bytes(),
+                            &mut resources.ubo_bos,
+                            "masked texture",
+                        )?)
+                    } else {
+                        None
+                    };
+                    ops.push(RenderOp::Textured(PreparedTexturedDraw {
+                        quad_ubo_va,
+                        ps_ubo_va,
+                        img_rsrc: tex.img_rsrc,
+                        alpha,
+                        scissors,
+                    }));
+                } else {
+                    let color_key =
+                        ColorShaderKey::from_pipeline_key(key, element.mask != TextureMask::None)
+                            .map_err(|e| {
+                            log::warn!("amdgpu invalid color shader key: {e}");
+                            RendererError::RenderFailed
+                        })?;
+                    let shader = color_shaders.get_or_compile(color_key).map_err(|e| {
+                        log::warn!("amdgpu color shader compile failed: {e}");
+                        RendererError::RenderFailed
+                    })?;
+                    let yuv_conversion = element.yuv.unwrap_or_else(|| {
+                        ColorRepresentation::default()
+                            .yuv_conversion(tex.yuv_mode == YUV_BT709_LIMITED_10)
+                    });
+                    let ps_ubo = build_color_ps_uniforms(
+                        &element.mask,
+                        alpha,
+                        element.color.as_deref(),
+                        tex.yuv_size,
+                        yuv_conversion,
+                        tex.chroma_img_rsrc.unwrap_or([0; 8]),
+                    );
+                    let ps_ubo_va = upload_ubo_bytes_with_va(
+                        ctx,
+                        &ps_ubo.to_le_bytes(),
+                        &mut resources.ubo_bos,
+                        "color texture",
+                    )?;
+                    ops.push(RenderOp::ColorTextured(PreparedColorTexturedDraw {
+                        shader,
+                        quad_ubo_va,
+                        ps_ubo_va,
+                        img_rsrc: tex.img_rsrc,
+                        scissors,
+                    }));
+                }
+
+                resources.record_texture(tex);
+            }
+            FrameElement::Effect { element, .. } => {
+                if let Some(op) = prepare_effect(
+                    ctx,
+                    target_view,
+                    projection,
+                    pass_frame,
+                    element,
+                    &mut resources.ubo_bos,
+                    &mut resources.scratch_bos,
+                )? {
+                    ops.push(op);
+                }
+            }
+        }
+    }
+
+    emit_bind_color_target(pm4, &target_view.cb_regs, w, h);
+    let attr_rsrc = ctx.attr_ring.buf_rsrc();
+
+    if !clear_scissors.is_empty() {
+        let clear_ubo_bo = ctx
+            .upload_quad_ubo(&QuadVertexUniforms::fullscreen())
+            .map_err(|e| {
+                log::warn!("amdgpu clear UBO upload failed: {e}");
+                RendererError::RenderFailed
+            })?;
+        let clear_ubo_va = clear_ubo_bo.va().ok_or(RendererError::RenderFailed)?;
+        resources.ubo_bos.push(clear_ubo_bo);
+
+        emit_bind_shaders(pm4, &ctx.gs_no_param, &ctx.ps_solid_fp16);
+        emit_blend_mode(pm4, BlendMode::None);
+        emit_gs_user_data_ubo(pm4, &attr_rsrc, clear_ubo_va);
+        emit_ps_user_data(
+            pm4,
+            0,
+            &[
+                clear_color[0].to_bits(),
+                clear_color[1].to_bits(),
+                clear_color[2].to_bits(),
+                clear_color[3].to_bits(),
+            ],
+        );
+        for &scissor in clear_scissors {
+            emit_scissor(pm4, scissor);
+            emit_draw_quad(pm4);
+        }
+    }
+
+    if !ops.is_empty() {
+        let samp_linear = build_sq_img_samp_2d(SamplerFilter::Linear);
+        for op in &ops {
+            match op {
+                RenderOp::Textured(draw) => {
+                    let ps = if draw.ps_ubo_va.is_some() {
+                        &effect_shaders.ps_masked_tex
+                    } else {
+                        &ctx.ps_tex_fp16
+                    };
+                    emit_bind_shaders(pm4, &ctx.gs_1_param, ps);
+                    emit_blend_mode(pm4, BlendMode::Premultiplied);
+                    emit_gs_user_data_ubo(pm4, &attr_rsrc, draw.quad_ubo_va);
+                    if let Some(ps_ubo_va) = draw.ps_ubo_va {
+                        emit_ps_img_ubo_user_data(pm4, &draw.img_rsrc, &samp_linear, ps_ubo_va);
+                    } else {
+                        emit_ps_tex_user_data(pm4, &draw.img_rsrc, &samp_linear, draw.alpha, 0);
+                    }
+                    for &scissor in &draw.scissors {
+                        emit_scissor(pm4, scissor);
+                        emit_draw_quad(pm4);
+                    }
+                }
+                RenderOp::ColorTextured(draw) => {
+                    emit_bind_shaders(pm4, &ctx.gs_1_param, &draw.shader);
+                    emit_blend_mode(pm4, BlendMode::Premultiplied);
+                    emit_gs_user_data_ubo(pm4, &attr_rsrc, draw.quad_ubo_va);
+                    emit_ps_img_ubo_user_data(pm4, &draw.img_rsrc, &samp_linear, draw.ps_ubo_va);
+                    for &scissor in &draw.scissors {
+                        emit_scissor(pm4, scissor);
+                        emit_draw_quad(pm4);
+                    }
+                }
+                RenderOp::Border(draw) => emit_solid_effect_draw(
+                    pm4,
+                    &ctx.gs_1_param,
+                    &effect_shaders.ps_border,
+                    &attr_rsrc,
+                    draw,
+                ),
+                RenderOp::Shadow(draw) => emit_solid_effect_draw(
+                    pm4,
+                    &ctx.gs_1_param,
+                    &effect_shaders.ps_shadow,
+                    &attr_rsrc,
+                    draw,
+                ),
+                RenderOp::Dim(draw) => emit_solid_effect_draw(
+                    pm4,
+                    &ctx.gs_1_param,
+                    &effect_shaders.ps_dim,
+                    &attr_rsrc,
+                    draw,
+                ),
+                RenderOp::Blur(blur) => {
+                    emit_blur_op(pm4, ctx, effect_shaders, target_view, blur);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn emit_solid_effect_draw(
     pm4: &mut Pm4Builder,
     gs: &GpuShader,
@@ -916,7 +1298,7 @@ mod tests {
     use {
         super::*,
         crate::{
-            color::{ColorTransform, TransferFunction, YuvConversion},
+            color::{ColorTransform, TransferFunction},
             config::RoundingPower,
             region::DamageRegion,
             render::{
@@ -928,7 +1310,7 @@ mod tests {
     };
 
     #[test]
-    fn amdgpu_renderer_capabilities_api_and_not_implemented_guards() {
+    fn amdgpu_renderer_capabilities_api_and_all_formats_advertised() {
         let Some(dev) = open_test_navi31() else {
             return;
         };
@@ -951,6 +1333,8 @@ mod tests {
                 FormatSupport { fourcc: DrmFourcc::Xbgr2101010, modifiers: linear.clone() },
                 FormatSupport { fourcc: DrmFourcc::Abgr16161616f, modifiers: linear.clone() },
                 FormatSupport { fourcc: DrmFourcc::Xbgr16161616f, modifiers: linear.clone() },
+                FormatSupport { fourcc: DrmFourcc::Nv12, modifiers: linear.clone() },
+                FormatSupport { fourcc: DrmFourcc::P010, modifiers: linear.clone() },
             ]
         );
         assert_eq!(
@@ -1032,13 +1416,10 @@ mod tests {
                 )
             };
 
-        // linear_blend -> NotImplemented
-        assert!(matches!(
-            render_recipe(&mut renderer, Vec::new(), Some(TransferFunction::St2084Pq)),
-            Err(RendererError::NotImplemented(_))
-        ));
+        // linear_blend -> succeeds in M5
+        assert!(render_recipe(&mut renderer, Vec::new(), Some(TransferFunction::St2084Pq)).is_ok());
 
-        // Effect (DimOverlay) -> succeeds in M4
+        // Effect (DimOverlay) -> succeeds
         let clip = RootSurfaceClip::new(rect, 0, RoundingPower::DEFAULT);
         assert!(render_recipe(
             &mut renderer,
@@ -1050,7 +1431,7 @@ mod tests {
         )
         .is_ok());
 
-        // Non-None TextureMask -> succeeds in M4
+        // Non-None TextureMask -> succeeds
         let mut masked = base_elem(Rc::clone(&argb_tex));
         masked.mask = TextureMask::RoundedClip { clip };
         assert!(render_recipe(
@@ -1069,43 +1450,42 @@ mod tests {
         )
         .is_ok());
 
-        // color -> NotImplemented
+        // color -> succeeds in M5
         let mut colored = base_elem(Rc::clone(&argb_tex));
         colored.color = Some(Rc::new(ColorTransform::transfer(
             TransferFunction::CompoundPower24,
             TransferFunction::Gamma22,
         )));
-        assert!(matches!(
-            render_recipe(
-                &mut renderer,
-                vec![FrameElement::Texture { phase: FramePhase::Content, element: colored }],
-                None,
-            ),
-            Err(RendererError::NotImplemented(_))
-        ));
+        assert!(render_recipe(
+            &mut renderer,
+            vec![FrameElement::Texture { phase: FramePhase::Content, element: colored }],
+            None,
+        )
+        .is_ok());
 
-        // yuv -> NotImplemented
-        let mut yuv_elem = base_elem(Rc::clone(&argb_tex));
-        yuv_elem.yuv = Some(YuvConversion { rows: [[1.0, 0.0, 0.0, 0.0]; 3], site: [0.0, 0.0] });
-        assert!(matches!(
-            render_recipe(
-                &mut renderer,
-                vec![FrameElement::Texture { phase: FramePhase::Content, element: yuv_elem }],
-                None,
-            ),
-            Err(RendererError::NotImplemented(_))
-        ));
+        // non-zero alpha_mode on ARGB8888 -> succeeds in M5
+        let mut optical_alpha_mode = base_elem(Rc::clone(&argb_tex));
+        optical_alpha_mode.alpha_mode = 1;
+        assert!(render_recipe(
+            &mut renderer,
+            vec![FrameElement::Texture { phase: FramePhase::Content, element: optical_alpha_mode }],
+            None,
+        )
+        .is_ok());
 
-        // non-zero alpha_mode on ARGB8888 -> NotImplemented
-        let mut bad_alpha_mode = base_elem(Rc::clone(&argb_tex));
-        bad_alpha_mode.alpha_mode = 1;
+        // invalid alpha_mode (> ALPHA_STRAIGHT) -> RenderFailed
+        let mut invalid_alpha_mode = base_elem(Rc::clone(&argb_tex));
+        invalid_alpha_mode.alpha_mode = 3;
         assert!(matches!(
             render_recipe(
                 &mut renderer,
-                vec![FrameElement::Texture { phase: FramePhase::Content, element: bad_alpha_mode }],
+                vec![FrameElement::Texture {
+                    phase: FramePhase::Content,
+                    element: invalid_alpha_mode,
+                }],
                 None,
             ),
-            Err(RendererError::NotImplemented(_))
+            Err(RendererError::RenderFailed)
         ));
 
         // non-zero alpha_mode on opaque XRGB8888 -> allowed
