@@ -5,7 +5,9 @@
 pub mod encode_mem;
 pub mod encode_scalar;
 pub mod encode_vector;
+pub mod ir;
 pub mod operand;
+pub mod regalloc;
 
 #[cfg(test)]
 pub(crate) fn disassemble_gfx1100(words: &[u32]) -> Option<String> {
