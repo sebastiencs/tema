@@ -28,8 +28,11 @@ use crate::{
 
 use super::{
     descriptors::{
-        build_cb_color0_linear, build_sq_img_rsrc_linear, CbColorTargetRegs, LinearColorFormat,
-        LinearSurfaceDesc, LinearTexFormat, GFX11_LINEAR_ALIGN_BYTES, GFX11_MAX_DIM,
+        build_cb_color0_linear, build_cb_color0_tiled, build_sq_img_rsrc_linear,
+        build_sq_img_rsrc_tiled, dcc_block_layout, decode_amd_gfx11_modifier,
+        tiled_block_dimensions, AmdGfx11TileMode, CbColorTargetRegs, DccSurfaceDesc,
+        DecodedAmdModifier, DecodedDccModifier, LinearColorFormat, LinearSurfaceDesc,
+        LinearTexFormat, GFX11_LINEAR_ALIGN_BYTES, GFX11_MAX_DIM,
     },
     device::AmdGpuDevice,
     memory::{BoDomain, GpuBo},
@@ -42,6 +45,7 @@ pub(crate) struct AmdGpuTexture {
     pub device_id: RenderDeviceId,
     pub bo: Rc<GpuBo>,
     pub chroma_bo: Option<Rc<GpuBo>>,
+    pub meta_bo: Option<Rc<GpuBo>>,
     pub surface: LinearSurfaceDesc,
     pub format: LinearColorFormat, // Argb8888 placeholder for YUV (unused when yuv_mode != 0)
     pub img_rsrc: [u32; 8],
@@ -63,6 +67,7 @@ impl fmt::Debug for AmdGpuTexture {
             .field("bo_handle", &self.bo.handle())
             .field("bo_va", &self.bo.va())
             .field("chroma_bo_handle", &self.chroma_bo.as_ref().map(|b| b.handle()))
+            .field("meta_bo_handle", &self.meta_bo.as_ref().map(|b| b.handle()))
             .field("yuv_mode", &self.yuv_mode)
             .field("yuv_size", &self.yuv_size)
             .finish()
@@ -85,6 +90,7 @@ pub(crate) struct AmdGpuOutputTarget {
     pub surface: LinearSurfaceDesc,
     pub format: LinearColorFormat,
     pub cb_regs: CbColorTargetRegs,
+    pub sample_img_rsrc: [u32; 8],
     pub dmabuf_fds: Rc<Vec<OwnedFd>>,
 }
 
@@ -124,6 +130,7 @@ pub(crate) struct AmdGpuOffscreenTarget {
     pub surface: LinearSurfaceDesc,
     pub format: LinearColorFormat,
     pub cb_regs: CbColorTargetRegs,
+    pub sample_img_rsrc: [u32; 8],
 }
 
 impl fmt::Debug for AmdGpuOffscreenTarget {
@@ -163,9 +170,18 @@ pub(crate) struct TargetView {
     pub surface: LinearSurfaceDesc,
     pub format: LinearColorFormat,
     pub cb_regs: CbColorTargetRegs,
+    pub sample_img_rsrc: [u32; 8],
     pub default_clear_color: [f32; 4],
     pub dmabuf_fds: Option<Rc<Vec<OwnedFd>>>,
     pub is_external: bool,
+}
+
+pub(crate) fn target_sample_format(format: LinearColorFormat) -> LinearColorFormat {
+    if format == LinearColorFormat::Xrgb8888 {
+        LinearColorFormat::Argb8888
+    } else {
+        format
+    }
 }
 
 pub(crate) fn downcast_texture(
@@ -199,6 +215,7 @@ pub(crate) fn resolve_target(
             surface: output.surface,
             format: output.format,
             cb_regs: output.cb_regs,
+            sample_img_rsrc: output.sample_img_rsrc,
             default_clear_color: OUTPUT_BACKGROUND,
             dmabuf_fds: Some(Rc::clone(&output.dmabuf_fds)),
             is_external: true,
@@ -214,6 +231,7 @@ pub(crate) fn resolve_target(
             surface: offscreen.surface,
             format: offscreen.format,
             cb_regs: offscreen.cb_regs,
+            sample_img_rsrc: offscreen.sample_img_rsrc,
             default_clear_color: [0.0, 0.0, 0.0, 0.0],
             dmabuf_fds: None,
             is_external: false,
@@ -309,6 +327,127 @@ fn validate_linear_dmabuf_layout(
     Ok((w, h, min_size))
 }
 
+fn validate_tiled_plane_layout(
+    plane: &DmaBufPlane,
+    width: u32,
+    height: u32,
+    tile: AmdGfx11TileMode,
+    bpp: u32,
+    err_kind: &RendererError,
+) -> Result<u64, RendererError> {
+    let (block_w, block_h, block_bytes) =
+        tiled_block_dimensions(tile, bpp).map_err(|_| RendererError::UnsupportedFormat)?;
+    if width == 0
+        || height == 0
+        || width > GFX11_MAX_DIM
+        || height > GFX11_MAX_DIM
+        || u64::from(plane.offset) % block_bytes != 0
+    {
+        return Err(RendererError::UnsupportedFormat);
+    }
+
+    let expected_stride = width
+        .checked_next_multiple_of(block_w)
+        .and_then(|w| w.checked_mul(bpp))
+        .ok_or(RendererError::UnsupportedFormat)?;
+    if plane.stride != expected_stride {
+        return Err(RendererError::UnsupportedFormat);
+    }
+
+    let tiles_x = u64::from(plane.stride) / (u64::from(block_w) * u64::from(bpp));
+    let tiles_y = u64::from(height.div_ceil(block_h));
+    let plane_bytes = tiles_x
+        .checked_mul(tiles_y)
+        .and_then(|t| t.checked_mul(block_bytes))
+        .ok_or_else(|| err_kind.clone())?;
+    u64::from(plane.offset)
+        .checked_add(plane_bytes)
+        .ok_or_else(|| err_kind.clone())
+}
+
+fn validate_dcc_plane_layout(
+    plane: &DmaBufPlane,
+    width: u32,
+    height: u32,
+    pipe_xor_bits: u8,
+    packers: u8,
+    pipe_aligned: bool,
+    err_kind: &RendererError,
+) -> Result<(u64, u64), RendererError> {
+    if width == 0 || height == 0 || width > GFX11_MAX_DIM || height > GFX11_MAX_DIM {
+        return Err(RendererError::UnsupportedFormat);
+    }
+    let (dcc_bw, dcc_bh, dcc_block_bytes) = dcc_block_layout(pipe_xor_bits, packers, pipe_aligned);
+    if u64::from(plane.offset) % dcc_block_bytes != 0 {
+        return Err(RendererError::UnsupportedFormat);
+    }
+    let min_stride = width
+        .checked_next_multiple_of(dcc_bw)
+        .ok_or(RendererError::UnsupportedFormat)?;
+    if plane.stride < min_stride || plane.stride % dcc_bw != 0 {
+        return Err(RendererError::UnsupportedFormat);
+    }
+
+    let blocks_x = u64::from(plane.stride) / u64::from(dcc_bw);
+    let blocks_y = u64::from(height.div_ceil(dcc_bh));
+    let dcc_bytes = blocks_x
+        .checked_mul(blocks_y)
+        .and_then(|b| b.checked_mul(dcc_block_bytes))
+        .ok_or_else(|| err_kind.clone())?;
+    let min_size = u64::from(plane.offset)
+        .checked_add(dcc_bytes)
+        .ok_or_else(|| err_kind.clone())?;
+    Ok((min_size, dcc_block_bytes))
+}
+
+fn import_plane_bo_va(
+    device: &Rc<AmdGpuDevice>,
+    plane: &DmaBufPlane,
+    min_size: u64,
+    va_align: u64,
+    err_kind: &RendererError,
+) -> Result<(Rc<GpuBo>, u64), RendererError> {
+    let bo = Rc::new(
+        device
+            .import_dmabuf_bo(plane.fd.as_fd(), min_size)
+            .map_err(|e| {
+                log::warn!("amdgpu dma-buf BO import failed: {e}");
+                err_kind.clone()
+            })?,
+    );
+    let base_va = bo.va().ok_or_else(|| err_kind.clone())?;
+    let surface_va = base_va
+        .checked_add(u64::from(plane.offset))
+        .ok_or_else(|| err_kind.clone())?;
+    if surface_va % va_align != 0 {
+        return Err(RendererError::UnsupportedFormat);
+    }
+    Ok((bo, surface_va))
+}
+
+fn import_plane_bo_surface(
+    device: &Rc<AmdGpuDevice>,
+    plane: &DmaBufPlane,
+    width: u32,
+    height: u32,
+    min_size: u64,
+    va_align: u64,
+    err_kind: &RendererError,
+) -> Result<(Rc<GpuBo>, LinearSurfaceDesc), RendererError> {
+    let (bo, va) = import_plane_bo_va(device, plane, min_size, va_align, err_kind)?;
+    Ok((bo, LinearSurfaceDesc { va, width, height, stride_bytes: plane.stride }))
+}
+
+fn dedup_dmabuf_fds(
+    planes: &[DmaBufPlane],
+    err_kind: &RendererError,
+) -> Result<Rc<Vec<OwnedFd>>, RendererError> {
+    distinct_plane_fds(planes).map(Rc::new).map_err(|e| {
+        log::warn!("amdgpu dma-buf plane fd dedup failed: {e}");
+        err_kind.clone()
+    })
+}
+
 fn import_linear_dmabuf_common(
     device: &Rc<AmdGpuDevice>,
     source: &DmaBuf,
@@ -323,69 +462,29 @@ fn import_linear_dmabuf_common(
     }
 
     let (w, h, min_size) = validate_linear_dmabuf_layout(source, format, &err_kind)?;
-    let plane = &source.planes[0];
-
-    let bo = Rc::new(
-        device
-            .import_dmabuf_bo(plane.fd.as_fd(), min_size)
-            .map_err(|e| {
-                log::warn!("amdgpu dma-buf BO import failed: {e}");
-                err_kind.clone()
-            })?,
-    );
-    let base_va = bo.va().ok_or_else(|| err_kind.clone())?;
-    let surface_va = base_va
-        .checked_add(u64::from(plane.offset))
-        .ok_or_else(|| err_kind.clone())?;
-    let surface = LinearSurfaceDesc {
-        va: surface_va,
-        width: w,
-        height: h,
-        stride_bytes: plane.stride,
-    };
-
-    let dmabuf_fds = Rc::new(distinct_plane_fds(&source.planes).map_err(|e| {
-        log::warn!("amdgpu dma-buf plane fd dedup failed: {e}");
-        err_kind
-    })?);
+    let (bo, surface) = import_plane_bo_surface(
+        device,
+        &source.planes[0],
+        w,
+        h,
+        min_size,
+        GFX11_LINEAR_ALIGN_BYTES,
+        &err_kind,
+    )?;
+    let dmabuf_fds = dedup_dmabuf_fds(&source.planes, &err_kind)?;
 
     Ok((bo, surface, dmabuf_fds))
 }
 
-fn import_linear_yuv_plane(
-    device: &Rc<AmdGpuDevice>,
-    plane: &DmaBufPlane,
-    width: u32,
-    height: u32,
-    tex_fmt: LinearTexFormat,
-    min_size: u64,
-) -> Result<(Rc<GpuBo>, LinearSurfaceDesc, [u32; 8]), RendererError> {
-    let bo = Rc::new(
-        device
-            .import_dmabuf_bo(plane.fd.as_fd(), min_size)
-            .map_err(|e| {
-                log::warn!("amdgpu YUV dma-buf plane BO import failed: {e}");
-                RendererError::ImportFailed
-            })?,
-    );
-    let base_va = bo.va().ok_or(RendererError::ImportFailed)?;
-    let surface_va = base_va
-        .checked_add(u64::from(plane.offset))
-        .ok_or(RendererError::ImportFailed)?;
-    let surface = LinearSurfaceDesc { va: surface_va, width, height, stride_bytes: plane.stride };
-    let img_rsrc =
-        build_sq_img_rsrc_linear(surface, tex_fmt).map_err(|_| RendererError::UnsupportedFormat)?;
-    Ok((bo, surface, img_rsrc))
-}
-
-fn import_linear_yuv_dmabuf_texture(
+fn import_yuv_dmabuf_texture(
     device: &Rc<AmdGpuDevice>,
     source: &DmaBuf,
+    tile: Option<AmdGfx11TileMode>,
     yuv_mode: u32,
     luma_fmt: LinearTexFormat,
     chroma_fmt: LinearTexFormat,
 ) -> Result<AmdGpuTexture, RendererError> {
-    if source.planes.len() != 2 {
+    if source.planes.len() != 2 || tile == Some(AmdGfx11TileMode::Sw64KbD) {
         return Err(RendererError::UnsupportedFormat);
     }
     let w = source.width as u32;
@@ -396,35 +495,86 @@ fn import_linear_yuv_dmabuf_texture(
     let cw = w / 2;
     let ch = h / 2;
 
-    let luma_min_size = validate_linear_plane_layout(
+    let (luma_min_size, chroma_min_size, va_align) = match tile {
+        None => (
+            validate_linear_plane_layout(
+                &source.planes[0],
+                w,
+                h,
+                luma_fmt.bytes_per_pixel(),
+                &RendererError::ImportFailed,
+            )?,
+            validate_linear_plane_layout(
+                &source.planes[1],
+                cw,
+                ch,
+                chroma_fmt.bytes_per_pixel(),
+                &RendererError::ImportFailed,
+            )?,
+            GFX11_LINEAR_ALIGN_BYTES,
+        ),
+        Some(tile_mode) => (
+            validate_tiled_plane_layout(
+                &source.planes[0],
+                w,
+                h,
+                tile_mode,
+                luma_fmt.bytes_per_pixel(),
+                &RendererError::ImportFailed,
+            )?,
+            validate_tiled_plane_layout(
+                &source.planes[1],
+                cw,
+                ch,
+                tile_mode,
+                chroma_fmt.bytes_per_pixel(),
+                &RendererError::ImportFailed,
+            )?,
+            tile_mode.block_bytes(),
+        ),
+    };
+
+    let (luma_bo, luma_surface) = import_plane_bo_surface(
+        device,
         &source.planes[0],
         w,
         h,
-        luma_fmt.bytes_per_pixel(),
+        luma_min_size,
+        va_align,
         &RendererError::ImportFailed,
     )?;
-    let chroma_min_size = validate_linear_plane_layout(
+    let (chroma_bo, chroma_surface) = import_plane_bo_surface(
+        device,
         &source.planes[1],
         cw,
         ch,
-        chroma_fmt.bytes_per_pixel(),
+        chroma_min_size,
+        va_align,
         &RendererError::ImportFailed,
     )?;
 
-    let (luma_bo, luma_surface, luma_img_rsrc) =
-        import_linear_yuv_plane(device, &source.planes[0], w, h, luma_fmt, luma_min_size)?;
-    let (chroma_bo, _, chroma_img_rsrc) =
-        import_linear_yuv_plane(device, &source.planes[1], cw, ch, chroma_fmt, chroma_min_size)?;
+    let (luma_img_rsrc, chroma_img_rsrc) = match tile {
+        None => (
+            build_sq_img_rsrc_linear(luma_surface, luma_fmt)
+                .map_err(|_| RendererError::UnsupportedFormat)?,
+            build_sq_img_rsrc_linear(chroma_surface, chroma_fmt)
+                .map_err(|_| RendererError::UnsupportedFormat)?,
+        ),
+        Some(tile_mode) => (
+            build_sq_img_rsrc_tiled(luma_surface, tile_mode, None, luma_fmt)
+                .map_err(|_| RendererError::UnsupportedFormat)?,
+            build_sq_img_rsrc_tiled(chroma_surface, tile_mode, None, chroma_fmt)
+                .map_err(|_| RendererError::UnsupportedFormat)?,
+        ),
+    };
 
-    let dmabuf_fds = Rc::new(distinct_plane_fds(&source.planes).map_err(|e| {
-        log::warn!("amdgpu YUV dma-buf plane fd dedup failed: {e}");
-        RendererError::ImportFailed
-    })?);
+    let dmabuf_fds = dedup_dmabuf_fds(&source.planes, &RendererError::ImportFailed)?;
 
     Ok(AmdGpuTexture {
         device_id: device.device_id(),
         bo: luma_bo,
         chroma_bo: Some(chroma_bo),
+        meta_bo: None,
         surface: luma_surface,
         format: LinearColorFormat::Argb8888,
         img_rsrc: luma_img_rsrc,
@@ -436,6 +586,170 @@ fn import_linear_yuv_dmabuf_texture(
     })
 }
 
+fn import_tiled_color_dmabuf_texture(
+    device: &Rc<AmdGpuDevice>,
+    source: &DmaBuf,
+    tile: AmdGfx11TileMode,
+    dcc: Option<DecodedDccModifier>,
+) -> Result<AmdGpuTexture, RendererError> {
+    let (format, _) = parse_m3b_color_fourcc(source.format.drm)?;
+    let bpp = format.bytes_per_pixel();
+    let w = source.width as u32;
+    let h = source.height as u32;
+
+    if tile == AmdGfx11TileMode::Sw64KbD && (bpp < 8 || dcc.is_some()) {
+        return Err(RendererError::UnsupportedFormat);
+    }
+
+    match dcc {
+        None => {
+            if source.planes.len() != 1 {
+                return Err(RendererError::UnsupportedFormat);
+            }
+            let min_size = validate_tiled_plane_layout(
+                &source.planes[0],
+                w,
+                h,
+                tile,
+                bpp,
+                &RendererError::ImportFailed,
+            )?;
+            let (bo, surface) = import_plane_bo_surface(
+                device,
+                &source.planes[0],
+                w,
+                h,
+                min_size,
+                tile.block_bytes(),
+                &RendererError::ImportFailed,
+            )?;
+            let img_rsrc =
+                build_sq_img_rsrc_tiled(surface, tile, None, LinearTexFormat::Color(format))
+                    .map_err(|_| RendererError::UnsupportedFormat)?;
+            let dmabuf_fds = dedup_dmabuf_fds(&source.planes, &RendererError::ImportFailed)?;
+
+            Ok(AmdGpuTexture {
+                device_id: device.device_id(),
+                bo,
+                chroma_bo: None,
+                meta_bo: None,
+                surface,
+                format,
+                img_rsrc,
+                chroma_img_rsrc: None,
+                is_opaque_format: !source.format.has_alpha,
+                yuv_mode: 0,
+                yuv_size: [0.0, 0.0],
+                dmabuf_fds,
+            })
+        }
+        Some(dcc_mod) => {
+            if bpp != 4 {
+                return Err(RendererError::UnsupportedFormat);
+            }
+            let expected_planes = if dcc_mod.retile { 3 } else { 2 };
+            if source.planes.len() != expected_planes {
+                return Err(RendererError::UnsupportedFormat);
+            }
+
+            let info = device.info();
+            let plane0_min_size = validate_tiled_plane_layout(
+                &source.planes[0],
+                w,
+                h,
+                tile,
+                4,
+                &RendererError::ImportFailed,
+            )?;
+
+            let (bound_dcc_plane, bound_dcc_min_size, bound_dcc_block_bytes) = if dcc_mod.retile {
+                let (plane1_min_size, _) = validate_dcc_plane_layout(
+                    &source.planes[1],
+                    w,
+                    h,
+                    info.pipe_xor_bits,
+                    info.packers,
+                    false,
+                    &RendererError::ImportFailed,
+                )?;
+                let (plane2_min_size, plane2_block_bytes) = validate_dcc_plane_layout(
+                    &source.planes[2],
+                    w,
+                    h,
+                    info.pipe_xor_bits,
+                    info.packers,
+                    true,
+                    &RendererError::ImportFailed,
+                )?;
+                let end =
+                    unsafe { libc::lseek(source.planes[1].fd.as_raw_fd(), 0, libc::SEEK_END) };
+                if end < 0 || (end as u64) < plane1_min_size {
+                    log::warn!(
+                        "amdgpu DCC_RETILE plane 1 dma-buf size check failed (end={end}, required={plane1_min_size})"
+                    );
+                    return Err(RendererError::ImportFailed);
+                }
+                (&source.planes[2], plane2_min_size, plane2_block_bytes)
+            } else {
+                let (plane1_min_size, plane1_block_bytes) = validate_dcc_plane_layout(
+                    &source.planes[1],
+                    w,
+                    h,
+                    info.pipe_xor_bits,
+                    info.packers,
+                    dcc_mod.pipe_aligned,
+                    &RendererError::ImportFailed,
+                )?;
+                (&source.planes[1], plane1_min_size, plane1_block_bytes)
+            };
+
+            let (bo, surface) = import_plane_bo_surface(
+                device,
+                &source.planes[0],
+                w,
+                h,
+                plane0_min_size,
+                tile.block_bytes(),
+                &RendererError::ImportFailed,
+            )?;
+            let (meta_bo, dcc_va) = import_plane_bo_va(
+                device,
+                bound_dcc_plane,
+                bound_dcc_min_size,
+                bound_dcc_block_bytes,
+                &RendererError::ImportFailed,
+            )?;
+            let img_rsrc = build_sq_img_rsrc_tiled(
+                surface,
+                tile,
+                Some(DccSurfaceDesc {
+                    dcc_va,
+                    pipe_aligned: dcc_mod.pipe_aligned,
+                    max_compressed_block: dcc_mod.max_compressed_block,
+                }),
+                LinearTexFormat::Color(format),
+            )
+            .map_err(|_| RendererError::UnsupportedFormat)?;
+            let dmabuf_fds = dedup_dmabuf_fds(&source.planes, &RendererError::ImportFailed)?;
+
+            Ok(AmdGpuTexture {
+                device_id: device.device_id(),
+                bo,
+                chroma_bo: None,
+                meta_bo: Some(meta_bo),
+                surface,
+                format,
+                img_rsrc,
+                chroma_img_rsrc: None,
+                is_opaque_format: !source.format.has_alpha,
+                yuv_mode: 0,
+                yuv_size: [0.0, 0.0],
+                dmabuf_fds,
+            })
+        }
+    }
+}
+
 pub(crate) fn import_dmabuf_texture(
     device: &Rc<AmdGpuDevice>,
     source: &DmaBuf,
@@ -443,51 +757,88 @@ pub(crate) fn import_dmabuf_texture(
     if source.width <= 0 || source.height <= 0 || source.planes.is_empty() {
         return Err(RendererError::ImportFailed);
     }
-    if source.modifier != Modifier::LINEAR {
-        return Err(RendererError::UnsupportedFormat);
-    }
+    let info = device.info();
+    let decoded =
+        decode_amd_gfx11_modifier(source.modifier.as_u64(), info.pipe_xor_bits, info.packers)
+            .ok_or(RendererError::UnsupportedFormat)?;
 
-    match source.format.drm {
-        DrmFourcc::Nv12 => {
-            return import_linear_yuv_dmabuf_texture(
-                device,
-                source,
-                YUV_BT709_LIMITED_8,
-                LinearTexFormat::R8Unorm,
-                LinearTexFormat::Rg88Unorm,
-            );
+    match decoded {
+        DecodedAmdModifier::Linear => {
+            match source.format.drm {
+                DrmFourcc::Nv12 => {
+                    return import_yuv_dmabuf_texture(
+                        device,
+                        source,
+                        None,
+                        YUV_BT709_LIMITED_8,
+                        LinearTexFormat::R8Unorm,
+                        LinearTexFormat::Rg88Unorm,
+                    );
+                }
+                DrmFourcc::P010 => {
+                    return import_yuv_dmabuf_texture(
+                        device,
+                        source,
+                        None,
+                        YUV_BT709_LIMITED_10,
+                        LinearTexFormat::R16Unorm,
+                        LinearTexFormat::Rg1616Unorm,
+                    );
+                }
+                _ => {}
+            }
+
+            let (format, _) = parse_m3b_color_fourcc(source.format.drm)?;
+            let (bo, surface, dmabuf_fds) =
+                import_linear_dmabuf_common(device, source, format, RendererError::ImportFailed)?;
+            let img_rsrc = build_sq_img_rsrc_linear(surface, LinearTexFormat::Color(format))
+                .map_err(|_| RendererError::UnsupportedFormat)?;
+
+            Ok(AmdGpuTexture {
+                device_id: device.device_id(),
+                bo,
+                chroma_bo: None,
+                meta_bo: None,
+                surface,
+                format,
+                img_rsrc,
+                chroma_img_rsrc: None,
+                is_opaque_format: !source.format.has_alpha,
+                yuv_mode: 0,
+                yuv_size: [0.0, 0.0],
+                dmabuf_fds,
+            })
         }
-        DrmFourcc::P010 => {
-            return import_linear_yuv_dmabuf_texture(
-                device,
-                source,
-                YUV_BT709_LIMITED_10,
-                LinearTexFormat::R16Unorm,
-                LinearTexFormat::Rg1616Unorm,
-            );
-        }
-        _ => {}
+        DecodedAmdModifier::Tiled { tile, dcc } => match source.format.drm {
+            DrmFourcc::Nv12 => {
+                if dcc.is_some() {
+                    return Err(RendererError::UnsupportedFormat);
+                }
+                import_yuv_dmabuf_texture(
+                    device,
+                    source,
+                    Some(tile),
+                    YUV_BT709_LIMITED_8,
+                    LinearTexFormat::R8Unorm,
+                    LinearTexFormat::Rg88Unorm,
+                )
+            }
+            DrmFourcc::P010 => {
+                if dcc.is_some() {
+                    return Err(RendererError::UnsupportedFormat);
+                }
+                import_yuv_dmabuf_texture(
+                    device,
+                    source,
+                    Some(tile),
+                    YUV_BT709_LIMITED_10,
+                    LinearTexFormat::R16Unorm,
+                    LinearTexFormat::Rg1616Unorm,
+                )
+            }
+            _ => import_tiled_color_dmabuf_texture(device, source, tile, dcc),
+        },
     }
-
-    let (format, _) = parse_m3b_color_fourcc(source.format.drm)?;
-    let (bo, surface, dmabuf_fds) =
-        import_linear_dmabuf_common(device, source, format, RendererError::ImportFailed)?;
-    let img_rsrc = build_sq_img_rsrc_linear(surface, LinearTexFormat::Color(format))
-        .map_err(|_| RendererError::UnsupportedFormat)?;
-
-    Ok(AmdGpuTexture {
-        device_id: device.device_id(),
-        bo,
-        chroma_bo: None,
-        surface,
-        format,
-        img_rsrc,
-        chroma_img_rsrc: None,
-        is_opaque_format: !source.format.has_alpha,
-        yuv_mode: 0,
-        yuv_size: [0.0, 0.0],
-        dmabuf_fds,
-    })
 }
 
 pub(crate) fn import_dmabuf_output_target(
@@ -497,28 +848,83 @@ pub(crate) fn import_dmabuf_output_target(
     if source.width <= 0 || source.height <= 0 || source.planes.is_empty() {
         return Err(RendererError::TargetFailed);
     }
-    if source.modifier != Modifier::LINEAR {
-        return Err(RendererError::UnsupportedFormat);
+    let info = device.info();
+    let decoded =
+        decode_amd_gfx11_modifier(source.modifier.as_u64(), info.pipe_xor_bits, info.packers)
+            .ok_or(RendererError::UnsupportedFormat)?;
+
+    match decoded {
+        DecodedAmdModifier::Linear => {
+            let format = parse_m3b_output_fourcc(source.format.drm)?;
+            let (bo, surface, dmabuf_fds) =
+                import_linear_dmabuf_common(device, source, format, RendererError::TargetFailed)?;
+
+            // Keep FORCE_DST_ALPHA_1 = 0 on Xrgb8888 to match VulkanRenderer's B8G8R8A8_UNORM
+            // rendering and raw byte-3 readback parity; KMS scanout ignores byte 3.
+            let cb_format = target_sample_format(format);
+            let cb_regs = build_cb_color0_linear(surface, cb_format)
+                .map_err(|_| RendererError::UnsupportedFormat)?;
+            let sample_img_rsrc =
+                build_sq_img_rsrc_linear(surface, LinearTexFormat::Color(cb_format))
+                    .map_err(|_| RendererError::UnsupportedFormat)?;
+
+            Ok(AmdGpuOutputTarget {
+                device_id: device.device_id(),
+                bo,
+                surface,
+                format,
+                cb_regs,
+                sample_img_rsrc,
+                dmabuf_fds,
+            })
+        }
+        DecodedAmdModifier::Tiled { tile, dcc: None } => {
+            let format = parse_m3b_output_fourcc(source.format.drm)?;
+            if tile == AmdGfx11TileMode::Sw64KbD || source.planes.len() != 1 {
+                return Err(RendererError::UnsupportedFormat);
+            }
+            let w = source.width as u32;
+            let h = source.height as u32;
+            let min_size = validate_tiled_plane_layout(
+                &source.planes[0],
+                w,
+                h,
+                tile,
+                format.bytes_per_pixel(),
+                &RendererError::TargetFailed,
+            )?;
+            let (bo, surface) = import_plane_bo_surface(
+                device,
+                &source.planes[0],
+                w,
+                h,
+                min_size,
+                tile.block_bytes(),
+                &RendererError::TargetFailed,
+            )?;
+            let dmabuf_fds = dedup_dmabuf_fds(&source.planes, &RendererError::TargetFailed)?;
+
+            // Keep FORCE_DST_ALPHA_1 = 0 on Xrgb8888 to match VulkanRenderer's B8G8R8A8_UNORM
+            // rendering and raw byte-3 readback parity; KMS scanout ignores byte 3.
+            let cb_format = target_sample_format(format);
+            let cb_regs = build_cb_color0_tiled(surface, tile, cb_format)
+                .map_err(|_| RendererError::UnsupportedFormat)?;
+            let sample_img_rsrc =
+                build_sq_img_rsrc_tiled(surface, tile, None, LinearTexFormat::Color(cb_format))
+                    .map_err(|_| RendererError::UnsupportedFormat)?;
+
+            Ok(AmdGpuOutputTarget {
+                device_id: device.device_id(),
+                bo,
+                surface,
+                format,
+                cb_regs,
+                sample_img_rsrc,
+                dmabuf_fds,
+            })
+        }
+        DecodedAmdModifier::Tiled { dcc: Some(_), .. } => Err(RendererError::UnsupportedFormat),
     }
-    let format = parse_m3b_output_fourcc(source.format.drm)?;
-    let (bo, surface, dmabuf_fds) =
-        import_linear_dmabuf_common(device, source, format, RendererError::TargetFailed)?;
-
-    // Keep FORCE_DST_ALPHA_1 = 0 on Xrgb8888 to match VulkanRenderer's B8G8R8A8_UNORM
-    // rendering and raw byte-3 readback parity; KMS scanout ignores byte 3.
-    let cb_format =
-        if format == LinearColorFormat::Xrgb8888 { LinearColorFormat::Argb8888 } else { format };
-    let cb_regs =
-        build_cb_color0_linear(surface, cb_format).map_err(|_| RendererError::UnsupportedFormat)?;
-
-    Ok(AmdGpuOutputTarget {
-        device_id: device.device_id(),
-        bo,
-        surface,
-        format,
-        cb_regs,
-        dmabuf_fds,
-    })
 }
 
 pub(crate) fn checked_rows(
@@ -597,6 +1003,7 @@ fn upload_linear_texture(
         device_id: device.device_id(),
         bo: Rc::new(bo),
         chroma_bo: None,
+        meta_bo: None,
         surface,
         format,
         img_rsrc,
@@ -685,6 +1092,9 @@ pub(crate) fn create_offscreen_target(
     let format = LinearColorFormat::Argb8888;
     let cb_regs =
         build_cb_color0_linear(surface, format).map_err(|_| RendererError::TargetFailed)?;
+    let sample_img_rsrc =
+        build_sq_img_rsrc_linear(surface, LinearTexFormat::Color(target_sample_format(format)))
+            .map_err(|_| RendererError::TargetFailed)?;
 
     Ok(AmdGpuOffscreenTarget {
         device_id: device.device_id(),
@@ -692,6 +1102,7 @@ pub(crate) fn create_offscreen_target(
         surface,
         format,
         cb_regs,
+        sample_img_rsrc,
     })
 }
 
@@ -994,9 +1405,21 @@ mod tests {
         super::*,
         crate::{
             dmabuf::DmaBufId,
-            drm::{node::open_matching_render_node, DrmFd, ARGB2101010, ARGB8888, NV12, P010},
+            drm::{
+                node::open_matching_render_node, DrmFd, ABGR16161616F, ARGB2101010, ARGB8888, NV12,
+                P010, XRGB2101010, XRGB8888,
+            },
             gbm::{GbmDevice, UseFlags},
-            render::{amdgpu::open_test_navi31, inert_texture},
+            render::{
+                amdgpu::{
+                    descriptors::{
+                        encode_amd_gfx11_modifier, AMD_FMT_MOD_DCC_BLOCK_128B,
+                        AMD_FMT_MOD_DCC_BLOCK_64B,
+                    },
+                    open_test_navi31,
+                },
+                inert_texture,
+            },
         },
     };
 
@@ -1186,6 +1609,142 @@ mod tests {
         assert_eq!(
             import_dmabuf_output_target(&dev1, &unsupported_out).unwrap_err(),
             RendererError::UnsupportedFormat
+        );
+
+        // Tiled & DCC modifier / plane / format rejections.
+        let info = dev1.info();
+        let mod_256k = Modifier(encode_amd_gfx11_modifier(
+            AmdGfx11TileMode::Sw256KbRX,
+            None,
+            info.pipe_xor_bits,
+            info.packers,
+        ));
+        let mod_wrong_xor = Modifier(encode_amd_gfx11_modifier(
+            AmdGfx11TileMode::Sw256KbRX,
+            None,
+            info.pipe_xor_bits ^ 1,
+            info.packers,
+        ));
+        let mod_64k_d = Modifier(encode_amd_gfx11_modifier(AmdGfx11TileMode::Sw64KbD, None, 0, 0));
+        let dcc_pipe_align = DecodedDccModifier {
+            retile: false,
+            pipe_aligned: true,
+            independent_64b: false,
+            independent_128b: true,
+            max_compressed_block: AMD_FMT_MOD_DCC_BLOCK_128B,
+        };
+        let dcc_retile = DecodedDccModifier {
+            retile: true,
+            pipe_aligned: true,
+            independent_64b: false,
+            independent_128b: true,
+            max_compressed_block: AMD_FMT_MOD_DCC_BLOCK_128B,
+        };
+        let mod_256k_dcc_pipe_align = Modifier(encode_amd_gfx11_modifier(
+            AmdGfx11TileMode::Sw256KbRX,
+            Some(dcc_pipe_align),
+            info.pipe_xor_bits,
+            info.packers,
+        ));
+        let mod_256k_dcc_retile = Modifier(encode_amd_gfx11_modifier(
+            AmdGfx11TileMode::Sw256KbRX,
+            Some(dcc_retile),
+            info.pipe_xor_bits,
+            info.packers,
+        ));
+
+        let wrong_xor_dmabuf =
+            make_dummy_dmabuf(256, 256, ARGB8888, mod_wrong_xor, vec![(0, 1024)]);
+        assert_eq!(
+            import_dmabuf_texture(&dev1, &wrong_xor_dmabuf).unwrap_err(),
+            RendererError::UnsupportedFormat
+        );
+        assert_eq!(
+            import_dmabuf_output_target(&dev1, &wrong_xor_dmabuf).unwrap_err(),
+            RendererError::UnsupportedFormat
+        );
+
+        let d64_argb = make_dummy_dmabuf(128, 128, ARGB8888, mod_64k_d, vec![(0, 512)]);
+        assert_eq!(
+            import_dmabuf_texture(&dev1, &d64_argb).unwrap_err(),
+            RendererError::UnsupportedFormat
+        );
+        assert_eq!(
+            import_dmabuf_output_target(&dev1, &d64_argb).unwrap_err(),
+            RendererError::UnsupportedFormat
+        );
+
+        let dcc_nv12 =
+            make_dummy_dmabuf(256, 256, NV12, mod_256k_dcc_pipe_align, vec![(0, 512), (0, 512)]);
+        assert_eq!(
+            import_dmabuf_texture(&dev1, &dcc_nv12).unwrap_err(),
+            RendererError::UnsupportedFormat
+        );
+
+        let dcc_fp16 = make_dummy_dmabuf(
+            256,
+            256,
+            ABGR16161616F,
+            mod_256k_dcc_pipe_align,
+            vec![(0, 2048), (0, 256)],
+        );
+        assert_eq!(
+            import_dmabuf_texture(&dev1, &dcc_fp16).unwrap_err(),
+            RendererError::UnsupportedFormat
+        );
+
+        let retile_out = make_dummy_dmabuf(
+            256,
+            256,
+            XRGB8888,
+            mod_256k_dcc_retile,
+            vec![(0, 1024), (0, 256), (0, 1024)],
+        );
+        assert_eq!(
+            import_dmabuf_output_target(&dev1, &retile_out).unwrap_err(),
+            RendererError::UnsupportedFormat
+        );
+
+        // Wrong plane counts & truncated DCC_RETILE plane 1 BO size.
+        let one_plane_pipe_align =
+            make_dummy_dmabuf(256, 256, ARGB8888, mod_256k_dcc_pipe_align, vec![(0, 1024)]);
+        assert_eq!(
+            import_dmabuf_texture(&dev1, &one_plane_pipe_align).unwrap_err(),
+            RendererError::UnsupportedFormat
+        );
+        let two_plane_retile =
+            make_dummy_dmabuf(256, 256, XRGB8888, mod_256k_dcc_retile, vec![(0, 1024), (0, 256)]);
+        assert_eq!(
+            import_dmabuf_texture(&dev1, &two_plane_retile).unwrap_err(),
+            RendererError::UnsupportedFormat
+        );
+        let two_plane_non_dcc =
+            make_dummy_dmabuf(256, 256, ARGB8888, mod_256k, vec![(0, 1024), (0, 1024)]);
+        assert_eq!(
+            import_dmabuf_texture(&dev1, &two_plane_non_dcc).unwrap_err(),
+            RendererError::UnsupportedFormat
+        );
+        let one_plane_tiled_nv12 = make_dummy_dmabuf(256, 256, NV12, mod_256k, vec![(0, 512)]);
+        assert_eq!(
+            import_dmabuf_texture(&dev1, &one_plane_tiled_nv12).unwrap_err(),
+            RendererError::UnsupportedFormat
+        );
+
+        let (dcc_bw_disp, _) = (
+            dcc_block_layout(info.pipe_xor_bits, info.packers, false).0,
+            dcc_block_layout(info.pipe_xor_bits, info.packers, false).1,
+        );
+        let dcc_bw_pipe = dcc_block_layout(info.pipe_xor_bits, info.packers, true).0;
+        let truncated_retile = make_dummy_dmabuf(
+            256,
+            256,
+            XRGB8888,
+            mod_256k_dcc_retile,
+            vec![(0, 1024), (0, dcc_bw_disp), (0, dcc_bw_pipe)],
+        );
+        assert_eq!(
+            import_dmabuf_texture(&dev1, &truncated_retile).unwrap_err(),
+            RendererError::ImportFailed
         );
 
         // Invalid SHM / RGBA uploads.
@@ -1476,5 +2035,305 @@ mod tests {
                 assert!(downcast_texture(&tex, dev.device_id()).is_some());
             }
         }
+    }
+
+    #[test]
+    fn live_import_tiled_and_dcc_dmabufs_on_navi31() {
+        let Some(dev) = open_test_navi31() else {
+            return;
+        };
+        let info = dev.info();
+        let gbm_fd = open_matching_render_node(dev.raw_fd()).expect("open render node for GBM");
+        let gbm = GbmDevice::new(&DrmFd::from_owned(gbm_fd)).expect("create GbmDevice");
+
+        let dcc_retile_128b = DecodedDccModifier {
+            retile: true,
+            pipe_aligned: true,
+            independent_64b: false,
+            independent_128b: true,
+            max_compressed_block: AMD_FMT_MOD_DCC_BLOCK_128B,
+        };
+        let dcc_retile_64b = DecodedDccModifier {
+            retile: true,
+            pipe_aligned: true,
+            independent_64b: true,
+            independent_128b: true,
+            max_compressed_block: AMD_FMT_MOD_DCC_BLOCK_64B,
+        };
+        let dcc_pipe_align_128b = DecodedDccModifier {
+            retile: false,
+            pipe_aligned: true,
+            independent_64b: false,
+            independent_128b: true,
+            max_compressed_block: AMD_FMT_MOD_DCC_BLOCK_128B,
+        };
+
+        struct GbmCase {
+            name: &'static str,
+            format: &'static crate::drm::Format,
+            expected_fmt: LinearColorFormat,
+            expected_opaque: bool,
+            width: u32,
+            height: u32,
+            flags: UseFlags,
+            tile: AmdGfx11TileMode,
+            dcc: Option<DecodedDccModifier>,
+            is_output_supported: bool,
+        }
+
+        let scanout = UseFlags::RENDERING | UseFlags::SCANOUT;
+        let render_only = UseFlags::RENDERING;
+
+        let cases = [
+            GbmCase {
+                name: "Xrgb8888 256K_R_X 300x200",
+                format: XRGB8888,
+                expected_fmt: LinearColorFormat::Xrgb8888,
+                expected_opaque: true,
+                width: 300,
+                height: 200,
+                flags: scanout,
+                tile: AmdGfx11TileMode::Sw256KbRX,
+                dcc: None,
+                is_output_supported: true,
+            },
+            GbmCase {
+                name: "Xrgb8888 256K_R_X 1366x768",
+                format: XRGB8888,
+                expected_fmt: LinearColorFormat::Xrgb8888,
+                expected_opaque: true,
+                width: 1366,
+                height: 768,
+                flags: scanout,
+                tile: AmdGfx11TileMode::Sw256KbRX,
+                dcc: None,
+                is_output_supported: true,
+            },
+            GbmCase {
+                name: "Argb8888 64K_R_X 300x200",
+                format: ARGB8888,
+                expected_fmt: LinearColorFormat::Argb8888,
+                expected_opaque: false,
+                width: 300,
+                height: 200,
+                flags: scanout,
+                tile: AmdGfx11TileMode::Sw64KbRX,
+                dcc: None,
+                is_output_supported: true,
+            },
+            GbmCase {
+                name: "Xrgb8888 256K_R_X + DCC_RETILE 128B 300x200",
+                format: XRGB8888,
+                expected_fmt: LinearColorFormat::Xrgb8888,
+                expected_opaque: true,
+                width: 300,
+                height: 200,
+                flags: scanout,
+                tile: AmdGfx11TileMode::Sw256KbRX,
+                dcc: Some(dcc_retile_128b),
+                is_output_supported: false,
+            },
+            GbmCase {
+                name: "Xrgb8888 256K_R_X + DCC_RETILE 64B 300x200",
+                format: XRGB8888,
+                expected_fmt: LinearColorFormat::Xrgb8888,
+                expected_opaque: true,
+                width: 300,
+                height: 200,
+                flags: scanout,
+                tile: AmdGfx11TileMode::Sw256KbRX,
+                dcc: Some(dcc_retile_64b),
+                is_output_supported: false,
+            },
+            GbmCase {
+                name: "Xrgb2101010 64K_R_X + DCC_RETILE 128B 256x256",
+                format: XRGB2101010,
+                expected_fmt: LinearColorFormat::Xrgb2101010,
+                expected_opaque: true,
+                width: 256,
+                height: 256,
+                flags: scanout,
+                tile: AmdGfx11TileMode::Sw64KbRX,
+                dcc: Some(dcc_retile_128b),
+                is_output_supported: false,
+            },
+            GbmCase {
+                name: "Argb8888 256K_R_X + DCC_PIPE_ALIGN 128B 256x256",
+                format: ARGB8888,
+                expected_fmt: LinearColorFormat::Argb8888,
+                expected_opaque: false,
+                width: 256,
+                height: 256,
+                flags: render_only,
+                tile: AmdGfx11TileMode::Sw256KbRX,
+                dcc: Some(dcc_pipe_align_128b),
+                is_output_supported: false,
+            },
+            GbmCase {
+                name: "Abgr16161616f 64K_D 128x128",
+                format: ABGR16161616F,
+                expected_fmt: LinearColorFormat::Abgr16161616F,
+                expected_opaque: false,
+                width: 128,
+                height: 128,
+                flags: render_only,
+                tile: AmdGfx11TileMode::Sw64KbD,
+                dcc: None,
+                is_output_supported: false,
+            },
+            GbmCase {
+                name: "Abgr16161616f 256K_R_X 128x128",
+                format: ABGR16161616F,
+                expected_fmt: LinearColorFormat::Abgr16161616F,
+                expected_opaque: false,
+                width: 128,
+                height: 128,
+                flags: render_only,
+                tile: AmdGfx11TileMode::Sw256KbRX,
+                dcc: None,
+                is_output_supported: false,
+            },
+        ];
+
+        for case in cases {
+            let modifier = Modifier(encode_amd_gfx11_modifier(
+                case.tile,
+                case.dcc,
+                info.pipe_xor_bits,
+                info.packers,
+            ));
+            let gbm_bo = gbm
+                .try_create_bo_with_modifiers(
+                    case.width,
+                    case.height,
+                    case.format.drm,
+                    case.flags,
+                    &[modifier],
+                )
+                .unwrap_or_else(|| {
+                    panic!(
+                        "GBM allocation failed for {} (mod={:#018x})",
+                        case.name,
+                        modifier.as_u64()
+                    )
+                });
+            let dmabuf = gbm_bo
+                .dmabuf()
+                .unwrap_or_else(|| panic!("export dmabuf failed for {}", case.name));
+            assert_eq!(dmabuf.modifier, modifier, "unexpected modifier for {}", case.name);
+
+            let tex = import_dmabuf_texture(&dev, &dmabuf)
+                .unwrap_or_else(|e| panic!("import_dmabuf_texture({}) failed: {e}", case.name));
+            assert_eq!(tex.device_id, dev.device_id());
+            assert!(tex.bo.is_foreign());
+            assert_eq!(tex.format, case.expected_fmt);
+            assert_eq!(tex.is_opaque_format, case.expected_opaque);
+            assert_eq!(tex.surface.va % case.tile.block_bytes(), 0, "{}", case.name);
+            assert_eq!(
+                (tex.img_rsrc[3] >> 20) & 0x1F,
+                u32::from(case.tile.sw_mode()),
+                "{}",
+                case.name
+            );
+            assert_eq!(tex.img_rsrc[4], 0, "tiled w4 must be 0 for {}", case.name);
+
+            if let Some(dcc) = case.dcc {
+                let meta_bo = tex
+                    .meta_bo
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{} expected meta_bo", case.name));
+                assert!(meta_bo.is_foreign());
+                let bound_idx = if dcc.retile { 2 } else { 1 };
+                let dcc_va =
+                    meta_bo.va().expect("meta_bo VA") + u64::from(dmabuf.planes[bound_idx].offset);
+                let expected_w6 = ((((dcc_va >> 8) & 0xFF) as u32) << 24)
+                    | (2 << 20)
+                    | (u32::from(dcc.pipe_aligned) << 19)
+                    | ((u32::from(dcc.max_compressed_block) & 0x3) << 17)
+                    | (1 << 16);
+                let expected_w7 = (dcc_va >> 16) as u32;
+                assert_eq!(tex.img_rsrc[6], expected_w6, "w6 mismatch for {}", case.name);
+                assert_eq!(tex.img_rsrc[7], expected_w7, "w7 mismatch for {}", case.name);
+            } else {
+                assert!(tex.meta_bo.is_none(), "{} should have meta_bo: None", case.name);
+                assert_eq!(tex.img_rsrc[6], 0, "{}", case.name);
+                assert_eq!(tex.img_rsrc[7], 0, "{}", case.name);
+            }
+
+            if case.is_output_supported {
+                let out_target = import_dmabuf_output_target(&dev, &dmabuf).unwrap_or_else(|e| {
+                    panic!("import_dmabuf_output_target({}) failed: {e}", case.name)
+                });
+                assert!(out_target.bo.is_foreign());
+                assert_eq!(out_target.format, case.expected_fmt);
+                assert_eq!(out_target.surface.va % case.tile.block_bytes(), 0, "{}", case.name);
+                assert_eq!(
+                    (out_target.cb_regs.attrib3 >> 14) & 0x1F,
+                    u32::from(case.tile.sw_mode()),
+                    "{}",
+                    case.name
+                );
+                assert_eq!(
+                    (out_target.sample_img_rsrc[3] >> 20) & 0x1F,
+                    u32::from(case.tile.sw_mode()),
+                    "{}",
+                    case.name
+                );
+                assert_eq!(out_target.sample_img_rsrc[4], 0, "{}", case.name);
+                let view =
+                    resolve_target(&out_target, dev.device_id(), RendererError::RenderFailed)
+                        .expect("resolve tiled output target");
+                assert_eq!(view.sample_img_rsrc, out_target.sample_img_rsrc);
+            } else {
+                assert_eq!(
+                    import_dmabuf_output_target(&dev, &dmabuf).unwrap_err(),
+                    RendererError::UnsupportedFormat,
+                    "output target must reject {}",
+                    case.name
+                );
+            }
+        }
+
+        // Tiled Nv12 import check (64K_R_X).
+        let nv12_tile = AmdGfx11TileMode::Sw64KbRX;
+        let nv12_mod =
+            Modifier(encode_amd_gfx11_modifier(nv12_tile, None, info.pipe_xor_bits, info.packers));
+        let (luma_bw, luma_bh, luma_blk) = tiled_block_dimensions(nv12_tile, 1).unwrap();
+        let (chroma_bw, chroma_bh, chroma_blk) = tiled_block_dimensions(nv12_tile, 2).unwrap();
+        let w = 256u32;
+        let h = 256u32;
+        let luma_stride = w.next_multiple_of(luma_bw);
+        let chroma_stride = (w / 2).next_multiple_of(chroma_bw) * 2;
+        let luma_bytes = (u64::from(luma_stride) / u64::from(luma_bw))
+            * u64::from(h.div_ceil(luma_bh))
+            * luma_blk;
+        let chroma_bytes = (u64::from(chroma_stride) / (u64::from(chroma_bw) * 2))
+            * u64::from((h / 2).div_ceil(chroma_bh))
+            * chroma_blk;
+        let fd0 = alloc_exportable_gtt_bo(dev.raw_fd(), luma_bytes, |_| {}).expect("nv12 luma bo");
+        let fd1 =
+            alloc_exportable_gtt_bo(dev.raw_fd(), chroma_bytes, |_| {}).expect("nv12 chroma bo");
+        let tiled_nv12 = DmaBuf {
+            id: DmaBufId::next(),
+            width: w as i32,
+            height: h as i32,
+            format: NV12,
+            modifier: nv12_mod,
+            planes: vec![
+                DmaBufPlane { offset: 0, stride: luma_stride, fd: fd0 },
+                DmaBufPlane { offset: 0, stride: chroma_stride, fd: fd1 },
+            ]
+            .into_boxed_slice(),
+            sampling_device: None,
+        };
+        let nv12_tex = import_dmabuf_texture(&dev, &tiled_nv12).expect("import tiled Nv12");
+        assert_eq!(nv12_tex.yuv_mode(), YUV_BT709_LIMITED_8);
+        assert!(nv12_tex.meta_bo.is_none());
+        assert_eq!(nv12_tex.surface.va % nv12_tile.block_bytes(), 0);
+        assert_eq!((nv12_tex.img_rsrc[3] >> 20) & 0x1F, u32::from(nv12_tile.sw_mode()));
+        assert_eq!(nv12_tex.img_rsrc[4], 0);
+        let chroma_rsrc = nv12_tex.chroma_img_rsrc.expect("chroma_img_rsrc");
+        assert_eq!((chroma_rsrc[3] >> 20) & 0x1F, u32::from(nv12_tile.sw_mode()));
+        assert_eq!(chroma_rsrc[4], 0);
     }
 }
