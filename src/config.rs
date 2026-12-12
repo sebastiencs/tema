@@ -247,6 +247,7 @@ pub enum RendererSelection {
     OpenGl,
     Auto,
     Vulkan,
+    AmdGpu,
 }
 
 impl fmt::Display for RendererSelection {
@@ -255,6 +256,7 @@ impl fmt::Display for RendererSelection {
             Self::OpenGl => "opengl",
             Self::Auto => "auto",
             Self::Vulkan => "vulkan",
+            Self::AmdGpu => "amdgpu",
         })
     }
 }
@@ -1469,8 +1471,11 @@ fn parse_renderer(raw: &str) -> anyhow::Result<RendererSelection> {
         "opengl" => Ok(RendererSelection::OpenGl),
         "auto" => Ok(RendererSelection::Auto),
         "vulkan" => Ok(RendererSelection::Vulkan),
+        "amdgpu" => Ok(RendererSelection::AmdGpu),
         _ => {
-            bail!("invalid general.renderer `{raw}`; expected \"opengl\", \"auto\", or \"vulkan\"")
+            bail!(
+                "invalid general.renderer `{raw}`; expected \"opengl\", \"auto\", \"vulkan\", or \"amdgpu\""
+            )
         }
     }
 }
@@ -3282,6 +3287,14 @@ mod tests {
         let vulkan =
             RuntimeConfig::parse_for_test("[general]\nrenderer = \"vulkan\"\n", &xkb).unwrap();
         assert_eq!(vulkan.general.renderer, RendererSelection::Vulkan);
+
+        let amdgpu =
+            RuntimeConfig::parse_for_test("[general]\nrenderer = \"amdgpu\"\n", &xkb).unwrap();
+        assert_eq!(amdgpu.general.renderer, RendererSelection::AmdGpu);
+
+        let amdgpu_mixed =
+            RuntimeConfig::parse_for_test("[general]\nrenderer = \"AmDgPu\"\n", &xkb).unwrap();
+        assert_eq!(amdgpu_mixed.general.renderer, RendererSelection::AmdGpu);
 
         let error =
             RuntimeConfig::parse_for_test("[general]\nrenderer = \"metal\"\n", &xkb).unwrap_err();

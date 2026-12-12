@@ -14,14 +14,14 @@ use drm::{buffer::DrmFourcc, control::Device as DrmControlDevice};
 use crate::{
     dmabuf::{DmaBuf, DmaBufId, DMA_BUF_SYNC_READ, DMA_BUF_SYNC_WRITE},
     drm::Modifier,
-    region::RectI,
+    region::{DamageRegion, RectI},
     render::{
         effective_alpha, FormatSupport, FrameElement, GraphicsApi, OffscreenTarget,
-        RenderCompletion, RenderFrame, RenderSyncMode, RenderTarget, Renderer,
-        RendererCapabilities, RendererError, ShmImage, Texture, TextureElement, TextureMask,
+        OutputFrameRecipe, RenderCompletion, RenderFrame, RenderSyncMode, RenderTarget, Renderer,
+        RendererCapabilities, RendererError, ShmImage, Texture, TextureMask,
     },
     sync::{wait_sync_file_cpu, AcquireSync},
-    transform::{output_projection, project_box, Mat3, OutputPresentationTransform},
+    transform::{output_projection, Mat3, OutputPresentationTransform},
 };
 
 use super::{
@@ -30,11 +30,16 @@ use super::{
         LinearSurfaceDesc, LinearTexFormat, SamplerFilter, GFX11_LINEAR_ALIGN_BYTES,
     },
     device::AmdGpuDevice,
+    effects::{
+        emit_blur_op, emit_gs_user_data_ubo, emit_ps_img_ubo_user_data, emit_ps_tex_user_data,
+        make_quad_uniforms, masked_texture_ps_uniforms, prepare_effect, upload_quad_ubo_with_va,
+        upload_ubo_bytes_with_va, PreparedEffectDraw, PreparedTexturedDraw, RenderOp,
+    },
     ioctl::monotonic_deadline_nsec,
     memory::{BoDomain, GpuBo},
     pipeline::{
         emit_3d_preamble, emit_bind_color_target, emit_bind_shaders, emit_blend_mode,
-        emit_draw_quad, emit_gs_user_data, emit_ps_user_data, emit_scissor, ScissorRect,
+        emit_draw_quad, emit_gs_user_data, emit_ps_user_data, emit_scissor, GpuShader, ScissorRect,
     },
     pm4::Pm4Builder,
     regs::BlendMode,
@@ -44,6 +49,7 @@ use super::{
         import_shm_texture, resolve_target, upload_rgba_texture, AmdGpuTexture,
     },
     shaders_basic::{Basic3dContext, QuadVertexUniforms},
+    shaders_effects::EffectShaders,
     submit::{PendingFrame, SubmitRequest},
     sync::SyncObj,
     va::VaZone,
@@ -54,13 +60,14 @@ const SYNC_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const ACQUIRE_CPU_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub struct AmdGpuRenderer {
-    // Field order matters for Drop! `pending_frames` drops BEFORE `ctx` (and we also drain in Drop::drop).
+    // Field order matters for Drop! `pending_frames` drops BEFORE `ctx` and `effect_shaders` (and we also drain in Drop::drop).
     pending_frames: Vec<PendingFrame>,
     pending_acquires: Vec<SyncObj>,
     dmabuf_textures: HashMap<DmaBufId, Weak<dyn Texture>>,
     capabilities: RendererCapabilities,
     implicit_sync_supported: bool,
     ctx: Basic3dContext,
+    effect_shaders: EffectShaders,
 }
 
 impl Drop for AmdGpuRenderer {
@@ -83,17 +90,11 @@ impl fmt::Debug for AmdGpuRenderer {
     }
 }
 
-struct PreparedTextureDraw {
-    ubo_va: u64,
-    img_rsrc: [u32; 8],
-    alpha: f32,
-    scissors: Vec<ScissorRect>,
-}
-
 impl AmdGpuRenderer {
     pub fn from_drm(drm: &impl AsFd) -> Result<Self, String> {
         let device = AmdGpuDevice::open_from_drm(drm.as_fd().as_raw_fd())?;
         let ctx = Basic3dContext::new(device)?;
+        let effect_shaders = EffectShaders::compile_and_upload(&ctx.device)?;
         let linear = vec![Modifier::LINEAR.as_u64()];
         let format_list = |fourccs: &[DrmFourcc]| -> Vec<FormatSupport> {
             fourccs
@@ -128,6 +129,7 @@ impl AmdGpuRenderer {
             capabilities,
             implicit_sync_supported: true,
             ctx,
+            effect_shaders,
         })
     }
 
@@ -268,31 +270,26 @@ impl Renderer for AmdGpuRenderer {
         }
 
         let device_id = self.ctx.device.device_id();
-        let mut resolved_elements: Vec<(&TextureElement, &AmdGpuTexture)> =
+        let mut resolved_textures: Vec<Option<&AmdGpuTexture>> =
             Vec::with_capacity(frame.recipe.elements.len());
         for frame_elem in &frame.recipe.elements {
             match frame_elem {
-                FrameElement::Effect { .. } => {
-                    return Err(RendererError::NotImplemented("amdgpu effects"));
-                }
                 FrameElement::Texture { element, .. } => {
-                    if element.mask != TextureMask::None {
-                        return Err(RendererError::NotImplemented("amdgpu texture mask"));
-                    }
                     if element.color.is_some() {
                         return Err(RendererError::NotImplemented("amdgpu color transform"));
                     }
                     if element.yuv.is_some() {
                         return Err(RendererError::NotImplemented("amdgpu yuv"));
                     }
-                    let Some(tex) = downcast_texture(element.texture.as_ref(), device_id) else {
-                        continue;
-                    };
-                    if !tex.is_opaque_format && element.alpha_mode != 0 {
-                        return Err(RendererError::NotImplemented("amdgpu alpha_mode"));
+                    let tex = downcast_texture(element.texture.as_ref(), device_id);
+                    if let Some(tex) = tex {
+                        if !tex.is_opaque_format && element.alpha_mode != 0 {
+                            return Err(RendererError::NotImplemented("amdgpu alpha_mode"));
+                        }
                     }
-                    resolved_elements.push((element, tex));
+                    resolved_textures.push(tex);
                 }
+                FrameElement::Effect { .. } => resolved_textures.push(None),
             }
         }
 
@@ -312,66 +309,97 @@ impl Renderer for AmdGpuRenderer {
         let clear_color = frame.clear_color.unwrap_or(target_view.default_clear_color);
 
         let projection = output_projection(w as f32, h as f32, frame.presentation_transform);
-        let mut ubo_bos: Vec<GpuBo> = Vec::with_capacity(resolved_elements.len() + 1);
-        let mut tex_draws: Vec<PreparedTextureDraw> = Vec::with_capacity(resolved_elements.len());
-        let mut sampled_bos: Vec<Rc<GpuBo>> = Vec::with_capacity(resolved_elements.len());
+        let mut ubo_bos: Vec<GpuBo> = Vec::with_capacity(frame.recipe.elements.len() + 1);
+        let mut scratch_bos: Vec<GpuBo> = Vec::new();
+        let mut ops: Vec<RenderOp> = Vec::with_capacity(frame.recipe.elements.len());
+        let mut sampled_bos: Vec<Rc<GpuBo>> = Vec::with_capacity(frame.recipe.elements.len());
         let mut foreign_read_bos: Vec<u32> = Vec::new();
         let mut sampled_fd_refs: Vec<&OwnedFd> = Vec::new();
         let mut seen_raw_fds: HashSet<RawFd> = HashSet::new();
 
-        for (element, tex) in resolved_elements {
-            let Some(item_bounds) = RectI::new(element.x, element.y, element.width, element.height)
-            else {
-                continue;
-            };
-            let mut elem_clipped = frame.damage.clone();
-            elem_clipped.intersect_rect(output_bounds);
-            elem_clipped.intersect_rect(item_bounds);
-            elem_clipped.intersect_rect(element.damage.extents().unwrap_or(item_bounds));
-            if elem_clipped.is_empty() {
-                continue;
-            }
-            let scissors: Vec<ScissorRect> = elem_clipped
-                .rects()
-                .iter()
-                .filter_map(|rect| framebuffer_rect(h_i32, *rect, frame.presentation_transform))
-                .filter_map(amdgpu_scissor)
-                .collect();
-            if scissors.is_empty() {
-                continue;
-            }
+        for (frame_elem, resolved_tex) in frame.recipe.elements.iter().zip(resolved_textures) {
+            match frame_elem {
+                FrameElement::Texture { element, .. } => {
+                    let Some(tex) = resolved_tex else {
+                        continue;
+                    };
+                    let Some(item_bounds) =
+                        RectI::new(element.x, element.y, element.width, element.height)
+                    else {
+                        continue;
+                    };
+                    let mut elem_clipped = frame.damage.clone();
+                    elem_clipped.intersect_rect(output_bounds);
+                    elem_clipped.intersect_rect(item_bounds);
+                    elem_clipped.intersect_rect(element.damage.extents().unwrap_or(item_bounds));
+                    if elem_clipped.is_empty() {
+                        continue;
+                    }
+                    let scissors: Vec<ScissorRect> = elem_clipped
+                        .rects()
+                        .iter()
+                        .filter_map(|rect| {
+                            framebuffer_rect(h_i32, *rect, frame.presentation_transform)
+                        })
+                        .filter_map(amdgpu_scissor)
+                        .collect();
+                    if scissors.is_empty() {
+                        continue;
+                    }
 
-            let ew = element.width as f32;
-            let eh = element.height as f32;
-            let proj_box = project_box(element.x as f32, element.y as f32, ew, eh, projection);
-            let proj_cols = mat3_columns(proj_box);
-            let tex_cols = mat3_columns(element.tex_transform);
-            let ubo = QuadVertexUniforms {
-                transform_c0: proj_cols[0],
-                transform_c1: proj_cols[1],
-                transform_c2: proj_cols[2],
-                tex_c0: tex_cols[0],
-                tex_c1: tex_cols[1],
-                tex_c2: tex_cols[2],
-                item_size: [ew, eh, 0.0, 0.0],
-            };
-            let ubo_bo = self.ctx.upload_quad_ubo(&ubo).map_err(|e| {
-                log::warn!("amdgpu quad UBO upload failed: {e}");
-                RendererError::RenderFailed
-            })?;
-            let ubo_va = ubo_bo.va().ok_or(RendererError::RenderFailed)?;
-            ubo_bos.push(ubo_bo);
+                    let ubo = make_quad_uniforms(
+                        element.x as f32,
+                        element.y as f32,
+                        element.width as f32,
+                        element.height as f32,
+                        projection,
+                        element.tex_transform,
+                    );
+                    let quad_ubo_va =
+                        upload_quad_ubo_with_va(&self.ctx, &ubo, &mut ubo_bos, "quad")?;
+                    let alpha = effective_alpha(element.alpha, element.alpha_multiplier);
+                    let ps_ubo_va = if element.mask != TextureMask::None {
+                        let mask_ubo = masked_texture_ps_uniforms(&element.mask, alpha);
+                        Some(upload_ubo_bytes_with_va(
+                            &self.ctx,
+                            &mask_ubo.to_le_bytes(),
+                            &mut ubo_bos,
+                            "masked texture",
+                        )?)
+                    } else {
+                        None
+                    };
 
-            let alpha = effective_alpha(element.alpha, element.alpha_multiplier);
-            tex_draws.push(PreparedTextureDraw { ubo_va, img_rsrc: tex.img_rsrc, alpha, scissors });
+                    ops.push(RenderOp::Textured(PreparedTexturedDraw {
+                        quad_ubo_va,
+                        ps_ubo_va,
+                        img_rsrc: tex.img_rsrc,
+                        alpha,
+                        scissors,
+                    }));
 
-            sampled_bos.push(Rc::clone(&tex.bo));
-            if tex.bo.is_foreign() {
-                foreign_read_bos.push(tex.bo.handle());
-            }
-            for fd in tex.dmabuf_fds.iter() {
-                if seen_raw_fds.insert(fd.as_raw_fd()) {
-                    sampled_fd_refs.push(fd);
+                    sampled_bos.push(Rc::clone(&tex.bo));
+                    if tex.bo.is_foreign() {
+                        foreign_read_bos.push(tex.bo.handle());
+                    }
+                    for fd in tex.dmabuf_fds.iter() {
+                        if seen_raw_fds.insert(fd.as_raw_fd()) {
+                            sampled_fd_refs.push(fd);
+                        }
+                    }
+                }
+                FrameElement::Effect { element, .. } => {
+                    if let Some(op) = prepare_effect(
+                        &self.ctx,
+                        &target_view,
+                        projection,
+                        &frame,
+                        element,
+                        &mut ubo_bos,
+                        &mut scratch_bos,
+                    )? {
+                        ops.push(op);
+                    }
                 }
             }
         }
@@ -395,18 +423,7 @@ impl Renderer for AmdGpuRenderer {
 
             emit_bind_shaders(&mut pm4, &self.ctx.gs_no_param, &self.ctx.ps_solid_fp16);
             emit_blend_mode(&mut pm4, BlendMode::None);
-            emit_gs_user_data(
-                &mut pm4,
-                0,
-                &[
-                    attr_rsrc[0],
-                    attr_rsrc[1],
-                    attr_rsrc[2],
-                    attr_rsrc[3],
-                    clear_ubo_va as u32,
-                    (clear_ubo_va >> 32) as u32,
-                ],
-            );
+            emit_gs_user_data_ubo(&mut pm4, &attr_rsrc, clear_ubo_va);
             emit_ps_user_data(
                 &mut pm4,
                 0,
@@ -423,33 +440,64 @@ impl Renderer for AmdGpuRenderer {
             }
         }
 
-        if !tex_draws.is_empty() {
-            emit_bind_shaders(&mut pm4, &self.ctx.gs_1_param, &self.ctx.ps_tex_fp16);
-            emit_blend_mode(&mut pm4, BlendMode::Premultiplied);
-            let samp = build_sq_img_samp_2d(SamplerFilter::Linear);
-
-            for draw in tex_draws {
-                emit_gs_user_data(
-                    &mut pm4,
-                    0,
-                    &[
-                        attr_rsrc[0],
-                        attr_rsrc[1],
-                        attr_rsrc[2],
-                        attr_rsrc[3],
-                        draw.ubo_va as u32,
-                        (draw.ubo_va >> 32) as u32,
-                    ],
-                );
-                let mut ps_data = [0u32; 14];
-                ps_data[..8].copy_from_slice(&draw.img_rsrc);
-                ps_data[8..12].copy_from_slice(&samp);
-                ps_data[12] = draw.alpha.to_bits();
-                ps_data[13] = 0u32;
-                emit_ps_user_data(&mut pm4, 0, &ps_data);
-                for scissor in draw.scissors {
-                    emit_scissor(&mut pm4, scissor);
-                    emit_draw_quad(&mut pm4);
+        if !ops.is_empty() {
+            let samp_linear = build_sq_img_samp_2d(SamplerFilter::Linear);
+            for op in &ops {
+                match op {
+                    RenderOp::Textured(draw) => {
+                        let ps = if draw.ps_ubo_va.is_some() {
+                            &self.effect_shaders.ps_masked_tex
+                        } else {
+                            &self.ctx.ps_tex_fp16
+                        };
+                        emit_bind_shaders(&mut pm4, &self.ctx.gs_1_param, ps);
+                        emit_blend_mode(&mut pm4, BlendMode::Premultiplied);
+                        emit_gs_user_data_ubo(&mut pm4, &attr_rsrc, draw.quad_ubo_va);
+                        if let Some(ps_ubo_va) = draw.ps_ubo_va {
+                            emit_ps_img_ubo_user_data(
+                                &mut pm4,
+                                &draw.img_rsrc,
+                                &samp_linear,
+                                ps_ubo_va,
+                            );
+                        } else {
+                            emit_ps_tex_user_data(
+                                &mut pm4,
+                                &draw.img_rsrc,
+                                &samp_linear,
+                                draw.alpha,
+                                0,
+                            );
+                        }
+                        for &scissor in &draw.scissors {
+                            emit_scissor(&mut pm4, scissor);
+                            emit_draw_quad(&mut pm4);
+                        }
+                    }
+                    RenderOp::Border(draw) => emit_solid_effect_draw(
+                        &mut pm4,
+                        &self.ctx.gs_1_param,
+                        &self.effect_shaders.ps_border,
+                        &attr_rsrc,
+                        draw,
+                    ),
+                    RenderOp::Shadow(draw) => emit_solid_effect_draw(
+                        &mut pm4,
+                        &self.ctx.gs_1_param,
+                        &self.effect_shaders.ps_shadow,
+                        &attr_rsrc,
+                        draw,
+                    ),
+                    RenderOp::Dim(draw) => emit_solid_effect_draw(
+                        &mut pm4,
+                        &self.ctx.gs_1_param,
+                        &self.effect_shaders.ps_dim,
+                        &attr_rsrc,
+                        draw,
+                    ),
+                    RenderOp::Blur(blur) => {
+                        emit_blur_op(&mut pm4, &self.ctx, &self.effect_shaders, &target_view, blur);
+                    }
                 }
             }
         }
@@ -475,7 +523,7 @@ impl Renderer for AmdGpuRenderer {
             &foreign_read_bos,
             foreign_write_bos,
             &wait_handles,
-            Box::new((ubo_bos, sampled_bos, target_view.bo, wait_objs)),
+            Box::new((ubo_bos, scratch_bos, sampled_bos, target_view.bo, wait_objs)),
             RendererError::RenderFailed,
         )?;
 
@@ -697,13 +745,54 @@ impl Renderer for AmdGpuRenderer {
 
     fn capture_transparent(
         &mut self,
-        _elements: &[FrameElement],
-        _width: i32,
-        _height: i32,
-        _blur_reference: (i32, i32),
-        _presentation_transform: OutputPresentationTransform,
+        elements: &[FrameElement],
+        width: i32,
+        height: i32,
+        blur_reference: (i32, i32),
+        presentation_transform: OutputPresentationTransform,
     ) -> Result<Rc<dyn Texture>, RendererError> {
-        Err(RendererError::NotImplemented("amdgpu capture_transparent"))
+        self.reap();
+        if width <= 0 || height <= 0 {
+            self.pending_acquires.clear();
+            return Err(RendererError::RenderFailed);
+        }
+        let mut target = create_offscreen_target(&self.ctx.device, width, height).map_err(|e| {
+            self.pending_acquires.clear();
+            e
+        })?;
+        let rect = RectI::new(0, 0, width, height).ok_or_else(|| {
+            self.pending_acquires.clear();
+            RendererError::RenderFailed
+        })?;
+        let recipe = OutputFrameRecipe { elements: elements.to_vec() };
+        let damage = DamageRegion::from_rect(rect);
+        self.render(
+            &mut target,
+            RenderFrame {
+                recipe: &recipe,
+                damage: &damage,
+                preserve_contents: false,
+                presentation_transform,
+                sync_mode: RenderSyncMode::BlockingFinishFallback,
+                clear_color: None,
+                blur_reference: Some(blur_reference),
+                linear_blend: None,
+            },
+        )?;
+        let img_rsrc = build_sq_img_rsrc_linear(
+            target.surface,
+            LinearTexFormat::Color(LinearColorFormat::Argb8888),
+        )
+        .map_err(|_| RendererError::RenderFailed)?;
+        Ok(Rc::new(AmdGpuTexture {
+            device_id: self.ctx.device.device_id(),
+            bo: target.bo,
+            surface: target.surface,
+            format: LinearColorFormat::Argb8888,
+            img_rsrc,
+            is_opaque_format: false,
+            dmabuf_fds: Rc::new(Vec::new()),
+        }))
     }
 
     fn wait_acquire(&mut self, acquire: &AcquireSync) -> Result<(), RendererError> {
@@ -764,7 +853,24 @@ fn wait_acquire_on_cpu(acquire: &AcquireSync) -> Result<(), RendererError> {
     }
 }
 
-fn framebuffer_rect(
+fn emit_solid_effect_draw(
+    pm4: &mut Pm4Builder,
+    gs: &GpuShader,
+    ps: &GpuShader,
+    attr_rsrc: &[u32; 4],
+    draw: &PreparedEffectDraw,
+) {
+    emit_bind_shaders(pm4, gs, ps);
+    emit_blend_mode(pm4, BlendMode::Premultiplied);
+    emit_gs_user_data_ubo(pm4, attr_rsrc, draw.quad_ubo_va);
+    emit_ps_user_data(pm4, 0, &[draw.ps_ubo_va as u32, (draw.ps_ubo_va >> 32) as u32]);
+    for &scissor in &draw.scissors {
+        emit_scissor(pm4, scissor);
+        emit_draw_quad(pm4);
+    }
+}
+
+pub(super) fn framebuffer_rect(
     target_height: i32,
     rect: RectI,
     presentation: OutputPresentationTransform,
@@ -780,7 +886,7 @@ fn framebuffer_rect(
     )
 }
 
-fn amdgpu_scissor(rect: RectI) -> Option<ScissorRect> {
+pub(super) fn amdgpu_scissor(rect: RectI) -> Option<ScissorRect> {
     if rect.width <= 0 || rect.height <= 0 || rect.x < 0 || rect.y < 0 {
         return None;
     }
@@ -792,7 +898,7 @@ fn amdgpu_scissor(rect: RectI) -> Option<ScissorRect> {
     })
 }
 
-fn mat3_columns(transform: Mat3) -> [[f32; 4]; 3] {
+pub(super) fn mat3_columns(transform: Mat3) -> [[f32; 4]; 3] {
     let packed = transform.to_gl_array();
     [
         [packed[0], packed[1], packed[2], 0.0],
@@ -811,7 +917,7 @@ mod tests {
             region::DamageRegion,
             render::{
                 amdgpu::open_test_navi31, EffectElement, FramePhase, OutputFrameRecipe,
-                TextureSource,
+                TextureElement, TextureSource,
             },
             state::RootSurfaceClip,
         },
@@ -853,9 +959,12 @@ mod tests {
             ]
         );
 
+        let captured = renderer
+            .capture_transparent(&[], 4, 4, (4, 4), OutputPresentationTransform::FlipY)
+            .expect("capture_transparent empty");
         assert!(matches!(
-            renderer.capture_transparent(&[], 4, 4, (4, 4), OutputPresentationTransform::FlipY),
-            Err(RendererError::NotImplemented(_))
+            renderer.capture_transparent(&[], 0, 4, (4, 4), OutputPresentationTransform::FlipY),
+            Err(RendererError::RenderFailed)
         ));
 
         let mut target = renderer
@@ -925,31 +1034,36 @@ mod tests {
             Err(RendererError::NotImplemented(_))
         ));
 
-        // Effect -> NotImplemented
+        // Effect (DimOverlay) -> succeeds in M4
         let clip = RootSurfaceClip::new(rect, 0, RoundingPower::DEFAULT);
-        assert!(matches!(
-            render_recipe(
-                &mut renderer,
-                vec![FrameElement::Effect {
-                    phase: FramePhase::Overlay,
-                    element: EffectElement::DimOverlay { clip, alpha: 128 },
-                }],
-                None,
-            ),
-            Err(RendererError::NotImplemented(_))
-        ));
+        assert!(render_recipe(
+            &mut renderer,
+            vec![FrameElement::Effect {
+                phase: FramePhase::Overlay,
+                element: EffectElement::DimOverlay { clip, alpha: 128 },
+            }],
+            None,
+        )
+        .is_ok());
 
-        // Non-None TextureMask -> NotImplemented
+        // Non-None TextureMask -> succeeds in M4
         let mut masked = base_elem(Rc::clone(&argb_tex));
         masked.mask = TextureMask::RoundedClip { clip };
-        assert!(matches!(
-            render_recipe(
-                &mut renderer,
-                vec![FrameElement::Texture { phase: FramePhase::Content, element: masked }],
-                None,
-            ),
-            Err(RendererError::NotImplemented(_))
-        ));
+        assert!(render_recipe(
+            &mut renderer,
+            vec![FrameElement::Texture { phase: FramePhase::Content, element: masked }],
+            None,
+        )
+        .is_ok());
+
+        // capture_transparent with captured texture -> succeeds
+        let captured_elem = base_elem(captured);
+        assert!(render_recipe(
+            &mut renderer,
+            vec![FrameElement::Texture { phase: FramePhase::Content, element: captured_elem }],
+            None,
+        )
+        .is_ok());
 
         // color -> NotImplemented
         let mut colored = base_elem(Rc::clone(&argb_tex));

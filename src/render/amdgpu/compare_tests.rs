@@ -10,6 +10,7 @@ use std::{
 use drm::{buffer::DrmFourcc, control::Device as DrmControlDevice};
 
 use crate::{
+    config::{RgbaColor, RoundingPower, ShadowPower},
     dmabuf::{
         export_sync_file, DmaBuf, DmaBufId, DmaBufPlane, DMA_BUF_SYNC_READ, DMA_BUF_SYNC_WRITE,
     },
@@ -17,11 +18,13 @@ use crate::{
     gbm::{BufferObject, GbmDevice, UseFlags},
     region::{DamageRegion, RectI},
     render::{
-        inert_texture, vulkan::VulkanRenderer, FrameElement, FramePhase, OffscreenTarget,
-        OutputFrameRecipe, RenderCompletion, RenderFrame, RenderSyncMode, RenderTarget, Renderer,
-        RendererError, ShmImage, Texture, TextureElement, TextureMask, TextureSource,
-        OUTPUT_BACKGROUND,
+        inert_texture, vulkan::VulkanRenderer, BlurRegion, BlurVisualStyle, BorderGradient,
+        EffectElement, FrameElement, FramePhase, OffscreenTarget, OutputFrameRecipe,
+        RenderCompletion, RenderFrame, RenderSyncMode, RenderTarget, Renderer, RendererError,
+        RoundedRing, ShadowVisualStyle, ShmImage, Texture, TextureElement, TextureMask,
+        TextureSource, OUTPUT_BACKGROUND,
     },
+    state::RootSurfaceClip,
     sync::{AcquireSync, SyncTimeline},
     transform::{
         surface_sample_transform, BufferTransform, Mat3, OutputPresentationTransform, RectF, SizeI,
@@ -241,7 +244,7 @@ fn simple_element(
     tex_element(texture, x, y, width, height, false, u8::MAX, u32::MAX, Mat3::identity())
 }
 
-fn render_offscreen(
+fn render_offscreen_with_blur_ref(
     renderer: &mut dyn Renderer,
     elements: Vec<FrameElement>,
     width: i32,
@@ -249,6 +252,7 @@ fn render_offscreen(
     presentation: OutputPresentationTransform,
     sync_mode: RenderSyncMode,
     clear_color: Option<[f32; 4]>,
+    blur_reference: Option<(i32, i32)>,
 ) -> (Box<dyn OffscreenTarget>, RenderCompletion) {
     let mut target = renderer
         .create_offscreen_target(width, height)
@@ -264,13 +268,56 @@ fn render_offscreen(
                 preserve_contents: false,
                 presentation_transform: presentation,
                 sync_mode,
-                blur_reference: None,
+                blur_reference,
                 clear_color,
                 linear_blend: None,
             },
         )
         .expect("render offscreen");
     (target, completion)
+}
+
+fn render_offscreen(
+    renderer: &mut dyn Renderer,
+    elements: Vec<FrameElement>,
+    width: i32,
+    height: i32,
+    presentation: OutputPresentationTransform,
+    sync_mode: RenderSyncMode,
+    clear_color: Option<[f32; 4]>,
+) -> (Box<dyn OffscreenTarget>, RenderCompletion) {
+    render_offscreen_with_blur_ref(
+        renderer,
+        elements,
+        width,
+        height,
+        presentation,
+        sync_mode,
+        clear_color,
+        None,
+    )
+}
+
+fn paint_offscreen_with_blur_ref(
+    renderer: &mut dyn Renderer,
+    elements: Vec<FrameElement>,
+    width: i32,
+    height: i32,
+    presentation: OutputPresentationTransform,
+    clear_color: Option<[f32; 4]>,
+    blur_reference: Option<(i32, i32)>,
+) -> Vec<u8> {
+    let (target, _completion) = render_offscreen_with_blur_ref(
+        renderer,
+        elements,
+        width,
+        height,
+        presentation,
+        RenderSyncMode::BlockingFinishFallback,
+        clear_color,
+        blur_reference,
+    );
+    read_target(renderer, &*target, width, height)
 }
 
 fn paint_offscreen(
@@ -1819,4 +1866,935 @@ fn live_compare_vulkan_10bit_fp16_and_readback_semantics() {
         assert_eq!(pixel(&amd_sampled, 8, 0, 0), &expected_bgra);
         assert_pixels_close(label, &amd_sampled, &vk_sampled, 0);
     }
+}
+
+fn shm_argb(renderer: &mut dyn Renderer, bytes: &[u8], width: i32, height: i32) -> Rc<dyn Texture> {
+    renderer
+        .import_shm(ShmImage {
+            bytes,
+            width,
+            height,
+            stride: width as usize * 4,
+            fourcc: DrmFourcc::Argb8888,
+        })
+        .expect("argb8888 shm")
+}
+
+fn masked_tex_element(
+    texture: Rc<dyn Texture>,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    alpha: u8,
+    mask: TextureMask,
+) -> FrameElement {
+    let rect = RectI::new(x, y, width, height).expect("rect");
+    FrameElement::Texture {
+        phase: FramePhase::Content,
+        element: TextureElement {
+            source: TextureSource::Texture,
+            texture,
+            x,
+            y,
+            width,
+            height,
+            tex_transform: Mat3::identity(),
+            damage: DamageRegion::from_rect(rect),
+            blend: alpha < u8::MAX || !matches!(mask, TextureMask::None),
+            alpha,
+            alpha_multiplier: u32::MAX,
+            color: None,
+            alpha_mode: 0,
+            yuv: None,
+            mask,
+        },
+    }
+}
+
+fn hard_ring(outer: RectI, inner: RectI) -> RoundedRing {
+    RoundedRing {
+        outer: RootSurfaceClip::new(outer, 0, RoundingPower::default()),
+        inner: RootSurfaceClip::new(inner, 0, RoundingPower::default()),
+    }
+}
+
+#[test]
+fn live_compare_vulkan_all_texture_masks() {
+    let Some(mut rig) = open_test_rig() else {
+        eprintln!("skipping live_compare_vulkan_all_texture_masks: no Navi 31 node");
+        return;
+    };
+
+    let green = [0_u8, 255, 0, 255];
+
+    // 1. RoundedClip (4x4, r=8).
+    let bytes_4x4 = solid(green, 4, 4);
+    let amd_4x4 = shm_argb(&mut rig.amdgpu, &bytes_4x4, 4, 4);
+    let vk_4x4 = shm_argb(&mut rig.vulkan, &bytes_4x4, 4, 4);
+    let rounded_clip =
+        RootSurfaceClip::new(RectI::new(0, 0, 4, 4).expect("clip"), 8, RoundingPower::default());
+    let rounded_mask = TextureMask::RoundedClip { clip: rounded_clip };
+    let amd_rounded = paint_offscreen(
+        &mut rig.amdgpu,
+        vec![masked_tex_element(Rc::clone(&amd_4x4), 0, 0, 4, 4, u8::MAX, rounded_mask.clone())],
+        4,
+        4,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    let vk_rounded = paint_offscreen(
+        &mut rig.vulkan,
+        vec![masked_tex_element(Rc::clone(&vk_4x4), 0, 0, 4, 4, u8::MAX, rounded_mask)],
+        4,
+        4,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    assert_pixels_close("RoundedClip (0,0)", pixel(&amd_rounded, 4, 0, 0), &[0, 97, 0, 97], 1);
+    assert_pixels_close("RoundedClip (1,0)", pixel(&amd_rounded, 4, 1, 0), &[0, 234, 0, 234], 1);
+    assert_eq!(pixel(&amd_rounded, 4, 2, 2), &green);
+    assert_pixels_close("RoundedClip", &amd_rounded, &vk_rounded, 1);
+
+    // 2. CornerRoundedClip ((2,2,4,4), r=8) keeps (0,0) unclipped while fading (2,2).
+    let corner_clip = RootSurfaceClip::new(
+        RectI::new(2, 2, 4, 4).expect("corner clip"),
+        8,
+        RoundingPower::default(),
+    );
+    let corner_mask = TextureMask::CornerRoundedClip { clip: corner_clip };
+    let amd_corner = paint_offscreen(
+        &mut rig.amdgpu,
+        vec![masked_tex_element(amd_4x4, 0, 0, 4, 4, u8::MAX, corner_mask.clone())],
+        4,
+        4,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    let vk_corner = paint_offscreen(
+        &mut rig.vulkan,
+        vec![masked_tex_element(vk_4x4, 0, 0, 4, 4, u8::MAX, corner_mask)],
+        4,
+        4,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    assert_eq!(pixel(&amd_corner, 4, 0, 0), &green);
+    assert_pixels_close("CornerRoundedClip (2,2)", pixel(&amd_corner, 4, 2, 2), &[0, 97, 0, 97], 1);
+    assert_pixels_close("CornerRoundedClip", &amd_corner, &vk_corner, 1);
+
+    // 3. FrameRing (8x8 outer r=2, (2,2,4,4) inner r=0).
+    let bytes_8x8 = solid(green, 8, 8);
+    let amd_8x8 = shm_argb(&mut rig.amdgpu, &bytes_8x8, 8, 8);
+    let vk_8x8 = shm_argb(&mut rig.vulkan, &bytes_8x8, 8, 8);
+    let ring = RoundedRing {
+        outer: RootSurfaceClip::new(
+            RectI::new(0, 0, 8, 8).expect("outer"),
+            2,
+            RoundingPower::default(),
+        ),
+        inner: RootSurfaceClip::new(
+            RectI::new(2, 2, 4, 4).expect("inner"),
+            0,
+            RoundingPower::default(),
+        ),
+    };
+    let ring_mask = TextureMask::FrameRing { ring };
+    let amd_ring = paint_offscreen(
+        &mut rig.amdgpu,
+        vec![masked_tex_element(Rc::clone(&amd_8x8), 0, 0, 8, 8, u8::MAX, ring_mask.clone())],
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    let vk_ring = paint_offscreen(
+        &mut rig.vulkan,
+        vec![masked_tex_element(Rc::clone(&vk_8x8), 0, 0, 8, 8, u8::MAX, ring_mask)],
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    assert_eq!(pixel(&amd_ring, 8, 1, 4), &green);
+    assert_eq!(pixel(&amd_ring, 8, 4, 4), &[0, 0, 0, 0]);
+    assert_pixels_close("FrameRing", &amd_ring, &vk_ring, 1);
+
+    // 4. RoundedClipUnderBorder vs RoundedClip (8x8, clip (1,1,6,6), r=3).
+    let under_clip = RootSurfaceClip::new(
+        RectI::new(1, 1, 6, 6).expect("under border clip"),
+        3,
+        RoundingPower::default(),
+    );
+    let plain_mask = TextureMask::RoundedClip { clip: under_clip };
+    let grown_mask = TextureMask::RoundedClipUnderBorder { clip: under_clip };
+    let amd_plain = paint_offscreen(
+        &mut rig.amdgpu,
+        vec![masked_tex_element(Rc::clone(&amd_8x8), 0, 0, 8, 8, u8::MAX, plain_mask)],
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    let amd_grown = paint_offscreen(
+        &mut rig.amdgpu,
+        vec![masked_tex_element(amd_8x8, 0, 0, 8, 8, u8::MAX, grown_mask.clone())],
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    let vk_grown = paint_offscreen(
+        &mut rig.vulkan,
+        vec![masked_tex_element(vk_8x8, 0, 0, 8, 8, u8::MAX, grown_mask)],
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    assert_eq!(pixel(&amd_plain, 8, 1, 1), &[0, 0, 0, 0]);
+    assert_pixels_close(
+        "RoundedClipUnderBorder (1,1)",
+        pixel(&amd_grown, 8, 1, 1),
+        &[0, 246, 0, 246],
+        1,
+    );
+    assert_eq!(pixel(&amd_grown, 8, 0, 3), &[0, 0, 0, 0]);
+    assert_pixels_close("RoundedClipUnderBorder", &amd_grown, &vk_grown, 1);
+}
+
+#[test]
+fn live_compare_vulkan_dim_border_and_shadow() {
+    let Some(mut rig) = open_test_rig() else {
+        eprintln!("skipping live_compare_vulkan_dim_border_and_shadow: no Navi 31 node");
+        return;
+    };
+
+    // 1. DimOverlay (r=0 and rounded r=2).
+    let green_4x2 = solid([0, 255, 0, 255], 4, 2);
+    let amd_4x2 = shm_argb(&mut rig.amdgpu, &green_4x2, 4, 2);
+    let vk_4x2 = shm_argb(&mut rig.vulkan, &green_4x2, 4, 2);
+    let dim_r0_clip =
+        RootSurfaceClip::new(RectI::new(0, 0, 4, 2).expect("dim r0"), 0, RoundingPower::default());
+    let dim_r0 = |tex| {
+        vec![
+            simple_element(tex, 0, 0, 4, 2),
+            FrameElement::Effect {
+                phase: FramePhase::OverWindow,
+                element: EffectElement::DimOverlay { clip: dim_r0_clip, alpha: 128 },
+            },
+        ]
+    };
+    let amd_dim_r0 = paint_offscreen(
+        &mut rig.amdgpu,
+        dim_r0(amd_4x2),
+        4,
+        2,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    let vk_dim_r0 = paint_offscreen(
+        &mut rig.vulkan,
+        dim_r0(vk_4x2),
+        4,
+        2,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    assert!(amd_dim_r0[1] < 250, "dim must darken green, got {}", amd_dim_r0[1]);
+    assert_pixels_close("DimOverlay r=0", &amd_dim_r0, &vk_dim_r0, 1);
+
+    let green_8x8 = solid([0, 255, 0, 255], 8, 8);
+    let amd_8x8 = shm_argb(&mut rig.amdgpu, &green_8x8, 8, 8);
+    let vk_8x8 = shm_argb(&mut rig.vulkan, &green_8x8, 8, 8);
+    let dim_r2_clip = RootSurfaceClip::new(
+        RectI::new(1, 1, 6, 6).expect("dim r2"),
+        2,
+        RoundingPower::sanitize(3.0),
+    );
+    let dim_r2 = |tex| {
+        vec![
+            simple_element(tex, 0, 0, 8, 8),
+            FrameElement::Effect {
+                phase: FramePhase::OverWindow,
+                element: EffectElement::DimOverlay { clip: dim_r2_clip, alpha: 160 },
+            },
+        ]
+    };
+    let amd_dim_r2 = paint_offscreen(
+        &mut rig.amdgpu,
+        dim_r2(amd_8x8),
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    let vk_dim_r2 = paint_offscreen(
+        &mut rig.vulkan,
+        dim_r2(vk_8x8),
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    assert_eq!(pixel(&amd_dim_r2, 8, 0, 0), &[0, 255, 0, 255]);
+    assert!(pixel(&amd_dim_r2, 8, 4, 4)[1] < 200);
+    assert_pixels_close("DimOverlay rounded r=2", &amd_dim_r2, &vk_dim_r2, 1);
+
+    // 2. WindowBorder: hard white ring, rounded ring, and angled 45/90 deg gradient with custom RoundingPower.
+    let outer_8x8 = RectI::new(0, 0, 8, 8).expect("outer");
+    let inner_4x4 = RectI::new(2, 2, 4, 4).expect("inner");
+    let hard_border = FrameElement::Effect {
+        phase: FramePhase::OverWindow,
+        element: EffectElement::WindowBorder {
+            ring: hard_ring(outer_8x8, inner_4x4),
+            gradient: BorderGradient {
+                start_color: RgbaColor::new(255, 255, 255, 255),
+                end_color: RgbaColor::new(255, 255, 255, 255),
+                angle_degrees: 0,
+            },
+            alpha: u8::MAX,
+        },
+    };
+    let amd_hard_border = paint_offscreen(
+        &mut rig.amdgpu,
+        vec![hard_border.clone()],
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    let vk_hard_border = paint_offscreen(
+        &mut rig.vulkan,
+        vec![hard_border],
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    assert_eq!(pixel(&amd_hard_border, 8, 0, 0), &[255, 255, 255, 255]);
+    assert_eq!(pixel(&amd_hard_border, 8, 4, 4), &[0, 0, 0, 0]);
+    assert_pixels_close("WindowBorder hard", &amd_hard_border, &vk_hard_border, 1);
+
+    let rounded_border = FrameElement::Effect {
+        phase: FramePhase::OverWindow,
+        element: EffectElement::WindowBorder {
+            ring: RoundedRing {
+                outer: RootSurfaceClip::new(outer_8x8, 4, RoundingPower::default()),
+                inner: RootSurfaceClip::new(inner_4x4, 2, RoundingPower::default()),
+            },
+            gradient: BorderGradient {
+                start_color: RgbaColor::new(255, 255, 255, 255),
+                end_color: RgbaColor::new(255, 255, 255, 255),
+                angle_degrees: 0,
+            },
+            alpha: u8::MAX,
+        },
+    };
+    let amd_rounded_border = paint_offscreen(
+        &mut rig.amdgpu,
+        vec![rounded_border.clone()],
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    let vk_rounded_border = paint_offscreen(
+        &mut rig.vulkan,
+        vec![rounded_border],
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    assert_eq!(pixel(&amd_rounded_border, 8, 0, 0), &[0, 0, 0, 0]);
+    assert_pixels_close(
+        "WindowBorder rounded (1,1)",
+        pixel(&amd_rounded_border, 8, 1, 1),
+        &[246, 246, 246, 246],
+        1,
+    );
+    assert_pixels_close(
+        "WindowBorder rounded (2,2)",
+        pixel(&amd_rounded_border, 8, 2, 2),
+        &[158, 158, 158, 158],
+        1,
+    );
+    assert_eq!(pixel(&amd_rounded_border, 8, 4, 4), &[0, 0, 0, 0]);
+    assert_pixels_close("WindowBorder rounded", &amd_rounded_border, &vk_rounded_border, 1);
+
+    let custom_power = RoundingPower::sanitize(3.0);
+    for (angle, alpha) in [(45, 255_u8), (90, 200_u8)] {
+        let grad_border = FrameElement::Effect {
+            phase: FramePhase::OverWindow,
+            element: EffectElement::WindowBorder {
+                ring: RoundedRing {
+                    outer: RootSurfaceClip::new(outer_8x8, 3, custom_power),
+                    inner: RootSurfaceClip::new(inner_4x4, 1, custom_power),
+                },
+                gradient: BorderGradient {
+                    start_color: RgbaColor::new(255, 40, 20, 255),
+                    end_color: RgbaColor::new(20, 120, 255, 255),
+                    angle_degrees: angle,
+                },
+                alpha,
+            },
+        };
+        let amd_grad = paint_offscreen(
+            &mut rig.amdgpu,
+            vec![grad_border.clone()],
+            8,
+            8,
+            OutputPresentationTransform::FlipY,
+            None,
+        );
+        let vk_grad = paint_offscreen(
+            &mut rig.vulkan,
+            vec![grad_border],
+            8,
+            8,
+            OutputPresentationTransform::FlipY,
+            None,
+        );
+        assert_ne!(
+            pixel(&amd_grad, 8, 1, 1),
+            pixel(&amd_grad, 8, 6, 6),
+            "angled gradient border angle={angle} must vary across corners"
+        );
+        assert_pixels_close(
+            &format!("WindowBorder gradient angle={angle} alpha={alpha}"),
+            &amd_grad,
+            &vk_grad,
+            1,
+        );
+    }
+
+    // 3. WindowShadow: hard cutout, rounded cutout r=2, and offset shadow with custom ShadowPower.
+    let hard_shadow = FrameElement::Effect {
+        phase: FramePhase::UnderWindow,
+        element: EffectElement::WindowShadow {
+            clip: RootSurfaceClip::new(inner_4x4, 0, RoundingPower::default()),
+            style: ShadowVisualStyle {
+                radius: 2,
+                offset_x: 0,
+                offset_y: 0,
+                color: RgbaColor::new(0, 0, 0, 255),
+                power: ShadowPower::default(),
+            },
+            alpha: u8::MAX,
+        },
+    };
+    let amd_hard_shadow = paint_offscreen(
+        &mut rig.amdgpu,
+        vec![hard_shadow.clone()],
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    let vk_hard_shadow = paint_offscreen(
+        &mut rig.vulkan,
+        vec![hard_shadow],
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    assert_pixels_close("WindowShadow hard", &amd_hard_shadow, &vk_hard_shadow, 2);
+
+    let rounded_shadow = FrameElement::Effect {
+        phase: FramePhase::UnderWindow,
+        element: EffectElement::WindowShadow {
+            clip: RootSurfaceClip::new(inner_4x4, 2, RoundingPower::default()),
+            style: ShadowVisualStyle {
+                radius: 2,
+                offset_x: 0,
+                offset_y: 0,
+                color: RgbaColor::new(0, 0, 0, 255),
+                power: ShadowPower::default(),
+            },
+            alpha: u8::MAX,
+        },
+    };
+    let amd_rounded_shadow = paint_offscreen(
+        &mut rig.amdgpu,
+        vec![rounded_shadow.clone()],
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    let vk_rounded_shadow = paint_offscreen(
+        &mut rig.vulkan,
+        vec![rounded_shadow],
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    assert_pixels_close(
+        "WindowShadow rounded (2,2)",
+        pixel(&amd_rounded_shadow, 8, 2, 2),
+        &[0, 0, 0, 140],
+        2,
+    );
+    assert_pixels_close(
+        "WindowShadow rounded (2,3)",
+        pixel(&amd_rounded_shadow, 8, 2, 3),
+        &[0, 0, 0, 21],
+        2,
+    );
+    assert_eq!(pixel(&amd_rounded_shadow, 8, 3, 3), &[0, 0, 0, 0]);
+    assert_pixels_close("WindowShadow rounded", &amd_rounded_shadow, &vk_rounded_shadow, 2);
+
+    let offset_shadow = FrameElement::Effect {
+        phase: FramePhase::UnderWindow,
+        element: EffectElement::WindowShadow {
+            clip: RootSurfaceClip::new(
+                RectI::new(3, 3, 4, 4).expect("offset shadow clip"),
+                2,
+                RoundingPower::sanitize(2.5),
+            ),
+            style: ShadowVisualStyle {
+                radius: 3,
+                offset_x: 1,
+                offset_y: 2,
+                color: RgbaColor::new(10, 20, 40, 220),
+                power: ShadowPower::sanitize(3.0),
+            },
+            alpha: 200,
+        },
+    };
+    let amd_offset_shadow = paint_offscreen(
+        &mut rig.amdgpu,
+        vec![offset_shadow.clone()],
+        12,
+        12,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    let vk_offset_shadow = paint_offscreen(
+        &mut rig.vulkan,
+        vec![offset_shadow],
+        12,
+        12,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    assert_pixels_close(
+        "WindowShadow offset custom power",
+        &amd_offset_shadow,
+        &vk_offset_shadow,
+        2,
+    );
+}
+
+#[test]
+fn live_compare_vulkan_window_and_surface_blur_backdrops() {
+    let Some(mut rig) = open_test_rig() else {
+        eprintln!(
+            "skipping live_compare_vulkan_window_and_surface_blur_backdrops: no Navi 31 node"
+        );
+        return;
+    };
+
+    // 1. WindowBlurBackdrop: 8x4 split green/blue backdrop + 1-pass ring blur + 1x1 blue quad on top.
+    let mut split = Vec::with_capacity(8 * 4 * 4);
+    for y in 0..4 {
+        for _x in 0..8 {
+            if y < 2 {
+                split.extend_from_slice(&[0, 255, 0, 255]);
+            } else {
+                split.extend_from_slice(&[255, 0, 0, 255]);
+            }
+        }
+    }
+    let blue = solid([255, 0, 0, 255], 1, 1);
+    let amd_split = shm_argb(&mut rig.amdgpu, &split, 8, 4);
+    let vk_split = shm_argb(&mut rig.vulkan, &split, 8, 4);
+    let amd_blue = shm_argb(&mut rig.amdgpu, &blue, 1, 1);
+    let vk_blue = shm_argb(&mut rig.vulkan, &blue, 1, 1);
+    let scene_1pass = |backdrop, mark| {
+        vec![
+            simple_element(backdrop, 0, 0, 8, 4),
+            FrameElement::Effect {
+                phase: FramePhase::UnderWindow,
+                element: EffectElement::WindowBlurBackdrop {
+                    ring: hard_ring(
+                        RectI::new(0, 0, 8, 4).expect("outer"),
+                        RectI::new(3, 1, 2, 2).expect("inner"),
+                    ),
+                    style: BlurVisualStyle { radius: 2, passes: 1 },
+                    alpha: u8::MAX,
+                },
+            },
+            simple_element(mark, 0, 0, 1, 1),
+        ]
+    };
+    let amd_1pass = paint_offscreen(
+        &mut rig.amdgpu,
+        scene_1pass(Rc::clone(&amd_split), amd_blue),
+        8,
+        4,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    let vk_1pass = paint_offscreen(
+        &mut rig.vulkan,
+        scene_1pass(Rc::clone(&vk_split), vk_blue),
+        8,
+        4,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    assert_eq!(pixel(&amd_1pass, 8, 0, 0), &[255, 0, 0, 255]);
+    assert_pixels_close("WindowBlurBackdrop 1-pass + top quad", &amd_1pass, &vk_1pass, 3);
+
+    // 2. WindowBlurBackdrop: 2-pass with explicit blur_reference padding & translucent alpha=180
+    // under both FlipY and Normal presentation transforms.
+    let mut pattern = Vec::with_capacity(12 * 12 * 4);
+    for y in 0..12 {
+        for x in 0..12 {
+            let color = match (x < 6, y < 6) {
+                (true, true) => [0_u8, 255, 0, 255],
+                (false, true) => [255, 0, 0, 255],
+                (true, false) => [0, 0, 255, 255],
+                (false, false) => [255, 255, 0, 255],
+            };
+            pattern.extend_from_slice(&color);
+        }
+    }
+    let amd_pat = shm_argb(&mut rig.amdgpu, &pattern, 12, 12);
+    let vk_pat = shm_argb(&mut rig.vulkan, &pattern, 12, 12);
+    let blur_ring = RoundedRing {
+        outer: RootSurfaceClip::new(
+            RectI::new(1, 1, 8, 8).expect("blur outer"),
+            2,
+            RoundingPower::default(),
+        ),
+        inner: RootSurfaceClip::new(
+            RectI::new(3, 3, 4, 4).expect("blur inner"),
+            1,
+            RoundingPower::default(),
+        ),
+    };
+    let scene_2pass = |backdrop| {
+        vec![
+            simple_element(backdrop, 0, 0, 12, 12),
+            FrameElement::Effect {
+                phase: FramePhase::UnderWindow,
+                element: EffectElement::WindowBlurBackdrop {
+                    ring: blur_ring,
+                    style: BlurVisualStyle { radius: 2, passes: 2 },
+                    alpha: 180,
+                },
+            },
+        ]
+    };
+    for (label, presentation) in [
+        ("WindowBlurBackdrop 2-pass blur_ref FlipY", OutputPresentationTransform::FlipY),
+        ("WindowBlurBackdrop 2-pass blur_ref Normal", OutputPresentationTransform::Normal),
+    ] {
+        let amd_2pass = paint_offscreen_with_blur_ref(
+            &mut rig.amdgpu,
+            scene_2pass(Rc::clone(&amd_pat)),
+            12,
+            12,
+            presentation,
+            None,
+            Some((10, 10)),
+        );
+        let vk_2pass = paint_offscreen_with_blur_ref(
+            &mut rig.vulkan,
+            scene_2pass(Rc::clone(&vk_pat)),
+            12,
+            12,
+            presentation,
+            None,
+            Some((10, 10)),
+        );
+        assert_pixels_close(label, &amd_2pass, &vk_2pass, 3);
+    }
+
+    // 3. SurfaceBlurBackdrop: 8x2 alternating stripes + multi-rect BlurRegion (opaque and translucent alpha).
+    let mut stripes = Vec::with_capacity(8 * 2 * 4);
+    for _y in 0..2 {
+        for x in 0..8 {
+            let color = if x % 2 == 0 { [255_u8, 0, 0, 255] } else { [0, 0, 255, 255] };
+            stripes.extend_from_slice(&color);
+        }
+    }
+    let amd_stripes = shm_argb(&mut rig.amdgpu, &stripes, 8, 2);
+    let vk_stripes = shm_argb(&mut rig.vulkan, &stripes, 8, 2);
+    let region = BlurRegion {
+        bounds: RectI::new(0, 0, 7, 2).expect("bounds"),
+        rects: Rc::from(vec![
+            RectI::new(0, 0, 2, 2).expect("left"),
+            RectI::new(5, 0, 2, 2).expect("right"),
+        ]),
+    };
+    for (label, alpha) in
+        [("SurfaceBlurBackdrop opaque", u8::MAX), ("SurfaceBlurBackdrop translucent", 160_u8)]
+    {
+        let scene_surface = |backdrop| {
+            vec![
+                simple_element(backdrop, 0, 0, 8, 2),
+                FrameElement::Effect {
+                    phase: FramePhase::UnderWindow,
+                    element: EffectElement::SurfaceBlurBackdrop {
+                        region: region.clone(),
+                        style: BlurVisualStyle { radius: 2, passes: 1 },
+                        alpha,
+                    },
+                },
+            ]
+        };
+        let amd_surface = paint_offscreen(
+            &mut rig.amdgpu,
+            scene_surface(Rc::clone(&amd_stripes)),
+            8,
+            2,
+            OutputPresentationTransform::FlipY,
+            None,
+        );
+        let vk_surface = paint_offscreen(
+            &mut rig.vulkan,
+            scene_surface(Rc::clone(&vk_stripes)),
+            8,
+            2,
+            OutputPresentationTransform::FlipY,
+            None,
+        );
+        assert_eq!(pixel(&amd_surface, 8, 2, 0), &[255, 0, 0, 255]);
+        assert_eq!(pixel(&vk_surface, 8, 2, 0), &[255, 0, 0, 255]);
+        assert_ne!(pixel(&amd_surface, 8, 0, 0), &[255, 0, 0, 255]);
+        assert_pixels_close(label, &amd_surface, &vk_surface, 3);
+    }
+
+    // 4. 10-bit Xrgb2101010 scanout target with WindowBlurBackdrop vs Vulkan 8-bit Xrgb8888 reference.
+    let amd_10_bo = create_linear_scanout_bo(&rig.gbm, 8, 4, DrmFourcc::Xrgb2101010);
+    let vk_8_bo = create_linear_scanout_bo(&rig.gbm, 8, 4, DrmFourcc::Xrgb8888);
+    let mut amd_10_target = rig
+        .amdgpu
+        .import_output_target(amd_10_bo.dmabuf().expect("amd 10-bit dmabuf"))
+        .expect("amd 10-bit target");
+    let mut vk_8_target = rig
+        .vulkan
+        .import_output_target(vk_8_bo.dmabuf().expect("vk 8-bit dmabuf"))
+        .expect("vk 8-bit target");
+
+    let full_8x4 = DamageRegion::from_rect(RectI::new(0, 0, 8, 4).expect("8x4"));
+    let blur_10_scene = |backdrop| OutputFrameRecipe {
+        elements: vec![
+            simple_element(backdrop, 0, 0, 8, 4),
+            FrameElement::Effect {
+                phase: FramePhase::UnderWindow,
+                element: EffectElement::WindowBlurBackdrop {
+                    ring: hard_ring(
+                        RectI::new(0, 0, 8, 4).expect("outer"),
+                        RectI::new(3, 1, 2, 2).expect("inner"),
+                    ),
+                    style: BlurVisualStyle { radius: 2, passes: 2 },
+                    alpha: 200,
+                },
+            },
+        ],
+    };
+    let amd_recipe = blur_10_scene(amd_split);
+    let vk_recipe = blur_10_scene(vk_split);
+    rig.amdgpu
+        .render(
+            &mut *amd_10_target,
+            RenderFrame {
+                recipe: &amd_recipe,
+                damage: &full_8x4,
+                preserve_contents: false,
+                presentation_transform: OutputPresentationTransform::FlipY,
+                sync_mode: RenderSyncMode::BlockingFinishFallback,
+                blur_reference: None,
+                clear_color: None,
+                linear_blend: None,
+            },
+        )
+        .expect("amd 10-bit blur render");
+    rig.vulkan
+        .render(
+            &mut *vk_8_target,
+            RenderFrame {
+                recipe: &vk_recipe,
+                damage: &full_8x4,
+                preserve_contents: false,
+                presentation_transform: OutputPresentationTransform::FlipY,
+                sync_mode: RenderSyncMode::BlockingFinishFallback,
+                blur_reference: None,
+                clear_color: None,
+                linear_blend: None,
+            },
+        )
+        .expect("vk 8-bit blur render");
+
+    let amd_10_read = read_target(&mut rig.amdgpu, &*amd_10_target, 8, 4);
+    let vk_8_read = read_target(&mut rig.vulkan, &*vk_8_target, 8, 4);
+    assert_eq!(amd_10_read.len(), vk_8_read.len());
+    for (px_idx, (amd_px, vk_px)) in amd_10_read
+        .chunks_exact(4)
+        .zip(vk_8_read.chunks_exact(4))
+        .enumerate()
+    {
+        assert_eq!(amd_px[3], 255, "10-bit blur px {px_idx} must have A == 255, got {amd_px:?}");
+        for ch in 0..3 {
+            let delta = amd_px[ch].abs_diff(vk_px[ch]);
+            assert!(
+                delta <= 3,
+                "10-bit blur px {px_idx} ch {ch}: amdgpu={} vulkan={} delta={delta} > 3",
+                amd_px[ch],
+                vk_px[ch]
+            );
+        }
+    }
+}
+
+#[test]
+fn live_compare_vulkan_capture_transparent() {
+    let Some(mut rig) = open_test_rig() else {
+        eprintln!("skipping live_compare_vulkan_capture_transparent: no Navi 31 node");
+        return;
+    };
+
+    // 1. Plain quad with transparent margin (capture_transparent -> composite onto offscreen target).
+    let green_2x2 = solid([0, 255, 0, 255], 2, 2);
+    let amd_2x2 = shm_argb(&mut rig.amdgpu, &green_2x2, 2, 2);
+    let vk_2x2 = shm_argb(&mut rig.vulkan, &green_2x2, 2, 2);
+    let amd_plain_cap = rig
+        .amdgpu
+        .capture_transparent(
+            &[simple_element(amd_2x2, 1, 1, 2, 2)],
+            4,
+            4,
+            (4, 4),
+            OutputPresentationTransform::FlipY,
+        )
+        .expect("amd capture plain");
+    let vk_plain_cap = rig
+        .vulkan
+        .capture_transparent(
+            &[simple_element(vk_2x2, 1, 1, 2, 2)],
+            4,
+            4,
+            (4, 4),
+            OutputPresentationTransform::FlipY,
+        )
+        .expect("vk capture plain");
+    let bg = [0.2_f32, 0.3, 0.4, 1.0];
+    let amd_plain_comp = paint_offscreen(
+        &mut rig.amdgpu,
+        vec![tex_element(amd_plain_cap, 0, 0, 4, 4, true, u8::MAX, u32::MAX, Mat3::identity())],
+        4,
+        4,
+        OutputPresentationTransform::FlipY,
+        Some(bg),
+    );
+    let vk_plain_comp = paint_offscreen(
+        &mut rig.vulkan,
+        vec![tex_element(vk_plain_cap, 0, 0, 4, 4, true, u8::MAX, u32::MAX, Mat3::identity())],
+        4,
+        4,
+        OutputPresentationTransform::FlipY,
+        Some(bg),
+    );
+    assert_eq!(pixel(&amd_plain_comp, 4, 1, 1), &[0, 255, 0, 255]);
+    assert_ne!(
+        pixel(&amd_plain_comp, 4, 0, 0),
+        &[0, 255, 0, 255],
+        "transparent margin must let background clear show through"
+    );
+    assert_pixels_close("capture_transparent plain quad", &amd_plain_comp, &vk_plain_comp, 1);
+
+    // 2. capture_transparent containing effects (WindowBorder + DimOverlay + WindowBlurBackdrop with blur_reference).
+    let mut split_6x6 = Vec::with_capacity(6 * 6 * 4);
+    for y in 0..6 {
+        for x in 0..6 {
+            let color = if (x + y) % 2 == 0 { [0_u8, 220, 40, 255] } else { [240, 40, 20, 255] };
+            split_6x6.extend_from_slice(&color);
+        }
+    }
+    let amd_bg_tex = shm_argb(&mut rig.amdgpu, &split_6x6, 6, 6);
+    let vk_bg_tex = shm_argb(&mut rig.vulkan, &split_6x6, 6, 6);
+    let capture_scene = |tex| {
+        let outer = RectI::new(1, 1, 6, 6).expect("capture outer");
+        let inner = RectI::new(2, 2, 4, 4).expect("capture inner");
+        let ring = RoundedRing {
+            outer: RootSurfaceClip::new(outer, 2, RoundingPower::default()),
+            inner: RootSurfaceClip::new(inner, 1, RoundingPower::default()),
+        };
+        vec![
+            simple_element(tex, 1, 1, 6, 6),
+            FrameElement::Effect {
+                phase: FramePhase::UnderWindow,
+                element: EffectElement::WindowBlurBackdrop {
+                    ring,
+                    style: BlurVisualStyle { radius: 2, passes: 1 },
+                    alpha: 220,
+                },
+            },
+            FrameElement::Effect {
+                phase: FramePhase::OverWindow,
+                element: EffectElement::DimOverlay {
+                    clip: RootSurfaceClip::new(inner, 1, RoundingPower::default()),
+                    alpha: 100,
+                },
+            },
+            FrameElement::Effect {
+                phase: FramePhase::OverWindow,
+                element: EffectElement::WindowBorder {
+                    ring,
+                    gradient: BorderGradient {
+                        start_color: RgbaColor::new(255, 180, 40, 255),
+                        end_color: RgbaColor::new(40, 160, 255, 255),
+                        angle_degrees: 45,
+                    },
+                    alpha: u8::MAX,
+                },
+            },
+        ]
+    };
+
+    let amd_fx_cap = rig
+        .amdgpu
+        .capture_transparent(
+            &capture_scene(amd_bg_tex),
+            8,
+            8,
+            (7, 7),
+            OutputPresentationTransform::FlipY,
+        )
+        .expect("amd capture effects");
+    let vk_fx_cap = rig
+        .vulkan
+        .capture_transparent(
+            &capture_scene(vk_bg_tex),
+            8,
+            8,
+            (7, 7),
+            OutputPresentationTransform::FlipY,
+        )
+        .expect("vk capture effects");
+
+    let amd_fx_comp = paint_offscreen(
+        &mut rig.amdgpu,
+        vec![tex_element(amd_fx_cap, 0, 0, 8, 8, true, u8::MAX, u32::MAX, Mat3::identity())],
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        Some([0.1, 0.2, 0.3, 1.0]),
+    );
+    let vk_fx_comp = paint_offscreen(
+        &mut rig.vulkan,
+        vec![tex_element(vk_fx_cap, 0, 0, 8, 8, true, u8::MAX, u32::MAX, Mat3::identity())],
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        Some([0.1, 0.2, 0.3, 1.0]),
+    );
+    assert_pixels_close("capture_transparent effects", &amd_fx_comp, &vk_fx_comp, 3);
 }

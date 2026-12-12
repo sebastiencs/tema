@@ -1,5 +1,6 @@
 pub mod descriptors;
 pub mod device;
+pub mod effects;
 pub mod ioctl;
 pub mod memory;
 pub mod pipeline;
@@ -8,6 +9,7 @@ pub mod regs;
 pub mod renderer;
 pub mod resources;
 pub mod shaders_basic;
+pub mod shaders_effects;
 pub mod submit;
 pub mod sync;
 pub mod va;
@@ -15,7 +17,6 @@ pub mod va;
 #[cfg(test)]
 mod compare_tests;
 
-#[allow(unused_imports)]
 pub use renderer::AmdGpuRenderer;
 
 #[cfg(test)]
