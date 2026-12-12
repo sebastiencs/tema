@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     fs::OpenOptions,
     os::{
         fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd},
@@ -10,9 +11,12 @@ use std::{
 
 use crate::{drm::node::open_matching_render_node, render::RenderDeviceId};
 
-use super::ioctl::{
-    amdgpu_info_device, amdgpu_info_hw_ip, drm_version_name, AmdGpuInfoDevice, AmdGpuInfoHwIp,
-    AMDGPU_FAMILY_GC_11_0_0, AMDGPU_HW_IP_GFX, GFX1100_IP_DISCOVERY_VERSION,
+use super::{
+    ioctl::{
+        amdgpu_info_device, amdgpu_info_hw_ip, drm_version_name, syncobj_destroy, AmdGpuInfoDevice,
+        AmdGpuInfoHwIp, AMDGPU_FAMILY_GC_11_0_0, AMDGPU_HW_IP_GFX, GFX1100_IP_DISCOVERY_VERSION,
+    },
+    memory::GpuMemory,
 };
 
 #[allow(dead_code)]
@@ -41,6 +45,18 @@ pub struct AmdGpuDevice {
     fd: OwnedFd,
     device_id: RenderDeviceId,
     info: Gfx11DeviceInfo,
+    pub(crate) memory: RefCell<GpuMemory>,
+}
+
+impl Drop for AmdGpuDevice {
+    fn drop(&mut self) {
+        let syncobj = self.memory.borrow().vm_timeline_syncobj;
+        if syncobj != 0 {
+            if let Err(err) = syncobj_destroy(self.fd.as_raw_fd(), syncobj) {
+                log::warn!("failed to destroy AMDGPU VM timeline syncobj {syncobj}: {err}");
+            }
+        }
+    }
 }
 
 pub fn validate_gfx1100(
@@ -107,8 +123,9 @@ impl AmdGpuDevice {
         let dev_info = amdgpu_info_device(fd.as_raw_fd())?;
         let hw_ip = amdgpu_info_hw_ip(fd.as_raw_fd(), AMDGPU_HW_IP_GFX, 0)?;
         let info = validate_gfx1100(&driver_name, &dev_info, &hw_ip)?;
+        let memory = RefCell::new(GpuMemory::new(fd.as_raw_fd(), &info)?);
 
-        Ok(Rc::new(Self { fd, device_id: RenderDeviceId::next(), info }))
+        Ok(Rc::new(Self { fd, device_id: RenderDeviceId::next(), info, memory }))
     }
 
     pub fn open_from_drm(source_fd: RawFd) -> Result<Rc<Self>, String> {

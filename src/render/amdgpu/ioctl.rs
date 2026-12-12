@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::{io, os::fd::RawFd, ptr};
+use std::{io, os::fd::RawFd, ptr, time::Duration};
 
 use static_assertions::const_assert_eq;
 
@@ -749,6 +749,140 @@ pub(crate) fn amdgpu_info_hw_ip(
     unsafe { ioctl_raw(fd, DRM_IOCTL_AMDGPU_INFO, &mut info) }
         .map_err(|e| format!("DRM_IOCTL_AMDGPU_INFO(HW_IP_INFO) failed: {e}"))?;
     Ok(out)
+}
+
+pub(crate) fn gem_create(
+    fd: RawFd,
+    bo_size: u64,
+    alignment: u64,
+    domains: u64,
+    domain_flags: u64,
+) -> Result<u32, String> {
+    let mut arg = AmdGpuGemCreate {
+        in_: AmdGpuGemCreateIn { bo_size, alignment, domains, domain_flags },
+    };
+    unsafe { ioctl_raw(fd, DRM_IOCTL_AMDGPU_GEM_CREATE, &mut arg) }.map_err(|e| {
+        format!(
+            "DRM_IOCTL_AMDGPU_GEM_CREATE failed (size={bo_size:#x}, align={alignment:#x}, domains={domains:#x}, flags={domain_flags:#x}): {e}"
+        )
+    })?;
+    Ok(unsafe { arg.out.handle })
+}
+
+pub(crate) fn gem_close(fd: RawFd, handle: u32) -> Result<(), String> {
+    let mut arg = DrmGemClose { handle, pad: 0 };
+    unsafe { ioctl_raw(fd, DRM_IOCTL_GEM_CLOSE, &mut arg) }
+        .map_err(|e| format!("DRM_IOCTL_GEM_CLOSE failed (handle={handle}): {e}"))
+}
+
+pub(crate) fn gem_mmap_offset(fd: RawFd, handle: u32) -> Result<u64, String> {
+    let mut arg = AmdGpuGemMmap { in_: AmdGpuGemMmapIn { handle, _pad: 0 } };
+    unsafe { ioctl_raw(fd, DRM_IOCTL_AMDGPU_GEM_MMAP, &mut arg) }
+        .map_err(|e| format!("DRM_IOCTL_AMDGPU_GEM_MMAP failed (handle={handle}): {e}"))?;
+    Ok(unsafe { arg.out.addr_ptr })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gem_va(
+    fd: RawFd,
+    handle: u32,
+    operation: u32,
+    flags: u32,
+    va_address: u64,
+    offset_in_bo: u64,
+    map_size: u64,
+    vm_timeline_syncobj_out: u32,
+    vm_timeline_point: u64,
+) -> Result<(), String> {
+    let mut arg = AmdGpuGemVa {
+        handle,
+        _pad: 0,
+        operation,
+        flags,
+        va_address,
+        offset_in_bo,
+        map_size,
+        vm_timeline_point,
+        vm_timeline_syncobj_out,
+        num_syncobj_handles: 0,
+        input_fence_syncobj_handles: 0,
+    };
+    unsafe { ioctl_raw(fd, DRM_IOCTL_AMDGPU_GEM_VA, &mut arg) }.map_err(|e| {
+        format!(
+            "DRM_IOCTL_AMDGPU_GEM_VA failed (handle={handle}, op={operation}, va={va_address:#x}, size={map_size:#x}): {e}"
+        )
+    })
+}
+
+pub(crate) fn prime_fd_to_handle(fd: RawFd, dma_buf_fd: RawFd) -> Result<u32, String> {
+    let mut arg = DrmPrimeHandle { handle: 0, flags: 0, fd: dma_buf_fd };
+    unsafe { ioctl_raw(fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut arg) }
+        .map_err(|e| format!("DRM_IOCTL_PRIME_FD_TO_HANDLE failed (fd={dma_buf_fd}): {e}"))?;
+    Ok(arg.handle)
+}
+
+pub(crate) fn syncobj_create(fd: RawFd, signaled: bool) -> Result<u32, String> {
+    let mut arg = DrmSyncobjCreate {
+        handle: 0,
+        flags: if signaled { DRM_SYNCOBJ_CREATE_SIGNALED } else { 0 },
+    };
+    unsafe { ioctl_raw(fd, DRM_IOCTL_SYNCOBJ_CREATE, &mut arg) }
+        .map_err(|e| format!("DRM_IOCTL_SYNCOBJ_CREATE failed: {e}"))?;
+    Ok(arg.handle)
+}
+
+pub(crate) fn syncobj_destroy(fd: RawFd, handle: u32) -> Result<(), String> {
+    let mut arg = DrmSyncobjDestroy { handle, pad: 0 };
+    unsafe { ioctl_raw(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &mut arg) }
+        .map_err(|e| format!("DRM_IOCTL_SYNCOBJ_DESTROY failed (handle={handle}): {e}"))
+}
+
+pub(crate) fn monotonic_deadline_nsec(timeout: Duration) -> Result<i64, String> {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let ret = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if ret != 0 {
+        return Err(format!(
+            "clock_gettime(CLOCK_MONOTONIC) failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let now_ns = (ts.tv_sec as i128)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(ts.tv_nsec as i128);
+    let timeout_ns = timeout.as_nanos().min(i64::MAX as u128) as i128;
+    let deadline = now_ns.saturating_add(timeout_ns).clamp(0, i64::MAX as i128);
+    Ok(deadline as i64)
+}
+
+pub(crate) fn syncobj_timeline_wait(
+    fd: RawFd,
+    handles: &[u32],
+    points: &[u64],
+    timeout_nsec: i64,
+    flags: u32,
+) -> io::Result<()> {
+    if handles.len() != points.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "syncobj_timeline_wait handles and points length mismatch",
+        ));
+    }
+    if handles.is_empty() {
+        return Ok(());
+    }
+    let count_handles = u32::try_from(handles.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many syncobj handles"))?;
+    let mut arg = DrmSyncobjTimelineWait {
+        handles: handles.as_ptr() as u64,
+        points: points.as_ptr() as u64,
+        timeout_nsec,
+        count_handles,
+        flags,
+        first_signaled: 0,
+        pad: 0,
+        deadline_nsec: 0,
+    };
+    unsafe { ioctl_raw(fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &mut arg) }
 }
 
 #[cfg(test)]

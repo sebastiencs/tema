@@ -1,5 +1,7 @@
 pub mod device;
 pub mod ioctl;
+pub mod memory;
+pub mod va;
 
 #[cfg(test)]
 pub(crate) fn open_test_navi31() -> Option<std::rc::Rc<device::AmdGpuDevice>> {
