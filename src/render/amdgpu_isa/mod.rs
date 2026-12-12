@@ -6,8 +6,12 @@ pub mod encode_mem;
 pub mod encode_scalar;
 pub mod encode_vector;
 pub mod ir;
+pub mod lower;
 pub mod operand;
 pub mod regalloc;
+
+#[allow(unused_imports)]
+pub use lower::{compile_shader, CompiledShader};
 
 #[cfg(test)]
 pub(crate) fn disassemble_gfx1100(words: &[u32]) -> Option<String> {
