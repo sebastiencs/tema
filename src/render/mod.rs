@@ -1,3 +1,4 @@
+pub(crate) mod amdgpu_isa;
 pub mod backend;
 mod blend;
 mod color_pipeline;
