@@ -1,6 +1,11 @@
 #![allow(dead_code)]
 
-use std::{io, os::fd::RawFd, ptr, time::Duration};
+use std::{
+    io,
+    os::fd::{FromRawFd, OwnedFd, RawFd},
+    ptr,
+    time::Duration,
+};
 
 use static_assertions::const_assert_eq;
 
@@ -883,6 +888,91 @@ pub(crate) fn syncobj_timeline_wait(
         deadline_nsec: 0,
     };
     unsafe { ioctl_raw(fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &mut arg) }
+}
+
+pub(crate) fn syncobj_import_sync_file(
+    fd: RawFd,
+    handle: u32,
+    sync_file_fd: RawFd,
+) -> Result<(), String> {
+    let mut arg = DrmSyncobjHandle {
+        handle,
+        flags: DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE,
+        fd: sync_file_fd,
+        pad: 0,
+        point: 0,
+    };
+    unsafe { ioctl_raw(fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &mut arg) }.map_err(|e| {
+        format!(
+            "DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE(IMPORT_SYNC_FILE) failed (handle={handle}, fd={sync_file_fd}): {e}"
+        )
+    })
+}
+
+pub(crate) fn syncobj_export_sync_file(fd: RawFd, handle: u32) -> Result<OwnedFd, String> {
+    let mut arg = DrmSyncobjHandle {
+        handle,
+        flags: DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE,
+        fd: -1,
+        pad: 0,
+        point: 0,
+    };
+    unsafe { ioctl_raw(fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &mut arg) }.map_err(|e| {
+        format!("DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD(EXPORT_SYNC_FILE) failed (handle={handle}): {e}")
+    })?;
+    if arg.fd < 0 {
+        return Err(format!(
+            "DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD returned invalid fd {} (handle={handle})",
+            arg.fd
+        ));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(arg.fd) })
+}
+
+pub(crate) fn syncobj_wait(
+    fd: RawFd,
+    handles: &[u32],
+    timeout_nsec: i64,
+    flags: u32,
+) -> io::Result<()> {
+    if handles.is_empty() {
+        return Ok(());
+    }
+    let count_handles = u32::try_from(handles.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many syncobj handles"))?;
+    let mut arg = DrmSyncobjWait {
+        handles: handles.as_ptr() as u64,
+        timeout_nsec,
+        count_handles,
+        flags,
+        first_signaled: 0,
+        pad: 0,
+        deadline_nsec: 0,
+    };
+    unsafe { ioctl_raw(fd, DRM_IOCTL_SYNCOBJ_WAIT, &mut arg) }
+}
+
+fn syncobj_array_ioctl(
+    fd: RawFd,
+    request: libc::c_ulong,
+    op_name: &str,
+    handles: &[u32],
+) -> Result<(), String> {
+    if handles.is_empty() {
+        return Ok(());
+    }
+    let count_handles = u32::try_from(handles.len())
+        .map_err(|_| format!("too many syncobj handles for {op_name}"))?;
+    let mut arg = DrmSyncobjArray { handles: handles.as_ptr() as u64, count_handles, pad: 0 };
+    unsafe { ioctl_raw(fd, request, &mut arg) }.map_err(|e| format!("{op_name} failed: {e}"))
+}
+
+pub(crate) fn syncobj_reset(fd: RawFd, handles: &[u32]) -> Result<(), String> {
+    syncobj_array_ioctl(fd, DRM_IOCTL_SYNCOBJ_RESET, "DRM_IOCTL_SYNCOBJ_RESET", handles)
+}
+
+pub(crate) fn syncobj_signal(fd: RawFd, handles: &[u32]) -> Result<(), String> {
+    syncobj_array_ioctl(fd, DRM_IOCTL_SYNCOBJ_SIGNAL, "DRM_IOCTL_SYNCOBJ_SIGNAL", handles)
 }
 
 #[cfg(test)]

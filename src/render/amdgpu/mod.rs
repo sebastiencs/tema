@@ -1,6 +1,8 @@
 pub mod device;
 pub mod ioctl;
 pub mod memory;
+pub mod pm4;
+pub mod sync;
 pub mod va;
 
 #[cfg(test)]
