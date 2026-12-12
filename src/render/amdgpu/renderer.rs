@@ -33,7 +33,7 @@ use super::{
     effects::{
         emit_blur_op, emit_gs_user_data_ubo, emit_ps_img_ubo_user_data, emit_ps_tex_user_data,
         make_quad_uniforms, masked_texture_ps_uniforms, prepare_effect, upload_quad_ubo_with_va,
-        PreparedEffectDraw, PreparedTexturedDraw, RenderOp,
+        upload_ubo_bytes_with_va, PreparedEffectDraw, PreparedTexturedDraw, RenderOp,
     },
     ioctl::monotonic_deadline_nsec,
     memory::{BoDomain, GpuBo},
@@ -88,13 +88,6 @@ impl fmt::Debug for AmdGpuRenderer {
             .field("capabilities", &self.capabilities)
             .finish()
     }
-}
-
-struct PreparedTextureDraw {
-    ubo_va: u64,
-    img_rsrc: [u32; 8],
-    alpha: f32,
-    scissors: Vec<ScissorRect>,
 }
 
 impl AmdGpuRenderer {
@@ -277,20 +270,26 @@ impl Renderer for AmdGpuRenderer {
         }
 
         let device_id = self.ctx.device.device_id();
+        let mut resolved_textures: Vec<Option<&AmdGpuTexture>> =
+            Vec::with_capacity(frame.recipe.elements.len());
         for frame_elem in &frame.recipe.elements {
-            if let FrameElement::Texture { element, .. } = frame_elem {
-                if element.color.is_some() {
-                    return Err(RendererError::NotImplemented("amdgpu color transform"));
+            match frame_elem {
+                FrameElement::Texture { element, .. } => {
+                    if element.color.is_some() {
+                        return Err(RendererError::NotImplemented("amdgpu color transform"));
+                    }
+                    if element.yuv.is_some() {
+                        return Err(RendererError::NotImplemented("amdgpu yuv"));
+                    }
+                    let tex = downcast_texture(element.texture.as_ref(), device_id);
+                    if let Some(tex) = tex {
+                        if !tex.is_opaque_format && element.alpha_mode != 0 {
+                            return Err(RendererError::NotImplemented("amdgpu alpha_mode"));
+                        }
+                    }
+                    resolved_textures.push(tex);
                 }
-                if element.yuv.is_some() {
-                    return Err(RendererError::NotImplemented("amdgpu yuv"));
-                }
-                let Some(tex) = downcast_texture(element.texture.as_ref(), device_id) else {
-                    continue;
-                };
-                if !tex.is_opaque_format && element.alpha_mode != 0 {
-                    return Err(RendererError::NotImplemented("amdgpu alpha_mode"));
-                }
+                FrameElement::Effect { .. } => resolved_textures.push(None),
             }
         }
 
@@ -318,10 +317,10 @@ impl Renderer for AmdGpuRenderer {
         let mut sampled_fd_refs: Vec<&OwnedFd> = Vec::new();
         let mut seen_raw_fds: HashSet<RawFd> = HashSet::new();
 
-        for frame_elem in &frame.recipe.elements {
+        for (frame_elem, resolved_tex) in frame.recipe.elements.iter().zip(resolved_textures) {
             match frame_elem {
                 FrameElement::Texture { element, .. } => {
-                    let Some(tex) = downcast_texture(element.texture.as_ref(), device_id) else {
+                    let Some(tex) = resolved_tex else {
                         continue;
                     };
                     let Some(item_bounds) =
@@ -361,16 +360,12 @@ impl Renderer for AmdGpuRenderer {
                     let alpha = effective_alpha(element.alpha, element.alpha_multiplier);
                     let ps_ubo_va = if element.mask != TextureMask::None {
                         let mask_ubo = masked_texture_ps_uniforms(&element.mask, alpha);
-                        let mask_bo =
-                            self.ctx
-                                .upload_ubo_bytes(&mask_ubo.to_le_bytes())
-                                .map_err(|e| {
-                                    log::warn!("amdgpu masked texture UBO upload failed: {e}");
-                                    RendererError::RenderFailed
-                                })?;
-                        let va = mask_bo.va().ok_or(RendererError::RenderFailed)?;
-                        ubo_bos.push(mask_bo);
-                        Some(va)
+                        Some(upload_ubo_bytes_with_va(
+                            &self.ctx,
+                            &mask_ubo.to_le_bytes(),
+                            &mut ubo_bos,
+                            "masked texture",
+                        )?)
                     } else {
                         None
                     };

@@ -210,7 +210,7 @@ pub(super) fn blur_snapshot_bounds(
         .intersection(target_bounds)
 }
 
-fn upload_ubo_bytes_with_va(
+pub(super) fn upload_ubo_bytes_with_va(
     ctx: &Basic3dContext,
     bytes: &[u8],
     ubo_bos: &mut Vec<GpuBo>,
@@ -455,7 +455,7 @@ fn prepare_blur_common(
 
     let texel_w = 1.0 / bw as f32;
     let texel_h = 1.0 / bh as f32;
-    let radius = (style.radius.max(1) as f32).max(1.0);
+    let radius = style.radius.max(1) as f32;
     let h_ubo = BlurPsUniforms {
         dir_texel: [1.0, 0.0, texel_w, texel_h],
         radius_pad: [radius, 0.0, 0.0, 0.0],
