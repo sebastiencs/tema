@@ -12,6 +12,9 @@ pub mod submit;
 pub mod sync;
 pub mod va;
 
+#[cfg(test)]
+mod compare_tests;
+
 #[allow(unused_imports)]
 pub use renderer::AmdGpuRenderer;
 
