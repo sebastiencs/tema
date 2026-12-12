@@ -623,6 +623,10 @@ pub fn allocate_registers(prog: &ShaderIr) -> Result<RegAllocation, CompileError
                 tracker.use_pred(b, op_idx)?;
                 tracker.def_pred(dst, op_idx)?;
             }
+            IrOp::PredFromS { dst, src } => {
+                tracker.use_sval(src, op_idx)?;
+                tracker.def_pred(dst, op_idx)?;
+            }
             IrOp::VSelect { dst, cond, if_true, if_false } => {
                 tracker.use_pred(cond, op_idx)?;
                 tracker.use_vval(if_true, op_idx)?;

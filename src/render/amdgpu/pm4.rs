@@ -1,12 +1,21 @@
 #![allow(dead_code)]
 
 pub const PKT3_NOP: u8 = 0x10;
+pub const PKT3_CLEAR_STATE: u8 = 0x12;
+pub const PKT3_CONTEXT_CONTROL: u8 = 0x28;
+pub const PKT3_DRAW_INDEX_AUTO: u8 = 0x2D;
+pub const PKT3_NUM_INSTANCES: u8 = 0x2F;
 pub const PKT3_WRITE_DATA: u8 = 0x37;
 pub const PKT3_INDIRECT_BUFFER: u8 = 0x3F;
 pub const PKT3_RELEASE_MEM: u8 = 0x49;
+pub const PKT3_ACQUIRE_MEM: u8 = 0x58;
+pub const PKT3_SET_CONTEXT_REG: u8 = 0x69;
+pub const PKT3_SET_SH_REG: u8 = 0x76;
+pub const PKT3_SET_UCONFIG_REG: u8 = 0x79;
 pub const PKT3_PROTECTED_FENCE_SIGNAL: u8 = 0xD0; // Mesa sid.h:291, GFX11 USERQ seq64 signal
 pub const PKT3_FENCE_WAIT_MULTI: u8 = 0xD1; // Mesa sid.h:292, GFX11 USERQ multi-fence wait
 pub const GFX11_NOP_EMPTY: u32 = 0xFFFF_1000; // 1-dword Type-3 NOP (count = 0x3FFF, 0 body dwords)
+pub const DI_SRC_SEL_AUTO_INDEX: u32 = 0x0000_0002;
 
 const MAX_PKT3_BODY_DWORDS: usize = 0x3FFF;
 const MAX_FENCE_WAIT_MULTI_PER_PACKET: usize = 32;
@@ -149,6 +158,125 @@ impl Pm4Builder {
         self.dwords
             .push(pkt3_header(PKT3_PROTECTED_FENCE_SIGNAL, 1));
         self.dwords.push(0);
+    }
+
+    pub fn context_control(&mut self) {
+        self.dwords.extend_from_slice(&[
+            pkt3_header(PKT3_CONTEXT_CONTROL, 2),
+            0x8000_0000,
+            0x8000_0000,
+        ]);
+    }
+
+    pub fn clear_state(&mut self) {
+        self.dwords
+            .extend_from_slice(&[pkt3_header(PKT3_CLEAR_STATE, 1), 0]);
+    }
+
+    pub fn num_instances(&mut self, count: u32) {
+        self.dwords
+            .extend_from_slice(&[pkt3_header(PKT3_NUM_INSTANCES, 1), count]);
+    }
+
+    pub fn set_context_reg(&mut self, abs_dw: u32, val: u32) {
+        self.set_context_reg_seq(abs_dw, &[val]);
+    }
+
+    pub fn set_context_reg_seq(&mut self, abs_dw: u32, vals: &[u32]) {
+        assert!(
+            (0xA000..0xA400).contains(&abs_dw)
+                && !vals.is_empty()
+                && (abs_dw as usize + vals.len()) <= 0xA400,
+            "invalid context register range: abs_dw={abs_dw:#x}, len={}",
+            vals.len()
+        );
+        self.dwords.reserve(2 + vals.len());
+        self.dwords
+            .push(pkt3_header(PKT3_SET_CONTEXT_REG, 1 + vals.len()));
+        self.dwords.push(abs_dw - 0xA000);
+        self.dwords.extend_from_slice(vals);
+    }
+
+    pub fn set_sh_reg(&mut self, abs_dw: u32, val: u32) {
+        self.set_sh_reg_seq(abs_dw, &[val]);
+    }
+
+    pub fn set_sh_reg_seq(&mut self, abs_dw: u32, vals: &[u32]) {
+        assert!(
+            (0x2C00..0x3000).contains(&abs_dw)
+                && !vals.is_empty()
+                && (abs_dw as usize + vals.len()) <= 0x3000,
+            "invalid SH register range: abs_dw={abs_dw:#x}, len={}",
+            vals.len()
+        );
+        self.dwords.reserve(2 + vals.len());
+        self.dwords
+            .push(pkt3_header(PKT3_SET_SH_REG, 1 + vals.len()));
+        self.dwords.push(abs_dw - 0x2C00);
+        self.dwords.extend_from_slice(vals);
+    }
+
+    pub fn set_uconfig_reg(&mut self, abs_dw: u32, val: u32) {
+        self.set_uconfig_reg_seq(abs_dw, &[val]);
+    }
+
+    pub fn set_uconfig_reg_seq(&mut self, abs_dw: u32, vals: &[u32]) {
+        assert!(
+            (0xC000..0xC800).contains(&abs_dw)
+                && !vals.is_empty()
+                && (abs_dw as usize + vals.len()) <= 0xC800,
+            "invalid UCONFIG register range: abs_dw={abs_dw:#x}, len={}",
+            vals.len()
+        );
+        self.dwords.reserve(2 + vals.len());
+        self.dwords
+            .push(pkt3_header(PKT3_SET_UCONFIG_REG, 1 + vals.len()));
+        self.dwords.push(abs_dw - 0xC000);
+        self.dwords.extend_from_slice(vals);
+    }
+
+    pub fn draw_index_auto(&mut self, vertex_count: u32) {
+        self.dwords.extend_from_slice(&[
+            pkt3_header(PKT3_DRAW_INDEX_AUTO, 2),
+            vertex_count,
+            DI_SRC_SEL_AUTO_INDEX,
+        ]);
+    }
+
+    pub fn acquire_mem_gcr(&mut self, gcr_cntl: u32) {
+        self.dwords.extend_from_slice(&[
+            pkt3_header(PKT3_ACQUIRE_MEM, 7),
+            0,
+            0xFFFF_FFFF,
+            0x00FF_FFFF,
+            0,
+            0,
+            0x0000_000A,
+            gcr_cntl,
+        ]);
+    }
+
+    pub fn pws_cb_flush_and_wait(&mut self, wait_pfp: bool, inv_icache: bool) {
+        self.dwords.extend_from_slice(&[
+            pkt3_header(PKT3_RELEASE_MEM, 7),
+            0xC070_F514,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        self.dwords.extend_from_slice(&[
+            pkt3_header(PKT3_ACQUIRE_MEM, 7),
+            if wait_pfp { 0x0002_2000 } else { 0x0002_2800 },
+            0xFFFF_FFFF,
+            0x01FF_FFFF,
+            0,
+            0,
+            0x8000_0000,
+            u32::from(inv_icache),
+        ]);
     }
 }
 
@@ -293,5 +421,122 @@ mod tests {
         let mut pfs = Pm4Builder::new();
         pfs.protected_fence_signal();
         assert_eq!(pfs.as_slice(), &[pkt3_header(PKT3_PROTECTED_FENCE_SIGNAL, 1), 0]);
+    }
+
+    #[test]
+    fn pm4_3d_packets_and_register_offsets_match_gfx1100() {
+        use crate::render::amdgpu::regs::{
+            BlendMode, CB_BLEND0_CONTROL, GCR_CNTL_INV_ALL, SPI_ATTRIBUTE_RING_BASE,
+            SPI_SHADER_PGM_LO_ES,
+        };
+
+        let mut b = Pm4Builder::new();
+        b.context_control();
+        b.clear_state();
+        b.num_instances(1);
+        b.set_context_reg(CB_BLEND0_CONTROL, BlendMode::Premultiplied.cb_blend0_control());
+        b.set_context_reg_seq(CB_BLEND0_CONTROL, &[0x1111_2222, 0x3333_4444]);
+        b.set_sh_reg(SPI_SHADER_PGM_LO_ES, 0xAAAA_BBBB);
+        b.set_sh_reg_seq(SPI_SHADER_PGM_LO_ES, &[0x1234_5678, 0x0000_00AB]);
+        b.set_uconfig_reg(SPI_ATTRIBUTE_RING_BASE, 0x0001_0000);
+        b.set_uconfig_reg_seq(SPI_ATTRIBUTE_RING_BASE, &[0x0001_0000, 0x0002_0007]);
+        b.draw_index_auto(4);
+        b.acquire_mem_gcr(GCR_CNTL_INV_ALL);
+        b.pws_cb_flush_and_wait(true, false);
+        b.pws_cb_flush_and_wait(false, true);
+
+        assert_eq!(
+            b.as_slice(),
+            &[
+                // context_control
+                pkt3_header(PKT3_CONTEXT_CONTROL, 2),
+                0x8000_0000,
+                0x8000_0000,
+                // clear_state
+                pkt3_header(PKT3_CLEAR_STATE, 1),
+                0,
+                // num_instances(1)
+                pkt3_header(PKT3_NUM_INSTANCES, 1),
+                1,
+                // set_context_reg
+                pkt3_header(PKT3_SET_CONTEXT_REG, 2),
+                0x01E0,
+                0x6501_0501,
+                // set_context_reg_seq
+                pkt3_header(PKT3_SET_CONTEXT_REG, 3),
+                0x01E0,
+                0x1111_2222,
+                0x3333_4444,
+                // set_sh_reg
+                pkt3_header(PKT3_SET_SH_REG, 2),
+                0x00C8,
+                0xAAAA_BBBB,
+                // set_sh_reg_seq
+                pkt3_header(PKT3_SET_SH_REG, 3),
+                0x00C8,
+                0x1234_5678,
+                0x0000_00AB,
+                // set_uconfig_reg
+                pkt3_header(PKT3_SET_UCONFIG_REG, 2),
+                0x0446,
+                0x0001_0000,
+                // set_uconfig_reg_seq
+                pkt3_header(PKT3_SET_UCONFIG_REG, 3),
+                0x0446,
+                0x0001_0000,
+                0x0002_0007,
+                // draw_index_auto(4)
+                pkt3_header(PKT3_DRAW_INDEX_AUTO, 2),
+                4,
+                DI_SRC_SEL_AUTO_INDEX,
+                // acquire_mem_gcr(GCR_CNTL_INV_ALL)
+                pkt3_header(PKT3_ACQUIRE_MEM, 7),
+                0,
+                0xFFFF_FFFF,
+                0x00FF_FFFF,
+                0,
+                0,
+                0x0000_000A,
+                0x0000_C3B1,
+                // pws_cb_flush_and_wait(true, false)
+                pkt3_header(PKT3_RELEASE_MEM, 7),
+                0xC070_F514,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                pkt3_header(PKT3_ACQUIRE_MEM, 7),
+                0x0002_2000,
+                0xFFFF_FFFF,
+                0x01FF_FFFF,
+                0,
+                0,
+                0x8000_0000,
+                0,
+                // pws_cb_flush_and_wait(false, true)
+                pkt3_header(PKT3_RELEASE_MEM, 7),
+                0xC070_F514,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                pkt3_header(PKT3_ACQUIRE_MEM, 7),
+                0x0002_2800,
+                0xFFFF_FFFF,
+                0x01FF_FFFF,
+                0,
+                0,
+                0x8000_0000,
+                1,
+            ]
+        );
+
+        assert_eq!(BlendMode::None.cb_blend0_control(), 0x0000_0000);
+        assert_eq!(BlendMode::Premultiplied.cb_blend0_control(), 0x6501_0501);
+        assert_eq!(BlendMode::SrcOver.cb_blend0_control(), 0x6501_0504);
     }
 }

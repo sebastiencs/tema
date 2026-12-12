@@ -322,6 +322,10 @@ pub enum IrOp {
         a: Pred,
         b: Pred,
     },
+    PredFromS {
+        dst: Pred,
+        src: SVal,
+    },
     VSelect {
         dst: VVal,
         cond: Pred,
@@ -861,6 +865,12 @@ impl IrBuilder {
     pub fn pred_or(&mut self, a: Pred, b: Pred) -> Pred {
         let dst = self.alloc_pred();
         self.ir.ops.push(IrOp::PredOr { dst, a, b });
+        dst
+    }
+
+    pub fn pred_from_s(&mut self, src: SVal) -> Pred {
+        let dst = self.alloc_pred();
+        self.ir.ops.push(IrOp::PredFromS { dst, src });
         dst
     }
 

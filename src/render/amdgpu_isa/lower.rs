@@ -345,6 +345,9 @@ impl<'a> LowerCtx<'a> {
                 SSrc::Sgpr(p_reg(alloc, a)),
                 SSrc::Sgpr(p_reg(alloc, b)),
             ),
+            IrOp::PredFromS { dst, src } => {
+                s_mov_b32(&mut self.buf, p_reg(alloc, dst), SSrc::Sgpr(s_reg(alloc, src)));
+            }
             IrOp::VSelect { dst, cond, if_true, if_false } => v_cndmask_b32_e64(
                 &mut self.buf,
                 v_reg(alloc, dst),
@@ -558,7 +561,10 @@ pub fn compile_shader(prog: &ShaderIr) -> Result<CompiledShader, CompileError> {
 
     let mut ctx = LowerCtx::new(&alloc, uses_discard);
 
-    if !is_gs && num_params > 0 {
+    if is_gs {
+        // GFX1100 NGG ES-GS waves enter with exec_lo = 1; enable all lanes before If masking.
+        s_mov_b32(&mut ctx.buf, SREG_EXEC_LO, SSrc::InlineInt(-1));
+    } else if num_params > 0 {
         s_mov_b32(&mut ctx.buf, SREG_M0, SSrc::Sgpr(user_sgpr_count));
     }
 
@@ -1045,5 +1051,57 @@ mod tests {
 
         let err = compile_shader(&b.finish()).unwrap_err();
         assert_eq!(err, CompileError::InvalidOperand("branch offset out of i16 range"));
+    }
+
+    #[test]
+    fn pred_from_s_compiles_and_disassembles_on_gfx1100() {
+        let mut b = IrBuilder::new(ShaderStage::NggGs {
+            user_sgpr_count: 2,
+            pinned_vgpr_count: 1,
+            num_params: 0,
+        });
+        let merged_wave_info = b.pinned_sgpr(3);
+        let prim_id = b.pinned_vgpr(0);
+        let mask = b.sconst_u32(0x0000_000F);
+        let masked = b.sand_b32(merged_wave_info, mask);
+        let pred = b.pred_from_s(masked);
+        let out = b.new_mut_vval(prim_id);
+        let zero = b.vconst_u32(0);
+        b.if_(pred);
+        b.vassign(out, zero);
+        b.end_if();
+        b.export_pos0([out, out, out, out], true);
+
+        let ir = b.finish();
+        let alloc = allocate_registers(&ir).expect("PredFromS regalloc");
+        let compiled = compile_shader(&ir).expect("PredFromS compile_shader");
+
+        let p_hw = p_reg(&alloc, pred);
+        let s_hw = s_reg(&alloc, masked);
+        // SOP1 S_MOV_B32 (0): 0xBE80_0000 | (sdst << 16) | ssrc0
+        let expected_mov = 0xBE80_0000 | (u32::from(p_hw) << 16) | u32::from(s_hw);
+        // SOP1 S_AND_SAVEEXEC_B32 (0x20): 0xBE80_2000 | (save << 16) | p_hw
+        let expected_saveexec =
+            0xBE80_2000 | (u32::from(alloc.exec_save_sgprs[0]) << 16) | u32::from(p_hw);
+        assert!(compiled.code.contains(&expected_mov));
+        assert!(compiled.code.contains(&expected_saveexec));
+        assert!(compiled
+            .code
+            .iter()
+            .any(|&w| (w & 0xFFFF_0000) == 0xBFA5_0000));
+
+        let Some(disasm) = disassemble_gfx1100(&compiled.code) else {
+            eprintln!("skipping llvm-mc verification: llvm-mc not found in PATH");
+            return;
+        };
+        assert!(
+            disasm.contains(&format!("s_mov_b32 s{p_hw}, s{s_hw}")),
+            "missing s_mov_b32:\n{disasm}"
+        );
+        assert!(
+            disasm.contains(&format!("s_and_saveexec_b32 s{}, s{p_hw}", alloc.exec_save_sgprs[0])),
+            "missing s_and_saveexec_b32:\n{disasm}"
+        );
+        assert!(disasm.contains("s_cbranch_execz"), "missing s_cbranch_execz:\n{disasm}");
     }
 }

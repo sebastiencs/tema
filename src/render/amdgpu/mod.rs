@@ -1,7 +1,11 @@
+pub mod descriptors;
 pub mod device;
 pub mod ioctl;
 pub mod memory;
+pub mod pipeline;
 pub mod pm4;
+pub mod regs;
+pub mod shaders_basic;
 pub mod submit;
 pub mod sync;
 pub mod va;
