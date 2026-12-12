@@ -2,7 +2,9 @@
 
 #![allow(dead_code)]
 
+pub mod encode_mem;
 pub mod encode_scalar;
+pub mod encode_vector;
 pub mod operand;
 
 #[cfg(test)]
@@ -57,6 +59,10 @@ pub(crate) fn disassemble_gfx1100(words: &[u32]) -> Option<String> {
 mod tests {
     use super::{
         disassemble_gfx1100,
+        encode_mem::{
+            buffer_store_b128, buffer_store_b32, exp_mrt0, exp_pos0, exp_prim, image_sample_lz_2d,
+            lds_param_load, v_interp_p10_f32, v_interp_p2_f32, MubufFlags,
+        },
         encode_scalar::{
             encode_sop1, encode_sop2, encode_sopc, pack_waitcnt_gfx11, s_add_u32, s_and_b32,
             s_and_not1_b32, s_and_saveexec_b32, s_branch, s_cbranch_execnz, s_cbranch_execz,
@@ -66,7 +72,16 @@ mod tests {
             s_waitcnt_vscnt, s_wqm_b32, s_xor_b32, CodeBuf, Sop1Op, Sop2Op, SopcOp,
             DEPCTR_VA_VDST_0, DEPCTR_VM_VSRC_0, MSG_GS_ALLOC_REQ,
         },
-        operand::{InlineF32, SSrc, SREG_EXEC_LO, SREG_M0, SREG_VCC_LO},
+        encode_vector::{
+            encode_vop3, encode_vopc, encode_vopc_e64, v_add_f32, v_add_f32_e64, v_add_nc_u32,
+            v_and_b32, v_bfe_u32, v_ceil_f32, v_cndmask_b32, v_cndmask_b32_e64, v_cos_f32,
+            v_cvt_f32_i32, v_cvt_f32_u32, v_cvt_i32_f32, v_cvt_pk_rtz_f16_f32, v_cvt_u32_f32,
+            v_exp_f32, v_floor_f32, v_fma_f32, v_fract_f32, v_log_f32, v_lshlrev_b32,
+            v_lshrrev_b32, v_max_f32, v_min_f32, v_mov_b32, v_mul_f32, v_mul_f32_e64, v_mul_lo_u32,
+            v_or_b32, v_rcp_f32, v_rsq_f32, v_sin_f32, v_sqrt_f32, v_sub_f32, v_sub_nc_u32,
+            v_subrev_f32, v_trunc_f32, v_xor_b32, SrcMod, Vop3Op, VopcOp,
+        },
+        operand::{InlineF32, SSrc, VSrc, SREG_EXEC_LO, SREG_M0, SREG_VCC_LO},
     };
 
     fn non_empty_lines(disasm: &str) -> Vec<&str> {
@@ -281,5 +296,374 @@ mod tests {
     fn sop2_rejects_two_distinct_literals() {
         let mut buf = CodeBuf::new();
         s_add_u32(&mut buf, 0, SSrc::Literal(100), SSrc::Literal(200));
+    }
+
+    #[test]
+    fn encode_vector_matches_llvm_mc_gfx1100() {
+        let mut buf = CodeBuf::new();
+
+        // VOP1
+        v_mov_b32(&mut buf, 1, VSrc::Vgpr(0));
+        v_cvt_f32_i32(&mut buf, 2, VSrc::Vgpr(0));
+        v_cvt_f32_u32(&mut buf, 3, VSrc::Vgpr(0));
+        v_cvt_u32_f32(&mut buf, 4, VSrc::Vgpr(0));
+        v_cvt_i32_f32(&mut buf, 5, VSrc::Vgpr(0));
+        v_fract_f32(&mut buf, 6, VSrc::Vgpr(0));
+        v_trunc_f32(&mut buf, 7, VSrc::Vgpr(0));
+        v_ceil_f32(&mut buf, 8, VSrc::Vgpr(0));
+        v_floor_f32(&mut buf, 9, VSrc::Vgpr(0));
+        v_exp_f32(&mut buf, 10, VSrc::Vgpr(0));
+        v_log_f32(&mut buf, 11, VSrc::Vgpr(0));
+        v_rcp_f32(&mut buf, 12, VSrc::Vgpr(0));
+        v_rsq_f32(&mut buf, 13, VSrc::Vgpr(0));
+        v_sqrt_f32(&mut buf, 14, VSrc::Vgpr(0));
+        v_sin_f32(&mut buf, 15, VSrc::Vgpr(0));
+        v_cos_f32(&mut buf, 16, VSrc::Vgpr(0));
+        v_mov_b32(&mut buf, 17, VSrc::Scalar(SSrc::Literal(0x1234_5678)));
+
+        // VOP2
+        v_cndmask_b32(&mut buf, 0, VSrc::Vgpr(1), 2);
+        v_add_f32(&mut buf, 0, VSrc::Vgpr(1), 2);
+        v_sub_f32(&mut buf, 0, VSrc::Vgpr(1), 2);
+        v_subrev_f32(&mut buf, 0, VSrc::Vgpr(1), 2);
+        v_mul_f32(&mut buf, 0, VSrc::Vgpr(1), 2);
+        v_min_f32(&mut buf, 0, VSrc::Vgpr(1), 2);
+        v_max_f32(&mut buf, 0, VSrc::Vgpr(1), 2);
+        v_lshlrev_b32(&mut buf, 0, VSrc::Scalar(SSrc::InlineInt(4)), 2);
+        v_lshrrev_b32(&mut buf, 0, VSrc::Scalar(SSrc::Sgpr(1)), 2);
+        v_and_b32(&mut buf, 0, VSrc::Scalar(SSrc::Literal(0x7FFF_FFFF)), 2);
+        v_or_b32(&mut buf, 0, VSrc::Vgpr(1), 2);
+        v_xor_b32(&mut buf, 0, VSrc::Scalar(SSrc::Literal(0x8000_0000)), 2);
+        v_add_nc_u32(&mut buf, 0, VSrc::Scalar(SSrc::InlineInt(1)), 2);
+        v_sub_nc_u32(&mut buf, 0, VSrc::Vgpr(1), 2);
+        v_cvt_pk_rtz_f16_f32(&mut buf, 0, VSrc::Vgpr(1), 2);
+
+        // VOPC (_e32)
+        let vopc_ops = [
+            VopcOp::LtF32,
+            VopcOp::EqF32,
+            VopcOp::LeF32,
+            VopcOp::GtF32,
+            VopcOp::GeF32,
+            VopcOp::NeqF32,
+            VopcOp::LtI32,
+            VopcOp::EqI32,
+            VopcOp::LeI32,
+            VopcOp::GtI32,
+            VopcOp::NeI32,
+            VopcOp::GeI32,
+            VopcOp::LtU32,
+            VopcOp::EqU32,
+            VopcOp::LeU32,
+            VopcOp::GtU32,
+            VopcOp::NeU32,
+            VopcOp::GeU32,
+        ];
+        for op in vopc_ops {
+            encode_vopc(&mut buf, op, VSrc::Vgpr(1), 2);
+        }
+
+        // VOPC_E64
+        encode_vopc_e64(&mut buf, VopcOp::LtF32, 4, VSrc::Vgpr(1), VSrc::Vgpr(2));
+        encode_vopc_e64(
+            &mut buf,
+            VopcOp::EqI32,
+            SREG_VCC_LO,
+            VSrc::Vgpr(1),
+            VSrc::Scalar(SSrc::Literal(0x1234_5678)),
+        );
+        encode_vopc_e64(&mut buf, VopcOp::GeU32, 5, VSrc::Scalar(SSrc::Sgpr(1)), VSrc::Vgpr(2));
+
+        // VOP3 (including 2-op with src0=Sgpr(0), src1=Sgpr(1) so raw src2=0 doesn't false-conflict)
+        v_cndmask_b32_e64(&mut buf, 0, VSrc::Vgpr(1), VSrc::Vgpr(2), SSrc::Sgpr(3));
+        v_add_f32_e64(
+            &mut buf,
+            0,
+            VSrc::Scalar(SSrc::Sgpr(1)),
+            SrcMod { abs: true, neg: false },
+            VSrc::Vgpr(2),
+            SrcMod { abs: false, neg: true },
+            true,
+        );
+        v_mul_f32_e64(
+            &mut buf,
+            0,
+            VSrc::Vgpr(1),
+            SrcMod { abs: false, neg: true },
+            VSrc::Scalar(SSrc::Sgpr(2)),
+            SrcMod { abs: true, neg: false },
+            false,
+        );
+        v_bfe_u32(
+            &mut buf,
+            0,
+            VSrc::Vgpr(1),
+            VSrc::Scalar(SSrc::InlineInt(8)),
+            VSrc::Scalar(SSrc::InlineInt(16)),
+        );
+        v_fma_f32(
+            &mut buf,
+            0,
+            VSrc::Vgpr(1),
+            SrcMod { abs: false, neg: true },
+            VSrc::Vgpr(2),
+            SrcMod::NONE,
+            VSrc::Vgpr(3),
+            SrcMod { abs: true, neg: false },
+            true,
+        );
+        v_mul_lo_u32(&mut buf, 0, VSrc::Scalar(SSrc::Sgpr(0)), VSrc::Scalar(SSrc::Sgpr(1)));
+        // Same literal twice in VOP3 + Sgpr(0) uses 2 constant-bus slots and 1 literal word
+        v_fma_f32(
+            &mut buf,
+            4,
+            VSrc::Scalar(SSrc::Sgpr(0)),
+            SrcMod::NONE,
+            VSrc::Scalar(SSrc::Literal(0x3F40_0000)),
+            SrcMod::NONE,
+            VSrc::Scalar(SSrc::Literal(0x3F40_0000)),
+            SrcMod::NONE,
+            false,
+        );
+
+        let Some(disasm) = disassemble_gfx1100(buf.words()) else {
+            eprintln!("skipping llvm-mc verification: llvm-mc not found in PATH");
+            return;
+        };
+
+        assert_eq!(
+            non_empty_lines(&disasm),
+            vec![
+                "v_mov_b32_e32 v1, v0",
+                "v_cvt_f32_i32_e32 v2, v0",
+                "v_cvt_f32_u32_e32 v3, v0",
+                "v_cvt_u32_f32_e32 v4, v0",
+                "v_cvt_i32_f32_e32 v5, v0",
+                "v_fract_f32_e32 v6, v0",
+                "v_trunc_f32_e32 v7, v0",
+                "v_ceil_f32_e32 v8, v0",
+                "v_floor_f32_e32 v9, v0",
+                "v_exp_f32_e32 v10, v0",
+                "v_log_f32_e32 v11, v0",
+                "v_rcp_f32_e32 v12, v0",
+                "v_rsq_f32_e32 v13, v0",
+                "v_sqrt_f32_e32 v14, v0",
+                "v_sin_f32_e32 v15, v0",
+                "v_cos_f32_e32 v16, v0",
+                "v_mov_b32_e32 v17, 0x12345678",
+                "v_cndmask_b32_e32 v0, v1, v2, vcc_lo",
+                "v_add_f32_e32 v0, v1, v2",
+                "v_sub_f32_e32 v0, v1, v2",
+                "v_subrev_f32_e32 v0, v1, v2",
+                "v_mul_f32_e32 v0, v1, v2",
+                "v_min_f32_e32 v0, v1, v2",
+                "v_max_f32_e32 v0, v1, v2",
+                "v_lshlrev_b32_e32 v0, 4, v2",
+                "v_lshrrev_b32_e32 v0, s1, v2",
+                "v_and_b32_e32 v0, 0x7fffffff, v2",
+                "v_or_b32_e32 v0, v1, v2",
+                "v_xor_b32_e32 v0, 0x80000000, v2",
+                "v_add_nc_u32_e32 v0, 1, v2",
+                "v_sub_nc_u32_e32 v0, v1, v2",
+                "v_cvt_pk_rtz_f16_f32_e32 v0, v1, v2",
+                "v_cmp_lt_f32_e32 vcc_lo, v1, v2",
+                "v_cmp_eq_f32_e32 vcc_lo, v1, v2",
+                "v_cmp_le_f32_e32 vcc_lo, v1, v2",
+                "v_cmp_gt_f32_e32 vcc_lo, v1, v2",
+                "v_cmp_ge_f32_e32 vcc_lo, v1, v2",
+                "v_cmp_neq_f32_e32 vcc_lo, v1, v2",
+                "v_cmp_lt_i32_e32 vcc_lo, v1, v2",
+                "v_cmp_eq_i32_e32 vcc_lo, v1, v2",
+                "v_cmp_le_i32_e32 vcc_lo, v1, v2",
+                "v_cmp_gt_i32_e32 vcc_lo, v1, v2",
+                "v_cmp_ne_i32_e32 vcc_lo, v1, v2",
+                "v_cmp_ge_i32_e32 vcc_lo, v1, v2",
+                "v_cmp_lt_u32_e32 vcc_lo, v1, v2",
+                "v_cmp_eq_u32_e32 vcc_lo, v1, v2",
+                "v_cmp_le_u32_e32 vcc_lo, v1, v2",
+                "v_cmp_gt_u32_e32 vcc_lo, v1, v2",
+                "v_cmp_ne_u32_e32 vcc_lo, v1, v2",
+                "v_cmp_ge_u32_e32 vcc_lo, v1, v2",
+                "v_cmp_lt_f32_e64 s4, v1, v2",
+                "v_cmp_eq_i32_e64 vcc_lo, v1, 0x12345678",
+                "v_cmp_ge_u32_e64 s5, s1, v2",
+                "v_cndmask_b32_e64 v0, v1, v2, s3",
+                "v_add_f32_e64 v0, |s1|, -v2 clamp",
+                "v_mul_f32_e64 v0, -v1, |s2|",
+                "v_bfe_u32 v0, v1, 8, 16",
+                "v_fma_f32 v0, -v1, v2, |v3| clamp",
+                "v_mul_lo_u32 v0, s0, s1",
+                "v_fma_f32 v4, s0, 0x3f400000, 0x3f400000",
+            ]
+        );
+    }
+
+    #[test]
+    fn encode_mem_interp_exp_matches_llvm_mc_gfx1100() {
+        let mut buf = CodeBuf::new();
+
+        // LDS_PARAM_LOAD + VINTERP
+        lds_param_load(&mut buf, 5, 0, 0, 0);
+        lds_param_load(&mut buf, 7, 3, 2, 1);
+        v_interp_p10_f32(&mut buf, 6, 5, 0, 5, 0);
+        v_interp_p2_f32(&mut buf, 6, 5, 1, 6, 7);
+
+        // MUBUF
+        buffer_store_b32(
+            &mut buf,
+            0,
+            1,
+            4,
+            SSrc::Sgpr(8),
+            0,
+            MubufFlags { glc: true, dlc: false, slc: true, offen: true },
+        );
+        buffer_store_b128(
+            &mut buf,
+            0,
+            4,
+            8,
+            SSrc::InlineInt(0),
+            16,
+            MubufFlags { glc: true, dlc: true, slc: true, offen: true },
+        );
+
+        // MIMG image_sample_lz 2D
+        image_sample_lz_2d(&mut buf, 0, 0, 8, 16, 0x1);
+        image_sample_lz_2d(&mut buf, 0, 2, 8, 16, 0x3);
+        image_sample_lz_2d(&mut buf, 0, 4, 8, 16, 0xF);
+
+        // EXP
+        exp_prim(&mut buf, 0, true);
+        exp_pos0(&mut buf, [0, 1, 2, 3], false);
+        exp_mrt0(&mut buf, 0xF, [4, 5, 6, 7], true);
+        exp_mrt0(&mut buf, 0x3, [0, 1, 0, 0], true);
+        exp_mrt0(&mut buf, 0x0, [0, 0, 0, 0], true);
+
+        let Some(disasm) = disassemble_gfx1100(buf.words()) else {
+            eprintln!("skipping llvm-mc verification: llvm-mc not found in PATH");
+            return;
+        };
+
+        assert_eq!(
+            non_empty_lines(&disasm),
+            vec![
+                "lds_param_load v5, attr0.x wait_vdst:0",
+                "lds_param_load v7, attr3.z wait_vdst:1",
+                "v_interp_p10_f32 v6, v5, v0, v5 wait_exp:0",
+                "v_interp_p2_f32 v6, v5, v1, v6 wait_exp:7",
+                "buffer_store_b32 v0, v1, s[4:7], s8 offen glc slc",
+                "buffer_store_b128 v[0:3], v4, s[8:11], 0 offen offset:16 glc slc dlc",
+                "image_sample_lz v0, v[0:1], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D",
+                "image_sample_lz v[0:1], v[2:3], s[8:15], s[16:19] dmask:0x3 dim:SQ_RSRC_IMG_2D",
+                "image_sample_lz v[0:3], v[4:5], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
+                "exp prim v0, off, off, off done",
+                "exp pos0 v0, v1, v2, v3",
+                "exp mrt0 v4, v5, v6, v7 done",
+                "exp mrt0 v0, v1, off, off done",
+                "exp mrt0 off, off, off, off done",
+            ]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "2-operand VOP3 op requires src2 = None")]
+    fn vop3_2op_rejects_src2_some() {
+        let mut buf = CodeBuf::new();
+        encode_vop3(
+            &mut buf,
+            Vop3Op::AddF32E64,
+            0,
+            VSrc::Vgpr(1),
+            SrcMod::NONE,
+            VSrc::Vgpr(2),
+            SrcMod::NONE,
+            Some(VSrc::Vgpr(3)),
+            SrcMod::NONE,
+            false,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "3-operand VOP3 op requires src2 = Some")]
+    fn vop3_3op_rejects_src2_none() {
+        let mut buf = CodeBuf::new();
+        encode_vop3(
+            &mut buf,
+            Vop3Op::FmaF32,
+            0,
+            VSrc::Vgpr(1),
+            SrcMod::NONE,
+            VSrc::Vgpr(2),
+            SrcMod::NONE,
+            None,
+            SrcMod::NONE,
+            false,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "at most one distinct 32-bit literal")]
+    fn vop3_rejects_two_distinct_literals() {
+        let mut buf = CodeBuf::new();
+        v_fma_f32(
+            &mut buf,
+            0,
+            VSrc::Scalar(SSrc::Literal(1)),
+            SrcMod::NONE,
+            VSrc::Scalar(SSrc::Literal(2)),
+            SrcMod::NONE,
+            VSrc::Vgpr(0),
+            SrcMod::NONE,
+            false,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "at most 2 distinct constant-bus operands")]
+    fn vop3_rejects_three_distinct_constant_bus_slots() {
+        let mut buf = CodeBuf::new();
+        v_fma_f32(
+            &mut buf,
+            0,
+            VSrc::Scalar(SSrc::Sgpr(0)),
+            SrcMod::NONE,
+            VSrc::Scalar(SSrc::VccLo),
+            SrcMod::NONE,
+            VSrc::Scalar(SSrc::M0),
+            SrcMod::NONE,
+            false,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "at most 2 distinct constant-bus operands")]
+    fn vop3_rejects_two_sgprs_plus_exec_lo() {
+        let mut buf = CodeBuf::new();
+        v_fma_f32(
+            &mut buf,
+            0,
+            VSrc::Scalar(SSrc::Sgpr(0)),
+            SrcMod::NONE,
+            VSrc::Scalar(SSrc::Sgpr(1)),
+            SrcMod::NONE,
+            VSrc::Scalar(SSrc::ExecLo),
+            SrcMod::NONE,
+            false,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "MUBUF soffset cannot be a 32-bit literal")]
+    fn mubuf_rejects_literal_soffset() {
+        let mut buf = CodeBuf::new();
+        buffer_store_b32(&mut buf, 0, 1, 4, SSrc::Literal(0x1234), 0, MubufFlags::default());
+    }
+
+    #[test]
+    #[should_panic(expected = "MIMG dmask out of range")]
+    fn mimg_rejects_zero_dmask() {
+        let mut buf = CodeBuf::new();
+        image_sample_lz_2d(&mut buf, 0, 0, 8, 16, 0);
     }
 }
