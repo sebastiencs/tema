@@ -2,7 +2,9 @@
 
 use std::{
     os::fd::{AsFd, AsRawFd, OwnedFd},
+    ptr,
     rc::Rc,
+    time::Duration,
 };
 
 use drm::{buffer::DrmFourcc, control::Device as DrmControlDevice};
@@ -27,7 +29,139 @@ use crate::{
     },
 };
 
-use super::{ioctl::syncobj_import_sync_file, open_test_navi31, AmdGpuRenderer};
+use super::{
+    device::AmdGpuDevice,
+    ioctl::{
+        amdgpu_cs, amdgpu_ctx_alloc, amdgpu_ctx_free, amdgpu_info_hw_ip, syncobj_import_sync_file,
+        AmdGpuCsChunk, AmdGpuCsChunkIb, AmdGpuCsChunkSem, AMDGPU_CHUNK_ID_IB,
+        AMDGPU_CHUNK_ID_SYNCOBJ_OUT,
+    },
+    memory::{BoDomain, GpuBo},
+    open_test_navi31,
+    pm4::{pkt3_header, GFX11_NOP_EMPTY},
+    sync::SyncObj,
+    va::VaZone,
+    AmdGpuRenderer,
+};
+
+const AMDGPU_HW_IP_COMPUTE: u32 = 1;
+const PKT3_WAIT_REG_MEM: u8 = 0x3C;
+
+/// Unsignaled `sync_file` backed by an independent compute-ring `WAIT_REG_MEM`,
+/// so GFX ring submissions remain free to run unless they explicitly wait on it.
+struct ComputeBlockedSyncFile {
+    dev: Rc<AmdGpuDevice>,
+    ctx_id: u32,
+    completion: SyncObj,
+    flag_ptr: *mut u32,
+    _flag_bo: GpuBo,
+    _ib_bo: GpuBo,
+    fd: OwnedFd,
+    released: bool,
+}
+
+impl ComputeBlockedSyncFile {
+    fn open(drm: &DrmFd) -> Option<Self> {
+        let dev = AmdGpuDevice::open_from_drm(drm.as_fd().as_raw_fd()).ok()?;
+        let hw_ip = amdgpu_info_hw_ip(dev.raw_fd(), AMDGPU_HW_IP_COMPUTE, 0).ok()?;
+        if hw_ip.available_rings == 0 {
+            return None;
+        }
+
+        let flag_bo = dev
+            .alloc_bo(BoDomain::GttUncached, VaZone::Main, 4096, 256, true, false)
+            .expect("alloc compute blocker flag BO");
+        let flag_va = flag_bo.va().expect("flag VA");
+        let flag_ptr = flag_bo.mapped_ptr().expect("flag mapped_ptr").cast::<u32>();
+        unsafe { ptr::write_volatile(flag_ptr, 0u32) };
+
+        // WAIT_REG_MEM: function=3 (EQUAL), mem_space=1 (memory), engine=0 (MEC).
+        let mut raw_dwords = vec![
+            pkt3_header(PKT3_WAIT_REG_MEM, 6),
+            0x0000_0013,
+            flag_va as u32,
+            (flag_va >> 32) as u32,
+            1u32,
+            0xFFFF_FFFF,
+            0x10,
+        ];
+        while raw_dwords.len() % 8 != 0 {
+            raw_dwords.push(GFX11_NOP_EMPTY);
+        }
+        let mut ib_bo = dev
+            .alloc_bo(BoDomain::GttUncached, VaZone::Main, 4096, 32, true, true)
+            .expect("alloc compute blocker IB BO");
+        let ib_va = ib_bo.va().expect("IB VA");
+        let dst = ib_bo.as_mut_slice().expect("IB slice");
+        for (i, &dw) in raw_dwords.iter().enumerate() {
+            dst[i * 4..(i + 1) * 4].copy_from_slice(&dw.to_le_bytes());
+        }
+
+        let ctx_id = amdgpu_ctx_alloc(dev.raw_fd()).expect("alloc compute ctx");
+        let completion = SyncObj::new(&dev, false).expect("create compute completion syncobj");
+
+        let ib_data = AmdGpuCsChunkIb {
+            _pad: 0,
+            flags: 0,
+            va_start: ib_va,
+            ib_bytes: (raw_dwords.len() * 4) as u32,
+            ip_type: AMDGPU_HW_IP_COMPUTE,
+            ip_instance: 0,
+            ring: 0,
+        };
+        let out_sem = [AmdGpuCsChunkSem { handle: completion.handle() }];
+        let chunks = [
+            AmdGpuCsChunk {
+                chunk_id: AMDGPU_CHUNK_ID_IB,
+                length_dw: 8,
+                chunk_data: (&raw const ib_data) as u64,
+            },
+            AmdGpuCsChunk {
+                chunk_id: AMDGPU_CHUNK_ID_SYNCOBJ_OUT,
+                length_dw: 1,
+                chunk_data: out_sem.as_ptr() as u64,
+            },
+        ];
+        let chunk_ptrs: [u64; 2] = [
+            (&chunks[0] as *const AmdGpuCsChunk) as u64,
+            (&chunks[1] as *const AmdGpuCsChunk) as u64,
+        ];
+        amdgpu_cs(dev.raw_fd(), ctx_id, 0, &chunk_ptrs).expect("submit compute WAIT_REG_MEM");
+        let fd = completion
+            .export_sync_file()
+            .expect("export compute sync_file");
+
+        Some(Self {
+            dev,
+            ctx_id,
+            completion,
+            flag_ptr,
+            _flag_bo: flag_bo,
+            _ib_bo: ib_bo,
+            fd,
+            released: false,
+        })
+    }
+
+    fn fd(&self) -> &OwnedFd {
+        &self.fd
+    }
+
+    fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            unsafe { ptr::write_volatile(self.flag_ptr, 1u32) };
+            let _ = self.completion.wait_cpu(Duration::from_secs(2));
+        }
+    }
+}
+
+impl Drop for ComputeBlockedSyncFile {
+    fn drop(&mut self) {
+        self.release();
+        let _ = amdgpu_ctx_free(self.dev.raw_fd(), self.ctx_id);
+    }
+}
 
 struct TestRig {
     drm: DrmFd,
@@ -543,6 +677,56 @@ fn live_conformance_dmabuf_cache_sync_and_ownership_guards() {
                 .readback(foreign_target, rect4, 16, &mut read_buf),
             Err(RendererError::ReadbackFailed)
         ));
+    }
+
+    // Stashing an unsignaled acquire, failing render() on a foreign target, and then rendering
+    // a valid frame must complete immediately without stalling (proving upfront pending_acquires drain).
+    if let Some(mut compute_blocked) = ComputeBlockedSyncFile::open(&rig.drm) {
+        assert!(!sync_file_ready(compute_blocked.fd()), "compute blocker must start unsignaled");
+        rig.amdgpu
+            .wait_acquire(&AcquireSync::from_sync_file(dup_fd(compute_blocked.fd())))
+            .expect("stash compute acquire before failed render");
+        assert!(matches!(
+            rig.amdgpu.render(
+                &mut *other_target,
+                RenderFrame {
+                    recipe: &empty_recipe,
+                    damage: &dmg4,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    blur_reference: None,
+                    clear_color: None,
+                    linear_blend: None,
+                },
+            ),
+            Err(RendererError::RenderFailed)
+        ));
+        let (_drained_target, drained_comp) = render_offscreen(
+            &mut rig.amdgpu,
+            Vec::new(),
+            4,
+            4,
+            OutputPresentationTransform::FlipY,
+            RenderSyncMode::ExplicitInFence,
+            None,
+        );
+        let drained_fence = drained_comp.in_fence_fd.expect("drained explicit fence");
+        let mut polled = libc::pollfd {
+            fd: drained_fence.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut polled, 1, 1000) };
+        assert!(
+            ready > 0 && (polled.revents & libc::POLLIN) != 0,
+            "valid frame stalled after failed render() with stashed unsignaled acquire"
+        );
+        assert!(
+            !sync_file_ready(compute_blocked.fd()),
+            "compute blocker should still be unsignaled while GFX frame completed"
+        );
+        compute_blocked.release();
     }
 
     // 6. Unaligned linear DmaBuf returns UnsupportedFormat.
@@ -1339,7 +1523,7 @@ fn live_compare_vulkan_10bit_fp16_and_readback_semantics() {
                         presentation_transform: OutputPresentationTransform::FlipY,
                         sync_mode: RenderSyncMode::BlockingFinishFallback,
                         blur_reference: None,
-                        clear_color: Some([0.2, 0.4, 0.8, 1.0]),
+                        clear_color: Some([0.2, 0.4, 0.8, 0.0]),
                         linear_blend: None,
                     },
                 )
@@ -1395,14 +1579,112 @@ fn live_compare_vulkan_10bit_fp16_and_readback_semantics() {
     );
     assert_pixels_close("Xrgb8888 raw byte-3 readback", &amd_xrgb_read, &vk_xrgb_read, 1);
 
+    // 4b. Sub-rect readback (rect.x > 0, rect.y > 0, stride > rect.width * 4) and invalid bounds.
+    let mut atlas_4x4 = Vec::with_capacity(4 * 4 * 4);
+    for y in 0..4_u8 {
+        for x in 0..4_u8 {
+            atlas_4x4.extend_from_slice(&[x * 60 + 10, y * 60 + 20, (x + y) * 30 + 30, 255]);
+        }
+    }
+    let amd_atlas_tex = rig
+        .amdgpu
+        .import_shm(ShmImage {
+            bytes: &atlas_4x4,
+            width: 4,
+            height: 4,
+            stride: 16,
+            fourcc: DrmFourcc::Argb8888,
+        })
+        .expect("amd 4x4 atlas");
+    let vk_atlas_tex = rig
+        .vulkan
+        .import_shm(ShmImage {
+            bytes: &atlas_4x4,
+            width: 4,
+            height: 4,
+            stride: 16,
+            fourcc: DrmFourcc::Argb8888,
+        })
+        .expect("vk 4x4 atlas");
+    let (amd_sub_target, _) = render_offscreen(
+        &mut rig.amdgpu,
+        vec![simple_element(amd_atlas_tex, 0, 0, 4, 4)],
+        4,
+        4,
+        OutputPresentationTransform::FlipY,
+        RenderSyncMode::BlockingFinishFallback,
+        None,
+    );
+    let (vk_sub_target, _) = render_offscreen(
+        &mut rig.vulkan,
+        vec![simple_element(vk_atlas_tex, 0, 0, 4, 4)],
+        4,
+        4,
+        OutputPresentationTransform::FlipY,
+        RenderSyncMode::BlockingFinishFallback,
+        None,
+    );
+    let sub_rect = RectI::new(1, 1, 2, 2).expect("subrect");
+    let sub_stride = 16; // > rect.width * 4 (8)
+    let mut amd_sub_buf = vec![0xAA_u8; sub_stride * 2];
+    let mut vk_sub_buf = vec![0xAA_u8; sub_stride * 2];
+    rig.amdgpu
+        .readback(&*amd_sub_target, sub_rect, sub_stride, &mut amd_sub_buf)
+        .expect("amd subrect readback");
+    rig.vulkan
+        .readback(&*vk_sub_target, sub_rect, sub_stride, &mut vk_sub_buf)
+        .expect("vk subrect readback");
+    assert_eq!(
+        amd_sub_buf, vk_sub_buf,
+        "sub-rect strided readback must match Vulkan byte-for-byte"
+    );
+    assert_eq!(&amd_sub_buf[0..4], &[70, 80, 90, 255]); // (1, 1)
+    assert_eq!(&amd_sub_buf[4..8], &[130, 80, 120, 255]); // (2, 1)
+    assert_eq!(&amd_sub_buf[8..16], &[0xAA; 8]); // row 0 padding untouched
+    assert_eq!(&amd_sub_buf[16..20], &[70, 140, 120, 255]); // (1, 2)
+    assert_eq!(&amd_sub_buf[20..24], &[130, 140, 150, 255]); // (2, 2)
+    assert_eq!(&amd_sub_buf[24..32], &[0xAA; 8]); // row 1 padding untouched
+
+    let mut invalid_buf = [0_u8; 32];
+    assert_eq!(
+        rig.amdgpu.readback(
+            &*amd_sub_target,
+            RectI::new(-1, 0, 2, 2).unwrap(),
+            8,
+            &mut invalid_buf
+        ),
+        Err(RendererError::ReadbackFailed)
+    );
+    assert_eq!(
+        rig.amdgpu
+            .readback(&*amd_sub_target, RectI::new(3, 1, 2, 2).unwrap(), 8, &mut invalid_buf),
+        Err(RendererError::ReadbackFailed)
+    );
+    assert_eq!(
+        rig.amdgpu
+            .readback(&*amd_sub_target, RectI::new(1, 3, 2, 2).unwrap(), 8, &mut invalid_buf),
+        Err(RendererError::ReadbackFailed)
+    );
+    assert_eq!(
+        rig.amdgpu
+            .readback(&*amd_sub_target, RectI::new(0, 0, 2, 2).unwrap(), 4, &mut invalid_buf),
+        Err(RendererError::ReadbackFailed)
+    );
+    assert_eq!(
+        rig.amdgpu.readback(
+            &*amd_sub_target,
+            RectI::new(0, 0, 2, 2).unwrap(),
+            8,
+            &mut invalid_buf[..15],
+        ),
+        Err(RendererError::ReadbackFailed)
+    );
+
     // 5. Linear ARGB8888 cursor target with clear_color: Some([0.0; 4]).
     if let (Some(amd_cur_bo), Some(vk_cur_bo)) =
         (linear_cursor_bo(&rig.gbm, 4), linear_cursor_bo(&rig.gbm, 4))
     {
-        if (amd_cur_bo.modifier() == Modifier::LINEAR || amd_cur_bo.modifier() == Modifier::INVALID)
-            && (vk_cur_bo.modifier() == Modifier::LINEAR
-                || vk_cur_bo.modifier() == Modifier::INVALID)
-        {
+        if amd_cur_bo.modifier() == Modifier::LINEAR && vk_cur_bo.modifier() == Modifier::LINEAR {
             if let (Some(amd_dmabuf), Some(vk_dmabuf)) = (amd_cur_bo.dmabuf(), vk_cur_bo.dmabuf()) {
                 let mut amd_cur = rig
                     .amdgpu
