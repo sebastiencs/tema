@@ -10,6 +10,11 @@ use std::{
 use drm::{buffer::DrmFourcc, control::Device as DrmControlDevice};
 
 use crate::{
+    color::{
+        yuv::{apply_rows, bt709_limited_rgb, encode_byte, CoefficientKind, VideoRange},
+        Coefficients, ColorManager, ColorRepresentation, ColorTransform, ImageDescriptionParams,
+        Luminances, NamedPrimaries, Primaries, RenderIntent, TransferFunction, YuvConversion,
+    },
     config::{RgbaColor, RoundingPower, ShadowPower},
     dmabuf::{
         export_sync_file, DmaBuf, DmaBufId, DmaBufPlane, DMA_BUF_SYNC_READ, DMA_BUF_SYNC_WRITE,
@@ -42,6 +47,7 @@ use super::{
     memory::{BoDomain, GpuBo},
     open_test_navi31,
     pm4::{pkt3_header, GFX11_NOP_EMPTY},
+    resources::make_test_linear_yuv_dmabuf,
     sync::SyncObj,
     va::VaZone,
     AmdGpuRenderer,
@@ -2797,4 +2803,1046 @@ fn live_compare_vulkan_capture_transparent() {
         Some([0.1, 0.2, 0.3, 1.0]),
     );
     assert_pixels_close("capture_transparent effects", &amd_fx_comp, &vk_fx_comp, 3);
+}
+
+fn f16_to_f32(bits: u16) -> f32 {
+    if bits == 0 {
+        return 0.0;
+    }
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let mant = u32::from(bits & 0x03ff);
+    assert!((1..31).contains(&exp), "expected normal binary16, got 0x{bits:04x}");
+    f32::from_bits(sign | (((exp - 15 + 127) as u32) << 23) | (mant << 13))
+}
+
+fn paint_offscreen_linear_blend(
+    renderer: &mut dyn Renderer,
+    elements: Vec<FrameElement>,
+    width: i32,
+    height: i32,
+    presentation: OutputPresentationTransform,
+    clear_color: Option<[f32; 4]>,
+    linear_blend: Option<TransferFunction>,
+) -> Vec<u8> {
+    let mut target = renderer
+        .create_offscreen_target(width, height)
+        .expect("offscreen target");
+    let recipe = OutputFrameRecipe { elements };
+    let damage = DamageRegion::from_rect(RectI::new(0, 0, width, height).expect("damage"));
+    renderer
+        .render(
+            &mut *target,
+            RenderFrame {
+                recipe: &recipe,
+                damage: &damage,
+                preserve_contents: false,
+                presentation_transform: presentation,
+                sync_mode: RenderSyncMode::BlockingFinishFallback,
+                blur_reference: None,
+                clear_color,
+                linear_blend,
+            },
+        )
+        .expect("render offscreen linear_blend");
+    read_target(renderer, &*target, width, height)
+}
+
+fn color_tex_element(
+    texture: Rc<dyn Texture>,
+    width: i32,
+    height: i32,
+    color: Option<Rc<ColorTransform>>,
+    alpha_mode: u32,
+    yuv: Option<YuvConversion>,
+) -> FrameElement {
+    let rect = RectI::new(0, 0, width, height).expect("rect");
+    FrameElement::Texture {
+        phase: FramePhase::Content,
+        element: TextureElement {
+            source: TextureSource::Texture,
+            texture,
+            x: 0,
+            y: 0,
+            width,
+            height,
+            tex_transform: Mat3::identity(),
+            damage: DamageRegion::from_rect(rect),
+            blend: false,
+            alpha: u8::MAX,
+            alpha_multiplier: u32::MAX,
+            color,
+            alpha_mode,
+            yuv,
+            mask: TextureMask::None,
+        },
+    }
+}
+
+fn bgra_from_rgb_f32(rgb: [f32; 3]) -> [u8; 4] {
+    [encode_byte(rgb[2]), encode_byte(rgb[1]), encode_byte(rgb[0]), 255]
+}
+
+fn bgra_from_transform(transform: &ColorTransform, rgb: [f64; 3], alpha: u8) -> [u8; 4] {
+    let mapped = transform.map_rgb(rgb);
+    let ch = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    [ch(mapped[2]), ch(mapped[1]), ch(mapped[0]), alpha]
+}
+
+fn paint_fp16_with_color(
+    renderer: &mut dyn Renderer,
+    fourcc: DrmFourcc,
+    rgb: [f32; 3],
+    alpha: f32,
+    color: Option<Rc<ColorTransform>>,
+    alpha_mode: u32,
+) -> Vec<u8> {
+    let bytes = fp16_pixel(rgb[0], rgb[1], rgb[2], alpha);
+    let tex = renderer
+        .import_shm(ShmImage { bytes: &bytes, width: 1, height: 1, stride: 8, fourcc })
+        .expect("fp16 shm");
+    paint_offscreen(
+        renderer,
+        vec![color_tex_element(tex, 1, 1, color, alpha_mode, None)],
+        1,
+        1,
+        OutputPresentationTransform::FlipY,
+        None,
+    )
+}
+
+#[test]
+fn live_compare_vulkan_nv12_p010_and_chroma_siting() {
+    let Some(mut rig) = open_test_rig() else {
+        eprintln!("skipping live_compare_vulkan_nv12_p010_and_chroma_siting: no Navi 31 node");
+        return;
+    };
+
+    let render_yuv = |rig: &mut TestRig,
+                      fourcc: DrmFourcc,
+                      w: u32,
+                      h: u32,
+                      luma_rows: &[u8],
+                      chroma_rows: &[u8],
+                      disjoint: bool,
+                      yuv: Option<YuvConversion>| {
+        let dmabuf = make_test_linear_yuv_dmabuf(
+            rig.drm.as_raw_fd(),
+            fourcc,
+            w,
+            h,
+            luma_rows,
+            chroma_rows,
+            disjoint,
+        )
+        .expect("make_test_linear_yuv_dmabuf");
+        let amd_tex = rig
+            .amdgpu
+            .import_dmabuf(&dmabuf)
+            .expect("amdgpu import yuv");
+        let vk_tex = rig
+            .vulkan
+            .import_dmabuf(&dmabuf)
+            .expect("vulkan import yuv");
+        let amd_out = paint_offscreen(
+            &mut rig.amdgpu,
+            vec![color_tex_element(amd_tex, w as i32, h as i32, None, 0, yuv)],
+            w as i32,
+            h as i32,
+            OutputPresentationTransform::FlipY,
+            None,
+        );
+        let vk_out = paint_offscreen(
+            &mut rig.vulkan,
+            vec![color_tex_element(vk_tex, w as i32, h as i32, None, 0, yuv)],
+            w as i32,
+            h as i32,
+            OutputPresentationTransform::FlipY,
+            None,
+        );
+        (amd_out, vk_out)
+    };
+
+    // 1. Flat NV12 (Y=126, Cb=64, Cr=192, element.yuv = None -> BT.709 limited 8-bit).
+    let flat_nv12_luma = vec![126u8; 4 * 4];
+    let flat_nv12_chroma = [64u8, 192u8].repeat(2 * 2);
+    let (amd_nv12, vk_nv12) = render_yuv(
+        &mut rig,
+        DrmFourcc::Nv12,
+        4,
+        4,
+        &flat_nv12_luma,
+        &flat_nv12_chroma,
+        false,
+        None,
+    );
+    let cpu_nv12 =
+        bgra_from_rgb_f32(bt709_limited_rgb(126.0 / 255.0, 64.0 / 255.0, 192.0 / 255.0, false));
+    assert_pixels_close("flat NV12 vs Vulkan", &amd_nv12, &vk_nv12, 1);
+    for px in amd_nv12.chunks_exact(4) {
+        assert_pixels_close("flat NV12 vs CPU bt709_limited_rgb", px, &cpu_nv12, 1);
+    }
+
+    // 2. Flat P010 (Y=470<<6, Cb=256<<6, Cr=768<<6, element.yuv = None -> BT.709 limited 10-bit).
+    let mut flat_p010_luma = Vec::with_capacity(4 * 4 * 2);
+    for _ in 0..4 * 4 {
+        flat_p010_luma.extend_from_slice(&(470u16 << 6).to_le_bytes());
+    }
+    let mut flat_p010_chroma = Vec::with_capacity(2 * 2 * 4);
+    for _ in 0..2 * 2 {
+        flat_p010_chroma.extend_from_slice(&(256u16 << 6).to_le_bytes());
+        flat_p010_chroma.extend_from_slice(&(768u16 << 6).to_le_bytes());
+    }
+    let (amd_p010, vk_p010) = render_yuv(
+        &mut rig,
+        DrmFourcc::P010,
+        4,
+        4,
+        &flat_p010_luma,
+        &flat_p010_chroma,
+        false,
+        None,
+    );
+    let p010_norm = |code: u16| ((u32::from(code) << 6) as f32) / 65535.0;
+    let cpu_p010 =
+        bgra_from_rgb_f32(bt709_limited_rgb(p010_norm(470), p010_norm(256), p010_norm(768), true));
+    assert_pixels_close("flat P010 vs Vulkan", &amd_p010, &vk_p010, 1);
+    for px in amd_p010.chunks_exact(4) {
+        assert_pixels_close("flat P010 vs CPU bt709_limited_rgb", px, &cpu_p010, 1);
+    }
+
+    // 3. Explicit BT.601 limited & BT.2020 full-range NV12 vs Vulkan & CPU.
+    for (label, kind, range) in [
+        ("NV12 BT.601 limited", CoefficientKind::Bt601, VideoRange::Limited),
+        ("NV12 BT.2020 full", CoefficientKind::Bt2020, VideoRange::Full),
+    ] {
+        let conv = ColorRepresentation {
+            coefficients: Some(Coefficients { kind, range }),
+            ..ColorRepresentation::default()
+        }
+        .yuv_conversion(false);
+        let (amd_explicit, vk_explicit) = render_yuv(
+            &mut rig,
+            DrmFourcc::Nv12,
+            4,
+            4,
+            &flat_nv12_luma,
+            &flat_nv12_chroma,
+            false,
+            Some(conv),
+        );
+        let cpu_explicit =
+            bgra_from_rgb_f32(apply_rows(conv.rows, 126.0 / 255.0, 64.0 / 255.0, 192.0 / 255.0));
+        assert_ne!(
+            &amd_explicit[..4],
+            &amd_nv12[..4],
+            "{label} must differ from default BT.709 limited"
+        );
+        assert_pixels_close(&format!("{label} vs Vulkan"), &amd_explicit, &vk_explicit, 1);
+        for px in amd_explicit.chunks_exact(4) {
+            assert_pixels_close(&format!("{label} vs CPU"), px, &cpu_explicit, 1);
+        }
+    }
+
+    // 4. 4x4 NV12 2x2 chroma checker verifying Type-0 chroma siting vs Vulkan & CPU.
+    let chroma_quad = |cx: usize, cy: usize| -> (u8, u8) {
+        match (cx, cy) {
+            (0, 0) => (64, 128),
+            (1, 0) => (192, 128),
+            (0, 1) => (128, 64),
+            _ => (128, 192),
+        }
+    };
+    let mut checker_chroma = Vec::with_capacity(2 * 2 * 2);
+    for cy in 0..2 {
+        for cx in 0..2 {
+            let (cb, cr) = chroma_quad(cx, cy);
+            checker_chroma.push(cb);
+            checker_chroma.push(cr);
+        }
+    }
+    let (amd_checker, vk_checker) =
+        render_yuv(&mut rig, DrmFourcc::Nv12, 4, 4, &flat_nv12_luma, &checker_chroma, false, None);
+    assert_pixels_close("NV12 2x2 checker vs Vulkan", &amd_checker, &vk_checker, 2);
+    for (x, y) in [(0, 0), (2, 0), (0, 3), (2, 3)] {
+        let (cb, cr) = chroma_quad(x as usize / 2, y as usize / 2);
+        let expected = bgra_from_rgb_f32(bt709_limited_rgb(
+            126.0 / 255.0,
+            f32::from(cb) / 255.0,
+            f32::from(cr) / 255.0,
+            false,
+        ));
+        assert_pixels_close(
+            &format!("NV12 checker Type-0 siting ({x},{y})"),
+            pixel(&amd_checker, 4, x, y),
+            &expected,
+            2,
+        );
+    }
+
+    // 5. Disjoint 2-BO NV12 (disjoint = true) matches shared-BO NV12 (disjoint = false) pixel-for-pixel (tol == 0).
+    let disjoint_dmabuf = make_test_linear_yuv_dmabuf(
+        rig.drm.as_raw_fd(),
+        DrmFourcc::Nv12,
+        4,
+        4,
+        &flat_nv12_luma,
+        &checker_chroma,
+        true,
+    )
+    .expect("make_test_linear_yuv_dmabuf disjoint");
+    let amd_disjoint_tex = rig
+        .amdgpu
+        .import_dmabuf(&disjoint_dmabuf)
+        .expect("amdgpu import disjoint NV12");
+    let amd_disjoint = paint_offscreen(
+        &mut rig.amdgpu,
+        vec![color_tex_element(amd_disjoint_tex, 4, 4, None, 0, None)],
+        4,
+        4,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    assert_pixels_close("NV12 disjoint vs shared (AmdGpu)", &amd_disjoint, &amd_checker, 0);
+    if let Ok(vk_disjoint_tex) = rig.vulkan.import_dmabuf(&disjoint_dmabuf) {
+        let vk_disjoint = paint_offscreen(
+            &mut rig.vulkan,
+            vec![color_tex_element(vk_disjoint_tex, 4, 4, None, 0, None)],
+            4,
+            4,
+            OutputPresentationTransform::FlipY,
+            None,
+        );
+        assert_pixels_close("NV12 disjoint vs shared (Vulkan)", &amd_disjoint, &vk_disjoint, 2);
+    }
+}
+
+#[test]
+fn live_compare_vulkan_color_transforms_scrgb_pq_and_all_11_tfs() {
+    let Some(mut rig) = open_test_rig() else {
+        eprintln!(
+            "skipping live_compare_vulkan_color_transforms_scrgb_pq_and_all_11_tfs: no Navi 31 node"
+        );
+        return;
+    };
+
+    let manager = ColorManager::new();
+    let srgb = manager.srgb_gamma22();
+
+    // 1. Abgr16161616f & Xbgr16161616f Windows scRGB -> sRGB Gamma22 with ICtCp tonemap (1.0, 2.0, 203/80).
+    let scrgb_to_srgb =
+        ColorTransform::between(&manager.windows_scrgb(), &srgb, RenderIntent::Perceptual)
+            .expect("scrgb to srgb perceptual");
+    assert!(scrgb_to_srgb.tonemap.is_some(), "scRGB -> sRGB perceptual must enable ICtCp tonemap");
+    let scrgb_clipped =
+        ColorTransform::between(&manager.windows_scrgb(), &srgb, RenderIntent::RelativeBpc)
+            .expect("scrgb to srgb relative");
+    let ct_tonemap = Rc::new(scrgb_to_srgb);
+
+    let ref_white = 203.0_f32 / 80.0_f32;
+    let scrgb_cases = [
+        ("scRGB 1.0 ABGR", DrmFourcc::Abgr16161616f, 1.0_f32, 1.0_f32),
+        ("scRGB 1.0 XBGR", DrmFourcc::Xbgr16161616f, 1.0_f32, 0.0_f32),
+        ("scRGB 2.0 ABGR", DrmFourcc::Abgr16161616f, 2.0_f32, 1.0_f32),
+        ("scRGB 203/80 ABGR", DrmFourcc::Abgr16161616f, ref_white, 1.0_f32),
+    ];
+    for (label, fourcc, val, alpha) in scrgb_cases {
+        let q = f64::from(f16_to_f32(f16_bits(val)));
+        let cpu = bgra_from_transform(&scrgb_to_srgb, [q, q, q], 255);
+        let amd = paint_fp16_with_color(
+            &mut rig.amdgpu,
+            fourcc,
+            [val, val, val],
+            alpha,
+            Some(Rc::clone(&ct_tonemap)),
+            0,
+        );
+        let vk = paint_fp16_with_color(
+            &mut rig.vulkan,
+            fourcc,
+            [val, val, val],
+            alpha,
+            Some(Rc::clone(&ct_tonemap)),
+            0,
+        );
+        assert_eq!(amd[3], 255, "{label} alpha must be 255");
+        assert_pixels_close(&format!("{label} vs Vulkan"), &amd, &vk, 1);
+        assert_pixels_close(&format!("{label} vs CPU"), &amd, &cpu, 1);
+    }
+    let clipped_cpu = bgra_from_transform(&scrgb_clipped, [f64::from(ref_white); 3], 255);
+    assert!(clipped_cpu[..3].iter().all(|&c| c >= 254), "relative scRGB 203/80 clips to white");
+    let ct_clipped = Rc::new(scrgb_clipped);
+    let amd_clipped = paint_fp16_with_color(
+        &mut rig.amdgpu,
+        DrmFourcc::Abgr16161616f,
+        [ref_white; 3],
+        1.0,
+        Some(Rc::clone(&ct_clipped)),
+        0,
+    );
+    let vk_clipped = paint_fp16_with_color(
+        &mut rig.vulkan,
+        DrmFourcc::Abgr16161616f,
+        [ref_white; 3],
+        1.0,
+        Some(ct_clipped),
+        0,
+    );
+    assert_pixels_close("scRGB 203/80 RelativeBpc vs Vulkan", &amd_clipped, &vk_clipped, 1);
+    assert_pixels_close("scRGB 203/80 RelativeBpc vs CPU", &amd_clipped, &clipped_cpu, 1);
+
+    // 2. sRGB -> Display P3 primaries matrix, PQ 203-nit -> sRGB, and scRGB -> sRGB (without tonemap).
+    let display_p3 = manager.intern(ImageDescriptionParams {
+        tf: TransferFunction::Gamma22,
+        primaries: Primaries::DISPLAY_P3,
+        named_primaries: Some(NamedPrimaries::DisplayP3),
+        luminances: Luminances::SRGB,
+        target_primaries: Primaries::DISPLAY_P3,
+        target_luminances: (Luminances::SRGB.min, Luminances::SRGB.max),
+        max_cll: None,
+        max_fall: None,
+    });
+    let srgb_to_p3 =
+        ColorTransform::between(&srgb, &display_p3, RenderIntent::Perceptual).expect("srgb to p3");
+    let p3_rgba = [220u8, 40, 90, 255];
+    let p3_bgra = [p3_rgba[2], p3_rgba[1], p3_rgba[0], 255];
+    let p3_cpu = bgra_from_transform(&srgb_to_p3, [220.0 / 255.0, 40.0 / 255.0, 90.0 / 255.0], 255);
+    assert_ne!(p3_cpu[..3], p3_bgra[..3], "sRGB -> Display P3 must alter saturated red");
+    let amd_p3_tex = shm_argb(&mut rig.amdgpu, &p3_bgra, 1, 1);
+    let vk_p3_tex = shm_argb(&mut rig.vulkan, &p3_bgra, 1, 1);
+    let ct_p3 = Rc::new(srgb_to_p3);
+    let amd_p3 = paint_offscreen(
+        &mut rig.amdgpu,
+        vec![color_tex_element(amd_p3_tex, 1, 1, Some(Rc::clone(&ct_p3)), 0, None)],
+        1,
+        1,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    let vk_p3 = paint_offscreen(
+        &mut rig.vulkan,
+        vec![color_tex_element(vk_p3_tex, 1, 1, Some(ct_p3), 0, None)],
+        1,
+        1,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    assert_pixels_close("sRGB -> Display P3 vs Vulkan", &amd_p3, &vk_p3, 1);
+    assert_pixels_close("sRGB -> Display P3 vs CPU", &amd_p3, &p3_cpu, 1);
+
+    // PQ 203-nit -> sRGB
+    let mut pq_params = ImageDescriptionParams::srgb_gamma22();
+    pq_params.tf = TransferFunction::St2084Pq;
+    pq_params.luminances = Luminances::ST2084_PQ;
+    let pq_desc = manager.intern(pq_params);
+    let pq_to_srgb =
+        ColorTransform::between(&pq_desc, &srgb, RenderIntent::Perceptual).expect("pq to srgb");
+    let pq_203_byte = (TransferFunction::St2084Pq
+        .encode(203.0 / 10_000.0)
+        .clamp(0.0, 1.0)
+        * 255.0)
+        .round() as u8;
+    let pq_bgra = [pq_203_byte, pq_203_byte, pq_203_byte, 255];
+    let pq_cpu = bgra_from_transform(&pq_to_srgb, [f64::from(pq_203_byte) / 255.0; 3], 255);
+    assert!(pq_cpu[..3].iter().all(|&c| c >= 254), "PQ 203 nit -> sRGB white, got {pq_cpu:?}");
+    let amd_pq_tex = shm_argb(&mut rig.amdgpu, &pq_bgra, 1, 1);
+    let vk_pq_tex = shm_argb(&mut rig.vulkan, &pq_bgra, 1, 1);
+    let ct_pq = Rc::new(pq_to_srgb);
+    let amd_pq = paint_offscreen(
+        &mut rig.amdgpu,
+        vec![color_tex_element(amd_pq_tex, 1, 1, Some(Rc::clone(&ct_pq)), 0, None)],
+        1,
+        1,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    let vk_pq = paint_offscreen(
+        &mut rig.vulkan,
+        vec![color_tex_element(vk_pq_tex, 1, 1, Some(ct_pq), 0, None)],
+        1,
+        1,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    assert_pixels_close("PQ 203-nit -> sRGB vs Vulkan", &amd_pq, &vk_pq, 1);
+    assert_pixels_close("PQ 203-nit -> sRGB vs CPU", &amd_pq, &pq_cpu, 1);
+
+    // scRGB (8-bit white) -> sRGB
+    let scrgb_8_cpu = bgra_from_transform(&scrgb_to_srgb, [1.0, 1.0, 1.0], 255);
+    let amd_white_tex = shm_argb(&mut rig.amdgpu, &[255, 255, 255, 255], 1, 1);
+    let vk_white_tex = shm_argb(&mut rig.vulkan, &[255, 255, 255, 255], 1, 1);
+    let amd_scrgb_8 = paint_offscreen(
+        &mut rig.amdgpu,
+        vec![color_tex_element(amd_white_tex, 1, 1, Some(Rc::clone(&ct_tonemap)), 0, None)],
+        1,
+        1,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    let vk_scrgb_8 = paint_offscreen(
+        &mut rig.vulkan,
+        vec![color_tex_element(vk_white_tex, 1, 1, Some(ct_tonemap), 0, None)],
+        1,
+        1,
+        OutputPresentationTransform::FlipY,
+        None,
+    );
+    assert_pixels_close("scRGB 8-bit white -> sRGB vs Vulkan", &amd_scrgb_8, &vk_scrgb_8, 1);
+    assert_pixels_close("scRGB 8-bit white -> sRGB vs CPU", &amd_scrgb_8, &scrgb_8_cpu, 1);
+
+    // 3. Decode + encode sweep across all 11 admitted TransferFunctions.
+    let decode_cases: [(&str, TransferFunction, [f32; 3]); 12] = [
+        ("Bt1886 lb=0", TransferFunction::Bt1886 { lb_over_lw: 0.0 }, [0.2, 0.5, 0.8]),
+        ("Bt1886 lb=0.05", TransferFunction::Bt1886 { lb_over_lw: 0.05 }, [0.2, 0.5, 0.8]),
+        ("Gamma22", TransferFunction::Gamma22, [0.2, 0.5, 0.8]),
+        ("Gamma28", TransferFunction::Gamma28, [0.2, 0.5, 0.8]),
+        ("St240", TransferFunction::St240, [0.06, 0.4, 0.8]),
+        ("Log100", TransferFunction::Log100, [0.0, 0.5, 0.8]),
+        ("Log316", TransferFunction::Log316, [0.0, 0.5, 0.8]),
+        ("St2084Pq", TransferFunction::St2084Pq, [0.55, 0.65, 0.75]),
+        ("St428", TransferFunction::St428, [0.2, 0.4, 0.6]),
+        ("CompoundPower24", TransferFunction::CompoundPower24, [0.02, 0.4, 0.8]),
+        ("Power(1.8)", TransferFunction::Power(1.8), [0.2, 0.5, 0.8]),
+        ("Power(2.2)", TransferFunction::Power(2.2), [0.2, 0.5, 0.8]),
+    ];
+    for (label, tf, rgb) in decode_cases {
+        let ct = ColorTransform::transfer(tf, TransferFunction::ExtLinear);
+        let ct_rc = Rc::new(ct);
+        let q = [
+            f64::from(f16_to_f32(f16_bits(rgb[0]))),
+            f64::from(f16_to_f32(f16_bits(rgb[1]))),
+            f64::from(f16_to_f32(f16_bits(rgb[2]))),
+        ];
+        let cpu = bgra_from_transform(&ct, q, 255);
+        let amd = paint_fp16_with_color(
+            &mut rig.amdgpu,
+            DrmFourcc::Abgr16161616f,
+            rgb,
+            1.0,
+            Some(Rc::clone(&ct_rc)),
+            0,
+        );
+        let vk = paint_fp16_with_color(
+            &mut rig.vulkan,
+            DrmFourcc::Abgr16161616f,
+            rgb,
+            1.0,
+            Some(ct_rc),
+            0,
+        );
+        assert_pixels_close(&format!("TF decode {label} -> ExtLinear vs Vulkan"), &amd, &vk, 2);
+        assert_pixels_close(&format!("TF decode {label} -> ExtLinear vs CPU"), &amd, &cpu, 2);
+    }
+
+    let encode_cases: [(&str, TransferFunction, [f32; 3]); 12] = [
+        ("Bt1886 lb=0", TransferFunction::Bt1886 { lb_over_lw: 0.0 }, [0.1, 0.4, 0.8]),
+        ("Bt1886 lb=0.05", TransferFunction::Bt1886 { lb_over_lw: 0.05 }, [0.1, 0.4, 0.8]),
+        ("Gamma22", TransferFunction::Gamma22, [0.1, 0.4, 0.8]),
+        ("Gamma28", TransferFunction::Gamma28, [0.1, 0.4, 0.8]),
+        ("St240", TransferFunction::St240, [0.015, 0.2, 0.7]),
+        ("Log100", TransferFunction::Log100, [0.005, 0.05, 0.5]),
+        ("Log316", TransferFunction::Log316, [0.002, 0.02, 0.5]),
+        ("St2084Pq", TransferFunction::St2084Pq, [0.05, 0.25, 0.75]),
+        ("St428", TransferFunction::St428, [0.1, 0.4, 0.8]),
+        ("CompoundPower24", TransferFunction::CompoundPower24, [0.002, 0.2, 0.7]),
+        ("Power(2.4)", TransferFunction::Power(2.4), [0.1, 0.4, 0.8]),
+        ("Power(2.2)", TransferFunction::Power(2.2), [0.1, 0.4, 0.8]),
+    ];
+    for (label, tf, rgb) in encode_cases {
+        let ct = ColorTransform::transfer(TransferFunction::ExtLinear, tf);
+        let ct_rc = Rc::new(ct);
+        let q = [
+            f64::from(f16_to_f32(f16_bits(rgb[0]))),
+            f64::from(f16_to_f32(f16_bits(rgb[1]))),
+            f64::from(f16_to_f32(f16_bits(rgb[2]))),
+        ];
+        let cpu = bgra_from_transform(&ct, q, 255);
+        let amd = paint_fp16_with_color(
+            &mut rig.amdgpu,
+            DrmFourcc::Abgr16161616f,
+            rgb,
+            1.0,
+            Some(Rc::clone(&ct_rc)),
+            0,
+        );
+        let vk = paint_fp16_with_color(
+            &mut rig.vulkan,
+            DrmFourcc::Abgr16161616f,
+            rgb,
+            1.0,
+            Some(ct_rc),
+            0,
+        );
+        assert_pixels_close(&format!("TF encode ExtLinear -> {label} vs Vulkan"), &amd, &vk, 2);
+        assert_pixels_close(&format!("TF encode ExtLinear -> {label} vs CPU"), &amd, &cpu, 2);
+    }
+}
+
+#[test]
+fn live_compare_vulkan_alpha_modes() {
+    let Some(mut rig) = open_test_rig() else {
+        eprintln!("skipping live_compare_vulkan_alpha_modes: no Navi 31 node");
+        return;
+    };
+
+    let paint_bgra =
+        |rig: &mut TestRig, bgra: [u8; 4], color: Option<Rc<ColorTransform>>, alpha_mode: u32| {
+            let amd_tex = shm_argb(&mut rig.amdgpu, &bgra, 1, 1);
+            let vk_tex = shm_argb(&mut rig.vulkan, &bgra, 1, 1);
+            let amd = paint_offscreen(
+                &mut rig.amdgpu,
+                vec![color_tex_element(amd_tex, 1, 1, color.clone(), alpha_mode, None)],
+                1,
+                1,
+                OutputPresentationTransform::FlipY,
+                None,
+            );
+            let vk = paint_offscreen(
+                &mut rig.vulkan,
+                vec![color_tex_element(vk_tex, 1, 1, color, alpha_mode, None)],
+                1,
+                1,
+                OutputPresentationTransform::FlipY,
+                None,
+            );
+            (amd, vk)
+        };
+
+    // 1. alpha_mode = 0 (premultiplied electrical): identity and Gamma22 -> Power(2.4).
+    let premul = [40u8, 80, 128, 128];
+    let (amd_0_id, vk_0_id) = paint_bgra(&mut rig, premul, None, 0);
+    assert_pixels_close("alpha_mode=0 identity vs Vulkan", &amd_0_id, &vk_0_id, 1);
+    assert_pixels_close("alpha_mode=0 identity vs CPU", &amd_0_id, &premul, 1);
+
+    let g22_to_p24 =
+        ColorTransform::transfer(TransferFunction::Gamma22, TransferFunction::Power(2.4));
+    let a = f64::from(premul[3]) / 255.0;
+    let mapped_0 = g22_to_p24.map_rgb([
+        (f64::from(premul[2]) / 255.0) / a,
+        (f64::from(premul[1]) / 255.0) / a,
+        (f64::from(premul[0]) / 255.0) / a,
+    ]);
+    let cpu_0_ct = [
+        (mapped_0[2].clamp(0.0, 1.0) * a * 255.0).round() as u8,
+        (mapped_0[1].clamp(0.0, 1.0) * a * 255.0).round() as u8,
+        (mapped_0[0].clamp(0.0, 1.0) * a * 255.0).round() as u8,
+        premul[3],
+    ];
+    let ct_0 = Rc::new(g22_to_p24);
+    let (amd_0_ct, vk_0_ct) = paint_bgra(&mut rig, premul, Some(ct_0), 0);
+    assert_pixels_close("alpha_mode=0 Gamma22->Power(2.4) vs Vulkan", &amd_0_ct, &vk_0_ct, 1);
+    assert_pixels_close("alpha_mode=0 Gamma22->Power(2.4) vs CPU", &amd_0_ct, &cpu_0_ct, 1);
+
+    // 2. alpha_mode = 1 (premultiplied optical on Gamma22).
+    let optical = [0u8, 0, 200, 128];
+    let encoded_r = 200.0_f64 / 255.0;
+    let opt_alpha = 128.0_f64 / 255.0;
+    let linear_r = encoded_r.powf(2.2) / opt_alpha;
+    let expected_opt_r = (linear_r.powf(1.0 / 2.2) * opt_alpha * 255.0).round() as u8;
+    assert!(
+        (expected_opt_r as i32 - 200).abs() > 2,
+        "optical premul must differ from electrical premul"
+    );
+    let cpu_1 = [0u8, 0, expected_opt_r, 128];
+    let (amd_1, vk_1) = paint_bgra(&mut rig, optical, None, 1);
+    assert_pixels_close("alpha_mode=1 optical vs Vulkan", &amd_1, &vk_1, 1);
+    assert_pixels_close("alpha_mode=1 optical vs CPU", &amd_1, &cpu_1, 1);
+
+    // 3. alpha_mode = 2 (straight alpha): Gamma22 -> Gamma22 and Power(1.8) -> Power(2.4).
+    let straight = [64u8, 180, 255, 128];
+    let straight_a = f64::from(straight[3]) / 255.0;
+    let cpu_2_g22 = [
+        (f64::from(straight[0]) * straight_a).round() as u8,
+        (f64::from(straight[1]) * straight_a).round() as u8,
+        (f64::from(straight[2]) * straight_a).round() as u8,
+        straight[3],
+    ];
+    let (amd_2_g22, vk_2_g22) = paint_bgra(&mut rig, straight, None, 2);
+    assert_pixels_close("alpha_mode=2 Gamma22->Gamma22 vs Vulkan", &amd_2_g22, &vk_2_g22, 1);
+    assert_pixels_close("alpha_mode=2 Gamma22->Gamma22 vs CPU", &amd_2_g22, &cpu_2_g22, 1);
+
+    let p18_to_p24 =
+        ColorTransform::transfer(TransferFunction::Power(1.8), TransferFunction::Power(2.4));
+    let mapped_2 = p18_to_p24.map_rgb([
+        f64::from(straight[2]) / 255.0,
+        f64::from(straight[1]) / 255.0,
+        f64::from(straight[0]) / 255.0,
+    ]);
+    let cpu_2_pow = [
+        (mapped_2[2].clamp(0.0, 1.0) * straight_a * 255.0).round() as u8,
+        (mapped_2[1].clamp(0.0, 1.0) * straight_a * 255.0).round() as u8,
+        (mapped_2[0].clamp(0.0, 1.0) * straight_a * 255.0).round() as u8,
+        straight[3],
+    ];
+    let (amd_2_pow, vk_2_pow) = paint_bgra(&mut rig, straight, Some(Rc::new(p18_to_p24)), 2);
+    assert_pixels_close("alpha_mode=2 Power(1.8)->Power(2.4) vs Vulkan", &amd_2_pow, &vk_2_pow, 2);
+    assert_pixels_close("alpha_mode=2 Power(1.8)->Power(2.4) vs CPU", &amd_2_pow, &cpu_2_pow, 2);
+}
+
+#[test]
+fn live_compare_vulkan_linear_blend_hdr_and_effects() {
+    let Some(mut rig) = open_test_rig() else {
+        eprintln!("skipping live_compare_vulkan_linear_blend_hdr_and_effects: no Navi 31 node");
+        return;
+    };
+
+    // 1. St2084Pq linear_blend full-frame opaque bottom + translucent top under FlipY and Normal.
+    let pq = TransferFunction::St2084Pq;
+    let alpha = 128.0 / 255.0;
+    let quant = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let sample = |byte: u8| f64::from(byte) / 255.0;
+    let bottom = quant(pq.encode(0.25));
+    let top_red = quant(pq.encode(0.9) * alpha);
+    let top_green = quant(pq.encode(0.05) * alpha);
+    let decode_premul = |byte: u8| pq.decode(sample(byte) / alpha);
+    let blend_linear = |top: u8| {
+        quant(pq.encode(decode_premul(top) * alpha + pq.decode(sample(bottom)) * (1.0 - alpha)))
+    };
+    let blend_encoded = |top: u8| quant(sample(top) + sample(bottom) * (1.0 - alpha));
+    let expected_linear =
+        [blend_linear(top_green), blend_linear(top_green), blend_linear(top_red), 255];
+    let expected_encoded =
+        [blend_encoded(top_green), blend_encoded(top_green), blend_encoded(top_red), 255];
+    assert!(
+        expected_linear[..3]
+            .iter()
+            .zip(expected_encoded[..3].iter())
+            .any(|(l, r)| l.abs_diff(*r) > 1),
+        "PQ linear blend must differ from encoded-space blend: {expected_linear:?} vs {expected_encoded:?}"
+    );
+
+    let bottom_px = [bottom, bottom, bottom, 255];
+    let top_px = [top_green, top_green, top_red, 128];
+
+    let full_scene = |renderer: &mut dyn Renderer,
+                      layers: &[([u8; 4], bool)],
+                      presentation: OutputPresentationTransform,
+                      linear_blend: Option<TransferFunction>| {
+        let mut elems = Vec::with_capacity(layers.len());
+        for (px, blend) in layers {
+            let tex = shm_argb(renderer, px, 1, 1);
+            elems.push(tex_element(tex, 0, 0, 1, 1, *blend, u8::MAX, u32::MAX, Mat3::identity()));
+        }
+        paint_offscreen_linear_blend(renderer, elems, 1, 1, presentation, None, linear_blend)
+    };
+
+    for (pres_label, presentation) in [
+        ("FlipY", OutputPresentationTransform::FlipY),
+        ("Normal", OutputPresentationTransform::Normal),
+    ] {
+        let amd_lin = full_scene(
+            &mut rig.amdgpu,
+            &[(bottom_px, false), (top_px, true)],
+            presentation,
+            Some(pq),
+        );
+        let vk_lin = full_scene(
+            &mut rig.vulkan,
+            &[(bottom_px, false), (top_px, true)],
+            presentation,
+            Some(pq),
+        );
+        assert_pixels_close(
+            &format!("PQ linear_blend {pres_label} vs Vulkan"),
+            &amd_lin,
+            &vk_lin,
+            1,
+        );
+        assert_pixels_close(
+            &format!("PQ linear_blend {pres_label} vs CPU"),
+            &amd_lin,
+            &expected_linear,
+            1,
+        );
+
+        let amd_enc =
+            full_scene(&mut rig.amdgpu, &[(bottom_px, false), (top_px, true)], presentation, None);
+        let vk_enc =
+            full_scene(&mut rig.vulkan, &[(bottom_px, false), (top_px, true)], presentation, None);
+        assert_pixels_close(&format!("PQ encoded {pres_label} vs Vulkan"), &amd_enc, &vk_enc, 1);
+        assert_pixels_close(
+            &format!("PQ encoded {pres_label} vs CPU"),
+            &amd_enc,
+            &expected_encoded,
+            1,
+        );
+        assert_ne!(
+            &amd_lin[..3],
+            &amd_enc[..3],
+            "PQ linear_blend {pres_label} must differ from linear_blend = None"
+        );
+
+        // Single opaque layer elides the intermediate cleanly.
+        let amd_elided = full_scene(&mut rig.amdgpu, &[(bottom_px, false)], presentation, Some(pq));
+        let amd_direct = full_scene(&mut rig.amdgpu, &[(bottom_px, false)], presentation, None);
+        assert_eq!(amd_elided, amd_direct, "opaque layer {pres_label} must elide intermediate");
+        assert_eq!(amd_elided, bottom_px, "opaque layer {pres_label} must preserve exact pixel");
+    }
+
+    // 2. Spatially asymmetric top/bottom half placement under Normal & FlipY.
+    // Scene: full 4x4 opaque bottom_px + top-half (0,0,4,2) translucent top_px.
+    // Under Normal, y=0..2 maps to framebuffer rows y=2..4 (readback rows 2..4),
+    // and direct bottom half y=2..4 maps to framebuffer rows y=0..2 (readback rows 0..2).
+    // (Verified against CPU math per D5; Vulkan's prepare_blend_copy double-flips Normal.)
+    let asym_scene = |renderer: &mut dyn Renderer| {
+        let bot_bytes = solid(bottom_px, 4, 4);
+        let top_bytes = solid(top_px, 4, 2);
+        let bot_tex = shm_argb(renderer, &bot_bytes, 4, 4);
+        let top_tex = shm_argb(renderer, &top_bytes, 4, 2);
+        vec![
+            tex_element(bot_tex, 0, 0, 4, 4, false, u8::MAX, u32::MAX, Mat3::identity()),
+            tex_element(top_tex, 0, 0, 4, 2, true, u8::MAX, u32::MAX, Mat3::identity()),
+        ]
+    };
+    let amd_asym_elems = asym_scene(&mut rig.amdgpu);
+    let amd_asym_normal = paint_offscreen_linear_blend(
+        &mut rig.amdgpu,
+        amd_asym_elems.clone(),
+        4,
+        4,
+        OutputPresentationTransform::Normal,
+        None,
+        Some(pq),
+    );
+    for y in 0..2 {
+        for x in 0..4 {
+            assert_eq!(
+                pixel(&amd_asym_normal, 4, x, y),
+                &bottom_px,
+                "asymmetric Normal direct row {y} col {x} must be opaque bottom"
+            );
+        }
+    }
+    for y in 2..4 {
+        for x in 0..4 {
+            assert_pixels_close(
+                &format!("asymmetric Normal blend row {y} col {x} vs CPU"),
+                pixel(&amd_asym_normal, 4, x, y),
+                &expected_linear,
+                1,
+            );
+        }
+    }
+    let amd_asym_flipy = paint_offscreen_linear_blend(
+        &mut rig.amdgpu,
+        amd_asym_elems,
+        4,
+        4,
+        OutputPresentationTransform::FlipY,
+        None,
+        Some(pq),
+    );
+    let vk_asym_elems = asym_scene(&mut rig.vulkan);
+    let vk_asym_flipy = paint_offscreen_linear_blend(
+        &mut rig.vulkan,
+        vk_asym_elems,
+        4,
+        4,
+        OutputPresentationTransform::FlipY,
+        None,
+        Some(pq),
+    );
+    assert_pixels_close("asymmetric FlipY vs Vulkan", &amd_asym_flipy, &vk_asym_flipy, 1);
+
+    // 3. WindowBorder, WindowShadow, DimOverlay with linear_blend = Some(Gamma22) vs VulkanRenderer.
+    let green_8x8 = solid([0, 255, 0, 255], 8, 8);
+    let amd_bg_8x8 = shm_argb(&mut rig.amdgpu, &green_8x8, 8, 8);
+    let vk_bg_8x8 = shm_argb(&mut rig.vulkan, &green_8x8, 8, 8);
+    let g22 = Some(TransferFunction::Gamma22);
+
+    // 3a. DimOverlay over opaque green (check linear dim value & non-double-rendered margin).
+    let dim_clip = RootSurfaceClip::new(
+        RectI::new(2, 2, 4, 4).expect("dim clip"),
+        0,
+        RoundingPower::default(),
+    );
+    let dim_scene = |tex| {
+        vec![
+            simple_element(tex, 0, 0, 8, 8),
+            FrameElement::Effect {
+                phase: FramePhase::OverWindow,
+                element: EffectElement::DimOverlay { clip: dim_clip, alpha: 128 },
+            },
+        ]
+    };
+    let amd_dim_lb = paint_offscreen_linear_blend(
+        &mut rig.amdgpu,
+        dim_scene(Rc::clone(&amd_bg_8x8)),
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        None,
+        g22,
+    );
+    let vk_dim_lb = paint_offscreen_linear_blend(
+        &mut rig.vulkan,
+        dim_scene(Rc::clone(&vk_bg_8x8)),
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        None,
+        g22,
+    );
+    let expected_dim_g = (((1.0 - 128.0_f64 / 255.0).powf(1.0 / 2.2)) * 255.0).round() as u8;
+    assert_eq!(pixel(&amd_dim_lb, 8, 0, 0), &[0, 255, 0, 255], "uncovered dim margin");
+    assert_pixels_close(
+        "DimOverlay Gamma22 linear_blend center vs CPU",
+        pixel(&amd_dim_lb, 8, 4, 4),
+        &[0, expected_dim_g, 0, 255],
+        2,
+    );
+    assert_pixels_close("DimOverlay Gamma22 linear_blend vs Vulkan", &amd_dim_lb, &vk_dim_lb, 2);
+
+    // 3b. WindowBorder with translucent gradient over green (decoded effect colors + no double render).
+    let border_ring = RoundedRing {
+        outer: RootSurfaceClip::new(
+            RectI::new(1, 1, 6, 6).expect("border outer"),
+            1,
+            RoundingPower::default(),
+        ),
+        inner: RootSurfaceClip::new(
+            RectI::new(2, 2, 4, 4).expect("border inner"),
+            0,
+            RoundingPower::default(),
+        ),
+    };
+    let border_scene = |tex| {
+        vec![
+            simple_element(tex, 0, 0, 8, 8),
+            FrameElement::Effect {
+                phase: FramePhase::OverWindow,
+                element: EffectElement::WindowBorder {
+                    ring: border_ring,
+                    gradient: BorderGradient {
+                        start_color: RgbaColor::new(220, 80, 40, 180),
+                        end_color: RgbaColor::new(40, 120, 220, 180),
+                        angle_degrees: 45,
+                    },
+                    alpha: 200,
+                },
+            },
+        ]
+    };
+    let amd_border_lb = paint_offscreen_linear_blend(
+        &mut rig.amdgpu,
+        border_scene(Rc::clone(&amd_bg_8x8)),
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        None,
+        g22,
+    );
+    let vk_border_lb = paint_offscreen_linear_blend(
+        &mut rig.vulkan,
+        border_scene(Rc::clone(&vk_bg_8x8)),
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        None,
+        g22,
+    );
+    assert_eq!(pixel(&amd_border_lb, 8, 0, 0), &[0, 255, 0, 255], "uncovered border margin");
+    assert_eq!(pixel(&amd_border_lb, 8, 4, 4), &[0, 255, 0, 255], "border inner hole");
+    assert_pixels_close(
+        "WindowBorder Gamma22 linear_blend vs Vulkan",
+        &amd_border_lb,
+        &vk_border_lb,
+        2,
+    );
+
+    // 3c. WindowShadow over green (decoded shadow color + damage clipping).
+    let shadow_scene = |tex| {
+        vec![
+            simple_element(tex, 0, 0, 8, 8),
+            FrameElement::Effect {
+                phase: FramePhase::UnderWindow,
+                element: EffectElement::WindowShadow {
+                    clip: RootSurfaceClip::new(
+                        RectI::new(2, 2, 4, 4).expect("shadow clip"),
+                        1,
+                        RoundingPower::default(),
+                    ),
+                    style: ShadowVisualStyle {
+                        radius: 2,
+                        offset_x: 0,
+                        offset_y: 0,
+                        color: RgbaColor::new(160, 40, 200, 200),
+                        power: ShadowPower::default(),
+                    },
+                    alpha: 200,
+                },
+            },
+        ]
+    };
+    let amd_shadow_lb = paint_offscreen_linear_blend(
+        &mut rig.amdgpu,
+        shadow_scene(Rc::clone(&amd_bg_8x8)),
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        None,
+        g22,
+    );
+    let vk_shadow_lb = paint_offscreen_linear_blend(
+        &mut rig.vulkan,
+        shadow_scene(Rc::clone(&vk_bg_8x8)),
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        None,
+        g22,
+    );
+    assert_eq!(pixel(&amd_shadow_lb, 8, 4, 4), &[0, 255, 0, 255], "shadow cutout remains green");
+    assert_pixels_close(
+        "WindowShadow Gamma22 linear_blend vs Vulkan",
+        &amd_shadow_lb,
+        &vk_shadow_lb,
+        2,
+    );
+
+    // 3d. WindowBlurBackdrop inside Gamma22 linear_blend (format-aware FP16 blur pass).
+    let mut split_8x4 = Vec::with_capacity(8 * 4 * 4);
+    for y in 0..4 {
+        for _x in 0..8 {
+            if y < 2 {
+                split_8x4.extend_from_slice(&[0, 255, 0, 255]);
+            } else {
+                split_8x4.extend_from_slice(&[255, 0, 0, 255]);
+            }
+        }
+    }
+    let amd_split = shm_argb(&mut rig.amdgpu, &split_8x4, 8, 4);
+    let blur_scene = vec![
+        simple_element(amd_split, 0, 0, 8, 4),
+        FrameElement::Effect {
+            phase: FramePhase::UnderWindow,
+            element: EffectElement::WindowBlurBackdrop {
+                ring: hard_ring(
+                    RectI::new(0, 0, 8, 4).expect("blur outer"),
+                    RectI::new(3, 1, 2, 2).expect("blur inner"),
+                ),
+                style: BlurVisualStyle { radius: 2, passes: 1 },
+                alpha: u8::MAX,
+            },
+        },
+    ];
+    let amd_blur_lb = paint_offscreen_linear_blend(
+        &mut rig.amdgpu,
+        blur_scene,
+        8,
+        4,
+        OutputPresentationTransform::FlipY,
+        None,
+        g22,
+    );
+    let blurred_top = pixel(&amd_blur_lb, 8, 2, 1);
+    let blurred_bot = pixel(&amd_blur_lb, 8, 2, 2);
+    let unblurred_hole = pixel(&amd_blur_lb, 8, 4, 1);
+    assert_eq!(unblurred_hole, &[0, 255, 0, 255], "blur inner hole stays unblurred green");
+    assert!(
+        blurred_top[0] > 20 && blurred_top[1] > 100 && blurred_bot[0] > 100 && blurred_bot[1] > 20,
+        "FP16 Gamma22 blur must blend green and blue smoothly across split: top={blurred_top:?} bot={blurred_bot:?}"
+    );
+    assert_eq!(blurred_top[3], 255);
+    assert_eq!(blurred_bot[3], 255);
 }
