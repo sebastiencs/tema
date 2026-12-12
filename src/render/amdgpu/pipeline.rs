@@ -11,32 +11,24 @@ use crate::render::{
         memory::{BoDomain, GpuBo},
         pm4::Pm4Builder,
         regs::{
-            BlendMode, CB_BLEND0_CONTROL, CB_BLEND_RED, CB_COLOR0_ATTRIB, CB_COLOR0_ATTRIB2,
-            CB_COLOR0_ATTRIB3, CB_COLOR0_BASE, CB_COLOR0_BASE_EXT, CB_COLOR0_DCC_BASE,
-            CB_COLOR0_DCC_BASE_EXT, CB_COLOR0_FDCC_CONTROL, CB_COLOR0_INFO, CB_COLOR0_VIEW,
-            CB_COLOR_CONTROL, CB_RMI_GL2_CACHE_CONTROL, CB_SHADER_MASK, CB_TARGET_MASK,
-            DB_ALPHA_TO_MASK, DB_COUNT_CONTROL, DB_DEPTH_CONTROL, DB_EQAA, DB_RENDER_CONTROL,
-            DB_RENDER_OVERRIDE, DB_RENDER_OVERRIDE2, DB_RMI_L2_CACHE_CONTROL, DB_SHADER_CONTROL,
-            DB_STENCIL_CONTROL, DB_STENCIL_INFO, DB_Z_INFO, DI_PT_TRISTRIP, GCR_CNTL_INV_ALL,
-            GE_CNTL, GE_INDX_OFFSET, GE_MAX_OUTPUT_PER_SUBGROUP, GE_MAX_VTX_INDX, GE_MIN_VTX_INDX,
-            GE_MULTI_PRIM_IB_RESET_EN, GE_NGG_SUBGRP_CNTL, GE_PC_ALLOC, GE_STEREO_CNTL,
-            GE_USER_VGPR_EN, PA_CL_CLIP_CNTL, PA_CL_GB_VERT_CLIP_ADJ, PA_CL_NGG_CNTL,
-            PA_CL_VPORT_XSCALE, PA_CL_VS_OUT_CNTL, PA_CL_VTE_CNTL, PA_SC_AA_CONFIG,
-            PA_SC_AA_MASK_X0Y0_X1Y0, PA_SC_BINNER_CNTL_0, PA_SC_BINNER_CNTL_1, PA_SC_BINNER_CNTL_2,
-            PA_SC_CENTROID_PRIORITY_0, PA_SC_CLIPRECT_RULE, PA_SC_EDGERULE,
-            PA_SC_GENERIC_SCISSOR_TL, PA_SC_LINE_CNTL, PA_SC_LINE_STIPPLE_STATE, PA_SC_MODE_CNTL_0,
-            PA_SC_NGG_MODE_CNTL, PA_SC_SCREEN_SCISSOR_TL, PA_SC_SHADER_CONTROL,
-            PA_SC_VPORT_SCISSOR_0_TL, PA_SC_VPORT_ZMIN_0, PA_SC_WINDOW_OFFSET,
-            PA_SC_WINDOW_SCISSOR_TL, PA_SU_HARDWARE_SCREEN_OFFSET, PA_SU_LINE_STIPPLE_VALUE,
-            PA_SU_SC_MODE_CNTL, PA_SU_SMALL_PRIM_FILTER_CNTL, PA_SU_VTX_CNTL, SPI_BARYC_CNTL,
-            SPI_GS_THROTTLE_CNTL1, SPI_INTERP_CONTROL_0, SPI_PS_INPUT_ADDR, SPI_PS_INPUT_CNTL_0,
-            SPI_PS_INPUT_ENA, SPI_PS_IN_CONTROL, SPI_SHADER_COL_FORMAT, SPI_SHADER_IDX_FORMAT,
-            SPI_SHADER_PGM_LO_ES, SPI_SHADER_PGM_LO_GS, SPI_SHADER_PGM_RSRC1_GS,
-            SPI_SHADER_PGM_RSRC3_GS, SPI_SHADER_PGM_RSRC3_PS, SPI_SHADER_PGM_RSRC4_GS,
-            SPI_SHADER_PGM_RSRC4_PS, SPI_SHADER_POS_FORMAT, SPI_SHADER_REQ_CTRL_PS,
-            SPI_SHADER_USER_ACCUM_ESGS_0, SPI_SHADER_USER_ACCUM_PS_0, SPI_SHADER_USER_DATA_GS_0,
-            SPI_SHADER_USER_DATA_PS_0, SPI_SHADER_Z_FORMAT, SPI_TMPRING_SIZE, SPI_VS_OUT_CONFIG,
-            SX_BLEND_OPT_EPSILON, SX_PS_DOWNCONVERT, SX_PS_DOWNCONVERT_CONTROL,
+            BlendMode, CB_BLEND0_CONTROL, CB_COLOR0_ATTRIB2, CB_COLOR0_ATTRIB3, CB_COLOR0_BASE,
+            CB_COLOR0_BASE_EXT, CB_COLOR0_DCC_BASE, CB_COLOR0_DCC_BASE_EXT, CB_COLOR0_VIEW,
+            CB_RMI_GL2_CACHE_CONTROL, DB_ALPHA_TO_MASK, DB_DEPTH_CONTROL, DB_RENDER_CONTROL,
+            DB_RENDER_OVERRIDE, DB_RMI_L2_CACHE_CONTROL, DB_SHADER_CONTROL, DB_STENCIL_CONTROL,
+            DB_Z_INFO, DI_PT_TRISTRIP, GCR_CNTL_INV_ALL, GE_MAX_OUTPUT_PER_SUBGROUP,
+            GE_MAX_VTX_INDX, GE_MIN_VTX_INDX, GE_NGG_SUBGRP_CNTL, GE_STEREO_CNTL, GE_USER_VGPR_EN,
+            PA_CL_CLIP_CNTL, PA_CL_NGG_CNTL, PA_CL_VPORT_XSCALE, PA_SC_AA_MASK_X0Y0_X1Y0,
+            PA_SC_CENTROID_PRIORITY_0, PA_SC_CLIPRECT_RULE, PA_SC_EDGERULE, PA_SC_MODE_CNTL_0,
+            PA_SC_NGG_MODE_CNTL, PA_SC_SCREEN_SCISSOR_TL, PA_SC_VPORT_SCISSOR_0_TL,
+            PA_SC_VPORT_ZMIN_0, PA_SC_WINDOW_OFFSET, PA_SC_WINDOW_SCISSOR_TL,
+            PA_SU_LINE_STIPPLE_VALUE, PA_SU_SMALL_PRIM_FILTER_CNTL, SPI_BARYC_CNTL,
+            SPI_GS_THROTTLE_CNTL1, SPI_PS_INPUT_CNTL_0, SPI_PS_INPUT_ENA, SPI_PS_IN_CONTROL,
+            SPI_SHADER_COL_FORMAT, SPI_SHADER_IDX_FORMAT, SPI_SHADER_PGM_LO_ES,
+            SPI_SHADER_PGM_LO_GS, SPI_SHADER_PGM_RSRC1_GS, SPI_SHADER_PGM_RSRC3_GS,
+            SPI_SHADER_PGM_RSRC3_PS, SPI_SHADER_PGM_RSRC4_GS, SPI_SHADER_PGM_RSRC4_PS,
+            SPI_SHADER_REQ_CTRL_PS, SPI_SHADER_USER_ACCUM_ESGS_0, SPI_SHADER_USER_ACCUM_PS_0,
+            SPI_SHADER_USER_DATA_GS_0, SPI_SHADER_USER_DATA_PS_0, SPI_TMPRING_SIZE,
+            SPI_VS_OUT_CONFIG, SX_BLEND_OPT_EPSILON, SX_PS_DOWNCONVERT, SX_PS_DOWNCONVERT_CONTROL,
             VGT_DRAW_PAYLOAD_CNTL, VGT_ESGS_RING_ITEMSIZE, VGT_GS_INSTANCE_CNT,
             VGT_GS_MAX_VERT_OUT, VGT_GS_OUT_PRIM_TRISTRIP, VGT_GS_OUT_PRIM_TYPE,
             VGT_PRIMITIVEID_EN, VGT_PRIMITIVE_TYPE, VGT_REUSE_OFF, VGT_SHADER_STAGES_EN,
@@ -68,6 +60,12 @@ impl GpuShader {
     pub fn upload(device: &Rc<AmdGpuDevice>, compiled: &CompiledShader) -> Result<Self, String> {
         if compiled.code.is_empty() {
             return Err("cannot upload empty compiled shader".to_string());
+        }
+        if compiled.num_params > 32 {
+            return Err(format!(
+                "compiled shader num_params ({}) exceeds hardware limit 32",
+                compiled.num_params
+            ));
         }
 
         let code_bytes = compiled
@@ -378,6 +376,7 @@ pub fn emit_bind_shaders(pm4: &mut Pm4Builder, gs: &GpuShader, ps: &GpuShader) {
         "ps must have ShaderStage::Ps, got {:?}",
         ps.stage()
     );
+    assert!(gs.num_params() <= 32, "GS num_params ({}) exceeds hardware limit 32", gs.num_params());
     assert!(
         gs.num_params() >= ps.num_params(),
         "GS num_params ({}) must be >= PS num_params ({})",
@@ -404,14 +403,17 @@ pub fn emit_bind_shaders(pm4: &mut Pm4Builder, gs: &GpuShader, ps: &GpuShader) {
     );
     pm4.set_sh_reg(SPI_SHADER_PGM_RSRC4_PS, 0x0000_FFFF | ((ps.inst_pref_size() & 0x3F) << 16));
 
+    const PS_INPUT_CNTLS: [u32; 32] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+        25, 26, 27, 28, 29, 30, 31,
+    ];
     let gs_params = u32::from(gs.num_params());
     let ps_params = u32::from(ps.num_params());
     let spi_vs_out_config = ((gs_params.max(1) - 1) << 1) | if gs_params == 0 { 1 << 7 } else { 0 };
     pm4.set_context_reg(SPI_VS_OUT_CONFIG, spi_vs_out_config);
     pm4.set_context_reg(SPI_PS_IN_CONTROL, 0x0000_8000 | ps_params);
     if ps_params > 0 {
-        let cntls: Vec<u32> = (0..ps_params).collect();
-        pm4.set_context_reg_seq(SPI_PS_INPUT_CNTL_0, &cntls);
+        pm4.set_context_reg_seq(SPI_PS_INPUT_CNTL_0, &PS_INPUT_CNTLS[..ps_params as usize]);
     }
     pm4.set_context_reg(DB_SHADER_CONTROL, (1 << 4) | if ps.uses_discard() { 1 << 6 } else { 0 });
 }
@@ -460,13 +462,22 @@ mod tests {
                     PKT3_SET_CONTEXT_REG, PKT3_SET_SH_REG, PKT3_SET_UCONFIG_REG,
                 },
                 regs::{
-                    CB_COLOR0_VIEW, PA_SC_GENERIC_SCISSOR_BR, PA_SC_MODE_CNTL_1,
-                    PA_SC_SCREEN_SCISSOR_BR, PA_SC_VPORT_SCISSOR_0_BR, PA_SC_VPORT_ZMAX_0,
-                    PA_SC_WINDOW_SCISSOR_BR, SPI_ATTRIBUTE_RING_BASE, SPI_ATTRIBUTE_RING_SIZE,
-                    SPI_GS_THROTTLE_CNTL2, SPI_PS_INPUT_CNTL_0, SPI_SHADER_PGM_HI_ES,
+                    CB_BLEND_RED, CB_COLOR0_ATTRIB, CB_COLOR0_FDCC_CONTROL, CB_COLOR0_INFO,
+                    CB_COLOR_CONTROL, CB_SHADER_MASK, CB_TARGET_MASK, DB_COUNT_CONTROL, DB_EQAA,
+                    DB_RENDER_OVERRIDE2, DB_STENCIL_INFO, GE_CNTL, GE_INDX_OFFSET,
+                    GE_MULTI_PRIM_IB_RESET_EN, GE_PC_ALLOC, PA_CL_GB_VERT_CLIP_ADJ,
+                    PA_CL_VS_OUT_CNTL, PA_CL_VTE_CNTL, PA_SC_AA_CONFIG, PA_SC_BINNER_CNTL_0,
+                    PA_SC_BINNER_CNTL_1, PA_SC_BINNER_CNTL_2, PA_SC_GENERIC_SCISSOR_BR,
+                    PA_SC_GENERIC_SCISSOR_TL, PA_SC_LINE_CNTL, PA_SC_LINE_STIPPLE_STATE,
+                    PA_SC_MODE_CNTL_1, PA_SC_SCREEN_SCISSOR_BR, PA_SC_SHADER_CONTROL,
+                    PA_SC_VPORT_SCISSOR_0_BR, PA_SC_VPORT_ZMAX_0, PA_SC_WINDOW_SCISSOR_BR,
+                    PA_SU_HARDWARE_SCREEN_OFFSET, PA_SU_SC_MODE_CNTL, PA_SU_VTX_CNTL,
+                    SPI_ATTRIBUTE_RING_BASE, SPI_ATTRIBUTE_RING_SIZE, SPI_GS_THROTTLE_CNTL2,
+                    SPI_INTERP_CONTROL_0, SPI_PS_INPUT_ADDR, SPI_SHADER_PGM_HI_ES,
                     SPI_SHADER_PGM_HI_GS, SPI_SHADER_PGM_HI_PS, SPI_SHADER_PGM_LO_PS,
                     SPI_SHADER_PGM_RSRC1_PS, SPI_SHADER_PGM_RSRC2_GS, SPI_SHADER_PGM_RSRC2_PS,
-                    SX_BLEND_OPT_CONTROL, VGT_INSTANCE_BASE_ID,
+                    SPI_SHADER_POS_FORMAT, SPI_SHADER_Z_FORMAT, SX_BLEND_OPT_CONTROL,
+                    VGT_INSTANCE_BASE_ID,
                 },
             },
             amdgpu_isa::{ir::IrBuilder, lower::compile_shader},
@@ -839,9 +850,11 @@ mod tests {
             return;
         };
 
-        // Reject empty compiled shader
+        // Reject empty compiled shader or num_params > 32
         let empty = dummy_compiled_gs(0, 0);
         assert!(GpuShader::upload(&dev, &empty).is_err());
+        let too_many_params = dummy_compiled_gs(33, 4);
+        assert!(GpuShader::upload(&dev, &too_many_params).is_err());
 
         // Compile a real M2 shader and upload it
         let mut b = IrBuilder::new(ShaderStage::Ps {

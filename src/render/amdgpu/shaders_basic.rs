@@ -79,6 +79,27 @@ impl QuadVertexUniforms {
             item_size: [w, h, 0.0, 0.0],
         }
     }
+
+    /// Serializes all 28 `f32` fields in little-endian wire order matching the 112-byte GPU UBO layout.
+    pub fn to_le_bytes(&self) -> [u8; 112] {
+        let mut out = [0u8; 112];
+        let cols = [
+            self.transform_c0,
+            self.transform_c1,
+            self.transform_c2,
+            self.tex_c0,
+            self.tex_c1,
+            self.tex_c2,
+            self.item_size,
+        ];
+        for (col_idx, col) in cols.iter().enumerate() {
+            for (lane_idx, &val) in col.iter().enumerate() {
+                let off = (col_idx * 4 + lane_idx) * 4;
+                out[off..off + 4].copy_from_slice(&val.to_le_bytes());
+            }
+        }
+        out
+    }
 }
 
 /// Builds a merged Wave32 NGG passthrough ES-GS shader for a 4-vertex quad `DI_PT_TRISTRIP`.
@@ -302,9 +323,11 @@ impl Basic3dContext {
         })
     }
 
-    pub fn upload_ubo<T: Copy>(&self, data: &T) -> Result<GpuBo, String> {
-        let data_size = core::mem::size_of::<T>();
-        let alloc_size = (data_size as u64).max(4096);
+    pub fn upload_ubo_bytes(&self, bytes: &[u8]) -> Result<GpuBo, String> {
+        if bytes.is_empty() {
+            return Err("cannot upload empty UBO payload".to_string());
+        }
+        let alloc_size = (bytes.len() as u64).max(4096);
         let mut bo = self.device.alloc_bo(
             BoDomain::GttWriteCombined,
             VaZone::Main,
@@ -313,8 +336,7 @@ impl Basic3dContext {
             true,
             false,
         )?;
-        let bytes =
-            unsafe { core::slice::from_raw_parts((data as *const T).cast::<u8>(), data_size) };
+        let _va = bo.va().ok_or_else(|| "UBO BO missing GPU VA".to_string())?;
         let dst = bo
             .as_mut_slice()
             .ok_or_else(|| "UBO BO missing CPU mapping".to_string())?;
@@ -329,6 +351,14 @@ impl Basic3dContext {
         Ok(bo)
     }
 
+    pub fn upload_quad_ubo(&self, data: &QuadVertexUniforms) -> Result<GpuBo, String> {
+        self.upload_ubo_bytes(&data.to_le_bytes())
+    }
+
+    /// Submits a recorded PM4 buffer, retaining `retained` until GPU completion.
+    ///
+    /// Safety contract: `self` (specifically `attr_ring` and shader BOs referenced by the IB) must
+    /// outlive any returned `PendingFrame` until that frame completes.
     pub fn submit_pm4(
         &mut self,
         pm4: &mut Pm4Builder,
@@ -419,7 +449,7 @@ impl Basic3dContext {
             },
             LinearColorFormat::Abgr8888,
         )?;
-        let ubo_bo = self.upload_ubo(&QuadVertexUniforms::fullscreen())?;
+        let ubo_bo = self.upload_quad_ubo(&QuadVertexUniforms::fullscreen())?;
         let ubo_va = ubo_bo
             .va()
             .ok_or_else(|| "UBO BO missing GPU VA".to_string())?;
@@ -516,7 +546,7 @@ mod tests {
         rgba: [f32; 4],
         fp16_packed: bool,
     ) -> GpuBo {
-        let ubo_bo = ctx.upload_ubo(ubo).expect("upload solid quad UBO");
+        let ubo_bo = ctx.upload_quad_ubo(ubo).expect("upload solid quad UBO");
         let ubo_va = ubo_bo.va().expect("UBO VA");
         let ps = if fp16_packed { &ctx.ps_solid_fp16 } else { &ctx.ps_solid_f32 };
         emit_bind_shaders(pm4, &ctx.gs_no_param, ps);
@@ -542,7 +572,7 @@ mod tests {
         force_opaque_alpha: bool,
         fp16_packed: bool,
     ) -> GpuBo {
-        let ubo_bo = ctx.upload_ubo(ubo).expect("upload textured quad UBO");
+        let ubo_bo = ctx.upload_quad_ubo(ubo).expect("upload textured quad UBO");
         let ubo_va = ubo_bo.va().expect("UBO VA");
         let img_rsrc = build_sq_img_rsrc_linear(src_surf, LinearTexFormat::Color(src_format))
             .expect("build source SQ_IMG_RSRC");
@@ -647,6 +677,7 @@ mod tests {
             return;
         };
         let mut ctx = Basic3dContext::new(dev.clone()).expect("create Basic3dContext");
+        assert!(ctx.upload_ubo_bytes(&[]).is_err());
         let target = LinearVramTarget::new(&dev, 64, 64, LinearColorFormat::Argb8888);
 
         let mut pm4 = Pm4Builder::new();
@@ -714,6 +745,7 @@ mod tests {
             return;
         };
         let mut ctx = Basic3dContext::new(dev.clone()).expect("create Basic3dContext");
+        assert!(ctx.upload_ubo_bytes(&[]).is_err());
         let target = LinearVramTarget::new(&dev, 64, 64, LinearColorFormat::Argb8888);
 
         let mut pm4 = Pm4Builder::new();
@@ -793,6 +825,7 @@ mod tests {
             return;
         };
         let mut ctx = Basic3dContext::new(dev.clone()).expect("create Basic3dContext");
+        assert!(ctx.upload_ubo_bytes(&[]).is_err());
 
         // 2x2 checkerboard texture in GttWriteCombined (stride=256)
         let tex_stride = 256u32;
@@ -886,6 +919,7 @@ mod tests {
             return;
         };
         let mut ctx = Basic3dContext::new(dev.clone()).expect("create Basic3dContext");
+        assert!(ctx.upload_ubo_bytes(&[]).is_err());
         let target_a = LinearVramTarget::new(&dev, 64, 64, LinearColorFormat::Argb8888);
         let target_b = LinearVramTarget::new(&dev, 64, 64, LinearColorFormat::Argb8888);
 
@@ -966,6 +1000,7 @@ mod tests {
             return;
         };
         let mut ctx = Basic3dContext::new(dev.clone()).expect("create Basic3dContext");
+        assert!(ctx.upload_ubo_bytes(&[]).is_err());
 
         let cases = [
             (LinearColorFormat::Xrgb8888, [0.8, 0.4, 0.2, 0.25], [204, 102, 51, 255]),

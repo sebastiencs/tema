@@ -139,6 +139,17 @@ pub fn validate_linear_surface(desc: LinearSurfaceDesc, bpp: u32) -> Result<u32,
             desc.width
         ));
     }
+    let surface_bytes = u64::from(desc.stride_bytes) * u64::from(desc.height);
+    if !desc
+        .va
+        .checked_add(surface_bytes)
+        .is_some_and(|end| end <= (1u64 << 48))
+    {
+        return Err(format!(
+            "linear surface VA range 0x{:x} + {surface_bytes} exceeds 48-bit GPU VA space",
+            desc.va
+        ));
+    }
     Ok(pitch_pixels)
 }
 
@@ -397,9 +408,19 @@ mod tests {
             validate_linear_surface(LinearSurfaceDesc { va: 0x1000_0080, ..valid }, 4,).is_err()
         );
 
-        // Zero and >= 48-bit VA
+        // Zero, >= 48-bit VA, and 48-bit VA end wraparound
         assert!(validate_linear_surface(LinearSurfaceDesc { va: 0, ..valid }, 4).is_err());
         assert!(validate_linear_surface(LinearSurfaceDesc { va: 1u64 << 48, ..valid }, 4,).is_err());
+        assert!(validate_linear_surface(
+            LinearSurfaceDesc {
+                va: (1u64 << 48) - 256,
+                width: 64,
+                height: 2,
+                stride_bytes: 256
+            },
+            4,
+        )
+        .is_err());
 
         // Unaligned / zero / non-bpp-divisible stride
         assert!(
