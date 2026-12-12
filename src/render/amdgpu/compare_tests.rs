@@ -38,6 +38,10 @@ use crate::{
 };
 
 use super::{
+    descriptors::{
+        encode_amd_gfx11_modifier, AmdGfx11TileMode, DecodedDccModifier,
+        AMD_FMT_MOD_DCC_BLOCK_128B, AMD_FMT_MOD_DCC_BLOCK_64B,
+    },
     device::AmdGpuDevice,
     ioctl::{
         amdgpu_cs, amdgpu_ctx_alloc, amdgpu_ctx_free, amdgpu_info_hw_ip, syncobj_import_sync_file,
@@ -4003,5 +4007,773 @@ fn live_compare_vulkan_linear_blend_hdr_and_effects() {
     let out_96 = read_target(&mut rig.amdgpu, &*target_96, 96, 64);
     for px in out_96.chunks_exact(4) {
         assert_pixels_close("linear_blend 96x64 resized target", px, &expected_linear, 1);
+    }
+}
+
+fn rich_tiled_pattern_rgba(width: i32, height: i32) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    let half_w = (width / 2).max(1);
+    let half_h = (height / 2).max(1);
+    for y in 0..height {
+        for x in 0..width {
+            let px = match (x < half_w, y < half_h) {
+                (true, true) => {
+                    let r = ((x * 255) / half_w) as u8;
+                    let g = ((y * 255) / half_h) as u8;
+                    let b = (((x + y) * 255) / (half_w + half_h)) as u8;
+                    [r, g, b, 255]
+                }
+                (false, true) => {
+                    let band = ((x / 16) + (y / 16)) % 4;
+                    match band {
+                        0 => [24, 180, 235, 255],
+                        1 => [235, 195, 30, 255],
+                        2 => [45, 210, 95, 255],
+                        _ => [200, 60, 190, 255],
+                    }
+                }
+                (true, false) => {
+                    if ((x / 2) + (y / 2)) % 2 == 0 {
+                        [245, 30, 60, 255]
+                    } else {
+                        [20, 220, 240, 255]
+                    }
+                }
+                (false, false) => {
+                    if (x + y) % 2 == 0 {
+                        [250, 210, 20, 255]
+                    } else {
+                        [40, 50, 230, 255]
+                    }
+                }
+            };
+            rgba.extend_from_slice(&px);
+        }
+    }
+    rgba
+}
+
+fn build_tiled_client_scene(
+    renderer: &mut dyn Renderer,
+    width: i32,
+    height: i32,
+) -> Vec<FrameElement> {
+    let pat_w = width - 16;
+    let pat_h = height - 16;
+    let pat_rgba = rich_tiled_pattern_rgba(pat_w, pat_h);
+    let pat_tex = renderer
+        .upload_rgba(&pat_rgba, pat_w, pat_h)
+        .expect("upload tiled pattern rgba");
+    let border_ring = RoundedRing {
+        outer: RootSurfaceClip::new(
+            RectI::new(16, 16, width - 32, height - 32).expect("client border outer"),
+            12,
+            RoundingPower::default(),
+        ),
+        inner: RootSurfaceClip::new(
+            RectI::new(26, 26, width - 52, height - 52).expect("client border inner"),
+            6,
+            RoundingPower::default(),
+        ),
+    };
+    vec![
+        simple_element(pat_tex, 8, 8, pat_w, pat_h),
+        FrameElement::Effect {
+            phase: FramePhase::OverWindow,
+            element: EffectElement::WindowBorder {
+                ring: border_ring,
+                gradient: BorderGradient {
+                    start_color: RgbaColor::new(255, 190, 40, 235),
+                    end_color: RgbaColor::new(40, 175, 255, 235),
+                    angle_degrees: 35,
+                },
+                alpha: 240,
+            },
+        },
+    ]
+}
+
+fn build_tiled_scanout_scene(
+    renderer: &mut dyn Renderer,
+    width: i32,
+    height: i32,
+    blur_outer: RectI,
+) -> Vec<FrameElement> {
+    let bg_w = width - 16;
+    let bg_h = height - 16;
+    let bg_rgba = rich_tiled_pattern_rgba(bg_w, bg_h);
+    let bg_tex = renderer
+        .upload_rgba(&bg_rgba, bg_w, bg_h)
+        .expect("upload scanout backdrop rgba");
+
+    let fg_w = 32;
+    let fg_h = 84;
+    let mut fg_rgba = Vec::with_capacity((fg_w * fg_h * 4) as usize);
+    for y in 0..fg_h {
+        for x in 0..fg_w {
+            let r = ((x * 255) / fg_w) as u8;
+            let g = ((y * 255) / fg_h) as u8;
+            let b = 210_u8;
+            let a = 220_u8;
+            let premul = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
+            fg_rgba.extend_from_slice(&[premul(r), premul(g), premul(b), a]);
+        }
+    }
+    let fg_tex = renderer
+        .upload_rgba(&fg_rgba, fg_w, fg_h)
+        .expect("upload scanout foreground rgba");
+
+    let blur_inner = RectI::new(
+        blur_outer.x + 22,
+        blur_outer.y + 16,
+        blur_outer.width - 44,
+        blur_outer.height - 32,
+    )
+    .expect("blur inner");
+    let blur_ring = RoundedRing {
+        outer: RootSurfaceClip::new(blur_outer, 8, RoundingPower::default()),
+        inner: RootSurfaceClip::new(blur_inner, 4, RoundingPower::default()),
+    };
+    let shadow_clip = RootSurfaceClip::new(
+        RectI::new(blur_outer.x - 4, blur_outer.y - 4, blur_outer.width + 8, blur_outer.height + 8)
+            .expect("shadow clip"),
+        8,
+        RoundingPower::default(),
+    );
+    let fg_border_ring = RoundedRing {
+        outer: RootSurfaceClip::new(
+            RectI::new(148, 18, 36, 92).expect("fg border outer"),
+            5,
+            RoundingPower::default(),
+        ),
+        inner: RootSurfaceClip::new(
+            RectI::new(153, 23, 26, 82).expect("fg border inner"),
+            2,
+            RoundingPower::default(),
+        ),
+    };
+
+    vec![
+        simple_element(bg_tex, 8, 8, bg_w, bg_h),
+        FrameElement::Effect {
+            phase: FramePhase::UnderWindow,
+            element: EffectElement::WindowShadow {
+                clip: shadow_clip,
+                style: ShadowVisualStyle {
+                    radius: 6,
+                    offset_x: 3,
+                    offset_y: 3,
+                    color: RgbaColor::new(15, 20, 45, 210),
+                    power: ShadowPower::default(),
+                },
+                alpha: 200,
+            },
+        },
+        FrameElement::Effect {
+            phase: FramePhase::UnderWindow,
+            element: EffectElement::WindowBlurBackdrop {
+                ring: blur_ring,
+                style: BlurVisualStyle { radius: 4, passes: 2 },
+                alpha: 210,
+            },
+        },
+        tex_element(fg_tex, 150, 22, fg_w, fg_h, true, u8::MAX, u32::MAX, Mat3::identity()),
+        FrameElement::Effect {
+            phase: FramePhase::OverWindow,
+            element: EffectElement::WindowBorder {
+                ring: fg_border_ring,
+                gradient: BorderGradient {
+                    start_color: RgbaColor::new(255, 160, 30, 240),
+                    end_color: RgbaColor::new(40, 210, 255, 240),
+                    angle_degrees: 45,
+                },
+                alpha: u8::MAX,
+            },
+        },
+    ]
+}
+
+fn assert_scanout_region_pixels_close(
+    label: &str,
+    amdgpu: &[u8],
+    vulkan: &[u8],
+    width: i32,
+    height: i32,
+    blur_outer: RectI,
+    compare_alpha: bool,
+) {
+    assert_eq!(amdgpu.len(), vulkan.len(), "{label}: buffer lengths differ");
+    assert_eq!(amdgpu.len(), (width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let in_blur = x >= blur_outer.x
+                && x < blur_outer.x + blur_outer.width
+                && y >= blur_outer.y
+                && y < blur_outer.y + blur_outer.height;
+            let tol = if in_blur { 3 } else { 1 };
+            let amd_px = pixel(amdgpu, width, x, y);
+            let vk_px = pixel(vulkan, width, x, y);
+            if !compare_alpha {
+                assert_eq!(
+                    amd_px[3], 255,
+                    "{label}: px ({x},{y}) expected A == 255, got {amd_px:?}"
+                );
+            }
+            let channels = if compare_alpha { 4 } else { 3 };
+            for ch in 0..channels {
+                let delta = amd_px[ch].abs_diff(vk_px[ch]);
+                assert!(
+                    delta <= tol,
+                    "{label}: px ({x},{y}) ch {ch} (in_blur={in_blur}): amdgpu={} vulkan={} delta={delta} > {tol}",
+                    amd_px[ch],
+                    vk_px[ch]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn live_compare_vulkan_tiled_and_dcc_client_sampling() {
+    let Some(mut rig) = open_test_rig() else {
+        eprintln!("skipping live_compare_vulkan_tiled_and_dcc_client_sampling: no Navi 31 node");
+        return;
+    };
+
+    let dev = AmdGpuDevice::open_from_drm(rig.drm.as_raw_fd()).expect("open AmdGpuDevice");
+    let info = dev.info();
+
+    let dcc_pipe_align_128b = DecodedDccModifier {
+        retile: false,
+        pipe_aligned: true,
+        independent_64b: false,
+        independent_128b: true,
+        max_compressed_block: AMD_FMT_MOD_DCC_BLOCK_128B,
+    };
+    let dcc_retile_128b = DecodedDccModifier {
+        retile: true,
+        pipe_aligned: true,
+        independent_64b: false,
+        independent_128b: true,
+        max_compressed_block: AMD_FMT_MOD_DCC_BLOCK_128B,
+    };
+    let dcc_retile_64b = DecodedDccModifier {
+        retile: true,
+        pipe_aligned: true,
+        independent_64b: true,
+        independent_128b: true,
+        max_compressed_block: AMD_FMT_MOD_DCC_BLOCK_64B,
+    };
+
+    struct ClientCase {
+        name: &'static str,
+        fourcc: DrmFourcc,
+        width: u32,
+        height: u32,
+        flags: UseFlags,
+        tile: AmdGfx11TileMode,
+        dcc: Option<DecodedDccModifier>,
+        has_alpha: bool,
+    }
+
+    let scanout = UseFlags::RENDERING | UseFlags::SCANOUT;
+    let render_only = UseFlags::RENDERING;
+
+    let cases = [
+        ClientCase {
+            name: "Xrgb8888 256K_R_X 300x200",
+            fourcc: DrmFourcc::Xrgb8888,
+            width: 300,
+            height: 200,
+            flags: scanout,
+            tile: AmdGfx11TileMode::Sw256KbRX,
+            dcc: None,
+            has_alpha: false,
+        },
+        ClientCase {
+            name: "Argb8888 64K_R_X 300x200",
+            fourcc: DrmFourcc::Argb8888,
+            width: 300,
+            height: 200,
+            flags: scanout,
+            tile: AmdGfx11TileMode::Sw64KbRX,
+            dcc: None,
+            has_alpha: true,
+        },
+        ClientCase {
+            name: "Argb8888 256K_R_X + DCC_PIPE_ALIGN 128B 256x256",
+            fourcc: DrmFourcc::Argb8888,
+            width: 256,
+            height: 256,
+            flags: render_only,
+            tile: AmdGfx11TileMode::Sw256KbRX,
+            dcc: Some(dcc_pipe_align_128b),
+            has_alpha: true,
+        },
+        ClientCase {
+            name: "Xrgb8888 256K_R_X + DCC_RETILE 128B 300x200",
+            fourcc: DrmFourcc::Xrgb8888,
+            width: 300,
+            height: 200,
+            flags: scanout,
+            tile: AmdGfx11TileMode::Sw256KbRX,
+            dcc: Some(dcc_retile_128b),
+            has_alpha: false,
+        },
+        ClientCase {
+            name: "Xrgb8888 256K_R_X + DCC_RETILE 64B 300x200",
+            fourcc: DrmFourcc::Xrgb8888,
+            width: 300,
+            height: 200,
+            flags: scanout,
+            tile: AmdGfx11TileMode::Sw256KbRX,
+            dcc: Some(dcc_retile_64b),
+            has_alpha: false,
+        },
+        ClientCase {
+            name: "Xrgb2101010 64K_R_X + DCC_RETILE 128B 256x256",
+            fourcc: DrmFourcc::Xrgb2101010,
+            width: 256,
+            height: 256,
+            flags: scanout,
+            tile: AmdGfx11TileMode::Sw64KbRX,
+            dcc: Some(dcc_retile_128b),
+            has_alpha: false,
+        },
+        ClientCase {
+            name: "Abgr16161616f 256K_R_X 128x128",
+            fourcc: DrmFourcc::Abgr16161616f,
+            width: 128,
+            height: 128,
+            flags: render_only,
+            tile: AmdGfx11TileMode::Sw256KbRX,
+            dcc: None,
+            has_alpha: true,
+        },
+        ClientCase {
+            name: "Abgr16161616f 64K_D 128x128",
+            fourcc: DrmFourcc::Abgr16161616f,
+            width: 128,
+            height: 128,
+            flags: render_only,
+            tile: AmdGfx11TileMode::Sw64KbD,
+            dcc: None,
+            has_alpha: true,
+        },
+    ];
+
+    for case in cases {
+        let modifier = Modifier(encode_amd_gfx11_modifier(
+            case.tile,
+            case.dcc,
+            info.pipe_xor_bits,
+            info.packers,
+        ));
+        let gbm_bo = rig
+            .gbm
+            .try_create_bo_with_modifiers(
+                case.width,
+                case.height,
+                case.fourcc,
+                case.flags,
+                &[modifier],
+            )
+            .unwrap_or_else(|| {
+                panic!("GBM allocation failed for {} (mod={:#018x})", case.name, modifier.as_u64())
+            });
+        let dmabuf = gbm_bo
+            .dmabuf()
+            .unwrap_or_else(|| panic!("export dmabuf failed for {}", case.name));
+        assert_eq!(dmabuf.modifier, modifier, "unexpected modifier for {}", case.name);
+
+        let w = case.width as i32;
+        let h = case.height as i32;
+        let mut vk_write_target = rig
+            .vulkan
+            .import_output_target(&dmabuf)
+            .unwrap_or_else(|e| panic!("vulkan import_output_target({}) failed: {e}", case.name));
+        let write_recipe =
+            OutputFrameRecipe { elements: build_tiled_client_scene(&mut rig.vulkan, w, h) };
+        let full_damage = DamageRegion::from_rect(RectI::new(0, 0, w, h).expect("full damage"));
+        let write_clear = if case.has_alpha { [0.08, 0.14, 0.22, 0.85] } else { OUTPUT_BACKGROUND };
+        rig.vulkan
+            .render(
+                &mut *vk_write_target,
+                RenderFrame {
+                    recipe: &write_recipe,
+                    damage: &full_damage,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    blur_reference: None,
+                    clear_color: Some(write_clear),
+                    linear_blend: None,
+                },
+            )
+            .unwrap_or_else(|e| panic!("vulkan render into {} failed: {e}", case.name));
+        drop(vk_write_target);
+
+        let amd_tex = rig
+            .amdgpu
+            .import_dmabuf(&dmabuf)
+            .unwrap_or_else(|e| panic!("amdgpu import_dmabuf({}) failed: {e}", case.name));
+        let vk_tex = rig
+            .vulkan
+            .import_dmabuf(&dmabuf)
+            .unwrap_or_else(|e| panic!("vulkan import_dmabuf({}) failed: {e}", case.name));
+
+        let comp_clear = Some([0.05, 0.08, 0.12, 1.0]);
+        let amd_id = paint_offscreen(
+            &mut rig.amdgpu,
+            vec![tex_element(
+                Rc::clone(&amd_tex),
+                0,
+                0,
+                w,
+                h,
+                true,
+                u8::MAX,
+                u32::MAX,
+                Mat3::identity(),
+            )],
+            w,
+            h,
+            OutputPresentationTransform::FlipY,
+            comp_clear,
+        );
+        let vk_id = paint_offscreen(
+            &mut rig.vulkan,
+            vec![tex_element(
+                Rc::clone(&vk_tex),
+                0,
+                0,
+                w,
+                h,
+                true,
+                u8::MAX,
+                u32::MAX,
+                Mat3::identity(),
+            )],
+            w,
+            h,
+            OutputPresentationTransform::FlipY,
+            comp_clear,
+        );
+        assert_ne!(
+            pixel(&amd_id, w, 2, 2),
+            pixel(&amd_id, w, w / 4, h / 4),
+            "{}: rendered client buffer must not be uniform",
+            case.name
+        );
+        assert_ne!(
+            pixel(&amd_id, w, (w * 3) / 4, h / 4),
+            pixel(&amd_id, w, w / 4, (h * 3) / 4),
+            "{}: quadrants must differ",
+            case.name
+        );
+        assert_pixels_close(&format!("{} identity", case.name), &amd_id, &vk_id, 1);
+
+        let crop_mat = surface_sample_transform(
+            SizeI { width: w, height: h },
+            BufferTransform::Normal,
+            1,
+            SurfaceViewport {
+                src: Some(RectF {
+                    x: 19.25,
+                    y: 13.75,
+                    width: (w as f32) * 0.55,
+                    height: (h as f32) * 0.6,
+                }),
+                dst: None,
+            },
+        );
+        let crop_w = 128;
+        let crop_h = 96;
+        let amd_crop = paint_offscreen(
+            &mut rig.amdgpu,
+            vec![tex_element(amd_tex, 0, 0, crop_w, crop_h, true, u8::MAX, u32::MAX, crop_mat)],
+            crop_w,
+            crop_h,
+            OutputPresentationTransform::FlipY,
+            Some([0.12, 0.07, 0.18, 1.0]),
+        );
+        let vk_crop = paint_offscreen(
+            &mut rig.vulkan,
+            vec![tex_element(vk_tex, 0, 0, crop_w, crop_h, true, u8::MAX, u32::MAX, crop_mat)],
+            crop_w,
+            crop_h,
+            OutputPresentationTransform::FlipY,
+            Some([0.12, 0.07, 0.18, 1.0]),
+        );
+        assert_pixels_close(&format!("{} fractional crop", case.name), &amd_crop, &vk_crop, 1);
+    }
+}
+
+#[test]
+fn live_compare_vulkan_tiled_scanout_targets_blur_and_readback() {
+    let Some(mut rig) = open_test_rig() else {
+        eprintln!(
+            "skipping live_compare_vulkan_tiled_scanout_targets_blur_and_readback: no Navi 31 node"
+        );
+        return;
+    };
+
+    let dev = AmdGpuDevice::open_from_drm(rig.drm.as_raw_fd()).expect("open AmdGpuDevice");
+    let info = dev.info();
+
+    struct ScanoutCase {
+        name: &'static str,
+        fourcc: DrmFourcc,
+        width: u32,
+        height: u32,
+        tile: AmdGfx11TileMode,
+        compare_alpha: bool,
+        run_gamma22_linear_blend: bool,
+    }
+
+    let cases = [
+        ScanoutCase {
+            name: "Xrgb8888 256K_R_X 300x200",
+            fourcc: DrmFourcc::Xrgb8888,
+            width: 300,
+            height: 200,
+            tile: AmdGfx11TileMode::Sw256KbRX,
+            compare_alpha: true,
+            run_gamma22_linear_blend: false,
+        },
+        ScanoutCase {
+            name: "Xrgb2101010 256K_R_X 192x130",
+            fourcc: DrmFourcc::Xrgb2101010,
+            width: 192,
+            height: 130,
+            tile: AmdGfx11TileMode::Sw256KbRX,
+            compare_alpha: false,
+            run_gamma22_linear_blend: false,
+        },
+        ScanoutCase {
+            name: "Argb8888 64K_R_X 300x200",
+            fourcc: DrmFourcc::Argb8888,
+            width: 300,
+            height: 200,
+            tile: AmdGfx11TileMode::Sw64KbRX,
+            compare_alpha: true,
+            run_gamma22_linear_blend: true,
+        },
+    ];
+
+    for case in cases {
+        let modifier =
+            Modifier(encode_amd_gfx11_modifier(case.tile, None, info.pipe_xor_bits, info.packers));
+        let bo = rig
+            .gbm
+            .try_create_bo_with_modifiers(
+                case.width,
+                case.height,
+                case.fourcc,
+                UseFlags::RENDERING | UseFlags::SCANOUT,
+                &[modifier],
+            )
+            .unwrap_or_else(|| {
+                panic!(
+                    "GBM scanout allocation failed for {} (mod={:#018x})",
+                    case.name,
+                    modifier.as_u64()
+                )
+            });
+        let dmabuf = bo
+            .dmabuf()
+            .unwrap_or_else(|| panic!("export scanout dmabuf failed for {}", case.name));
+        assert_eq!(dmabuf.modifier, modifier, "unexpected scanout modifier for {}", case.name);
+
+        let w = case.width as i32;
+        let h = case.height as i32;
+        let blur_outer = RectI::new(40, 30, 100, 70).expect("blur outer");
+
+        let mut amd_target = rig
+            .amdgpu
+            .import_output_target(dmabuf)
+            .unwrap_or_else(|e| panic!("amdgpu import_output_target({}) failed: {e}", case.name));
+        let amd_recipe = OutputFrameRecipe {
+            elements: build_tiled_scanout_scene(&mut rig.amdgpu, w, h, blur_outer),
+        };
+        let full_damage = DamageRegion::from_rect(RectI::new(0, 0, w, h).expect("full damage"));
+        rig.amdgpu
+            .render(
+                &mut *amd_target,
+                RenderFrame {
+                    recipe: &amd_recipe,
+                    damage: &full_damage,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    blur_reference: None,
+                    clear_color: Some(OUTPUT_BACKGROUND),
+                    linear_blend: None,
+                },
+            )
+            .unwrap_or_else(|e| panic!("amdgpu render({}) failed: {e}", case.name));
+        let amd_read = read_target(&mut rig.amdgpu, &*amd_target, w, h);
+
+        let vk_scene = build_tiled_scanout_scene(&mut rig.vulkan, w, h, blur_outer);
+        let vk_read = paint_offscreen(
+            &mut rig.vulkan,
+            vk_scene,
+            w,
+            h,
+            OutputPresentationTransform::FlipY,
+            Some(OUTPUT_BACKGROUND),
+        );
+
+        assert_ne!(
+            pixel(&amd_read, w, 2, 2),
+            pixel(&amd_read, w, 165, 55),
+            "{}: tiled scanout clear margin and foreground must differ",
+            case.name
+        );
+        assert_scanout_region_pixels_close(
+            &format!("{} readback vs Vulkan", case.name),
+            &amd_read,
+            &vk_read,
+            w,
+            h,
+            blur_outer,
+            case.compare_alpha,
+        );
+
+        // Cross-vendor hardware swizzle proof: import AmdGpuRenderer's finished tiled scanout
+        // dma-buf into VulkanRenderer, sample it to an offscreen target, and compare.
+        let vk_cross_tex = rig
+            .vulkan
+            .import_dmabuf(dmabuf)
+            .unwrap_or_else(|e| panic!("vulkan cross-import({}) failed: {e}", case.name));
+        let vk_cross_read = paint_offscreen(
+            &mut rig.vulkan,
+            vec![simple_element(vk_cross_tex, 0, 0, w, h)],
+            w,
+            h,
+            OutputPresentationTransform::FlipY,
+            None,
+        );
+        assert_pixels_close(
+            &format!("{} Vulkan cross-import vs amdgpu readback", case.name),
+            &amd_read,
+            &vk_cross_read,
+            1,
+        );
+
+        if case.run_gamma22_linear_blend {
+            let make_lb_scene = |renderer: &mut dyn Renderer| {
+                let base = renderer
+                    .upload_rgba(&rich_tiled_pattern_rgba(w - 16, h - 16), w - 16, h - 16)
+                    .expect("lb base");
+                let mut overlay_bytes = Vec::with_capacity(80 * 60 * 4);
+                for y in 0..60_i32 {
+                    for x in 0..80_i32 {
+                        let a = 150_u8;
+                        let r = ((x * 255) / 80) as u8;
+                        let g = ((y * 255) / 60) as u8;
+                        let b = 220_u8;
+                        let premul = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
+                        overlay_bytes.extend_from_slice(&[premul(r), premul(g), premul(b), a]);
+                    }
+                }
+                let overlay = renderer
+                    .upload_rgba(&overlay_bytes, 80, 60)
+                    .expect("lb overlay");
+                let ring = RoundedRing {
+                    outer: RootSurfaceClip::new(
+                        RectI::new(30, 24, 100, 76).expect("lb border outer"),
+                        6,
+                        RoundingPower::default(),
+                    ),
+                    inner: RootSurfaceClip::new(
+                        RectI::new(38, 32, 84, 60).expect("lb border inner"),
+                        3,
+                        RoundingPower::default(),
+                    ),
+                };
+                vec![
+                    simple_element(base, 8, 8, w - 16, h - 16),
+                    tex_element(overlay, 40, 34, 80, 60, true, 210, u32::MAX, Mat3::identity()),
+                    FrameElement::Effect {
+                        phase: FramePhase::UnderWindow,
+                        element: EffectElement::WindowShadow {
+                            clip: RootSurfaceClip::new(
+                                RectI::new(155, 40, 64, 56).expect("lb shadow"),
+                                4,
+                                RoundingPower::default(),
+                            ),
+                            style: ShadowVisualStyle {
+                                radius: 6,
+                                offset_x: 2,
+                                offset_y: 2,
+                                color: RgbaColor::new(140, 30, 190, 200),
+                                power: ShadowPower::default(),
+                            },
+                            alpha: 190,
+                        },
+                    },
+                    FrameElement::Effect {
+                        phase: FramePhase::OverWindow,
+                        element: EffectElement::DimOverlay {
+                            clip: RootSurfaceClip::new(
+                                RectI::new(165, 48, 44, 40).expect("lb dim"),
+                                2,
+                                RoundingPower::default(),
+                            ),
+                            alpha: 120,
+                        },
+                    },
+                    FrameElement::Effect {
+                        phase: FramePhase::OverWindow,
+                        element: EffectElement::WindowBorder {
+                            ring,
+                            gradient: BorderGradient {
+                                start_color: RgbaColor::new(230, 80, 40, 200),
+                                end_color: RgbaColor::new(40, 140, 235, 200),
+                                angle_degrees: 30,
+                            },
+                            alpha: 200,
+                        },
+                    },
+                ]
+            };
+
+            let amd_lb_recipe = OutputFrameRecipe { elements: make_lb_scene(&mut rig.amdgpu) };
+            rig.amdgpu
+                .render(
+                    &mut *amd_target,
+                    RenderFrame {
+                        recipe: &amd_lb_recipe,
+                        damage: &full_damage,
+                        preserve_contents: false,
+                        presentation_transform: OutputPresentationTransform::FlipY,
+                        sync_mode: RenderSyncMode::BlockingFinishFallback,
+                        blur_reference: None,
+                        clear_color: Some(OUTPUT_BACKGROUND),
+                        linear_blend: Some(TransferFunction::Gamma22),
+                    },
+                )
+                .unwrap_or_else(|e| {
+                    panic!("{} linear_blend Gamma22 render failed: {e}", case.name)
+                });
+            let amd_lb_read = read_target(&mut rig.amdgpu, &*amd_target, w, h);
+            let vk_lb_scene = make_lb_scene(&mut rig.vulkan);
+            let vk_lb_read = paint_offscreen_linear_blend(
+                &mut rig.vulkan,
+                vk_lb_scene,
+                w,
+                h,
+                OutputPresentationTransform::FlipY,
+                Some(OUTPUT_BACKGROUND),
+                Some(TransferFunction::Gamma22),
+            );
+            assert_pixels_close(
+                &format!("{} linear_blend Gamma22 vs Vulkan", case.name),
+                &amd_lb_read,
+                &vk_lb_read,
+                2,
+            );
+        }
     }
 }
