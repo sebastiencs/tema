@@ -743,13 +743,13 @@ pub(crate) fn amdgpu_info_hw_ip(
     ip_instance: u32,
 ) -> Result<AmdGpuInfoHwIp, String> {
     let mut out = AmdGpuInfoHwIp::default();
+    let mut query_data = AmdGpuInfoQuery::default();
+    query_data.query_hw_ip = AmdGpuInfoQueryHwIp { type_: ip_type, ip_instance };
     let mut info = AmdGpuInfo {
         return_pointer: (&raw mut out) as u64,
         return_size: core::mem::size_of::<AmdGpuInfoHwIp>() as u32,
         query: AMDGPU_INFO_HW_IP_INFO,
-        query_data: AmdGpuInfoQuery {
-            query_hw_ip: AmdGpuInfoQueryHwIp { type_: ip_type, ip_instance },
-        },
+        query_data,
     };
     unsafe { ioctl_raw(fd, DRM_IOCTL_AMDGPU_INFO, &mut info) }
         .map_err(|e| format!("DRM_IOCTL_AMDGPU_INFO(HW_IP_INFO) failed: {e}"))?;
@@ -1016,13 +1016,13 @@ pub(crate) fn amdgpu_cs(
 
 pub(crate) fn amdgpu_info_uq_fw_areas_gfx(fd: RawFd) -> Result<AmdGpuInfoUqMetadataGfx, String> {
     let mut out = AmdGpuInfoUqMetadataGfx::default();
+    let mut query_data = AmdGpuInfoQuery::default();
+    query_data.query_hw_ip = AmdGpuInfoQueryHwIp { type_: AMDGPU_HW_IP_GFX, ip_instance: 0 };
     let mut info = AmdGpuInfo {
         return_pointer: (&raw mut out) as u64,
         return_size: core::mem::size_of::<AmdGpuInfoUqMetadataGfx>() as u32,
         query: AMDGPU_INFO_UQ_FW_AREAS,
-        query_data: AmdGpuInfoQuery {
-            query_hw_ip: AmdGpuInfoQueryHwIp { type_: AMDGPU_HW_IP_GFX, ip_instance: 0 },
-        },
+        query_data,
     };
     unsafe { ioctl_raw(fd, DRM_IOCTL_AMDGPU_INFO, &mut info) }
         .map_err(|e| format!("DRM_IOCTL_AMDGPU_INFO(UQ_FW_AREAS) failed: {e}"))?;

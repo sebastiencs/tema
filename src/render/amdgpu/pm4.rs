@@ -72,6 +72,7 @@ impl Pm4Builder {
     }
 
     pub fn write_data_mem(&mut self, dst_va: u64, data: &[u32]) {
+        debug_assert_eq!(dst_va & 3, 0, "PKT3_WRITE_DATA dst_va must be 4-byte aligned");
         if data.is_empty() {
             return;
         }
@@ -117,6 +118,11 @@ impl Pm4Builder {
     }
 
     pub fn release_mem_fence64(&mut self, dst_va: u64, seq: u64, flush_all_caches: bool) {
+        debug_assert_eq!(
+            dst_va & 7,
+            0,
+            "PKT3_RELEASE_MEM 64-bit fence dst_va must be 8-byte aligned"
+        );
         // CACHE_FLUSH_AND_INV_TS_EVENT (0x14) | EVENT_INDEX(5) | GLM_WB | GLM_INV
         // | GL2_WB | GCR_SEQ | CACHE_POLICY(3)
         let mut dw1 =
@@ -184,13 +190,13 @@ mod tests {
         let mut wd = Pm4Builder::new();
         wd.write_data_mem(0x1234_5678_9ABC_DEF0, &[]);
         assert!(wd.is_empty());
-        wd.write_data_mem(0x0000_0123_4567_89AB, &[0xDEAD_BEEF, 0xCAFE_BABE]);
+        wd.write_data_mem(0x0000_0123_4567_89AC, &[0xDEAD_BEEF, 0xCAFE_BABE]);
         assert_eq!(
             wd.as_slice(),
             &[
                 pkt3_header(PKT3_WRITE_DATA, 5),
                 (5 << 8) | (1 << 20),
-                0x4567_89AB,
+                0x4567_89AC,
                 0x0000_0123,
                 0xDEAD_BEEF,
                 0xCAFE_BABE,
@@ -245,14 +251,14 @@ mod tests {
         assert_eq!(dw[pkt1_len + 13], 0);
 
         let mut rm_no_flush = Pm4Builder::new();
-        rm_no_flush.release_mem_fence64(0x0000_0200_1122_3344, 0x0123_4567_89AB_CDEF, false);
+        rm_no_flush.release_mem_fence64(0x0000_0200_1122_3348, 0x0123_4567_89AB_CDEF, false);
         assert_eq!(
             rm_no_flush.as_slice(),
             &[
                 pkt3_header(PKT3_RELEASE_MEM, 7),
                 0x14 | (5 << 8) | (1 << 12) | (1 << 13) | (1 << 21) | (1 << 22) | (3 << 25),
                 2 << 29,
-                0x1122_3344,
+                0x1122_3348,
                 0x0000_0200,
                 0x89AB_CDEF,
                 0x0123_4567,
@@ -261,7 +267,7 @@ mod tests {
         );
 
         let mut rm_flush = Pm4Builder::new();
-        rm_flush.release_mem_fence64(0x0000_0200_1122_3344, 42, true);
+        rm_flush.release_mem_fence64(0x0000_0200_1122_3348, 42, true);
         assert_eq!(
             rm_flush.as_slice(),
             &[
@@ -276,7 +282,7 @@ mod tests {
                     | (1 << 22)
                     | (3 << 25),
                 2 << 29,
-                0x1122_3344,
+                0x1122_3348,
                 0x0000_0200,
                 42,
                 0,

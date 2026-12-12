@@ -561,6 +561,10 @@ impl UserqSubmitter {
             ));
         }
 
+        let completion_handle = [completion.handle()];
+        let mut signal_args =
+            build_userq_signal_args(self.queue_id, &completion_handle, &read_bos, &write_bos)?;
+
         self.wait_ring_space(needed_dwords, RING_SPACE_WAIT_TIMEOUT)?;
 
         unsafe { write_ring_dwords(self.ring_ptr, self.next_wptr, builder.as_slice()) };
@@ -571,9 +575,6 @@ impl UserqSubmitter {
         fence(Ordering::SeqCst);
         unsafe { ptr::write_volatile(self.doorbell_ptr, final_next_wptr) };
 
-        let completion_handle = [completion.handle()];
-        let mut signal_args =
-            build_userq_signal_args(self.queue_id, &completion_handle, &read_bos, &write_bos)?;
         if let Err(err) = amdgpu_userq_signal(self.device.raw_fd(), &mut signal_args) {
             if let Err(wait_err) = wait_user_fence(
                 self.user_fence_ptr.cast_const(),

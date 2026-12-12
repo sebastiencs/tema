@@ -170,6 +170,7 @@ pub struct GpuBo {
     handle: u32,
     va: Option<u64>,
     size: u64,
+    domain: Option<BoDomain>,
     is_foreign: bool,
     mapped: Option<(NonNull<u8>, usize)>,
 }
@@ -193,11 +194,17 @@ impl GpuBo {
     }
 
     pub fn as_slice(&self) -> Option<&[u8]> {
+        if self.domain == Some(BoDomain::Doorbell) {
+            return None;
+        }
         self.mapped
             .map(|(ptr, len)| unsafe { core::slice::from_raw_parts(ptr.as_ptr(), len) })
     }
 
     pub fn as_mut_slice(&mut self) -> Option<&mut [u8]> {
+        if self.domain == Some(BoDomain::Doorbell) {
+            return None;
+        }
         self.mapped
             .map(|(ptr, len)| unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), len) })
     }
@@ -376,6 +383,15 @@ impl AmdGpuDevice {
                     return Err(err);
                 }
             };
+            let off = match libc::off_t::try_from(mmap_offset) {
+                Ok(off) => off,
+                Err(_) => {
+                    rollback_allocated_bo(self, handle, va_rollback);
+                    return Err(format!(
+                        "mmap offset {mmap_offset:#x} overflows libc::off_t for AMDGPU BO handle={handle}"
+                    ));
+                }
+            };
             let ptr = unsafe {
                 libc::mmap(
                     ptr::null_mut(),
@@ -383,7 +399,7 @@ impl AmdGpuDevice {
                     libc::PROT_READ | libc::PROT_WRITE,
                     libc::MAP_SHARED,
                     self.raw_fd(),
-                    mmap_offset as libc::off_t,
+                    off,
                 )
             };
             if ptr == libc::MAP_FAILED {
@@ -410,6 +426,7 @@ impl AmdGpuDevice {
             handle,
             va,
             size: bo_size,
+            domain: Some(domain),
             is_foreign: false,
             mapped,
         })
@@ -464,6 +481,7 @@ impl AmdGpuDevice {
                     handle,
                     va: entry.va,
                     size: entry.size,
+                    domain: None,
                     is_foreign: entry.is_foreign,
                     mapped: None,
                 });
@@ -496,6 +514,7 @@ impl AmdGpuDevice {
             handle,
             va: Some(va_addr),
             size: map_size,
+            domain: None,
             is_foreign: true,
             mapped: None,
         })
