@@ -5,6 +5,7 @@ pub mod memory;
 pub mod pipeline;
 pub mod pm4;
 pub mod regs;
+pub mod resources;
 pub mod shaders_basic;
 pub mod submit;
 pub mod sync;
