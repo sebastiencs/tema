@@ -5,11 +5,15 @@ pub mod memory;
 pub mod pipeline;
 pub mod pm4;
 pub mod regs;
+pub mod renderer;
 pub mod resources;
 pub mod shaders_basic;
 pub mod submit;
 pub mod sync;
 pub mod va;
+
+#[allow(unused_imports)]
+pub use renderer::AmdGpuRenderer;
 
 #[cfg(test)]
 pub(crate) fn open_test_navi31() -> Option<std::rc::Rc<device::AmdGpuDevice>> {
