@@ -41,6 +41,7 @@ impl RenderDeviceId {
 pub enum GraphicsApi {
     OpenGl,
     Vulkan,
+    AmdGpu,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
