@@ -561,7 +561,10 @@ pub fn compile_shader(prog: &ShaderIr) -> Result<CompiledShader, CompileError> {
 
     let mut ctx = LowerCtx::new(&alloc, uses_discard);
 
-    if !is_gs && num_params > 0 {
+    if is_gs {
+        // GFX1100 NGG ES-GS waves enter with exec_lo = 1; enable all lanes before If masking.
+        s_mov_b32(&mut ctx.buf, SREG_EXEC_LO, SSrc::InlineInt(-1));
+    } else if num_params > 0 {
         s_mov_b32(&mut ctx.buf, SREG_M0, SSrc::Sgpr(user_sgpr_count));
     }
 

@@ -4,7 +4,7 @@
 
 use drm::buffer::DrmFourcc;
 
-use crate::render::amdgpu::regs::{SPI_SHADER_COL_FORMAT_32_ABGR, SPI_SHADER_COL_FORMAT_FP16_ABGR};
+use crate::render::amdgpu::regs::SPI_SHADER_COL_FORMAT_FP16_ABGR;
 
 pub const GFX11_LINEAR_ALIGN_BYTES: u64 = 256;
 pub const GFX11_MAX_DIM: u32 = 16384;
@@ -147,27 +147,21 @@ pub fn build_cb_color0_linear(
     format: LinearColorFormat,
 ) -> Result<CbColorTargetRegs, String> {
     let pitch_pixels = validate_linear_surface(surface, format.bytes_per_pixel())?;
-    let (info, attrib, spi_col_format, sx_downconvert, fp16_packed_export) = match format {
-        LinearColorFormat::Argb8888 => (0x0002_880A, 0, SPI_SHADER_COL_FORMAT_32_ABGR, 0, false),
-        LinearColorFormat::Xrgb8888 => {
-            (0x0002_880A, 1 << 2, SPI_SHADER_COL_FORMAT_32_ABGR, 0, false)
-        }
-        LinearColorFormat::Abgr8888 => (0x0002_800A, 0, SPI_SHADER_COL_FORMAT_32_ABGR, 0, false),
-        LinearColorFormat::Argb2101010 => (0x0002_8809, 0, SPI_SHADER_COL_FORMAT_32_ABGR, 0, false),
-        LinearColorFormat::Xrgb2101010 => {
-            (0x0002_8809, 1 << 2, SPI_SHADER_COL_FORMAT_32_ABGR, 0, false)
-        }
-        LinearColorFormat::Abgr2101010 => (0x0002_8009, 0, SPI_SHADER_COL_FORMAT_32_ABGR, 0, false),
-        LinearColorFormat::Xbgr2101010 => {
-            (0x0002_8009, 1 << 2, SPI_SHADER_COL_FORMAT_32_ABGR, 0, false)
-        }
-        LinearColorFormat::Abgr16161616F => {
-            (0x0006_070C, 0, SPI_SHADER_COL_FORMAT_FP16_ABGR, 0, true)
-        }
-        LinearColorFormat::Xbgr16161616F => {
-            (0x0006_070C, 1 << 2, SPI_SHADER_COL_FORMAT_FP16_ABGR, 0, true)
-        }
+    let (info, attrib) = match format {
+        LinearColorFormat::Argb8888 => (0x0002_880A, 0),
+        LinearColorFormat::Xrgb8888 => (0x0002_880A, 1 << 2),
+        LinearColorFormat::Abgr8888 => (0x0002_800A, 0),
+        LinearColorFormat::Argb2101010 => (0x0002_8809, 0),
+        LinearColorFormat::Xrgb2101010 => (0x0002_8809, 1 << 2),
+        LinearColorFormat::Abgr2101010 => (0x0002_8009, 0),
+        LinearColorFormat::Xbgr2101010 => (0x0002_8009, 1 << 2),
+        LinearColorFormat::Abgr16161616F => (0x0006_070C, 0),
+        LinearColorFormat::Xbgr16161616F => (0x0006_070C, 1 << 2),
     };
+    // GFX1100 CB separate-alpha blending requires FP16_ABGR (4) across <=16-bit formats (matching RADV).
+    let spi_col_format = SPI_SHADER_COL_FORMAT_FP16_ABGR;
+    let sx_downconvert = 0;
+    let fp16_packed_export = true;
 
     Ok(CbColorTargetRegs {
         base: (surface.va >> 8) as u32,
@@ -287,13 +281,13 @@ mod tests {
         assert_eq!(base_ext, 0xAB);
 
         let color_cases = [
-            (LinearColorFormat::Argb8888, 0x0002_880Au32, 0u32, 9u32, false, 42u32, 0xF2Eu32),
-            (LinearColorFormat::Xrgb8888, 0x0002_880A, 1 << 2, 9, false, 42, 0x32E),
-            (LinearColorFormat::Abgr8888, 0x0002_800A, 0, 9, false, 42, 0xFAC),
-            (LinearColorFormat::Argb2101010, 0x0002_8809, 0, 9, false, 36, 0xF2E),
-            (LinearColorFormat::Xrgb2101010, 0x0002_8809, 1 << 2, 9, false, 36, 0x32E),
-            (LinearColorFormat::Abgr2101010, 0x0002_8009, 0, 9, false, 36, 0xFAC),
-            (LinearColorFormat::Xbgr2101010, 0x0002_8009, 1 << 2, 9, false, 36, 0x3AC),
+            (LinearColorFormat::Argb8888, 0x0002_880Au32, 0u32, 4u32, true, 42u32, 0xF2Eu32),
+            (LinearColorFormat::Xrgb8888, 0x0002_880A, 1 << 2, 4, true, 42, 0x32E),
+            (LinearColorFormat::Abgr8888, 0x0002_800A, 0, 4, true, 42, 0xFAC),
+            (LinearColorFormat::Argb2101010, 0x0002_8809, 0, 4, true, 36, 0xF2E),
+            (LinearColorFormat::Xrgb2101010, 0x0002_8809, 1 << 2, 4, true, 36, 0x32E),
+            (LinearColorFormat::Abgr2101010, 0x0002_8009, 0, 4, true, 36, 0xFAC),
+            (LinearColorFormat::Xbgr2101010, 0x0002_8009, 1 << 2, 4, true, 36, 0x3AC),
             (LinearColorFormat::Abgr16161616F, 0x0006_070C, 0, 4, true, 57, 0xFAC),
             (LinearColorFormat::Xbgr16161616F, 0x0006_070C, 1 << 2, 4, true, 57, 0x3AC),
         ];

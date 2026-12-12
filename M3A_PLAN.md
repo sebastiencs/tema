@@ -225,14 +225,14 @@ Exact methods & encoding rules:
   - Return `Ok(pitch_pixels)`.
 - `pub fn build_cb_color0_linear(surface: LinearSurfaceDesc, format: LinearColorFormat) -> Result<CbColorTargetRegs, String>`:
   - Calls `validate_linear_surface(surface, format.bytes_per_pixel())?` -> `pitch_pixels`.
-  - Exact GFX1100 `CB_COLOR0_INFO`, `ATTRIB` (`FORCE_DST_ALPHA_1[2]`), `SPI_SHADER_COL_FORMAT`:
-    - `Argb8888`: `info = 0x0002_880A`, `attrib = 0`, `spi_col_format = 9` (`32_ABGR`), `sx_downconvert = 0`, `fp16_packed_export = false`.
-    - `Xrgb8888`: `info = 0x0002_880A`, `attrib = 1 << 2`, `spi_col_format = 9`, `sx_downconvert = 0`, `fp16_packed_export = false`.
-    - `Abgr8888`: `info = 0x0002_800A`, `attrib = 0`, `spi_col_format = 9`, `sx_downconvert = 0`, `fp16_packed_export = false`.
-    - `Argb2101010`: `info = 0x0002_8809`, `attrib = 0`, `spi_col_format = 9`, `sx_downconvert = 0`, `fp16_packed_export = false`.
-    - `Xrgb2101010`: `info = 0x0002_8809`, `attrib = 1 << 2`, `spi_col_format = 9`, `sx_downconvert = 0`, `fp16_packed_export = false`.
-    - `Abgr2101010`: `info = 0x0002_8009`, `attrib = 0`, `spi_col_format = 9`, `sx_downconvert = 0`, `fp16_packed_export = false`.
-    - `Xbgr2101010`: `info = 0x0002_8009`, `attrib = 1 << 2`, `spi_col_format = 9`, `sx_downconvert = 0`, `fp16_packed_export = false`.
+  - Exact GFX1100 `CB_COLOR0_INFO`, `ATTRIB` (`FORCE_DST_ALPHA_1[2]`), `SPI_SHADER_COL_FORMAT` (`FP16_ABGR = 4`, `fp16_packed_export = true`, `sx_downconvert = 0` across all 9 formats because GFX1100 CB separate-alpha blending requires `SPI_SHADER_COL_FORMAT_FP16_ABGR` for `<=16`-bit formats, matching Mesa RADV):
+    - `Argb8888`: `info = 0x0002_880A`, `attrib = 0`, `spi_col_format = 4` (`FP16_ABGR`), `sx_downconvert = 0`, `fp16_packed_export = true`.
+    - `Xrgb8888`: `info = 0x0002_880A`, `attrib = 1 << 2`, `spi_col_format = 4`, `sx_downconvert = 0`, `fp16_packed_export = true`.
+    - `Abgr8888`: `info = 0x0002_800A`, `attrib = 0`, `spi_col_format = 4`, `sx_downconvert = 0`, `fp16_packed_export = true`.
+    - `Argb2101010`: `info = 0x0002_8809`, `attrib = 0`, `spi_col_format = 4`, `sx_downconvert = 0`, `fp16_packed_export = true`.
+    - `Xrgb2101010`: `info = 0x0002_8809`, `attrib = 1 << 2`, `spi_col_format = 4`, `sx_downconvert = 0`, `fp16_packed_export = true`.
+    - `Abgr2101010`: `info = 0x0002_8009`, `attrib = 0`, `spi_col_format = 4`, `sx_downconvert = 0`, `fp16_packed_export = true`.
+    - `Xbgr2101010`: `info = 0x0002_8009`, `attrib = 1 << 2`, `spi_col_format = 4`, `sx_downconvert = 0`, `fp16_packed_export = true`.
     - `Abgr16161616F`: `info = 0x0006_070C`, `attrib = 0`, `spi_col_format = 4` (`FP16_ABGR`), `sx_downconvert = 0`, `fp16_packed_export = true`.
     - `Xbgr16161616F`: `info = 0x0006_070C`, `attrib = 1 << 2`, `spi_col_format = 4`, `sx_downconvert = 0`, `fp16_packed_export = true`.
   - `base = (surface.va >> 8) as u32`, `base_ext = ((surface.va >> 40) & 0xFF) as u32`, `view = 0`.
@@ -475,6 +475,7 @@ In `src/render/amdgpu/shaders_basic.rs`:
      - `SPI_SHADER_USER_DATA_GS_0..3` (`s[8:11]`): `attr_ring_desc` (`[u32; 4]`)
      - `SPI_SHADER_USER_DATA_GS_4..5` (`s[12:13]`): 64-bit GPU VA of `QuadVertexUniforms`
    - Hardware inputs pinned: `s3 = b.pinned_sgpr(3)` (`merged_wave_info`), `s5 = b.pinned_sgpr(5)` (`gs_attr_offset`), `attr_ring_desc = b.pinned_sgroup(8, 4)`, `ubo_ptr = b.pinned_sgroup(12, 2)`, `v0 = b.pinned_vgpr(0)` (passthrough `prim_word`), `v5 = b.pinned_vgpr(5)` (`es_vertex_id`).
+   - **Hardware lesson (verified live on Navi 31):** GFX1100 NGG ES-GS waves enter with `EXEC_LO = 0x0000_0001` (only lane 0 active), so `compile_shader` emits `s_mov_b32 exec_lo, -1` in the `NggGs` prologue before any `If` (`s_and_saveexec_b32`) lane masking.
    - Exact `IrBuilder` sequence:
      1. Compute `s_ff = b.sconst_u32(0xFF)`, `s_one = b.sconst_u32(1)`, `s_eight = b.sconst_u32(8)`.
         - `es_verts = b.sand_b32(s3, s_ff)`, `es_mask = b.ssub_u32(b.slshl(s_one, es_verts), s_one)`, `pred_es = b.pred_from_s(es_mask)`.
@@ -540,7 +541,7 @@ In `src/render/amdgpu/shaders_basic.rs`:
    Exact mechanics:
    - `upload_ubo`: allocates `BoDomain::GttWriteCombined`, `VaZone::Main`, `size = (core::mem::size_of::<T>() as u64).max(4096)`, `align = 256`, `map_cpu = true`, `executable = false`, copies raw bytes of `data`.
    - `submit_pm4`: calls `pm4.pad_to_dwords(8)`, allocates an IB BO in `BoDomain::GttWriteCombined`, `VaZone::Main`, `size = ((pm4.len() * 4) as u64).max(4096)`, `align = 32`, `map_cpu = true`, **`executable = true`** (CPF requires `AMDGPU_VM_PAGE_EXECUTABLE`!), copies dwords, submits via `self.submitter.submit(&SubmitRequest { ib_va, ib_dwords: pm4.len() as u32, foreign_read_bos: &[], foreign_write_bos: &[], wait_syncobjs: &[], vm_timeline_point: self.device.latest_vm_timeline_point() }, Box::new((ib_bo, retained)))`.
-   - `readback_to_rgba8_via_3d_copy`: validates `src` upfront via `let src_img_rsrc = build_sq_img_rsrc_linear(src, LinearTexFormat::Color(src_format))?;`, computes `dst_stride = ((src.width * 4) as u64).next_multiple_of(GFX11_LINEAR_ALIGN_BYTES) as u32`, allocates a **cacheable** CPU-mappable GTT staging BO (`let staging_bo = self.device.alloc_bo(BoDomain::GttCacheable, VaZone::Main, (dst_stride as u64 * src.height as u64).max(4096), 256, true, false)?;` — declared before `frame` so `PendingFrame::drop` drains GPU before `staging_bo` can drop on error/timeout; matches Design §2.4!), uploads `ubo_bo = self.upload_ubo(&QuadVertexUniforms::fullscreen())?`, emits `emit_3d_preamble`, binds `staging_bo` as `LinearColorFormat::Abgr8888`, binds `gs_1_param` + `ps_tex_f32`, binds GS user data via `emit_gs_user_data(&mut pm4, 0, &[r[0], r[1], r[2], r[3], ubo_va as u32, (ubo_va >> 32) as u32])` (`r = self.attr_ring.buf_rsrc()`), binds PS user data via `emit_ps_user_data(&mut pm4, 0, &[src_img_rsrc..., samp_nearest..., 1.0f32.to_bits(), 0])`, `emit_blend_mode(BlendMode::None)`, `emit_draw_quad`, **emits `pm4.pws_cb_flush_and_wait(false, false)`** (flushing CB → GL2 → host GTT!), submits via `let frame = self.submit_pm4(&mut pm4, Box::new(ubo_bo))?;`, calls `frame.wait_cpu(Duration::from_secs(5))?`, and copies tightly-packed `src.width * 4` bytes per row from `staging_bo.as_slice()` into `Vec<u8>`.
+   - `readback_to_rgba8_via_3d_copy`: validates `src` upfront via `let src_img_rsrc = build_sq_img_rsrc_linear(src, LinearTexFormat::Color(src_format))?;`, computes `dst_stride = ((src.width * 4) as u64).next_multiple_of(GFX11_LINEAR_ALIGN_BYTES) as u32`, allocates a **cacheable** CPU-mappable GTT staging BO (`let staging_bo = self.device.alloc_bo(BoDomain::GttCacheable, VaZone::Main, (dst_stride as u64 * src.height as u64).max(4096), 256, true, false)?;` — declared before `frame` so `PendingFrame::drop` drains GPU before `staging_bo` can drop on error/timeout; matches Design §2.4!), uploads `ubo_bo = self.upload_ubo(&QuadVertexUniforms::fullscreen())?`, emits `emit_3d_preamble`, binds `staging_bo` as `LinearColorFormat::Abgr8888`, binds `gs_1_param` + `ps_tex_fp16` (matching `dst_regs.fp16_packed_export == true`), binds GS user data via `emit_gs_user_data(&mut pm4, 0, &[r[0], r[1], r[2], r[3], ubo_va as u32, (ubo_va >> 32) as u32])` (`r = self.attr_ring.buf_rsrc()`), binds PS user data via `emit_ps_user_data(&mut pm4, 0, &[src_img_rsrc..., samp_nearest..., 1.0f32.to_bits(), 0])`, `emit_blend_mode(BlendMode::None)`, `emit_draw_quad`, **emits `pm4.pws_cb_flush_and_wait(false, false)`** (flushing CB → GL2 → host GTT!), submits via `let frame = self.submit_pm4(&mut pm4, Box::new(ubo_bo))?;`, calls `frame.wait_cpu(Duration::from_secs(5))?`, and copies tightly-packed `src.width * 4` bytes per row from `staging_bo.as_slice()` into `Vec<u8>`.
    - *(Note on `Xrgb8888` readback in M3a: sampling `LinearColorFormat::Xrgb8888` uses `dst_sel = 0x32E` = `ZYX1`, so readback alpha is `255`; M3b handles raw byte-3 pass-through readback separately when needed.)*
 
 **Steps:**
@@ -554,7 +555,7 @@ In `src/render/amdgpu/shaders_basic.rs`:
 - `live_3d_hardware_blend_modes_on_navi31` (renders translucent quads with `BlendMode::None`, `BlendMode::Premultiplied`, and `BlendMode::SrcOver` over known background, asserts exact hardware-blended RGBA values within ±1 LSB!).
 - `live_3d_textured_quad_nearest_and_bilinear_on_navi31` (uploads 2×2 checkerboard linear texture, renders stretched quads with `SamplerFilter::Nearest` and `SamplerFilter::Linear`, asserts exact nearest texels and smooth bilinear midpoint!).
 - `live_3d_two_pass_rtt_with_pws_barrier_on_navi31` (Pass 1 renders solid colored quadrants into linear VRAM Target A -> emits `pws_cb_flush_and_wait` in the **same IB** -> Pass 2 samples Target A into Target B -> reads back Target B -> asserts exact pixels proving CB→L2→TCP cache coherence!).
-- `live_3d_multiformat_targets_xrgb8_10bit_fp16_on_navi31` (renders known colors into `XRGB8888` with `ps_solid_f32`, `ARGB2101010` with `ps_solid_f32`, and `ABGR16161616F` with **`ps_solid_fp16`** matching `col_format_fp16_packed == true`, reads back each via `readback_to_rgba8_via_3d_copy`, asserts exact decoded RGB/A values including FP16 packed export!).
+- `live_3d_multiformat_targets_xrgb8_10bit_fp16_on_navi31` (renders known colors into `XRGB8888`, `ARGB2101010`, and `ABGR16161616F` using `ps_solid_fp16` matching `col_format_fp16_packed == true`, reads back each via `readback_to_rgba8_via_3d_copy`, asserts exact decoded RGB/A values including FP16 packed export!).
 
 **Done when:**
 - `cargo fmt -- --check`
