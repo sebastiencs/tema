@@ -331,6 +331,16 @@ fn monotonic_deadline_nsec(bound: std::time::Duration) -> Result<i64, RendererEr
 }
 
 #[cfg(test)]
+pub(crate) use device::BlockedSyncFile;
+
+#[cfg(test)]
+impl VulkanRenderer {
+    pub(crate) fn open_blocked_sync_file(&self) -> Result<device::BlockedSyncFile, String> {
+        BlockedSyncFile::open(&self.device)
+    }
+}
+
+#[cfg(test)]
 mod compare;
 
 #[cfg(test)]

@@ -279,13 +279,13 @@ impl GbmDevice {
         width: u32,
         height: u32,
         format: drm::buffer::DrmFourcc,
-        mut flags: UseFlags,
+        flags: UseFlags,
         modifiers: &[Modifier],
     ) -> *mut gbm_bo {
         let format = format as u32;
-        let use_plain_create = modifiers.is_empty()
-            || modifiers == [Modifier::INVALID]
-            || modifiers
+        let use_plain_create = modifiers.is_empty() || modifiers == [Modifier::INVALID];
+        let linear_only = !use_plain_create
+            && modifiers
                 .iter()
                 .all(|m| *m == Modifier::LINEAR || *m == Modifier::ZERO);
 
@@ -298,15 +298,15 @@ impl GbmDevice {
             );
             unsafe { sys::gbm_bo_create(self.gbm_device, width, height, format, flags.bits()) }
         } else {
-            flags &= !UseFlags::LINEAR;
+            let mod_flags = flags & !UseFlags::LINEAR;
             log::debug!(
                 "Allocating GBM BO with modifiers: size={}x{} flags={:?} modifiers={:?}",
                 width,
                 height,
-                flags,
+                mod_flags,
                 modifiers
             );
-            unsafe {
+            let bo = unsafe {
                 sys::gbm_bo_create_with_modifiers2(
                     self.gbm_device,
                     width,
@@ -314,8 +314,28 @@ impl GbmDevice {
                     format,
                     utils::ptr_or_null(modifiers) as _,
                     modifiers.len() as _,
-                    flags.bits(),
+                    mod_flags.bits(),
                 )
+            };
+            if bo.is_null() && linear_only {
+                let fallback_flags = flags | UseFlags::LINEAR;
+                log::debug!(
+                    "GBM modifier allocation returned null for linear-only request; falling back to gbm_bo_create: size={}x{} flags={:?}",
+                    width,
+                    height,
+                    fallback_flags
+                );
+                unsafe {
+                    sys::gbm_bo_create(
+                        self.gbm_device,
+                        width,
+                        height,
+                        format,
+                        fallback_flags.bits(),
+                    )
+                }
+            } else {
+                bo
             }
         };
         bo
@@ -577,6 +597,26 @@ mod tests {
         assert!(text.contains("RenderNode"), "{text}");
         assert!(text.contains("PrimaryLease"), "{text}");
         assert!(text.contains("PrimaryReopen"), "{text}");
+    }
+
+    #[test]
+    fn gbm_linear_modifier_allocates_linear_scanout_bo() {
+        let Some(dev) = crate::render::amdgpu::open_test_navi31() else {
+            return;
+        };
+        let gbm_fd = crate::drm::node::open_matching_render_node(dev.raw_fd())
+            .expect("open matching render node for Navi 31");
+        let gbm = GbmDevice::new(&DrmFd::from_owned(gbm_fd)).expect("create GbmDevice");
+        let bo = gbm.create_bo_with_size(
+            64,
+            64,
+            drm::buffer::DrmFourcc::Xrgb8888,
+            super::UseFlags::RENDERING | super::UseFlags::SCANOUT,
+            &[crate::drm::Modifier::LINEAR],
+        );
+        let dmabuf = bo.dmabuf().expect("linear scanout BO exports dmabuf");
+        assert_eq!(dmabuf.modifier, crate::drm::Modifier::LINEAR);
+        assert_eq!(dmabuf.planes[0].stride % 256, 0);
     }
 }
 

@@ -461,7 +461,7 @@ impl VulkanDevice {
 /// The file is the pending signal of a command buffer that waits on a host
 /// event. Tests use it as a client acquire without a kernel sw_sync device.
 #[cfg(test)]
-pub(super) struct BlockedSyncFile {
+pub(crate) struct BlockedSyncFile {
     device: Rc<VulkanDevice>,
     event: vk::Event,
     signal: vk::Semaphore,
@@ -575,11 +575,11 @@ impl BlockedSyncFile {
         })
     }
 
-    pub(super) fn fd(&self) -> &OwnedFd {
+    pub(crate) fn fd(&self) -> &OwnedFd {
         &self.fd
     }
 
-    pub(super) fn release(&self) -> Result<(), String> {
+    pub(crate) fn release(&self) -> Result<(), String> {
         if self.released.replace(true) {
             return Ok(());
         }
