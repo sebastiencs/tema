@@ -662,7 +662,12 @@ fn import_tiled_color_dmabuf_texture(
                 &RendererError::ImportFailed,
             )?;
 
-            let (bound_dcc_plane, bound_dcc_min_size, bound_dcc_block_bytes) = if dcc_mod.retile {
+            let (
+                bound_dcc_plane,
+                bound_dcc_min_size,
+                bound_dcc_block_bytes,
+                retile_plane1_min_size,
+            ) = if dcc_mod.retile {
                 let (plane1_min_size, _) = validate_dcc_plane_layout(
                     &source.planes[1],
                     w,
@@ -681,13 +686,7 @@ fn import_tiled_color_dmabuf_texture(
                     true,
                     &RendererError::ImportFailed,
                 )?;
-                let _display_dcc_bo = device
-                    .import_dmabuf_bo(source.planes[1].fd.as_fd(), plane1_min_size)
-                    .map_err(|e| {
-                        log::warn!("amdgpu DCC_RETILE plane 1 dma-buf validation failed: {e}");
-                        RendererError::ImportFailed
-                    })?;
-                (&source.planes[2], plane2_min_size, plane2_block_bytes)
+                (&source.planes[2], plane2_min_size, plane2_block_bytes, Some(plane1_min_size))
             } else {
                 let (plane1_min_size, plane1_block_bytes) = validate_dcc_plane_layout(
                     &source.planes[1],
@@ -698,7 +697,7 @@ fn import_tiled_color_dmabuf_texture(
                     dcc_mod.pipe_aligned,
                     &RendererError::ImportFailed,
                 )?;
-                (&source.planes[1], plane1_min_size, plane1_block_bytes)
+                (&source.planes[1], plane1_min_size, plane1_block_bytes, None)
             };
 
             let (bo, surface) = import_plane_bo_surface(
@@ -710,6 +709,16 @@ fn import_tiled_color_dmabuf_texture(
                 tile.block_bytes(),
                 &RendererError::ImportFailed,
             )?;
+            if let Some(plane1_min_size) = retile_plane1_min_size {
+                // Validate plane 1 after importing plane 0 so the standard shared-BO layout
+                // hits HandleTable's refcount fast path without a redundant VA map/unmap cycle.
+                let _display_dcc_bo = device
+                    .import_dmabuf_bo(source.planes[1].fd.as_fd(), plane1_min_size)
+                    .map_err(|e| {
+                        log::warn!("amdgpu DCC_RETILE plane 1 dma-buf validation failed: {e}");
+                        RendererError::ImportFailed
+                    })?;
+            }
             let (meta_bo, dcc_va) = import_plane_bo_va(
                 device,
                 bound_dcc_plane,
