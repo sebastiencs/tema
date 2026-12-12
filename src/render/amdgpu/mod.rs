@@ -8,6 +8,7 @@ pub mod regs;
 pub mod renderer;
 pub mod resources;
 pub mod shaders_basic;
+pub mod shaders_effects;
 pub mod submit;
 pub mod sync;
 pub mod va;
