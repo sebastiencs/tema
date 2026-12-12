@@ -3115,6 +3115,94 @@ fn live_compare_vulkan_nv12_p010_and_chroma_siting() {
         );
         assert_pixels_close("NV12 disjoint vs shared (Vulkan)", &amd_disjoint, &vk_disjoint, 2);
     }
+
+    // 6. Masked NV12 quad with TextureMask::RoundedClip exercises build_color_texture_ps's
+    // has_mask == true + post-discard u, v interpolation path on live silicon.
+    let mut masked_luma = Vec::with_capacity(8 * 8);
+    for y in 0..8usize {
+        for x in 0..8usize {
+            masked_luma.push((40 + x * 20 + y * 10) as u8);
+        }
+    }
+    let mut masked_chroma = Vec::with_capacity(4 * 4 * 2);
+    for cy in 0..4usize {
+        for cx in 0..4usize {
+            let (cb, cr) = chroma_quad(cx / 2, cy / 2);
+            masked_chroma.push(cb);
+            masked_chroma.push(cr);
+        }
+    }
+    let masked_dmabuf = make_test_linear_yuv_dmabuf(
+        rig.drm.as_raw_fd(),
+        DrmFourcc::Nv12,
+        8,
+        8,
+        &masked_luma,
+        &masked_chroma,
+        false,
+    )
+    .expect("make_test_linear_yuv_dmabuf masked");
+    let amd_masked_tex = rig
+        .amdgpu
+        .import_dmabuf(&masked_dmabuf)
+        .expect("amdgpu import masked NV12");
+    let vk_masked_tex = rig
+        .vulkan
+        .import_dmabuf(&masked_dmabuf)
+        .expect("vulkan import masked NV12");
+    let masked_clip = RootSurfaceClip::new(
+        RectI::new(0, 0, 8, 8).expect("masked clip"),
+        4,
+        RoundingPower::default(),
+    );
+    let masked_elem = |texture: Rc<dyn Texture>| FrameElement::Texture {
+        phase: FramePhase::Content,
+        element: TextureElement {
+            source: TextureSource::Texture,
+            texture,
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+            tex_transform: Mat3::identity(),
+            damage: DamageRegion::from_rect(RectI::new(0, 0, 8, 8).expect("masked rect")),
+            blend: true,
+            alpha: u8::MAX,
+            alpha_multiplier: u32::MAX,
+            color: None,
+            alpha_mode: 0,
+            yuv: None,
+            mask: TextureMask::RoundedClip { clip: masked_clip },
+        },
+    };
+    let clear = Some([0.1_f32, 0.2, 0.3, 1.0]);
+    let amd_masked = paint_offscreen(
+        &mut rig.amdgpu,
+        vec![masked_elem(amd_masked_tex)],
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        clear,
+    );
+    let vk_masked = paint_offscreen(
+        &mut rig.vulkan,
+        vec![masked_elem(vk_masked_tex)],
+        8,
+        8,
+        OutputPresentationTransform::FlipY,
+        clear,
+    );
+    assert_ne!(
+        pixel(&amd_masked, 8, 0, 0),
+        pixel(&amd_masked, 8, 4, 4),
+        "RoundedClip corner must be discarded to clear color while center renders NV12"
+    );
+    assert_ne!(
+        pixel(&amd_masked, 8, 2, 2),
+        pixel(&amd_masked, 8, 5, 5),
+        "post-discard u, v interpolation must sample distinct NV12 regions"
+    );
+    assert_pixels_close("NV12 RoundedClip vs Vulkan", &amd_masked, &vk_masked, 2);
 }
 
 #[test]
@@ -3845,4 +3933,75 @@ fn live_compare_vulkan_linear_blend_hdr_and_effects() {
     );
     assert_eq!(blurred_top[3], 255);
     assert_eq!(blurred_bot[3], 255);
+
+    // 4. Back-to-back ExplicitInFence + target-resize linear_blend exercises ensure_blend_target
+    // reallocation while a prior PendingFrame retains the old Rc<GpuBo>.
+    let make_resize_elems = |renderer: &mut dyn Renderer, w: i32, h: i32| {
+        let bot = shm_argb(renderer, &solid(bottom_px, w, h), w, h);
+        let top = shm_argb(renderer, &solid(top_px, w, h), w, h);
+        vec![
+            tex_element(bot, 0, 0, w, h, false, u8::MAX, u32::MAX, Mat3::identity()),
+            tex_element(top, 0, 0, w, h, true, u8::MAX, u32::MAX, Mat3::identity()),
+        ]
+    };
+    let mut target_64 = rig
+        .amdgpu
+        .create_offscreen_target(64, 64)
+        .expect("offscreen target 64x64");
+    let recipe_64 = OutputFrameRecipe { elements: make_resize_elems(&mut rig.amdgpu, 64, 64) };
+    let damage_64 = DamageRegion::from_rect(RectI::new(0, 0, 64, 64).expect("damage 64x64"));
+    let comp_64 = rig
+        .amdgpu
+        .render(
+            &mut *target_64,
+            RenderFrame {
+                recipe: &recipe_64,
+                damage: &damage_64,
+                preserve_contents: false,
+                presentation_transform: OutputPresentationTransform::FlipY,
+                sync_mode: RenderSyncMode::ExplicitInFence,
+                blur_reference: None,
+                clear_color: None,
+                linear_blend: Some(pq),
+            },
+        )
+        .expect("render 64x64 linear_blend ExplicitInFence");
+    assert!(!comp_64.used_blocking_fallback);
+    let fence_64 = comp_64.in_fence_fd.expect("64x64 explicit sync file");
+
+    let mut target_96 = rig
+        .amdgpu
+        .create_offscreen_target(96, 64)
+        .expect("offscreen target 96x64");
+    let recipe_96 = OutputFrameRecipe { elements: make_resize_elems(&mut rig.amdgpu, 96, 64) };
+    let damage_96 = DamageRegion::from_rect(RectI::new(0, 0, 96, 64).expect("damage 96x64"));
+    let comp_96 = rig
+        .amdgpu
+        .render(
+            &mut *target_96,
+            RenderFrame {
+                recipe: &recipe_96,
+                damage: &damage_96,
+                preserve_contents: false,
+                presentation_transform: OutputPresentationTransform::FlipY,
+                sync_mode: RenderSyncMode::BlockingFinishFallback,
+                blur_reference: None,
+                clear_color: None,
+                linear_blend: Some(pq),
+            },
+        )
+        .expect("render 96x64 linear_blend BlockingFinishFallback");
+    assert!(comp_96.used_blocking_fallback);
+
+    rig.amdgpu
+        .wait_fence(fence_64)
+        .expect("wait for 64x64 linear_blend explicit fence");
+    let out_64 = read_target(&mut rig.amdgpu, &*target_64, 64, 64);
+    for px in out_64.chunks_exact(4) {
+        assert_pixels_close("linear_blend 64x64 ExplicitInFence", px, &expected_linear, 1);
+    }
+    let out_96 = read_target(&mut rig.amdgpu, &*target_96, 96, 64);
+    for px in out_96.chunks_exact(4) {
+        assert_pixels_close("linear_blend 96x64 resized target", px, &expected_linear, 1);
+    }
 }

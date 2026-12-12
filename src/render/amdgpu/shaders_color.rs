@@ -1,7 +1,5 @@
 //! Pure-Rust GFX1100 Wave32 specialized color/YUV pixel shader compiler and cache.
 
-#![allow(dead_code)]
-
 use std::{collections::HashMap, rc::Rc};
 
 use crate::render::{
