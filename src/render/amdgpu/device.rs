@@ -13,8 +13,9 @@ use crate::{drm::node::open_matching_render_node, render::RenderDeviceId};
 
 use super::{
     ioctl::{
-        amdgpu_info_device, amdgpu_info_hw_ip, drm_version_name, syncobj_destroy, AmdGpuInfoDevice,
-        AmdGpuInfoHwIp, AMDGPU_FAMILY_GC_11_0_0, AMDGPU_HW_IP_GFX, GFX1100_IP_DISCOVERY_VERSION,
+        amdgpu_info_device, amdgpu_info_hw_ip, amdgpu_info_read_mmr_reg, drm_version_name,
+        syncobj_destroy, AmdGpuInfoDevice, AmdGpuInfoHwIp, AMDGPU_FAMILY_GC_11_0_0,
+        AMDGPU_HW_IP_GFX, GFX1100_IP_DISCOVERY_VERSION, GFX1100_REG_GB_ADDR_CONFIG_DWORD_OFFSET,
     },
     memory::GpuMemory,
 };
@@ -38,6 +39,9 @@ pub struct Gfx11DeviceInfo {
     pub available_gfx_rings: u32,
     pub userq_ip_mask: u32,
     pub userq_num_slots: u32,
+    pub gb_addr_config: u32,
+    pub pipe_xor_bits: u8,
+    pub packers: u8,
 }
 
 #[allow(dead_code)]
@@ -59,14 +63,14 @@ impl Drop for AmdGpuDevice {
     }
 }
 
-pub fn validate_gfx1100(
-    driver_name: &str,
-    dev: &AmdGpuInfoDevice,
-    hw_ip: &AmdGpuInfoHwIp,
-) -> Result<Gfx11DeviceInfo, String> {
+fn validate_driver_name(driver_name: &str) -> Result<(), String> {
     if driver_name != "amdgpu" {
         return Err(format!("expected DRM driver \"amdgpu\", got {driver_name:?}"));
     }
+    Ok(())
+}
+
+fn validate_gfx1100_identity(dev: &AmdGpuInfoDevice, hw_ip: &AmdGpuInfoHwIp) -> Result<(), String> {
     if dev.family != AMDGPU_FAMILY_GC_11_0_0 {
         return Err(format!(
             "expected AMDGPU_FAMILY_GC_11_0_0 ({AMDGPU_FAMILY_GC_11_0_0}), got family {}",
@@ -79,6 +83,17 @@ pub fn validate_gfx1100(
             hw_ip.ip_discovery_version
         ));
     }
+    Ok(())
+}
+
+pub fn validate_gfx1100(
+    driver_name: &str,
+    dev: &AmdGpuInfoDevice,
+    hw_ip: &AmdGpuInfoHwIp,
+    gb_addr_config: u32,
+) -> Result<Gfx11DeviceInfo, String> {
+    validate_driver_name(driver_name)?;
+    validate_gfx1100_identity(dev, hw_ip)?;
     let has_gfx_userq = (dev.userq_ip_mask & (1 << AMDGPU_HW_IP_GFX)) != 0;
     if !has_gfx_userq && hw_ip.available_rings == 0 {
         return Err(
@@ -89,6 +104,13 @@ pub fn validate_gfx1100(
         return Err(format!(
             "invalid GPU virtual address range: max ({:#x}) <= offset ({:#x})",
             dev.virtual_address_max, dev.virtual_address_offset
+        ));
+    }
+    let pipe_xor_bits = (gb_addr_config & 0x7) as u8;
+    let packers = ((gb_addr_config >> 8) & 0x7) as u8;
+    if pipe_xor_bits == 0 {
+        return Err(format!(
+            "invalid GFX1100 GB_ADDR_CONFIG {gb_addr_config:#010x}: pipe_xor_bits == 0"
         ));
     }
 
@@ -109,6 +131,9 @@ pub fn validate_gfx1100(
         available_gfx_rings: hw_ip.available_rings,
         userq_ip_mask: dev.userq_ip_mask,
         userq_num_slots: hw_ip.userq_num_slots,
+        gb_addr_config,
+        pipe_xor_bits,
+        packers,
     })
 }
 
@@ -116,13 +141,14 @@ pub fn validate_gfx1100(
 impl AmdGpuDevice {
     fn from_owned_fd(fd: OwnedFd) -> Result<Rc<Self>, String> {
         let driver_name = drm_version_name(fd.as_raw_fd())?;
-        if driver_name != "amdgpu" {
-            return Err(format!("expected DRM driver \"amdgpu\", got {driver_name:?}"));
-        }
+        validate_driver_name(&driver_name)?;
 
         let dev_info = amdgpu_info_device(fd.as_raw_fd())?;
         let hw_ip = amdgpu_info_hw_ip(fd.as_raw_fd(), AMDGPU_HW_IP_GFX, 0)?;
-        let info = validate_gfx1100(&driver_name, &dev_info, &hw_ip)?;
+        validate_gfx1100_identity(&dev_info, &hw_ip)?;
+        let gb_addr_config =
+            amdgpu_info_read_mmr_reg(fd.as_raw_fd(), GFX1100_REG_GB_ADDR_CONFIG_DWORD_OFFSET)?;
+        let info = validate_gfx1100(&driver_name, &dev_info, &hw_ip, gb_addr_config)?;
         let memory = RefCell::new(GpuMemory::new(fd.as_raw_fd(), &info)?);
 
         Ok(Rc::new(Self { fd, device_id: RenderDeviceId::next(), info, memory }))
@@ -200,36 +226,47 @@ mod tests {
 
     #[test]
     fn validate_gfx1100_rejects_wrong_driver_ip_or_no_queues() {
+        const NAVI31_GB_ADDR_CONFIG: u32 = 0x0000_0545;
         let dev = valid_dev();
         let hw_ip = valid_hw_ip();
 
-        assert!(validate_gfx1100("i915", &dev, &hw_ip).is_err());
+        assert!(validate_gfx1100("i915", &dev, &hw_ip, NAVI31_GB_ADDR_CONFIG).is_err());
 
         let mut wrong_family = dev;
         wrong_family.family = 143;
-        assert!(validate_gfx1100("amdgpu", &wrong_family, &hw_ip).is_err());
+        assert!(validate_gfx1100("amdgpu", &wrong_family, &hw_ip, NAVI31_GB_ADDR_CONFIG).is_err());
 
         for bad_ip in [0x000b_0002, 0x000b_0003, 0x000a_0300] {
             let mut wrong_ip = hw_ip;
             wrong_ip.ip_discovery_version = bad_ip;
-            assert!(validate_gfx1100("amdgpu", &dev, &wrong_ip).is_err(), "bad_ip={bad_ip:#x}");
+            assert!(
+                validate_gfx1100("amdgpu", &dev, &wrong_ip, NAVI31_GB_ADDR_CONFIG).is_err(),
+                "bad_ip={bad_ip:#x}"
+            );
         }
 
         let mut no_userq = dev;
         no_userq.userq_ip_mask = 0;
         let mut no_rings = hw_ip;
         no_rings.available_rings = 0;
-        assert!(validate_gfx1100("amdgpu", &no_userq, &no_rings).is_err());
+        assert!(validate_gfx1100("amdgpu", &no_userq, &no_rings, NAVI31_GB_ADDR_CONFIG).is_err());
 
         let mut bad_va = dev;
         bad_va.virtual_address_max = bad_va.virtual_address_offset;
-        assert!(validate_gfx1100("amdgpu", &bad_va, &hw_ip).is_err());
+        assert!(validate_gfx1100("amdgpu", &bad_va, &hw_ip, NAVI31_GB_ADDR_CONFIG).is_err());
 
-        let userq_only = validate_gfx1100("amdgpu", &dev, &no_rings).expect("userq-only accepted");
+        assert!(validate_gfx1100("amdgpu", &dev, &hw_ip, 0).is_err());
+
+        let userq_only = validate_gfx1100("amdgpu", &dev, &no_rings, NAVI31_GB_ADDR_CONFIG)
+            .expect("userq-only accepted");
         assert_eq!(userq_only.userq_ip_mask, 1);
         assert_eq!(userq_only.available_gfx_rings, 0);
+        assert_eq!(userq_only.gb_addr_config, NAVI31_GB_ADDR_CONFIG);
+        assert_eq!(userq_only.pipe_xor_bits, 5);
+        assert_eq!(userq_only.packers, 5);
 
-        let cs_only = validate_gfx1100("amdgpu", &no_userq, &hw_ip).expect("ring-only accepted");
+        let cs_only = validate_gfx1100("amdgpu", &no_userq, &hw_ip, NAVI31_GB_ADDR_CONFIG)
+            .expect("ring-only accepted");
         assert_eq!(cs_only.userq_ip_mask, 0);
         assert_eq!(cs_only.available_gfx_rings, 1);
     }
@@ -246,11 +283,15 @@ mod tests {
         assert_eq!(info.ib_start_alignment, 32);
         assert_eq!(info.ib_size_alignment, 32);
         assert!(info.gart_page_size >= 4096);
+        assert_ne!(info.gb_addr_config, 0);
+        assert!(info.pipe_xor_bits > 0 && info.pipe_xor_bits <= 7);
+        assert!(info.packers <= 7);
 
         let dev2 = AmdGpuDevice::open_from_drm(dev1.raw_fd())
             .expect("reopening render node via open_from_drm");
         assert_ne!(dev1.device_id(), dev2.device_id());
         assert_ne!(dev1.raw_fd(), dev2.raw_fd());
         assert_eq!(dev2.info().ip_discovery_version, GFX1100_IP_DISCOVERY_VERSION);
+        assert_eq!(dev2.info().gb_addr_config, info.gb_addr_config);
     }
 }

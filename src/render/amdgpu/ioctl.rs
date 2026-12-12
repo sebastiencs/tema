@@ -69,8 +69,11 @@ pub const AMDGPU_VM_MTYPE_DEFAULT: u32 = 0 << 5;
 pub const AMDGPU_VM_MTYPE_UC: u32 = 4 << 5;
 
 pub const AMDGPU_INFO_HW_IP_INFO: u32 = 0x02;
+pub const AMDGPU_INFO_READ_MMR_REG: u32 = 0x15;
 pub const AMDGPU_INFO_DEV_INFO: u32 = 0x16;
 pub const AMDGPU_INFO_UQ_FW_AREAS: u32 = 0x24;
+
+pub const GFX1100_REG_GB_ADDR_CONFIG_DWORD_OFFSET: u32 = 0x263e;
 
 pub const AMDGPU_CTX_OP_ALLOC_CTX: u32 = 1;
 pub const AMDGPU_CTX_OP_FREE_CTX: u32 = 2;
@@ -753,6 +756,23 @@ pub(crate) fn amdgpu_info_hw_ip(
     };
     unsafe { ioctl_raw(fd, DRM_IOCTL_AMDGPU_INFO, &mut info) }
         .map_err(|e| format!("DRM_IOCTL_AMDGPU_INFO(HW_IP_INFO) failed: {e}"))?;
+    Ok(out)
+}
+
+pub(crate) fn amdgpu_info_read_mmr_reg(fd: RawFd, dword_offset: u32) -> Result<u32, String> {
+    let mut out = 0u32;
+    let mut query_data = AmdGpuInfoQuery::default();
+    query_data.read_mmr_reg =
+        AmdGpuInfoReadMmrReg { dword_offset, count: 1, instance: 0xFFFF_FFFF, flags: 0 };
+    let mut info = AmdGpuInfo {
+        return_pointer: (&raw mut out) as u64,
+        return_size: core::mem::size_of::<u32>() as u32,
+        query: AMDGPU_INFO_READ_MMR_REG,
+        query_data,
+    };
+    unsafe { ioctl_raw(fd, DRM_IOCTL_AMDGPU_INFO, &mut info) }.map_err(|e| {
+        format!("DRM_IOCTL_AMDGPU_INFO(READ_MMR_REG, offset={dword_offset:#x}) failed: {e}")
+    })?;
     Ok(out)
 }
 

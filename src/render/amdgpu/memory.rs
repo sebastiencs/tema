@@ -22,6 +22,8 @@ use super::{
     va::{checked_align_up, VaAllocator, VaZone},
 };
 
+pub(crate) const GFX11_FOREIGN_VA_ALIGN_BYTES: u64 = 256 * 1024;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BoDomain {
     Vram,
@@ -489,7 +491,8 @@ impl AmdGpuDevice {
         }
 
         let va_flags = AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_MTYPE_DEFAULT;
-        let va_addr = match map_handle_va(self, handle, VaZone::Main, map_size, page_size, va_flags)
+        let va_align = page_size.max(GFX11_FOREIGN_VA_ALIGN_BYTES);
+        let va_addr = match map_handle_va(self, handle, VaZone::Main, map_size, va_align, va_flags)
         {
             Ok(va) => va,
             Err(err) => {
@@ -662,6 +665,7 @@ mod tests {
         assert!(bo2.is_foreign());
         let va = bo1.va().expect("imported PRIME BO must have VA");
         assert!(va >= ONE_TIB, "imported PRIME BO must be mapped in Main zone");
+        assert_eq!(va % GFX11_FOREIGN_VA_ALIGN_BYTES, 0);
 
         let handle = bo1.handle();
         drop(bo1);
