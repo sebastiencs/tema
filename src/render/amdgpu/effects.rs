@@ -1,0 +1,916 @@
+//! Visual effect preparation, rounded-rect mask uniforms, and multi-pass
+//! format-aware ping-pong blur PM4 recording for [`super::AmdGpuRenderer`].
+
+use std::rc::Rc;
+
+use crate::{
+    region::RectI,
+    render::{
+        blend::{padded_blur_rect, premul_color, shadow_coverage},
+        visual::{
+            blur_source_transform, shadow_geometry, BlurRegion, BlurVisualStyle, BorderGradient,
+            RoundedRing, ShadowVisualStyle,
+        },
+        EffectElement, RenderFrame, RendererError, TextureMask,
+    },
+    state::RootSurfaceClip,
+    transform::{output_projection, project_box, Mat3},
+};
+
+use super::{
+    descriptors::{
+        build_cb_color0_linear, build_sq_img_rsrc_linear, build_sq_img_samp_2d, CbColorTargetRegs,
+        LinearColorFormat, LinearSurfaceDesc, LinearTexFormat, SamplerFilter,
+        GFX11_LINEAR_ALIGN_BYTES, GFX11_MAX_DIM,
+    },
+    device::AmdGpuDevice,
+    memory::{BoDomain, GpuBo},
+    pipeline::{
+        emit_bind_color_target, emit_bind_shaders, emit_blend_mode, emit_draw_quad,
+        emit_gs_user_data, emit_ps_user_data, emit_scissor, ScissorRect,
+    },
+    pm4::Pm4Builder,
+    regs::BlendMode,
+    renderer::{amdgpu_scissor, framebuffer_rect, mat3_columns},
+    resources::TargetView,
+    shaders_basic::{Basic3dContext, QuadVertexUniforms},
+    shaders_effects::{
+        BlurPsUniforms, BorderPsUniforms, DimPsUniforms, EffectShaders, MaskedTexturePsUniforms,
+        ShadowPsUniforms,
+    },
+    va::VaZone,
+};
+
+pub(super) struct PreparedTexturedDraw {
+    pub quad_ubo_va: u64,
+    pub ps_ubo_va: Option<u64>,
+    pub img_rsrc: [u32; 8],
+    pub alpha: f32,
+    pub scissors: Vec<ScissorRect>,
+}
+
+pub(super) struct PreparedEffectDraw {
+    pub quad_ubo_va: u64,
+    pub ps_ubo_va: u64,
+    pub scissors: Vec<ScissorRect>,
+}
+
+pub(super) struct BlurSurfaceQuad {
+    pub quad_ubo_va: u64,
+    pub scissors: Vec<ScissorRect>,
+}
+
+pub(super) enum BlurCompositeKind {
+    Masked { quad_ubo_va: u64, ps_ubo_va: u64, scissors: Vec<ScissorRect> },
+    Surface { quads: Vec<BlurSurfaceQuad> },
+}
+
+pub(super) struct PreparedBlurOp {
+    pub bounds_width: u32,
+    pub bounds_height: u32,
+    pub passes: u8,
+    pub alpha: f32,
+    pub target_sample_rsrc: [u32; 8],
+    pub copy_quad_ubo_va: u64,
+    pub pass_quad_ubo_va: u64,
+    pub h_ubo_va: u64,
+    pub v_ubo_va: u64,
+    pub input_cb_regs: CbColorTargetRegs,
+    pub input_rsrc: [u32; 8],
+    pub scratch_a_cb_regs: CbColorTargetRegs,
+    pub scratch_a_rsrc: [u32; 8],
+    pub scratch_b_cb_regs: CbColorTargetRegs,
+    pub scratch_b_rsrc: [u32; 8],
+    pub composite: BlurCompositeKind,
+}
+
+pub(super) enum RenderOp {
+    Textured(PreparedTexturedDraw),
+    Border(PreparedEffectDraw),
+    Shadow(PreparedEffectDraw),
+    Dim(PreparedEffectDraw),
+    Blur(PreparedBlurOp),
+}
+
+struct BlurScratchTarget {
+    bo: GpuBo,
+    cb_regs: CbColorTargetRegs,
+    img_rsrc: [u32; 8],
+}
+
+fn rect_vec(rect: RectI) -> [f32; 4] {
+    [rect.x as f32, rect.y as f32, rect.width as f32, rect.height as f32]
+}
+
+pub(super) fn make_quad_uniforms(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    projection: Mat3,
+    tex_transform: Mat3,
+) -> QuadVertexUniforms {
+    let proj_cols = mat3_columns(project_box(x, y, w, h, projection));
+    let tex_cols = mat3_columns(tex_transform);
+    QuadVertexUniforms {
+        transform_c0: proj_cols[0],
+        transform_c1: proj_cols[1],
+        transform_c2: proj_cols[2],
+        tex_c0: tex_cols[0],
+        tex_c1: tex_cols[1],
+        tex_c2: tex_cols[2],
+        item_size: [w, h, 0.0, 0.0],
+    }
+}
+
+pub(super) fn masked_texture_ps_uniforms(
+    mask: &TextureMask,
+    alpha: f32,
+) -> MaskedTexturePsUniforms {
+    let (clip_mode, outer_rect, inner_rect, radii_powers) = match mask {
+        TextureMask::None => (0, [0.0; 4], [0.0; 4], [0.0, 0.0001, 0.0, 0.0001]),
+        TextureMask::RoundedClip { clip } => (
+            1,
+            rect_vec(clip.outer_rect),
+            [0.0; 4],
+            [clip.corner_radius.max(0) as f32, clip.rounding_power.get().max(0.0001), 0.0, 0.0001],
+        ),
+        TextureMask::FrameRing { ring } => (
+            2,
+            rect_vec(ring.outer.outer_rect),
+            rect_vec(ring.inner.outer_rect),
+            [
+                ring.outer.corner_radius.max(0) as f32,
+                ring.outer.rounding_power.get().max(0.0001),
+                ring.inner.corner_radius.max(0) as f32,
+                ring.inner.rounding_power.get().max(0.0001),
+            ],
+        ),
+        TextureMask::CornerRoundedClip { clip } => (
+            3,
+            rect_vec(clip.outer_rect),
+            [0.0; 4],
+            [clip.corner_radius.max(0) as f32, clip.rounding_power.get().max(0.0001), 0.0, 0.0001],
+        ),
+        TextureMask::RoundedClipUnderBorder { clip } => (
+            4,
+            rect_vec(clip.outer_rect),
+            [0.0; 4],
+            [clip.corner_radius.max(0) as f32, clip.rounding_power.get().max(0.0001), 0.0, 0.0001],
+        ),
+    };
+    MaskedTexturePsUniforms {
+        outer_rect,
+        inner_rect,
+        radii_powers,
+        params: [alpha, 0.0, 0.0, 0.0],
+        clip_mode_pad: [clip_mode, 0, 0, 0],
+    }
+}
+
+pub(super) fn effect_scissors(
+    target_w: i32,
+    target_h: i32,
+    frame: &RenderFrame<'_>,
+    bounds: RectI,
+) -> Option<Vec<ScissorRect>> {
+    let output_bounds = RectI::new(0, 0, target_w, target_h)?;
+    let mut clipped = frame.damage.clone();
+    clipped.intersect_rect(output_bounds);
+    clipped.intersect_rect(bounds);
+    if clipped.is_empty() {
+        return None;
+    }
+    let scissors = clipped
+        .rects()
+        .iter()
+        .filter_map(|rect| framebuffer_rect(target_h, *rect, frame.presentation_transform))
+        .filter_map(amdgpu_scissor)
+        .collect::<Vec<_>>();
+    if scissors.is_empty() {
+        None
+    } else {
+        Some(scissors)
+    }
+}
+
+pub(super) fn blur_snapshot_bounds(
+    target_w: i32,
+    target_h: i32,
+    reference: Option<(i32, i32)>,
+    clip: RootSurfaceClip,
+    style: BlurVisualStyle,
+) -> Option<RectI> {
+    let (reference_width, reference_height) = reference.unwrap_or((target_w, target_h));
+    let reference_bounds = RectI::new(0, 0, reference_width, reference_height)?;
+    let target_bounds = RectI::new(0, 0, target_w, target_h)?;
+    let padded = padded_blur_rect(clip.outer_rect, style)?;
+    padded
+        .intersection(reference_bounds)?
+        .intersection(target_bounds)
+}
+
+fn upload_ubo_bytes_with_va(
+    ctx: &Basic3dContext,
+    bytes: &[u8],
+    ubo_bos: &mut Vec<GpuBo>,
+    label: &str,
+) -> Result<u64, RendererError> {
+    let bo = ctx.upload_ubo_bytes(bytes).map_err(|e| {
+        log::warn!("amdgpu {label} UBO upload failed: {e}");
+        RendererError::RenderFailed
+    })?;
+    let va = bo.va().ok_or(RendererError::RenderFailed)?;
+    ubo_bos.push(bo);
+    Ok(va)
+}
+
+pub(super) fn upload_quad_ubo_with_va(
+    ctx: &Basic3dContext,
+    ubo: &QuadVertexUniforms,
+    ubo_bos: &mut Vec<GpuBo>,
+    label: &str,
+) -> Result<u64, RendererError> {
+    upload_ubo_bytes_with_va(ctx, &ubo.to_le_bytes(), ubo_bos, label)
+}
+
+fn prepare_border(
+    ctx: &Basic3dContext,
+    target_w: i32,
+    target_h: i32,
+    projection: Mat3,
+    frame: &RenderFrame<'_>,
+    ring: RoundedRing,
+    gradient: BorderGradient,
+    alpha: u8,
+    ubo_bos: &mut Vec<GpuBo>,
+) -> Result<Option<RenderOp>, RendererError> {
+    let bounds = ring.outer.outer_rect;
+    let Some(scissors) = effect_scissors(target_w, target_h, frame, bounds) else {
+        return Ok(None);
+    };
+    let bw = bounds.width as f32;
+    let bh = bounds.height as f32;
+    let quad_ubo =
+        make_quad_uniforms(bounds.x as f32, bounds.y as f32, bw, bh, projection, Mat3::identity());
+    let quad_ubo_va = upload_quad_ubo_with_va(ctx, &quad_ubo, ubo_bos, "border quad")?;
+
+    let angle_rad = (gradient.angle_degrees as f32).to_radians();
+    let ps_ubo = BorderPsUniforms {
+        outer_rect: [0.0, 0.0, bw, bh],
+        inner_rect: [
+            ring.inner.outer_rect.x.saturating_sub(bounds.x) as f32,
+            ring.inner.outer_rect.y.saturating_sub(bounds.y) as f32,
+            ring.inner.outer_rect.width as f32,
+            ring.inner.outer_rect.height as f32,
+        ],
+        radii_powers: [
+            ring.outer.corner_radius.max(0) as f32,
+            ring.outer.rounding_power.get().max(0.0001),
+            ring.inner.corner_radius.max(0) as f32,
+            ring.inner.rounding_power.get().max(0.0001),
+        ],
+        gradient_start: premul_color(gradient.start_color, frame.linear_blend),
+        gradient_end: premul_color(gradient.end_color, frame.linear_blend),
+        item_and_dir: [bw.max(1.0), bh.max(1.0), angle_rad.cos(), angle_rad.sin()],
+        alpha_pad: [f32::from(alpha) / 255.0, 0.0, 0.0, 0.0],
+    };
+    let ps_ubo_va = upload_ubo_bytes_with_va(ctx, &ps_ubo.to_le_bytes(), ubo_bos, "border ps")?;
+
+    Ok(Some(RenderOp::Border(PreparedEffectDraw { quad_ubo_va, ps_ubo_va, scissors })))
+}
+
+fn prepare_shadow(
+    ctx: &Basic3dContext,
+    target_w: i32,
+    target_h: i32,
+    projection: Mat3,
+    frame: &RenderFrame<'_>,
+    clip: RootSurfaceClip,
+    style: ShadowVisualStyle,
+    alpha: u8,
+    ubo_bos: &mut Vec<GpuBo>,
+) -> Result<Option<RenderOp>, RendererError> {
+    let Some(geom) = shadow_geometry(clip, style) else {
+        return Ok(None);
+    };
+    let bounds = geom.bounds;
+    let Some(scissors) = effect_scissors(target_w, target_h, frame, bounds) else {
+        return Ok(None);
+    };
+    let bw = bounds.width as f32;
+    let bh = bounds.height as f32;
+    let quad_ubo =
+        make_quad_uniforms(bounds.x as f32, bounds.y as f32, bw, bh, projection, Mat3::identity());
+    let quad_ubo_va = upload_quad_ubo_with_va(ctx, &quad_ubo, ubo_bos, "shadow quad")?;
+
+    let ps_ubo = ShadowPsUniforms {
+        inner_rect: rect_vec(geom.inner_rect),
+        shadow_color: shadow_coverage(style.color, alpha, frame.linear_blend),
+        params: [
+            clip.corner_radius.max(0) as f32,
+            clip.rounding_power.get().max(0.0001),
+            geom.shadow_range as f32,
+            style.power.get(),
+        ],
+    };
+    let ps_ubo_va = upload_ubo_bytes_with_va(ctx, &ps_ubo.to_le_bytes(), ubo_bos, "shadow ps")?;
+
+    Ok(Some(RenderOp::Shadow(PreparedEffectDraw { quad_ubo_va, ps_ubo_va, scissors })))
+}
+
+fn prepare_dim(
+    ctx: &Basic3dContext,
+    target_w: i32,
+    target_h: i32,
+    projection: Mat3,
+    frame: &RenderFrame<'_>,
+    clip: RootSurfaceClip,
+    alpha: u8,
+    ubo_bos: &mut Vec<GpuBo>,
+) -> Result<Option<RenderOp>, RendererError> {
+    let bounds = clip.outer_rect;
+    let Some(scissors) = effect_scissors(target_w, target_h, frame, bounds) else {
+        return Ok(None);
+    };
+    let bw = bounds.width as f32;
+    let bh = bounds.height as f32;
+    let quad_ubo =
+        make_quad_uniforms(bounds.x as f32, bounds.y as f32, bw, bh, projection, Mat3::identity());
+    let quad_ubo_va = upload_quad_ubo_with_va(ctx, &quad_ubo, ubo_bos, "dim quad")?;
+
+    let ps_ubo = DimPsUniforms {
+        outer_rect: [0.0, 0.0, bw, bh],
+        params: [
+            clip.corner_radius.max(0) as f32,
+            clip.rounding_power.get().max(0.0001),
+            f32::from(alpha) / 255.0,
+            0.0,
+        ],
+    };
+    let ps_ubo_va = upload_ubo_bytes_with_va(ctx, &ps_ubo.to_le_bytes(), ubo_bos, "dim ps")?;
+
+    Ok(Some(RenderOp::Dim(PreparedEffectDraw { quad_ubo_va, ps_ubo_va, scissors })))
+}
+
+fn allocate_blur_scratch(
+    device: &Rc<AmdGpuDevice>,
+    width: u32,
+    height: u32,
+    format: LinearColorFormat,
+) -> Result<[BlurScratchTarget; 3], RendererError> {
+    if width == 0 || height == 0 || width > GFX11_MAX_DIM || height > GFX11_MAX_DIM {
+        return Err(RendererError::RenderFailed);
+    }
+    let bpp = format.bytes_per_pixel();
+    let stride_u64 = u64::from(width)
+        .checked_mul(u64::from(bpp))
+        .ok_or(RendererError::RenderFailed)?
+        .next_multiple_of(GFX11_LINEAR_ALIGN_BYTES);
+    let stride_bytes = u32::try_from(stride_u64).map_err(|_| RendererError::RenderFailed)?;
+    let size = u64::from(stride_bytes)
+        .checked_mul(u64::from(height))
+        .ok_or(RendererError::RenderFailed)?
+        .max(4096);
+    let cb_and_sample_fmt =
+        if format == LinearColorFormat::Xrgb8888 { LinearColorFormat::Argb8888 } else { format };
+
+    let mut targets = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let bo = device
+            .alloc_bo(BoDomain::Vram, VaZone::Main, size, GFX11_LINEAR_ALIGN_BYTES, false, false)
+            .map_err(|e| {
+                log::warn!("amdgpu blur scratch BO allocation failed: {e}");
+                RendererError::RenderFailed
+            })?;
+        let va = bo.va().ok_or(RendererError::RenderFailed)?;
+        let surface = LinearSurfaceDesc { va, width, height, stride_bytes };
+        let cb_regs = build_cb_color0_linear(surface, cb_and_sample_fmt).map_err(|e| {
+            log::warn!("amdgpu blur scratch CB descriptor failed: {e}");
+            RendererError::RenderFailed
+        })?;
+        let img_rsrc = build_sq_img_rsrc_linear(surface, LinearTexFormat::Color(cb_and_sample_fmt))
+            .map_err(|e| {
+                log::warn!("amdgpu blur scratch SQ_IMG_RSRC failed: {e}");
+                RendererError::RenderFailed
+            })?;
+        targets.push(BlurScratchTarget { bo, cb_regs, img_rsrc });
+    }
+    let mut iter = targets.into_iter();
+    let input = iter.next().ok_or(RendererError::RenderFailed)?;
+    let scratch_a = iter.next().ok_or(RendererError::RenderFailed)?;
+    let scratch_b = iter.next().ok_or(RendererError::RenderFailed)?;
+    Ok([input, scratch_a, scratch_b])
+}
+
+fn prepare_blur_common(
+    ctx: &Basic3dContext,
+    target_view: &TargetView,
+    frame: &RenderFrame<'_>,
+    bounds: RectI,
+    style: BlurVisualStyle,
+    alpha: u8,
+    composite: BlurCompositeKind,
+    ubo_bos: &mut Vec<GpuBo>,
+    scratch_bos: &mut Vec<GpuBo>,
+) -> Result<Option<RenderOp>, RendererError> {
+    let tw = target_view.surface.width;
+    let th = target_view.surface.height;
+    let th_i32 = th as i32;
+    let Some(copy_rect) = framebuffer_rect(th_i32, bounds, frame.presentation_transform) else {
+        return Ok(None);
+    };
+    if amdgpu_scissor(copy_rect).is_none() {
+        return Ok(None);
+    }
+    let bw = u32::try_from(bounds.width).map_err(|_| RendererError::RenderFailed)?;
+    let bh = u32::try_from(bounds.height).map_err(|_| RendererError::RenderFailed)?;
+
+    let [input, scratch_a, scratch_b] =
+        allocate_blur_scratch(&ctx.device, bw, bh, target_view.format)?;
+    let sample_fmt = if target_view.format == LinearColorFormat::Xrgb8888 {
+        LinearColorFormat::Argb8888
+    } else {
+        target_view.format
+    };
+    let target_sample_rsrc =
+        build_sq_img_rsrc_linear(target_view.surface, LinearTexFormat::Color(sample_fmt))
+            .map_err(|_| RendererError::RenderFailed)?;
+
+    let copy_quad_ubo = QuadVertexUniforms {
+        transform_c0: [2.0, 0.0, 0.0, 0.0],
+        transform_c1: [0.0, 2.0, 0.0, 0.0],
+        transform_c2: [-1.0, -1.0, 0.0, 0.0],
+        tex_c0: [copy_rect.width as f32 / tw as f32, 0.0, 0.0, 0.0],
+        tex_c1: [0.0, copy_rect.height as f32 / th as f32, 0.0, 0.0],
+        tex_c2: [copy_rect.x as f32 / tw as f32, copy_rect.y as f32 / th as f32, 0.0, 0.0],
+        item_size: [copy_rect.width as f32, copy_rect.height as f32, 0.0, 0.0],
+    };
+    let copy_quad_ubo_va = upload_quad_ubo_with_va(ctx, &copy_quad_ubo, ubo_bos, "blur copy quad")?;
+
+    let blur_proj = output_projection(bw as f32, bh as f32, frame.presentation_transform);
+    let pass_quad_ubo =
+        make_quad_uniforms(0.0, 0.0, bw as f32, bh as f32, blur_proj, Mat3::identity());
+    let pass_quad_ubo_va = upload_quad_ubo_with_va(ctx, &pass_quad_ubo, ubo_bos, "blur pass quad")?;
+
+    let texel_w = 1.0 / bw as f32;
+    let texel_h = 1.0 / bh as f32;
+    let radius = (style.radius.max(1) as f32).max(1.0);
+    let h_ubo = BlurPsUniforms {
+        dir_texel: [1.0, 0.0, texel_w, texel_h],
+        radius_pad: [radius, 0.0, 0.0, 0.0],
+    };
+    let v_ubo = BlurPsUniforms {
+        dir_texel: [0.0, 1.0, texel_w, texel_h],
+        radius_pad: [radius, 0.0, 0.0, 0.0],
+    };
+    let h_ubo_va = upload_ubo_bytes_with_va(ctx, &h_ubo.to_le_bytes(), ubo_bos, "blur H ps")?;
+    let v_ubo_va = upload_ubo_bytes_with_va(ctx, &v_ubo.to_le_bytes(), ubo_bos, "blur V ps")?;
+
+    let input_cb_regs = input.cb_regs;
+    let input_rsrc = input.img_rsrc;
+    let scratch_a_cb_regs = scratch_a.cb_regs;
+    let scratch_a_rsrc = scratch_a.img_rsrc;
+    let scratch_b_cb_regs = scratch_b.cb_regs;
+    let scratch_b_rsrc = scratch_b.img_rsrc;
+    scratch_bos.push(input.bo);
+    scratch_bos.push(scratch_a.bo);
+    scratch_bos.push(scratch_b.bo);
+
+    Ok(Some(RenderOp::Blur(PreparedBlurOp {
+        bounds_width: bw,
+        bounds_height: bh,
+        passes: style.passes.max(1),
+        alpha: f32::from(alpha) / 255.0,
+        target_sample_rsrc,
+        copy_quad_ubo_va,
+        pass_quad_ubo_va,
+        h_ubo_va,
+        v_ubo_va,
+        input_cb_regs,
+        input_rsrc,
+        scratch_a_cb_regs,
+        scratch_a_rsrc,
+        scratch_b_cb_regs,
+        scratch_b_rsrc,
+        composite,
+    })))
+}
+
+fn prepare_window_blur(
+    ctx: &Basic3dContext,
+    target_view: &TargetView,
+    projection: Mat3,
+    frame: &RenderFrame<'_>,
+    ring: RoundedRing,
+    style: BlurVisualStyle,
+    alpha: u8,
+    ubo_bos: &mut Vec<GpuBo>,
+    scratch_bos: &mut Vec<GpuBo>,
+) -> Result<Option<RenderOp>, RendererError> {
+    let tw = target_view.surface.width as i32;
+    let th = target_view.surface.height as i32;
+    let Some(bounds) = blur_snapshot_bounds(tw, th, frame.blur_reference, ring.outer, style) else {
+        return Ok(None);
+    };
+    let Some(scissors) = effect_scissors(tw, th, frame, bounds) else {
+        return Ok(None);
+    };
+
+    let translated_mask = TextureMask::FrameRing {
+        ring: RoundedRing {
+            outer: RootSurfaceClip::new(
+                ring.outer
+                    .outer_rect
+                    .translate(bounds.x.saturating_neg(), bounds.y.saturating_neg()),
+                ring.outer.corner_radius,
+                ring.outer.rounding_power,
+            ),
+            inner: RootSurfaceClip::new(
+                ring.inner
+                    .outer_rect
+                    .translate(bounds.x.saturating_neg(), bounds.y.saturating_neg()),
+                ring.inner.corner_radius,
+                ring.inner.rounding_power,
+            ),
+        },
+    };
+    let blur_alpha = f32::from(alpha) / 255.0;
+    let quad_ubo = make_quad_uniforms(
+        bounds.x as f32,
+        bounds.y as f32,
+        bounds.width as f32,
+        bounds.height as f32,
+        projection,
+        Mat3::identity(),
+    );
+    let quad_ubo_va = upload_quad_ubo_with_va(ctx, &quad_ubo, ubo_bos, "window blur quad")?;
+    let ps_ubo = masked_texture_ps_uniforms(&translated_mask, blur_alpha);
+    let ps_ubo_va =
+        upload_ubo_bytes_with_va(ctx, &ps_ubo.to_le_bytes(), ubo_bos, "window blur mask")?;
+
+    prepare_blur_common(
+        ctx,
+        target_view,
+        frame,
+        bounds,
+        style,
+        alpha,
+        BlurCompositeKind::Masked { quad_ubo_va, ps_ubo_va, scissors },
+        ubo_bos,
+        scratch_bos,
+    )
+}
+
+fn surviving_surface_blur_rects(
+    target_w: i32,
+    target_h: i32,
+    frame: &RenderFrame<'_>,
+    region: &BlurRegion,
+) -> Option<(RectI, Vec<(RectI, Vec<ScissorRect>)>)> {
+    let output_bounds = RectI::new(0, 0, target_w, target_h)?;
+    let bounds = region.bounds.intersection(output_bounds)?;
+    let mut surviving = Vec::new();
+    for rect in region.rects.iter().copied() {
+        let Some(rect) = rect.intersection(bounds) else {
+            continue;
+        };
+        let Some(scissors) = effect_scissors(target_w, target_h, frame, rect) else {
+            continue;
+        };
+        surviving.push((rect, scissors));
+    }
+    if surviving.is_empty() {
+        None
+    } else {
+        Some((bounds, surviving))
+    }
+}
+
+fn prepare_surface_blur(
+    ctx: &Basic3dContext,
+    target_view: &TargetView,
+    projection: Mat3,
+    frame: &RenderFrame<'_>,
+    region: &BlurRegion,
+    style: BlurVisualStyle,
+    alpha: u8,
+    ubo_bos: &mut Vec<GpuBo>,
+    scratch_bos: &mut Vec<GpuBo>,
+) -> Result<Option<RenderOp>, RendererError> {
+    let tw = target_view.surface.width as i32;
+    let th = target_view.surface.height as i32;
+    let Some((bounds, surviving)) = surviving_surface_blur_rects(tw, th, frame, region) else {
+        return Ok(None);
+    };
+
+    let mut quads = Vec::with_capacity(surviving.len());
+    for (rect, scissors) in surviving {
+        let quad_ubo = make_quad_uniforms(
+            rect.x as f32,
+            rect.y as f32,
+            rect.width as f32,
+            rect.height as f32,
+            projection,
+            blur_source_transform(bounds, rect),
+        );
+        let quad_ubo_va = upload_quad_ubo_with_va(ctx, &quad_ubo, ubo_bos, "surface blur quad")?;
+        quads.push(BlurSurfaceQuad { quad_ubo_va, scissors });
+    }
+
+    prepare_blur_common(
+        ctx,
+        target_view,
+        frame,
+        bounds,
+        style,
+        alpha,
+        BlurCompositeKind::Surface { quads },
+        ubo_bos,
+        scratch_bos,
+    )
+}
+
+pub(super) fn prepare_effect(
+    ctx: &Basic3dContext,
+    target_view: &TargetView,
+    projection: Mat3,
+    frame: &RenderFrame<'_>,
+    element: &EffectElement,
+    ubo_bos: &mut Vec<GpuBo>,
+    scratch_bos: &mut Vec<GpuBo>,
+) -> Result<Option<RenderOp>, RendererError> {
+    let tw = target_view.surface.width as i32;
+    let th = target_view.surface.height as i32;
+    match element {
+        EffectElement::WindowBorder { ring, gradient, alpha } => {
+            prepare_border(ctx, tw, th, projection, frame, *ring, *gradient, *alpha, ubo_bos)
+        }
+        EffectElement::WindowShadow { clip, style, alpha } => {
+            prepare_shadow(ctx, tw, th, projection, frame, *clip, *style, *alpha, ubo_bos)
+        }
+        EffectElement::DimOverlay { clip, alpha } => {
+            prepare_dim(ctx, tw, th, projection, frame, *clip, *alpha, ubo_bos)
+        }
+        EffectElement::WindowBlurBackdrop { ring, style, alpha } => prepare_window_blur(
+            ctx,
+            target_view,
+            projection,
+            frame,
+            *ring,
+            *style,
+            *alpha,
+            ubo_bos,
+            scratch_bos,
+        ),
+        EffectElement::SurfaceBlurBackdrop { region, style, alpha } => prepare_surface_blur(
+            ctx,
+            target_view,
+            projection,
+            frame,
+            region,
+            *style,
+            *alpha,
+            ubo_bos,
+            scratch_bos,
+        ),
+    }
+}
+
+pub(super) fn emit_gs_user_data_ubo(pm4: &mut Pm4Builder, attr_rsrc: &[u32; 4], ubo_va: u64) {
+    emit_gs_user_data(
+        pm4,
+        0,
+        &[
+            attr_rsrc[0],
+            attr_rsrc[1],
+            attr_rsrc[2],
+            attr_rsrc[3],
+            ubo_va as u32,
+            (ubo_va >> 32) as u32,
+        ],
+    );
+}
+
+pub(super) fn emit_ps_tex_user_data(
+    pm4: &mut Pm4Builder,
+    img_rsrc: &[u32; 8],
+    samp: &[u32; 4],
+    alpha: f32,
+    force_opaque_alpha: u32,
+) {
+    let mut ps_data = [0u32; 14];
+    ps_data[..8].copy_from_slice(img_rsrc);
+    ps_data[8..12].copy_from_slice(samp);
+    ps_data[12] = alpha.to_bits();
+    ps_data[13] = force_opaque_alpha;
+    emit_ps_user_data(pm4, 0, &ps_data);
+}
+
+pub(super) fn emit_ps_img_ubo_user_data(
+    pm4: &mut Pm4Builder,
+    img_rsrc: &[u32; 8],
+    samp: &[u32; 4],
+    ps_ubo_va: u64,
+) {
+    let mut ps_data = [0u32; 14];
+    ps_data[..8].copy_from_slice(img_rsrc);
+    ps_data[8..12].copy_from_slice(samp);
+    ps_data[12] = ps_ubo_va as u32;
+    ps_data[13] = (ps_ubo_va >> 32) as u32;
+    emit_ps_user_data(pm4, 0, &ps_data);
+}
+
+pub(super) fn emit_blur_op(
+    pm4: &mut Pm4Builder,
+    ctx: &Basic3dContext,
+    effect_shaders: &EffectShaders,
+    target_view: &TargetView,
+    op: &PreparedBlurOp,
+) {
+    let attr_rsrc = ctx.attr_ring.buf_rsrc();
+    let tw = target_view.surface.width;
+    let th = target_view.surface.height;
+    let bw = op.bounds_width;
+    let bh = op.bounds_height;
+    let samp_nearest = build_sq_img_samp_2d(SamplerFilter::Nearest);
+    let samp_linear = build_sq_img_samp_2d(SamplerFilter::Linear);
+
+    // Flush prior draws on `target` to L2/VRAM before copying out.
+    pm4.pws_cb_flush_and_wait(false, false);
+
+    // Copy target[copy_rect] -> input_bo.
+    emit_bind_color_target(pm4, &op.input_cb_regs, bw, bh);
+    emit_bind_shaders(pm4, &ctx.gs_1_param, &ctx.ps_tex_fp16);
+    emit_blend_mode(pm4, BlendMode::None);
+    emit_gs_user_data_ubo(pm4, &attr_rsrc, op.copy_quad_ubo_va);
+    emit_ps_tex_user_data(pm4, &op.target_sample_rsrc, &samp_nearest, 1.0, 0);
+    emit_draw_quad(pm4);
+    pm4.pws_cb_flush_and_wait(false, false);
+
+    // Ping-pong separable Gaussian passes.
+    emit_bind_shaders(pm4, &ctx.gs_1_param, &effect_shaders.ps_blur);
+    emit_blend_mode(pm4, BlendMode::None);
+    emit_gs_user_data_ubo(pm4, &attr_rsrc, op.pass_quad_ubo_va);
+
+    let pass_count = op.passes.max(1);
+    for pass_idx in 0..pass_count {
+        let h_src_rsrc = if pass_idx == 0 { &op.input_rsrc } else { &op.scratch_b_rsrc };
+        emit_bind_color_target(pm4, &op.scratch_a_cb_regs, bw, bh);
+        emit_ps_img_ubo_user_data(pm4, h_src_rsrc, &samp_linear, op.h_ubo_va);
+        emit_draw_quad(pm4);
+        pm4.pws_cb_flush_and_wait(false, false);
+
+        emit_bind_color_target(pm4, &op.scratch_b_cb_regs, bw, bh);
+        emit_ps_img_ubo_user_data(pm4, &op.scratch_a_rsrc, &samp_linear, op.v_ubo_va);
+        emit_draw_quad(pm4);
+        pm4.pws_cb_flush_and_wait(false, false);
+    }
+
+    // Rebind target and composite scratch_b_bo.
+    emit_bind_color_target(pm4, &target_view.cb_regs, tw, th);
+    emit_blend_mode(pm4, BlendMode::Premultiplied);
+    match &op.composite {
+        BlurCompositeKind::Masked { quad_ubo_va, ps_ubo_va, scissors } => {
+            emit_bind_shaders(pm4, &ctx.gs_1_param, &effect_shaders.ps_masked_tex);
+            emit_gs_user_data_ubo(pm4, &attr_rsrc, *quad_ubo_va);
+            emit_ps_img_ubo_user_data(pm4, &op.scratch_b_rsrc, &samp_linear, *ps_ubo_va);
+            for &scissor in scissors {
+                emit_scissor(pm4, scissor);
+                emit_draw_quad(pm4);
+            }
+        }
+        BlurCompositeKind::Surface { quads } => {
+            emit_bind_shaders(pm4, &ctx.gs_1_param, &ctx.ps_tex_fp16);
+            emit_ps_tex_user_data(pm4, &op.scratch_b_rsrc, &samp_linear, op.alpha, 0);
+            for quad in quads {
+                emit_gs_user_data_ubo(pm4, &attr_rsrc, quad.quad_ubo_va);
+                for &scissor in &quad.scissors {
+                    emit_scissor(pm4, scissor);
+                    emit_draw_quad(pm4);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::{
+            config::RoundingPower,
+            region::DamageRegion,
+            render::{
+                amdgpu::{
+                    open_test_navi31,
+                    resources::{create_offscreen_target, resolve_target},
+                },
+                OutputFrameRecipe, RenderSyncMode,
+            },
+            transform::OutputPresentationTransform,
+        },
+    };
+
+    #[test]
+    fn effects_mask_uniforms_and_blur_bounds_match_spec() {
+        let power2 = RoundingPower::DEFAULT;
+        let power3 = RoundingPower::sanitize(3.0);
+        let outer = RectI::new(10, 20, 100, 80).expect("outer rect");
+        let inner = RectI::new(14, 24, 92, 72).expect("inner rect");
+        let clip = RootSurfaceClip::new(outer, 12, power2);
+        let ring = RoundedRing {
+            outer: RootSurfaceClip::new(outer, 14, power2),
+            inner: RootSurfaceClip::new(inner, 10, power3),
+        };
+
+        let u0 = masked_texture_ps_uniforms(&TextureMask::None, 0.5);
+        assert_eq!(u0.clip_mode_pad, [0, 0, 0, 0]);
+        assert_eq!(u0.params, [0.5, 0.0, 0.0, 0.0]);
+
+        let u1 = masked_texture_ps_uniforms(&TextureMask::RoundedClip { clip }, 0.75);
+        assert_eq!(u1.clip_mode_pad, [1, 0, 0, 0]);
+        assert_eq!(u1.outer_rect, [10.0, 20.0, 100.0, 80.0]);
+        assert_eq!(u1.radii_powers, [12.0, power2.get(), 0.0, 0.0001]);
+        assert_eq!(u1.params[0], 0.75);
+
+        let u2 = masked_texture_ps_uniforms(&TextureMask::FrameRing { ring }, 1.0);
+        assert_eq!(u2.clip_mode_pad, [2, 0, 0, 0]);
+        assert_eq!(u2.outer_rect, [10.0, 20.0, 100.0, 80.0]);
+        assert_eq!(u2.inner_rect, [14.0, 24.0, 92.0, 72.0]);
+        assert_eq!(u2.radii_powers, [14.0, power2.get(), 10.0, power3.get()]);
+
+        let u3 = masked_texture_ps_uniforms(&TextureMask::CornerRoundedClip { clip }, 0.25);
+        assert_eq!(u3.clip_mode_pad, [3, 0, 0, 0]);
+        assert_eq!(u3.outer_rect, [10.0, 20.0, 100.0, 80.0]);
+        assert_eq!(u3.params[0], 0.25);
+
+        let u4 = masked_texture_ps_uniforms(&TextureMask::RoundedClipUnderBorder { clip }, 0.8);
+        assert_eq!(u4.clip_mode_pad, [4, 0, 0, 0]);
+        assert_eq!(u4.outer_rect, [10.0, 20.0, 100.0, 80.0]);
+        assert_eq!(u4.params[0], 0.8);
+
+        // blur_snapshot_bounds clamping to blur_reference and target bounds:
+        let style = BlurVisualStyle { radius: 4, passes: 2 }; // padding = 4 * 2 * 4 = 32
+        let win_clip = RootSurfaceClip::new(RectI::new(10, 10, 40, 30).expect("win"), 0, power2);
+        // Padded is (-22, -22, 104, 94) => x2=82, y2=72.
+        // Clamped to blur_reference (60, 50) and target (100, 100) => (0, 0, 60, 50).
+        assert_eq!(
+            blur_snapshot_bounds(100, 100, Some((60, 50)), win_clip, style),
+            Some(RectI::new(0, 0, 60, 50).expect("clamped ref"))
+        );
+        // When target is smaller than blur_reference:
+        assert_eq!(
+            blur_snapshot_bounds(45, 35, Some((200, 200)), win_clip, style),
+            Some(RectI::new(0, 0, 45, 35).expect("clamped target"))
+        );
+        // Completely outside blur_reference -> None:
+        let offscreen_clip =
+            RootSurfaceClip::new(RectI::new(200, 200, 10, 10).expect("off"), 0, power2);
+        assert_eq!(blur_snapshot_bounds(300, 300, Some((50, 50)), offscreen_clip, style), None);
+
+        // SurfaceBlurBackdrop empty-scissor skip (both pure helper & full prepare_effect if GPU present):
+        let region = BlurRegion {
+            bounds: RectI::new(0, 0, 40, 40).expect("region bounds"),
+            rects: Rc::from(vec![
+                RectI::new(0, 0, 10, 10).expect("r1"),
+                RectI::new(20, 20, 10, 10).expect("r2"),
+            ]),
+        };
+        let disjoint_damage = DamageRegion::from_rect(RectI::new(10, 10, 10, 10).expect("gap"));
+        let empty_recipe = OutputFrameRecipe { elements: Vec::new() };
+        let frame = RenderFrame {
+            recipe: &empty_recipe,
+            damage: &disjoint_damage,
+            preserve_contents: true,
+            presentation_transform: OutputPresentationTransform::FlipY,
+            sync_mode: RenderSyncMode::BlockingFinishFallback,
+            clear_color: None,
+            blur_reference: None,
+            linear_blend: None,
+        };
+        assert!(surviving_surface_blur_rects(64, 64, &frame, &region).is_none());
+
+        if let Some(dev) = open_test_navi31() {
+            let ctx = Basic3dContext::new(Rc::clone(&dev)).expect("Basic3dContext");
+            let target = create_offscreen_target(&dev, 64, 64).expect("offscreen");
+            let target_view = resolve_target(&target, dev.device_id(), RendererError::RenderFailed)
+                .expect("resolve_target");
+            let mut ubo_bos = Vec::new();
+            let mut scratch_bos = Vec::new();
+            let op = prepare_effect(
+                &ctx,
+                &target_view,
+                output_projection(64.0, 64.0, OutputPresentationTransform::FlipY),
+                &frame,
+                &EffectElement::SurfaceBlurBackdrop { region, style, alpha: 255 },
+                &mut ubo_bos,
+                &mut scratch_bos,
+            )
+            .expect("prepare_effect");
+            assert!(op.is_none());
+            assert!(ubo_bos.is_empty());
+            assert!(scratch_bos.is_empty());
+        }
+    }
+}

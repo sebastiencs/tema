@@ -1,5 +1,6 @@
 pub mod descriptors;
 pub mod device;
+pub mod effects;
 pub mod ioctl;
 pub mod memory;
 pub mod pipeline;
