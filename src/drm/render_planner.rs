@@ -88,6 +88,8 @@ pub(super) fn collect_output_render_plan(
             damage_live_workspace_transition(&mut frame.damage, true, bounds);
         }
     }
+    let captured_frame_callbacks =
+        super::take_plan_frame_callbacks(state, logical_output_id, &frame.in_frame_surfaces);
     // The frame scene is already physical, so it must not be matched against the
     // logical layout. This plan is always for `logical_output_id`.
     super::OutputRenderPlan {
@@ -95,6 +97,7 @@ pub(super) fn collect_output_render_plan(
         global_bounds,
         local_origin: (global_bounds.x, global_bounds.y),
         cursor_animation_delay_msec,
+        captured_frame_callbacks,
         frame,
     }
 }
@@ -119,7 +122,7 @@ pub(super) fn build_frame_plan(
         &mut frame_elements,
         cursor_plane.is_some(),
     );
-    let (scene, frame_callback_surfaces, presentation_feedbacks) =
+    let (scene, in_frame_surfaces, presentation_feedbacks) =
         super::collect_submission_metadata(&items, &software_cursor_items);
     let has_effects = frame_elements
         .iter()
@@ -212,7 +215,7 @@ pub(super) fn build_frame_plan(
         software_cursor_items,
         frame_elements,
         scene,
-        frame_callback_surfaces,
+        in_frame_surfaces,
         presentation_feedbacks,
         damage: base_damage,
         direct_scanout,
@@ -281,11 +284,14 @@ fn collect_protected_output_render_plan(
             true,
         )
     };
+    let captured_frame_callbacks =
+        super::take_plan_frame_callbacks(state, logical_output_id, &frame.in_frame_surfaces);
     super::OutputRenderPlan {
         output_id: Some(logical_output_id),
         global_bounds,
         local_origin: (global_bounds.x, global_bounds.y),
         cursor_animation_delay_msec: None,
+        captured_frame_callbacks,
         frame,
     }
 }

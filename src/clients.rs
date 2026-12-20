@@ -1284,8 +1284,8 @@ pub enum ClientAction {
     CompleteBufferReleaseCallbacks {
         callbacks: Vec<Resolved<WlCallbackId>>,
     },
-    CompleteSurfaceFrameCallbacks {
-        surfaces: Vec<Resolved<WlSurfaceId>>,
+    CompleteFrameCallbacks {
+        callbacks: Vec<Resolved<WlCallbackId>>,
         time_msec: u32,
     },
     SendSessionLockLocked,
@@ -2947,37 +2947,6 @@ impl Client {
         }
     }
 
-    fn complete_surface_frame_callbacks(
-        &mut self,
-        state: &mut State,
-        dispatcher: &mut ClientDispatcher,
-        surfaces: Vec<Resolved<WlSurfaceId>>,
-        time_msec: u32,
-    ) {
-        let display = WlDisplay::default();
-        for surface in surfaces {
-            if !surface.exists(state) {
-                continue;
-            }
-            let callbacks = {
-                let Some(surface) = surface.try_ref_mut(state) else {
-                    continue;
-                };
-                surface.take_frame_callbacks()
-            };
-            for callback_id in callbacks {
-                if !callback_id.exists(state) {
-                    continue;
-                }
-                {
-                    let callback = callback_id.rref(state);
-                    callback.done(time_msec, dispatcher);
-                }
-                self.delete_id(&display, state, dispatcher, callback_id.wayland_id().into());
-            }
-        }
-    }
-
     fn output_resources_for_feedback(&self, state: &State, output_id: OutputId) -> Vec<WaylandId> {
         self.output_object_ids_for_output(state, output_id)
             .into_iter()
@@ -4564,8 +4533,16 @@ impl Model for Client {
                     self.delete_id(&display, state, &mut dispatcher, callback.wayland_id().into());
                 }
             }
-            CompleteSurfaceFrameCallbacks { surfaces, time_msec } => {
-                self.complete_surface_frame_callbacks(state, &mut dispatcher, surfaces, time_msec);
+            CompleteFrameCallbacks { callbacks, time_msec } => {
+                use crate::wayland_objects::wl_display::WlDisplay;
+                let display = WlDisplay::default();
+                for callback in callbacks {
+                    if !callback.exists(state) {
+                        continue;
+                    }
+                    callback.rref(state).done(time_msec, &mut dispatcher);
+                    self.delete_id(&display, state, &mut dispatcher, callback.wayland_id().into());
+                }
             }
             SendSessionLockLocked => {
                 if let Some(lock) = state.session_lock.lock() {

@@ -57,7 +57,7 @@ use crate::{
 use crate::{
     clients::{ClientAction, ClientId, ClientManagerAction, Resolved},
     protocol_generated::{
-        WlBufferId, WlSurfaceId, WpPresentationFeedbackId, XdgPopupId, XdgSurfaceId,
+        WlBufferId, WlCallbackId, WlSurfaceId, WpPresentationFeedbackId, XdgPopupId, XdgSurfaceId,
     },
     scheduler::{
         complete_frame_for_timeline, discard_frame_for_timeline, frame_clock::ClockDecision,
@@ -1845,7 +1845,7 @@ struct FramePlan {
     software_cursor_items: Vec<SceneItem>,
     frame_elements: Vec<RecordedFrameElement>,
     scene: Vec<SceneItemState>,
-    frame_callback_surfaces: Vec<SurfaceKey>,
+    in_frame_surfaces: Vec<SurfaceKey>,
     presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
     damage: DamageRegion,
     direct_scanout: Option<DirectScanoutCandidate>,
@@ -1993,6 +1993,7 @@ struct OutputRenderPlan {
     global_bounds: RectI,
     local_origin: (i32, i32),
     cursor_animation_delay_msec: Option<u32>,
+    captured_frame_callbacks: Vec<(SurfaceKey, Vec<Resolved<WlCallbackId>>)>,
     frame: FramePlan,
 }
 
@@ -2001,7 +2002,7 @@ pub(crate) struct OutputSubmission {
     id: u64,
     output_id: Option<OutputId>,
     scene: Vec<SceneItemState>,
-    frame_callback_surfaces: Vec<SurfaceKey>,
+    in_frame_surfaces: Vec<SurfaceKey>,
     presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
     zero_copy: bool,
     had_effects: bool,
@@ -2048,7 +2049,7 @@ struct CompletedSubmission {
 
 #[derive(Debug)]
 struct SubmittedFrameRegistration {
-    callback_surfaces: Vec<SurfaceKey>,
+    in_frame_surfaces: Vec<SurfaceKey>,
     submission_id: u64,
     output_id: Option<OutputId>,
     zero_copy: bool,
@@ -2113,7 +2114,7 @@ impl DrmOutput {
         id: u64,
         output_id: Option<OutputId>,
         scene: Vec<SceneItemState>,
-        frame_callback_surfaces: Vec<SurfaceKey>,
+        in_frame_surfaces: Vec<SurfaceKey>,
         presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
         zero_copy: bool,
         had_effects: bool,
@@ -2128,7 +2129,7 @@ impl DrmOutput {
             id,
             output_id,
             scene,
-            frame_callback_surfaces,
+            in_frame_surfaces,
             presentation_feedbacks,
             zero_copy,
             had_effects,
@@ -4675,7 +4676,7 @@ impl Drm {
         damage: &DamageRegion,
         output_id: Option<OutputId>,
         scene: Vec<SceneItemState>,
-        frame_callback_surfaces: Vec<SurfaceKey>,
+        in_frame_surfaces: Vec<SurfaceKey>,
         presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
         mut cursor_plane: Option<CursorPlaneCandidate>,
         release_tokens: Vec<BufferReleaseToken>,
@@ -4786,7 +4787,7 @@ impl Drm {
                             submission_id,
                             output_id,
                             scene,
-                            frame_callback_surfaces,
+                            in_frame_surfaces,
                             presentation_feedbacks.clone(),
                             false,
                             had_effects,
@@ -4797,7 +4798,7 @@ impl Drm {
                             protected,
                             true,
                         );
-                        let callback_surfaces = submission.frame_callback_surfaces.clone();
+                        let in_frame_surfaces = submission.in_frame_surfaces.clone();
                         self.output_mut(drm_crtc_id).unwrap().mark_frame_submitted(
                             SubmittedFrame::Composited {
                                 buffer_index,
@@ -4809,7 +4810,7 @@ impl Drm {
                             },
                         );
                         return Ok(SubmittedFrameRegistration {
-                            callback_surfaces,
+                            in_frame_surfaces,
                             submission_id,
                             output_id,
                             zero_copy: false,
@@ -5044,7 +5045,7 @@ impl Drm {
                         submission_id,
                         output_id,
                         scene,
-                        frame_callback_surfaces,
+                        in_frame_surfaces,
                         presentation_feedbacks.clone(),
                         false,
                         had_effects,
@@ -5055,7 +5056,7 @@ impl Drm {
                         protected,
                         false,
                     );
-                    let callback_surfaces = submission.frame_callback_surfaces.clone();
+                    let in_frame_surfaces = submission.in_frame_surfaces.clone();
                     self.output_mut(drm_crtc_id).unwrap().mark_frame_submitted(
                         SubmittedFrame::Composited {
                             buffer_index,
@@ -5067,7 +5068,7 @@ impl Drm {
                         },
                     );
                     return Ok(SubmittedFrameRegistration {
-                        callback_surfaces,
+                        in_frame_surfaces,
                         submission_id,
                         output_id,
                         zero_copy: false,
@@ -5121,7 +5122,7 @@ impl Drm {
         candidate: DirectScanoutCandidate,
         output_id: Option<OutputId>,
         scene: Vec<SceneItemState>,
-        frame_callback_surfaces: Vec<SurfaceKey>,
+        in_frame_surfaces: Vec<SurfaceKey>,
         presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
         mut cursor_plane: Option<CursorPlaneCandidate>,
         cursor_release_tokens: Vec<BufferReleaseToken>,
@@ -5186,7 +5187,7 @@ impl Drm {
                         submission_id,
                         output_id,
                         scene,
-                        frame_callback_surfaces,
+                        in_frame_surfaces,
                         presentation_feedbacks.clone(),
                         true,
                         false,
@@ -5197,7 +5198,7 @@ impl Drm {
                         false,
                         true,
                     );
-                    let callback_surfaces = submission.frame_callback_surfaces.clone();
+                    let in_frame_surfaces = submission.in_frame_surfaces.clone();
                     self.output_mut(drm_crtc_id).unwrap().mark_frame_submitted(
                         SubmittedFrame::DirectScanout {
                             submission,
@@ -5210,7 +5211,7 @@ impl Drm {
                         },
                     );
                     return Ok(SubmittedFrameRegistration {
-                        callback_surfaces,
+                        in_frame_surfaces,
                         submission_id,
                         output_id,
                         zero_copy: true,
@@ -5316,7 +5317,7 @@ impl Drm {
             submission_id,
             output_id,
             scene,
-            frame_callback_surfaces,
+            in_frame_surfaces,
             presentation_feedbacks.clone(),
             true,
             false,
@@ -5327,7 +5328,7 @@ impl Drm {
             false,
             false,
         );
-        let callback_surfaces = submission.frame_callback_surfaces.clone();
+        let in_frame_surfaces = submission.in_frame_surfaces.clone();
         self.output_mut(drm_crtc_id)
             .unwrap()
             .mark_frame_submitted(SubmittedFrame::DirectScanout {
@@ -5340,7 +5341,7 @@ impl Drm {
                 cursor_release_tokens,
             });
         Ok(SubmittedFrameRegistration {
-            callback_surfaces,
+            in_frame_surfaces,
             submission_id,
             output_id,
             zero_copy: true,
@@ -8357,6 +8358,7 @@ impl DrmOutputModel {
                 global_bounds: _,
                 local_origin: _,
                 cursor_animation_delay_msec,
+                captured_frame_callbacks,
                 frame,
             } = output_render_plan;
             let FramePlan {
@@ -8364,7 +8366,7 @@ impl DrmOutputModel {
                 mut software_cursor_items,
                 mut frame_elements,
                 mut scene,
-                mut frame_callback_surfaces,
+                mut in_frame_surfaces,
                 mut presentation_feedbacks,
                 mut damage,
                 mut direct_scanout,
@@ -8454,7 +8456,7 @@ impl DrmOutputModel {
                     candidate,
                     output_id,
                     scene.clone(),
-                    frame_callback_surfaces.clone(),
+                    in_frame_surfaces.clone(),
                     presentation_feedbacks.clone(),
                     cursor_plane.take(),
                     cursor_release_tokens,
@@ -8486,14 +8488,14 @@ impl DrmOutputModel {
                                 .note_cursor_plane_success();
                         }
                         dispatch_submission_frame_callbacks(
-                            &registration.callback_surfaces,
+                            &captured_frame_callbacks,
                             frame_time_msec,
                             dispatcher,
                         );
                         crate::commit_gate::note_latched(
                             &state.commit_gate,
                             self.output_id,
-                            &registration.callback_surfaces,
+                            &registration.in_frame_surfaces,
                             if registration.async_flip {
                                 crate::commit_gate::LatchKind::Soft
                             } else {
@@ -8556,7 +8558,7 @@ impl DrmOutputModel {
                     software_cursor_items = fallback_plan.software_cursor_items;
                     frame_elements = fallback_plan.frame_elements;
                     scene = fallback_plan.scene;
-                    frame_callback_surfaces = fallback_plan.frame_callback_surfaces;
+                    in_frame_surfaces = fallback_plan.in_frame_surfaces;
                     presentation_feedbacks = fallback_plan.presentation_feedbacks;
                     damage = fallback_plan.damage;
                     preserve_contents = fallback_plan.preserve_contents;
@@ -8570,14 +8572,14 @@ impl DrmOutputModel {
             {
                 drm.output_mut(drm_crtc_id).unwrap().mark_frame_idle();
                 dispatch_submission_frame_callbacks(
-                    &frame_callback_surfaces,
+                    &captured_frame_callbacks,
                     frame_time_msec,
                     dispatcher,
                 );
                 crate::commit_gate::note_latched(
                     &state.commit_gate,
                     self.output_id,
-                    &frame_callback_surfaces,
+                    &in_frame_surfaces,
                     crate::commit_gate::LatchKind::Soft,
                     dispatcher,
                 );
@@ -8631,6 +8633,7 @@ impl DrmOutputModel {
                                         }],
                                     );
                                 }
+                                restore_plan_frame_callbacks(state, captured_frame_callbacks);
                                 self.handle_device_lost(state, dispatcher);
                                 return;
                             }
@@ -8652,6 +8655,7 @@ impl DrmOutputModel {
                                 );
                                 drop(items);
                                 drop(software_cursor_items);
+                                restore_plan_frame_callbacks(state, captured_frame_callbacks);
                                 state.drain_pending_buffer_releases(dispatcher);
                                 return;
                             }
@@ -8756,7 +8760,7 @@ impl DrmOutputModel {
                     &damage,
                     output_id,
                     scene,
-                    frame_callback_surfaces,
+                    in_frame_surfaces,
                     presentation_feedbacks.clone(),
                     cursor_plane,
                     release_tokens,
@@ -8810,6 +8814,10 @@ impl DrmOutputModel {
                                                     }],
                                                 );
                                             }
+                                            restore_plan_frame_callbacks(
+                                                state,
+                                                captured_frame_callbacks,
+                                            );
                                             self.handle_device_lost(state, dispatcher);
                                             return;
                                         }
@@ -8832,6 +8840,10 @@ impl DrmOutputModel {
                                             );
                                             drop(fallback_plan.items);
                                             drop(fallback_plan.software_cursor_items);
+                                            restore_plan_frame_callbacks(
+                                                state,
+                                                captured_frame_callbacks,
+                                            );
                                             state.drain_pending_buffer_releases(dispatcher);
                                             return;
                                         }
@@ -8858,7 +8870,7 @@ impl DrmOutputModel {
                                 &fallback_plan.damage,
                                 output_id,
                                 fallback_plan.scene,
-                                fallback_plan.frame_callback_surfaces,
+                                fallback_plan.in_frame_surfaces,
                                 fallback_plan.presentation_feedbacks.clone(),
                                 None,
                                 fallback_release_tokens,
@@ -8891,14 +8903,14 @@ impl DrmOutputModel {
                                         .unwrap()
                                         .note_cursor_plane_failure();
                                     dispatch_submission_frame_callbacks(
-                                        &registration.callback_surfaces,
+                                        &captured_frame_callbacks,
                                         frame_time_msec,
                                         dispatcher,
                                     );
                                     crate::commit_gate::note_latched(
                                         &state.commit_gate,
                                         self.output_id,
-                                        &registration.callback_surfaces,
+                                        &registration.in_frame_surfaces,
                                         if registration.async_flip {
                                             crate::commit_gate::LatchKind::Soft
                                         } else {
@@ -8957,6 +8969,10 @@ impl DrmOutputModel {
                                                             }],
                                                         );
                                                     }
+                                                    restore_plan_frame_callbacks(
+                                                        state,
+                                                        captured_frame_callbacks,
+                                                    );
                                                     self.handle_device_lost(state, dispatcher);
                                                     return;
                                                 }
@@ -8966,6 +8982,7 @@ impl DrmOutputModel {
                                     let rolled_back =
                                         !is_transient_modeset_commit_error(&fallback_error)
                                             && drm.rollback_failed_modeset(drm_crtc_id);
+                                    restore_plan_frame_callbacks(state, captured_frame_callbacks);
                                     discard_frame_for_timeline(
                                         dispatcher,
                                         &[crate::scheduler::presentation::DiscardedFeedback {
@@ -9020,6 +9037,10 @@ impl DrmOutputModel {
                                                     }],
                                                 );
                                             }
+                                            restore_plan_frame_callbacks(
+                                                state,
+                                                captured_frame_callbacks,
+                                            );
                                             self.handle_device_lost(state, dispatcher);
                                             return;
                                         }
@@ -9028,6 +9049,7 @@ impl DrmOutputModel {
                             }
                             let rolled_back = !is_transient_modeset_commit_error(&error)
                                 && drm.rollback_failed_modeset(drm_crtc_id);
+                            restore_plan_frame_callbacks(state, captured_frame_callbacks);
                             discard_frame_for_timeline(
                                 dispatcher,
                                 &[crate::scheduler::presentation::DiscardedFeedback {
@@ -9072,6 +9094,10 @@ impl DrmOutputModel {
                                                 }],
                                             );
                                         }
+                                        restore_plan_frame_callbacks(
+                                            state,
+                                            captured_frame_callbacks,
+                                        );
                                         self.handle_device_lost(state, dispatcher);
                                         return;
                                     }
@@ -9080,6 +9106,7 @@ impl DrmOutputModel {
                         }
                         let rolled_back = !is_transient_modeset_commit_error(&error)
                             && drm.rollback_failed_modeset(drm_crtc_id);
+                        restore_plan_frame_callbacks(state, captured_frame_callbacks);
                         discard_frame_for_timeline(
                             dispatcher,
                             &[crate::scheduler::presentation::DiscardedFeedback {
@@ -9122,14 +9149,14 @@ impl DrmOutputModel {
                             .note_cursor_plane_success();
                     }
                     dispatch_submission_frame_callbacks(
-                        &registration.callback_surfaces,
+                        &captured_frame_callbacks,
                         frame_time_msec,
                         dispatcher,
                     );
                     crate::commit_gate::note_latched(
                         &state.commit_gate,
                         self.output_id,
-                        &registration.callback_surfaces,
+                        &registration.in_frame_surfaces,
                         if registration.async_flip {
                             crate::commit_gate::LatchKind::Soft
                         } else {
@@ -10061,26 +10088,71 @@ fn next_cursor_plane_backoff_state(state: CursorPlaneState) -> CursorPlaneState 
     CursorPlaneState::Backoff { remaining_frames, consecutive_failures }
 }
 
+fn surface_frame_callbacks_owned_by_output(
+    active_output: Option<OutputId>,
+    presenting_output: OutputId,
+    active_output_wants_crtc: bool,
+) -> bool {
+    match active_output {
+        Some(active) if active == presenting_output => true,
+        None => true,
+        Some(_) => !active_output_wants_crtc,
+    }
+}
+
+fn take_plan_frame_callbacks(
+    state: &mut State,
+    output_id: OutputId,
+    in_frame_surfaces: &[SurfaceKey],
+) -> Vec<(SurfaceKey, Vec<Resolved<WlCallbackId>>)> {
+    let mut captured = Vec::new();
+    for &surface_key in in_frame_surfaces {
+        let active_output = surface_key
+            .try_ref(state)
+            .and_then(|surface| surface.active_output_id());
+        let active_wants_crtc = active_output.is_some_and(|id| state.output_wants_crtc(id));
+        if surface_frame_callbacks_owned_by_output(active_output, output_id, active_wants_crtc) {
+            let callbacks = surface_key
+                .try_ref_mut(state)
+                .map(|surface| surface.take_frame_callbacks())
+                .unwrap_or_default();
+            if !callbacks.is_empty() {
+                captured.push((surface_key, callbacks));
+            }
+        }
+    }
+    captured
+}
+
+fn restore_plan_frame_callbacks(
+    state: &mut State,
+    captured: Vec<(SurfaceKey, Vec<Resolved<WlCallbackId>>)>,
+) {
+    for (surface_key, callbacks) in captured {
+        if let Some(surface) = surface_key.try_ref_mut(state) {
+            surface.restore_frame_callbacks(callbacks);
+        }
+    }
+}
+
 fn dispatch_submission_frame_callbacks(
-    callback_surfaces: &[SurfaceKey],
+    captured_callbacks: &[(SurfaceKey, Vec<Resolved<WlCallbackId>>)],
     frame_time_msec: u32,
     dispatcher: &mut Dispatcher,
 ) {
-    let mut per_client = BTreeMap::<ClientId, Vec<Resolved<WlSurfaceId>>>::new();
-    let mut seen = BTreeSet::<SurfaceKey>::new();
-    for &surface in callback_surfaces {
-        if !seen.insert(surface) {
-            continue;
+    let mut per_client = BTreeMap::<ClientId, Vec<Resolved<WlCallbackId>>>::new();
+    for (_, callbacks) in captured_callbacks {
+        for &callback in callbacks {
+            per_client
+                .entry(callback.client_id())
+                .or_default()
+                .push(callback);
         }
-        per_client
-            .entry(surface.client_id())
-            .or_default()
-            .push(surface);
     }
-    for (client_id, surfaces) in per_client {
+    for (client_id, callbacks) in per_client {
         dispatcher.dispatch_to(
             client_id,
-            ClientAction::CompleteSurfaceFrameCallbacks { surfaces, time_msec: frame_time_msec },
+            ClientAction::CompleteFrameCallbacks { callbacks, time_msec: frame_time_msec },
         );
     }
 }
@@ -10218,7 +10290,7 @@ fn collect_submission_metadata(
     software_cursor_items: &[SceneItem],
 ) -> (Vec<SceneItemState>, Vec<SurfaceKey>, Vec<SubmissionPresentationFeedback>) {
     let mut scene = Vec::with_capacity(items.len() + software_cursor_items.len());
-    let mut frame_callback_surfaces = Vec::new();
+    let mut in_frame_surfaces = Vec::new();
     let mut presentation_feedbacks = Vec::new();
     let mut seen_callbacks = BTreeSet::new();
     for item in items.iter().chain(software_cursor_items.iter()) {
@@ -10227,7 +10299,7 @@ fn collect_submission_metadata(
             continue;
         };
         if seen_callbacks.insert(surface_key) {
-            frame_callback_surfaces.push(surface_key);
+            in_frame_surfaces.push(surface_key);
         }
         presentation_feedbacks.extend(item.presentation_feedbacks.iter().copied().map(
             |feedback| SubmissionPresentationFeedback {
@@ -10237,7 +10309,7 @@ fn collect_submission_metadata(
             },
         ));
     }
-    (scene, frame_callback_surfaces, presentation_feedbacks)
+    (scene, in_frame_surfaces, presentation_feedbacks)
 }
 
 /// Seats whose cursor is composited into frames (never on the cursor plane):
@@ -15465,16 +15537,18 @@ mod presentation_timing_tests {
             primary_plane_geometry, rejected_explicit_kms_sync, render_buffer_commit_flags,
             render_commit_attempts, render_output_failure_decision,
             render_planner::select_presentation_output_for_scene, request_active_output_for_seat,
-            request_output, request_outputs_for_rects, retired_mode_blob, rgba_to_drm_argb8888,
-            scene_item_requires_compositor_compositing, select_cursor_upload_slot,
-            select_retired_mode_on_install, surface_allows_direct_scanout,
-            take_retired_mode_for_rollback, AsyncFencePlan, AsyncFlipBlock, AsyncFlipGate,
-            AsyncFlipStep, CommittedCursor, ContentTypeWrite, CursorBufferAllocation,
-            CursorPlaneContentKey, CursorSurfaceContentKey, Duration, Instant, Modifier,
-            PendingModesetScope, ProgrammedHdr, RecordedCursor, RenderFailureAction,
-            RenderSyncMode, SceneItem, SceneItemContentKey, SceneItemKey, SceneItemMask,
-            SceneItemState, SubmissionPresentationFeedback, ARGB8888, CONTENT_TYPE_WRITE_INTERVAL,
-            CURSOR_CLEAR, DRM_CONTENT_TYPE_NO_DATA, MODESET_FLIP_WATCHDOG_FLOOR,
+            request_output, request_outputs_for_rects, restore_plan_frame_callbacks,
+            retired_mode_blob, rgba_to_drm_argb8888, scene_item_requires_compositor_compositing,
+            select_cursor_upload_slot, select_retired_mode_on_install,
+            surface_allows_direct_scanout, surface_frame_callbacks_owned_by_output,
+            take_plan_frame_callbacks, take_retired_mode_for_rollback, AsyncFencePlan,
+            AsyncFlipBlock, AsyncFlipGate, AsyncFlipStep, CommittedCursor, ContentTypeWrite,
+            CursorBufferAllocation, CursorPlaneContentKey, CursorSurfaceContentKey, Duration,
+            Instant, Modifier, PendingModesetScope, ProgrammedHdr, RecordedCursor,
+            RenderFailureAction, RenderSyncMode, SceneItem, SceneItemContentKey, SceneItemKey,
+            SceneItemMask, SceneItemState, SubmissionPresentationFeedback, ARGB8888,
+            CONTENT_TYPE_WRITE_INTERVAL, CURSOR_CLEAR, DRM_CONTENT_TYPE_NO_DATA,
+            MODESET_FLIP_WATCHDOG_FLOOR,
         },
         crate::{
             clients::{ClientId, Resolved},
@@ -16451,12 +16525,12 @@ mod presentation_timing_tests {
             vec![surface_feedback(7, 2)],
         );
 
-        let (scene, callback_surfaces, presentation_feedbacks) =
+        let (scene, in_frame_surfaces, presentation_feedbacks) =
             collect_submission_metadata(&[], &[cursor_item]);
 
         assert_eq!(scene.len(), 1);
         assert_eq!(
-            callback_surfaces,
+            in_frame_surfaces,
             vec![Resolved::new(
                 ClientId::from_raw(1),
                 WlSurfaceId::from(9),
@@ -16494,17 +16568,120 @@ mod presentation_timing_tests {
             vec![surface_feedback(9, 1)],
         );
 
-        let (scene, callback_surfaces, presentation_feedbacks) =
+        let (scene, in_frame_surfaces, presentation_feedbacks) =
             collect_submission_metadata(&[rendered], &[]);
 
         assert_eq!(scene.len(), 1);
-        assert_eq!(callback_surfaces.len(), 1);
-        assert_eq!(callback_surfaces[0].wayland_id(), WlSurfaceId::from(3));
+        assert_eq!(in_frame_surfaces.len(), 1);
+        assert_eq!(in_frame_surfaces[0].wayland_id(), WlSurfaceId::from(3));
         assert_eq!(presentation_feedbacks.len(), 1);
         assert_ne!(omitted.state.surface_key, scene[0].surface_key);
         assert!(presentation_feedbacks
             .iter()
             .all(|feedback| feedback.surface == scene[0].surface_key));
+    }
+
+    #[test]
+    fn surface_frame_callbacks_owned_by_output_scopes_spanning_surfaces_and_handles_unlit_primary()
+    {
+        let mut state = state_for_tests();
+        let drm_id = DrmId::from(0usize);
+        let backend = BackendOutputRef::new(drm_id);
+        let out_a = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, ""));
+        let out_b = state.insert_output(test_output(backend, 2, 100, 0, 100, 100, ""));
+
+        assert!(surface_frame_callbacks_owned_by_output(
+            Some(out_a),
+            out_a,
+            state.output_wants_crtc(out_a),
+        ));
+        assert!(!surface_frame_callbacks_owned_by_output(
+            Some(out_a),
+            out_b,
+            state.output_wants_crtc(out_a),
+        ));
+        assert!(surface_frame_callbacks_owned_by_output(None, out_a, false));
+        assert!(surface_frame_callbacks_owned_by_output(None, out_b, false));
+
+        state.outputs.get_mut(out_a).powered = false;
+        assert!(!state.output_wants_crtc(out_a));
+        assert!(surface_frame_callbacks_owned_by_output(
+            Some(out_a),
+            out_b,
+            state.output_wants_crtc(out_a),
+        ));
+    }
+
+    #[test]
+    fn plan_time_frame_callbacks_are_not_stolen_by_later_commits_and_restore_on_failure() {
+        let mut state = state_for_tests();
+        let drm_id = DrmId::from(0usize);
+        let backend = BackendOutputRef::new(drm_id);
+        let out_a = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, ""));
+        let out_b = state.insert_output(test_output(backend, 2, 100, 0, 100, 100, ""));
+
+        let (_, surface_object) =
+            state.insert_object(WlSurface::new(WlSurfaceId::from(10), ClientId::from_raw(1), 6));
+        let surface_key = crate::test_support::resolved_wl_surface(&state, surface_object);
+        let c1 = Resolved::new(
+            ClientId::from_raw(1),
+            crate::protocol_generated::WlCallbackId::from(101),
+            ObjectId::from(101usize),
+        );
+        let c2 = Resolved::new(
+            ClientId::from_raw(1),
+            crate::protocol_generated::WlCallbackId::from(102),
+            ObjectId::from(102usize),
+        );
+
+        {
+            let surface = surface_key.try_ref_mut(&mut state).unwrap();
+            surface.update_output_membership(vec![out_a, out_b]);
+            surface.restore_frame_callbacks(vec![c1]);
+        }
+
+        // Secondary output does not steal callbacks owned by lit primary output.
+        let captured_b = take_plan_frame_callbacks(&mut state, out_b, &[surface_key]);
+        assert!(captured_b.is_empty());
+        assert_eq!(
+            surface_key
+                .try_ref(&state)
+                .unwrap()
+                .test_frame_callback_count(),
+            1
+        );
+
+        // Owning output captures C1 at plan time.
+        let captured_a = take_plan_frame_callbacks(&mut state, out_a, &[surface_key]);
+        assert_eq!(captured_a, vec![(surface_key, vec![c1])]);
+        assert_eq!(
+            surface_key
+                .try_ref(&state)
+                .unwrap()
+                .test_frame_callback_count(),
+            0
+        );
+
+        // Later commit attaches C2 on the surface while C1 is in-flight.
+        surface_key
+            .try_ref_mut(&mut state)
+            .unwrap()
+            .restore_frame_callbacks(vec![c2]);
+        assert_eq!(
+            surface_key
+                .try_ref(&state)
+                .unwrap()
+                .test_frame_callback_count(),
+            1
+        );
+
+        // Render/submit failure restores C1 ahead of C2, preserving [C1, C2] order.
+        restore_plan_frame_callbacks(&mut state, captured_a);
+        let remaining = surface_key
+            .try_ref_mut(&mut state)
+            .unwrap()
+            .take_frame_callbacks();
+        assert_eq!(remaining, vec![c1, c2]);
     }
 
     #[test]

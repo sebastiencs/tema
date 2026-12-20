@@ -4205,6 +4205,13 @@ impl WlSurface {
         std::mem::take(&mut self.on_screen.frame_callbacks)
     }
 
+    pub fn restore_frame_callbacks(&mut self, callbacks: Vec<Resolved<WlCallbackId>>) {
+        if callbacks.is_empty() {
+            return;
+        }
+        self.on_screen.frame_callbacks.splice(0..0, callbacks);
+    }
+
     pub fn render_state_at(&self, base_x: i32, base_y: i32) -> Option<SurfaceRenderState> {
         let logical_size = self.on_screen.logical_size?;
         let x = base_x + self.on_screen.x;
