@@ -18,7 +18,7 @@ use crate::{
         model::IoUringAction,
         ring::{ReadWriteCompleted, RingId},
     },
-    object::{IdToObject, Object, RequestResult},
+    object::RequestResult,
     protocol_generated::{
         wp_color_management_surface_feedback_v1, wp_color_management_surface_v1,
         wp_color_manager_v1, wp_image_description_creator_icc_v1,
@@ -82,15 +82,13 @@ impl Session {
 
     fn dispatch<K>(&mut self, id: K, opcode: u16, args: &[u32]) -> RequestResult
     where
-        K: IdToObject + Copy + Into<WaylandId>,
-        K::Object: Object,
+        K: Copy + Into<WaylandId>,
     {
         let wire: WaylandId = id.into();
         let mut client_dispatcher = self.client.test_dispatcher(&mut self.dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(wire);
-        let object = self.client.grab_object(id, &mut self.state);
-        object.on(
-            &mut self.client,
+        self.client.dispatch_request_for_tests(
+            wire,
             &mut self.state,
             request(wire, opcode, args),
             &mut client_dispatcher,
@@ -106,21 +104,24 @@ impl Session {
         fd: OwnedFd,
     ) -> RequestResult
     where
-        K: IdToObject + Copy + Into<WaylandId>,
-        K::Object: Object,
+        K: Copy + Into<WaylandId>,
     {
         let wire: WaylandId = id.into();
         let mut fds = VecDeque::from([fd]);
         let mut client_dispatcher = self.client.test_dispatcher(&mut self.dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(wire);
-        let object = self.client.grab_object(id, &mut self.state);
         let request = RawRequest {
             object_id: u32::from(wire),
             request_id: opcode,
             arguments: Arguments::from_words(args.iter().copied().collect()),
             fds: Some(&mut fds),
         };
-        object.on(&mut self.client, &mut self.state, request, &mut client_dispatcher)
+        self.client.dispatch_request_for_tests(
+            wire,
+            &mut self.state,
+            request,
+            &mut client_dispatcher,
+        )
     }
 
     fn events(&self) -> Vec<Wire> {
@@ -653,11 +654,12 @@ fn disconnecting_with_a_pending_icc_description_cancels_its_reads() {
     session.dispatch(creator, 0, &[31]).unwrap();
     let (data, timer) = last_icc_read(&session);
     {
-        let mut object = session
-            .client
-            .grab_object(WpImageDescriptionV1Id::from(31), &mut session.state);
         let mut dispatcher = session.client.test_dispatcher(&mut session.dispatcher);
-        object.on_client_disconnect(&mut session.client, &mut session.state, &mut dispatcher);
+        session.client.dispatch_disconnect_for_tests(
+            WpImageDescriptionV1Id::from(31),
+            &mut session.state,
+            &mut dispatcher,
+        );
     }
     assert_eq!(queued_cancels(&session), vec![data.op, timer.op]);
 }

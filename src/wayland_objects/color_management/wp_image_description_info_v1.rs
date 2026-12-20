@@ -1,11 +1,11 @@
 use crate::{
-    clients::{Client, ClientDispatcher, EventWriter, RawRequest},
+    clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     color::ImageDescription,
-    object::{Object, RequestResult},
+    object::{RequestResult, WaylandObject},
     protocol_generated::{
         wl_display, wp_image_description_info_v1, WaylandId, WpImageDescriptionInfoV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::color_management::{
         encode_chromaticity, encode_luminance, encode_min_luminance, encode_power,
         protocol_primaries, protocol_transfer_function,
@@ -98,13 +98,13 @@ impl WpImageDescriptionInfoV1 {
     }
 }
 
-impl Object for WpImageDescriptionInfoV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpImageDescriptionInfoV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         _state: &mut State,
         _request: RawRequest,
@@ -112,10 +112,12 @@ impl Object for WpImageDescriptionInfoV1 {
     ) -> RequestResult {
         client.protocol_violation_disconnect(
             dispatcher,
-            self.id.into(),
+            this.wayland_id().into(),
             wl_display::Error::InvalidMethod as u32,
             "wp_image_description_info_v1 has no requests",
         );
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WpImageDescriptionInfoV1);

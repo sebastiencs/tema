@@ -4697,31 +4697,32 @@ impl Model for Client {
                 }
             }
             IccFileRead { image, op, result } => {
-                if let Some(mut image) = image.try_grab(state) {
-                    let outcome = match result {
-                        Ok(bytes) => {
-                            crate::wayland_objects::wp_image_description_v1::IccReadOutcome::Data(
-                                bytes,
-                            )
-                        }
-                        Err(error) => {
-                            crate::wayland_objects::wp_image_description_v1::IccReadOutcome::Error(
-                                error,
-                            )
-                        }
-                    };
-                    image.finish_icc_read(state, &mut dispatcher, op, outcome);
-                }
+                let outcome = match result {
+                    Ok(bytes) => {
+                        crate::wayland_objects::wp_image_description_v1::IccReadOutcome::Data(bytes)
+                    }
+                    Err(error) => {
+                        crate::wayland_objects::wp_image_description_v1::IccReadOutcome::Error(
+                            error,
+                        )
+                    }
+                };
+                crate::wayland_objects::wp_image_description_v1::WpImageDescriptionV1::finish_icc_read(
+                    image,
+                    state,
+                    &mut dispatcher,
+                    op,
+                    outcome,
+                );
             }
             IccFileTimeout { image, op } => {
-                if let Some(mut image) = image.try_grab(state) {
-                    image.finish_icc_read(
-                        state,
-                        &mut dispatcher,
-                        op,
-                        crate::wayland_objects::wp_image_description_v1::IccReadOutcome::TimedOut,
-                    );
-                }
+                crate::wayland_objects::wp_image_description_v1::WpImageDescriptionV1::finish_icc_read(
+                    image,
+                    state,
+                    &mut dispatcher,
+                    op,
+                    crate::wayland_objects::wp_image_description_v1::IccReadOutcome::TimedOut,
+                );
             }
             AcquireWaitDone { surface, waiter_id, failed } => {
                 if let Some(surface) = surface.try_ref_mut(state) {
@@ -4871,13 +4872,11 @@ impl Model for Client {
                 {
                     return Ok(());
                 }
-                if let Some(mut feedback) = resolved.try_grab(state) {
-                    crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::send_current(
-                        &mut feedback,
-                        state,
-                        &mut dispatcher,
-                    );
-                }
+                crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::send_current(
+                    resolved,
+                    state,
+                    &mut dispatcher,
+                );
             }
             DeliverCaptureEvents => {
                 crate::capture::deliver(self, state, &mut dispatcher);

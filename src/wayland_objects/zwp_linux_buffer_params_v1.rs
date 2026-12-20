@@ -6,14 +6,14 @@ use std::{
 };
 
 use crate::{
-    clients::{Client, ClientDispatcher, EventWriter, RawRequest},
+    clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     dmabuf::{DmaBuf, DmaBufId, DmaBufPlane},
     dmabuf_feedback::render_dev_t,
     drm::{client_format, Modifier},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{zwp_linux_buffer_params_v1, WaylandId, ZwpLinuxBufferParamsV1Id},
     render::Renderer,
-    state::{DrmId, GrabbedObject, State},
+    state::{DrmId, State},
     wayland_objects::wl_buffer::{NewDmabufWlBufferParams, WlBuffer},
 };
 
@@ -193,13 +193,13 @@ fn client_dmabuf_importable(state: &mut State, dmabuf: &DmaBuf) -> bool {
     named_import_ok(state, dmabuf, &named, &drm_ids)
 }
 
-impl Object for ZwpLinuxBufferParamsV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpLinuxBufferParamsV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -210,22 +210,28 @@ impl Object for ZwpLinuxBufferParamsV1 {
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
                 use crate::wayland_objects::wl_display::WlDisplay;
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             Add { fd, plane_idx, offset, stride, modifier_hi, modifier_lo } => {
-                if self.already_used(dispatcher).is_err() {
+                let params = this.ref_mut(state);
+                if params.already_used(dispatcher).is_err() {
                     return Ok(());
                 }
                 if plane_idx > 3 {
-                    self.send_error(
+                    params.send_error(
                         dispatcher,
                         zwp_linux_buffer_params_v1::Error::PlaneIdx as u32,
                         "plane index out of bounds",
                     );
                     return Ok(());
                 }
-                if self.planes.contains_key(&plane_idx) {
-                    self.send_error(
+                if params.planes.contains_key(&plane_idx) {
+                    params.send_error(
                         dispatcher,
                         zwp_linux_buffer_params_v1::Error::PlaneSet as u32,
                         "plane index already set",
@@ -233,19 +239,25 @@ impl Object for ZwpLinuxBufferParamsV1 {
                     return Ok(());
                 }
                 let modifier = Modifier(((modifier_hi as u64) << 32) | modifier_lo as u64);
-                self.planes
+                params
+                    .planes
                     .insert(plane_idx, PendingPlane { fd, offset, stride, modifier });
             }
             Create { width, height, format, flags } => {
-                if self.already_used(dispatcher).is_err() {
-                    return Ok(());
-                }
-                self.used = true;
+                let built = {
+                    let params = this.ref_mut(state);
+                    if params.already_used(dispatcher).is_err() {
+                        return Ok(());
+                    }
+                    params.used = true;
+                    params.build_dmabuf(width, height, format)
+                };
                 let y_inverted = (flags & zwp_linux_buffer_params_v1::Flags::YInvert as u32) != 0;
-                match self.build_dmabuf(width, height, format) {
+                match built {
                     Ok(dmabuf) => {
                         if !client_dmabuf_importable(state, &dmabuf) {
-                            self.send_event(zwp_linux_buffer_params_v1::Event::Failed, dispatcher);
+                            this.rref(state)
+                                .send_event(zwp_linux_buffer_params_v1::Event::Failed, dispatcher);
                             return Ok(());
                         }
                         match WlBuffer::new_dmabuf(NewDmabufWlBufferParams {
@@ -257,7 +269,7 @@ impl Object for ZwpLinuxBufferParamsV1 {
                             Ok(buffer) => {
                                 let (buffer, _) = client.insert_object(state, buffer);
                                 let buffer_wayland_id: WaylandId = buffer.wayland_id().into();
-                                self.send_event(
+                                this.rref(state).send_event(
                                     zwp_linux_buffer_params_v1::Event::Created {
                                         buffer: buffer_wayland_id.into(),
                                     },
@@ -268,22 +280,31 @@ impl Object for ZwpLinuxBufferParamsV1 {
                                     buffer_wayland_id
                                 );
                             }
-                            Err(_) => self
+                            Err(_) => this
+                                .rref(state)
                                 .send_event(zwp_linux_buffer_params_v1::Event::Failed, dispatcher),
                         }
                     }
                     Err(error) => {
-                        self.send_error(dispatcher, error as u32, "invalid dma-buf buffer params");
+                        this.rref(state).send_error(
+                            dispatcher,
+                            error as u32,
+                            "invalid dma-buf buffer params",
+                        );
                     }
                 }
             }
             CreateImmed { buffer_id, width, height, format, flags } => {
-                if self.already_used(dispatcher).is_err() {
-                    return Ok(());
-                }
-                self.used = true;
+                let built = {
+                    let params = this.ref_mut(state);
+                    if params.already_used(dispatcher).is_err() {
+                        return Ok(());
+                    }
+                    params.used = true;
+                    params.build_dmabuf(width, height, format)
+                };
                 let y_inverted = (flags & zwp_linux_buffer_params_v1::Flags::YInvert as u32) != 0;
-                match self.build_dmabuf(width, height, format) {
+                match built {
                     Ok(dmabuf) => {
                         let rejected = !client_dmabuf_importable(state, &dmabuf);
                         match WlBuffer::new_dmabuf(NewDmabufWlBufferParams {
@@ -295,7 +316,7 @@ impl Object for ZwpLinuxBufferParamsV1 {
                             Ok(buffer) => {
                                 if rejected {
                                     client.insert_object(state, buffer);
-                                    self.send_event(
+                                    this.rref(state).send_event(
                                         zwp_linux_buffer_params_v1::Event::Failed,
                                         dispatcher,
                                     );
@@ -307,7 +328,7 @@ impl Object for ZwpLinuxBufferParamsV1 {
                                     );
                                 }
                             }
-                            Err(_) => self.send_error(
+                            Err(_) => this.rref(state).send_error(
                                 dispatcher,
                                 zwp_linux_buffer_params_v1::Error::InvalidWlBuffer as u32,
                                 "failed to create wl_buffer from dma-buf params",
@@ -315,37 +336,46 @@ impl Object for ZwpLinuxBufferParamsV1 {
                         }
                     }
                     Err(error) => {
-                        self.send_error(dispatcher, error as u32, "invalid dma-buf params")
+                        this.rref(state).send_error(
+                            dispatcher,
+                            error as u32,
+                            "invalid dma-buf params",
+                        );
                     }
                 }
             }
             SetSamplingDevice { device } => {
-                if self.version < zwp_linux_buffer_params_v1::SET_SAMPLING_DEVICE_SINCE {
-                    client.protocol_violation_disconnect(
-                        dispatcher,
-                        self.id.into(),
-                        crate::protocol_generated::wl_display::Error::InvalidMethod as u32,
-                        "set_sampling_device is not advertised by this compositor version",
-                    );
-                    return Ok(());
-                }
-                if self.already_used(dispatcher).is_err() {
-                    return Ok(());
+                {
+                    let params = this.rref(state);
+                    if params.version < zwp_linux_buffer_params_v1::SET_SAMPLING_DEVICE_SINCE {
+                        client.protocol_violation_disconnect(
+                            dispatcher,
+                            this.wayland_id().into(),
+                            crate::protocol_generated::wl_display::Error::InvalidMethod as u32,
+                            "set_sampling_device is not advertised by this compositor version",
+                        );
+                        return Ok(());
+                    }
+                    if params.already_used(dispatcher).is_err() {
+                        return Ok(());
+                    }
                 }
                 let Some(dev) = dev_t_from_array(device.as_bytes()) else {
-                    self.send_error(
+                    this.rref(state).send_error(
                         dispatcher,
                         zwp_linux_buffer_params_v1::Error::InvalidDevTSize as u32,
                         "sampling device array is not the size of dev_t",
                     );
                     return Ok(());
                 };
-                self.sampling_device = Some(dev);
+                this.ref_mut(state).sampling_device = Some(dev);
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwpLinuxBufferParamsV1);
 
 fn dev_t_from_array(bytes: &[u8]) -> Option<libc::dev_t> {
     let bytes: [u8; size_of::<libc::dev_t>()] = bytes.try_into().ok()?;
@@ -383,7 +413,6 @@ mod tests {
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut Dispatcher,
-        object: crate::state::ObjectId,
         opcode: u16,
         words: &[u32],
         mut fds: VecDeque<OwnedFd>,
@@ -396,10 +425,8 @@ mod tests {
             arguments: Arguments::from_words(VecDeque::from(words.to_vec())),
             fds: Some(&mut fds),
         };
-        state
-            .objects
-            .grab(object)
-            .on(client, state, request, &mut client_dispatcher)
+        client
+            .dispatch_request_for_tests(WaylandId::from(4), state, request, &mut client_dispatcher)
             .unwrap();
     }
 
@@ -425,7 +452,7 @@ mod tests {
         let mut client = Client::new_for_tests(ClientId::from_raw(1));
         let mut state = state_for_tests();
         let mut dispatcher = Dispatcher::default();
-        let (params, _) = client.insert_object(
+        let (_, _) = client.insert_object(
             &mut state,
             ZwpLinuxBufferParamsV1::new(ZwpLinuxBufferParamsV1Id::from(4), 6),
         );
@@ -434,7 +461,6 @@ mod tests {
             &mut client,
             &mut state,
             &mut dispatcher,
-            params.object_id(),
             4,
             &array_words(&[1, 2, 3, 4]),
             VecDeque::new(),
@@ -443,7 +469,6 @@ mod tests {
             &mut client,
             &mut state,
             &mut dispatcher,
-            params.object_id(),
             4,
             &array_words(&[1, 2, 3, 4, 5, 6, 7, 8, 9]),
             VecDeque::new(),
@@ -461,7 +486,6 @@ mod tests {
             &mut client,
             &mut state,
             &mut dispatcher,
-            params.object_id(),
             4,
             &array_words(&dev.to_ne_bytes()),
             VecDeque::new(),
@@ -471,26 +495,16 @@ mod tests {
             &mut client,
             &mut state,
             &mut dispatcher,
-            params.object_id(),
             1,
             &[0, 0, 4, 0, 0],
             VecDeque::from([fd]),
         );
         let format = drm::buffer::DrmFourcc::Argb8888 as u32;
+        dispatch(&mut client, &mut state, &mut dispatcher, 2, &[1, 1, format, 0], VecDeque::new());
         dispatch(
             &mut client,
             &mut state,
             &mut dispatcher,
-            params.object_id(),
-            2,
-            &[1, 1, format, 0],
-            VecDeque::new(),
-        );
-        dispatch(
-            &mut client,
-            &mut state,
-            &mut dispatcher,
-            params.object_id(),
             4,
             &array_words(&dev.to_ne_bytes()),
             VecDeque::new(),
@@ -515,7 +529,7 @@ mod tests {
         let mut client = Client::new_for_tests(ClientId::from_raw(1));
         let mut state = state_for_tests();
         let mut dispatcher = Dispatcher::default();
-        let (params, _) = client.insert_object(
+        let (_, _) = client.insert_object(
             &mut state,
             ZwpLinuxBufferParamsV1::new(ZwpLinuxBufferParamsV1Id::from(4), 5),
         );
@@ -523,7 +537,6 @@ mod tests {
             &mut client,
             &mut state,
             &mut dispatcher,
-            params.object_id(),
             4,
             &array_words(&1u64.to_ne_bytes()),
             VecDeque::new(),
@@ -571,24 +584,14 @@ mod tests {
         }
     }
 
-    fn add_plane(
-        client: &mut Client,
-        state: &mut State,
-        dispatcher: &mut Dispatcher,
-        params: crate::state::ObjectId,
-    ) {
+    fn add_plane(client: &mut Client, state: &mut State, dispatcher: &mut Dispatcher) {
         let fd = OwnedFd::from(File::open("/dev/null").unwrap());
-        dispatch(client, state, dispatcher, params, 1, &[0, 0, 4, 0, 0], VecDeque::from([fd]));
+        dispatch(client, state, dispatcher, 1, &[0, 0, 4, 0, 0], VecDeque::from([fd]));
     }
 
-    fn create_buffer(
-        client: &mut Client,
-        state: &mut State,
-        dispatcher: &mut Dispatcher,
-        params: crate::state::ObjectId,
-    ) {
+    fn create_buffer(client: &mut Client, state: &mut State, dispatcher: &mut Dispatcher) {
         let format = drm::buffer::DrmFourcc::Argb8888 as u32;
-        dispatch(client, state, dispatcher, params, 2, &[1, 1, format, 0], VecDeque::new());
+        dispatch(client, state, dispatcher, 2, &[1, 1, format, 0], VecDeque::new());
     }
 
     fn closed(dispatcher: &Dispatcher) -> bool {
@@ -603,12 +606,12 @@ mod tests {
         let mut state = state_for_tests();
         state.dmabuf_importers = Some(Vec::new());
         let mut dispatcher = Dispatcher::default();
-        let (params, _) = client.insert_object(
+        let (_, _) = client.insert_object(
             &mut state,
             ZwpLinuxBufferParamsV1::new(ZwpLinuxBufferParamsV1Id::from(4), 6),
         );
-        add_plane(&mut client, &mut state, &mut dispatcher, params.object_id());
-        create_buffer(&mut client, &mut state, &mut dispatcher, params.object_id());
+        add_plane(&mut client, &mut state, &mut dispatcher);
+        create_buffer(&mut client, &mut state, &mut dispatcher);
         assert_eq!(params_opcodes(&dispatcher), vec![0]);
         assert!(!closed(&dispatcher));
     }
@@ -619,12 +622,12 @@ mod tests {
         let mut state = state_for_tests();
         state.dmabuf_importers = Some(vec![importer(10, 1, true)]);
         let mut dispatcher = Dispatcher::default();
-        let (params, _) = client.insert_object(
+        let (_, _) = client.insert_object(
             &mut state,
             ZwpLinuxBufferParamsV1::new(ZwpLinuxBufferParamsV1Id::from(4), 6),
         );
-        add_plane(&mut client, &mut state, &mut dispatcher, params.object_id());
-        create_buffer(&mut client, &mut state, &mut dispatcher, params.object_id());
+        add_plane(&mut client, &mut state, &mut dispatcher);
+        create_buffer(&mut client, &mut state, &mut dispatcher);
         assert_eq!(params_opcodes(&dispatcher), vec![1]);
         assert!(!closed(&dispatcher));
         let ids: Vec<_> = state.objects.iter().map(|(id, _)| id).collect();
@@ -639,7 +642,7 @@ mod tests {
         let mut state = state_for_tests();
         state.dmabuf_importers = Some(vec![importer(10, 1, true), importer(11, 2, false)]);
         let mut dispatcher = Dispatcher::default();
-        let (params, _) = client.insert_object(
+        let (_, _) = client.insert_object(
             &mut state,
             ZwpLinuxBufferParamsV1::new(ZwpLinuxBufferParamsV1Id::from(4), 6),
         );
@@ -647,13 +650,12 @@ mod tests {
             &mut client,
             &mut state,
             &mut dispatcher,
-            params.object_id(),
             4,
             &array_words(&10u64.to_ne_bytes()),
             VecDeque::new(),
         );
-        add_plane(&mut client, &mut state, &mut dispatcher, params.object_id());
-        create_buffer(&mut client, &mut state, &mut dispatcher, params.object_id());
+        add_plane(&mut client, &mut state, &mut dispatcher);
+        create_buffer(&mut client, &mut state, &mut dispatcher);
         assert_eq!(params_opcodes(&dispatcher), vec![1]);
         let devices = state.dmabuf_importers.as_ref().unwrap();
         assert!(devices[0].renderer.made_current());
@@ -663,7 +665,7 @@ mod tests {
         let mut state = state_for_tests();
         state.dmabuf_importers = Some(vec![importer(10, 1, true), importer(11, 2, false)]);
         let mut dispatcher = Dispatcher::default();
-        let (params, _) = client.insert_object(
+        let (_, _) = client.insert_object(
             &mut state,
             ZwpLinuxBufferParamsV1::new(ZwpLinuxBufferParamsV1Id::from(4), 6),
         );
@@ -671,13 +673,12 @@ mod tests {
             &mut client,
             &mut state,
             &mut dispatcher,
-            params.object_id(),
             4,
             &array_words(&2u64.to_ne_bytes()),
             VecDeque::new(),
         );
-        add_plane(&mut client, &mut state, &mut dispatcher, params.object_id());
-        create_buffer(&mut client, &mut state, &mut dispatcher, params.object_id());
+        add_plane(&mut client, &mut state, &mut dispatcher);
+        create_buffer(&mut client, &mut state, &mut dispatcher);
         assert_eq!(params_opcodes(&dispatcher), vec![0]);
         let devices = state.dmabuf_importers.as_ref().unwrap();
         assert!(!devices[0].renderer.made_current());
@@ -690,7 +691,7 @@ mod tests {
         let mut state = state_for_tests();
         state.dmabuf_importers = Some(vec![importer(10, 1, true), importer(11, 2, false)]);
         let mut dispatcher = Dispatcher::default();
-        let (params, _) = client.insert_object(
+        let (_, _) = client.insert_object(
             &mut state,
             ZwpLinuxBufferParamsV1::new(ZwpLinuxBufferParamsV1Id::from(4), 6),
         );
@@ -698,13 +699,12 @@ mod tests {
             &mut client,
             &mut state,
             &mut dispatcher,
-            params.object_id(),
             4,
             &array_words(&99u64.to_ne_bytes()),
             VecDeque::new(),
         );
-        add_plane(&mut client, &mut state, &mut dispatcher, params.object_id());
-        create_buffer(&mut client, &mut state, &mut dispatcher, params.object_id());
+        add_plane(&mut client, &mut state, &mut dispatcher);
+        create_buffer(&mut client, &mut state, &mut dispatcher);
         assert_eq!(params_opcodes(&dispatcher), vec![0]);
         let devices = state.dmabuf_importers.as_ref().unwrap();
         assert!(devices[0].renderer.made_current());
@@ -717,17 +717,16 @@ mod tests {
         let mut state = state_for_tests();
         state.dmabuf_importers = Some(vec![importer(10, 1, true)]);
         let mut dispatcher = Dispatcher::default();
-        let (params, _) = client.insert_object(
+        let (_, _) = client.insert_object(
             &mut state,
             ZwpLinuxBufferParamsV1::new(ZwpLinuxBufferParamsV1Id::from(4), 6),
         );
-        add_plane(&mut client, &mut state, &mut dispatcher, params.object_id());
+        add_plane(&mut client, &mut state, &mut dispatcher);
         let format = drm::buffer::DrmFourcc::Argb8888 as u32;
         dispatch(
             &mut client,
             &mut state,
             &mut dispatcher,
-            params.object_id(),
             3,
             &[7, 1, 1, format, 0],
             VecDeque::new(),

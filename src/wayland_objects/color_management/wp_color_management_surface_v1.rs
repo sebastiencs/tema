@@ -1,12 +1,12 @@
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
     color::RenderIntent,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wp_color_management_surface_v1, WaylandId, WlSurfaceId, WpColorManagementSurfaceV1Id,
         WpImageDescriptionV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -28,48 +28,61 @@ impl WpColorManagementSurfaceV1 {
         Self { id, version, surface }
     }
 
-    fn inert(&self, client: &Client, dispatcher: &mut ClientDispatcher) {
+    fn inert(
+        this: Resolved<WpColorManagementSurfaceV1Id>,
+        client: &Client,
+        dispatcher: &mut ClientDispatcher,
+    ) {
         client.send_protocol_error(
             dispatcher,
-            self.id.into(),
+            this.wayland_id().into(),
             wp_color_management_surface_v1::Error::Inert as u32,
             "wl_surface was destroyed",
         );
     }
 }
 
-impl Object for WpColorManagementSurfaceV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpColorManagementSurfaceV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
         dispatcher: &mut ClientDispatcher,
     ) -> RequestResult {
         use wp_color_management_surface_v1::Request::*;
-        match client.parse::<Self>(req, dispatcher)? {
+        let request = client.parse::<Self>(req, dispatcher)?;
+        let (version, surface_id) = {
+            let obj = this.rref(state);
+            (obj.version, obj.surface)
+        };
+        match request {
             Destroy => {
-                let this = client.resolve(self.id, state).unwrap();
-                let Some(surface) = self.surface.try_ref_mut(state) else {
-                    self.inert(client, dispatcher);
+                let Some(surface) = surface_id.try_ref_mut(state) else {
+                    Self::inert(this, client, dispatcher);
                     return Ok(());
                 };
                 surface.clear_color_management_surface(this);
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             SetImageDescription { image_description, render_intent } => {
-                if !self.surface.exists(state) {
-                    self.inert(client, dispatcher);
+                if !surface_id.exists(state) {
+                    Self::inert(this, client, dispatcher);
                     return Ok(());
                 }
-                let Some(intent) = RenderIntent::from_wayland(render_intent, self.version) else {
+                let Some(intent) = RenderIntent::from_wayland(render_intent, version) else {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wp_color_management_surface_v1::Error::RenderIntent as u32,
                         "rendering intent is not advertised",
                     );
@@ -79,19 +92,19 @@ impl Object for WpColorManagementSurfaceV1 {
                 let Some(description) = image.rref(state).ready_description() else {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wp_color_management_surface_v1::Error::ImageDescription as u32,
                         "image description is not ready",
                     );
                     return Ok(());
                 };
-                if let Some(surface) = self.surface.try_ref_mut(state) {
+                if let Some(surface) = surface_id.try_ref_mut(state) {
                     surface.set_pending_color(Some((description, intent)));
                 }
             }
             UnsetImageDescription => {
-                let Some(surface) = self.surface.try_ref_mut(state) else {
-                    self.inert(client, dispatcher);
+                let Some(surface) = surface_id.try_ref_mut(state) else {
+                    Self::inert(this, client, dispatcher);
                     return Ok(());
                 };
                 surface.set_pending_color(None);
@@ -101,16 +114,18 @@ impl Object for WpColorManagementSurfaceV1 {
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        this: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        let Some(object) = client.resolve(self.id, state) else {
+        let Some(surface_id) = this.try_ref(state).map(|obj| obj.surface) else {
             return;
         };
-        if let Some(surface) = self.surface.try_ref_mut(state) {
-            surface.clear_color_management_surface(object);
+        if let Some(surface) = surface_id.try_ref_mut(state) {
+            surface.clear_color_management_surface(this);
         }
     }
 }
+
+crate::object::impl_object_for_wayland!(WpColorManagementSurfaceV1);

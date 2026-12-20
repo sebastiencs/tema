@@ -1,12 +1,12 @@
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     color::{ImageDescriptionParams, Luminances, NamedPrimaries, Primaries, TransferFunction},
-    object::{Object, RequestResult},
+    object::{RequestResult, WaylandObject},
     protocol_generated::{
         wp_image_description_creator_params_v1, wp_image_description_v1, WaylandId,
         WpImageDescriptionCreatorParamsV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         color_management::{
             chromaticities, primaries_from_protocol, transfer_function_from_power,
@@ -50,23 +50,23 @@ impl WpImageDescriptionCreatorParamsV1 {
     }
 
     fn protocol_error(
-        &self,
+        this: Resolved<WpImageDescriptionCreatorParamsV1Id>,
         client: &Client,
         dispatcher: &mut ClientDispatcher,
         code: u32,
         message: &str,
     ) {
-        client.send_protocol_error(dispatcher, self.id.into(), code, message);
+        client.send_protocol_error(dispatcher, this.wayland_id().into(), code, message);
     }
 }
 
-impl Object for WpImageDescriptionCreatorParamsV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpImageDescriptionCreatorParamsV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -75,8 +75,31 @@ impl Object for WpImageDescriptionCreatorParamsV1 {
         use wp_image_description_creator_params_v1::{Error, Request::*};
         match client.parse::<Self>(req, dispatcher)? {
             Create { image_description } => {
-                let Some(mut tf) = self.tf else {
-                    self.protocol_error(
+                let (
+                    tf,
+                    primaries,
+                    luminances,
+                    mastering_primaries,
+                    mastering_luminance,
+                    max_cll,
+                    max_fall,
+                    version,
+                ) = {
+                    let obj = this.rref(state);
+                    (
+                        obj.tf,
+                        obj.primaries,
+                        obj.luminances,
+                        obj.mastering_primaries,
+                        obj.mastering_luminance,
+                        obj.max_cll,
+                        obj.max_fall,
+                        obj.version,
+                    )
+                };
+                let Some(mut tf) = tf else {
+                    Self::protocol_error(
+                        this,
                         client,
                         dispatcher,
                         Error::IncompleteSet as u32,
@@ -84,8 +107,9 @@ impl Object for WpImageDescriptionCreatorParamsV1 {
                     );
                     return Ok(());
                 };
-                let Some((named_primaries, primaries)) = self.primaries else {
-                    self.protocol_error(
+                let Some((named_primaries, primaries)) = primaries else {
+                    Self::protocol_error(
+                        this,
                         client,
                         dispatcher,
                         Error::IncompleteSet as u32,
@@ -93,14 +117,14 @@ impl Object for WpImageDescriptionCreatorParamsV1 {
                     );
                     return Ok(());
                 };
-                let mut luminances = self
-                    .luminances
-                    .unwrap_or_else(|| Luminances::for_transfer_function(tf));
+                let mut luminances =
+                    luminances.unwrap_or_else(|| Luminances::for_transfer_function(tf));
                 if tf == TransferFunction::St2084Pq {
                     luminances.max = luminances.min + 10_000.0;
                 }
                 if luminances.max <= luminances.min || luminances.white <= luminances.min {
-                    self.protocol_error(
+                    Self::protocol_error(
+                        this,
                         client,
                         dispatcher,
                         Error::InvalidLuminance as u32,
@@ -108,16 +132,16 @@ impl Object for WpImageDescriptionCreatorParamsV1 {
                     );
                     return Ok(());
                 }
-                let target_luminances = self
-                    .mastering_luminance
-                    .unwrap_or((luminances.min, luminances.max));
-                if self.version < 2 {
+                let target_luminances =
+                    mastering_luminance.unwrap_or((luminances.min, luminances.max));
+                if version < 2 {
                     let inside =
                         |value: f64| value > target_luminances.0 && value <= target_luminances.1;
-                    if self.max_cll.is_some_and(|value| !inside(value))
-                        || self.max_fall.is_some_and(|value| !inside(value))
+                    if max_cll.is_some_and(|value| !inside(value))
+                        || max_fall.is_some_and(|value| !inside(value))
                     {
-                        self.protocol_error(
+                        Self::protocol_error(
+                            this,
                             client,
                             dispatcher,
                             Error::InvalidLuminance as u32,
@@ -126,11 +150,9 @@ impl Object for WpImageDescriptionCreatorParamsV1 {
                         return Ok(());
                     }
                 }
-                if self
-                    .max_cll
-                    .is_some_and(|cll| self.max_fall.is_some_and(|fall| fall > cll))
-                {
-                    self.protocol_error(
+                if max_cll.is_some_and(|cll| max_fall.is_some_and(|fall| fall > cll)) {
+                    Self::protocol_error(
+                        this,
                         client,
                         dispatcher,
                         Error::InvalidLuminance as u32,
@@ -157,16 +179,16 @@ impl Object for WpImageDescriptionCreatorParamsV1 {
                                 client,
                                 state,
                                 dispatcher,
-                                self.id.into(),
+                                this.wayland_id().into(),
                                 image_description,
-                                self.version,
+                                version,
                                 "primaries are unusable",
                             );
                             return Ok(());
                         }
                     },
                 };
-                let target_primaries = match self.mastering_primaries {
+                let target_primaries = match mastering_primaries {
                     Some(primaries) => match Primaries::from_chromaticities(
                         primaries.r,
                         primaries.g,
@@ -179,9 +201,9 @@ impl Object for WpImageDescriptionCreatorParamsV1 {
                                 client,
                                 state,
                                 dispatcher,
-                                self.id.into(),
+                                this.wayland_id().into(),
                                 image_description,
-                                self.version,
+                                version,
                                 "mastering display primaries are unusable",
                             );
                             return Ok(());
@@ -196,32 +218,38 @@ impl Object for WpImageDescriptionCreatorParamsV1 {
                     luminances,
                     target_primaries,
                     target_luminances,
-                    max_cll: self.max_cll,
-                    max_fall: self.max_fall,
+                    max_cll,
+                    max_fall,
                 });
                 publish_ready(
                     client,
                     state,
                     dispatcher,
-                    self.id.into(),
+                    this.wayland_id().into(),
                     image_description,
-                    self.version,
+                    version,
                     description,
                     false,
                 );
             }
             SetTfNamed { tf } => {
-                if self.tf.is_some() {
-                    self.protocol_error(
-                        client,
-                        dispatcher,
-                        Error::AlreadySet as u32,
-                        "transfer function is already set",
-                    );
-                    return Ok(());
-                }
-                let Some(tf) = transfer_function_from_protocol(tf, self.version) else {
-                    self.protocol_error(
+                let version = {
+                    let obj = this.rref(state);
+                    if obj.tf.is_some() {
+                        Self::protocol_error(
+                            this,
+                            client,
+                            dispatcher,
+                            Error::AlreadySet as u32,
+                            "transfer function is already set",
+                        );
+                        return Ok(());
+                    }
+                    obj.version
+                };
+                let Some(tf) = transfer_function_from_protocol(tf, version) else {
+                    Self::protocol_error(
+                        this,
                         client,
                         dispatcher,
                         Error::InvalidTf as u32,
@@ -229,11 +257,12 @@ impl Object for WpImageDescriptionCreatorParamsV1 {
                     );
                     return Ok(());
                 };
-                self.tf = Some(tf);
+                this.ref_mut(state).tf = Some(tf);
             }
             SetTfPower { eexp } => {
-                if self.tf.is_some() {
-                    self.protocol_error(
+                if this.rref(state).tf.is_some() {
+                    Self::protocol_error(
+                        this,
                         client,
                         dispatcher,
                         Error::AlreadySet as u32,
@@ -242,7 +271,8 @@ impl Object for WpImageDescriptionCreatorParamsV1 {
                     return Ok(());
                 }
                 let Some(tf) = transfer_function_from_power(eexp) else {
-                    self.protocol_error(
+                    Self::protocol_error(
+                        this,
                         client,
                         dispatcher,
                         Error::InvalidTf as u32,
@@ -250,11 +280,12 @@ impl Object for WpImageDescriptionCreatorParamsV1 {
                     );
                     return Ok(());
                 };
-                self.tf = Some(tf);
+                this.ref_mut(state).tf = Some(tf);
             }
             SetPrimariesNamed { primaries } => {
-                if self.primaries.is_some() {
-                    self.protocol_error(
+                if this.rref(state).primaries.is_some() {
+                    Self::protocol_error(
+                        this,
                         client,
                         dispatcher,
                         Error::AlreadySet as u32,
@@ -263,7 +294,8 @@ impl Object for WpImageDescriptionCreatorParamsV1 {
                     return Ok(());
                 }
                 let Some(named) = primaries_from_protocol(primaries) else {
-                    self.protocol_error(
+                    Self::protocol_error(
+                        this,
                         client,
                         dispatcher,
                         Error::InvalidPrimariesNamed as u32,
@@ -271,11 +303,12 @@ impl Object for WpImageDescriptionCreatorParamsV1 {
                     );
                     return Ok(());
                 };
-                self.primaries = Some((Some(named), named.chromaticities()));
+                this.ref_mut(state).primaries = Some((Some(named), named.chromaticities()));
             }
             SetPrimaries { r_x, r_y, g_x, g_y, b_x, b_y, w_x, w_y } => {
-                if self.primaries.is_some() {
-                    self.protocol_error(
+                if this.rref(state).primaries.is_some() {
+                    Self::protocol_error(
+                        this,
                         client,
                         dispatcher,
                         Error::AlreadySet as u32,
@@ -283,12 +316,13 @@ impl Object for WpImageDescriptionCreatorParamsV1 {
                     );
                     return Ok(());
                 }
-                self.primaries =
+                this.ref_mut(state).primaries =
                     Some((None, chromaticities(r_x, r_y, g_x, g_y, b_x, b_y, w_x, w_y)));
             }
             SetLuminances { min_lum, max_lum, reference_lum } => {
-                if self.luminances.is_some() {
-                    self.protocol_error(
+                if this.rref(state).luminances.is_some() {
+                    Self::protocol_error(
+                        this,
                         client,
                         dispatcher,
                         Error::AlreadySet as u32,
@@ -302,7 +336,8 @@ impl Object for WpImageDescriptionCreatorParamsV1 {
                     white: f64::from(reference_lum),
                 };
                 if luminances.max <= luminances.min || luminances.white <= luminances.min {
-                    self.protocol_error(
+                    Self::protocol_error(
+                        this,
                         client,
                         dispatcher,
                         Error::InvalidLuminance as u32,
@@ -310,11 +345,12 @@ impl Object for WpImageDescriptionCreatorParamsV1 {
                     );
                     return Ok(());
                 }
-                self.luminances = Some(luminances);
+                this.ref_mut(state).luminances = Some(luminances);
             }
             SetMasteringDisplayPrimaries { r_x, r_y, g_x, g_y, b_x, b_y, w_x, w_y } => {
-                if self.mastering_primaries.is_some() {
-                    self.protocol_error(
+                if this.rref(state).mastering_primaries.is_some() {
+                    Self::protocol_error(
+                        this,
                         client,
                         dispatcher,
                         Error::AlreadySet as u32,
@@ -322,12 +358,13 @@ impl Object for WpImageDescriptionCreatorParamsV1 {
                     );
                     return Ok(());
                 }
-                self.mastering_primaries =
+                this.ref_mut(state).mastering_primaries =
                     Some(chromaticities(r_x, r_y, g_x, g_y, b_x, b_y, w_x, w_y));
             }
             SetMasteringLuminance { min_lum, max_lum } => {
-                if self.mastering_luminance.is_some() {
-                    self.protocol_error(
+                if this.rref(state).mastering_luminance.is_some() {
+                    Self::protocol_error(
+                        this,
                         client,
                         dispatcher,
                         Error::AlreadySet as u32,
@@ -338,7 +375,8 @@ impl Object for WpImageDescriptionCreatorParamsV1 {
                 let min = f64::from(min_lum) / 10_000.0;
                 let max = f64::from(max_lum);
                 if max <= min {
-                    self.protocol_error(
+                    Self::protocol_error(
+                        this,
                         client,
                         dispatcher,
                         Error::InvalidLuminance as u32,
@@ -346,11 +384,12 @@ impl Object for WpImageDescriptionCreatorParamsV1 {
                     );
                     return Ok(());
                 }
-                self.mastering_luminance = Some((min, max));
+                this.ref_mut(state).mastering_luminance = Some((min, max));
             }
             SetMaxCll { max_cll } => {
-                if self.max_cll_set {
-                    self.protocol_error(
+                if this.rref(state).max_cll_set {
+                    Self::protocol_error(
+                        this,
                         client,
                         dispatcher,
                         Error::AlreadySet as u32,
@@ -358,12 +397,14 @@ impl Object for WpImageDescriptionCreatorParamsV1 {
                     );
                     return Ok(());
                 }
-                self.max_cll_set = true;
-                self.max_cll = (max_cll != 0).then_some(f64::from(max_cll));
+                let obj = this.ref_mut(state);
+                obj.max_cll_set = true;
+                obj.max_cll = (max_cll != 0).then_some(f64::from(max_cll));
             }
             SetMaxFall { max_fall } => {
-                if self.max_fall_set {
-                    self.protocol_error(
+                if this.rref(state).max_fall_set {
+                    Self::protocol_error(
+                        this,
                         client,
                         dispatcher,
                         Error::AlreadySet as u32,
@@ -371,13 +412,16 @@ impl Object for WpImageDescriptionCreatorParamsV1 {
                     );
                     return Ok(());
                 }
-                self.max_fall_set = true;
-                self.max_fall = (max_fall != 0).then_some(f64::from(max_fall));
+                let obj = this.ref_mut(state);
+                obj.max_fall_set = true;
+                obj.max_fall = (max_fall != 0).then_some(f64::from(max_fall));
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WpImageDescriptionCreatorParamsV1);
 
 fn publish_ready(
     client: &mut Client,

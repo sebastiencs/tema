@@ -1,11 +1,11 @@
 use crate::{
-    clients::{Client, ClientDispatcher, EventWriter, RawRequest},
-    object::{Object, Parser, RequestResult},
+    clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wp_color_management_output_v1, wp_image_description_v1, WaylandId,
         WpColorManagementOutputV1Id, WpImageDescriptionV1Id,
     },
-    state::{GrabbedObject, OutputId, State},
+    state::{OutputId, State},
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -37,14 +37,14 @@ impl WpColorManagementOutputV1 {
     }
 
     fn publish_current(
-        &self,
+        version: u32,
+        output_id: Option<OutputId>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         image_description: WpImageDescriptionV1Id,
     ) {
-        let description = self
-            .output_id
+        let description = output_id
             .and_then(|output_id| state.outputs.try_get(output_id))
             .map(|output| std::rc::Rc::clone(&output.color_description));
         match description {
@@ -53,7 +53,7 @@ impl WpColorManagementOutputV1 {
                 state,
                 dispatcher,
                 image_description,
-                self.version,
+                version,
                 description,
                 true,
             ),
@@ -62,7 +62,7 @@ impl WpColorManagementOutputV1 {
                 state,
                 dispatcher,
                 image_description,
-                self.version,
+                version,
                 wp_image_description_v1::Cause::NoOutput as u32,
                 "the output no longer exists",
             ),
@@ -70,13 +70,13 @@ impl WpColorManagementOutputV1 {
     }
 }
 
-impl Object for WpColorManagementOutputV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpColorManagementOutputV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -85,12 +85,30 @@ impl Object for WpColorManagementOutputV1 {
         use wp_color_management_output_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetImageDescription { image_description } => {
-                self.publish_current(client, state, dispatcher, image_description);
+                let (version, output_id) = {
+                    let obj = this.rref(state);
+                    (obj.version, obj.output_id)
+                };
+                Self::publish_current(
+                    version,
+                    output_id,
+                    client,
+                    state,
+                    dispatcher,
+                    image_description,
+                );
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WpColorManagementOutputV1);

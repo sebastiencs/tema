@@ -12,13 +12,13 @@ use crate::{
         build, collect_devices, collect_scanout, DeviceTranche, DmabufFeedbackTable,
         FeedbackDevice, ScanoutFormats, ScanoutTranche,
     },
-    object::{Object, RequestResult},
+    object::{RequestResult, WaylandObject},
     protocol_generated::{
         zwp_linux_dmabuf_feedback_v1::{self, TrancheFlags},
         Array, WaylandId, WlSurfaceId, ZwpLinuxDmabufFeedbackV1Id,
     },
     runner::Dispatcher,
-    state::{DrmId, GrabbedObject, State},
+    state::{DrmId, State},
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -213,17 +213,23 @@ impl ZwpLinuxDmabufFeedbackV1 {
 }
 
 pub(crate) fn send_current(
-    feedback: &mut ZwpLinuxDmabufFeedbackV1,
-    state: &State,
+    object: Resolved<ZwpLinuxDmabufFeedbackV1Id>,
+    state: &mut State,
     dispatcher: &mut ClientDispatcher,
 ) {
+    let Some(target) = object.try_ref(state).map(|f| f.target) else {
+        return;
+    };
     let Some(table) = state.dmabuf_feedback.clone() else {
         log::debug!("linux-dmabuf feedback waiting for a DRM device");
         return;
     };
-    let order = device_order(state, &table, feedback.target);
-    let scanout = scanout_tranches(state, &table, feedback.target);
+    let order = device_order(state, &table, target);
+    let scanout = scanout_tranches(state, &table, target);
     let scanout_key = scanout_key(&scanout);
+    let Some(feedback) = object.try_ref_mut(state) else {
+        return;
+    };
     let same_table = feedback.last_table_id == Some(table.id);
     let same_order = feedback.last_order.as_deref() == Some(order.as_slice());
     let same_scanout = feedback.last_scanout.as_ref() == Some(&scanout_key);
@@ -350,10 +356,7 @@ pub fn refresh_surface_feedback(
         .filter_map(|live| (live.target == FeedbackTarget::Surface(surface)).then_some(live.object))
         .collect();
     for object in pending {
-        let Some(mut feedback) = object.try_grab(state) else {
-            continue;
-        };
-        send_current(&mut feedback, state, dispatcher);
+        send_current(object, state, dispatcher);
     }
 }
 
@@ -389,13 +392,13 @@ fn dev_t_array(dev: libc::dev_t) -> Array {
     Array(dev.to_ne_bytes().to_vec())
 }
 
-impl Object for ZwpLinuxDmabufFeedbackV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpLinuxDmabufFeedbackV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -403,22 +406,29 @@ impl Object for ZwpLinuxDmabufFeedbackV1 {
     ) -> RequestResult {
         match client.parse::<Self>(req, dispatcher)? {
             zwp_linux_dmabuf_feedback_v1::Request::Destroy => {
-                unregister(state, client.client_id(), self.id);
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                unregister(state, client.client_id(), this.wayland_id());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        unregister(state, client.client_id(), self.id);
+        unregister(state, client.client_id(), this.wayland_id());
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwpLinuxDmabufFeedbackV1);
 
 const _: () = assert!(size_of::<libc::dev_t>() == 8);
 
@@ -479,16 +489,18 @@ mod tests {
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut Dispatcher,
-        dmabuf: crate::state::ObjectId,
         opcode: u16,
         words: &[u32],
     ) {
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(4.into());
-        state
-            .objects
-            .grab(dmabuf)
-            .on(client, state, request(4, opcode, words), &mut client_dispatcher)
+        client
+            .dispatch_request_for_tests(
+                WaylandId::from(4),
+                state,
+                request(4, opcode, words),
+                &mut client_dispatcher,
+            )
             .unwrap();
     }
 
@@ -501,14 +513,14 @@ mod tests {
         let mut client = Client::new_for_tests(ClientId::from_raw(1));
         let mut state = state_for_tests();
         let mut dispatcher = Dispatcher::default();
-        let (resolved, _) =
+        let (_, _) =
             client.insert_object(&mut state, ZwpLinuxDmabufV1::new(ZwpLinuxDmabufV1Id::from(4), 6));
         publish_dmabuf_feedback(
             &mut state,
             &mut dispatcher,
             &[device(1, 10, vec![(2, 20), (1, 10)]), device(2, 11, vec![(1, 10), (3, 30)])],
         );
-        dispatch_dmabuf(&mut client, &mut state, &mut dispatcher, resolved.object_id(), 2, &[5]);
+        dispatch_dmabuf(&mut client, &mut state, &mut dispatcher, 2, &[5]);
 
         let events = sent(&dispatcher);
         assert_eq!(feedback_opcodes(&events), vec![1, 4, 6, 5, 3, 4, 6, 5, 3, 0]);
@@ -526,10 +538,10 @@ mod tests {
         let mut client = Client::new_for_tests(ClientId::from_raw(1));
         let mut state = state_for_tests();
         let mut dispatcher = Dispatcher::default();
-        let (resolved, _) =
+        let (_, _) =
             client.insert_object(&mut state, ZwpLinuxDmabufV1::new(ZwpLinuxDmabufV1Id::from(4), 4));
         publish_dmabuf_feedback(&mut state, &mut dispatcher, &[device(1, 10, vec![(1, 10)])]);
-        dispatch_dmabuf(&mut client, &mut state, &mut dispatcher, resolved.object_id(), 2, &[5]);
+        dispatch_dmabuf(&mut client, &mut state, &mut dispatcher, 2, &[5]);
         let events = sent(&dispatcher);
         assert_eq!(feedback_opcodes(&events), vec![1, 2, 4, 6, 5, 3, 0]);
         assert_eq!(events[3].words, vec![0]);
@@ -541,11 +553,11 @@ mod tests {
         let mut client = Client::new_for_tests(ClientId::from_raw(1));
         let mut state = state_for_tests();
         let mut dispatcher = Dispatcher::default();
-        let (resolved, _) =
+        let (_, _) =
             client.insert_object(&mut state, ZwpLinuxDmabufV1::new(ZwpLinuxDmabufV1Id::from(4), 6));
         let devices = [device(1, 10, vec![(1, 10)])];
         publish_dmabuf_feedback(&mut state, &mut dispatcher, &devices);
-        dispatch_dmabuf(&mut client, &mut state, &mut dispatcher, resolved.object_id(), 2, &[5]);
+        dispatch_dmabuf(&mut client, &mut state, &mut dispatcher, 2, &[5]);
         let before = sent(&dispatcher).len();
         publish_dmabuf_feedback(&mut state, &mut dispatcher, &devices);
         assert_eq!(sent(&dispatcher).len(), before);
@@ -576,19 +588,19 @@ mod tests {
         let mut client = Client::new_for_tests(ClientId::from_raw(1));
         let mut state = state_for_tests();
         let mut dispatcher = Dispatcher::default();
-        let (resolved, _) =
+        let (_, _) =
             client.insert_object(&mut state, ZwpLinuxDmabufV1::new(ZwpLinuxDmabufV1Id::from(4), 6));
         publish_dmabuf_feedback(&mut state, &mut dispatcher, &[device(1, 10, vec![(1, 10)])]);
-        dispatch_dmabuf(&mut client, &mut state, &mut dispatcher, resolved.object_id(), 2, &[5]);
+        dispatch_dmabuf(&mut client, &mut state, &mut dispatcher, 2, &[5]);
         let table = state.dmabuf_feedback.clone().unwrap();
         let order = vec![table.devices[0].drm_id];
         {
-            let mut feedback = state.dmabuf_feedbacks[0]
+            let feedback = state.dmabuf_feedbacks[0]
                 .object
-                .try_grab(&mut state)
+                .try_ref_mut(&mut state)
                 .unwrap();
             send_feedback(
-                &mut feedback,
+                feedback,
                 &table,
                 &order,
                 &[],
@@ -610,14 +622,14 @@ mod tests {
         let mut client = Client::new_for_tests(ClientId::from_raw(1));
         let mut state = state_for_tests();
         let mut dispatcher = Dispatcher::default();
-        let (dmabuf, _) =
+        let (_, _) =
             client.insert_object(&mut state, ZwpLinuxDmabufV1::new(ZwpLinuxDmabufV1Id::from(4), 6));
         let (surface, _) = client.insert_object(
             &mut state,
             WlSurface::new(crate::protocol_generated::WlSurfaceId::from(8), client.client_id(), 6),
         );
         publish_dmabuf_feedback(&mut state, &mut dispatcher, &[device(1, 10, vec![(1, 10)])]);
-        dispatch_dmabuf(&mut client, &mut state, &mut dispatcher, dmabuf.object_id(), 3, &[5, 8]);
+        dispatch_dmabuf(&mut client, &mut state, &mut dispatcher, 3, &[5, 8]);
         assert!(!sent(&dispatcher).is_empty());
         retire_surface(&mut state, surface);
         let queued_before = dispatcher.test_count_queued_action::<ClientAction>(|_| true);
@@ -683,7 +695,7 @@ mod tests {
             100,
             100,
         ));
-        let (dmabuf, _) =
+        let (_, _) =
             client.insert_object(&mut state, ZwpLinuxDmabufV1::new(ZwpLinuxDmabufV1Id::from(4), 6));
         let (surface, _) = client.insert_object(
             &mut state,
@@ -697,7 +709,7 @@ mod tests {
             &mut dispatcher,
             &[device(1, 10, vec![(1, 10)]), device(2, 11, vec![(2, 20)])],
         );
-        dispatch_dmabuf(&mut client, &mut state, &mut dispatcher, dmabuf.object_id(), 3, &[5, 8]);
+        dispatch_dmabuf(&mut client, &mut state, &mut dispatcher, 3, &[5, 8]);
         assert_eq!(target_devices(&sent(&dispatcher)), vec![10, 11]);
 
         surface
@@ -736,7 +748,7 @@ mod tests {
         let mut client = Client::new_for_tests(ClientId::from_raw(1));
         let mut state = state_for_tests();
         let mut dispatcher = Dispatcher::default();
-        let (dmabuf, _) =
+        let (_, _) =
             client.insert_object(&mut state, ZwpLinuxDmabufV1::new(ZwpLinuxDmabufV1Id::from(4), 6));
         let (surface, _) = client.insert_object(
             &mut state,
@@ -758,8 +770,8 @@ mod tests {
                 formats: vec![(1, 20)],
             }],
         );
-        dispatch_dmabuf(&mut client, &mut state, &mut dispatcher, dmabuf.object_id(), 3, &[5, 8]);
-        dispatch_dmabuf(&mut client, &mut state, &mut dispatcher, dmabuf.object_id(), 3, &[6, 9]);
+        dispatch_dmabuf(&mut client, &mut state, &mut dispatcher, 3, &[5, 8]);
+        dispatch_dmabuf(&mut client, &mut state, &mut dispatcher, 3, &[6, 9]);
         assert_eq!(
             flag_words(&sent(&dispatcher)),
             vec![TrancheFlags::Sampling as u32, TrancheFlags::Sampling as u32,]
@@ -810,9 +822,9 @@ mod tests {
         let mut client = Client::new_for_tests(ClientId::from_raw(1));
         let mut state = state_for_tests();
         let mut dispatcher = Dispatcher::default();
-        let (resolved, _) =
+        let (_, _) =
             client.insert_object(&mut state, ZwpLinuxDmabufV1::new(ZwpLinuxDmabufV1Id::from(4), 3));
-        dispatch_dmabuf(&mut client, &mut state, &mut dispatcher, resolved.object_id(), 2, &[5]);
+        dispatch_dmabuf(&mut client, &mut state, &mut dispatcher, 2, &[5]);
         assert!(dispatcher.test_has_queued_action(
             |action: &crate::clients::ClientManagerAction| {
                 matches!(action, crate::clients::ClientManagerAction::Close { .. })

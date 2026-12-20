@@ -1,12 +1,12 @@
 use std::rc::Rc;
 
 use crate::{
-    clients::{Client, ClientDispatcher, EventWriter, RawRequest},
+    clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     color::{fit_icc, ImageDescription},
     io_uring::{model::IoUringAction, ring::RingId},
-    object::{Object, RequestResult},
+    object::{RequestResult, WaylandObject},
     protocol_generated::{wp_image_description_v1, WaylandId, WpImageDescriptionV1Id},
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         color_management::wp_image_description_info_v1::WpImageDescriptionInfoV1,
         wl_display::WlDisplay,
@@ -81,16 +81,24 @@ impl WpImageDescriptionV1 {
     /// Ends the ICC read `op`: fits the data and sends `ready2`/`ready` or
     /// `failed`. A completion for another or an already finished read is ignored.
     pub(crate) fn finish_icc_read(
-        &mut self,
+        id: Resolved<WpImageDescriptionV1Id>,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         op: RingId,
         outcome: IccReadOutcome,
     ) {
-        let Some(read) = self.icc_read.filter(|read| read.data_op == op) else {
+        let Some(read) = ({
+            let Some(obj) = id.try_ref_mut(state) else {
+                return;
+            };
+            let Some(read) = obj.icc_read.filter(|read| read.data_op == op) else {
+                return;
+            };
+            obj.icc_read = None;
+            Some(read)
+        }) else {
             return;
         };
-        self.icc_read = None;
         use wp_image_description_v1::Cause;
         let result = match outcome {
             IccReadOutcome::Data(bytes) => {
@@ -112,14 +120,16 @@ impl WpImageDescriptionV1 {
                 Err((Cause::OperatingSystem, "reading the ICC file timed out".to_string()))
             }
         };
-        match result {
-            Ok(description) => self.description = Some(description),
-            Err((cause, message)) => {
-                log::debug!("ICC image description failed: {message}");
-                self.failure = Some((cause as u32, message));
+        if let Some(obj) = id.try_ref_mut(state) {
+            match result {
+                Ok(description) => obj.description = Some(description),
+                Err((cause, message)) => {
+                    log::debug!("ICC image description failed: {message}");
+                    obj.failure = Some((cause as u32, message));
+                }
             }
+            obj.publish(dispatcher);
         }
-        self.publish(dispatcher);
     }
 
     /// Cancels a pending ICC read. Its completions are then ignored, and the
@@ -221,22 +231,24 @@ fn ready_wire(version: u32, identity: u64) -> ReadyWire {
     }
 }
 
-impl Object for WpImageDescriptionV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpImageDescriptionV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on_client_disconnect(
-        &mut self,
+        this: Resolved<Self::Id>,
         _client: &mut Client,
-        _state: &mut State,
+        state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        self.cancel_icc_read(dispatcher);
+        if let Some(obj) = this.try_ref_mut(state) {
+            obj.cancel_icc_read(dispatcher);
+        }
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -245,30 +257,39 @@ impl Object for WpImageDescriptionV1 {
         use wp_image_description_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                self.cancel_icc_read(dispatcher);
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                this.ref_mut(state).cancel_icc_read(dispatcher);
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetInformation { information } => {
-                if !self.ready || self.description.is_none() {
+                let (ready, information_allowed, description, version) = {
+                    let obj = this.rref(state);
+                    (obj.ready, obj.information_allowed, obj.description.clone(), obj.version)
+                };
+                if !ready || description.is_none() {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wp_image_description_v1::Error::NotReady as u32,
                         "wp_image_description_v1 is not ready",
                     );
                     return Ok(());
                 }
-                if !self.information_allowed {
+                if !information_allowed {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wp_image_description_v1::Error::NoInformation as u32,
                         "get_information is not allowed for this image description",
                     );
                     return Ok(());
                 }
-                let description = self.description.clone().expect("ready descriptions exist");
-                let info = WpImageDescriptionInfoV1::new(information, self.version);
+                let description = description.expect("ready descriptions exist");
+                let info = WpImageDescriptionInfoV1::new(information, version);
                 info.send_description(&description, dispatcher);
                 client.insert_object(state, info);
                 client.delete_id(&WlDisplay::default(), state, dispatcher, information.into());
@@ -277,6 +298,8 @@ impl Object for WpImageDescriptionV1 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WpImageDescriptionV1);
 
 #[cfg(test)]
 mod tests {

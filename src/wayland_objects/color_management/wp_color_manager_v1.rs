@@ -1,14 +1,14 @@
 use std::rc::Rc;
 
 use crate::{
-    clients::{Client, ClientDispatcher, EventWriter, RawRequest},
+    clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     globals::Global,
-    object::{Object, RequestResult},
+    object::{RequestResult, WaylandObject},
     protocol_generated::{
         wl_display, wp_color_manager_v1, Constants, NewId, WaylandId, WpColorManagerV1Id,
         WpImageDescriptionV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         color_management::{
             wp_color_management_output_v1::WpColorManagementOutputV1,
@@ -127,61 +127,60 @@ impl WpColorManagerV1 {
     }
 
     fn publish_prebuilt(
-        &self,
+        version: u32,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         id: WpImageDescriptionV1Id,
         description: Rc<crate::color::ImageDescription>,
     ) {
-        let (_, image) = client.insert_object(
-            state,
-            WpImageDescriptionV1::ready(id, self.version, description, false),
-        );
+        let (_, image) = client
+            .insert_object(state, WpImageDescriptionV1::ready(id, version, description, false));
         image.publish(dispatcher);
     }
 }
 
-impl Object for WpColorManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpColorManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
         dispatcher: &mut ClientDispatcher,
     ) -> RequestResult {
         use wp_color_manager_v1::Request::*;
-        match client.parse::<Self>(req, dispatcher)? {
+        let request = client.parse::<Self>(req, dispatcher)?;
+        let version = this.rref(state).version;
+        match request {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetOutput { id, output } => {
                 let output = client.resolve_or_disconnect(output, state, dispatcher)?;
                 let output_id = output.rref(state).output_id();
-                client.insert_object(
-                    state,
-                    WpColorManagementOutputV1::new(id, self.version, output_id),
-                );
+                client.insert_object(state, WpColorManagementOutputV1::new(id, version, output_id));
             }
             GetSurface { id, surface } => {
                 let surface = client.resolve_or_disconnect(surface, state, dispatcher)?;
                 if surface.rref(state).has_color_management_surface() {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wp_color_manager_v1::Error::SurfaceExists as u32,
                         "the surface already has a wp_color_management_surface_v1",
                     );
                     return Ok(());
                 }
-                client.insert_object(
-                    state,
-                    WpColorManagementSurfaceV1::new(id, self.version, surface),
-                );
+                client.insert_object(state, WpColorManagementSurfaceV1::new(id, version, surface));
                 let object = client.resolve(id, state).unwrap();
                 surface.ref_mut(state).set_color_management_surface(object);
             }
@@ -190,29 +189,33 @@ impl Object for WpColorManagerV1 {
                 let preferred = surface.rref(state).preferred_image_description(state).id();
                 client.insert_object(
                     state,
-                    WpColorManagementSurfaceFeedbackV1::new(id, self.version, surface),
+                    WpColorManagementSurfaceFeedbackV1::new(id, version, surface),
                 );
                 let object = client.resolve(id, state).unwrap();
                 surface.ref_mut(state).add_color_feedback(object, preferred);
             }
             CreateIccCreator { obj } => {
-                client.insert_object(state, WpImageDescriptionCreatorIccV1::new(obj, self.version));
+                client.insert_object(state, WpImageDescriptionCreatorIccV1::new(obj, version));
             }
             CreateParametricCreator { obj } => {
-                client.insert_object(
-                    state,
-                    WpImageDescriptionCreatorParamsV1::new(obj, self.version),
-                );
+                client.insert_object(state, WpImageDescriptionCreatorParamsV1::new(obj, version));
             }
             CreateWindowsScrgb { image_description } => {
                 let description = state.color_manager.windows_scrgb();
-                self.publish_prebuilt(client, state, dispatcher, image_description, description);
+                Self::publish_prebuilt(
+                    version,
+                    client,
+                    state,
+                    dispatcher,
+                    image_description,
+                    description,
+                );
             }
             GetImageDescription { image_description, reference } => {
-                if self.version < wp_color_manager_v1::GET_IMAGE_DESCRIPTION_SINCE {
+                if version < wp_color_manager_v1::GET_IMAGE_DESCRIPTION_SINCE {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidMethod as u32,
                         "get_image_description requires version 2",
                     );
@@ -227,7 +230,7 @@ impl Object for WpColorManagerV1 {
                     state,
                     WpImageDescriptionV1::ready(
                         image_description,
-                        self.version,
+                        version,
                         description,
                         information_allowed,
                     ),
@@ -235,19 +238,28 @@ impl Object for WpColorManagerV1 {
                 image.publish(dispatcher);
             }
             CreateWindowsBt2100 { image_description } => {
-                if self.version < wp_color_manager_v1::CREATE_WINDOWS_BT2100_SINCE {
+                if version < wp_color_manager_v1::CREATE_WINDOWS_BT2100_SINCE {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidMethod as u32,
                         "create_windows_bt2100 requires version 3",
                     );
                     return Ok(());
                 }
                 let description = state.color_manager.windows_bt2100();
-                self.publish_prebuilt(client, state, dispatcher, image_description, description);
+                Self::publish_prebuilt(
+                    version,
+                    client,
+                    state,
+                    dispatcher,
+                    image_description,
+                    description,
+                );
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WpColorManagerV1);

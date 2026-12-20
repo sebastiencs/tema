@@ -20,13 +20,13 @@ use crate::{
         model::IoUringAction,
         ring::{ReadWriteCompleted, RingId},
     },
-    object::{Object, RequestResult},
+    object::{RequestResult, WaylandObject},
     protocol_generated::{
         wp_image_description_creator_icc_v1, wp_image_description_v1, WaylandId,
         WpImageDescriptionCreatorIccV1Id, WpImageDescriptionV1Id,
     },
     runner::Redispatcher,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         color_management::{
             publish_failed_description,
@@ -69,13 +69,18 @@ impl WpImageDescriptionCreatorIccV1 {
     }
 
     fn violation(
-        &self,
+        this: Resolved<WpImageDescriptionCreatorIccV1Id>,
         client: &mut Client,
         dispatcher: &mut ClientDispatcher,
         code: wp_image_description_creator_icc_v1::Error,
         message: &str,
     ) {
-        client.protocol_violation_disconnect(dispatcher, self.id.into(), code as u32, message);
+        client.protocol_violation_disconnect(
+            dispatcher,
+            this.wayland_id().into(),
+            code as u32,
+            message,
+        );
     }
 }
 
@@ -165,13 +170,13 @@ fn start_icc_read(
     read
 }
 
-impl Object for WpImageDescriptionCreatorIccV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpImageDescriptionCreatorIccV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -180,8 +185,9 @@ impl Object for WpImageDescriptionCreatorIccV1 {
         use wp_image_description_creator_icc_v1::{Error, Request::*};
         match client.parse::<Self>(req, dispatcher)? {
             SetIccFile { icc_profile, offset, length } => {
-                if self.file.is_some() {
-                    self.violation(
+                if this.rref(state).file.is_some() {
+                    Self::violation(
+                        this,
                         client,
                         dispatcher,
                         Error::AlreadySet,
@@ -190,17 +196,21 @@ impl Object for WpImageDescriptionCreatorIccV1 {
                     return Ok(());
                 }
                 match check_icc_file(&icc_profile, offset, length) {
-                    Ok(()) => self.file = Some(IccFile { fd: icc_profile, offset, length }),
-                    Err(FileError::BadFd(message)) => {
-                        self.violation(client, dispatcher, Error::BadFd, message);
+                    Ok(()) => {
+                        this.ref_mut(state).file = Some(IccFile { fd: icc_profile, offset, length })
                     }
-                    Err(FileError::BadSize) => self.violation(
+                    Err(FileError::BadFd(message)) => {
+                        Self::violation(this, client, dispatcher, Error::BadFd, message);
+                    }
+                    Err(FileError::BadSize) => Self::violation(
+                        this,
                         client,
                         dispatcher,
                         Error::BadSize,
                         "the ICC length is 0 or larger than 32 MiB",
                     ),
-                    Err(FileError::OutOfFile) => self.violation(
+                    Err(FileError::OutOfFile) => Self::violation(
+                        this,
                         client,
                         dispatcher,
                         Error::OutOfFile,
@@ -209,8 +219,13 @@ impl Object for WpImageDescriptionCreatorIccV1 {
                 }
             }
             Create { image_description } => {
-                let Some(file) = self.file.take() else {
-                    self.violation(
+                let (file, version) = {
+                    let obj = this.ref_mut(state);
+                    (obj.file.take(), obj.version)
+                };
+                let Some(file) = file else {
+                    Self::violation(
+                        this,
                         client,
                         dispatcher,
                         Error::IncompleteSet,
@@ -224,7 +239,7 @@ impl Object for WpImageDescriptionCreatorIccV1 {
                         state,
                         dispatcher,
                         image_description,
-                        self.version,
+                        version,
                         wp_image_description_v1::Cause::Unsupported as u32,
                         "ICC profile is larger than 4 MiB",
                     );
@@ -235,7 +250,7 @@ impl Object for WpImageDescriptionCreatorIccV1 {
                             state,
                             dispatcher,
                             image_description,
-                            self.version,
+                            version,
                             wp_image_description_v1::Cause::OperatingSystem as u32,
                             &format!("cannot create the ICC read timer: {errno}"),
                         ),
@@ -243,19 +258,26 @@ impl Object for WpImageDescriptionCreatorIccV1 {
                             let client_id = client.client_id();
                             let (image, object) = client.insert_object(
                                 state,
-                                WpImageDescriptionV1::pending_icc(image_description, self.version),
+                                WpImageDescriptionV1::pending_icc(image_description, version),
                             );
                             let read = start_icc_read(dispatcher, client_id, image, file, timer);
                             object.set_icc_read(read);
                         }
                     }
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WpImageDescriptionCreatorIccV1);
 
 #[cfg(test)]
 mod tests {

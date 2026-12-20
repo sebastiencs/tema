@@ -1,11 +1,11 @@
 use crate::{
-    clients::{Client, ClientDispatcher, EventWriter, RawRequest},
+    clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_display, zwp_linux_dmabuf_v1, Constants, NewId, WaylandId, ZwpLinuxDmabufV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
         zwp_linux_dmabuf_feedback_v1::{self, FeedbackTarget, ZwpLinuxDmabufFeedbackV1},
@@ -91,7 +91,7 @@ impl ZwpLinuxDmabufV1 {
     }
 
     fn create_feedback(
-        &self,
+        version: u32,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
@@ -99,21 +99,19 @@ impl ZwpLinuxDmabufV1 {
         target: FeedbackTarget,
     ) {
         let (resolved, _) =
-            client.insert_object(state, ZwpLinuxDmabufFeedbackV1::new(id, self.version, target));
+            client.insert_object(state, ZwpLinuxDmabufFeedbackV1::new(id, version, target));
         zwp_linux_dmabuf_feedback_v1::register(state, resolved, target);
-        if let Some(mut feedback) = resolved.try_grab(state) {
-            zwp_linux_dmabuf_feedback_v1::send_current(&mut feedback, state, dispatcher);
-        }
+        zwp_linux_dmabuf_feedback_v1::send_current(resolved, state, dispatcher);
     }
 }
 
-impl Object for ZwpLinuxDmabufV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpLinuxDmabufV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -121,32 +119,46 @@ impl Object for ZwpLinuxDmabufV1 {
     ) -> RequestResult {
         use zwp_linux_dmabuf_v1::Request::*;
 
-        match client.parse::<Self>(req, dispatcher)? {
+        let request = client.parse::<Self>(req, dispatcher)?;
+        let version = this.rref(state).version;
+        match request {
             Destroy => {
                 use crate::wayland_objects::wl_display::WlDisplay;
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             CreateParams { params_id } => {
-                let params = ZwpLinuxBufferParamsV1::new(params_id, self.version);
+                let params = ZwpLinuxBufferParamsV1::new(params_id, version);
                 client.insert_object(state, params);
             }
             GetDefaultFeedback { id } => {
-                if self.version < zwp_linux_dmabuf_v1::GET_DEFAULT_FEEDBACK_SINCE {
+                if version < zwp_linux_dmabuf_v1::GET_DEFAULT_FEEDBACK_SINCE {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidMethod as u32,
                         "linux-dmabuf feedback is not advertised by this compositor version",
                     );
                     return Ok(());
                 }
-                self.create_feedback(client, state, dispatcher, id, FeedbackTarget::Default);
+                Self::create_feedback(
+                    version,
+                    client,
+                    state,
+                    dispatcher,
+                    id,
+                    FeedbackTarget::Default,
+                );
             }
             GetSurfaceFeedback { id, surface } => {
-                if self.version < zwp_linux_dmabuf_v1::GET_SURFACE_FEEDBACK_SINCE {
+                if version < zwp_linux_dmabuf_v1::GET_SURFACE_FEEDBACK_SINCE {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidMethod as u32,
                         "linux-dmabuf feedback is not advertised by this compositor version",
                     );
@@ -155,7 +167,8 @@ impl Object for ZwpLinuxDmabufV1 {
                 let Ok(surface) = client.resolve_or_disconnect(surface, state, dispatcher) else {
                     return Ok(());
                 };
-                self.create_feedback(
+                Self::create_feedback(
+                    version,
                     client,
                     state,
                     dispatcher,
@@ -167,6 +180,8 @@ impl Object for ZwpLinuxDmabufV1 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwpLinuxDmabufV1);
 
 #[cfg(test)]
 mod tests {
