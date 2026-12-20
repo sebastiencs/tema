@@ -2,10 +2,10 @@
 
 use std::{
     any::Any,
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fmt,
     os::fd::{AsFd, AsRawFd, OwnedFd, RawFd},
-    rc::{Rc, Weak},
+    rc::Rc,
     time::Duration,
 };
 
@@ -20,9 +20,10 @@ use crate::{
         color_pipeline::{
             color_uniforms, TexturePipelineKey, ALPHA_PREMUL_ELECTRICAL, YUV_BT709_LIMITED_10,
         },
-        effective_alpha, FormatSupport, FrameElement, GraphicsApi, OffscreenTarget,
-        OutputFrameRecipe, RenderCompletion, RenderFrame, RenderSyncMode, RenderTarget, Renderer,
-        RendererCapabilities, RendererError, ShmImage, Texture, TextureMask,
+        effective_alpha, BoundedLruCache, FormatSupport, FrameElement, GraphicsApi,
+        OffscreenTarget, OutputFrameRecipe, RenderCompletion, RenderFrame, RenderSyncMode,
+        RenderTarget, Renderer, RendererCapabilities, RendererError, ShmImage, ShmTextureKey,
+        ShmUploadDamage, Texture, TextureMask, MAX_DMABUF_CACHE_ENTRIES, MAX_SHM_CACHE_ENTRIES,
     },
     sync::{wait_sync_file_cpu, AcquireSync},
     transform::{output_projection, Mat3, OutputPresentationTransform},
@@ -52,7 +53,8 @@ use super::{
     resources::{
         attach_implicit_fence, create_offscreen_target, downcast_texture,
         export_implicit_read_waits, import_dmabuf_output_target, import_dmabuf_texture,
-        import_shm_texture, resolve_target, upload_rgba_texture, AmdGpuTexture, TargetView,
+        import_shm_texture, resolve_target, update_shm_texture_subrects, upload_rgba_texture,
+        AmdGpuTexture, TargetView,
     },
     shaders_basic::{Basic3dContext, QuadVertexUniforms},
     shaders_color::{ColorShaderCache, ColorShaderKey, ColorTexturePsUniforms},
@@ -82,6 +84,10 @@ struct FrameResources {
     seen_raw_fds: HashSet<RawFd>,
 }
 
+fn should_record_implicit_dmabuf_fds(explicit_sync: bool) -> bool {
+    !explicit_sync
+}
+
 impl FrameResources {
     fn with_capacity(element_count: usize) -> Self {
         Self {
@@ -94,7 +100,7 @@ impl FrameResources {
         }
     }
 
-    fn record_texture(&mut self, tex: &AmdGpuTexture) {
+    fn record_texture(&mut self, tex: &AmdGpuTexture, explicit_sync: bool) {
         self.sampled_bos.push(Rc::clone(&tex.bo));
         if tex.bo.is_foreign() {
             self.foreign_read_bos.push(tex.bo.handle());
@@ -111,14 +117,16 @@ impl FrameResources {
                 self.foreign_read_bos.push(meta_bo.handle());
             }
         }
-        let mut has_new_fd = false;
-        for fd in tex.dmabuf_fds.iter() {
-            if self.seen_raw_fds.insert(fd.as_raw_fd()) {
-                has_new_fd = true;
+        if should_record_implicit_dmabuf_fds(explicit_sync) {
+            let mut has_new_fd = false;
+            for fd in tex.dmabuf_fds.iter() {
+                if self.seen_raw_fds.insert(fd.as_raw_fd()) {
+                    has_new_fd = true;
+                }
             }
-        }
-        if has_new_fd {
-            self.sampled_dmabuf_fds.push(Rc::clone(&tex.dmabuf_fds));
+            if has_new_fd {
+                self.sampled_dmabuf_fds.push(Rc::clone(&tex.dmabuf_fds));
+            }
         }
     }
 }
@@ -136,12 +144,21 @@ fn collect_sampled_fd_refs(sampled_dmabuf_fds: &[Rc<Vec<OwnedFd>>]) -> Vec<&Owne
     refs
 }
 
+struct CachedAmdShm {
+    texture: Rc<AmdGpuTexture>,
+    revision: u64,
+    width: i32,
+    height: i32,
+    fourcc: DrmFourcc,
+}
+
 pub struct AmdGpuRenderer {
     // Field order matters for Drop! `pending_frames` drops BEFORE `ctx`, `effect_shaders`,
     // `color_shaders`, and `blend_target` (and we also drain in Drop::drop).
     pending_frames: Vec<PendingFrame>,
     pending_acquires: Vec<SyncObj>,
-    dmabuf_textures: HashMap<DmaBufId, Weak<dyn Texture>>,
+    dmabuf_textures: BoundedLruCache<DmaBufId, Rc<dyn Texture>>,
+    shm_textures: BoundedLruCache<ShmTextureKey, CachedAmdShm>,
     capabilities: RendererCapabilities,
     implicit_sync_supported: bool,
     device_lost: bool,
@@ -167,6 +184,8 @@ impl Drop for AmdGpuRenderer {
                 frame.abandon();
             }
         }
+        self.dmabuf_textures.clear();
+        self.shm_textures.clear();
         if lost {
             self.ctx.submitter.mark_lost();
         }
@@ -233,7 +252,8 @@ impl AmdGpuRenderer {
         Ok(Self {
             pending_frames: Vec::new(),
             pending_acquires: Vec::new(),
-            dmabuf_textures: HashMap::new(),
+            dmabuf_textures: BoundedLruCache::new(MAX_DMABUF_CACHE_ENTRIES),
+            shm_textures: BoundedLruCache::new(MAX_SHM_CACHE_ENTRIES),
             capabilities,
             implicit_sync_supported: true,
             device_lost: false,
@@ -251,6 +271,8 @@ impl AmdGpuRenderer {
         }
         self.ctx.submitter.mark_lost();
         self.pending_acquires.clear();
+        self.dmabuf_textures.clear();
+        self.shm_textures.clear();
         for frame in self.pending_frames.drain(..) {
             frame.abandon();
         }
@@ -350,15 +372,20 @@ impl Renderer for AmdGpuRenderer {
         self.ensure_not_lost()?;
         self.reap();
         self.ensure_not_lost()?;
-        self.dmabuf_textures
-            .retain(|_, weak| weak.strong_count() > 0);
-        if let Some(existing) = self.dmabuf_textures.get(&source.id).and_then(Weak::upgrade) {
-            return Ok(existing);
+        if let Some(existing) = self.dmabuf_textures.get(&source.id) {
+            return Ok(Rc::clone(existing));
         }
         let tex = import_dmabuf_texture(&self.ctx.device, source)?;
         let tex: Rc<dyn Texture> = Rc::new(tex);
-        self.dmabuf_textures.insert(source.id, Rc::downgrade(&tex));
+        self.dmabuf_textures.insert(source.id, Rc::clone(&tex));
         Ok(tex)
+    }
+
+    fn test_import_dmabuf(&mut self, source: &DmaBuf) -> Result<(), RendererError> {
+        self.ensure_not_lost()?;
+        self.reap();
+        self.ensure_not_lost()?;
+        import_dmabuf_texture(&self.ctx.device, source).map(drop)
     }
 
     fn import_shm(&mut self, image: ShmImage<'_>) -> Result<Rc<dyn Texture>, RendererError> {
@@ -366,6 +393,68 @@ impl Renderer for AmdGpuRenderer {
         self.reap();
         self.ensure_not_lost()?;
         import_shm_texture(&self.ctx.device, image).map(|tex| Rc::new(tex) as Rc<dyn Texture>)
+    }
+
+    fn cached_shm_revision(&self, key: ShmTextureKey) -> Option<u64> {
+        self.shm_textures.peek(&key).map(|entry| entry.revision)
+    }
+
+    fn import_shm_cached(
+        &mut self,
+        key: ShmTextureKey,
+        revision: u64,
+        image: ShmImage<'_>,
+        damage: ShmUploadDamage<'_>,
+    ) -> Result<Rc<dyn Texture>, RendererError> {
+        self.ensure_not_lost()?;
+        self.reap();
+        self.ensure_not_lost()?;
+
+        if let Some(entry) = self.shm_textures.get_mut(&key) {
+            if entry.width == image.width
+                && entry.height == image.height
+                && entry.fourcc == image.fourcc
+            {
+                match damage {
+                    ShmUploadDamage::None => {
+                        entry.revision = revision;
+                        return Ok(Rc::clone(&entry.texture) as Rc<dyn Texture>);
+                    }
+                    ShmUploadDamage::Partial(rects) => {
+                        if Rc::strong_count(&entry.texture) == 1
+                            && Rc::weak_count(&entry.texture) == 0
+                            && Rc::strong_count(&entry.texture.bo) == 1
+                            && Rc::weak_count(&entry.texture.bo) == 0
+                        {
+                            let tex_mut = Rc::get_mut(&mut entry.texture)
+                                .expect("unique AmdGpuTexture checked above");
+                            update_shm_texture_subrects(tex_mut, image, rects)?;
+                            entry.revision = revision;
+                            return Ok(Rc::clone(&entry.texture) as Rc<dyn Texture>);
+                        }
+                    }
+                    ShmUploadDamage::Full => {}
+                }
+            }
+        }
+
+        let width = image.width;
+        let height = image.height;
+        let fourcc = image.fourcc;
+        let tex = Rc::new(import_shm_texture(&self.ctx.device, image)?);
+        self.shm_textures.insert(
+            key,
+            CachedAmdShm { texture: Rc::clone(&tex), revision, width, height, fourcc },
+        );
+        Ok(tex as Rc<dyn Texture>)
+    }
+
+    fn invalidate_shm(&mut self, key: ShmTextureKey) {
+        self.shm_textures.remove(&key);
+    }
+
+    fn invalidate_dmabuf(&mut self, id: DmaBufId) {
+        self.dmabuf_textures.remove(&id);
     }
 
     fn upload_rgba(
@@ -1237,7 +1326,7 @@ fn prepare_and_emit_pass(
                     }));
                 }
 
-                resources.record_texture(tex);
+                resources.record_texture(tex, element.explicit_sync);
             }
             FrameElement::Effect { .. } if skip_effects => {}
             FrameElement::Effect { element, .. } => {
@@ -1884,5 +1973,143 @@ mod tests {
         .expect("prepare_and_emit_pass with skip_effects=false");
         assert!(!res_keep.scratch_bos.is_empty());
         assert!(!res_keep.ubo_bos.is_empty());
+    }
+
+    #[test]
+    fn frame_resources_record_texture_skips_dmabuf_fds_on_explicit_sync() {
+        assert!(!should_record_implicit_dmabuf_fds(true));
+        assert!(should_record_implicit_dmabuf_fds(false));
+
+        let Some(dev) = open_test_navi31() else {
+            return;
+        };
+        let renderer = AmdGpuRenderer::from_drm(&dev.fd()).expect("open AmdGpuRenderer");
+        let mut tex = upload_rgba_texture(&renderer.ctx.device, &[0, 0, 0, 255], 1, 1)
+            .expect("upload rgba texture");
+        let fd = OwnedFd::from(std::fs::File::open("/dev/null").expect("open /dev/null"));
+        tex.dmabuf_fds = Rc::new(vec![fd]);
+
+        let mut explicit_res = FrameResources::with_capacity(1);
+        explicit_res.record_texture(&tex, true);
+        assert_eq!(explicit_res.sampled_bos.len(), 1);
+        assert!(explicit_res.sampled_dmabuf_fds.is_empty());
+
+        let mut implicit_res = FrameResources::with_capacity(1);
+        implicit_res.record_texture(&tex, false);
+        assert_eq!(implicit_res.sampled_bos.len(), 1);
+        assert_eq!(implicit_res.sampled_dmabuf_fds.len(), 1);
+    }
+
+    #[test]
+    fn amdgpu_shm_cache_partial_inplace_fallback_and_invalidation() {
+        let Some(dev) = open_test_navi31() else {
+            return;
+        };
+        let mut renderer = AmdGpuRenderer::from_drm(&dev.fd()).expect("open AmdGpuRenderer");
+        let key = ShmTextureKey::next();
+        assert_eq!(renderer.cached_shm_revision(key), None);
+
+        let mut bytes = vec![0u8; 4 * 4 * 4];
+        for px in bytes.chunks_exact_mut(4) {
+            px.copy_from_slice(&[10, 20, 30, 255]);
+        }
+        let tex1 = renderer
+            .import_shm_cached(
+                key,
+                1,
+                ShmImage {
+                    bytes: &bytes,
+                    width: 4,
+                    height: 4,
+                    stride: 16,
+                    fourcc: DrmFourcc::Argb8888,
+                },
+                ShmUploadDamage::Full,
+            )
+            .expect("initial SHM upload");
+        assert_eq!(renderer.cached_shm_revision(key), Some(1));
+
+        // Drop external Rc so cache holds the unique strong reference -> in-place partial update reuses BO.
+        drop(tex1);
+        let ptr_before = Rc::as_ptr(&renderer.shm_textures.peek(&key).expect("cached").texture);
+        let bo_handle_before = renderer
+            .shm_textures
+            .peek(&key)
+            .expect("cached")
+            .texture
+            .bo
+            .handle();
+        // Damage pixel (1, 1) -> red
+        bytes[(4 + 1) * 4..(4 + 1) * 4 + 4].copy_from_slice(&[0, 0, 255, 255]);
+        let damage_rect = RectI::new(1, 1, 1, 1).unwrap();
+        let tex2 = renderer
+            .import_shm_cached(
+                key,
+                2,
+                ShmImage {
+                    bytes: &bytes,
+                    width: 4,
+                    height: 4,
+                    stride: 16,
+                    fourcc: DrmFourcc::Argb8888,
+                },
+                ShmUploadDamage::Partial(&[damage_rect]),
+            )
+            .expect("in-place partial SHM upload");
+        assert_eq!(renderer.cached_shm_revision(key), Some(2));
+        let cached_after = renderer.shm_textures.peek(&key).expect("cached");
+        assert_eq!(
+            ptr_before,
+            Rc::as_ptr(&cached_after.texture),
+            "in-place partial upload must reuse Rc<AmdGpuTexture>"
+        );
+        assert_eq!(
+            bo_handle_before,
+            cached_after.texture.bo.handle(),
+            "in-place partial upload must reuse BO"
+        );
+
+        // While tex2 is held externally, Partial must allocate a fresh BO without racing.
+        bytes[0..4].copy_from_slice(&[0, 255, 0, 255]);
+        let damage_rect2 = RectI::new(0, 0, 1, 1).unwrap();
+        let tex3 = renderer
+            .import_shm_cached(
+                key,
+                3,
+                ShmImage {
+                    bytes: &bytes,
+                    width: 4,
+                    height: 4,
+                    stride: 16,
+                    fourcc: DrmFourcc::Argb8888,
+                },
+                ShmUploadDamage::Partial(&[damage_rect2]),
+            )
+            .expect("fallback SHM upload when held externally");
+        assert_eq!(renderer.cached_shm_revision(key), Some(3));
+        assert!(!Rc::ptr_eq(&tex2, &tex3), "held Rc must trigger fresh-BO fallback");
+        drop(tex2);
+
+        // ShmUploadDamage::None returns cached Rc even when held.
+        let tex3_again = renderer
+            .import_shm_cached(
+                key,
+                3,
+                ShmImage {
+                    bytes: &bytes,
+                    width: 4,
+                    height: 4,
+                    stride: 16,
+                    fourcc: DrmFourcc::Argb8888,
+                },
+                ShmUploadDamage::None,
+            )
+            .expect("no-damage SHM hit");
+        assert!(Rc::ptr_eq(&tex3, &tex3_again));
+        drop(tex3_again);
+        drop(tex3);
+
+        renderer.invalidate_shm(key);
+        assert_eq!(renderer.cached_shm_revision(key), None);
     }
 }

@@ -478,7 +478,7 @@ fn live_conformance_dmabuf_cache_sync_and_ownership_guards() {
         return;
     };
 
-    // 1. DmaBufId weak cache: Rc::ptr_eq while alive, fresh import after drop.
+    // 1. DmaBufId strong LRU cache: Rc::ptr_eq across local drops until invalidate_dmabuf.
     let cache_bo = create_linear_scanout_bo(&rig.gbm, 64, 64, DrmFourcc::Xrgb8888);
     let cache_dmabuf = cache_bo.dmabuf().expect("linear dmabuf");
     let first = rig
@@ -493,12 +493,26 @@ fn live_conformance_dmabuf_cache_sync_and_ownership_guards() {
     let weak = Rc::downgrade(&first);
     drop(first);
     drop(second);
-    assert!(weak.upgrade().is_none(), "weak cache must drop texture after last Rc drops");
+    assert!(weak.upgrade().is_some(), "strong LRU cache must retain texture after local Rc drops");
+    let cached_again = rig
+        .amdgpu
+        .import_dmabuf(cache_dmabuf)
+        .expect("cached import after local drops");
+    assert!(
+        Rc::ptr_eq(&weak.upgrade().expect("cached alive"), &cached_again),
+        "strong LRU cache must return same Rc across local drops"
+    );
+    drop(cached_again);
+    rig.amdgpu.invalidate_dmabuf(cache_dmabuf.id);
+    assert!(
+        weak.upgrade().is_none(),
+        "invalidate_dmabuf must drop cached texture when no external Rc remains"
+    );
     let third = rig
         .amdgpu
         .import_dmabuf(cache_dmabuf)
-        .expect("fresh import after drop");
-    assert!(weak.upgrade().is_none(), "re-import must allocate a fresh texture");
+        .expect("fresh import after invalidate_dmabuf");
+    assert!(weak.upgrade().is_none(), "re-import after invalidation must allocate a fresh texture");
     drop(third);
 
     // 2. BlockingFinishFallback vs ExplicitInFence.
