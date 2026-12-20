@@ -612,15 +612,19 @@ mod tests {
     nix::ioctl_readwrite!(drm_syncobj_fd_to_handle, b'd', 0xC2, DrmSyncobjHandle);
 
     use {
-        super::{device::BlockedSyncFile, VulkanRenderer},
+        super::{device::BlockedSyncFile, sync, VulkanRenderer},
+        ash::vk,
         drm::control::Device,
     };
 
     use crate::{
+        color::TransferFunction,
+        config::RoundingPower,
         render::{
-            FrameElement, FramePhase, OffscreenTarget, ShmImage, TextureElement, TextureMask,
-            TextureSource,
+            BlurVisualStyle, EffectElement, FrameElement, FramePhase, OffscreenTarget,
+            RendererError, RoundedRing, ShmImage, TextureElement, TextureMask, TextureSource,
         },
+        state::RootSurfaceClip,
         sync::{AcquireSync, SyncTimeline},
         transform::Mat3,
     };
@@ -920,5 +924,475 @@ mod tests {
         drop(completion);
         drop(renderer);
         drop(drm);
+    }
+
+    fn blur_backdrop_elements(
+        renderer: &mut VulkanRenderer,
+        width: i32,
+        height: i32,
+    ) -> Vec<FrameElement> {
+        let texture = renderer
+            .import_shm(ShmImage {
+                bytes: &[0, 255, 0, 255],
+                width: 1,
+                height: 1,
+                stride: 4,
+                fourcc: DrmFourcc::Argb8888,
+            })
+            .expect("backdrop texture");
+        let rect = RectI::new(0, 0, width, height).expect("backdrop rect");
+        let inner = RectI::new(4, 4, (width - 8).max(1), (height - 8).max(1)).expect("inner rect");
+        let ring = RoundedRing {
+            outer: RootSurfaceClip::new(rect, 2, RoundingPower::default()),
+            inner: RootSurfaceClip::new(inner, 1, RoundingPower::default()),
+        };
+        vec![
+            FrameElement::Texture {
+                phase: FramePhase::Content,
+                element: TextureElement {
+                    source: TextureSource::Texture,
+                    texture,
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                    tex_transform: Mat3::identity(),
+                    damage: DamageRegion::from_rect(rect),
+                    blend: false,
+                    alpha: u8::MAX,
+                    alpha_multiplier: u32::MAX,
+                    color: None,
+                    alpha_mode: 0,
+                    yuv: None,
+                    mask: TextureMask::None,
+                },
+            },
+            FrameElement::Effect {
+                phase: FramePhase::UnderWindow,
+                element: EffectElement::WindowBlurBackdrop {
+                    ring,
+                    style: BlurVisualStyle { radius: 2, passes: 1 },
+                    alpha: 200,
+                },
+            },
+        ]
+    }
+
+    #[test]
+    fn vulkan_explicit_linear_blend_with_blur_and_resize_succeeds() {
+        let Some((_drm, mut renderer)) = vulkan_device() else {
+            eprintln!("skipping vulkan explicit linear-blend resize: no matching DRM node");
+            return;
+        };
+        // Warm up the lazy R16G16B16A16_SFLOAT ExtraPass (whose EffectGpu::new uploads a 1x1 dim
+        // texture via a blocking queue submit) before queuing an unsignaled BlockedSyncFile.
+        let mut warmup_target = renderer
+            .create_offscreen_target(1, 1)
+            .expect("1x1 warmup target");
+        let warmup_tex = renderer
+            .import_shm(ShmImage {
+                bytes: &[0, 255, 0, 128],
+                width: 1,
+                height: 1,
+                stride: 4,
+                fourcc: DrmFourcc::Argb8888,
+            })
+            .expect("warmup texture");
+        let warmup_rect = RectI::new(0, 0, 1, 1).expect("1x1 rect");
+        let warmup_recipe = OutputFrameRecipe {
+            elements: vec![FrameElement::Texture {
+                phase: FramePhase::Content,
+                element: TextureElement {
+                    source: TextureSource::Texture,
+                    texture: warmup_tex,
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                    tex_transform: Mat3::identity(),
+                    damage: DamageRegion::from_rect(warmup_rect),
+                    blend: true,
+                    alpha: u8::MAX,
+                    alpha_multiplier: u32::MAX,
+                    color: None,
+                    alpha_mode: 0,
+                    yuv: None,
+                    mask: TextureMask::None,
+                },
+            }],
+        };
+        let warmup_damage = DamageRegion::from_rect(warmup_rect);
+        renderer
+            .render(
+                &mut *warmup_target,
+                RenderFrame {
+                    recipe: &warmup_recipe,
+                    damage: &warmup_damage,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    clear_color: None,
+                    blur_reference: None,
+                    linear_blend: Some(TransferFunction::St2084Pq),
+                },
+            )
+            .expect("warmup linear-blend pass");
+
+        let mut target1 = renderer
+            .create_offscreen_target(16, 16)
+            .expect("16x16 target");
+        let recipe1 = OutputFrameRecipe { elements: blur_backdrop_elements(&mut renderer, 16, 16) };
+        let damage1 = DamageRegion::from_rect(RectI::new(0, 0, 16, 16).expect("16x16 damage"));
+
+        let mut target2 = renderer
+            .create_offscreen_target(24, 16)
+            .expect("24x16 target");
+        let recipe2 = OutputFrameRecipe { elements: blur_backdrop_elements(&mut renderer, 24, 16) };
+        let damage2 = DamageRegion::from_rect(RectI::new(0, 0, 24, 16).expect("24x16 damage"));
+
+        let blocked = BlockedSyncFile::open(&renderer.device).expect("unsignaled sync file");
+        renderer
+            .wait_acquire(&AcquireSync::from_sync_file(dup_fd(blocked.fd())))
+            .expect("stash acquire sync file");
+
+        let completion1 = renderer
+            .render(
+                &mut *target1,
+                RenderFrame {
+                    recipe: &recipe1,
+                    damage: &damage1,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::ExplicitInFence,
+                    clear_color: None,
+                    blur_reference: None,
+                    linear_blend: Some(TransferFunction::St2084Pq),
+                },
+            )
+            .expect("render 16x16 linear-blend frame");
+        let fence1 = completion1.in_fence_fd.expect("explicit fence 1");
+        assert!(!sync_file_ready(&fence1), "frame 1 should still be in flight");
+
+        let completion2 = renderer
+            .render(
+                &mut *target2,
+                RenderFrame {
+                    recipe: &recipe2,
+                    damage: &damage2,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::ExplicitInFence,
+                    clear_color: None,
+                    blur_reference: None,
+                    linear_blend: Some(TransferFunction::St2084Pq),
+                },
+            )
+            .expect("render 24x16 linear-blend frame while frame 1 is in flight");
+        let fence2 = completion2.in_fence_fd.expect("explicit fence 2");
+
+        blocked.release().expect("release blocked sync file");
+        renderer.wait_fence(fence1).expect("wait fence 1");
+        renderer.wait_fence(fence2).expect("wait fence 2");
+        renderer.reap();
+        assert!(renderer.pending_frames.is_empty());
+    }
+
+    #[test]
+    fn vulkan_ten_bit_scanout_blur_succeeds() {
+        let Some(mut setup) = setup() else {
+            eprintln!("skipping vulkan 10-bit scanout blur: no matching DRM node");
+            return;
+        };
+        let render_modifiers = setup
+            .renderer
+            .capabilities()
+            .render_formats
+            .iter()
+            .find(|format| format.fourcc == DrmFourcc::Xrgb2101010)
+            .map(|format| format.modifiers.clone())
+            .unwrap_or_default();
+        let Some(bo) = render_modifiers.iter().find_map(|modifier| {
+            setup.gbm.try_create_bo_with_modifiers(
+                16,
+                16,
+                DrmFourcc::Xrgb2101010,
+                UseFlags::RENDERING | UseFlags::SCANOUT,
+                &[crate::drm::Modifier(*modifier)],
+            )
+        }) else {
+            eprintln!("skipping vulkan 10-bit scanout blur: Xrgb2101010 scanout not supported");
+            return;
+        };
+        let dmabuf = bo.dmabuf().expect("10-bit scanout dma-buf");
+        let mut target = setup
+            .renderer
+            .import_output_target(dmabuf)
+            .expect("import 10-bit output target");
+        let rect = RectI::new(0, 0, 16, 16).expect("16x16 rect");
+        let inner = RectI::new(4, 4, 8, 8).expect("inner rect");
+        let texture = setup
+            .renderer
+            .import_shm(ShmImage {
+                bytes: &[0, 255, 0, 255],
+                width: 1,
+                height: 1,
+                stride: 4,
+                fourcc: DrmFourcc::Argb8888,
+            })
+            .expect("10-bit backdrop texture");
+        let recipe = OutputFrameRecipe {
+            elements: vec![
+                FrameElement::Texture {
+                    phase: FramePhase::Content,
+                    element: TextureElement {
+                        source: TextureSource::Texture,
+                        texture,
+                        x: 0,
+                        y: 0,
+                        width: 16,
+                        height: 16,
+                        tex_transform: Mat3::identity(),
+                        damage: DamageRegion::from_rect(rect),
+                        blend: false,
+                        alpha: u8::MAX,
+                        alpha_multiplier: u32::MAX,
+                        color: None,
+                        alpha_mode: 0,
+                        yuv: None,
+                        mask: TextureMask::None,
+                    },
+                },
+                FrameElement::Effect {
+                    phase: FramePhase::UnderWindow,
+                    element: EffectElement::WindowBlurBackdrop {
+                        ring: RoundedRing {
+                            outer: RootSurfaceClip::new(rect, 2, RoundingPower::default()),
+                            inner: RootSurfaceClip::new(inner, 1, RoundingPower::default()),
+                        },
+                        style: BlurVisualStyle { radius: 2, passes: 1 },
+                        alpha: 200,
+                    },
+                },
+            ],
+        };
+        let damage = DamageRegion::from_rect(rect);
+        setup
+            .renderer
+            .render(
+                &mut *target,
+                RenderFrame {
+                    recipe: &recipe,
+                    damage: &damage,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    clear_color: None,
+                    blur_reference: None,
+                    linear_blend: None,
+                },
+            )
+            .expect("10-bit scanout blur render");
+    }
+
+    #[test]
+    fn vulkan_non_bpp_aligned_shm_stride_uploads_and_reads_back() {
+        let Some((_drm, mut renderer)) = vulkan_device() else {
+            eprintln!("skipping vulkan non-bpp-aligned SHM stride: no matching DRM node");
+            return;
+        };
+        let bytes: [u8; 28] = [
+            10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 0xaa, 0xbb, 15, 25, 35, 255, 45, 55,
+            65, 255, 75, 85, 95, 255, 0xcc, 0xdd,
+        ];
+        let texture = renderer
+            .import_shm(ShmImage {
+                bytes: &bytes,
+                width: 3,
+                height: 2,
+                stride: 14,
+                fourcc: DrmFourcc::Argb8888,
+            })
+            .expect("non-bpp-aligned SHM import");
+        let mut target = renderer.create_offscreen_target(3, 2).expect("3x2 target");
+        let rect = RectI::new(0, 0, 3, 2).expect("3x2 rect");
+        let recipe = OutputFrameRecipe {
+            elements: vec![FrameElement::Texture {
+                phase: FramePhase::Content,
+                element: TextureElement {
+                    source: TextureSource::Texture,
+                    texture,
+                    x: 0,
+                    y: 0,
+                    width: 3,
+                    height: 2,
+                    tex_transform: Mat3::identity(),
+                    damage: DamageRegion::from_rect(rect),
+                    blend: false,
+                    alpha: u8::MAX,
+                    alpha_multiplier: u32::MAX,
+                    color: None,
+                    alpha_mode: 0,
+                    yuv: None,
+                    mask: TextureMask::None,
+                },
+            }],
+        };
+        let damage = DamageRegion::from_rect(rect);
+        renderer
+            .render(
+                &mut *target,
+                RenderFrame {
+                    recipe: &recipe,
+                    damage: &damage,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    clear_color: None,
+                    blur_reference: None,
+                    linear_blend: None,
+                },
+            )
+            .expect("render non-bpp-aligned SHM");
+        let mut pixels = [0_u8; 24];
+        renderer
+            .readback(&*target, rect, 12, &mut pixels)
+            .expect("readback 3x2 target");
+        assert_eq!(&pixels[0..12], &bytes[0..12]);
+        assert_eq!(&pixels[12..24], &bytes[14..26]);
+    }
+
+    #[test]
+    fn vulkan_oversize_shm_upload_fails_before_image_creation() {
+        let Some((_drm, mut renderer)) = vulkan_device() else {
+            eprintln!("skipping vulkan oversize SHM upload: no matching DRM node");
+            return;
+        };
+        assert!(renderer.accepts_shm_format(DrmFourcc::Argb8888));
+        assert!(!renderer.accepts_shm_format(DrmFourcc::Nv12));
+        let max = renderer.device.formats.shm_max[&vk::Format::B8G8R8A8_UNORM];
+        if max.width <= 65_536 {
+            let width = max.width as i32 + 1;
+            let stride = (max.width as usize + 1) * 4;
+            let bytes = vec![0_u8; stride];
+            let err = renderer
+                .import_shm(ShmImage {
+                    bytes: &bytes,
+                    width,
+                    height: 1,
+                    stride,
+                    fourcc: DrmFourcc::Argb8888,
+                })
+                .unwrap_err();
+            assert_eq!(err, RendererError::UploadFailed);
+        }
+    }
+
+    #[test]
+    fn vulkan_descriptor_pool_grows_past_initial_capacity() {
+        let Some((_drm, mut renderer)) = vulkan_device() else {
+            eprintln!("skipping vulkan descriptor pool growth: no matching DRM node");
+            return;
+        };
+        let texture = renderer
+            .import_shm(ShmImage {
+                bytes: &[0, 255, 0, 255],
+                width: 1,
+                height: 1,
+                stride: 4,
+                fourcc: DrmFourcc::Argb8888,
+            })
+            .expect("1x1 SHM texture");
+        let rect = RectI::new(0, 0, 1, 1).expect("1x1 rect");
+        let elements = (0..1100)
+            .map(|_| FrameElement::Texture {
+                phase: FramePhase::Content,
+                element: TextureElement {
+                    source: TextureSource::Texture,
+                    texture: Rc::clone(&texture),
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                    tex_transform: Mat3::identity(),
+                    damage: DamageRegion::from_rect(rect),
+                    blend: false,
+                    alpha: u8::MAX,
+                    alpha_multiplier: u32::MAX,
+                    color: None,
+                    alpha_mode: 0,
+                    yuv: None,
+                    mask: TextureMask::None,
+                },
+            })
+            .collect();
+        let (_target, completion) =
+            render_offscreen(&mut renderer, elements, RenderSyncMode::ExplicitInFence);
+        let fence = completion.in_fence_fd.expect("explicit fence");
+        renderer.wait_fence(fence).expect("wait grown-pool fence");
+        renderer.reap();
+        assert!(renderer.pending_frames.is_empty());
+    }
+
+    #[test]
+    fn vulkan_async_target_drop_does_not_block_on_unsignaled_explicit_frame() {
+        let Some((_drm, mut renderer)) = vulkan_device() else {
+            eprintln!("skipping vulkan async target drop: no matching DRM node");
+            return;
+        };
+        let blocked = BlockedSyncFile::open(&renderer.device).expect("unsignaled sync file");
+        renderer
+            .wait_acquire(&AcquireSync::from_sync_file(dup_fd(blocked.fd())))
+            .expect("stash sync file");
+        let (target, completion) =
+            render_offscreen(&mut renderer, Vec::new(), RenderSyncMode::ExplicitInFence);
+        let fence = completion.in_fence_fd.expect("explicit fence");
+        assert!(!sync_file_ready(&fence), "render fence signaled before acquire release");
+        drop(target);
+        assert!(!sync_file_ready(&fence), "target drop must not wait for in-flight frame");
+        blocked.release().expect("release blocked sync file");
+        renderer.wait_fence(fence).expect("wait explicit frame");
+        renderer.reap();
+        assert!(renderer.pending_frames.is_empty());
+    }
+
+    #[test]
+    fn vulkan_device_lost_latch_releases_pending_frames_and_rejects_calls() {
+        let Some((_drm, mut renderer)) = vulkan_device() else {
+            eprintln!("skipping vulkan device_lost latch: no matching DRM node");
+            return;
+        };
+        let (_target, completion) =
+            render_offscreen(&mut renderer, Vec::new(), RenderSyncMode::ExplicitInFence);
+        assert_eq!(renderer.pending_frames.len(), 1);
+        let fence = completion.in_fence_fd.expect("explicit fence");
+        crate::sync::wait_sync_file_cpu(fence.as_fd()).expect("wait explicit frame");
+        assert_eq!(renderer.pending_frames.len(), 1);
+
+        renderer.device.mark_device_lost("test loss");
+        assert_eq!(
+            renderer.upload_rgba(&[0, 0, 0, 255], 1, 1).unwrap_err(),
+            RendererError::DeviceLost
+        );
+        assert_eq!(renderer.create_offscreen_target(1, 1).unwrap_err(), RendererError::DeviceLost);
+        assert_eq!(
+            renderer.wait_acquire(&AcquireSync::None).unwrap_err(),
+            RendererError::DeviceLost
+        );
+        assert!(renderer.pending_frames.is_empty());
+        drop(renderer);
+    }
+
+    #[test]
+    fn vulkan_import_sync_file_error_closes_fd_without_leaking() {
+        let Some((_drm, renderer)) = vulkan_device() else {
+            eprintln!("skipping vulkan import_sync_file error fd check: no matching DRM node");
+            return;
+        };
+        let (pipe_fd, _write_fd) = nix::unistd::pipe().expect("pipe");
+        let Err((_error, returned_fd)) = sync::import_sync_file(&renderer.device, pipe_fd) else {
+            panic!("pipe fd should fail sync-file import");
+        };
+        assert!(nix::fcntl::fcntl(returned_fd.as_fd(), nix::fcntl::FcntlArg::F_GETFD).is_ok());
+        drop(returned_fd);
     }
 }

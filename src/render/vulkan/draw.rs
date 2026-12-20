@@ -1593,9 +1593,10 @@ fn draw_quad(vulkan: &ash::Device, command: vk::CommandBuffer, quad: &QuadDraw) 
 #[cfg(test)]
 mod tests {
     use {
-        super::{clear_rects, PaintedTarget},
+        super::{clear_rects, surviving_surface_blur_rects, PaintedTarget},
         crate::{
             region::{DamageRegion, RectI},
+            render::{BlurRegion, BlurVisualStyle, OutputFrameRecipe, RenderFrame, RenderSyncMode},
             transform::OutputPresentationTransform,
         },
         ash::vk,
@@ -1709,5 +1710,46 @@ mod tests {
             clear_rects(&target, &partial, false, OutputPresentationTransform::FlipY),
             vec![full_rect]
         );
+    }
+
+    #[test]
+    fn surviving_surface_blur_rects_pads_clamps_and_skips_disjoint_damage() {
+        let target = TestTarget::new(100, 100);
+        let bounds = RectI::new(10, 10, 30, 30).unwrap();
+        let region = BlurRegion { bounds, rects: Rc::from([bounds]) };
+        let style = BlurVisualStyle { radius: 4, passes: 1 };
+        let recipe = OutputFrameRecipe::default();
+
+        let overlapping_damage = DamageRegion::from_rect(bounds);
+        let overlapping_frame = RenderFrame {
+            recipe: &recipe,
+            damage: &overlapping_damage,
+            preserve_contents: true,
+            presentation_transform: OutputPresentationTransform::FlipY,
+            sync_mode: RenderSyncMode::BlockingFinishFallback,
+            clear_color: None,
+            blur_reference: Some((55, 50)),
+            linear_blend: None,
+        };
+        let (padded_bounds, surviving) =
+            surviving_surface_blur_rects(&target, &overlapping_frame, &region, style)
+                .expect("overlapping damage survives");
+        assert_eq!(padded_bounds, RectI::new(0, 0, 55, 50).unwrap());
+        assert_eq!(surviving.len(), 1);
+        assert_eq!(surviving[0].0, bounds);
+        assert!(!surviving[0].1.is_empty());
+
+        let disjoint_damage = DamageRegion::from_rect(RectI::new(80, 80, 10, 10).unwrap());
+        let disjoint_frame = RenderFrame {
+            recipe: &recipe,
+            damage: &disjoint_damage,
+            preserve_contents: true,
+            presentation_transform: OutputPresentationTransform::FlipY,
+            sync_mode: RenderSyncMode::BlockingFinishFallback,
+            clear_color: None,
+            blur_reference: Some((55, 50)),
+            linear_blend: None,
+        };
+        assert!(surviving_surface_blur_rects(&target, &disjoint_frame, &region, style).is_none());
     }
 }
