@@ -54,6 +54,8 @@ use {
     },
 };
 
+#[allow(unused_imports)]
+pub use crate::indexmap::DisjointObjectKeys;
 pub use crate::indexmap::{Grab, GrabbedObject, IndexMap, IndexMapKey};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

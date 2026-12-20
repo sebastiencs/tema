@@ -328,14 +328,14 @@ mod tests {
 
         fn dispatch(
             &mut self,
-            object: ObjectId,
+            _object: ObjectId,
             wire: u32,
             request: RawRequest<'static>,
         ) -> RequestResult {
             let mut client_dispatcher = self.client.test_dispatcher(&mut self.dispatcher);
             client_dispatcher.set_requester_object_id_for_tests(WaylandId::from(wire));
-            self.state.objects.grab(object).on(
-                &mut self.client,
+            self.client.dispatch_request_for_tests(
+                WaylandId::from(wire),
                 &mut self.state,
                 request,
                 &mut client_dispatcher,

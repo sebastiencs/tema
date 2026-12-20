@@ -107,8 +107,6 @@ mod tests {
         client: Client,
         dispatcher: crate::runner::Dispatcher,
         surface: crate::clients::Resolved<WlSurfaceId>,
-        #[allow(dead_code)]
-        manager: crate::clients::Resolved<ZwpIdleInhibitManagerV1Id>,
     }
 
     fn new_fixture() -> Fixture {
@@ -116,11 +114,11 @@ mod tests {
         let (mut client, dispatcher) = test_client_and_dispatcher(1);
         let (surface, _) = client
             .insert_object(&mut state, WlSurface::new(WlSurfaceId::from(5), client.client_id(), 6));
-        let (manager, _) = client.insert_object(
+        client.insert_object(
             &mut state,
             ZwpIdleInhibitManagerV1 { id: ZwpIdleInhibitManagerV1Id::from(6) },
         );
-        Fixture { state, client, dispatcher, surface, manager }
+        Fixture { state, client, dispatcher, surface }
     }
 
     fn request(object_id: u32, request_id: u16, words: &[u32]) -> RawRequest<'static> {

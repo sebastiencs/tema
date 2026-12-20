@@ -369,7 +369,7 @@ where
     /// Returns `None` if any key is out of bounds, stale (generation mismatch),
     /// empty, grabbed-to-remove, or duplicates another key's slot index.
     /// Panics with `"invalid state"` on `ValueOrEmpty::Grabbed` to match `try_get_mut`.
-    pub fn get_disjoint_mut<const N: usize>(&mut self, keys: [K; N]) -> Option<[&mut V; N]> {
+    fn get_disjoint_mut<const N: usize>(&mut self, keys: [K; N]) -> Option<[&mut V; N]> {
         let mut indices = [0usize; N];
         for (i, &key) in keys.iter().enumerate() {
             let idx = key.index() as usize;
@@ -450,13 +450,10 @@ impl Grab<ObjectId, Box<dyn Object>> {
     }
 }
 
-pub trait DisjointObjectKeys {
+pub trait DisjointObjectKeys: Sized {
     type Output<'a>;
 
-    fn try_ref_mut<'a>(
-        self,
-        objects: &'a mut IndexMap<ObjectId, Box<dyn Object>>,
-    ) -> Option<Self::Output<'a>>;
+    fn try_refs_mut<'a>(self, state: &'a mut State) -> Option<Self::Output<'a>>;
 }
 
 macro_rules! impl_disjoint_object_keys {
@@ -466,12 +463,9 @@ macro_rules! impl_disjoint_object_keys {
         {
             type Output<'a> = ($(&'a mut $key::Object,)+);
 
-            fn try_ref_mut<'a>(
-                self,
-                objects: &'a mut IndexMap<ObjectId, Box<dyn Object>>,
-            ) -> Option<Self::Output<'a>> {
+            fn try_refs_mut<'a>(self, state: &'a mut State) -> Option<Self::Output<'a>> {
                 let ($($name,)+) = self;
-                let [$($name,)+] = objects.get_disjoint_mut([$($name.object_id(),)+])?;
+                let [$($name,)+] = state.objects.get_disjoint_mut([$($name.object_id(),)+])?;
                 Some(($($name.downcast_mut::<$key::Object>()?,)+))
             }
         }
@@ -491,13 +485,6 @@ impl IndexMap<ObjectId, Box<dyn Object>> {
     pub fn try_ref_object_mut<T: Object>(&mut self, key: ObjectId) -> Option<&mut T> {
         self.try_get_mut(key)
             .and_then(|object| object.downcast_mut::<T>())
-    }
-
-    pub fn try_ref_objects_mut<'a, Keys: DisjointObjectKeys>(
-        &'a mut self,
-        keys: Keys,
-    ) -> Option<Keys::Output<'a>> {
-        keys.try_ref_mut(self)
     }
 
     pub fn try_grab_object<T: Object>(
@@ -724,13 +711,13 @@ mod tests {
     }
 
     #[test]
-    fn try_ref_objects_mut_downcasts_tuples_and_rejects_duplicates_or_mismatches() {
-        let mut map = IndexMap::<ObjectId, Box<dyn Object>>::default();
+    fn try_refs_mut_downcasts_tuples_and_rejects_duplicates_or_mismatches() {
+        let mut state = crate::test_support::state_for_tests();
         let client_id = ClientId::from_raw(1);
-        let a1_oid = map.insert(Box::new(TestObjA(10)));
-        let a2_oid = map.insert(Box::new(TestObjA(20)));
-        let b1_oid = map.insert(Box::new(TestObjB(-5)));
-        let c1_oid = map.insert(Box::new(TestObjC(false)));
+        let a1_oid = state.objects.insert(Box::new(TestObjA(10)));
+        let a2_oid = state.objects.insert(Box::new(TestObjA(20)));
+        let b1_oid = state.objects.insert(Box::new(TestObjB(-5)));
+        let c1_oid = state.objects.insert(Box::new(TestObjC(false)));
         let missing_oid = ObjectId::from_parts(999, 0);
 
         let a1 = Resolved::new(client_id, TestObjAId(WaylandId::from(1u32)), a1_oid);
@@ -740,29 +727,40 @@ mod tests {
         let wrong_type = Resolved::new(client_id, TestObjAId(WaylandId::from(5u32)), b1_oid);
         let missing = Resolved::new(client_id, TestObjAId(WaylandId::from(6u32)), missing_oid);
 
-        let (ra, rb) = map.try_ref_objects_mut((a1, b1)).unwrap();
+        let (ra, rb) = (a1, b1).try_refs_mut(&mut state).unwrap();
         ra.0 += 5;
         rb.0 -= 5;
-        assert_eq!(map.try_ref_object::<TestObjA>(a1_oid).unwrap().0, 15);
-        assert_eq!(map.try_ref_object::<TestObjB>(b1_oid).unwrap().0, -10);
+        assert_eq!(state.objects.try_ref_object::<TestObjA>(a1_oid).unwrap().0, 15);
+        assert_eq!(state.objects.try_ref_object::<TestObjB>(b1_oid).unwrap().0, -10);
 
-        let (ra, rb, rc) = map.try_ref_objects_mut((a1, b1, c1)).unwrap();
+        let (ra, rb, rc) = (a1, b1, c1).try_refs_mut(&mut state).unwrap();
         ra.0 += 1;
         rb.0 -= 1;
         rc.0 = true;
-        assert_eq!(map.try_ref_object::<TestObjA>(a1_oid).unwrap().0, 16);
-        assert_eq!(map.try_ref_object::<TestObjB>(b1_oid).unwrap().0, -11);
-        assert!(map.try_ref_object::<TestObjC>(c1_oid).unwrap().0);
+        assert_eq!(state.objects.try_ref_object::<TestObjA>(a1_oid).unwrap().0, 16);
+        assert_eq!(state.objects.try_ref_object::<TestObjB>(b1_oid).unwrap().0, -11);
+        assert!(state.objects.try_ref_object::<TestObjC>(c1_oid).unwrap().0);
 
-        let (ra1, ra2) = map.try_ref_objects_mut((a1, a2)).unwrap();
+        let (ra1, ra2) = (a1, a2).try_refs_mut(&mut state).unwrap();
         ra1.0 += 1;
         ra2.0 += 2;
-        assert_eq!(map.try_ref_object::<TestObjA>(a1_oid).unwrap().0, 17);
-        assert_eq!(map.try_ref_object::<TestObjA>(a2_oid).unwrap().0, 22);
+        assert_eq!(state.objects.try_ref_object::<TestObjA>(a1_oid).unwrap().0, 17);
+        assert_eq!(state.objects.try_ref_object::<TestObjA>(a2_oid).unwrap().0, 22);
 
-        assert!(map.try_ref_objects_mut((a1, a1)).is_none());
-        assert!(map.try_ref_objects_mut((a1, b1, a1)).is_none());
-        assert!(map.try_ref_objects_mut((a1, wrong_type)).is_none());
-        assert!(map.try_ref_objects_mut((missing, b1)).is_none());
+        let (ra1, ra2, rb, rc) = (a1, a2, b1, c1).try_refs_mut(&mut state).unwrap();
+        ra1.0 += 3;
+        ra2.0 += 4;
+        rb.0 -= 2;
+        rc.0 = false;
+        assert_eq!(state.objects.try_ref_object::<TestObjA>(a1_oid).unwrap().0, 20);
+        assert_eq!(state.objects.try_ref_object::<TestObjA>(a2_oid).unwrap().0, 26);
+        assert_eq!(state.objects.try_ref_object::<TestObjB>(b1_oid).unwrap().0, -13);
+        assert!(!state.objects.try_ref_object::<TestObjC>(c1_oid).unwrap().0);
+
+        assert!((a1, a1).try_refs_mut(&mut state).is_none());
+        assert!((a1, b1, a1).try_refs_mut(&mut state).is_none());
+        assert!((a1, a2, b1, a1).try_refs_mut(&mut state).is_none());
+        assert!((a1, wrong_type).try_refs_mut(&mut state).is_none());
+        assert!((missing, b1).try_refs_mut(&mut state).is_none());
     }
 }
