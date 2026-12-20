@@ -3720,13 +3720,11 @@ pub(crate) fn test_dispatch<K>(
 ) where
     K: crate::object::IdToObject + Into<crate::protocol_generated::WaylandId> + Copy,
 {
-    use crate::object::Object;
     let mut client_dispatcher = client.test_dispatcher(dispatcher);
     client_dispatcher.set_requester_object_id_for_tests(object.into());
     client
-        .grab_object(object, state)
-        .on(
-            client,
+        .dispatch_request_for_tests(
+            object,
             state,
             crate::test_support::raw_request_from_event(event),
             &mut client_dispatcher,
