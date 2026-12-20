@@ -686,12 +686,18 @@ pub struct DrmOutput {
     configured_mode: OutputMode,
     /// DRM mode this output programs (startup: the connector's preferred mode).
     drm_mode: control::Mode,
+    /// Mode most recently committed to KMS (rollback target if a staged modeset fails).
+    committed_configured_mode: OutputMode,
+    /// DRM mode most recently committed to KMS.
+    committed_drm_mode: control::Mode,
     /// Mode change waiting for the next frame start (or restore) to install it.
     staged_mode: Option<PreparedOutputMode>,
     /// Last mode a `test` prepared; reused by a later test or apply of the same mode.
     tested_mode: Option<PreparedOutputMode>,
-    /// Buffers of the previous mode, kept until the modeset commit replaced them on screen.
-    retired_buffers: Option<[RenderBuffer; 2]>,
+    /// Previous live mode preserved across re-staging until its replacement modeset commits or rolls back.
+    retired_mode: Option<RetiredOutputMode>,
+    /// Previous mode's scanout buffers kept alive while a `NONBLOCK` modeset flip is in flight.
+    retiring_mode_buffers: Option<[RenderBuffer; 2]>,
     /// Plane state the next composited commit still has to apply. Startup records
     /// geometry here after a TEST_ONLY check; the first rendered frame commits it.
     pending_modeset: Option<PendingModeset>,
@@ -851,6 +857,14 @@ pub(crate) struct PreparedOutputMode {
     buffers: [RenderBuffer; 2],
     mode_blob_id: u64,
     geometry: PrimaryPlaneGeometry,
+}
+
+#[derive(Debug)]
+struct RetiredOutputMode {
+    buffers: [RenderBuffer; 2],
+    drm_mode: control::Mode,
+    configured_mode: OutputMode,
+    geometry: Option<PrimaryPlaneGeometry>,
 }
 
 fn same_drm_mode(a: &control::Mode, b: &control::Mode) -> bool {
@@ -1636,6 +1650,41 @@ fn mode_blob_replaced(previous: Option<u64>, next: u64) -> Option<u64> {
 /// Only blobs created by this compositor are tracked.
 fn retired_mode_blob(previous: Option<u64>, applied: u64) -> Option<u64> {
     previous.filter(|blob| *blob != applied)
+}
+
+fn is_transient_modeset_commit_error(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EACCES | libc::EBUSY | libc::EAGAIN | libc::EINTR))
+}
+
+/// Update `retired_mode` when installing a newly staged mode.
+/// If a prior live mode A is already retired (uncommitted intermediate mode B is being
+/// replaced by mode C), preserve mode A in `retired_mode` and return intermediate buffers
+/// `old_buffers` to drop. Otherwise retire mode A with `old_buffers` and return `None`.
+fn select_retired_mode_on_install<B, M>(
+    retired_mode: &mut Option<M>,
+    old_buffers: B,
+    make_retired: impl FnOnce(B) -> M,
+) -> Option<B> {
+    if retired_mode.is_some() {
+        Some(old_buffers)
+    } else {
+        *retired_mode = Some(make_retired(old_buffers));
+        None
+    }
+}
+
+/// Decide whether a failed modeset commit may roll back to `retired_mode`.
+/// Requires an active CRTC (never roll back an inactive/deactivated CRTC restore),
+/// no newer `staged_mode` already queued, and a stored `retired_mode`.
+fn take_retired_mode_for_rollback<M>(
+    crtc_active: bool,
+    has_staged_mode: bool,
+    retired_mode: &mut Option<M>,
+) -> Option<M> {
+    if !crtc_active || has_staged_mode {
+        return None;
+    }
+    retired_mode.take()
 }
 
 #[derive(Clone, Copy)]
@@ -3505,7 +3554,7 @@ impl Drm {
         self.disable_output(drm_crtc_id)?;
         // `staged_mode` stays: `drm_mode` already names it, and the re-enable's
         // `test_crtc_restore` installs its buffers first.
-        let (blobs, tested, retired) = {
+        let (blobs, tested, retired, retiring) = {
             let output = self
                 .output_mut(drm_crtc_id)
                 .ok_or_else(|| "missing DRM output".to_string())?;
@@ -3518,8 +3567,9 @@ impl Drm {
                 .map(|crtc| crtc.mode_blob_id);
             let owned = output.in_use.crtc.owned_mode_blob_id.take();
             let tested = output.tested_mode.take();
-            let retired = output.retired_buffers.take();
-            ([pending, owned], tested, retired)
+            let retired = output.retired_mode.take();
+            let retiring = output.retiring_mode_buffers.take();
+            ([pending, owned], tested, retired, retiring)
         };
         for blob in blobs.into_iter().flatten() {
             let _ = self.fd.destroy_property_blob(blob);
@@ -3529,6 +3579,7 @@ impl Drm {
         }
         self.renderer.make_current();
         drop(retired);
+        drop(retiring);
         Ok(())
     }
 
@@ -3726,7 +3777,7 @@ impl Drm {
     /// Swap in staged buffers and arm the modeset. Only while the pipeline is idle: right
     /// after `begin_render`, or from a restore (pipeline quiesced).
     fn install_staged_mode(&mut self, drm_crtc_id: u32) {
-        let (older, previous_blob) = {
+        let (to_drop, previous_blob) = {
             let Some(output) = self.outputs.get_mut(&drm_crtc_id) else {
                 return;
             };
@@ -3741,15 +3792,60 @@ impl Drm {
                 .map(|crtc| crtc.mode_blob_id);
             output.pending_modeset =
                 Some(PendingModeset { geometry, crtc: Some(PendingCrtc { mode_blob_id }) });
-            (output.retired_buffers.replace(old), previous_blob)
+            let committed_drm_mode = output.committed_drm_mode;
+            let committed_configured_mode = output.committed_configured_mode.clone();
+            let committed_geometry = output.committed_primary_geometry;
+            let to_drop =
+                select_retired_mode_on_install(&mut output.retired_mode, old, |buffers| {
+                    RetiredOutputMode {
+                        buffers,
+                        drm_mode: committed_drm_mode,
+                        configured_mode: committed_configured_mode,
+                        geometry: committed_geometry,
+                    }
+                });
+            (to_drop, previous_blob)
         };
-        if older.is_some() {
+        if to_drop.is_some() {
             self.renderer.make_current();
-            drop(older);
+            drop(to_drop);
         }
         if let Some(blob) = previous_blob {
             let _ = self.fd.destroy_property_blob(blob);
         }
+    }
+
+    fn rollback_failed_modeset(&mut self, drm_crtc_id: u32) -> bool {
+        let (failed_buffers, pending_blob) = {
+            let Some(output) = self.output_mut(drm_crtc_id) else {
+                return false;
+            };
+            let Some(retired) = take_retired_mode_for_rollback(
+                output.in_use.crtc.active,
+                output.staged_mode.is_some(),
+                &mut output.retired_mode,
+            ) else {
+                return false;
+            };
+            let failed_buffers = output.pipeline.replace_buffers(retired.buffers);
+            output.drm_mode = retired.drm_mode;
+            output.configured_mode = retired.configured_mode;
+            output.committed_primary_geometry = retired.geometry;
+            let pending_blob = output
+                .pending_modeset
+                .take()
+                .and_then(|pending| pending.crtc)
+                .map(|crtc| crtc.mode_blob_id);
+            output.pipeline.set_force_full_redraw(true);
+            (failed_buffers, pending_blob)
+        };
+        self.renderer.make_current();
+        drop(failed_buffers);
+        if let Some(blob) = pending_blob {
+            let _ = self.fd.destroy_property_blob(blob);
+        }
+        self.scanout_feedback_dirty = true;
+        true
     }
 
     /// TEST_ONLY the full restore modeset. Returns the mode blob for
@@ -4872,14 +4968,21 @@ impl Drm {
                             output.in_use.crtc.active = true;
                             retired_mode_blob(previous, crtc_state.mode_blob_id)
                         });
-                        self.output_mut(drm_crtc_id).unwrap().pending_modeset = None;
-                        // The previous mode's buffers left the screen with this commit.
-                        let retired_frame_buffers =
-                            self.output_mut(drm_crtc_id).unwrap().retired_buffers.take();
-                        if retired_frame_buffers.is_some() {
+                        let prior_retiring = {
+                            let output = self.output_mut(drm_crtc_id).unwrap();
+                            output.pending_modeset = None;
+                            output.committed_drm_mode = output.drm_mode;
+                            output.committed_configured_mode = output.configured_mode.clone();
+                            if let Some(retired) = output.retired_mode.take() {
+                                output.retiring_mode_buffers.replace(retired.buffers)
+                            } else {
+                                None
+                            }
+                        };
+                        if prior_retiring.is_some() {
                             self.renderer.make_current();
                         }
-                        drop(retired_frame_buffers);
+                        drop(prior_retiring);
                         self.scanout_feedback_dirty = true;
                         if let Some(blob) = retired {
                             let _ = self.fd.destroy_property_blob(blob);
@@ -5811,11 +5914,14 @@ impl Drm {
             cursor_animation_delay_msec: None,
             allow_in_fence_fd: true,
             allow_fb_damage_clips: true,
+            committed_configured_mode: configured_mode.clone(),
+            committed_drm_mode: drm_mode,
             configured_mode,
             drm_mode,
             staged_mode: None,
             tested_mode: None,
-            retired_buffers: None,
+            retired_mode: None,
+            retiring_mode_buffers: None,
             pending_modeset: Some(PendingModeset {
                 geometry,
                 crtc: mode_blob_id.map(|mode_blob_id| PendingCrtc { mode_blob_id }),
@@ -8122,7 +8228,7 @@ impl DrmOutputModel {
             }
             ready
         };
-        let failed_releases = {
+        let (failed_releases, rolled_back) = {
             if !ready {
                 dispatcher.dispatch_to(
                     output_scheduler_id(self.output_id),
@@ -8407,7 +8513,7 @@ impl DrmOutputModel {
                     output_scheduler_id(self.output_id),
                     OutputSchedulerAction::FrameCompleted(FrameCompletionOutcome::NoPresent),
                 );
-                Some(releases)
+                (Some(releases), false)
             } else {
                 wait_scene_acquires(drm, &items);
                 let recipe = build_output_frame_recipe(&items, &frame_elements, effect_color);
@@ -8704,7 +8810,7 @@ impl DrmOutputModel {
                                             watchdog_deadline,
                                         },
                                     );
-                                    None
+                                    (None, false)
                                 }
                                 Err(fallback_error) => {
                                     dispatch_gamma_control_failed_if_pending(
@@ -8750,6 +8856,9 @@ impl DrmOutputModel {
                                             }
                                         }
                                     }
+                                    let rolled_back =
+                                        !is_transient_modeset_commit_error(&fallback_error)
+                                            && drm.rollback_failed_modeset(drm_crtc_id);
                                     discard_frame_for_timeline(
                                         dispatcher,
                                         &[crate::scheduler::presentation::DiscardedFeedback {
@@ -8768,7 +8877,7 @@ impl DrmOutputModel {
                                         "Could not submit DRM frame after software cursor fallback: {:?}",
                                         fallback_error
                                     );
-                                    None
+                                    (None, rolled_back)
                                 }
                             }
                         } else {
@@ -8810,6 +8919,8 @@ impl DrmOutputModel {
                                     }
                                 }
                             }
+                            let rolled_back = !is_transient_modeset_commit_error(&error)
+                                && drm.rollback_failed_modeset(drm_crtc_id);
                             discard_frame_for_timeline(
                                 dispatcher,
                                 &[crate::scheduler::presentation::DiscardedFeedback {
@@ -8825,7 +8936,7 @@ impl DrmOutputModel {
                                 },
                             );
                             log::error!("Could not submit DRM frame: {:?}", error);
-                            None
+                            (None, rolled_back)
                         }
                     } else {
                         dispatch_gamma_control_failed_if_pending(
@@ -8860,6 +8971,8 @@ impl DrmOutputModel {
                                 }
                             }
                         }
+                        let rolled_back = !is_transient_modeset_commit_error(&error)
+                            && drm.rollback_failed_modeset(drm_crtc_id);
                         discard_frame_for_timeline(
                             dispatcher,
                             &[crate::scheduler::presentation::DiscardedFeedback {
@@ -8875,7 +8988,7 @@ impl DrmOutputModel {
                             },
                         );
                         log::error!("Could not submit DRM frame: {:?}", error);
-                        None
+                        (None, rolled_back)
                     }
                 } else {
                     let registration = submit_result.expect("submit result already checked");
@@ -8926,7 +9039,7 @@ impl DrmOutputModel {
                         output_scheduler_id(self.output_id),
                         OutputSchedulerAction::PipelineBlocked { watchdog_deadline },
                     );
-                    None
+                    (None, false)
                 }
             }
         };
@@ -8934,6 +9047,19 @@ impl DrmOutputModel {
         if let Some(releases) = failed_releases {
             for release in releases {
                 release.resolve(state, dispatcher);
+            }
+        }
+        if rolled_back {
+            log::warn!("rolled back failed modeset on output {:?}", self.output_id);
+            let changed_outputs = sync_output_nodes_for_backend(state, self.drm_id);
+            for changed_output_id in changed_outputs {
+                dispatcher.dispatch_to(
+                    output_scheduler_id(changed_output_id),
+                    OutputSchedulerAction::ModeUpdated,
+                );
+                dispatcher.dispatch(ClientManagerAction::OutputStateChanged {
+                    output_id: changed_output_id,
+                });
             }
         }
         sample_pending_toplevel_captures(state, self.drm_id, drm_crtc_id, self.output_id);
@@ -9005,7 +9131,7 @@ impl DrmOutputModel {
         let drm_fd = state.drm.get(self.drm_id).fd.clone();
         let mut presentation = std::mem::take(&mut state.presentation);
         let mut protected_presented = false;
-        complete_frame_for_timeline(
+        let outcome = complete_frame_for_timeline(
             dispatcher,
             &mut presentation,
             crate::scheduler::completion::TimelinePresentInfo {
@@ -9049,6 +9175,16 @@ impl DrmOutputModel {
             },
         );
         state.presentation = presentation;
+        if !matches!(outcome, FrameCompletionOutcome::NoPresent) {
+            let drm = state.drm.get_mut(self.drm_id);
+            let retiring = drm
+                .output_mut(drm_crtc_id)
+                .and_then(|o| o.retiring_mode_buffers.take());
+            if retiring.is_some() {
+                drm.renderer.make_current();
+                drop(retiring);
+            }
+        }
         if protected_presented {
             crate::wayland_objects::ext_session_lock_v1::on_protected_frame_presented(
                 state,
@@ -15310,20 +15446,21 @@ mod presentation_timing_tests {
             dropped_in_fence_wait, effect_transition_requires_full_redraw,
             einval_counts_as_content_type_rejection, find_cursor_slot_index_for_key,
             flip_watchdog_duration, hdr_property_update, import_cursor_render_target,
-            log_async_flip_rejection, mode_blob_replaced, multiplier_hides_opaque_region,
-            optional_plane_attempts, pending_modeset_scope, primary_plane_geometry,
-            rejected_explicit_kms_sync, render_buffer_commit_flags, render_commit_attempts,
-            render_output_failure_decision, render_planner::select_presentation_output_for_scene,
-            request_active_output_for_seat, request_output, request_outputs_for_rects,
-            retired_mode_blob, rgba_to_drm_argb8888, scene_item_requires_compositor_compositing,
-            select_cursor_upload_slot, surface_allows_direct_scanout, AsyncFencePlan,
-            AsyncFlipBlock, AsyncFlipGate, AsyncFlipStep, CommittedCursor, ContentTypeWrite,
-            CursorBufferAllocation, CursorPlaneContentKey, CursorSurfaceContentKey, Duration,
-            Instant, Modifier, PendingModesetScope, ProgrammedHdr, RecordedCursor,
-            RenderFailureAction, RenderSyncMode, SceneItem, SceneItemContentKey, SceneItemKey,
-            SceneItemMask, SceneItemState, SubmissionPresentationFeedback, ARGB8888,
-            CONTENT_TYPE_WRITE_INTERVAL, CURSOR_CLEAR, DRM_CONTENT_TYPE_NO_DATA,
-            MODESET_FLIP_WATCHDOG_FLOOR,
+            is_transient_modeset_commit_error, log_async_flip_rejection, mode_blob_replaced,
+            multiplier_hides_opaque_region, optional_plane_attempts, pending_modeset_scope,
+            primary_plane_geometry, rejected_explicit_kms_sync, render_buffer_commit_flags,
+            render_commit_attempts, render_output_failure_decision,
+            render_planner::select_presentation_output_for_scene, request_active_output_for_seat,
+            request_output, request_outputs_for_rects, retired_mode_blob, rgba_to_drm_argb8888,
+            scene_item_requires_compositor_compositing, select_cursor_upload_slot,
+            select_retired_mode_on_install, surface_allows_direct_scanout,
+            take_retired_mode_for_rollback, AsyncFencePlan, AsyncFlipBlock, AsyncFlipGate,
+            AsyncFlipStep, CommittedCursor, ContentTypeWrite, CursorBufferAllocation,
+            CursorPlaneContentKey, CursorSurfaceContentKey, Duration, Instant, Modifier,
+            PendingModesetScope, ProgrammedHdr, RecordedCursor, RenderFailureAction,
+            RenderSyncMode, SceneItem, SceneItemContentKey, SceneItemKey, SceneItemMask,
+            SceneItemState, SubmissionPresentationFeedback, ARGB8888, CONTENT_TYPE_WRITE_INTERVAL,
+            CURSOR_CLEAR, DRM_CONTENT_TYPE_NO_DATA, MODESET_FLIP_WATCHDOG_FLOOR,
         },
         crate::{
             clients::{ClientId, Resolved},
@@ -15442,6 +15579,56 @@ mod presentation_timing_tests {
             render_output_failure_decision(&crate::render::RendererError::RenderFailed),
             RenderFailureAction::DiscardAndRetry
         );
+    }
+
+    #[test]
+    fn is_transient_modeset_commit_error_classifies_errno() {
+        for errno in [libc::EACCES, libc::EBUSY, libc::EAGAIN, libc::EINTR] {
+            let err = std::io::Error::from_raw_os_error(errno);
+            assert!(
+                is_transient_modeset_commit_error(&err),
+                "expected errno {errno} to be transient"
+            );
+        }
+        for errno in [libc::EINVAL, libc::ENOMEM, libc::ENOSPC] {
+            let err = std::io::Error::from_raw_os_error(errno);
+            assert!(
+                !is_transient_modeset_commit_error(&err),
+                "expected errno {errno} to be non-transient"
+            );
+        }
+    }
+
+    #[test]
+    fn retired_mode_restaging_keeps_live_mode_a_and_drops_intermediate_mode_b() {
+        let mut retired_mode: Option<&'static str> = None;
+
+        // A -> B: store live mode_a, nothing to drop immediately.
+        let to_drop = select_retired_mode_on_install(&mut retired_mode, "mode_a", |bufs| bufs);
+        assert_eq!(to_drop, None);
+        assert_eq!(retired_mode, Some("mode_a"));
+
+        // B -> C before B committed: keep mode_a, drop intermediate mode_b.
+        let to_drop = select_retired_mode_on_install(&mut retired_mode, "mode_b", |bufs| bufs);
+        assert_eq!(to_drop, Some("mode_b"));
+        assert_eq!(retired_mode, Some("mode_a"));
+    }
+
+    #[test]
+    fn rollback_failed_modeset_gates_on_active_crtc_and_staged_mode() {
+        let mut retired_mode = Some("mode_a");
+
+        // Inactive CRTC must not roll back and must preserve retired_mode.
+        assert_eq!(take_retired_mode_for_rollback(false, false, &mut retired_mode), None);
+        assert_eq!(retired_mode, Some("mode_a"));
+
+        // Pending staged_mode must not roll back and must preserve retired_mode.
+        assert_eq!(take_retired_mode_for_rollback(true, true, &mut retired_mode), None);
+        assert_eq!(retired_mode, Some("mode_a"));
+
+        // Active CRTC with no newer staged_mode takes retired_mode for rollback.
+        assert_eq!(take_retired_mode_for_rollback(true, false, &mut retired_mode), Some("mode_a"));
+        assert_eq!(retired_mode, None);
     }
 
     #[test]
