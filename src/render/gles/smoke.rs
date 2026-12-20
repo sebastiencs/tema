@@ -106,6 +106,7 @@ fn texture_element(texture: Rc<dyn Texture>, width: i32, height: i32) -> FrameEl
             alpha_mode: 0,
             yuv: None,
             mask: TextureMask::None,
+            explicit_sync: false,
         },
     }
 }
@@ -561,6 +562,7 @@ fn render_cursor_image(
                 alpha_mode: 0,
                 yuv: None,
                 mask: TextureMask::None,
+                explicit_sync: false,
             },
         }],
     };
@@ -832,6 +834,7 @@ fn identity_texture_renders_after_variant_shader_in_same_batch() {
                     alpha_mode: ALPHA_STRAIGHT,
                     yuv: None,
                     mask: TextureMask::None,
+                    explicit_sync: false,
                 },
             },
             FrameElement::Texture {
@@ -852,6 +855,7 @@ fn identity_texture_renders_after_variant_shader_in_same_batch() {
                     alpha_mode: 0,
                     yuv: None,
                     mask: TextureMask::None,
+                    explicit_sync: false,
                 },
             },
         ],

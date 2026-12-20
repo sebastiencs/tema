@@ -437,6 +437,21 @@ impl Default for LatestCommitted {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct SurfaceShmUploadState {
+    format_key: Option<(i32, i32, drm::buffer::DrmFourcc)>,
+    revision: u64,
+    damage_history: VecDeque<(u64, DamageRegion)>,
+    evicted_revision: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ShmUploadPlan {
+    None,
+    Partial(DamageRegion),
+    Full,
+}
+
 #[derive(Debug)]
 pub struct WlSurface {
     id: WlSurfaceId,
@@ -528,6 +543,14 @@ pub struct WlSurface {
     /// owns the keyboard. `destroy_window` drops the managed window before
     /// `wl_surface.destroy`, so the successor search would otherwise see no close.
     closed_window_focus: Option<crate::input::focus::ClosedWindowFocus>,
+    shm_texture_key: crate::render::ShmTextureKey,
+    shm_state: SurfaceShmUploadState,
+}
+
+impl Drop for WlSurface {
+    fn drop(&mut self) {
+        crate::buffer_content::queue_shm_invalidation(self.shm_texture_key);
+    }
 }
 
 /// Committed image description. `None` in the outer commit slot means unchanged.
@@ -998,6 +1021,8 @@ impl WlSurface {
             xwayland_shown_order: 0,
             input_popup: None,
             closed_window_focus: None,
+            shm_texture_key: crate::render::ShmTextureKey::next(),
+            shm_state: SurfaceShmUploadState::default(),
         }
     }
 
@@ -2382,6 +2407,7 @@ impl WlSurface {
         self.discard_all_presentation_feedbacks(client, state, dispatcher);
         self.drop_queued_updates(client, state, dispatcher);
         self.retire_current();
+        self.clear_shm_upload_state();
         let content_revision = self.next_content_revision();
         self.on_screen = OnScreen {
             buffer: None,
@@ -3157,6 +3183,7 @@ impl WlSurface {
                     }
                 }
                 self.retire_current();
+                self.clear_shm_upload_state();
                 let content_revision = self.next_content_revision();
                 let color = committed_surface_color(&self.on_screen.color, &payload.color);
                 let representation = next_representation;
@@ -3299,6 +3326,7 @@ impl WlSurface {
                 }
             }
         }
+        self.record_shm_commit(payload, matches!(payload.buffer, Some(Some(_))));
 
         if !committed_damage.is_empty() {
             log::debug!(
@@ -4335,6 +4363,131 @@ impl WlSurface {
         std::mem::take(&mut self.on_screen.presentation_feedbacks)
     }
 
+    pub(crate) fn shm_texture_key(&self) -> crate::render::ShmTextureKey {
+        self.shm_texture_key
+    }
+
+    pub(crate) fn shm_upload_plan(
+        &self,
+        last_uploaded_revision: Option<u64>,
+    ) -> (u64, ShmUploadPlan) {
+        let rev = self.shm_state.revision;
+        if rev == 0 {
+            return (0, ShmUploadPlan::Full);
+        }
+        if last_uploaded_revision == Some(rev) {
+            return (rev, ShmUploadPlan::None);
+        }
+        if let Some(last) = last_uploaded_revision {
+            if last >= self.shm_state.evicted_revision && last < rev {
+                let mut accumulated = DamageRegion::new();
+                for (r, region) in &self.shm_state.damage_history {
+                    if *r > last {
+                        accumulated.add_region_capped(region, crate::region::MAX_DAMAGE_RECTS);
+                    }
+                }
+                if accumulated.is_empty() {
+                    return (rev, ShmUploadPlan::None);
+                }
+                return (rev, ShmUploadPlan::Partial(accumulated));
+            }
+        }
+        (rev, ShmUploadPlan::Full)
+    }
+
+    fn clear_shm_upload_state(&mut self) {
+        self.shm_state.format_key = None;
+        self.shm_state.damage_history.clear();
+        self.shm_state.evicted_revision = self.shm_state.revision;
+        crate::buffer_content::queue_shm_invalidation(self.shm_texture_key);
+    }
+
+    fn record_shm_commit(&mut self, payload: &SurfaceCommitPayload, buffer_attached: bool) {
+        let Some((width, height, fourcc)) = self
+            .on_screen
+            .buffer
+            .as_ref()
+            .and_then(|b| b.content.shm_buffer_sample())
+            .map(|sample| (sample.width, sample.height, sample.fourcc))
+        else {
+            if self.shm_state.format_key.is_some() {
+                self.clear_shm_upload_state();
+            }
+            return;
+        };
+        let Some(full_rect) = RectI::new(0, 0, width, height).filter(|r| !r.is_empty()) else {
+            return;
+        };
+        let next_key = (width, height, fourcc);
+        if self.shm_state.format_key != Some(next_key) {
+            let revision = self.shm_state.revision.saturating_add(1).max(1);
+            self.shm_state.format_key = Some(next_key);
+            self.shm_state.revision = revision;
+            self.shm_state.evicted_revision = revision;
+            self.shm_state.damage_history.clear();
+            return;
+        }
+        let mut buf_damage = DamageRegion::new();
+        for r in &payload.damage_buffer {
+            if let Some(rect) = RectI::new(r.x, r.y, r.width, r.height)
+                .and_then(|rect| rect.intersection(full_rect))
+            {
+                buf_damage.add_rect_capped(rect, crate::region::MAX_DAMAGE_RECTS);
+            }
+        }
+        if let Some(logical_bounds) = self
+            .on_screen
+            .logical_size
+            .and_then(|s| RectI::new(0, 0, s.width, s.height))
+            .filter(|b| !b.is_empty())
+        {
+            let logical_size = SizeI { width: logical_bounds.width, height: logical_bounds.height };
+            let buffer_size = SizeI { width, height };
+            for r in &payload.damage_surface {
+                let Some(sr) = RectI::new(r.x, r.y, r.width, r.height)
+                    .and_then(|rect| rect.intersection(logical_bounds))
+                else {
+                    continue;
+                };
+                let rf = transform::RectF {
+                    x: sr.x as f32,
+                    y: sr.y as f32,
+                    width: sr.width as f32,
+                    height: sr.height as f32,
+                };
+                let mapped = transform::surface_rect_to_buffer_rect(
+                    rf,
+                    logical_size,
+                    buffer_size,
+                    self.on_screen.buffer_transform,
+                    self.on_screen.buffer_scale,
+                    self.on_screen.viewport,
+                );
+                if let Some(rect) =
+                    RectI::from_f32_bounds(mapped).and_then(|rect| rect.intersection(full_rect))
+                {
+                    buf_damage.add_rect_capped(rect, crate::region::MAX_DAMAGE_RECTS);
+                }
+            }
+        }
+        if buf_damage.is_empty() && buffer_attached {
+            buf_damage.add_rect(full_rect);
+        }
+        if !buf_damage.is_empty() {
+            let revision = self.shm_state.revision.saturating_add(1).max(1);
+            self.shm_state.revision = revision;
+            self.shm_state
+                .damage_history
+                .push_back((revision, buf_damage));
+            while self.shm_state.damage_history.len() > SURFACE_DAMAGE_HISTORY_CAP {
+                if let Some((evicted_rev, _)) = self.shm_state.damage_history.pop_front() {
+                    self.shm_state.evicted_revision =
+                        self.shm_state.evicted_revision.max(evicted_rev);
+                }
+            }
+        }
+    }
+
     pub fn accepts_input_at(&self, x: f64, y: f64) -> bool {
         self.accepts_input_at_with_origin(x, y, 0, 0)
     }
@@ -4389,6 +4542,7 @@ impl WlSurface {
         self.discard_all_presentation_feedbacks(client, state, dispatcher);
         self.drop_queued_updates(client, state, dispatcher);
         self.retire_current();
+        self.clear_shm_upload_state();
         self.on_screen.logical_size = None;
         self.on_screen.damage.clear();
         if let Some(resolved) = resolved {
@@ -4519,6 +4673,21 @@ impl WlSurface {
     pub(crate) fn test_show_buffer(&mut self, attached: crate::buffer_content::AttachedBuffer) {
         self.latest.buffer = Some(attached.clone());
         self.on_screen.buffer = Some(attached);
+        self.shm_state.format_key = None;
+        if let Some(sample) = self
+            .on_screen
+            .buffer
+            .as_ref()
+            .and_then(|b| b.content.shm_buffer_sample())
+        {
+            let revision = self.shm_state.revision.saturating_add(1).max(1);
+            self.shm_state.format_key = Some((sample.width, sample.height, sample.fourcc));
+            self.shm_state.revision = revision;
+            self.shm_state.evicted_revision = revision;
+            self.shm_state.damage_history.clear();
+        } else {
+            self.clear_shm_upload_state();
+        }
     }
 
     #[cfg(test)]
@@ -4527,6 +4696,7 @@ impl WlSurface {
         self.on_screen.buffer = None;
         self.on_screen.logical_size = None;
         self.on_screen.opaque_region_clipped.clear();
+        self.clear_shm_upload_state();
     }
 
     #[cfg(test)]
@@ -4779,6 +4949,7 @@ impl WlSurface {
         }
         self.drop_queued_updates(client, state, dispatcher);
         self.retire_current();
+        self.clear_shm_upload_state();
         state.commit_gate.forget_surface(object);
         self.cleanup_extension_objects();
         self.detach_timing_objects(state);
@@ -9132,6 +9303,78 @@ mod tests {
         let surface_ref = commit.surface.rref(&commit.state);
         assert!(surface_ref.render_state_at(5, 7).is_none());
         assert!(surface_ref.on_screen.opaque_region_clipped.is_empty());
+    }
+
+    #[test]
+    fn shm_upload_plan_tracks_partial_damage_across_double_buffered_commits_and_resets_on_resize() {
+        let _ = crate::buffer_content::take_pending_texture_invalidations();
+        let mut commit = WireScaledCommit::new(WireScale::ONE);
+        let key = commit.surface.rref(&commit.state).shm_texture_key();
+
+        // 1. Initial SHM commit A -> Full upload at revision 1.
+        commit.attach_buffer(9101, 100, 80);
+        commit.commit();
+        let (rev1, plan1) = commit.surface.rref(&commit.state).shm_upload_plan(None);
+        assert_eq!(rev1, 1);
+        assert_eq!(plan1, super::ShmUploadPlan::Full);
+        assert_eq!(
+            commit
+                .surface
+                .rref(&commit.state)
+                .shm_upload_plan(Some(rev1)),
+            (rev1, super::ShmUploadPlan::None)
+        );
+
+        // 2. Double-buffered SHM commit B of the same size/format with partial damage_buffer.
+        commit.attach_buffer(9102, 100, 80);
+        let partial_rect = RectI::new(10, 20, 30, 15).unwrap();
+        commit.with_surface(|surface| {
+            surface.pending.damage_buffer.push(DamageRect {
+                x: partial_rect.x,
+                y: partial_rect.y,
+                width: partial_rect.width,
+                height: partial_rect.height,
+            });
+        });
+        commit.commit();
+        let (rev2, plan2) = commit
+            .surface
+            .rref(&commit.state)
+            .shm_upload_plan(Some(rev1));
+        assert_eq!(rev2, 2);
+        assert_eq!(plan2, super::ShmUploadPlan::Partial(DamageRegion::from_rect(partial_rect)));
+
+        // 3. Metadata-only commit with no damage -> revision unchanged, plan is None.
+        commit.with_surface(|surface| {
+            surface.pending.opaque_region = Some(region_value(0, 0, 100, 80));
+        });
+        commit.commit();
+        let (rev3, plan3) = commit
+            .surface
+            .rref(&commit.state)
+            .shm_upload_plan(Some(rev2));
+        assert_eq!(rev3, rev2);
+        assert_eq!(plan3, super::ShmUploadPlan::None);
+
+        // 4. Resize to new SHM dimensions -> Full upload even with last_rev = Some(rev2).
+        commit.attach_buffer(9103, 120, 90);
+        commit.commit();
+        let (rev4, plan4) = commit
+            .surface
+            .rref(&commit.state)
+            .shm_upload_plan(Some(rev2));
+        assert_eq!(rev4, 3);
+        assert_eq!(plan4, super::ShmUploadPlan::Full);
+
+        // 5. Unmap -> queues ShmTextureKey invalidation.
+        let _ = crate::buffer_content::take_pending_texture_invalidations();
+        commit.with_surface(|surface| {
+            surface.pending.buffer = Some(None);
+        });
+        commit.commit();
+        let (dmabufs, shms) = crate::buffer_content::take_pending_texture_invalidations();
+        assert!(dmabufs.is_empty());
+        assert_eq!(shms, vec![key]);
     }
 
     #[test]

@@ -41,6 +41,7 @@ pub struct TextureElement {
     /// `None` uses BT.709 limited, chroma type 0, when the texture is YUV.
     pub yuv: Option<crate::color::YuvConversion>,
     pub mask: TextureMask,
+    pub explicit_sync: bool,
 }
 
 /// Window opacity times the client alpha factor. `u32::MAX` is 1.0.

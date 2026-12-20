@@ -19,12 +19,121 @@ use std::{
 use drm::buffer::DrmFourcc;
 
 use crate::{
-    dmabuf::DmaBuf,
+    dmabuf::{DmaBuf, DmaBufId},
     region::{DamageRegion, RectI},
     render::{FrameElement, OutputFrameRecipe},
     sync::AcquireSync,
     transform::OutputPresentationTransform,
 };
+
+pub const MAX_DMABUF_CACHE_ENTRIES: usize = 256;
+pub const MAX_SHM_CACHE_ENTRIES: usize = 128;
+
+/// Monotonic per-surface key for cached SHM textures across renderers.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ShmTextureKey(pub u64);
+
+impl ShmTextureKey {
+    pub fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Buffer-pixel damage for a cached SHM texture upload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShmUploadDamage<'a> {
+    /// Cached texture is already at the requested revision; no GPU upload needed.
+    None,
+    /// Only these buffer-pixel rects changed since the renderer's last uploaded revision.
+    Partial(&'a [RectI]),
+    /// Full buffer upload required (first upload, size/format change, or history evicted).
+    Full,
+}
+
+/// Small bounded-LRU cache (`HashMap` + monotonic access tick).
+/// O(1) hit/remove, O(capacity) eviction only when full (capacity <= 256).
+#[derive(Debug)]
+pub struct BoundedLruCache<K, V> {
+    capacity: usize,
+    clock: u64,
+    entries: std::collections::HashMap<K, (V, u64)>,
+}
+
+impl<K: Eq + std::hash::Hash + Copy, V> BoundedLruCache<K, V> {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            clock: 0,
+            entries: std::collections::HashMap::with_capacity(capacity),
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self.clock.saturating_add(1);
+        self.clock
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn peek(&self, key: &K) -> Option<&V> {
+        self.entries.get(key).map(|(v, _)| v)
+    }
+
+    pub fn get(&mut self, key: &K) -> Option<&V> {
+        if !self.entries.contains_key(key) {
+            return None;
+        }
+        let tick = self.next_tick();
+        self.entries.get_mut(key).map(|(v, t)| {
+            *t = tick;
+            &*v
+        })
+    }
+
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        if !self.entries.contains_key(key) {
+            return None;
+        }
+        let tick = self.next_tick();
+        self.entries.get_mut(key).map(|(v, t)| {
+            *t = tick;
+            v
+        })
+    }
+
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        self.entries.remove(key).map(|(v, _)| v)
+    }
+
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+        if self.capacity == 0 {
+            return None;
+        }
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.capacity {
+            if let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, tick))| *tick)
+                .map(|(k, _)| *k)
+            {
+                self.entries.remove(&lru_key);
+            }
+        }
+        let tick = self.next_tick();
+        self.entries.insert(key, (value, tick)).map(|(v, _)| v)
+    }
+}
 
 /// Identifies the DRM device whose renderer created a texture.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -228,6 +337,24 @@ pub trait Renderer: Debug {
 
     fn import_shm(&mut self, image: ShmImage<'_>) -> Result<Rc<dyn Texture>, RendererError>;
 
+    fn cached_shm_revision(&self, _key: ShmTextureKey) -> Option<u64> {
+        None
+    }
+
+    fn import_shm_cached(
+        &mut self,
+        _key: ShmTextureKey,
+        _revision: u64,
+        image: ShmImage<'_>,
+        _damage: ShmUploadDamage<'_>,
+    ) -> Result<Rc<dyn Texture>, RendererError> {
+        self.import_shm(image)
+    }
+
+    fn invalidate_shm(&mut self, _key: ShmTextureKey) {}
+
+    fn invalidate_dmabuf(&mut self, _id: DmaBufId) {}
+
     /// Upload tightly packed RGBA bytes, four bytes per pixel.
     fn upload_rgba(
         &mut self,
@@ -317,5 +444,38 @@ mod tests {
 
         assert!(completion.in_fence_fd.is_none());
         assert!(completion.used_blocking_fallback);
+    }
+
+    #[test]
+    fn bounded_lru_cache_evicts_least_recently_used_and_honors_remove() {
+        let mut cache = super::BoundedLruCache::new(2);
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+
+        assert_eq!(cache.insert(1u32, "a"), None);
+        assert_eq!(cache.insert(2u32, "b"), None);
+        assert_eq!(cache.len(), 2);
+        assert!(!cache.is_empty());
+
+        // `peek` does not touch LRU order: 1 stays LRU.
+        assert_eq!(cache.peek(&1), Some(&"a"));
+        // `get` touches 1 so 2 becomes LRU.
+        assert_eq!(cache.get(&1), Some(&"a"));
+        // Inserting 3 evicts 2.
+        assert_eq!(cache.insert(3u32, "c"), None);
+        assert_eq!(cache.peek(&2), None);
+        assert_eq!(cache.peek(&1), Some(&"a"));
+        assert_eq!(cache.peek(&3), Some(&"c"));
+
+        // Updating existing key 1 touches it and returns old value without evicting 3.
+        assert_eq!(cache.insert(1u32, "a2"), Some("a"));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.peek(&3), Some(&"c"));
+
+        // Remove and clear.
+        assert_eq!(cache.remove(&3), Some("c"));
+        assert_eq!(cache.len(), 1);
+        cache.clear();
+        assert!(cache.is_empty());
     }
 }

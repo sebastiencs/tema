@@ -802,6 +802,7 @@ impl Runner {
         self.maybe_add_models(dispatcher);
         self.maybe_remove_models(dispatcher);
         self.state.drain_pending_buffer_releases(dispatcher);
+        self.state.drain_pending_texture_invalidations();
     }
 
     fn maybe_add_models(&mut self, dispatcher: &mut Dispatcher) {

@@ -1,13 +1,46 @@
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 
 use crate::{
     clients::Resolved,
-    dmabuf::DmaBuf,
+    dmabuf::{DmaBuf, DmaBufId},
     drm::{Format, ARGB8888},
     protocol_generated::WlBufferId,
+    render::ShmTextureKey,
     state::State,
     wayland_objects::wl_shm_pool::SharedMemory,
 };
+
+#[derive(Default)]
+struct PendingTextureInvalidations {
+    dmabufs: Vec<DmaBufId>,
+    shms: Vec<ShmTextureKey>,
+}
+
+thread_local! {
+    static PENDING_TEXTURE_INVALIDATIONS: RefCell<PendingTextureInvalidations> =
+        RefCell::new(PendingTextureInvalidations::default());
+}
+
+pub(crate) fn queue_dmabuf_invalidation(id: DmaBufId) {
+    let _ = PENDING_TEXTURE_INVALIDATIONS.try_with(|pending| {
+        pending.borrow_mut().dmabufs.push(id);
+    });
+}
+
+pub(crate) fn queue_shm_invalidation(key: ShmTextureKey) {
+    let _ = PENDING_TEXTURE_INVALIDATIONS.try_with(|pending| {
+        pending.borrow_mut().shms.push(key);
+    });
+}
+
+pub(crate) fn take_pending_texture_invalidations() -> (Vec<DmaBufId>, Vec<ShmTextureKey>) {
+    PENDING_TEXTURE_INVALIDATIONS
+        .try_with(|pending| {
+            let mut pending = pending.borrow_mut();
+            (std::mem::take(&mut pending.dmabufs), std::mem::take(&mut pending.shms))
+        })
+        .unwrap_or_default()
+}
 
 /// A buffer as a surface uses it. `object` names the `wl_buffer` (identity and
 /// release events) and goes stale when the client destroys it. `content` keeps
@@ -56,6 +89,14 @@ pub struct BufferContent {
     backing: BufferBacking,
     /// `create_immed` import failure: the buffer exists, its pixels are unusable.
     import_rejected: bool,
+}
+
+impl Drop for BufferContent {
+    fn drop(&mut self) {
+        if let BufferBacking::Dmabuf { dmabuf, .. } = &self.backing {
+            queue_dmabuf_invalidation(dmabuf.id);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -332,9 +373,8 @@ impl BufferContent {
         }
     }
 
-    /// CPU pixels for one sample: an SHM buffer's pool bytes (the client can
-    /// rewrite them between commits) or a single-pixel buffer's color.
-    pub(crate) fn shm_sample(&self) -> Option<ShmSample<'_>> {
+    /// CPU pixels for an actual `wl_shm` buffer (excluding `SinglePixel` and `Dmabuf`).
+    pub(crate) fn shm_buffer_sample(&self) -> Option<ShmSample<'_>> {
         match &self.backing {
             BufferBacking::Shm { offset, width, height, stride, format, mem } => {
                 let bytes = stride.saturating_mul(*height);
@@ -350,6 +390,17 @@ impl BufferContent {
                     fourcc: format.drm,
                 })
             }
+            BufferBacking::SinglePixel { .. } | BufferBacking::Dmabuf { .. } => None,
+        }
+    }
+
+    /// CPU pixels for one sample: an SHM buffer's pool bytes (the client can
+    /// rewrite them between commits) or a single-pixel buffer's color.
+    pub(crate) fn shm_sample(&self) -> Option<ShmSample<'_>> {
+        if let Some(sample) = self.shm_buffer_sample() {
+            return Some(sample);
+        }
+        match &self.backing {
             BufferBacking::SinglePixel { bgra } => Some(ShmSample {
                 bytes: bgra.as_slice(),
                 width: 1,
@@ -357,7 +408,7 @@ impl BufferContent {
                 stride: 4,
                 fourcc: self.format().drm,
             }),
-            BufferBacking::Dmabuf { .. } => None,
+            BufferBacking::Shm { .. } | BufferBacking::Dmabuf { .. } => None,
         }
     }
 
@@ -530,5 +581,29 @@ mod tests {
         assert_eq!(content.begin_capture_write(1, 1).unwrap_err(), CaptureBufferError::NotShm);
         assert_eq!(content.copy_shm_square_argb().unwrap_err(), IconBufferError::NotShm);
         assert!(content.shm_cursor_argb8888().is_none());
+    }
+
+    #[test]
+    fn dropping_dmabuf_buffer_content_queues_dmabuf_invalidation() {
+        let _ = super::take_pending_texture_invalidations();
+        let fd =
+            std::os::fd::OwnedFd::from(std::fs::File::open("/dev/null").expect("open /dev/null"));
+        let id = crate::dmabuf::DmaBufId::next();
+        let dmabuf = crate::dmabuf::DmaBuf {
+            id,
+            width: 1,
+            height: 1,
+            format: crate::drm::ARGB8888,
+            modifier: crate::drm::Modifier::LINEAR,
+            planes: Box::new([crate::dmabuf::DmaBufPlane { offset: 0, stride: 4, fd }]),
+            sampling_device: None,
+        };
+        let content = BufferContent::new_dmabuf(dmabuf, false, false);
+        assert!(content.shm_buffer_sample().is_none());
+        drop(content);
+
+        let (dmabufs, shms) = super::take_pending_texture_invalidations();
+        assert_eq!(dmabufs, vec![id]);
+        assert!(shms.is_empty());
     }
 }

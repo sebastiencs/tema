@@ -240,6 +240,7 @@ fn tex_element(
             alpha_mode: 0,
             yuv: None,
             mask: TextureMask::None,
+            explicit_sync: false,
         },
     }
 }
@@ -1918,6 +1919,7 @@ fn masked_tex_element(
             alpha_mode: 0,
             yuv: None,
             mask,
+            explicit_sync: false,
         },
     }
 }
@@ -2905,6 +2907,7 @@ fn color_tex_element(
             alpha_mode,
             yuv,
             mask: TextureMask::None,
+            explicit_sync: false,
         },
     }
 }
@@ -3203,6 +3206,7 @@ fn live_compare_vulkan_nv12_p010_and_chroma_siting() {
             alpha_mode: 0,
             yuv: None,
             mask: TextureMask::RoundedClip { clip: masked_clip },
+            explicit_sync: false,
         },
     };
     let clear = Some([0.1_f32, 0.2, 0.3, 1.0]);

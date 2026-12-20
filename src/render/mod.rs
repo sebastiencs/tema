@@ -23,11 +23,14 @@ pub use factory::create_renderer;
 #[cfg(test)]
 pub use {backend::inert_texture, visual::rounded_ring};
 
+#[allow(unused_imports)]
+pub use backend::{BoundedLruCache, MAX_DMABUF_CACHE_ENTRIES, MAX_SHM_CACHE_ENTRIES};
+
 pub use {
     backend::{
         FormatSupport, GraphicsApi, OffscreenTarget, RenderCompletion, RenderDeviceId, RenderFrame,
         RenderSyncMode, RenderTarget, Renderer, RendererCapabilities, RendererError, ShmImage,
-        Texture,
+        ShmTextureKey, ShmUploadDamage, Texture,
     },
     recipe::{
         effective_alpha, EffectElement, FrameElement, FramePhase, OutputFrameRecipe,

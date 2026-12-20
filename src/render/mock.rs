@@ -14,10 +14,10 @@ use crate::{
     drm::{Modifier, ARGB8888},
     region::{DamageRegion, RectI},
     render::{
-        FrameElement, FramePhase, GraphicsApi, OffscreenTarget, OutputFrameRecipe,
+        BoundedLruCache, FrameElement, FramePhase, GraphicsApi, OffscreenTarget, OutputFrameRecipe,
         RenderCompletion, RenderFrame, RenderSyncMode, RenderTarget, Renderer,
-        RendererCapabilities, RendererError, ShmImage, Texture, TextureElement, TextureMask,
-        TextureSource,
+        RendererCapabilities, RendererError, ShmImage, ShmTextureKey, ShmUploadDamage, Texture,
+        TextureElement, TextureMask, TextureSource, MAX_SHM_CACHE_ENTRIES,
     },
     sync::AcquireSync,
     transform::{Mat3, OutputPresentationTransform},
@@ -85,6 +85,10 @@ pub(crate) struct MockRenderer {
     explicit_fences: bool,
     fail_render: bool,
     rendered_elements: RefCell<Vec<usize>>,
+    shm_cache: BoundedLruCache<ShmTextureKey, (u64, Rc<dyn Texture>)>,
+    dmabuf_invalidations: Vec<DmaBufId>,
+    shm_invalidations: Vec<ShmTextureKey>,
+    shm_upload_log: Vec<(ShmTextureKey, u64, usize)>,
 }
 
 impl Default for MockRenderer {
@@ -104,6 +108,10 @@ impl Default for MockRenderer {
             explicit_fences: false,
             fail_render: false,
             rendered_elements: RefCell::new(Vec::new()),
+            shm_cache: BoundedLruCache::new(MAX_SHM_CACHE_ENTRIES),
+            dmabuf_invalidations: Vec::new(),
+            shm_invalidations: Vec::new(),
+            shm_upload_log: Vec::new(),
         }
     }
 }
@@ -173,6 +181,18 @@ impl MockRenderer {
     pub(crate) fn made_current(&self) -> bool {
         self.calls.borrow().contains(&Call::MakeCurrent)
     }
+
+    pub(crate) fn shm_upload_log(&self) -> &[(ShmTextureKey, u64, usize)] {
+        &self.shm_upload_log
+    }
+
+    pub(crate) fn shm_invalidations(&self) -> &[ShmTextureKey] {
+        &self.shm_invalidations
+    }
+
+    pub(crate) fn dmabuf_invalidations(&self) -> &[DmaBufId] {
+        &self.dmabuf_invalidations
+    }
 }
 
 impl Renderer for MockRenderer {
@@ -200,6 +220,50 @@ impl Renderer for MockRenderer {
     fn import_shm(&mut self, _image: ShmImage<'_>) -> Result<Rc<dyn Texture>, RendererError> {
         self.record(Call::ImportShm);
         Ok(Rc::new(MockTexture))
+    }
+
+    fn cached_shm_revision(&self, key: ShmTextureKey) -> Option<u64> {
+        self.shm_cache.peek(&key).map(|(rev, _)| *rev)
+    }
+
+    fn import_shm_cached(
+        &mut self,
+        key: ShmTextureKey,
+        revision: u64,
+        image: ShmImage<'_>,
+        damage: ShmUploadDamage<'_>,
+    ) -> Result<Rc<dyn Texture>, RendererError> {
+        let damage_count = match damage {
+            ShmUploadDamage::None => 0,
+            ShmUploadDamage::Partial(rects) => rects.len(),
+            ShmUploadDamage::Full => usize::MAX,
+        };
+        self.shm_upload_log.push((key, revision, damage_count));
+        match damage {
+            ShmUploadDamage::None | ShmUploadDamage::Partial(_) => {
+                if let Some((cached_rev, tex)) = self.shm_cache.get_mut(&key) {
+                    *cached_rev = revision;
+                    return Ok(Rc::clone(tex));
+                }
+                let tex = self.import_shm(image)?;
+                self.shm_cache.insert(key, (revision, Rc::clone(&tex)));
+                Ok(tex)
+            }
+            ShmUploadDamage::Full => {
+                let tex = self.import_shm(image)?;
+                self.shm_cache.insert(key, (revision, Rc::clone(&tex)));
+                Ok(tex)
+            }
+        }
+    }
+
+    fn invalidate_shm(&mut self, key: ShmTextureKey) {
+        self.shm_invalidations.push(key);
+        self.shm_cache.remove(&key);
+    }
+
+    fn invalidate_dmabuf(&mut self, id: DmaBufId) {
+        self.dmabuf_invalidations.push(id);
     }
 
     fn upload_rgba(
@@ -354,6 +418,7 @@ fn composite_imported_frame(renderer: &mut dyn Renderer) {
                 alpha_mode: 0,
                 yuv: None,
                 mask: TextureMask::None,
+                explicit_sync: false,
             },
         }],
     };

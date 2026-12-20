@@ -2290,6 +2290,7 @@ fn cursor_plane_recipe(texture: Rc<dyn Texture>, width: i32, height: i32) -> Out
                 alpha_mode: 0,
                 yuv: None,
                 mask: TextureMask::None,
+                explicit_sync: false,
             },
         }],
     }
@@ -3858,6 +3859,23 @@ pub struct InFormat {
 impl Drm {
     pub(crate) fn bind_context(&self) {
         self.renderer.make_current();
+    }
+
+    pub(crate) fn invalidate_cached_textures(
+        &mut self,
+        dmabufs: &[crate::dmabuf::DmaBufId],
+        shms: &[crate::render::ShmTextureKey],
+    ) {
+        if dmabufs.is_empty() && shms.is_empty() {
+            return;
+        }
+        self.renderer.make_current();
+        for &id in dmabufs {
+            self.renderer.invalidate_dmabuf(id);
+        }
+        for &key in shms {
+            self.renderer.invalidate_shm(key);
+        }
     }
 
     pub(crate) fn forget_seat_cursor(&mut self, seat: SeatId) {
@@ -10243,6 +10261,7 @@ impl DrmOutputModel {
         dispatcher: &mut Dispatcher,
         decision: ClockDecision,
     ) {
+        state.drain_pending_texture_invalidations();
         if state
             .drm
             .try_get(self.drm_id)
@@ -12746,6 +12765,7 @@ fn import_client_texture_parts(
     single_pixel_textures: &mut crate::render::single_pixel::SinglePixelTextures,
     renderer: &mut dyn Renderer,
     buffer: &crate::buffer_content::BufferContent,
+    surface: Option<&WlSurface>,
 ) -> Option<Rc<dyn Texture>> {
     if buffer.import_rejected() {
         log::warn!("skipping dma-buf wl_buffer rejected at creation");
@@ -12769,17 +12789,37 @@ fn import_client_texture_parts(
             }
         };
     }
-    let Some(sample) = buffer.shm_sample() else {
+    let Some(sample) = buffer.shm_buffer_sample() else {
         log::warn!("shm wl_buffer has no readable pixels");
         return None;
     };
-    match renderer.import_shm(ShmImage {
+    let image = ShmImage {
         bytes: sample.bytes,
         width: sample.width,
         height: sample.height,
         stride: sample.stride,
         fourcc: sample.fourcc,
-    }) {
+    };
+    let result = if let Some(wl) = surface {
+        let key = wl.shm_texture_key();
+        let last_rev = renderer.cached_shm_revision(key);
+        let (rev, plan) = wl.shm_upload_plan(last_rev);
+        let damage = match &plan {
+            crate::wayland_objects::wl_surface::ShmUploadPlan::None => {
+                crate::render::ShmUploadDamage::None
+            }
+            crate::wayland_objects::wl_surface::ShmUploadPlan::Partial(region) => {
+                crate::render::ShmUploadDamage::Partial(region.rects())
+            }
+            crate::wayland_objects::wl_surface::ShmUploadPlan::Full => {
+                crate::render::ShmUploadDamage::Full
+            }
+        };
+        renderer.import_shm_cached(key, rev, image, damage)
+    } else {
+        renderer.import_shm(image)
+    };
+    match result {
         Ok(texture) => Some(texture),
         Err(error) => {
             log::warn!("failed to upload shm wl_buffer: {error}");
@@ -12792,7 +12832,7 @@ fn import_client_texture(
     drm: &mut Drm,
     buffer: &crate::buffer_content::BufferContent,
 ) -> Option<Rc<dyn Texture>> {
-    import_client_texture_parts(&mut drm.single_pixel_textures, drm.renderer.as_mut(), buffer)
+    import_client_texture_parts(&mut drm.single_pixel_textures, drm.renderer.as_mut(), buffer, None)
 }
 
 fn wait_scene_acquires(drm: &mut Drm, items: &[SceneItem]) {
@@ -12876,7 +12916,9 @@ fn push_scene_items_from_snapshots(
         consume_for_output,
         primary_allows_in_fence_fd,
         |surface| output.and_then(|output| output.pipeline.last_surface_revision(surface)),
-        |buffer| import_client_texture_parts(single_pixel_textures, renderer.as_mut(), buffer),
+        |buffer, wl| {
+            import_client_texture_parts(single_pixel_textures, renderer.as_mut(), buffer, wl)
+        },
         |dmabuf| {
             output.is_some_and(|output| {
                 primary_plane_supports_dmabuf(output.in_use.primary_plane().0, dmabuf)
@@ -12900,7 +12942,10 @@ fn push_scene_items_from_snapshots_with(
     consume_for_output: bool,
     primary_allows_in_fence_fd: bool,
     mut last_surface_revision: impl FnMut(SurfaceKey) -> Option<u64>,
-    mut import_texture: impl FnMut(&crate::buffer_content::BufferContent) -> Option<Rc<dyn Texture>>,
+    mut import_texture: impl FnMut(
+        &crate::buffer_content::BufferContent,
+        Option<&WlSurface>,
+    ) -> Option<Rc<dyn Texture>>,
     mut supports_direct_scanout: impl FnMut(&crate::dmabuf::DmaBuf) -> bool,
 ) {
     for surface_state in snapshots {
@@ -12913,7 +12958,10 @@ fn push_scene_items_from_snapshots_with(
         if !bounds_visible_on_output(bounds, output_bounds, content_mapping) {
             continue;
         }
-        let Some(texture) = import_texture(buffer) else {
+        let wl = surface_state
+            .surface
+            .and_then(|s| objects.try_ref_object::<WlSurface>(s.object_id()));
+        let Some(texture) = import_texture(buffer, wl) else {
             log::warn!(
                 "collect_render_items: no prepared texture for buffer={:?}",
                 surface_state.buffer
@@ -14190,6 +14238,7 @@ fn closing_capture_elements(
                 alpha_mode,
                 yuv,
                 mask,
+                explicit_sync: !surface.sync.acquire.is_none(),
             },
         });
     }
@@ -14654,6 +14703,7 @@ fn scene_item_to_texture_element(item: &SceneItem) -> TextureElement {
                 TextureMask::FrameRing { ring: localize_ring(ring, item.state.bounds) }
             }
         },
+        explicit_sync: !item.sync.acquire.is_none(),
     }
 }
 
@@ -16672,7 +16722,7 @@ mod window_animation_tests {
             true,
             false,
             |_| None,
-            |_| Some(crate::render::inert_texture()),
+            |_, _| Some(crate::render::inert_texture()),
             |_| false,
         );
         assert_eq!(items.len(), 1);
@@ -18933,6 +18983,161 @@ mod render_recipe_tests {
     }
 
     #[test]
+    fn import_client_texture_parts_uses_shm_cache_and_partial_damage_via_mock_renderer() {
+        use {
+            crate::{
+                clients::RawEvent,
+                dmabuf::DmaBufId,
+                object::Object,
+                protocol_generated::{WlBufferId, WlSurfaceId},
+                render::{mock::MockRenderer, single_pixel::SinglePixelTextures, Renderer},
+                test_support::{
+                    raw_request_from_event, state_for_tests, test_client_and_dispatcher,
+                },
+                wayland_objects::{
+                    wl_buffer::{NewWlBufferParams, WlBuffer},
+                    wl_shm_pool::shared_memory_from_bytes,
+                    wl_surface::WlSurface,
+                },
+            },
+            std::rc::Rc,
+        };
+
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(7);
+        let surface_id = WlSurfaceId::from(10);
+        let (surface, _) =
+            client.insert_object(&mut state, WlSurface::new(surface_id, client.client_id(), 6));
+        let surface_object_id = surface.object_id();
+
+        let insert_client_shm_buffer =
+            |client: &mut crate::clients::Client, state: &mut crate::state::State, id: u32| {
+                let buf_id = WlBufferId::from(id);
+                let pixels = vec![0u8; 64 * 48 * 4];
+                let (resolved, _) = client.insert_object(
+                    state,
+                    WlBuffer::new(NewWlBufferParams {
+                        id: buf_id,
+                        offset: 0,
+                        width: 64,
+                        height: 48,
+                        stride: 64 * 4,
+                        format: &super::ARGB8888,
+                        mem: shared_memory_from_bytes(&pixels),
+                    })
+                    .unwrap(),
+                );
+                (buf_id, resolved.object_id())
+            };
+        let (buf1_id, buf1_obj) = insert_client_shm_buffer(&mut client, &mut state, 101);
+        let (buf2_id, buf2_obj) = insert_client_shm_buffer(&mut client, &mut state, 102);
+
+        let send_attach_and_commit =
+            |client: &mut crate::clients::Client,
+             state: &mut crate::state::State,
+             dispatcher: &mut crate::runner::Dispatcher,
+             buf_id: WlBufferId,
+             damage_rect: Option<RectI>| {
+                let mut client_dispatcher = client.test_dispatcher(dispatcher);
+                client_dispatcher.set_requester_object_id_for_tests(surface_id.into());
+                let mut attach = RawEvent::new(surface_id.into(), 1, 3);
+                attach.id(buf_id);
+                attach.int(0);
+                attach.int(0);
+                client
+                    .grab_object(surface_id, state)
+                    .on(client, state, raw_request_from_event(attach), &mut client_dispatcher)
+                    .unwrap();
+
+                if let Some(rect) = damage_rect {
+                    let mut dmg = RawEvent::new(surface_id.into(), 9, 4);
+                    dmg.int(rect.x);
+                    dmg.int(rect.y);
+                    dmg.int(rect.width);
+                    dmg.int(rect.height);
+                    client
+                        .grab_object(surface_id, state)
+                        .on(client, state, raw_request_from_event(dmg), &mut client_dispatcher)
+                        .unwrap();
+                }
+
+                let commit = RawEvent::new(surface_id.into(), 6, 0);
+                client
+                    .grab_object(surface_id, state)
+                    .on(client, state, raw_request_from_event(commit), &mut client_dispatcher)
+                    .unwrap();
+            };
+
+        let mut renderer = MockRenderer::default();
+        let mut single_pixel = SinglePixelTextures::default();
+
+        // 1. Initial SHM commit -> Full upload.
+        send_attach_and_commit(&mut client, &mut state, &mut dispatcher, buf1_id, None);
+        let tex1 = {
+            let wl = state
+                .objects
+                .try_ref_object::<WlSurface>(surface_object_id)
+                .unwrap();
+            let buf = state
+                .objects
+                .try_ref_object::<crate::wayland_objects::wl_buffer::WlBuffer>(buf1_obj)
+                .unwrap()
+                .content()
+                .clone();
+            super::import_client_texture_parts(&mut single_pixel, &mut renderer, &buf, Some(wl))
+                .expect("initial shm import")
+        };
+        let key = surface.rref(&state).shm_texture_key();
+
+        // 2. Partial SHM commit on second buffer -> Partial([rect]) reusing cached texture.
+        let partial = RectI::new(4, 8, 16, 12).unwrap();
+        send_attach_and_commit(&mut client, &mut state, &mut dispatcher, buf2_id, Some(partial));
+        let tex2 = {
+            let wl = state
+                .objects
+                .try_ref_object::<WlSurface>(surface_object_id)
+                .unwrap();
+            let buf = state
+                .objects
+                .try_ref_object::<crate::wayland_objects::wl_buffer::WlBuffer>(buf2_obj)
+                .unwrap()
+                .content()
+                .clone();
+            super::import_client_texture_parts(&mut single_pixel, &mut renderer, &buf, Some(wl))
+                .expect("partial shm import")
+        };
+        assert!(Rc::ptr_eq(&tex1, &tex2));
+
+        // 3. Re-render with no new commit -> None reusing cached texture.
+        let tex3 = {
+            let wl = state
+                .objects
+                .try_ref_object::<WlSurface>(surface_object_id)
+                .unwrap();
+            let buf = state
+                .objects
+                .try_ref_object::<crate::wayland_objects::wl_buffer::WlBuffer>(buf2_obj)
+                .unwrap()
+                .content()
+                .clone();
+            super::import_client_texture_parts(&mut single_pixel, &mut renderer, &buf, Some(wl))
+                .expect("unchanged shm import")
+        };
+        assert!(Rc::ptr_eq(&tex1, &tex3));
+
+        assert_eq!(renderer.shm_upload_log(), &[(key, 1, usize::MAX), (key, 2, 1), (key, 2, 0)]);
+        assert_eq!(renderer.shm_import_count(), 1);
+
+        // 4. Invalidation hooks record and drop cached SHM entry.
+        let dmabuf_id = DmaBufId::next();
+        renderer.invalidate_shm(key);
+        renderer.invalidate_dmabuf(dmabuf_id);
+        assert_eq!(renderer.shm_invalidations(), &[key]);
+        assert_eq!(renderer.dmabuf_invalidations(), &[dmabuf_id]);
+        assert_eq!(renderer.cached_shm_revision(key), None);
+    }
+
+    #[test]
     fn ordered_frame_recipe_preserves_window_local_phase_order() {
         let bounds_a = RectI::new(10, 20, 80, 60).unwrap();
         let bounds_b = RectI::new(40, 50, 90, 70).unwrap();
@@ -20947,7 +21152,7 @@ mod presentation_timing_tests {
             true,
             false,
             |_| None,
-            |_| Some(crate::render::inert_texture()),
+            |_, _| Some(crate::render::inert_texture()),
             |_| false,
         );
         assert!(items.is_empty());
@@ -20976,7 +21181,7 @@ mod presentation_timing_tests {
             true,
             false,
             |_| None,
-            |_| None,
+            |_, _| None,
             |_| false,
         );
         assert!(items.is_empty());
@@ -21007,7 +21212,7 @@ mod presentation_timing_tests {
             false,
             false,
             |_| Some(surface_rev),
-            |_| Some(crate::render::inert_texture()),
+            |_, _| Some(crate::render::inert_texture()),
             |_| false,
         );
         assert_eq!(items.len(), 1);
@@ -21039,7 +21244,7 @@ mod presentation_timing_tests {
             true,
             false,
             |_| None,
-            |_| Some(crate::render::inert_texture()),
+            |_, _| Some(crate::render::inert_texture()),
             |_| false,
         );
         assert_eq!(items.len(), 1);
@@ -21112,7 +21317,7 @@ mod presentation_timing_tests {
             true,
             false,
             |_| None,
-            |_| Some(crate::render::inert_texture()),
+            |_, _| Some(crate::render::inert_texture()),
             |_| false,
         );
         assert_eq!(items.len(), 1);

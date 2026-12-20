@@ -706,6 +706,7 @@ mod tests {
                 alpha_mode: 0,
                 yuv: None,
                 mask: TextureMask::None,
+                explicit_sync: false,
             },
         }
     }
@@ -869,6 +870,7 @@ mod tests {
                 alpha_mode: 0,
                 yuv: None,
                 mask: TextureMask::None,
+                explicit_sync: false,
             },
         };
         let (_target, completion) =
@@ -965,6 +967,7 @@ mod tests {
                     alpha_mode: 0,
                     yuv: None,
                     mask: TextureMask::None,
+                    explicit_sync: false,
                 },
             },
             FrameElement::Effect {
@@ -1018,6 +1021,7 @@ mod tests {
                     alpha_mode: 0,
                     yuv: None,
                     mask: TextureMask::None,
+                    explicit_sync: false,
                 },
             }],
         };
@@ -1160,6 +1164,7 @@ mod tests {
                         alpha_mode: 0,
                         yuv: None,
                         mask: TextureMask::None,
+                        explicit_sync: false,
                     },
                 },
                 FrameElement::Effect {
@@ -1234,6 +1239,7 @@ mod tests {
                     alpha_mode: 0,
                     yuv: None,
                     mask: TextureMask::None,
+                    explicit_sync: false,
                 },
             }],
         };
@@ -1322,6 +1328,7 @@ mod tests {
                     alpha_mode: 0,
                     yuv: None,
                     mask: TextureMask::None,
+                    explicit_sync: false,
                 },
             })
             .collect();

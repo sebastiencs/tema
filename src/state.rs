@@ -1492,6 +1492,19 @@ impl State {
         self.pending_buffer_releases.drain_into(dispatcher);
     }
 
+    pub fn drain_pending_texture_invalidations(&mut self) {
+        let (dmabufs, shms) = crate::buffer_content::take_pending_texture_invalidations();
+        if dmabufs.is_empty() && shms.is_empty() {
+            return;
+        }
+        let drm_ids: Vec<_> = self.drm.iter().map(|(id, _)| id).collect();
+        for drm_id in drm_ids {
+            if let Some(drm) = self.drm.try_get_mut(drm_id) {
+                drm.invalidate_cached_textures(&dmabufs, &shms);
+            }
+        }
+    }
+
     fn next_workspace_stable_id(&mut self) -> String {
         let serial = self.next_workspace_serial;
         self.next_workspace_serial = self.next_workspace_serial.saturating_add(1);

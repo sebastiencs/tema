@@ -1224,6 +1224,7 @@ fn prepare_dim(
         mask: TextureMask::RoundedClip {
             clip: RootSurfaceClip::new(local, clip.corner_radius, clip.rounding_power),
         },
+        explicit_sync: false,
     };
     match prepare_texture(device, draw, target, &element, frame) {
         Ok(Some(quad)) => Some(FrameOp::Quad(quad)),

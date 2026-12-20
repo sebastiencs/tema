@@ -351,6 +351,7 @@ pub(super) fn render_linear_blend(
         alpha_mode: 0,
         yuv: None,
         mask: crate::render::TextureMask::None,
+        explicit_sync: false,
     };
     draw(None, target_blur_format, false).render_texture_elements_to_target(
         framebuffer,
@@ -1206,6 +1207,7 @@ impl GlesDraw<'_> {
                                         ),
                                     },
                                 },
+                                explicit_sync: false,
                             };
                             self.render_texture_elements_to_target(
                                 framebuffer_object,
@@ -1312,6 +1314,7 @@ impl GlesDraw<'_> {
                                     alpha_mode: 0,
                                     yuv: None,
                                     mask: RenderItemMask::None,
+                                    explicit_sync: false,
                                 })
                                 .collect();
                             self.render_texture_elements_to_target(
@@ -1356,6 +1359,7 @@ impl GlesDraw<'_> {
                                         clip.rounding_power,
                                     ),
                                 },
+                                explicit_sync: false,
                             };
                             self.render_texture_elements_to_target(
                                 framebuffer_object,

@@ -1626,6 +1626,7 @@ mod tests {
             alpha_mode: 0,
             yuv: None,
             mask: TextureMask::None,
+            explicit_sync: false,
         };
 
         let mut render_recipe =

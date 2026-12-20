@@ -100,6 +100,7 @@ fn element(
             alpha_mode: 0,
             yuv: None,
             mask,
+            explicit_sync: false,
         },
     }
 }
@@ -1236,6 +1237,7 @@ fn render_cursor_image(
                 alpha_mode: 0,
                 yuv: None,
                 mask: TextureMask::None,
+                explicit_sync: false,
             },
         }],
     };
@@ -1677,6 +1679,7 @@ fn blended_pixel(texture: Rc<dyn Texture>) -> FrameElement {
             alpha_mode: 0,
             yuv: None,
             mask: TextureMask::None,
+            explicit_sync: false,
         },
     }
 }
