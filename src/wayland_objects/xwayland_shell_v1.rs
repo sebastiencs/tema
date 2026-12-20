@@ -126,8 +126,8 @@ mod tests {
     {
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(object.into());
-        client.grab_object(object, state).on(
-            client,
+        let _ = client.dispatch_request_for_tests(
+            object,
             state,
             (&*event.into_bytes()).try_into().unwrap(),
             &mut client_dispatcher,

@@ -797,17 +797,20 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client
-            .grab_object(ZwlrDataControlManagerV1Id::from(20), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ZwlrDataControlManagerV1Id::from(20),
                 &mut state,
                 ids(ZwlrDataControlManagerV1Id::from(20), 1, &[30, 10]),
                 &mut client_dispatcher,
             )
             .unwrap();
         client
-            .grab_object(WlSeatId::from(10), &mut state)
-            .on(&mut client, &mut state, ids(WlSeatId::from(10), 3, &[]), &mut client_dispatcher)
+            .dispatch_request_for_tests(
+                WlSeatId::from(10),
+                &mut state,
+                ids(WlSeatId::from(10), 3, &[]),
+                &mut client_dispatcher,
+            )
             .unwrap();
         assert!(capture::test_sent(&dispatcher, u32::from(ZwlrDataControlDeviceV1Id::from(30)), 2));
         assert!(client

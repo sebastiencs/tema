@@ -6224,12 +6224,9 @@ mod tests {
 
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut fractional = state
-                .objects
-                .grab_object::<WpFractionalScaleV1>(fractional_resolved.object_id());
-            fractional
-                .on(
-                    &mut client,
+            client
+                .dispatch_request_for_tests(
+                    fractional_id,
                     &mut state,
                     raw_request_from_event(RawEvent::new(fractional_id.into(), 0, 1)),
                     &mut client_dispatcher,
@@ -6238,12 +6235,9 @@ mod tests {
         }
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut viewport = state
-                .objects
-                .grab_object::<WpViewport>(viewport_resolved.object_id());
-            viewport
-                .on(
-                    &mut client,
+            client
+                .dispatch_request_for_tests(
+                    viewport_id,
                     &mut state,
                     raw_request_from_event(RawEvent::new(viewport_id.into(), 0, 1)),
                     &mut client_dispatcher,
@@ -6252,12 +6246,9 @@ mod tests {
         }
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut syncobj_surface = state
-                .objects
-                .grab_object::<WpLinuxDrmSyncobjSurfaceV1>(syncobj_surface_resolved.object_id());
-            syncobj_surface
-                .on(
-                    &mut client,
+            client
+                .dispatch_request_for_tests(
+                    syncobj_surface_id,
                     &mut state,
                     raw_request_from_event(RawEvent::new(syncobj_surface_id.into(), 0, 1)),
                     &mut client_dispatcher,
@@ -10502,9 +10493,13 @@ mod tests {
             let mut client_dispatcher = self.client.test_dispatcher(&mut self.dispatcher);
             client_dispatcher.set_requester_object_id_for_tests(buffer.wayland_id().into());
             let request = raw_request_from_event(RawEvent::new(buffer.wayland_id().into(), 0, 0));
-            buffer
-                .grab(&mut self.state)
-                .on(&mut self.client, &mut self.state, request, &mut client_dispatcher)
+            self.client
+                .dispatch_request_for_tests(
+                    buffer.wayland_id(),
+                    &mut self.state,
+                    request,
+                    &mut client_dispatcher,
+                )
                 .unwrap();
             client_dispatcher.drain_post_actions(&mut self.client, &mut self.state);
         }
@@ -11242,10 +11237,9 @@ mod tests {
     ) {
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(buffer.into());
-        let mut object = client.grab_object(buffer, state);
-        object
-            .on(
-                client,
+        client
+            .dispatch_request_for_tests(
+                buffer,
                 state,
                 raw_request_from_event(RawEvent::new(buffer.into(), opcode, 0)),
                 &mut client_dispatcher,
