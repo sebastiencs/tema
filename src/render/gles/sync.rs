@@ -39,7 +39,7 @@ impl EGL {
         let sync = unsafe { create_sync(display, type_, attrib_list.as_ptr()) };
         let sync = EglSyncKhr(sync);
         if sync.is_null() {
-            return Err(Self::last_error().unwrap_err());
+            return Err(Self::last_error_or_default());
         }
         Ok(sync)
     }
@@ -81,7 +81,7 @@ impl EGL {
         let dup_native_fence: DupNativeFenceFdAndroid = unsafe { std::mem::transmute(proc) };
         let fd = unsafe { dup_native_fence(display, sync.0) };
         if fd == EGL_NO_NATIVE_FENCE_FD_ANDROID {
-            return Err(Self::last_error().unwrap_err());
+            return Err(Self::last_error_or_default());
         }
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }

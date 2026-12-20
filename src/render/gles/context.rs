@@ -40,6 +40,8 @@ pub struct EglContext {
     device_id: RenderDeviceId,
     /// `3` when the driver created an OpenGL ES 3 context, otherwise `2`.
     pub(super) client_version: i32,
+    supports_unpack_row_length: bool,
+    supports_read_format_bgra: bool,
     pub(super) programs: Rc<GlesPrograms>,
 }
 
@@ -62,10 +64,27 @@ impl EglContext {
             .initialize(display)
             .map_err(|error| format!("eglInitialize: {error:?}"))?;
 
-        let Some(config) = Self::find_config_xrgb8888(egl, display) else {
-            return Err("no XRGB8888 EGL config".into());
-        };
+        let mut context = None;
+        let mut made_current = false;
+        let result = Self::make_initialized(egl, display, &mut context, &mut made_current);
+        if result.is_err() {
+            if made_current {
+                let _ = egl.make_current(display, None, None, None);
+            }
+            if let Some(ctx) = context {
+                unsafe { egl::DestroyContext(display, ctx) };
+            }
+            unsafe { egl::Terminate(display) };
+        }
+        result
+    }
 
+    fn make_initialized(
+        egl: &EGL,
+        display: egl::EGLDisplay,
+        context_out: &mut Option<egl::EGLContext>,
+        made_current: &mut bool,
+    ) -> Result<Self, String> {
         let extensions = egl
             .query_string(Some(display), egl::EXTENSIONS)
             .map_err(|error| format!("EGL extensions: {error:?}"))?;
@@ -75,6 +94,20 @@ impl EglContext {
             .split(' ')
             .map(|s| s.trim().to_string())
             .collect();
+        for required in [
+            "EGL_KHR_surfaceless_context",
+            "EGL_KHR_image_base",
+            "EGL_EXT_image_dma_buf_import",
+            "EGL_EXT_image_dma_buf_import_modifiers",
+        ] {
+            if !extensions.contains(required) {
+                return Err(format!("missing required EGL extension: {required}"));
+            }
+        }
+
+        let Some(config) = Self::find_config_xrgb8888(egl, display)? else {
+            return Err("no XRGB8888 EGL config".into());
+        };
 
         let (context, client_version) = match egl.create_context(
             display,
@@ -96,13 +129,25 @@ impl EglContext {
                 (context, 2)
             }
         };
+        *context_out = Some(context);
 
-        let formats = Self::query_formats(egl, &display);
+        let formats = Self::query_formats(egl, &display)?;
 
         egl.make_current(display, None, None, Some(context))
             .map_err(|error| format!("eglMakeCurrent: {error:?}"))?;
+        *made_current = true;
 
-        let opengl_extensions = get_opengl_extensions();
+        let opengl_extensions = get_opengl_extensions()?;
+        for required in ["GL_OES_EGL_image", "GL_EXT_texture_format_BGRA8888"] {
+            if !opengl_extensions.contains(required) {
+                return Err(format!("missing required GL extension: {required}"));
+            }
+        }
+
+        let supports_unpack_row_length =
+            client_version >= 3 || opengl_extensions.contains("GL_EXT_unpack_subimage");
+        let supports_read_format_bgra = opengl_extensions.contains("GL_EXT_read_format_bgra");
+
         let opengl_formats = {
             let supports_external_only = opengl_extensions.contains("GL_OES_EGL_image_external");
             formats
@@ -145,6 +190,8 @@ impl EglContext {
             opengl_extensions,
             device_id: RenderDeviceId::next(),
             client_version,
+            supports_unpack_row_length,
+            supports_read_format_bgra,
             programs: Rc::new(GlesPrograms::new()),
         })
     }
@@ -302,17 +349,28 @@ impl EglContext {
         render_buffer.make_framebuffer(Rc::clone(&self.programs))
     }
 
-    pub fn wait_on_native_fence(&self, fence_fd: OwnedFd) -> Result<(), egl::Error> {
-        let raw_fd = fence_fd.into_raw_fd();
-        let sync = self.egl.create_sync_khr(
+    pub fn wait_on_native_fence(
+        &self,
+        fence_fd: OwnedFd,
+    ) -> Result<(), (egl::Error, Option<OwnedFd>)> {
+        let sync = match self.egl.create_sync_khr(
             self.display,
             EGL_SYNC_NATIVE_FENCE_ANDROID,
-            &[EGL_SYNC_NATIVE_FENCE_FD_ANDROID, raw_fd, egl::NONE],
-        )?;
+            &[EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fence_fd.as_raw_fd(), egl::NONE],
+        ) {
+            Ok(sync) => {
+                let _ = fence_fd.into_raw_fd();
+                sync
+            }
+            Err(error) => return Err((error, Some(fence_fd))),
+        };
         let wait_result = self.egl.wait_sync_khr(self.display, sync, 0);
         let destroy_result = self.egl.destroy_sync_khr(self.display, sync);
-        destroy_result?;
-        wait_result
+        if let Err(error) = wait_result {
+            let _ = destroy_result;
+            return Err((error, None));
+        }
+        destroy_result.map_err(|error| (error, None))
     }
 
     pub fn make_render_buffer_from_image(
@@ -351,21 +409,29 @@ impl EglContext {
         })
     }
 
-    fn query_formats(egl: &EGL, display: &egl::Display) -> HashMap<DrmFourcc, EglFormat> {
-        let formats = egl.query_dma_buf_formats_ext(*display).unwrap();
+    fn query_formats(
+        egl: &EGL,
+        display: &egl::Display,
+    ) -> Result<HashMap<DrmFourcc, EglFormat>, String> {
+        let formats = egl
+            .query_dma_buf_formats_ext(*display)
+            .map_err(|error| format!("eglQueryDmaBufFormatsEXT: {error:?}"))?;
 
-        formats
-            .iter()
-            .filter_map(|fmt| {
-                let format = known_format(DrmFourcc::try_from(*fmt as u32).ok()?)?;
-                let (modifiers, external_only) = Self::query_modifiers(egl, display, *fmt, format);
-
-                Some((
-                    format.drm,
-                    EglFormat { format, implicit_external_only: external_only, modifiers },
-                ))
-            })
-            .collect()
+        let mut result = HashMap::new();
+        for fmt in formats {
+            let Some(fourcc) = DrmFourcc::try_from(fmt as u32).ok() else {
+                continue;
+            };
+            let Some(format) = known_format(fourcc) else {
+                continue;
+            };
+            let (modifiers, external_only) = Self::query_modifiers(egl, display, fmt, format)?;
+            result.insert(
+                format.drm,
+                EglFormat { format, implicit_external_only: external_only, modifiers },
+            );
+        }
+        Ok(result)
     }
 
     fn query_modifiers(
@@ -373,12 +439,12 @@ impl EglContext {
         display: &egl::Display,
         gl_format: egl::Int,
         format: &Format,
-    ) -> (BTreeMap<Modifier, EglModifier>, bool) {
+    ) -> Result<(BTreeMap<Modifier, EglModifier>, bool), String> {
         const INVALID_MODIFIER: u64 = 0x00ff_ffff_ffff_ffff;
 
         let (modifiers, external_only) = egl
             .query_dma_buf_modifiers_ext(*display, gl_format)
-            .unwrap();
+            .map_err(|error| format!("eglQueryDmaBufModifiersEXT: {error:?}"))?;
 
         let mut map = modifiers
             .iter()
@@ -402,24 +468,39 @@ impl EglContext {
 
         map.insert(Modifier::INVALID, EglModifier { modifier: Modifier::INVALID, external_only });
 
-        (map, external_only)
+        Ok((map, external_only))
     }
 
-    fn find_config_xrgb8888(egl: &EGL, display: egl::Display) -> Option<egl::Config> {
-        // let mut configs = Vec::with_capacity(egl.get_config_count(display).unwrap());
-        let configs = egl.get_configs(display).unwrap();
-        configs.into_iter().find(|config| {
-            let attr = egl
-                .get_config_attrib(display, *config, egl::NATIVE_VISUAL_ID)
-                .unwrap();
-            let drm = DrmFourcc::try_from(attr as u32).unwrap();
-            drm == drm::buffer::DrmFourcc::Xrgb8888
-        })
+    fn find_config_xrgb8888(
+        egl: &EGL,
+        display: egl::Display,
+    ) -> Result<Option<egl::Config>, String> {
+        let configs = egl
+            .get_configs(display)
+            .map_err(|error| format!("eglGetConfigs: {error:?}"))?;
+        Ok(configs.into_iter().find(|config| {
+            egl.get_config_attrib(display, *config, egl::NATIVE_VISUAL_ID)
+                .ok()
+                .and_then(|attr| DrmFourcc::try_from(attr as u32).ok())
+                == Some(drm::buffer::DrmFourcc::Xrgb8888)
+        }))
     }
 
     pub fn supports_native_render_fence(&self) -> bool {
         self.extensions.contains("EGL_KHR_fence_sync")
             && self.extensions.contains("EGL_ANDROID_native_fence_sync")
+    }
+
+    pub fn supports_native_wait_sync(&self) -> bool {
+        self.supports_native_render_fence() && self.extensions.contains("EGL_KHR_wait_sync")
+    }
+
+    pub(super) fn supports_unpack_row_length(&self) -> bool {
+        self.supports_unpack_row_length
+    }
+
+    pub(super) fn supports_read_format_bgra(&self) -> bool {
+        self.supports_read_format_bgra
     }
 }
 
@@ -594,17 +675,19 @@ fn yuv_chroma_dimensions(width: i32, height: i32) -> Option<(i32, i32)> {
     Some(((width as u32).div_ceil(2) as i32, (height as u32).div_ceil(2) as i32))
 }
 
-fn get_opengl_extensions() -> BTreeSet<String> {
+fn get_opengl_extensions() -> Result<BTreeSet<String>, String> {
     let s = unsafe {
         let ptr = gl::GetString(gl::EXTENSIONS as _);
-        assert!(!ptr.is_null());
+        if ptr.is_null() {
+            return Err("glGetString(GL_EXTENSIONS) returned null".into());
+        }
         std::ffi::CStr::from_ptr(ptr as _)
     };
-    s.to_string_lossy()
+    Ok(s.to_string_lossy()
         .trim()
         .split(' ')
         .map(|s| s.trim().to_string())
-        .collect()
+        .collect())
 }
 
 // static void swap_buffers () {

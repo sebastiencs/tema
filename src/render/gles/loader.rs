@@ -54,7 +54,7 @@ impl EGL {
 
     pub(super) fn error_on<T: PartialEq>(result: T, error_value: T) -> Result<T, egl::Error> {
         if result == error_value {
-            Err(Self::last_error().unwrap_err())
+            Err(Self::last_error_or_default())
         } else {
             Ok(result)
         }
@@ -62,7 +62,7 @@ impl EGL {
 
     pub(super) fn error_if(is_error: bool) -> Result<(), egl::Error> {
         if is_error {
-            Err(Self::last_error().unwrap_err())
+            Err(Self::last_error_or_default())
         } else {
             Ok(())
         }
@@ -72,8 +72,17 @@ impl EGL {
         if result == ok_value {
             Ok(result)
         } else {
-            Err(Self::last_error().unwrap_err())
+            Err(Self::last_error_or_default())
         }
+    }
+
+    pub(super) fn last_error_or_default() -> egl::Error {
+        Self::last_error().err().unwrap_or_else(|| {
+            log::warn!(
+                "EGL call failed while eglGetError reported EGL_SUCCESS; treating as BadParameter"
+            );
+            egl::Error::BadParameter
+        })
     }
 
     pub(super) fn last_error() -> Result<(), egl::Error> {
@@ -170,6 +179,9 @@ impl EGL {
         let mut count = 0;
         let result = unsafe { egl::GetConfigs(display, std::ptr::null_mut(), 0, &mut count) };
         Self::ok_on(result, egl::TRUE as _)?;
+        if count < 0 {
+            return Err(egl::Error::BadParameter);
+        }
         Ok(count as usize)
     }
 
@@ -182,10 +194,12 @@ impl EGL {
         let mut count = 0;
         let result =
             unsafe { egl::GetConfigs(display, configs.as_mut_ptr(), nconfigs as _, &mut count) };
-        assert!(count as usize <= nconfigs);
         Self::ok_on(result, egl::TRUE as _)?;
+        if count < 0 || count as usize > nconfigs {
+            return Err(egl::Error::BadParameter);
+        }
         unsafe {
-            configs.set_len(count as _);
+            configs.set_len(count as usize);
         }
         Ok(configs)
     }
@@ -276,7 +290,7 @@ impl EGL {
             egl::QueryDmaBufFormatsEXT(display, 0, std::ptr::null_mut(), &mut num_formats)
         };
         Self::ok_on(result, egl::TRUE as _)?;
-        if num_formats == 0 {
+        if num_formats <= 0 {
             return Ok(Vec::new());
         }
 
@@ -287,7 +301,10 @@ impl EGL {
             egl::QueryDmaBufFormatsEXT(display, max_formats, formats.as_mut_ptr(), &mut num_formats)
         };
         Self::ok_on(result, egl::TRUE as _)?;
-        assert_eq!(max_formats, num_formats);
+        if num_formats < 0 {
+            return Err(egl::Error::BadParameter);
+        }
+        formats.truncate((num_formats as usize).min(formats.len()));
         Ok(formats)
     }
 
@@ -308,6 +325,9 @@ impl EGL {
             )
         };
         Self::ok_on(result, egl::TRUE as _)?;
+        if num_modifiers <= 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
 
         static_assertions::assert_eq_size!(Modifier, u64);
         let mut modifiers = vec![Modifier(0); num_modifiers as usize];
@@ -324,8 +344,13 @@ impl EGL {
                 &mut num_modifiers,
             )
         };
-        assert_eq!(modifiers.len(), num_modifiers as usize);
         Self::ok_on(result, egl::TRUE as _)?;
+        if num_modifiers < 0 {
+            return Err(egl::Error::BadParameter);
+        }
+        let len = (num_modifiers as usize).min(modifiers.len());
+        modifiers.truncate(len);
+        external_only.truncate(len);
 
         Ok((modifiers, external_only))
     }

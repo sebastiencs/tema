@@ -1028,8 +1028,18 @@ impl EglFrameBuffer {
         height: i32,
         dst_stride: usize,
         dst: &mut [u8],
+        supports_read_format_bgra: bool,
     ) -> bool {
-        read_flip_y_framebuffer(self.framebuffer_object, x, y, width, height, dst_stride, dst)
+        read_flip_y_framebuffer(
+            self.framebuffer_object,
+            x,
+            y,
+            width,
+            height,
+            dst_stride,
+            dst,
+            supports_read_format_bgra,
+        )
     }
 }
 

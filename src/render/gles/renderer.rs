@@ -5,7 +5,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use khronos_types::gl;
+use {drm::control::Device as _, khronos_types::gl};
 
 use crate::{
     dmabuf::{DmaBuf, DmaBufId},
@@ -239,6 +239,7 @@ impl Renderer for GlesRenderer {
             image.stride,
             image.fourcc,
             self.context.client_version >= 3,
+            self.context.supports_unpack_row_length(),
             self.context.device_id(),
         )
         .map(|texture| Rc::new(texture) as Rc<dyn Texture>)
@@ -384,10 +385,27 @@ impl Renderer for GlesRenderer {
         dst: &mut [u8],
     ) -> Result<(), RendererError> {
         self.context.bind();
+        let supports_read_format_bgra = self.context.supports_read_format_bgra();
         let read = if let Some(framebuffer) = target.as_any().downcast_ref::<EglFrameBuffer>() {
-            framebuffer.read_top_left(rect.x, rect.y, rect.width, rect.height, stride, dst)
+            framebuffer.read_top_left(
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                stride,
+                dst,
+                supports_read_format_bgra,
+            )
         } else if let Some(offscreen) = target.as_any().downcast_ref::<OffscreenColorTarget>() {
-            offscreen.read_rect(rect.x, rect.y, rect.width, rect.height, stride, dst)
+            offscreen.read_rect(
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                stride,
+                dst,
+                supports_read_format_bgra,
+            )
         } else {
             false
         };
@@ -418,28 +436,76 @@ impl Renderer for GlesRenderer {
     }
 
     fn wait_fence(&mut self, fence: OwnedFd) -> Result<(), RendererError> {
-        self.context.bind();
-        self.context
-            .wait_on_native_fence(fence)
-            .map_err(|_| RendererError::FenceWaitFailed)
+        crate::sync::wait_sync_file_cpu(fence.as_fd()).map_err(|error| {
+            log::warn!("gles fence wait failed: {error}");
+            RendererError::FenceWaitFailed
+        })
     }
 
     fn wait_acquire(&mut self, acquire: &AcquireSync) -> Result<(), RendererError> {
-        let Ok(Some(sync_file)) = acquire.prepare_wait_fd() else {
-            return Ok(());
-        };
-        self.context.bind();
-        if let Err(error) = self.context.wait_on_native_fence(sync_file) {
-            log::warn!(
-                "renderer explicit acquire wait failed, falling back to CPU wait: {:?}",
-                error
-            );
-            if let Ok(Some(sync_file)) = acquire.prepare_wait_fd() {
-                if let Err(wait_error) = crate::sync::wait_sync_file_cpu(sync_file.as_fd()) {
-                    log::warn!("renderer explicit acquire CPU wait also failed: {:?}", wait_error);
-                }
+        let sync_file = match acquire.prepare_wait_fd() {
+            Ok(None) => return Ok(()),
+            Ok(Some(sync_file)) => sync_file,
+            Err(error) => {
+                log::warn!(
+                    "renderer explicit acquire wait fd export failed, falling back to CPU wait: {error}"
+                );
+                return wait_acquire_on_cpu(acquire);
             }
+        };
+        if !self.context.supports_native_wait_sync() {
+            return crate::sync::wait_sync_file_cpu(sync_file.as_fd()).map_err(|error| {
+                log::warn!("gles acquire CPU wait failed: {error}");
+                RendererError::FenceWaitFailed
+            });
+        }
+        self.context.bind();
+        if let Err((error, leftover_fd)) = self.context.wait_on_native_fence(sync_file) {
+            log::warn!(
+                "renderer explicit acquire wait failed, falling back to CPU wait: {error:?}"
+            );
+            if let Some(fd) = leftover_fd {
+                return crate::sync::wait_sync_file_cpu(fd.as_fd()).map_err(|wait_error| {
+                    log::warn!("renderer explicit acquire CPU wait also failed: {wait_error}");
+                    RendererError::FenceWaitFailed
+                });
+            }
+            return wait_acquire_on_cpu(acquire);
         }
         Ok(())
     }
+}
+
+fn wait_acquire_on_cpu(acquire: &AcquireSync) -> Result<(), RendererError> {
+    match acquire {
+        AcquireSync::None => Ok(()),
+        AcquireSync::SyncFile(fd) => crate::sync::wait_sync_file_cpu(fd.as_fd()).map_err(|error| {
+            log::warn!("gles acquire CPU wait failed: {error}");
+            RendererError::FenceWaitFailed
+        }),
+        AcquireSync::TimelinePoint { timeline, point } => {
+            let deadline = monotonic_deadline_nsec(std::time::Duration::from_secs(1))?;
+            timeline
+                .drm()
+                .syncobj_timeline_wait(&[timeline.handle()], &[*point], deadline, true, true, false)
+                .map(|_| ())
+                .map_err(|error| {
+                    log::warn!("gles acquire timeline wait failed: {error}");
+                    RendererError::FenceWaitFailed
+                })
+        }
+    }
+}
+
+fn monotonic_deadline_nsec(bound: std::time::Duration) -> Result<i64, RendererError> {
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
+        log::warn!("gles acquire clock read failed: {}", std::io::Error::last_os_error());
+        return Err(RendererError::FenceWaitFailed);
+    }
+    let now_nsec = (now.tv_sec as i64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(now.tv_nsec as i64);
+    let bound_nsec = i64::try_from(bound.as_nanos()).unwrap_or(i64::MAX);
+    Ok(now_nsec.saturating_add(bound_nsec))
 }

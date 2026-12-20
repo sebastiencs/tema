@@ -186,7 +186,15 @@ impl OffscreenColorTarget {
     }
 
     pub(crate) fn read_top_left(&self, dst_stride: usize, dst: &mut [u8]) -> bool {
-        self.read_rect(0, 0, self.framebuffer.width, self.framebuffer.height, dst_stride, dst)
+        self.read_rect(
+            0,
+            0,
+            self.framebuffer.width,
+            self.framebuffer.height,
+            dst_stride,
+            dst,
+            false,
+        )
     }
 
     pub(super) fn read_rect(
@@ -197,6 +205,7 @@ impl OffscreenColorTarget {
         height: i32,
         dst_stride: usize,
         dst: &mut [u8],
+        supports_read_format_bgra: bool,
     ) -> bool {
         read_flip_y_framebuffer(
             self.framebuffer.framebuffer_object,
@@ -206,6 +215,7 @@ impl OffscreenColorTarget {
             height,
             dst_stride,
             dst,
+            supports_read_format_bgra,
         )
     }
 }

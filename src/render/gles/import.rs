@@ -350,6 +350,7 @@ impl GlTexture {
         stride: usize,
         fourcc: DrmFourcc,
         allow_es3: bool,
+        supports_unpack_row_length: bool,
         device_id: RenderDeviceId,
     ) -> Result<GlTexture, ()> {
         if width <= 0 || height <= 0 {
@@ -379,7 +380,17 @@ impl GlTexture {
         if bytes.len() < needed {
             return Err(());
         }
-        if stride % bpp == 0 {
+        if stride == row_bytes {
+            Self::upload_pixels(
+                bytes.as_ptr(),
+                width,
+                height,
+                0,
+                upload,
+                !format.has_alpha,
+                device_id,
+            )
+        } else if supports_unpack_row_length && stride % bpp == 0 {
             let row_pixels = stride / bpp;
             let _ = i32::try_from(row_pixels).map_err(|_| ())?;
             Self::upload_pixels(
