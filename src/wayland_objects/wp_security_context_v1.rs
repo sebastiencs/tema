@@ -1,11 +1,11 @@
 use std::{os::fd::OwnedFd, rc::Rc};
 
 use crate::{
-    clients::{Client, ClientDispatcher, ClientManagerAction, RawRequest},
-    object::{Object, Parser, RequestResult},
+    clients::{Client, ClientDispatcher, ClientManagerAction, RawRequest, Resolved},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{wp_security_context_v1, WaylandId, WpSecurityContextV1Id},
     security_context::SecurityContextMetadata,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -27,13 +27,13 @@ impl WpSecurityContextV1 {
     }
 }
 
-impl Object for WpSecurityContextV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpSecurityContextV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -43,13 +43,18 @@ impl Object for WpSecurityContextV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             request => {
-                if self.fds.is_none() {
+                if this.rref(state).fds.is_none() {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         Error::AlreadyUsed as u32,
                         "security context already committed",
                     );
@@ -57,50 +62,55 @@ impl Object for WpSecurityContextV1 {
                 }
                 match request {
                     SetSandboxEngine { name } => {
-                        if self.metadata.sandbox_engine.is_some() {
+                        let ctx = this.ref_mut(state);
+                        if ctx.metadata.sandbox_engine.is_some() {
                             client.protocol_violation_disconnect(
                                 dispatcher,
-                                self.id.into(),
+                                this.wayland_id().into(),
                                 Error::AlreadySet as u32,
                                 "sandbox engine already set",
                             );
                             return Ok(());
                         }
-                        self.metadata.sandbox_engine = Some(name);
+                        ctx.metadata.sandbox_engine = Some(name);
                     }
                     SetAppId { app_id } => {
-                        if self.metadata.app_id.is_some() {
+                        let ctx = this.ref_mut(state);
+                        if ctx.metadata.app_id.is_some() {
                             client.protocol_violation_disconnect(
                                 dispatcher,
-                                self.id.into(),
+                                this.wayland_id().into(),
                                 Error::AlreadySet as u32,
                                 "app id already set",
                             );
                             return Ok(());
                         }
-                        self.metadata.app_id = Some(app_id);
+                        ctx.metadata.app_id = Some(app_id);
                     }
                     SetInstanceId { instance_id } => {
-                        if self.metadata.instance_id.is_some() {
+                        let ctx = this.ref_mut(state);
+                        if ctx.metadata.instance_id.is_some() {
                             client.protocol_violation_disconnect(
                                 dispatcher,
-                                self.id.into(),
+                                this.wayland_id().into(),
                                 Error::AlreadySet as u32,
                                 "instance id already set",
                             );
                             return Ok(());
                         }
-                        self.metadata.instance_id = Some(instance_id);
+                        ctx.metadata.instance_id = Some(instance_id);
                     }
                     Commit => {
-                        let (listen_fd, close_fd) = self
+                        let ctx = this.ref_mut(state);
+                        let (listen_fd, close_fd) = ctx
                             .fds
                             .take()
                             .expect("commit checked the context is not used yet");
+                        let metadata = Rc::new(std::mem::take(&mut ctx.metadata));
                         dispatcher.dispatch(ClientManagerAction::AddSecurityListener {
                             listen_fd,
                             close_fd,
-                            metadata: Rc::new(std::mem::take(&mut self.metadata)),
+                            metadata,
                         });
                     }
                     Destroy => unreachable!("destroy is handled above"),
@@ -110,6 +120,8 @@ impl Object for WpSecurityContextV1 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WpSecurityContextV1);
 
 #[cfg(test)]
 mod tests {
@@ -124,7 +136,7 @@ mod tests {
 
     use crate::{
         clients::{Arguments, Client, ClientManagerAction, RawRequest},
-        object::{Object, RequestResult},
+        object::RequestResult,
         protocol_generated::{WaylandId, WpSecurityContextV1Id},
         runner::Dispatcher,
         security_context::SecurityContextMetadata,
@@ -190,8 +202,12 @@ mod tests {
             arguments: Arguments::from_words(VecDeque::from(words)),
             fds: None,
         };
-        let mut object = fixture.client.grab_object(context, &mut fixture.state);
-        object.on(&mut fixture.client, &mut fixture.state, request, &mut client_dispatcher)
+        fixture.client.dispatch_request_for_tests(
+            context,
+            &mut fixture.state,
+            request,
+            &mut client_dispatcher,
+        )
     }
 
     fn set_metadata(fixture: &mut Fixture) {

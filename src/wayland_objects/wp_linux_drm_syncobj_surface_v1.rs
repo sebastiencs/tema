@@ -1,10 +1,10 @@
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wp_linux_drm_syncobj_surface_v1, WaylandId, WlSurfaceId, WpLinuxDrmSyncobjSurfaceV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     sync::{AcquireSync, ReleasePoint},
     wayland_objects::{
         wl_surface::WlSurface, wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1,
@@ -23,13 +23,13 @@ impl WpLinuxDrmSyncobjSurfaceV1 {
     }
 }
 
-impl Object for WpLinuxDrmSyncobjSurfaceV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpLinuxDrmSyncobjSurfaceV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -39,21 +39,24 @@ impl Object for WpLinuxDrmSyncobjSurfaceV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                if let Some(surface) = self.surface.try_ref_mut(state) {
-                    surface.clear_syncobj_surface_object(Resolved::new(
-                        self.surface.client_id(),
-                        self.id,
-                        client.object_id(self.id),
-                    ));
+                let surface_resolved = this.rref(state).surface;
+                if let Some(surface) = surface_resolved.try_ref_mut(state) {
+                    surface.clear_syncobj_surface_object(this);
                 }
                 use crate::wayland_objects::wl_display::WlDisplay;
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             SetAcquirePoint { timeline, point_hi, point_lo } => {
-                if !self.surface.exists(state) {
+                let surface_resolved = this.rref(state).surface;
+                if !surface_resolved.exists(state) {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wp_linux_drm_syncobj_surface_v1::Error::NoSurface as u32,
                         "associated wl_surface no longer exists",
                     );
@@ -62,25 +65,25 @@ impl Object for WpLinuxDrmSyncobjSurfaceV1 {
                 let Some(timeline) = client.resolve(timeline, state) else {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wp_linux_drm_syncobj_surface_v1::Error::NoSurface as u32,
                         "invalid syncobj timeline for acquire point",
                     );
                     return Ok(());
                 };
-                let timeline: &mut WpLinuxDrmSyncobjTimelineV1 = timeline.ref_mut(state);
+                let timeline_clone = timeline.ref_mut(state).timeline().clone();
                 let point = ((point_hi as u64) << 32) | point_lo as u64;
-                let value =
-                    AcquireSync::TimelinePoint { timeline: timeline.timeline().clone(), point };
-                if let Some(surface) = self.surface.try_ref_mut(state) {
+                let value = AcquireSync::TimelinePoint { timeline: timeline_clone, point };
+                if let Some(surface) = surface_resolved.try_ref_mut(state) {
                     surface.pending_sync_mut().acquire = value;
                 }
             }
             SetReleasePoint { timeline, point_hi, point_lo } => {
-                if !self.surface.exists(state) {
+                let surface_resolved = this.rref(state).surface;
+                if !surface_resolved.exists(state) {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wp_linux_drm_syncobj_surface_v1::Error::NoSurface as u32,
                         "associated wl_surface no longer exists",
                     );
@@ -89,17 +92,16 @@ impl Object for WpLinuxDrmSyncobjSurfaceV1 {
                 let Some(timeline) = client.resolve(timeline, state) else {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wp_linux_drm_syncobj_surface_v1::Error::NoSurface as u32,
                         "invalid syncobj timeline for release point",
                     );
                     return Ok(());
                 };
-                let timeline: &mut WpLinuxDrmSyncobjTimelineV1 = timeline.ref_mut(state);
+                let timeline_clone = timeline.ref_mut(state).timeline().clone();
                 let point = ((point_hi as u64) << 32) | point_lo as u64;
-                let value =
-                    ReleasePoint::TimelinePoint { timeline: timeline.timeline().clone(), point };
-                if let Some(surface) = self.surface.try_ref_mut(state) {
+                let value = ReleasePoint::TimelinePoint { timeline: timeline_clone, point };
+                if let Some(surface) = surface_resolved.try_ref_mut(state) {
                     surface.pending_sync_mut().release = value;
                 }
             }
@@ -107,3 +109,5 @@ impl Object for WpLinuxDrmSyncobjSurfaceV1 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WpLinuxDrmSyncobjSurfaceV1);

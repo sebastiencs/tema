@@ -1,14 +1,14 @@
 //! single-pixel-buffer-v1: 1x1 `wl_buffer`s holding one premultiplied color.
 
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wp_single_pixel_buffer_manager_v1, Constants, NewId, WaylandId,
         WpSinglePixelBufferManagerV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{wl_buffer::WlBuffer, wl_display::WlDisplay},
 };
 
@@ -47,13 +47,13 @@ pub struct WpSinglePixelBufferManagerV1 {
     id: WpSinglePixelBufferManagerV1Id,
 }
 
-impl Object for WpSinglePixelBufferManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpSinglePixelBufferManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -63,7 +63,12 @@ impl Object for WpSinglePixelBufferManagerV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             CreateU32RgbaBuffer { id, r, g, b, a } => {
                 client.insert_object(state, WlBuffer::new_single_pixel(id, r, g, b, a));
@@ -73,6 +78,8 @@ impl Object for WpSinglePixelBufferManagerV1 {
     }
 }
 
+crate::object::impl_object_for_wayland!(WpSinglePixelBufferManagerV1);
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -80,7 +87,7 @@ mod tests {
     use crate::{
         clients::{Arguments, Client, ClientId, ClientManagerAction, RawRequest, Resolved},
         globals::{Global, Globals},
-        object::{Object, RequestResult},
+        object::RequestResult,
         protocol_generated::{Constants, NewId, WlBufferId, WpSinglePixelBufferManagerV1Id},
         test_support::{state_for_tests, test_client_and_dispatcher},
     };
@@ -111,11 +118,10 @@ mod tests {
             arguments: Arguments::from_words(VecDeque::from(words.to_vec())),
             fds: None,
         };
-        let object = fixture.manager.object_id();
         let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(6.into());
-        fixture.state.objects.grab(object).on(
-            &mut fixture.client,
+        fixture.client.dispatch_request_for_tests(
+            fixture.manager.wayland_id(),
             &mut fixture.state,
             request,
             &mut client_dispatcher,

@@ -1,15 +1,15 @@
 use std::os::fd::AsRawFd;
 
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wp_security_context_manager_v1, Constants, NewId, WaylandId, WpSecurityContextManagerV1Id,
         WpSecurityContextV1Id,
     },
     security_context,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{wl_display::WlDisplay, wp_security_context_v1::WpSecurityContextV1},
 };
 
@@ -48,13 +48,13 @@ pub struct WpSecurityContextManagerV1 {
     id: WpSecurityContextManagerV1Id,
 }
 
-impl Object for WpSecurityContextManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpSecurityContextManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -64,13 +64,18 @@ impl Object for WpSecurityContextManagerV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             CreateListener { id, listen_fd, close_fd } => {
                 if client.security_context().is_some() {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         Error::Nested as u32,
                         "nested security contexts are forbidden",
                     );
@@ -79,7 +84,7 @@ impl Object for WpSecurityContextManagerV1 {
                 if let Err(message) = security_context::validate_listen_fd(listen_fd.as_raw_fd()) {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         Error::InvalidListenFd as u32,
                         message,
                     );
@@ -94,6 +99,8 @@ impl Object for WpSecurityContextManagerV1 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WpSecurityContextManagerV1);
 
 #[cfg(test)]
 mod tests {
@@ -111,7 +118,7 @@ mod tests {
     use crate::{
         clients::{Arguments, Client, ClientId, ClientManagerAction, RawRequest},
         globals::{Global, Globals},
-        object::{Object, RequestResult},
+        object::RequestResult,
         protocol_generated::{Constants, WpSecurityContextManagerV1Id, WpSecurityContextV1Id},
         runner::Dispatcher,
         security_context::SecurityContextMetadata,
@@ -164,8 +171,12 @@ mod tests {
             arguments: Arguments::from_words(VecDeque::from([new_id])),
             fds: Some(&mut fds),
         };
-        let mut object = fixture.client.grab_object(manager, &mut fixture.state);
-        object.on(&mut fixture.client, &mut fixture.state, request, &mut client_dispatcher)
+        fixture.client.dispatch_request_for_tests(
+            manager,
+            &mut fixture.state,
+            request,
+            &mut client_dispatcher,
+        )
     }
 
     fn display_error(dispatcher: &Dispatcher) -> Option<(u32, u32)> {
