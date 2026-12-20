@@ -232,20 +232,19 @@ impl EglContext {
         let Some((luma, chroma)) = crate::drm::yuv_plane_fourccs(buf.format) else {
             return Err(RendererError::UnsupportedFormat);
         };
-        if buf.planes.len() != 2
-            || buf.width <= 0
-            || buf.height <= 0
-            || buf.width % 2 != 0
-            || buf.height % 2 != 0
-        {
+        if buf.planes.len() != 2 {
             return Err(RendererError::UnsupportedFormat);
         }
+        let Some((chroma_width, chroma_height)) = yuv_chroma_dimensions(buf.width, buf.height)
+        else {
+            return Err(RendererError::UnsupportedFormat);
+        };
         let luma =
             self.import_plane_image(luma, buf.width, buf.height, buf.modifier, &buf.planes[0])?;
         let chroma = self.import_plane_image(
             chroma,
-            buf.width / 2,
-            buf.height / 2,
+            chroma_width,
+            chroma_height,
             buf.modifier,
             &buf.planes[1],
         )?;
@@ -323,12 +322,7 @@ impl EglContext {
     ) -> Result<EglRenderBuffer, RendererError> {
         let mut renderbuffer_object = 0;
         let (storage, gl_error) = unsafe {
-            // Bounded: on GL_CONTEXT_LOST `glGetError` may never return NO_ERROR.
-            for _ in 0..16 {
-                if gl::GetError() == gl::NO_ERROR as gl::Enum {
-                    break;
-                }
-            }
+            super::drain_gl_errors();
             gl::GenRenderbuffers(1, &mut renderbuffer_object);
             gl::BindRenderbuffer(gl::RENDERBUFFER as _, renderbuffer_object);
             let storage = self
@@ -593,6 +587,13 @@ pub fn make_display(
     }
 }
 
+fn yuv_chroma_dimensions(width: i32, height: i32) -> Option<(i32, i32)> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some(((width as u32).div_ceil(2) as i32, (height as u32).div_ceil(2) as i32))
+}
+
 fn get_opengl_extensions() -> BTreeSet<String> {
     let s = unsafe {
         let ptr = gl::GetString(gl::EXTENSIONS as _);
@@ -628,3 +629,17 @@ fn get_opengl_extensions() -> BTreeSet<String> {
 // 	glClear (GL_COLOR_BUFFER_BIT);
 // 	swap_buffers ();
 // }
+
+#[cfg(test)]
+mod tests {
+    use super::yuv_chroma_dimensions;
+
+    #[test]
+    fn yuv_chroma_dimensions_handles_odd_and_invalid_sizes() {
+        assert_eq!(yuv_chroma_dimensions(63, 65), Some((32, 33)));
+        assert_eq!(yuv_chroma_dimensions(1, 1), Some((1, 1)));
+        assert_eq!(yuv_chroma_dimensions(64, 64), Some((32, 32)));
+        assert_eq!(yuv_chroma_dimensions(0, 64), None);
+        assert_eq!(yuv_chroma_dimensions(-2, 64), None);
+    }
+}

@@ -213,11 +213,13 @@ fn bind_texture_2d(image: *mut std::ffi::c_void) -> Result<gl::Uint, ()> {
         gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_WRAP_T as _, gl::CLAMP_TO_EDGE);
         gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_MIN_FILTER as _, gl::LINEAR as _);
         gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_MAG_FILTER as _, gl::LINEAR as _);
+        super::drain_gl_errors();
         gl::EGLImageTargetTexture2DOES(gl::TEXTURE_2D as _, image);
         let error = gl::GetError();
         gl::BindTexture(gl::TEXTURE_2D as _, 0);
         if error != gl::NO_ERROR as gl::GLenum {
             gl::DeleteTextures(1, &texture);
+            super::drain_gl_errors();
             return Err(());
         }
         texture
@@ -247,9 +249,15 @@ impl GlTexture {
             gl::TexParameteri(target, gl::TEXTURE_WRAP_T as _, gl::CLAMP_TO_EDGE);
             gl::TexParameteri(target, gl::TEXTURE_MIN_FILTER as _, gl::LINEAR as _);
             gl::TexParameteri(target, gl::TEXTURE_MAG_FILTER as _, gl::LINEAR as _);
+            super::drain_gl_errors();
             gl::EGLImageTargetTexture2DOES(target, image.image.ptr);
-            assert_eq!(gl::GetError(), gl::NO_ERROR as gl::Enum);
+            let error = gl::GetError();
             gl::BindTexture(target, 0);
+            if error != gl::NO_ERROR as gl::Enum {
+                gl::DeleteTextures(1, &texture);
+                super::drain_gl_errors();
+                return Err(());
+            }
             texture
         };
         Ok(GlTexture {
@@ -277,7 +285,13 @@ impl GlTexture {
             return Err(());
         }
         let texture = bind_texture_2d(luma.image.ptr)?;
-        let chroma_texture = bind_texture_2d(chroma.image.ptr)?;
+        let chroma_texture = match bind_texture_2d(chroma.image.ptr) {
+            Ok(chroma_texture) => chroma_texture,
+            Err(()) => {
+                unsafe { gl::DeleteTextures(1, &texture) };
+                return Err(());
+            }
+        };
         Ok(GlTexture {
             image: Some(luma),
             texture,
@@ -343,7 +357,7 @@ impl GlTexture {
             .ok()
             .and_then(|width| width.checked_mul(bpp))
             .ok_or(())?;
-        if stride < row_bytes || stride % bpp != 0 {
+        if stride < row_bytes {
             return Err(());
         }
         let needed = usize::try_from(height)
@@ -353,15 +367,35 @@ impl GlTexture {
         if bytes.len() < needed {
             return Err(());
         }
-        Self::upload_pixels(
-            bytes.as_ptr(),
-            width,
-            height,
-            stride / bpp,
-            upload,
-            !format.has_alpha,
-            device_id,
-        )
+        if stride % bpp == 0 {
+            let row_pixels = stride / bpp;
+            let _ = i32::try_from(row_pixels).map_err(|_| ())?;
+            Self::upload_pixels(
+                bytes.as_ptr(),
+                width,
+                height,
+                row_pixels,
+                upload,
+                !format.has_alpha,
+                device_id,
+            )
+        } else {
+            let height_usize = height as usize;
+            let packed_len = row_bytes.checked_mul(height_usize).ok_or(())?;
+            let mut packed = Vec::with_capacity(packed_len);
+            for y in 0..height_usize {
+                packed.extend_from_slice(&bytes[y * stride..y * stride + row_bytes]);
+            }
+            Self::upload_pixels(
+                packed.as_ptr(),
+                width,
+                height,
+                0,
+                upload,
+                !format.has_alpha,
+                device_id,
+            )
+        }
     }
 
     fn upload_pixels(
@@ -380,14 +414,14 @@ impl GlTexture {
             gl::BindTexture(target, texture);
             gl::TexParameteri(target, gl::TEXTURE_WRAP_S as _, gl::CLAMP_TO_EDGE);
             gl::TexParameteri(target, gl::TEXTURE_WRAP_T as _, gl::CLAMP_TO_EDGE);
-            // `RGBA16F` is not texture-filterable on ES 3.0. Point sampling keeps
-            // the texture complete and leaves values above 1.0 intact.
-            let filter =
-                if upload.ty == gl::HALF_FLOAT as gl::GLenum { gl::NEAREST } else { gl::LINEAR };
-            gl::TexParameteri(target, gl::TEXTURE_MIN_FILTER as _, filter as _);
-            gl::TexParameteri(target, gl::TEXTURE_MAG_FILTER as _, filter as _);
-            gl::PixelStorei(gl::UNPACK_ROW_LENGTH_EXT as _, row_pixels as i32);
-            while gl::GetError() != gl::NO_ERROR as gl::Enum {}
+            gl::TexParameteri(target, gl::TEXTURE_MIN_FILTER as _, gl::LINEAR as _);
+            gl::TexParameteri(target, gl::TEXTURE_MAG_FILTER as _, gl::LINEAR as _);
+            super::drain_gl_errors();
+            gl::PixelStorei(gl::UNPACK_ALIGNMENT as _, 1);
+            let custom_row_length = row_pixels != 0 && row_pixels != width as usize;
+            if custom_row_length {
+                gl::PixelStorei(gl::UNPACK_ROW_LENGTH_EXT as _, row_pixels as i32);
+            }
             gl::TexImage2D(
                 target,
                 0,
@@ -404,10 +438,14 @@ impl GlTexture {
                 gl::TexParameteri(target, gl::TEXTURE_SWIZZLE_B as _, gl::RED as _);
             }
             let error = gl::GetError();
-            gl::PixelStorei(gl::UNPACK_ROW_LENGTH_EXT as _, 0);
+            if custom_row_length {
+                gl::PixelStorei(gl::UNPACK_ROW_LENGTH_EXT as _, 0);
+            }
+            gl::PixelStorei(gl::UNPACK_ALIGNMENT as _, 4);
             gl::BindTexture(target, 0);
             if error != gl::NO_ERROR as gl::Enum {
                 gl::DeleteTextures(1, &texture);
+                super::drain_gl_errors();
                 return Err(());
             }
             texture
