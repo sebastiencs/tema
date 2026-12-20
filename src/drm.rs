@@ -1323,7 +1323,7 @@ fn primary_plane_geometry(width: u64, height: u64) -> PrimaryPlaneGeometry {
 }
 
 fn append_primary_plane_geometry(
-    changes: &mut control::atomic::AtomicModeReq,
+    changes: &mut TaggedAtomicModeReq,
     plane: &Plane,
     geometry: PrimaryPlaneGeometry,
 ) {
@@ -1500,8 +1500,8 @@ fn build_async_flip_request(
     fb: control::framebuffer::Handle,
     in_fence: Option<RawFd>,
     damage: Option<control::property::Value<'_>>,
-) -> control::atomic::AtomicModeReq {
-    let mut changes = control::atomic::AtomicModeReq::new();
+) -> TaggedAtomicModeReq {
+    let mut changes = TaggedAtomicModeReq::new();
     let include_fence = in_fence.is_some() && plane.in_fence_fd.is_some();
     let include_damage = damage.is_some() && plane.fb_damage_clips.is_some();
     for step in async_flip_steps(include_fence, include_damage) {
@@ -1579,10 +1579,7 @@ struct PendingCrtcCommit {
     mode_blob_id: u64,
 }
 
-fn append_pending_crtc_properties(
-    changes: &mut control::atomic::AtomicModeReq,
-    commit: PendingCrtcCommit,
-) {
+fn append_pending_crtc_properties(changes: &mut TaggedAtomicModeReq, commit: PendingCrtcCommit) {
     if let Some(active_prop) = commit.active_prop {
         changes.add_property(commit.crtc, active_prop, control::property::Value::UnsignedRange(1));
     }
@@ -1603,7 +1600,7 @@ fn append_pending_crtc_properties(
 }
 
 fn detach_plane(
-    changes: &mut control::atomic::AtomicModeReq,
+    changes: &mut TaggedAtomicModeReq,
     handle: plane::Handle,
     fb_id: control::property::Handle,
     crtc_id: control::property::Handle,
@@ -1960,8 +1957,17 @@ impl DrmOutput {
         self.pipeline.mark_frame_idle();
     }
 
-    fn allocate_submission(
-        &mut self,
+    fn allocate_submission_id(&mut self) -> u64 {
+        self.pipeline.allocate_submission_id()
+    }
+
+    fn in_flight_submission_id(&self) -> Option<u64> {
+        self.pipeline.in_flight_submission_id()
+    }
+
+    fn build_submission(
+        &self,
+        id: u64,
         output_id: Option<OutputId>,
         scene: Vec<SceneItemState>,
         frame_callback_surfaces: Vec<SurfaceKey>,
@@ -1974,7 +1980,8 @@ impl DrmOutput {
         protected: bool,
         async_flip: bool,
     ) -> OutputSubmission {
-        self.pipeline.allocate_submission(
+        self.pipeline.build_submission(
+            id,
             output_id,
             scene,
             frame_callback_surfaces,
@@ -2000,8 +2007,8 @@ impl DrmOutput {
             .take_in_flight_presentation_feedbacks_for_discard()
     }
 
-    fn finish_page_flip(&mut self) -> Option<CompletedSubmission> {
-        self.pipeline.finish_page_flip()
+    fn finish_page_flip(&mut self, submission_token: u64) -> Option<CompletedSubmission> {
+        self.pipeline.finish_page_flip(submission_token)
     }
 
     fn render_buffer(&self) -> &RenderBuffer {
@@ -2091,6 +2098,67 @@ fn submitted_frame_feedbacks_for_discard(
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct TaggedAtomicModeReq {
+    objects: Vec<u32>,
+    count_props_per_object: Vec<u32>,
+    props: Vec<u32>,
+    values: Vec<u64>,
+}
+
+impl TaggedAtomicModeReq {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn add_raw_property(&mut self, obj_id: u32, prop_id: u32, value: u64) {
+        if let Some(pos) = self.objects.iter().position(|&id| id == obj_id) {
+            let prop_offset: usize = self.count_props_per_object[..=pos]
+                .iter()
+                .map(|&c| c as usize)
+                .sum();
+            let start = prop_offset - self.count_props_per_object[pos] as usize;
+            if let Some(existing) = self.props[start..prop_offset]
+                .iter()
+                .position(|&p| p == prop_id)
+            {
+                self.values[start + existing] = value;
+                return;
+            }
+            self.props.insert(prop_offset, prop_id);
+            self.values.insert(prop_offset, value);
+            self.count_props_per_object[pos] += 1;
+        } else {
+            self.objects.push(obj_id);
+            self.count_props_per_object.push(1);
+            self.props.push(prop_id);
+            self.values.push(value);
+        }
+    }
+
+    fn add_property<H: control::ResourceHandle>(
+        &mut self,
+        handle: H,
+        property: control::property::Handle,
+        value: control::property::Value<'_>,
+    ) {
+        self.add_raw_property(handle.into(), property.into(), value.into());
+    }
+
+    fn as_ioctl_arg(&mut self, flags: u32, user_data: u64) -> drm_ffi::drm_mode_atomic {
+        drm_ffi::drm_mode_atomic {
+            flags,
+            count_objs: self.objects.len() as u32,
+            objs_ptr: self.objects.as_mut_ptr() as u64,
+            count_props_ptr: self.count_props_per_object.as_mut_ptr() as u64,
+            props_ptr: self.props.as_mut_ptr() as u64,
+            prop_values_ptr: self.values.as_mut_ptr() as u64,
+            reserved: 0,
+            user_data,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DrmFd {
     fd: Rc<OwnedFd>,
@@ -2154,6 +2222,26 @@ impl DrmFd {
 
         Ok(DrmFd { fd: Rc::new(lease) })
     }
+
+    fn atomic_commit_tagged(
+        &self,
+        flags: control::AtomicCommitFlags,
+        mut req: TaggedAtomicModeReq,
+        user_data: u64,
+    ) -> std::io::Result<()> {
+        const DRM_IOCTL_MODE_ATOMIC: usize = 0xBC;
+        nix::ioctl_readwrite!(
+            drm_mode_atomic_ioctl,
+            drm_ffi::DRM_IOCTL_BASE,
+            DRM_IOCTL_MODE_ATOMIC,
+            drm_ffi::drm_mode_atomic
+        );
+        let mut params = req.as_ioctl_arg(flags.bits(), user_data);
+        unsafe {
+            drm_mode_atomic_ioctl(self.fd.as_raw_fd(), &mut params)?;
+        }
+        Ok(())
+    }
 }
 
 fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {
@@ -2206,8 +2294,8 @@ fn apply_output_disables(crtc_ids: &[u32], mut disable: impl FnMut(u32) -> Resul
     }
 }
 
-fn output_disable_request(in_use: &ConnectorInUse) -> control::atomic::AtomicModeReq {
-    let mut changes = control::atomic::AtomicModeReq::new();
+fn output_disable_request(in_use: &ConnectorInUse) -> TaggedAtomicModeReq {
+    let mut changes = TaggedAtomicModeReq::new();
     if let Some(active_prop) = in_use.crtc.active_prop {
         changes.add_property(
             in_use.crtc.handle,
@@ -2822,7 +2910,7 @@ impl Drm {
     fn append_output_color_changes(
         &mut self,
         drm_crtc_id: u32,
-        changes: &mut control::atomic::AtomicModeReq,
+        changes: &mut TaggedAtomicModeReq,
         include_content_type: bool,
         now: Instant,
     ) -> std::io::Result<PendingColorBlobs> {
@@ -2924,7 +3012,7 @@ impl Drm {
     fn append_hdr_metadata(
         &mut self,
         drm_crtc_id: u32,
-        changes: &mut control::atomic::AtomicModeReq,
+        changes: &mut TaggedAtomicModeReq,
         pending: &mut PendingColorBlobs,
     ) -> std::io::Result<()> {
         let (update, properties, connector, held) = {
@@ -2989,7 +3077,7 @@ impl Drm {
     fn append_output_vrr_change(
         &self,
         drm_crtc_id: u32,
-        changes: &mut control::atomic::AtomicModeReq,
+        changes: &mut TaggedAtomicModeReq,
     ) -> std::io::Result<()> {
         let Some(output) = self.output(drm_crtc_id) else {
             return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing DRM output"));
@@ -3311,7 +3399,7 @@ impl Drm {
             output_disable_request(&output.in_use)
         };
         self.fd
-            .atomic_commit(control::AtomicCommitFlags::ALLOW_MODESET, changes)
+            .atomic_commit_tagged(control::AtomicCommitFlags::ALLOW_MODESET, changes, 0)
             .map_err(|error| format!("{error:?}"))
     }
 
@@ -3332,7 +3420,7 @@ impl Drm {
                 .crtc
                 .active_prop
                 .ok_or_else(|| "CRTC has no ACTIVE property".to_string())?;
-            let mut changes = control::atomic::AtomicModeReq::new();
+            let mut changes = TaggedAtomicModeReq::new();
             changes.add_property(
                 output.in_use.crtc.handle,
                 active_prop,
@@ -3341,7 +3429,7 @@ impl Drm {
             changes
         };
         self.fd
-            .atomic_commit(control::AtomicCommitFlags::ALLOW_MODESET, changes)
+            .atomic_commit_tagged(control::AtomicCommitFlags::ALLOW_MODESET, changes, 0)
             .map_err(|error| format!("{error:?}"))?;
         if let Some(output) = self.output_mut(drm_crtc_id) {
             output.crtc_powered = false;
@@ -3527,9 +3615,10 @@ impl Drm {
         let (width, height) = mode.size();
         let changes =
             Self::modeset_request(output, mode_blob_id, buffers[0].drm_fb.id(), (width, height));
-        if let Err(error) = self.fd.atomic_commit(
+        if let Err(error) = self.fd.atomic_commit_tagged(
             control::AtomicCommitFlags::ALLOW_MODESET | control::AtomicCommitFlags::TEST_ONLY,
             changes,
+            0,
         ) {
             let _ = self.fd.destroy_property_blob(mode_blob_id);
             drop(buffers);
@@ -3636,9 +3725,10 @@ impl Drm {
                 output.drm_mode.size(),
             )
         };
-        if let Err(error) = self.fd.atomic_commit(
+        if let Err(error) = self.fd.atomic_commit_tagged(
             control::AtomicCommitFlags::ALLOW_MODESET | control::AtomicCommitFlags::TEST_ONLY,
             changes,
+            0,
         ) {
             let _ = self.fd.destroy_property_blob(mode_blob_id);
             return Err(OutputRestoreError::Modeset(error.to_string()));
@@ -3830,8 +3920,8 @@ impl Drm {
         mode_blob_id: u64,
         fb: control::framebuffer::Handle,
         (width, height): (u16, u16),
-    ) -> control::atomic::AtomicModeReq {
-        let mut changes = control::atomic::AtomicModeReq::new();
+    ) -> TaggedAtomicModeReq {
+        let mut changes = TaggedAtomicModeReq::new();
         let (plane, _) = output.in_use.primary_plane();
         if let Some(active_prop) = output.in_use.crtc.active_prop {
             changes.add_property(
@@ -4080,7 +4170,7 @@ impl Drm {
     fn append_cursor_plane_changes(
         &self,
         drm_crtc_id: u32,
-        changes: &mut control::atomic::AtomicModeReq,
+        changes: &mut TaggedAtomicModeReq,
         cursor: Option<&CursorPlaneCandidate>,
     ) {
         let Some(output) = self.output(drm_crtc_id) else {
@@ -4291,6 +4381,7 @@ impl Drm {
         fb: control::framebuffer::Handle,
         fence: Option<&OwnedFd>,
         damage_rects: Option<&Vec<drm_ffi::drm_mode_rect>>,
+        submission_id: u64,
     ) -> std::io::Result<Option<u64>> {
         let can_program_fence = plane.in_fence_fd.is_some()
             && self
@@ -4319,7 +4410,10 @@ impl Drm {
             },
         };
         let changes = build_async_flip_request(plane, fb, programmed_fence, damage);
-        if let Err(error) = self.fd.atomic_commit(async_page_flip_flags(), changes) {
+        if let Err(error) =
+            self.fd
+                .atomic_commit_tagged(async_page_flip_flags(), changes, submission_id)
+        {
             if let Some(blob) = damage_blob {
                 let _ = self.fd.destroy_property_blob(blob);
             }
@@ -4450,12 +4544,17 @@ impl Drm {
                     .fb_damage_clips
                     .is_some()
                     .then_some(if use_damage_rects { &rects } else { &empty_damage });
+                let submission_id = self
+                    .output_mut(drm_crtc_id)
+                    .unwrap()
+                    .allocate_submission_id();
                 match self.commit_async_primary_plane(
                     drm_crtc_id,
                     &primary_plane,
                     fb,
                     render_completion.in_fence_fd.as_ref(),
                     damage_rects,
+                    submission_id,
                 ) {
                     Ok(damage_blob) => {
                         self.note_successful_commit(
@@ -4468,7 +4567,8 @@ impl Drm {
                         let render_submit_duration =
                             submitted_at.saturating_duration_since(render_started_at);
                         let buffer_index = self.output(drm_crtc_id).unwrap().render_buffer_index();
-                        let submission = self.output_mut(drm_crtc_id).unwrap().allocate_submission(
+                        let submission = self.output(drm_crtc_id).unwrap().build_submission(
+                            submission_id,
                             output_id,
                             scene,
                             frame_callback_surfaces,
@@ -4482,7 +4582,6 @@ impl Drm {
                             true,
                         );
                         let callback_surfaces = submission.frame_callback_surfaces.clone();
-                        let submission_id = submission.id;
                         self.output_mut(drm_crtc_id).unwrap().mark_frame_submitted(
                             SubmittedFrame::Composited {
                                 buffer_index,
@@ -4542,7 +4641,7 @@ impl Drm {
                     }
                 }
             }
-            let mut changes = control::atomic::AtomicModeReq::new();
+            let mut changes = TaggedAtomicModeReq::new();
             changes.add_property(
                 primary_plane.handle,
                 primary_plane.fb_id,
@@ -4642,7 +4741,13 @@ impl Drm {
                     || self.hdr_needs_modeset(drm_crtc_id)
                     || color_blobs.content_type_applied.is_some(),
             );
-            let commit_result = self.fd.atomic_commit(commit_flags, changes);
+            let submission_id = self
+                .output_mut(drm_crtc_id)
+                .unwrap()
+                .allocate_submission_id();
+            let commit_result = self
+                .fd
+                .atomic_commit_tagged(commit_flags, changes, submission_id);
             match commit_result {
                 Ok(()) => {
                     let submitted_at = Instant::now();
@@ -4703,7 +4808,8 @@ impl Drm {
                         CommittedFramebufferKind::RenderBuffer,
                     );
                     let buffer_index = self.output(drm_crtc_id).unwrap().render_buffer_index();
-                    let submission = self.output_mut(drm_crtc_id).unwrap().allocate_submission(
+                    let submission = self.output(drm_crtc_id).unwrap().build_submission(
+                        submission_id,
                         output_id,
                         scene,
                         frame_callback_surfaces,
@@ -4717,7 +4823,6 @@ impl Drm {
                         false,
                     );
                     let callback_surfaces = submission.frame_callback_surfaces.clone();
-                    let submission_id = submission.id;
                     self.output_mut(drm_crtc_id).unwrap().mark_frame_submitted(
                         SubmittedFrame::Composited {
                             buffer_index,
@@ -4819,12 +4924,17 @@ impl Drm {
                 .fb_damage_clips
                 .is_some()
                 .then_some(&empty_damage);
+            let submission_id = self
+                .output_mut(drm_crtc_id)
+                .unwrap()
+                .allocate_submission_id();
             match self.commit_async_primary_plane(
                 drm_crtc_id,
                 &primary_plane,
                 candidate.framebuffer.id(),
                 acquire_fence,
                 damage_rects,
+                submission_id,
             ) {
                 Ok(_) => {
                     self.note_successful_commit(
@@ -4836,7 +4946,8 @@ impl Drm {
                     let submitted_at = Instant::now();
                     let render_submit_duration =
                         submitted_at.saturating_duration_since(render_started_at);
-                    let submission = self.output_mut(drm_crtc_id).unwrap().allocate_submission(
+                    let submission = self.output(drm_crtc_id).unwrap().build_submission(
+                        submission_id,
                         output_id,
                         scene,
                         frame_callback_surfaces,
@@ -4850,7 +4961,6 @@ impl Drm {
                         true,
                     );
                     let callback_surfaces = submission.frame_callback_surfaces.clone();
-                    let submission_id = submission.id;
                     self.output_mut(drm_crtc_id).unwrap().mark_frame_submitted(
                         SubmittedFrame::DirectScanout {
                             submission,
@@ -4871,7 +4981,7 @@ impl Drm {
             }
         }
 
-        let mut changes = control::atomic::AtomicModeReq::new();
+        let mut changes = TaggedAtomicModeReq::new();
         changes.add_property(
             primary_plane.handle,
             primary_plane.fb_id,
@@ -4937,7 +5047,14 @@ impl Drm {
         if self.hdr_needs_modeset(drm_crtc_id) || color_blobs.content_type_applied.is_some() {
             scanout_flags |= control::AtomicCommitFlags::ALLOW_MODESET;
         }
-        if let Err(error) = self.fd.atomic_commit(scanout_flags, changes) {
+        let submission_id = self
+            .output_mut(drm_crtc_id)
+            .unwrap()
+            .allocate_submission_id();
+        if let Err(error) = self
+            .fd
+            .atomic_commit_tagged(scanout_flags, changes, submission_id)
+        {
             self.destroy_pending_color_blobs(color_blobs);
             self.wait_cursor_render_from(cursor_plane.take());
             return Err(error);
@@ -4951,7 +5068,8 @@ impl Drm {
         );
         let submitted_at = Instant::now();
         let render_submit_duration = submitted_at.saturating_duration_since(render_started_at);
-        let submission = self.output_mut(drm_crtc_id).unwrap().allocate_submission(
+        let submission = self.output(drm_crtc_id).unwrap().build_submission(
+            submission_id,
             output_id,
             scene,
             frame_callback_surfaces,
@@ -4965,7 +5083,6 @@ impl Drm {
             false,
         );
         let callback_surfaces = submission.frame_callback_surfaces.clone();
-        let submission_id = submission.id;
         self.output_mut(drm_crtc_id)
             .unwrap()
             .mark_frame_submitted(SubmittedFrame::DirectScanout {
@@ -5639,7 +5756,7 @@ impl Drm {
             Self::make_render_buffer(drm, renderer, gbm, in_use, mode, fourcc, false)
                 .map_err(|error| format!("render buffer #1: {error}"))?,
         ];
-        let mut changes = control::atomic::AtomicModeReq::new();
+        let mut changes = TaggedAtomicModeReq::new();
         changes.add_property(
             primary_plane.handle,
             primary_plane.fb_id,
@@ -5706,9 +5823,10 @@ impl Drm {
         };
         // Test the plane state without replacing the framebuffer already on screen.
         // The first rendered frame commits the same geometry with ALLOW_MODESET.
-        if let Err(error) = drm.atomic_commit(
+        if let Err(error) = drm.atomic_commit_tagged(
             control::AtomicCommitFlags::ALLOW_MODESET | control::AtomicCommitFlags::TEST_ONLY,
             changes,
+            0,
         ) {
             if let Some(blob_id) = hdr_blob {
                 let _ = drm.destroy_property_blob(blob_id);
@@ -5940,7 +6058,7 @@ impl Drm {
         if reset.is_empty() {
             return;
         }
-        let mut changes = control::atomic::AtomicModeReq::new();
+        let mut changes = TaggedAtomicModeReq::new();
         for handle in &reset {
             let Some(crtc) = drm_resources.crtcs.get(handle) else {
                 continue;
@@ -5973,7 +6091,9 @@ impl Drm {
                 detach_plane(&mut changes, plane.handle, plane.fb_id, plane.crtc_id);
             }
         }
-        if let Err(error) = drm.atomic_commit(control::AtomicCommitFlags::ALLOW_MODESET, changes) {
+        if let Err(error) =
+            drm.atomic_commit_tagged(control::AtomicCommitFlags::ALLOW_MODESET, changes, 0)
+        {
             log::warn!("could not switch off stale CRTCs {reset:?}: {error}");
         }
     }
@@ -6511,8 +6631,18 @@ struct DrmBuffer {
 
 #[derive(Debug)]
 enum ParsedDrmEvent {
-    FlipComplete { len: usize, sequence: u32, tv_sec: u32, tv_usec: u32, crtc_id: u32 },
-    Ignored { len: usize, type_: u32 },
+    FlipComplete {
+        len: usize,
+        sequence: u32,
+        tv_sec: u32,
+        tv_usec: u32,
+        crtc_id: u32,
+        user_data: u64,
+    },
+    Ignored {
+        len: usize,
+        type_: u32,
+    },
 }
 
 impl ParsedDrmEvent {
@@ -6582,6 +6712,7 @@ impl DrmBuffer {
                     tv_sec: event.tv_sec,
                     tv_usec: event.tv_usec,
                     crtc_id: event.crtc_id,
+                    user_data: event.user_data,
                 }))
             }
             _ => Ok(Some(ParsedDrmEvent::Ignored { len, type_: header.type_ })),
@@ -6720,7 +6851,12 @@ impl Model for DrmReader {
                     let len = event.len();
                     match event {
                         ParsedDrmEvent::FlipComplete {
-                            sequence, tv_sec, tv_usec, crtc_id, ..
+                            sequence,
+                            tv_sec,
+                            tv_usec,
+                            crtc_id,
+                            user_data,
+                            ..
                         } => {
                             if let Some(output_id) =
                                 state.output_id_for_drm_crtc(self.drm_id, crtc_id)
@@ -6732,6 +6868,7 @@ impl Model for DrmReader {
                                         tv_sec,
                                         tv_usec,
                                         crtc_id,
+                                        submission_token: user_data,
                                         generation,
                                     },
                                 );
@@ -6862,6 +6999,7 @@ pub enum DrmAction {
         tv_sec: u32,
         tv_usec: u32,
         crtc_id: u32,
+        submission_token: u64,
         generation: u64,
     },
     FlipWatchdog,
@@ -7318,7 +7456,14 @@ impl Model for DrmOutputModel {
             DrmAction::RenderFrame { decision } => {
                 self.render_frame(state, dispatcher, decision);
             }
-            DrmAction::FlipComplete { sequence, tv_sec, tv_usec, crtc_id, generation } => {
+            DrmAction::FlipComplete {
+                sequence,
+                tv_sec,
+                tv_usec,
+                crtc_id,
+                submission_token,
+                generation,
+            } => {
                 let current = state
                     .drm
                     .try_get(self.drm_id)
@@ -7326,7 +7471,15 @@ impl Model for DrmOutputModel {
                 if current != Some(generation) {
                     return Ok(());
                 }
-                self.handle_flip_complete(state, dispatcher, sequence, tv_sec, tv_usec, crtc_id);
+                self.handle_flip_complete(
+                    state,
+                    dispatcher,
+                    sequence,
+                    tv_sec,
+                    tv_usec,
+                    crtc_id,
+                    submission_token,
+                );
             }
             DrmAction::FlipWatchdog => {
                 self.handle_flip_watchdog(state, dispatcher);
@@ -8503,11 +8656,28 @@ impl DrmOutputModel {
         tv_sec: u32,
         tv_usec: u32,
         crtc_id: u32,
+        submission_token: u64,
     ) {
         let Some(drm_crtc_id) = state.output_crtc_id(self.output_id) else {
             return;
         };
         if drm_crtc_id != crtc_id {
+            return;
+        }
+        let expected_token = state
+            .drm
+            .try_get(self.drm_id)
+            .and_then(|drm| drm.output(drm_crtc_id))
+            .and_then(|o| o.in_flight_submission_id());
+        let matches_in_flight = expected_token == Some(submission_token);
+        if !matches_in_flight {
+            log::debug!(
+                "ignoring flip event with mismatched submission token on {:?} (crtc {}): got {}, expected {:?}",
+                self.output_id,
+                crtc_id,
+                submission_token,
+                expected_token,
+            );
             return;
         }
         let (releases, cursor_animation_delay_msec) = {
@@ -8551,8 +8721,10 @@ impl DrmOutputModel {
             },
             || {
                 let drm = state.drm.get_mut(self.drm_id);
-                drm.output_mut(drm_crtc_id).unwrap().finish_page_flip().map(
-                    |completed_submission| {
+                drm.output_mut(drm_crtc_id)
+                    .unwrap()
+                    .finish_page_flip(submission_token)
+                    .map(|completed_submission| {
                         protected_presented = completed_submission.submission.protected;
                         crate::scheduler::completion::TimelineCompletedSubmission {
                             submission_id: completed_submission.submission.id,
@@ -8567,8 +8739,7 @@ impl DrmOutputModel {
                                 .render_submit_duration,
                             submitted_at: completed_submission.submission.submitted_at,
                         }
-                    },
-                )
+                    })
             },
             |blob| {
                 let _ = drm_fd.destroy_property_blob(blob);
@@ -12042,6 +12213,7 @@ mod drm_event_tests {
             tv_sec: 0,
             tv_usec: 0,
             crtc_id: 0,
+            user_data: 0,
         };
         assert_eq!(f.len(), 32);
     }
@@ -12098,11 +12270,91 @@ mod drm_event_tests {
     }
 
     fn flip_event(crtc_id: u32) -> Vec<u8> {
+        flip_event_with_user_data(crtc_id, 0)
+    }
+
+    fn flip_event_with_user_data(crtc_id: u32, user_data: u64) -> Vec<u8> {
         let mut bytes = vec![0u8; 32];
         bytes[0..4].copy_from_slice(&2u32.to_ne_bytes());
         bytes[4..8].copy_from_slice(&32u32.to_ne_bytes());
+        bytes[8..16].copy_from_slice(&user_data.to_ne_bytes());
         bytes[28..32].copy_from_slice(&crtc_id.to_ne_bytes());
         bytes
+    }
+
+    #[test]
+    fn tagged_atomic_mode_req_groups_and_deduplicates_properties_with_user_data() {
+        let mut req = super::TaggedAtomicModeReq::new();
+        req.add_raw_property(10, 100, 1);
+        req.add_raw_property(20, 200, 2);
+        req.add_raw_property(10, 101, 3);
+        req.add_raw_property(10, 100, 99);
+
+        assert_eq!(req.objects, vec![10, 20]);
+        assert_eq!(req.count_props_per_object, vec![2, 1]);
+        assert_eq!(req.props, vec![100, 101, 200]);
+        assert_eq!(req.values, vec![99, 3, 2]);
+
+        let arg = req.as_ioctl_arg(0x5, 0xdeadbeef);
+        assert_eq!(arg.flags, 0x5);
+        assert_eq!(arg.count_objs, 2);
+        assert_eq!(arg.user_data, 0xdeadbeef);
+    }
+
+    #[test]
+    fn drm_buffer_parses_flip_complete_user_data() {
+        let mut buf = super::DrmBuffer::new();
+        buf.append(&flip_event_with_user_data(7, 42));
+        match buf.next_event().unwrap().unwrap() {
+            ParsedDrmEvent::FlipComplete { crtc_id, user_data, .. } => {
+                assert_eq!(crtc_id, 7);
+                assert_eq!(user_data, 42);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn drm_reader_forwards_flip_user_data_as_submission_token() {
+        use crate::{
+            runner::{Dispatcher, Model},
+            state::DrmId,
+            test_support::{state_for_tests, test_output_with_crtc_name},
+        };
+
+        use super::{DrmAction, DrmReader, DrmReaderAction};
+
+        let drm_id = DrmId::from(1usize);
+        let fd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        let mut reader = DrmReader::new(drm_id, super::DrmFd { fd: std::rc::Rc::new(fd) });
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output_with_crtc_name(
+            crate::state::BackendOutputRef::new(drm_id),
+            7,
+            0,
+            0,
+            100,
+            100,
+        ));
+        let mut dispatcher = Dispatcher::default();
+
+        reader
+            .process(
+                &mut state,
+                DrmReaderAction::ReadChunk {
+                    buffer: flip_event_with_user_data(7, 99).into(),
+                    generation: 0,
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+
+        assert!(dispatcher.test_has_queued_action_for::<DrmAction, _>(output_id, |action| {
+            matches!(
+                action,
+                DrmAction::FlipComplete { crtc_id: 7, submission_token: 99, generation: 0, .. }
+            )
+        }));
     }
 
     #[test]

@@ -190,8 +190,17 @@ impl OutputPipeline {
         std::mem::take(&mut self.core.in_flight_releases)
     }
 
-    pub(super) fn allocate_submission(
-        &mut self,
+    pub(super) fn allocate_submission_id(&mut self) -> u64 {
+        self.core.allocate_submission_id()
+    }
+
+    pub(super) fn in_flight_submission_id(&self) -> Option<u64> {
+        self.core.in_flight_submission_id()
+    }
+
+    pub(super) fn build_submission(
+        &self,
+        id: u64,
         output_id: Option<super::OutputId>,
         scene: Vec<SceneItemState>,
         frame_callback_surfaces: Vec<SurfaceKey>,
@@ -204,8 +213,6 @@ impl OutputPipeline {
         protected: bool,
         async_flip: bool,
     ) -> OutputSubmission {
-        let id = self.core.next_submission_id;
-        self.core.next_submission_id = self.core.next_submission_id.saturating_add(1);
         OutputSubmission {
             id,
             output_id,
@@ -226,8 +233,11 @@ impl OutputPipeline {
         self.core.mark_frame_submitted(frame);
     }
 
-    pub(super) fn finish_page_flip(&mut self) -> Option<CompletedSubmission> {
-        self.core.finish_page_flip()
+    pub(super) fn finish_page_flip(
+        &mut self,
+        submission_token: u64,
+    ) -> Option<CompletedSubmission> {
+        self.core.finish_page_flip(submission_token)
     }
 
     pub(super) fn take_in_flight_presentation_feedbacks_for_discard(
@@ -371,6 +381,25 @@ impl OutputPipelineCore {
         matches!(self.phase, PipelinePhase::WaitingForFlip)
     }
 
+    fn allocate_submission_id(&mut self) -> u64 {
+        let id = if self.next_submission_id == 0 { 1 } else { self.next_submission_id };
+        self.next_submission_id = id.wrapping_add(1);
+        if self.next_submission_id == 0 {
+            self.next_submission_id = 1;
+        }
+        id
+    }
+
+    fn in_flight_submission_id(&self) -> Option<u64> {
+        if !matches!(self.phase, PipelinePhase::WaitingForFlip) {
+            return None;
+        }
+        self.in_flight_frame.as_ref().map(|frame| match frame {
+            SubmittedFrame::Composited { submission, .. }
+            | SubmittedFrame::DirectScanout { submission, .. } => submission.id,
+        })
+    }
+
     fn mark_frame_submitted(&mut self, frame: SubmittedFrame) {
         self.phase = PipelinePhase::WaitingForFlip;
         self.waiting_for_flip_since = Some(Instant::now());
@@ -380,8 +409,8 @@ impl OutputPipelineCore {
         self.retiring_cursor_slot = self.displayed_cursor_slot.take();
     }
 
-    fn finish_page_flip(&mut self) -> Option<CompletedSubmission> {
-        if !matches!(self.phase, PipelinePhase::WaitingForFlip) {
+    fn finish_page_flip(&mut self, submission_token: u64) -> Option<CompletedSubmission> {
+        if self.in_flight_submission_id() != Some(submission_token) {
             return None;
         }
 
@@ -554,7 +583,7 @@ mod tests {
         assert!(snapshot.intersects_rect(presented));
         core.queue_pending_damage(newer);
         submit(&mut core);
-        assert!(core.finish_page_flip().is_some());
+        assert!(core.finish_page_flip(1).is_some());
         assert!(!covers(&core, presented));
         assert!(covers(&core, newer));
         assert!(core.last_scene.is_empty());
@@ -586,7 +615,7 @@ mod tests {
         submit(&mut discarded);
         let _ = discarded.take_in_flight_presentation_feedbacks_for_discard();
         assert!(covers(&discarded, area));
-        assert!(discarded.finish_page_flip().is_none());
+        assert!(discarded.finish_page_flip(1).is_none());
         assert!(covers(&discarded, area));
     }
 
@@ -597,7 +626,7 @@ mod tests {
         core.queue_pending_damage(area);
         assert!(core.snapshot_pending_damage().intersects_rect(area));
         submit(&mut core);
-        assert!(core.finish_page_flip().is_some());
+        assert!(core.finish_page_flip(1).is_some());
         assert!(!covers(&core, area));
         assert!(core.pending_damage.is_empty());
     }
@@ -624,5 +653,49 @@ mod tests {
         assert!(accumulated.intersects_rect(pending));
         assert!(accumulated.intersects_rect(history));
         assert!(!accumulated.intersects_rect(rect(70, 70, 10, 10)));
+    }
+
+    #[test]
+    fn allocate_submission_id_is_monotonic_and_never_zero() {
+        let mut core = OutputPipelineCore { next_submission_id: 1, ..Default::default() };
+        assert_eq!(core.allocate_submission_id(), 1);
+        assert_eq!(core.allocate_submission_id(), 2);
+        core.next_submission_id = u64::MAX;
+        assert_eq!(core.allocate_submission_id(), u64::MAX);
+        assert_eq!(core.allocate_submission_id(), 1);
+        assert_eq!(core.allocate_submission_id(), 2);
+    }
+
+    #[test]
+    fn finish_page_flip_ignores_mismatched_submission_token() {
+        let mut core = OutputPipelineCore {
+            phase: PipelinePhase::Idle,
+            render_buffer_index: 1,
+            force_full_redraw: true,
+            next_submission_id: 1,
+            ..Default::default()
+        };
+        assert!(core.begin_render());
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 1,
+            damage: DamageRegion::new(),
+            submission: test_submission(7),
+            damage_blob: None,
+            cursor_slot: None,
+        });
+        assert!(core.finish_page_flip(6).is_none());
+        assert_eq!(core.phase(), PipelinePhase::WaitingForFlip);
+        assert_eq!(core.in_flight_submission_id(), Some(7));
+
+        assert!(core.finish_page_flip(0).is_none());
+        assert_eq!(core.phase(), PipelinePhase::WaitingForFlip);
+        assert_eq!(core.in_flight_submission_id(), Some(7));
+
+        let completed = core
+            .finish_page_flip(7)
+            .expect("matching token must complete");
+        assert_eq!(completed.submission.id, 7);
+        assert_eq!(core.phase(), PipelinePhase::Idle);
+        assert_eq!(core.in_flight_submission_id(), None);
     }
 }
