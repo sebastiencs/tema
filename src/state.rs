@@ -5644,6 +5644,12 @@ impl State {
         let crtc_id = output.drm_crtc_id;
         let previous = Rc::clone(&output.color_description);
         let setting = self.config.output_color(&name);
+        if setting.mode != crate::config::OutputColorMode::Hdr {
+            self.hdr_rejected_logged.remove(&name);
+            if let Some(drm) = self.drm.try_get_mut(drm_id) {
+                drm.clear_hdr_kms_rejected(crtc_id);
+            }
+        }
         let edid = self.connector_chromaticities(drm_id, crtc_id);
         let display = self
             .drm
@@ -5681,12 +5687,32 @@ impl State {
             }
         }
         let metadata = hdr.as_ref().map(crate::color::hdr::metadata_bytes);
-        let kms_changed = self
+        let session_active = self.session_active;
+        let outcome = self
             .drm
             .try_get_mut(drm_id)
-            .is_some_and(|drm| drm.set_output_hdr(crtc_id, metadata));
+            .map_or(crate::drm::HdrSetOutcome::Unchanged, |drm| {
+                drm.set_output_hdr(crtc_id, metadata, session_active)
+            });
+        if outcome == crate::drm::HdrSetOutcome::Deferred {
+            // Leave `output.color_description` unchanged (matching `drm.desired_hdr`) until
+            // VT resume re-runs `refresh_output_color`.
+            return false;
+        }
+        let effective_hdr = match outcome {
+            crate::drm::HdrSetOutcome::Rejected => None,
+            crate::drm::HdrSetOutcome::Accepted
+            | crate::drm::HdrSetOutcome::Unchanged
+            | crate::drm::HdrSetOutcome::Deferred => hdr,
+        };
+        let kms_changed = outcome == crate::drm::HdrSetOutcome::Accepted;
+        if outcome == crate::drm::HdrSetOutcome::Rejected
+            && self.hdr_rejected_logged.insert(name.clone())
+        {
+            log::warn!("output {name}: HDR modeset was rejected; staying in SDR");
+        }
         let (next, fell_back) =
-            output_image_description(&self.color_manager, setting, edid, hdr.as_ref());
+            output_image_description(&self.color_manager, setting, edid, effective_hdr.as_ref());
         if fell_back && self.edid_fallback_logged.insert(name.clone()) {
             log::warn!("output {name}: EDID chromaticities are unusable; using sRGB primaries");
         }
@@ -6224,6 +6250,34 @@ mod tests {
 
         let (rejected, _) = output_image_description(&manager, setting, None, None);
         assert_eq!(rejected.id(), manager.srgb_gamma22().id());
+    }
+
+    #[test]
+    fn hdr_output_rejected_logged_clears_when_switching_to_sdr() {
+        use crate::config::RuntimeConfig;
+
+        let mut state = state_for_tests();
+        let output_id = state.outputs.insert(test_output(
+            BackendOutputRef::new(DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            100,
+            100,
+            "DP-1",
+        ));
+        let name = state.outputs[output_id].name.clone();
+        state.hdr_rejected_logged.insert(name.clone());
+        state.config = RuntimeConfig::parse_for_test(
+            r#"
+            [output.color]
+            "DP-1" = { mode = "sdr" }
+            "#,
+            &state.xkb,
+        )
+        .unwrap();
+        state.refresh_output_color(output_id);
+        assert!(!state.hdr_rejected_logged.contains(&name));
     }
 
     #[test]
