@@ -61,10 +61,10 @@ impl BlurImage {
         device: &Rc<VulkanDevice>,
         width: u32,
         height: u32,
+        format: vk::Format,
         usage: vk::ImageUsageFlags,
         render: bool,
     ) -> Result<Self, String> {
-        let format = vk::Format::B8G8R8A8_UNORM;
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
@@ -174,6 +174,7 @@ pub(super) struct BlurJob {
     input: BlurImage,
     scratch_a: BlurImage,
     scratch_b: BlurImage,
+    pipeline: vk::Pipeline,
     passes: Vec<BlurPass>,
     copy: vk::Rect2D,
     width: u32,
@@ -200,10 +201,13 @@ impl BlurJob {
         if width == 0 || height == 0 {
             return None;
         }
+        let format = draw.active_format();
+        let pipeline = draw.blur_pipeline();
         let input = match BlurImage::new(
             device,
             width,
             height,
+            format,
             vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
             false,
         ) {
@@ -214,28 +218,40 @@ impl BlurJob {
             }
         };
         let scratch_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED;
-        let scratch_a = match BlurImage::new(device, width, height, scratch_usage, true) {
+        let scratch_a = match BlurImage::new(device, width, height, format, scratch_usage, true) {
             Ok(image) => image,
             Err(error) => {
                 log::error!("vulkan skipped blur: {error}");
                 return None;
             }
         };
-        let scratch_b = match BlurImage::new(device, width, height, scratch_usage, true) {
+        let scratch_b = match BlurImage::new(device, width, height, format, scratch_usage, true) {
             Ok(image) => image,
             Err(error) => {
                 log::error!("vulkan skipped blur: {error}");
                 return None;
             }
         };
-        let projection = transform::output_projection(width as f32, height as f32, presentation);
+        // Always ping-pong top-down in scratch space. On Normal presentation,
+        // `target` is bottom-up so pass 0 flips the copied input once and
+        // subsequent passes stay identity.
+        let projection = transform::output_projection(
+            width as f32,
+            height as f32,
+            OutputPresentationTransform::FlipY,
+        );
         let transform =
             columns(transform::project_box(0.0, 0.0, width as f32, height as f32, projection));
-        let tex = columns(Mat3::identity());
+        let first_tex = match presentation {
+            OutputPresentationTransform::FlipY => columns(Mat3::identity()),
+            OutputPresentationTransform::Normal => columns(transform::normalized_texcoord_flip_y()),
+        };
+        let identity_tex = columns(Mat3::identity());
         let mut source = input.view();
         let mut recorded = Vec::new();
         for _ in 0..passes.max(1) {
             for (target_a, direction) in [(true, [1.0_f32, 0.0]), (false, [0.0, 1.0])] {
+                let tex = if recorded.is_empty() { first_tex } else { identity_tex };
                 let uniforms = BlurUniforms {
                     transform_c0: transform[0],
                     transform_c1: transform[1],
@@ -279,6 +295,7 @@ impl BlurJob {
             input,
             scratch_a,
             scratch_b,
+            pipeline,
             passes: recorded,
             copy,
             width,
@@ -380,11 +397,7 @@ impl BlurJob {
             extent: vk::Extent2D { width: self.width, height: self.height },
         };
         unsafe {
-            vulkan.cmd_bind_pipeline(
-                command,
-                vk::PipelineBindPoint::GRAPHICS,
-                draw.blur_pipeline(),
-            );
+            vulkan.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
             vulkan.cmd_bind_vertex_buffers(
                 command,
                 0,

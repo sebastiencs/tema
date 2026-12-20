@@ -2521,11 +2521,18 @@ fn live_compare_vulkan_window_and_surface_blur_backdrops() {
     );
     assert_pixels_close("WindowBlurBackdrop 2-pass blur_ref FlipY", &amd_flipy, &vk_flipy, 3);
 
-    // Vulkan's Normal-transform blur is fixed in M2b (3-#17); verify AMDGPU Normal matches FlipY
-    // vertically flipped row-by-row.
     let amd_normal = paint_offscreen_with_blur_ref(
         &mut rig.amdgpu,
         scene_2pass(Rc::clone(&amd_pat)),
+        12,
+        12,
+        OutputPresentationTransform::Normal,
+        None,
+        Some((10, 10)),
+    );
+    let vk_normal = paint_offscreen_with_blur_ref(
+        &mut rig.vulkan,
+        scene_2pass(Rc::clone(&vk_pat)),
         12,
         12,
         OutputPresentationTransform::Normal,
@@ -2543,6 +2550,7 @@ fn live_compare_vulkan_window_and_surface_blur_backdrops() {
         &amd_flipy_flipped,
         1,
     );
+    assert_pixels_close("WindowBlurBackdrop 2-pass blur_ref Normal", &amd_normal, &vk_normal, 3);
 
     // 3. SurfaceBlurBackdrop: 8x2 alternating stripes + multi-rect BlurRegion (opaque and translucent alpha).
     let mut stripes = Vec::with_capacity(8 * 2 * 4);
@@ -2596,14 +2604,7 @@ fn live_compare_vulkan_window_and_surface_blur_backdrops() {
         assert_eq!(pixel(&amd_surface, 8, 2, 0), &[255, 0, 0, 255]);
         assert_eq!(pixel(&vk_surface, 8, 2, 0), &[255, 0, 0, 255]);
         assert_ne!(pixel(&amd_surface, 8, 0, 0), &[255, 0, 0, 255]);
-        // Full Vulkan parity resumes in M2b once Vulkan pads SurfaceBlurBackdrop (3-#16); for now
-        // verify AMDGPU's padded snapshot pulls x=7's blue stripe into x=6 more than unpadded Vulkan.
-        let amd_blue = pixel(&amd_surface, 8, 6, 0)[2];
-        let vk_blue = pixel(&vk_surface, 8, 6, 0)[2];
-        assert!(
-            amd_blue > vk_blue,
-            "{label}: expected padded AMDGPU x=6 blue ({amd_blue}) > unpadded Vulkan ({vk_blue})"
-        );
+        assert_pixels_close(label, &amd_surface, &vk_surface, 3);
     }
 
     // 4. 10-bit Xrgb2101010 scanout target with WindowBlurBackdrop vs Vulkan 8-bit Xrgb8888 reference.

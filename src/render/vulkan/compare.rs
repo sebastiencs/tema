@@ -880,7 +880,15 @@ fn vulkan_matches_gles_region_blur() {
     };
     let gles = paint_elements(&mut *pair.gl, scene(gl_stripes), width, height);
     let vulkan = paint_elements(&mut *pair.vulkan, scene(vk_stripes), width, height);
-    assert_close(&gles, &vulkan, 3);
+    // Full `assert_close(&gles, &vulkan, 3)` parity resumes in M2c once GLES pads
+    // SurfaceBlurBackdrop (3-#16); verify padded Vulkan pulls x=7's [0, 0, 255, 255] stripe
+    // into x=6 on byte [2] more than unpadded GLES.
+    let vk_ch2 = pixel(&vulkan, width, 6, 0)[2];
+    let gl_ch2 = pixel(&gles, width, 6, 0)[2];
+    assert!(
+        vk_ch2 > gl_ch2,
+        "expected padded Vulkan x=6 ch[2] ({vk_ch2}) > unpadded GLES ({gl_ch2})"
+    );
     assert_eq!(pixel(&gles, width, 2, 0), &[255, 0, 0, 255]);
     assert_eq!(pixel(&vulkan, width, 2, 0), &[255, 0, 0, 255]);
     assert_ne!(pixel(&gles, width, 0, 0), &[255, 0, 0, 255]);

@@ -220,32 +220,36 @@ fn prepare_linear_pass(
         kept_textures,
         foreign_images,
         foreign_textures,
+        true,
     )?;
     draw.use_attachment(output_format).map_err(|error| {
         log::error!("{error}");
         device.map_error(RendererError::RenderFailed)
     })?;
     let direct = crate::render::blend::intersect_damage(&regions.direct, frame.damage);
-    let direct_frame = RenderFrame {
-        recipe: frame.recipe,
-        damage: &direct,
-        preserve_contents: frame.preserve_contents,
-        presentation_transform: frame.presentation_transform,
-        sync_mode: frame.sync_mode,
-        clear_color: frame.clear_color,
-        blur_reference: frame.blur_reference,
-        linear_blend: None,
-    };
-    append_elements(
-        device,
-        draw,
-        target,
-        &direct_frame,
-        ops,
-        kept_textures,
-        foreign_images,
-        foreign_textures,
-    )?;
+    if !direct.is_empty() {
+        let direct_frame = RenderFrame {
+            recipe: frame.recipe,
+            damage: &direct,
+            preserve_contents: frame.preserve_contents,
+            presentation_transform: frame.presentation_transform,
+            sync_mode: frame.sync_mode,
+            clear_color: frame.clear_color,
+            blur_reference: frame.blur_reference,
+            linear_blend: None,
+        };
+        append_elements(
+            device,
+            draw,
+            target,
+            &direct_frame,
+            ops,
+            kept_textures,
+            foreign_images,
+            foreign_textures,
+            false,
+        )?;
+    }
     let pass = BlendPass {
         blend_image,
         render_pass,
@@ -322,6 +326,7 @@ fn append_elements(
     kept_textures: &mut Vec<Rc<dyn Texture>>,
     foreign_images: &mut Vec<vk::Image>,
     foreign_textures: &mut Vec<Rc<dyn Texture>>,
+    include_effects: bool,
 ) -> Result<(), RendererError> {
     for element in &frame.recipe.elements {
         match element {
@@ -339,6 +344,7 @@ fn append_elements(
                     ops.push(FrameOp::Quad(quad));
                 }
             }
+            FrameElement::Effect { .. } if !include_effects => {}
             FrameElement::Effect { element, .. } => {
                 if let Some(op) = prepare_effect(device, draw, target, element, frame) {
                     ops.push(op);
@@ -490,6 +496,7 @@ pub(super) fn paint(
             &mut kept_textures,
             &mut foreign_images,
             &mut foreign_textures,
+            true,
         )?;
     }
     let clear_rects = clear_rects(
@@ -1233,6 +1240,8 @@ fn prepare_blur(
     alpha: u8,
 ) -> Option<FrameOp> {
     let bounds = blur_snapshot_bounds(target, frame.blur_reference, ring.outer, style)?;
+    let visible_outer = ring.outer.outer_rect.intersection(bounds)?;
+    let _ = effect_scissors(target, frame, visible_outer)?;
     let mask = TextureMask::FrameRing {
         ring: RoundedRing {
             outer: RootSurfaceClip::new(
@@ -1267,6 +1276,33 @@ fn prepare_blur(
     Some(FrameOp::Blur { job, results: vec![result] })
 }
 
+fn surviving_surface_blur_rects(
+    target: &dyn PaintedTarget,
+    frame: &RenderFrame<'_>,
+    region: &crate::render::BlurRegion,
+    style: BlurVisualStyle,
+) -> Option<(RectI, Vec<(RectI, Vec<vk::Rect2D>)>)> {
+    let bounds = blur_snapshot_bounds_for_rect(target, frame.blur_reference, region.bounds, style)?;
+    let mut surviving = Vec::new();
+    for raw_rect in region.rects.iter().copied() {
+        let Some(rect) = raw_rect
+            .intersection(region.bounds)
+            .and_then(|r| r.intersection(bounds))
+        else {
+            continue;
+        };
+        let Some(scissors) = effect_scissors(target, frame, rect) else {
+            continue;
+        };
+        surviving.push((rect, scissors));
+    }
+    if surviving.is_empty() {
+        None
+    } else {
+        Some((bounds, surviving))
+    }
+}
+
 fn prepare_surface_blur(
     device: &Rc<VulkanDevice>,
     draw: &mut DrawState,
@@ -1276,18 +1312,11 @@ fn prepare_surface_blur(
     style: BlurVisualStyle,
     alpha: u8,
 ) -> Option<FrameOp> {
-    let output = RectI::new(0, 0, target.width(), target.height())?;
-    let bounds = region.bounds.intersection(output)?;
+    let (bounds, surviving) = surviving_surface_blur_rects(target, frame, region, style)?;
     let job = blur_framebuffer_rect(device, draw, target, frame, bounds, style)?;
     let view = job.result_view();
     let mut results = Vec::new();
-    for rect in region.rects.iter().copied() {
-        let Some(rect) = rect.intersection(bounds) else {
-            continue;
-        };
-        let Some(scissors) = effect_scissors(target, frame, rect) else {
-            continue;
-        };
+    for (rect, scissors) in surviving {
         let Some(mut quad) = blur_quad(
             device,
             draw,
@@ -1378,29 +1407,28 @@ fn blur_quad(
     }
 }
 
-fn blur_snapshot_bounds(
+fn blur_snapshot_bounds_for_rect(
     target: &dyn PaintedTarget,
     reference: Option<(i32, i32)>,
-    clip: RootSurfaceClip,
+    rect: RectI,
     style: BlurVisualStyle,
 ) -> Option<RectI> {
     let (reference_width, reference_height) =
         reference.unwrap_or((target.width(), target.height()));
     let reference_bounds = RectI::new(0, 0, reference_width, reference_height)?;
     let target_bounds = RectI::new(0, 0, target.width(), target.height())?;
-    let padding = style
-        .radius
-        .max(1)
-        .saturating_mul(i32::from(style.passes.max(1)))
-        .saturating_mul(4);
-    RectI::from_extents(
-        clip.outer_rect.x.saturating_sub(padding),
-        clip.outer_rect.y.saturating_sub(padding),
-        clip.outer_rect.x2().saturating_add(padding),
-        clip.outer_rect.y2().saturating_add(padding),
-    )?
-    .intersection(reference_bounds)?
-    .intersection(target_bounds)
+    crate::render::padded_blur_rect(rect, style)?
+        .intersection(reference_bounds)?
+        .intersection(target_bounds)
+}
+
+fn blur_snapshot_bounds(
+    target: &dyn PaintedTarget,
+    reference: Option<(i32, i32)>,
+    clip: RootSurfaceClip,
+    style: BlurVisualStyle,
+) -> Option<RectI> {
+    blur_snapshot_bounds_for_rect(target, reference, clip.outer_rect, style)
 }
 
 fn effect_scissors(

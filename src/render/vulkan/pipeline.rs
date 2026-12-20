@@ -180,6 +180,10 @@ impl DrawState {
         Ok(())
     }
 
+    pub(super) fn active_format(&self) -> vk::Format {
+        self.active
+    }
+
     pub(super) fn active_render_pass(&self) -> vk::RenderPass {
         if self.active == vk::Format::B8G8R8A8_UNORM {
             self.render_pass
