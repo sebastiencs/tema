@@ -1850,12 +1850,15 @@ struct FramePlan {
     surface_revisions: Vec<(SurfaceKey, u64)>,
     presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
     damage: DamageRegion,
+    history_damage: DamageRegion,
+    effects: Vec<RecordedEffectState>,
     direct_scanout: Option<DirectScanoutCandidate>,
     scanout_candidate: Option<Resolved<WlSurfaceId>>,
     cursor_plane: Option<CursorPlaneCandidate>,
     preserve_contents: bool,
     /// This frame is the lock blank and lock surfaces. Its page flip may satisfy the barrier.
     protected: bool,
+    live_workspace_transition: bool,
 }
 
 /// Why the last successful submission was a vsync flip after tearing had been on.
@@ -1989,6 +1992,13 @@ enum RecordedFrameElement {
     Effect { phase: FramePhase, element: EffectElement },
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RecordedEffectState {
+    pub(crate) phase: crate::render::FramePhase,
+    pub(crate) after_texture_count: usize,
+    pub(crate) element: crate::render::EffectElement,
+}
+
 #[derive(Debug)]
 struct OutputRenderPlan {
     output_id: Option<OutputId>,
@@ -2008,7 +2018,7 @@ pub(crate) struct OutputSubmission {
     surface_revisions: Vec<(SurfaceKey, u64)>,
     presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
     zero_copy: bool,
-    had_effects: bool,
+    effects: Vec<RecordedEffectState>,
     scene_build_duration: Duration,
     render_submit_duration: Duration,
     pub commit_duration: Duration,
@@ -2121,7 +2131,7 @@ impl DrmOutput {
         surface_revisions: Vec<(SurfaceKey, u64)>,
         presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
         zero_copy: bool,
-        had_effects: bool,
+        effects: Vec<RecordedEffectState>,
         scene_build_duration: Duration,
         render_submit_duration: Duration,
         commit_duration: Duration,
@@ -2137,7 +2147,7 @@ impl DrmOutput {
             surface_revisions,
             presentation_feedbacks,
             zero_copy,
-            had_effects,
+            effects,
             scene_build_duration,
             render_submit_duration,
             commit_duration,
@@ -4679,6 +4689,7 @@ impl Drm {
         drm_crtc_id: u32,
         render_completion: &crate::render::gles::RenderCompletion,
         damage: &DamageRegion,
+        history_damage: &DamageRegion,
         output_id: Option<OutputId>,
         scene: Vec<SceneItemState>,
         in_frame_surfaces: Vec<SurfaceKey>,
@@ -4686,7 +4697,7 @@ impl Drm {
         presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
         mut cursor_plane: Option<CursorPlaneCandidate>,
         release_tokens: Vec<BufferReleaseToken>,
-        had_effects: bool,
+        effects: Vec<RecordedEffectState>,
         scene_build_duration: Duration,
         render_started_at: Instant,
         protected: bool,
@@ -4797,7 +4808,7 @@ impl Drm {
                             surface_revisions,
                             presentation_feedbacks.clone(),
                             false,
-                            had_effects,
+                            effects,
                             scene_build_duration,
                             render_submit_duration,
                             commit_duration,
@@ -4809,7 +4820,7 @@ impl Drm {
                         self.output_mut(drm_crtc_id).unwrap().mark_frame_submitted(
                             SubmittedFrame::Composited {
                                 buffer_index,
-                                damage: damage.clone(),
+                                damage: history_damage.clone(),
                                 submission,
                                 damage_blob,
                                 cursor_slot: cursor_plane.map(|cursor| cursor.slot),
@@ -5056,7 +5067,7 @@ impl Drm {
                         surface_revisions,
                         presentation_feedbacks.clone(),
                         false,
-                        had_effects,
+                        effects,
                         scene_build_duration,
                         render_submit_duration,
                         commit_duration,
@@ -5068,7 +5079,7 @@ impl Drm {
                     self.output_mut(drm_crtc_id).unwrap().mark_frame_submitted(
                         SubmittedFrame::Composited {
                             buffer_index,
-                            damage: damage.clone(),
+                            damage: history_damage.clone(),
                             submission,
                             damage_blob,
                             cursor_slot: cursor_plane.map(|cursor| cursor.slot),
@@ -5200,7 +5211,7 @@ impl Drm {
                         surface_revisions,
                         presentation_feedbacks.clone(),
                         true,
-                        false,
+                        Vec::new(),
                         scene_build_duration,
                         render_submit_duration,
                         commit_duration,
@@ -5331,7 +5342,7 @@ impl Drm {
             surface_revisions,
             presentation_feedbacks.clone(),
             true,
-            false,
+            Vec::new(),
             scene_build_duration,
             render_submit_duration,
             commit_duration,
@@ -8382,11 +8393,14 @@ impl DrmOutputModel {
                 mut surface_revisions,
                 mut presentation_feedbacks,
                 mut damage,
+                mut history_damage,
+                mut effects,
                 mut direct_scanout,
                 mut scanout_candidate,
                 mut cursor_plane,
                 mut preserve_contents,
                 protected,
+                live_workspace_transition,
             } = frame;
             if crate::capture::output_capture_pending(state, self.output_id) {
                 direct_scanout = None;
@@ -8567,6 +8581,7 @@ impl DrmOutputModel {
                         frame_elements.clone(),
                         None,
                         protected,
+                        live_workspace_transition,
                     );
                     items = fallback_plan.items;
                     software_cursor_items = fallback_plan.software_cursor_items;
@@ -8576,6 +8591,8 @@ impl DrmOutputModel {
                     surface_revisions = fallback_plan.surface_revisions;
                     presentation_feedbacks = fallback_plan.presentation_feedbacks;
                     damage = fallback_plan.damage;
+                    history_damage = fallback_plan.history_damage;
+                    effects = fallback_plan.effects;
                     preserve_contents = fallback_plan.preserve_contents;
                     cursor_plane = None;
                 }
@@ -8773,6 +8790,7 @@ impl DrmOutputModel {
                     drm_crtc_id,
                     &render_completion,
                     &damage,
+                    &history_damage,
                     output_id,
                     scene,
                     in_frame_surfaces,
@@ -8780,7 +8798,7 @@ impl DrmOutputModel {
                     presentation_feedbacks.clone(),
                     cursor_plane,
                     release_tokens,
-                    recipe.has_effects(),
+                    effects,
                     scene_build_duration,
                     render_started_at,
                     protected,
@@ -8799,6 +8817,7 @@ impl DrmOutputModel {
                                 frame_elements.clone(),
                                 None,
                                 protected,
+                                live_workspace_transition,
                             );
                             wait_scene_acquires(drm, &fallback_plan.items);
                             let fallback_recipe = build_output_frame_recipe(
@@ -8884,6 +8903,7 @@ impl DrmOutputModel {
                                 drm_crtc_id,
                                 &fallback_render_completion,
                                 &fallback_plan.damage,
+                                &fallback_plan.history_damage,
                                 output_id,
                                 fallback_plan.scene,
                                 fallback_plan.in_frame_surfaces,
@@ -8891,7 +8911,7 @@ impl DrmOutputModel {
                                 fallback_plan.presentation_feedbacks.clone(),
                                 None,
                                 fallback_release_tokens,
-                                fallback_recipe.has_effects(),
+                                fallback_plan.effects,
                                 scene_build_duration,
                                 render_started_at,
                                 protected,
@@ -10210,10 +10230,6 @@ fn opacity_hides_opaque_region(
     }
 }
 
-fn effect_transition_requires_full_redraw(has_effects: bool, had_effects_last_frame: bool) -> bool {
-    has_effects || had_effects_last_frame
-}
-
 fn collect_named_cursor_render_item(
     state: &mut crate::state::State,
     seat: crate::seats::SeatId,
@@ -10321,13 +10337,12 @@ fn collect_submission_metadata(
     Vec<SubmissionPresentationFeedback>,
     Vec<(SurfaceKey, u64)>,
 ) {
-    let mut scene = Vec::with_capacity(items.len() + software_cursor_items.len());
+    let scene: Vec<_> = items.iter().map(|item| item.state.clone()).collect();
     let mut in_frame_surfaces = Vec::new();
     let mut surface_revisions = Vec::new();
     let mut presentation_feedbacks = Vec::new();
     let mut seen_callbacks = BTreeSet::new();
     for item in items.iter().chain(software_cursor_items.iter()) {
-        scene.push(item.state.clone());
         let Some(surface_key) = item.state.surface_key else {
             continue;
         };
@@ -15736,26 +15751,26 @@ mod presentation_timing_tests {
             cursor_plane_presentation, cursor_plane_recipe, cursor_plane_supports_requested_cursor,
             cursor_render_sync_mode, cursor_target_damage, cursor_target_size_retained,
             cursor_theme_pixels, cursor_upload_reuses_cached, direct_scanout_blocked,
-            dropped_in_fence_wait, effect_transition_requires_full_redraw,
-            einval_counts_as_content_type_rejection, find_cursor_slot_index_for_key,
-            flip_watchdog_duration, hdr_property_update, import_cursor_render_target,
-            is_transient_modeset_commit_error, log_async_flip_rejection, mode_blob_replaced,
-            opacity_hides_opaque_region, optional_plane_attempts, pending_modeset_scope,
-            primary_plane_geometry, rejected_explicit_kms_sync, render_buffer_commit_flags,
-            render_commit_attempts, render_output_failure_decision,
-            render_planner::select_presentation_output_for_scene, request_active_output_for_seat,
-            request_output, request_outputs_for_rects, restore_plan_frame_callbacks,
-            retired_mode_blob, rgba_to_drm_argb8888, scale_scene_items,
-            scene_item_requires_compositor_compositing, select_cursor_upload_slot,
-            select_retired_mode_on_install, surface_allows_direct_scanout,
-            surface_frame_callbacks_owned_by_output, take_plan_frame_callbacks,
-            take_retired_mode_for_rollback, AsyncFencePlan, AsyncFlipBlock, AsyncFlipGate,
-            AsyncFlipStep, CommittedCursor, ContentTypeWrite, CursorBufferAllocation,
-            CursorPlaneContentKey, CursorSurfaceContentKey, Duration, Instant, Modifier,
-            PendingModesetScope, ProgrammedHdr, RecordedCursor, RenderFailureAction,
-            RenderSyncMode, SceneItem, SceneItemContentKey, SceneItemKey, SceneItemMask,
-            SceneItemState, SubmissionPresentationFeedback, ARGB8888, CONTENT_TYPE_WRITE_INTERVAL,
-            CURSOR_CLEAR, DRM_CONTENT_TYPE_NO_DATA, MODESET_FLIP_WATCHDOG_FLOOR,
+            dropped_in_fence_wait, einval_counts_as_content_type_rejection,
+            find_cursor_slot_index_for_key, flip_watchdog_duration, hdr_property_update,
+            import_cursor_render_target, is_transient_modeset_commit_error,
+            log_async_flip_rejection, mode_blob_replaced, opacity_hides_opaque_region,
+            optional_plane_attempts, pending_modeset_scope, primary_plane_geometry,
+            rejected_explicit_kms_sync, render_buffer_commit_flags, render_commit_attempts,
+            render_output_failure_decision, render_planner::select_presentation_output_for_scene,
+            request_active_output_for_seat, request_output, request_outputs_for_rects,
+            restore_plan_frame_callbacks, retired_mode_blob, rgba_to_drm_argb8888,
+            scale_scene_items, scene_item_requires_compositor_compositing,
+            select_cursor_upload_slot, select_retired_mode_on_install,
+            surface_allows_direct_scanout, surface_frame_callbacks_owned_by_output,
+            take_plan_frame_callbacks, take_retired_mode_for_rollback, AsyncFencePlan,
+            AsyncFlipBlock, AsyncFlipGate, AsyncFlipStep, CommittedCursor, ContentTypeWrite,
+            CursorBufferAllocation, CursorPlaneContentKey, CursorSurfaceContentKey, Duration,
+            Instant, Modifier, PendingModesetScope, ProgrammedHdr, RecordedCursor,
+            RenderFailureAction, RenderSyncMode, SceneItem, SceneItemContentKey, SceneItemKey,
+            SceneItemMask, SceneItemState, SubmissionPresentationFeedback, ARGB8888,
+            CONTENT_TYPE_WRITE_INTERVAL, CURSOR_CLEAR, DRM_CONTENT_TYPE_NO_DATA,
+            MODESET_FLIP_WATCHDOG_FLOOR,
         },
         crate::{
             clients::{ClientId, Resolved},
@@ -16736,7 +16751,7 @@ mod presentation_timing_tests {
         let (scene, in_frame_surfaces, presentation_feedbacks, _) =
             collect_submission_metadata(&[], &[cursor_item]);
 
-        assert_eq!(scene.len(), 1);
+        assert!(scene.is_empty());
         assert_eq!(
             in_frame_surfaces,
             vec![Resolved::new(
@@ -16905,7 +16920,7 @@ mod presentation_timing_tests {
             vec![surface_feedback(8, 1)],
         );
 
-        let (scene, _, _, _) = collect_submission_metadata(&[], &[cursor_item]);
+        let (scene, _, _, _) = collect_submission_metadata(&[cursor_item], &[]);
         let selected = select_presentation_output_for_scene(&state, drm_id, &scene);
 
         assert_eq!(selected, Some(right));
@@ -17360,14 +17375,6 @@ mod presentation_timing_tests {
             u8::MAX,
             u32::MAX,
         ));
-    }
-
-    #[test]
-    fn effect_transitions_force_full_redraw_on_enter_and_exit() {
-        assert!(effect_transition_requires_full_redraw(true, false));
-        assert!(effect_transition_requires_full_redraw(false, true));
-        assert!(effect_transition_requires_full_redraw(true, true));
-        assert!(!effect_transition_requires_full_redraw(false, false));
     }
 }
 

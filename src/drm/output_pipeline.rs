@@ -4,8 +4,9 @@ use std::{
 };
 
 use super::{
-    CompletedSubmission, DamageRegion, ExternalScanoutFb, OutputSubmission, RectI, RenderBuffer,
-    SceneItemState, SubmissionPresentationFeedback, SubmittedFrame, SurfaceKey,
+    CompletedSubmission, DamageRegion, ExternalScanoutFb, OutputSubmission, RecordedEffectState,
+    RectI, RenderBuffer, SceneItemState, SubmissionPresentationFeedback, SubmittedFrame,
+    SurfaceKey,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,7 +29,7 @@ pub(super) struct OutputPipeline {
 }
 
 #[derive(Debug, Default)]
-struct OutputPipelineCore {
+pub(super) struct OutputPipelineCore {
     phase: PipelinePhase,
     displayed_buffer_index: usize,
     render_buffer_index: usize,
@@ -36,7 +37,7 @@ struct OutputPipelineCore {
     damage_history: VecDeque<DamageRegion>,
     last_scene: Vec<SceneItemState>,
     last_surface_revisions: BTreeMap<SurfaceKey, u64>,
-    last_submission_had_effects: bool,
+    last_effects: Vec<RecordedEffectState>,
     force_full_redraw_generation: u64,
     completed_full_redraw_generation: u64,
     planned_full_redraw_generation: Option<u64>,
@@ -82,6 +83,7 @@ impl OutputPipeline {
         self.core.rendered_buffer_present_id = [None, None];
         self.core.damage_history.clear();
         self.core.last_surface_revisions.clear();
+        self.core.last_effects.clear();
         self.core.set_force_full_redraw(true);
         self.core.planned_full_redraw_generation = None;
         self.core.submitted_full_redraw_generation = None;
@@ -89,36 +91,7 @@ impl OutputPipeline {
     }
 
     pub(super) fn new(buffers: [RenderBuffer; 2]) -> Self {
-        Self {
-            buffers,
-            core: OutputPipelineCore {
-                phase: PipelinePhase::Idle,
-                displayed_buffer_index: 0,
-                render_buffer_index: 1,
-                present_count: 0,
-                damage_history: VecDeque::new(),
-                last_scene: Vec::new(),
-                last_surface_revisions: BTreeMap::new(),
-                last_submission_had_effects: false,
-                force_full_redraw_generation: 1,
-                completed_full_redraw_generation: 0,
-                planned_full_redraw_generation: None,
-                submitted_full_redraw_generation: None,
-                commits_stopped: false,
-                rendered_buffer_present_id: [None, None],
-                in_flight_frame: None,
-                displayed_external_fb: None,
-                retiring_external_fb: None,
-                displayed_cursor_slot: None,
-                retiring_cursor_slot: None,
-                next_submission_id: 1,
-                waiting_for_flip_since: None,
-                pending_damage: Vec::new(),
-                open_damage_generation: 0,
-                planned_damage_through: None,
-                submitted_damage_through: None,
-            },
-        }
+        Self { buffers, core: OutputPipelineCore::new() }
     }
 
     pub(super) fn phase(&self) -> PipelinePhase {
@@ -165,8 +138,8 @@ impl OutputPipeline {
         self.core.last_surface_revisions.get(&surface).copied()
     }
 
-    pub(super) fn last_submission_had_effects(&self) -> bool {
-        self.core.last_submission_had_effects
+    pub(super) fn core_mut(&mut self) -> &mut OutputPipelineCore {
+        &mut self.core
     }
 
     pub(super) fn force_full_redraw(&self) -> bool {
@@ -194,7 +167,7 @@ impl OutputPipeline {
     }
 
     pub(super) fn preserve_render_buffer_contents(&self) -> bool {
-        super::ENABLE_DAMAGE && self.core.buffer_age().is_some() && !self.core.force_full_redraw()
+        self.core.preserve_render_buffer_contents()
     }
 
     pub(super) fn displayed_cursor_slot(&self) -> Option<usize> {
@@ -202,7 +175,7 @@ impl OutputPipeline {
     }
 
     pub(super) fn has_displayed_cursor_slot(&self) -> bool {
-        self.core.displayed_cursor_slot.is_some()
+        self.core.has_displayed_cursor_slot()
     }
 
     pub(super) fn is_waiting_for_flip(&self) -> bool {
@@ -234,7 +207,7 @@ impl OutputPipeline {
         surface_revisions: Vec<(SurfaceKey, u64)>,
         presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
         zero_copy: bool,
-        had_effects: bool,
+        effects: Vec<RecordedEffectState>,
         scene_build_duration: std::time::Duration,
         render_submit_duration: std::time::Duration,
         commit_duration: std::time::Duration,
@@ -250,7 +223,7 @@ impl OutputPipeline {
             surface_revisions,
             presentation_feedbacks,
             zero_copy,
-            had_effects,
+            effects,
             scene_build_duration,
             render_submit_duration,
             commit_duration,
@@ -298,6 +271,52 @@ impl OutputPipeline {
 }
 
 impl OutputPipelineCore {
+    pub(super) fn new() -> Self {
+        Self {
+            phase: PipelinePhase::Idle,
+            displayed_buffer_index: 0,
+            render_buffer_index: 1,
+            present_count: 0,
+            damage_history: VecDeque::new(),
+            last_scene: Vec::new(),
+            last_surface_revisions: BTreeMap::new(),
+            last_effects: Vec::new(),
+            force_full_redraw_generation: 1,
+            completed_full_redraw_generation: 0,
+            planned_full_redraw_generation: None,
+            submitted_full_redraw_generation: None,
+            commits_stopped: false,
+            rendered_buffer_present_id: [None, None],
+            in_flight_frame: None,
+            displayed_external_fb: None,
+            retiring_external_fb: None,
+            displayed_cursor_slot: None,
+            retiring_cursor_slot: None,
+            next_submission_id: 1,
+            waiting_for_flip_since: None,
+            pending_damage: Vec::new(),
+            open_damage_generation: 0,
+            planned_damage_through: None,
+            submitted_damage_through: None,
+        }
+    }
+
+    pub(super) fn render_buffer_index(&self) -> usize {
+        self.render_buffer_index
+    }
+
+    pub(super) fn preserve_render_buffer_contents(&self) -> bool {
+        super::ENABLE_DAMAGE && self.buffer_age().is_some() && !self.force_full_redraw()
+    }
+
+    pub(super) fn has_displayed_cursor_slot(&self) -> bool {
+        self.displayed_cursor_slot.is_some()
+    }
+
+    pub(super) fn last_effects(&self) -> &[RecordedEffectState] {
+        &self.last_effects
+    }
+
     fn phase(&self) -> PipelinePhase {
         self.phase
     }
@@ -361,7 +380,7 @@ impl OutputPipelineCore {
         });
     }
 
-    fn snapshot_pending_damage(&mut self) -> DamageRegion {
+    pub(super) fn snapshot_pending_damage(&mut self) -> DamageRegion {
         let through = self.open_damage_generation;
         let mut region = DamageRegion::new();
         for entry in &self.pending_damage {
@@ -389,7 +408,7 @@ impl OutputPipelineCore {
         }
     }
 
-    fn accumulate_damage_from_age(
+    pub(super) fn accumulate_damage_from_age(
         &self,
         mut damage: DamageRegion,
         output_bounds: RectI,
@@ -421,7 +440,7 @@ impl OutputPipelineCore {
         self.planned_full_redraw_generation = None;
     }
 
-    fn force_full_redraw(&self) -> bool {
+    pub(super) fn force_full_redraw(&self) -> bool {
         self.force_full_redraw_generation > self.completed_full_redraw_generation
     }
 
@@ -436,7 +455,7 @@ impl OutputPipelineCore {
         }
     }
 
-    fn buffer_age(&self) -> Option<usize> {
+    pub(super) fn buffer_age(&self) -> Option<usize> {
         let last_presented = self.rendered_buffer_present_id[self.render_buffer_index]?;
         let age = self
             .present_count
@@ -445,7 +464,7 @@ impl OutputPipelineCore {
         usize::try_from(age).ok()
     }
 
-    fn last_scene(&self) -> &[SceneItemState] {
+    pub(super) fn last_scene(&self) -> &[SceneItemState] {
         &self.last_scene
     }
 
@@ -454,11 +473,11 @@ impl OutputPipelineCore {
         self.retiring_external_fb = None;
     }
 
-    fn is_waiting_for_flip(&self) -> bool {
+    pub(super) fn is_waiting_for_flip(&self) -> bool {
         matches!(self.phase, PipelinePhase::WaitingForFlip)
     }
 
-    fn allocate_submission_id(&mut self) -> u64 {
+    pub(super) fn allocate_submission_id(&mut self) -> u64 {
         let id = if self.next_submission_id == 0 { 1 } else { self.next_submission_id };
         self.next_submission_id = id.wrapping_add(1);
         if self.next_submission_id == 0 {
@@ -477,7 +496,7 @@ impl OutputPipelineCore {
         })
     }
 
-    fn mark_frame_submitted(&mut self, frame: SubmittedFrame) {
+    pub(super) fn mark_frame_submitted(&mut self, frame: SubmittedFrame) {
         self.phase = PipelinePhase::WaitingForFlip;
         self.waiting_for_flip_since = Some(Instant::now());
         self.in_flight_frame = Some(frame);
@@ -490,7 +509,10 @@ impl OutputPipelineCore {
         self.retiring_cursor_slot = self.displayed_cursor_slot.take();
     }
 
-    fn finish_page_flip(&mut self, submission_token: u64) -> Option<CompletedSubmission> {
+    pub(super) fn finish_page_flip(
+        &mut self,
+        submission_token: u64,
+    ) -> Option<CompletedSubmission> {
         if self.in_flight_submission_id() != Some(submission_token) {
             return None;
         }
@@ -517,7 +539,7 @@ impl OutputPipelineCore {
                 self.last_scene = submission.scene.clone();
                 self.last_surface_revisions =
                     submission.surface_revisions.iter().copied().collect();
-                self.last_submission_had_effects = submission.had_effects;
+                self.last_effects = submission.effects.clone();
                 self.displayed_external_fb = None;
                 self.displayed_cursor_slot = cursor_slot;
                 let submitted_gen = self.submitted_full_redraw_generation.take();
@@ -547,7 +569,7 @@ impl OutputPipelineCore {
                 self.last_scene = submission.scene.clone();
                 self.last_surface_revisions =
                     submission.surface_revisions.iter().copied().collect();
-                self.last_submission_had_effects = false;
+                self.last_effects.clear();
                 self.displayed_external_fb = Some(scanout);
                 self.displayed_cursor_slot = cursor_slot;
                 self.rendered_buffer_present_id = [None, None];
@@ -614,7 +636,7 @@ mod tests {
             surface_revisions: Vec::new(),
             presentation_feedbacks: Vec::new(),
             zero_copy: false,
-            had_effects: false,
+            effects: Vec::new(),
             scene_build_duration: std::time::Duration::ZERO,
             render_submit_duration: std::time::Duration::ZERO,
             commit_duration: std::time::Duration::ZERO,

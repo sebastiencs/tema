@@ -71,7 +71,8 @@ pub(super) fn collect_output_render_plan(
     super::scale_scene_items(&mut items, output_scale);
     super::scale_scene_items(&mut software_cursor_items, output_scale);
     super::scale_recorded_frame_elements(&mut frame_elements, output_scale);
-    let mut frame = {
+    let live_workspace_transition = state.output_has_live_workspace_transition(logical_output_id);
+    let frame = {
         let drm = state.drm.get_mut(drm_id);
         build_frame_plan(
             drm.output_mut(drm_crtc_id)
@@ -81,14 +82,9 @@ pub(super) fn collect_output_render_plan(
             frame_elements,
             cursor_plane,
             false,
+            live_workspace_transition,
         )
     };
-    if state.output_has_live_workspace_transition(logical_output_id) {
-        let drm = state.drm.get(drm_id);
-        if let Some(bounds) = drm.output(drm_crtc_id).map(|output| output.output_bounds()) {
-            damage_live_workspace_transition(&mut frame.damage, true, bounds);
-        }
-    }
     let captured_frame_callbacks =
         super::take_plan_frame_callbacks(state, logical_output_id, &frame.in_frame_surfaces);
     // The frame scene is already physical, so it must not be matched against the
@@ -110,8 +106,32 @@ pub(super) fn build_frame_plan(
     frame_elements: Vec<super::RecordedFrameElement>,
     cursor_plane: Option<super::CursorPlaneCandidate>,
     protected: bool,
+    live_workspace_transition: bool,
 ) -> super::FramePlan {
-    let output_bounds = output.output_bounds();
+    build_frame_plan_with_core(
+        output.output_bounds(),
+        output.pending_modeset.is_some(),
+        output.pipeline.core_mut(),
+        items,
+        software_cursor_items,
+        frame_elements,
+        cursor_plane,
+        protected,
+        live_workspace_transition,
+    )
+}
+
+pub(super) fn build_frame_plan_with_core(
+    output_bounds: RectI,
+    pending_modeset: bool,
+    core: &mut super::output_pipeline::OutputPipelineCore,
+    items: Vec<super::SceneItem>,
+    software_cursor_items: Vec<super::SceneItem>,
+    frame_elements: Vec<super::RecordedFrameElement>,
+    cursor_plane: Option<super::CursorPlaneCandidate>,
+    protected: bool,
+    live_workspace_transition: bool,
+) -> super::FramePlan {
     let mut items = items;
     let mut software_cursor_items = software_cursor_items;
     let mut frame_elements = frame_elements;
@@ -125,67 +145,87 @@ pub(super) fn build_frame_plan(
     );
     let (scene, in_frame_surfaces, presentation_feedbacks, surface_revisions) =
         super::collect_submission_metadata(&items, &software_cursor_items);
-    let has_effects = frame_elements
+    let current_effects = collect_recorded_effects(&frame_elements);
+    let blurs: Vec<(RectI, RectI)> = frame_elements
         .iter()
-        .any(|element| matches!(element, super::RecordedFrameElement::Effect { .. }));
-    let mut base_damage = scene_change_damage(
+        .filter_map(|element| match element {
+            super::RecordedFrameElement::Effect { element, .. } => {
+                blur_padded_bounds(element, output_bounds)
+            }
+            super::RecordedFrameElement::Texture { .. } => None,
+        })
+        .collect();
+
+    let mut history_damage = scene_change_damage(
         output_bounds,
         &items,
-        output.pipeline.last_scene(),
-        has_effects,
-        output.pipeline.last_submission_had_effects(),
-        output.pipeline.force_full_redraw(),
+        core.last_scene(),
+        &current_effects,
+        core.last_effects(),
+        core.force_full_redraw(),
     );
     // Animation invalidation is snapshotted before buffer-age accumulation so a later
     // queue during this frame stays in the next generation.
-    base_damage.add_region(&output.pipeline.snapshot_pending_damage());
-    base_damage = output.accumulate_damage_from_age(&base_damage);
-    base_damage.intersect_rect(output_bounds);
-    if !presentation_feedbacks.is_empty()
-        && cursor_plane.is_none()
-        && !scene.is_empty()
-        && base_damage.is_empty()
-    {
-        base_damage.add_rect(output_bounds);
-    }
-    for item in &items {
-        if item.sample_damage_padding <= 0 {
-            continue;
-        }
-        let mut padded_item_damage = base_damage.clone();
-        padded_item_damage.intersect_rect(item.state.bounds);
-        if padded_item_damage.is_empty() {
-            continue;
-        }
-        padded_item_damage.expand(item.sample_damage_padding);
-        padded_item_damage.intersect_rect(item.state.bounds);
-        base_damage.add_region(&padded_item_damage);
-    }
+    history_damage.add_region(&core.snapshot_pending_damage());
+    damage_live_workspace_transition(&mut history_damage, live_workspace_transition, output_bounds);
+    history_damage.intersect_rect(output_bounds);
+    expand_damage_for_padding_and_blurs(&mut history_damage, &items, &blurs, output_bounds, false);
 
-    if has_effects {
-        for item in &mut items {
-            let mut visible_damage = base_damage.clone();
-            visible_damage.intersect_rect(item.state.bounds);
-            item.damage = visible_damage;
-        }
+    let render_damage = if history_damage.is_empty()
+        && cursor_plane.is_none()
+        && !core.has_displayed_cursor_slot()
+        && presentation_feedbacks.is_empty()
+        && !core.force_full_redraw()
+    {
+        DamageRegion::new()
     } else {
-        let mut occluded = crate::region::DamageRegion::new();
-        for item in items.iter_mut().rev() {
-            let mut visible_damage = base_damage.clone();
-            visible_damage.intersect_rect(item.state.bounds);
-            visible_damage.subtract_region(&occluded);
-            item.damage = visible_damage;
-            if item.opaque {
-                occluded.add_region(&item.opaque_region);
+        let mut render_damage =
+            core.accumulate_damage_from_age(history_damage.clone(), output_bounds);
+        render_damage.intersect_rect(output_bounds);
+        if !presentation_feedbacks.is_empty()
+            && cursor_plane.is_none()
+            && !scene.is_empty()
+            && render_damage.is_empty()
+        {
+            render_damage.add_rect(output_bounds);
+        }
+        expand_damage_for_padding_and_blurs(
+            &mut render_damage,
+            &items,
+            &blurs,
+            output_bounds,
+            true,
+        );
+        render_damage
+    };
+
+    let mut occluded = DamageRegion::new();
+    for element in frame_elements.iter().rev() {
+        match element {
+            super::RecordedFrameElement::Texture { item_index, .. } => {
+                let item = &mut items[*item_index];
+                let mut visible_damage = render_damage.clone();
+                visible_damage.intersect_rect(item.state.bounds);
+                visible_damage.subtract_region(&occluded);
+                item.damage = visible_damage;
+                if item.opaque {
+                    occluded.add_region(&item.opaque_region);
+                }
+            }
+            super::RecordedFrameElement::Effect { element, .. } => {
+                if let Some((_, padded_rect)) = blur_padded_bounds(element, output_bounds) {
+                    if render_damage.intersects_rect(padded_rect) {
+                        occluded.subtract_rect(padded_rect);
+                    }
+                }
             }
         }
     }
 
-    let scanout_blocked =
-        super::direct_scanout_blocked(output.pending_modeset.is_some(), protected);
+    let scanout_blocked = super::direct_scanout_blocked(pending_modeset, protected);
     // Item bounds are already framebuffer pixels. Direct scanout programs both
     // CRTC and SRC from that size, so the client buffer has to be the mode size.
-    let sole_fullscreen = !has_effects
+    let sole_fullscreen = current_effects.is_empty()
         && items.len() == 1
         && items[0].state.bounds == output_bounds
         && !super::scene_item_requires_compositor_compositing(&items[0])
@@ -194,7 +234,7 @@ pub(super) fn build_frame_plan(
     // here would send feedback again on every frame.
     let scanout_candidate =
         if !scanout_blocked && sole_fullscreen { items[0].state.surface_key } else { None };
-    let direct_scanout = if scanout_candidate.is_some() && !output.pipeline.is_waiting_for_flip() {
+    let direct_scanout = if scanout_candidate.is_some() && !core.is_waiting_for_flip() {
         let bounds = items[0].state.bounds;
         let sync = items[0].sync.clone();
         let release_token = items[0].release_token.clone();
@@ -219,15 +259,17 @@ pub(super) fn build_frame_plan(
         in_frame_surfaces,
         surface_revisions,
         presentation_feedbacks,
-        damage: base_damage,
+        damage: render_damage,
+        history_damage,
+        effects: current_effects,
         direct_scanout,
         scanout_candidate,
         cursor_plane,
         preserve_contents: crate::ENABLE_DAMAGE
-            && output.preserve_render_buffer_contents()
-            && !output.pipeline.force_full_redraw()
-            && !has_effects,
+            && core.preserve_render_buffer_contents()
+            && !core.force_full_redraw(),
         protected,
+        live_workspace_transition,
     }
 }
 
@@ -301,6 +343,7 @@ fn collect_protected_output_render_plan(
             frame_elements,
             cursor_plane,
             true,
+            false,
         )
     };
     let captured_frame_callbacks =
@@ -391,19 +434,170 @@ fn scene_order(scene: &[super::SceneItemState]) -> Vec<super::SceneItemKey> {
     scene.iter().map(|item| item.key).collect()
 }
 
+fn collect_recorded_effects(
+    frame_elements: &[super::RecordedFrameElement],
+) -> Vec<super::RecordedEffectState> {
+    let mut effects = Vec::new();
+    let mut texture_count = 0usize;
+    for element in frame_elements {
+        match element {
+            super::RecordedFrameElement::Texture { .. } => {
+                texture_count += 1;
+            }
+            super::RecordedFrameElement::Effect { phase, element } => {
+                effects.push(super::RecordedEffectState {
+                    phase: *phase,
+                    after_texture_count: texture_count,
+                    element: element.clone(),
+                });
+            }
+        }
+    }
+    effects
+}
+
+fn effect_damage_bounds(element: &crate::render::EffectElement) -> Option<RectI> {
+    match element {
+        crate::render::EffectElement::WindowBorder { ring, .. } => Some(ring.outer.outer_rect),
+        crate::render::EffectElement::WindowShadow { clip, style, .. } => {
+            crate::render::shadow_geometry(*clip, *style).map(|geometry| geometry.bounds)
+        }
+        crate::render::EffectElement::DimOverlay { clip, .. } => Some(clip.outer_rect),
+        crate::render::EffectElement::WindowBlurBackdrop { ring, .. } => {
+            Some(ring.outer.outer_rect)
+        }
+        crate::render::EffectElement::SurfaceBlurBackdrop { region, .. } => Some(region.bounds),
+    }
+}
+
+fn blur_padded_bounds(
+    element: &crate::render::EffectElement,
+    output_bounds: RectI,
+) -> Option<(RectI, RectI)> {
+    let (raw_rect, style) = match element {
+        crate::render::EffectElement::WindowBlurBackdrop { ring, style, .. } => {
+            (ring.outer.outer_rect, style)
+        }
+        crate::render::EffectElement::SurfaceBlurBackdrop { region, style, .. } => {
+            (region.bounds, style)
+        }
+        crate::render::EffectElement::WindowBorder { .. }
+        | crate::render::EffectElement::WindowShadow { .. }
+        | crate::render::EffectElement::DimOverlay { .. } => return None,
+    };
+    let output_effect_rect = raw_rect.intersection(output_bounds)?;
+    let padded_rect =
+        crate::render::padded_blur_rect(raw_rect, *style)?.intersection(output_bounds)?;
+    Some((output_effect_rect, padded_rect))
+}
+
+fn effect_change_damage(
+    current: &[super::RecordedEffectState],
+    previous: &[super::RecordedEffectState],
+) -> DamageRegion {
+    let mut damage = DamageRegion::new();
+    if current == previous {
+        return damage;
+    }
+    let mut matched = vec![false; previous.len()];
+    for current_effect in current {
+        if let Some(index) = previous
+            .iter()
+            .enumerate()
+            .position(|(index, previous_effect)| {
+                !matched[index] && previous_effect == current_effect
+            })
+        {
+            matched[index] = true;
+        } else if let Some(bounds) = effect_damage_bounds(&current_effect.element) {
+            damage.add_rect(bounds);
+        }
+    }
+    for (index, previous_effect) in previous.iter().enumerate() {
+        if !matched[index] {
+            if let Some(bounds) = effect_damage_bounds(&previous_effect.element) {
+                damage.add_rect(bounds);
+            }
+        }
+    }
+    damage
+}
+
+fn expand_sample_padding_for(
+    source: &DamageRegion,
+    items: &[super::SceneItem],
+    output_bounds: RectI,
+) -> DamageRegion {
+    let mut padded = DamageRegion::new();
+    for item in items {
+        if item.sample_damage_padding <= 0 {
+            continue;
+        }
+        let mut hit = source.clone();
+        hit.intersect_rect(item.state.bounds);
+        if hit.is_empty() {
+            continue;
+        }
+        hit.expand(item.sample_damage_padding);
+        hit.intersect_rect(item.state.bounds);
+        hit.intersect_rect(output_bounds);
+        padded.add_region(&hit);
+    }
+    padded
+}
+
+/// Expands `region` once for `sample_damage_padding`, then iterates blur activation to a
+/// fixed point without ever re-padding already-padded regions (0 extra iterations when no
+/// blur is hit, and at most `blurs.len() + 1` iterations overall).
+/// `expand_to_padded = false` adds each hit blur's `output_effect_rect` (for `history_damage`);
+/// `expand_to_padded = true` adds each hit blur's `padded_rect` (for `render_damage`).
+fn expand_damage_for_padding_and_blurs(
+    region: &mut DamageRegion,
+    items: &[super::SceneItem],
+    blurs: &[(RectI, RectI)],
+    output_bounds: RectI,
+    expand_to_padded: bool,
+) {
+    if region.is_empty() {
+        return;
+    }
+    let initial_pad = expand_sample_padding_for(region, items, output_bounds);
+    region.add_region(&initial_pad);
+    if blurs.is_empty() {
+        return;
+    }
+    let mut active = vec![false; blurs.len()];
+    loop {
+        let mut added = DamageRegion::new();
+        for (index, &(effect_rect, padded_rect)) in blurs.iter().enumerate() {
+            if active[index] || !region.intersects_rect(padded_rect) {
+                continue;
+            }
+            active[index] = true;
+            added.add_rect(if expand_to_padded { padded_rect } else { effect_rect });
+        }
+        if added.is_empty() {
+            break;
+        }
+        region.add_region(&added);
+        let newly_padded = expand_sample_padding_for(&added, items, output_bounds);
+        region.add_region(&newly_padded);
+    }
+    region.intersect_rect(output_bounds);
+}
+
 pub(super) fn scene_change_damage(
     output_bounds: RectI,
     items: &[super::SceneItem],
     last_scene: &[super::SceneItemState],
-    has_effects: bool,
-    had_effects_last_frame: bool,
+    current_effects: &[super::RecordedEffectState],
+    last_effects: &[super::RecordedEffectState],
     force_full_redraw: bool,
 ) -> DamageRegion {
     let mut base_damage = DamageRegion::new();
     let current_order: Vec<_> = items.iter().map(|item| item.state.key).collect();
     let previous_order = scene_order(last_scene);
-    if super::effect_transition_requires_full_redraw(has_effects, had_effects_last_frame)
-        || !crate::ENABLE_DAMAGE
+    if !crate::ENABLE_DAMAGE
         || force_full_redraw
         || current_order != previous_order
         || items.len() != last_scene.len()
@@ -432,6 +626,7 @@ pub(super) fn scene_change_damage(
             base_damage.add_region(&current.damage);
         }
     }
+    base_damage.add_region(&effect_change_damage(current_effects, last_effects));
     base_damage
 }
 
@@ -551,8 +746,7 @@ mod tests {
         let last_scene: Vec<_> = first.iter().map(|item| item.state.clone()).collect();
         let current = vec![content(), secondary_cursor(RectI::new(100, 50, 24, 24).unwrap())];
 
-        let damage =
-            scene_change_damage(output_bounds(), &current, &last_scene, false, false, false);
+        let damage = scene_change_damage(output_bounds(), &current, &last_scene, &[], &[], false);
 
         assert!(damage.intersects_rect(RectI::new(10, 10, 24, 24).unwrap()));
         assert!(damage.intersects_rect(RectI::new(100, 50, 24, 24).unwrap()));
@@ -570,14 +764,8 @@ mod tests {
         );
         let mut current = item(1, bounds, 128, super::super::SceneItemMask::None, bounds);
         current.damage = DamageRegion::new();
-        let damage = scene_change_damage(
-            output_bounds(),
-            &[current],
-            &[previous.state],
-            false,
-            false,
-            false,
-        );
+        let damage =
+            scene_change_damage(output_bounds(), &[current], &[previous.state], &[], &[], false);
         assert!(damage.intersects_rect(bounds));
         assert!(!covers_output(&damage));
     }
@@ -590,14 +778,8 @@ mod tests {
         current.damage = DamageRegion::new();
         current.alpha_multiplier = 1;
         current.state.alpha_multiplier = 1;
-        let damage = scene_change_damage(
-            output_bounds(),
-            &[current],
-            &[previous.state],
-            false,
-            false,
-            false,
-        );
+        let damage =
+            scene_change_damage(output_bounds(), &[current], &[previous.state], &[], &[], false);
         assert!(damage.intersects_rect(bounds));
         assert!(!covers_output(&damage));
     }
@@ -609,14 +791,8 @@ mod tests {
         let mut current = item(1, bounds, 255, super::super::SceneItemMask::None, bounds);
         current.damage = DamageRegion::new();
         current.state.color_description_id = 7;
-        let damage = scene_change_damage(
-            output_bounds(),
-            &[current],
-            &[previous.state],
-            false,
-            false,
-            false,
-        );
+        let damage =
+            scene_change_damage(output_bounds(), &[current], &[previous.state], &[], &[], false);
         assert!(damage.intersects_rect(bounds));
         assert!(!covers_output(&damage));
     }
@@ -628,14 +804,8 @@ mod tests {
         let mut current = item(1, bounds, 255, super::super::SceneItemMask::None, bounds);
         current.damage = DamageRegion::new();
         current.state.render_intent = crate::color::RenderIntent::AbsoluteNoAdaptation;
-        let damage = scene_change_damage(
-            output_bounds(),
-            &[current],
-            &[previous.state],
-            false,
-            false,
-            false,
-        );
+        let damage =
+            scene_change_damage(output_bounds(), &[current], &[previous.state], &[], &[], false);
         assert!(damage.intersects_rect(bounds));
         assert!(!covers_output(&damage));
     }
@@ -658,14 +828,8 @@ mod tests {
             bounds,
         );
         current.damage = DamageRegion::new();
-        let damage = scene_change_damage(
-            output_bounds(),
-            &[current],
-            &[previous.state],
-            false,
-            false,
-            false,
-        );
+        let damage =
+            scene_change_damage(output_bounds(), &[current], &[previous.state], &[], &[], false);
         assert!(damage.intersects_rect(bounds));
         assert!(!covers_output(&damage));
     }
@@ -679,14 +843,8 @@ mod tests {
         let mut current =
             item(1, current_bounds, 255, super::super::SceneItemMask::None, current_bounds);
         current.damage = DamageRegion::new();
-        let damage = scene_change_damage(
-            output_bounds(),
-            &[current],
-            &[previous.state],
-            false,
-            false,
-            false,
-        );
+        let damage =
+            scene_change_damage(output_bounds(), &[current], &[previous.state], &[], &[], false);
         assert!(damage.intersects_rect(previous_bounds));
         assert!(damage.intersects_rect(current_bounds));
         assert!(!covers_output(&damage));
@@ -702,8 +860,8 @@ mod tests {
             output_bounds(),
             &[current],
             &[previous.state.clone()],
-            false,
-            false,
+            &[],
+            &[],
             false,
         );
         assert!(damage.intersects_rect(client));
@@ -715,22 +873,32 @@ mod tests {
     fn effects_and_direct_scanout_transitions_redraw_the_output() {
         let bounds = RectI::new(10, 10, 40, 30).unwrap();
         let previous = item(1, bounds, 255, super::super::SceneItemMask::None, bounds);
-        let current = item(1, bounds, 255, super::super::SceneItemMask::None, bounds);
+        let mut current = item(1, bounds, 255, super::super::SceneItemMask::None, bounds);
+        current.damage = DamageRegion::new();
+        let effect = super::super::RecordedEffectState {
+            phase: crate::render::FramePhase::Overlay,
+            after_texture_count: 1,
+            element: crate::render::EffectElement::DimOverlay {
+                clip: clip(bounds.x, bounds.y, bounds.width, bounds.height, 0),
+                alpha: 64,
+            },
+        };
         let effects = scene_change_damage(
             output_bounds(),
             &[current],
             &[previous.state.clone()],
-            true,
-            false,
+            &[effect],
+            &[],
             false,
         );
-        assert!(covers_output(&effects));
+        assert!(effects.intersects_rect(bounds));
+        assert!(!covers_output(&effects));
         let scanout = scene_change_damage(
             output_bounds(),
             std::slice::from_ref(&previous),
             &[previous.state.clone()],
-            false,
-            false,
+            &[],
+            &[],
             true,
         );
         assert!(covers_output(&scanout));
@@ -749,8 +917,8 @@ mod tests {
                 item(1, first_bounds, 255, super::super::SceneItemMask::None, first_bounds).state,
                 item(2, second_bounds, 255, super::super::SceneItemMask::None, second_bounds).state,
             ],
-            false,
-            false,
+            &[],
+            &[],
             false,
         );
         assert!(covers_output(&damage));
@@ -936,14 +1104,8 @@ mod tests {
         let previous = cursor_item(previous_bounds, 7);
         let mut current = cursor_item(current_bounds, 7);
         current.damage = DamageRegion::new();
-        let damage = scene_change_damage(
-            output_bounds(),
-            &[current],
-            &[previous.state],
-            false,
-            false,
-            false,
-        );
+        let damage =
+            scene_change_damage(output_bounds(), &[current], &[previous.state], &[], &[], false);
         assert!(damage.intersects_rect(previous_bounds));
         assert!(damage.intersects_rect(current_bounds));
         assert!(!covers_output(&damage));
@@ -1223,5 +1385,558 @@ mod tests {
             logical_render_bounds(&state, output_id),
             Some(RectI::new(1920, 0, 1920, 1080).unwrap())
         );
+    }
+
+    fn submit_composited_and_flip(
+        core: &mut super::super::output_pipeline::OutputPipelineCore,
+        plan: super::super::FramePlan,
+    ) {
+        let id = core.allocate_submission_id();
+        let buffer_index = core.render_buffer_index();
+        let submission = super::super::OutputSubmission {
+            id,
+            output_id: None,
+            scene: plan.scene,
+            in_frame_surfaces: plan.in_frame_surfaces,
+            surface_revisions: plan.surface_revisions,
+            presentation_feedbacks: plan.presentation_feedbacks,
+            zero_copy: false,
+            effects: plan.effects,
+            scene_build_duration: std::time::Duration::ZERO,
+            render_submit_duration: std::time::Duration::ZERO,
+            commit_duration: std::time::Duration::ZERO,
+            submitted_at: std::time::Instant::now(),
+            protected: plan.protected,
+            async_flip: false,
+        };
+        core.mark_frame_submitted(super::super::SubmittedFrame::Composited {
+            buffer_index,
+            damage: plan.history_damage,
+            submission,
+            damage_blob: None,
+            cursor_slot: plan.cursor_plane.map(|cursor| cursor.slot),
+            release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id).is_some());
+    }
+
+    #[test]
+    fn damage_history_records_unaccumulated_damage_and_shrinks_after_full_redraw() {
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+        let bounds = output_bounds();
+        let rect_a = RectI::new(10, 10, 10, 10).unwrap();
+        let rect_b = RectI::new(60, 10, 10, 10).unwrap();
+        let unrelated = RectI::new(150, 70, 10, 10).unwrap();
+        let make_frame = |damage: RectI| {
+            let elements = vec![super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 0,
+            }];
+            (vec![item(1, bounds, u8::MAX, super::super::SceneItemMask::None, damage)], elements)
+        };
+
+        let (items1, elems1) = make_frame(bounds);
+        let plan1 = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            items1,
+            Vec::new(),
+            elems1,
+            None,
+            false,
+            false,
+        );
+        assert!(plan1.history_damage.covers_rect(bounds));
+        assert!(plan1.damage.covers_rect(bounds));
+        submit_composited_and_flip(&mut core, plan1);
+
+        let (items2, elems2) = make_frame(rect_a);
+        let plan2 = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            items2,
+            Vec::new(),
+            elems2,
+            None,
+            false,
+            false,
+        );
+        assert!(plan2.history_damage.covers_rect(rect_a));
+        assert!(!plan2.history_damage.intersects_rect(unrelated));
+        // Second buffer has never been rendered yet (age is None), so render_damage is full.
+        assert!(plan2.damage.covers_rect(bounds));
+        submit_composited_and_flip(&mut core, plan2);
+
+        let (items3, elems3) = make_frame(rect_b);
+        let plan3 = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            items3,
+            Vec::new(),
+            elems3,
+            None,
+            false,
+            false,
+        );
+        assert!(plan3.history_damage.covers_rect(rect_b));
+        assert!(!plan3.history_damage.intersects_rect(rect_a));
+        assert!(!plan3.history_damage.intersects_rect(unrelated));
+        assert!(plan3.damage.covers_rect(rect_a));
+        assert!(plan3.damage.covers_rect(rect_b));
+        assert!(!plan3.damage.intersects_rect(unrelated));
+    }
+
+    #[test]
+    fn hardware_cursor_movement_keeps_scene_unchanged_and_produces_no_full_redraw() {
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+        let bounds = output_bounds();
+        let win_bounds = RectI::new(10, 10, 100, 80).unwrap();
+        let make_window = || {
+            let mut w = item(1, win_bounds, u8::MAX, super::super::SceneItemMask::None, win_bounds);
+            w.damage = DamageRegion::new();
+            w
+        };
+        let make_surface_cursor = |x: i32, y: i32| {
+            let rect = RectI::new(x, y, 24, 24).unwrap();
+            let mut c = item(99, rect, u8::MAX, super::super::SceneItemMask::None, rect);
+            c.damage = DamageRegion::new();
+            c.state_has_alpha = true;
+            c
+        };
+        let make_plane = |x: i32, y: i32| {
+            Some(super::super::CursorPlaneCandidate {
+                x,
+                y,
+                slot: 0,
+                completion: crate::render::RenderCompletion {
+                    in_fence_fd: None,
+                    used_blocking_fallback: false,
+                },
+            })
+        };
+        let elems = || {
+            vec![super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 0,
+            }]
+        };
+
+        let plan1 = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            vec![make_window()],
+            vec![make_surface_cursor(10, 10)],
+            elems(),
+            make_plane(10, 10),
+            false,
+            false,
+        );
+        assert_eq!(plan1.scene.len(), 1);
+        assert_eq!(plan1.scene[0].key, super::super::SceneItemKey::Surface(surface_key(1)));
+        submit_composited_and_flip(&mut core, plan1);
+
+        let plan2 = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            vec![make_window()],
+            vec![make_surface_cursor(80, 50)],
+            elems(),
+            make_plane(80, 50),
+            false,
+            false,
+        );
+        assert!(plan2.history_damage.is_empty());
+        assert_eq!(plan2.scene.len(), 1);
+        assert_eq!(plan2.scene[0].key, super::super::SceneItemKey::Surface(surface_key(1)));
+        submit_composited_and_flip(&mut core, plan2);
+
+        let plan3 = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            vec![make_window()],
+            vec![make_surface_cursor(120, 60)],
+            elems(),
+            make_plane(120, 60),
+            false,
+            false,
+        );
+        assert!(plan3.history_damage.is_empty());
+        assert!(plan3.damage.is_empty());
+    }
+
+    #[test]
+    fn effect_add_remove_and_color_change_damage_only_effect_bounds() {
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+        let bounds = output_bounds();
+        let border_rect = RectI::new(10, 10, 40, 30).unwrap();
+        let make_window = || {
+            let mut w = item(1, bounds, u8::MAX, super::super::SceneItemMask::None, bounds);
+            w.damage = DamageRegion::new();
+            w
+        };
+        let make_border =
+            |color: crate::config::RgbaColor| super::super::RecordedFrameElement::Effect {
+                phase: crate::render::FramePhase::OverWindow,
+                element: crate::render::EffectElement::WindowBorder {
+                    ring: crate::render::RoundedRing {
+                        outer: clip(10, 10, 40, 30, 0),
+                        inner: clip(12, 12, 36, 26, 0),
+                    },
+                    gradient: crate::render::BorderGradient {
+                        start_color: color,
+                        end_color: color,
+                        angle_degrees: 0,
+                    },
+                    alpha: u8::MAX,
+                },
+            };
+        let base_elems = || {
+            vec![super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 0,
+            }]
+        };
+
+        // Warm both buffers without effects.
+        let plan1 = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            vec![make_window()],
+            Vec::new(),
+            base_elems(),
+            None,
+            false,
+            false,
+        );
+        submit_composited_and_flip(&mut core, plan1);
+        let plan2 = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            vec![make_window()],
+            Vec::new(),
+            base_elems(),
+            None,
+            false,
+            false,
+        );
+        submit_composited_and_flip(&mut core, plan2);
+
+        // Add border effect.
+        let mut elems3 = base_elems();
+        elems3.push(make_border(crate::config::RgbaColor::new(255, 0, 0, 255)));
+        let plan3 = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            vec![make_window()],
+            Vec::new(),
+            elems3,
+            None,
+            false,
+            false,
+        );
+        assert!(plan3.history_damage.covers_rect(border_rect));
+        assert!(!covers_output(&plan3.history_damage));
+        assert!(plan3.damage.covers_rect(border_rect));
+        assert!(!covers_output(&plan3.damage));
+        assert!(plan3.preserve_contents);
+        submit_composited_and_flip(&mut core, plan3);
+
+        // Recolor border effect.
+        let mut elems4 = base_elems();
+        elems4.push(make_border(crate::config::RgbaColor::new(0, 255, 0, 255)));
+        let plan4 = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            vec![make_window()],
+            Vec::new(),
+            elems4,
+            None,
+            false,
+            false,
+        );
+        assert!(plan4.history_damage.covers_rect(border_rect));
+        assert!(!covers_output(&plan4.history_damage));
+        assert!(!covers_output(&plan4.damage));
+        assert!(plan4.preserve_contents);
+        submit_composited_and_flip(&mut core, plan4);
+
+        // Remove border effect.
+        let plan5 = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            vec![make_window()],
+            Vec::new(),
+            base_elems(),
+            None,
+            false,
+            false,
+        );
+        assert!(plan5.history_damage.covers_rect(border_rect));
+        assert!(!covers_output(&plan5.history_damage));
+        assert!(!covers_output(&plan5.damage));
+        assert!(plan5.preserve_contents);
+    }
+
+    #[test]
+    fn blur_damage_expands_to_fixed_point_and_unculls_backdrop_only_when_intersected() {
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+        let bounds = RectI::new(0, 0, 400, 300).unwrap();
+        let blur_style = crate::render::BlurVisualStyle { radius: 2, passes: 1 };
+        let blur1_rect = RectI::new(100, 100, 40, 40).unwrap();
+        let blur2_rect = RectI::new(150, 100, 40, 40).unwrap();
+        // padding = 2 * 1 * 4 = 8
+        let padded_rect1 = RectI::new(92, 92, 56, 56).unwrap();
+        let padded_rect2 = RectI::new(142, 92, 56, 56).unwrap();
+        let occluder_rect = RectI::new(90, 90, 120, 70).unwrap();
+        let small_rect = RectI::new(0, 0, 30, 30).unwrap();
+
+        let make_scene = |small_damage: Option<RectI>, occluder_damage: Option<RectI>| {
+            let mut deep = item(1, bounds, u8::MAX, super::super::SceneItemMask::None, bounds);
+            deep.damage = DamageRegion::new();
+            deep.opaque = true;
+            deep.opaque_region = DamageRegion::from_rect(bounds);
+
+            let mut upper = item(2, bounds, u8::MAX, super::super::SceneItemMask::None, bounds);
+            upper.damage = DamageRegion::new();
+            upper.opaque = true;
+            upper.opaque_region = DamageRegion::from_rect(bounds);
+
+            let mut occluder =
+                item(3, occluder_rect, u8::MAX, super::super::SceneItemMask::None, occluder_rect);
+            occluder.damage = occluder_damage
+                .map(DamageRegion::from_rect)
+                .unwrap_or_default();
+            occluder.opaque = true;
+            occluder.opaque_region = DamageRegion::from_rect(occluder_rect);
+
+            let mut small =
+                item(4, small_rect, u8::MAX, super::super::SceneItemMask::None, small_rect);
+            small.damage = small_damage
+                .map(DamageRegion::from_rect)
+                .unwrap_or_default();
+            small.sample_damage_padding = 2;
+
+            let elements = vec![
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::Content,
+                    item_index: 0,
+                },
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::Content,
+                    item_index: 1,
+                },
+                super::super::RecordedFrameElement::Effect {
+                    phase: crate::render::FramePhase::UnderWindow,
+                    element: crate::render::EffectElement::WindowBlurBackdrop {
+                        ring: crate::render::RoundedRing {
+                            outer: clip(
+                                blur1_rect.x,
+                                blur1_rect.y,
+                                blur1_rect.width,
+                                blur1_rect.height,
+                                0,
+                            ),
+                            inner: clip(
+                                blur1_rect.x,
+                                blur1_rect.y,
+                                blur1_rect.width,
+                                blur1_rect.height,
+                                0,
+                            ),
+                        },
+                        style: blur_style,
+                        alpha: u8::MAX,
+                    },
+                },
+                super::super::RecordedFrameElement::Effect {
+                    phase: crate::render::FramePhase::UnderWindow,
+                    element: crate::render::EffectElement::WindowBlurBackdrop {
+                        ring: crate::render::RoundedRing {
+                            outer: clip(
+                                blur2_rect.x,
+                                blur2_rect.y,
+                                blur2_rect.width,
+                                blur2_rect.height,
+                                0,
+                            ),
+                            inner: clip(
+                                blur2_rect.x,
+                                blur2_rect.y,
+                                blur2_rect.width,
+                                blur2_rect.height,
+                                0,
+                            ),
+                        },
+                        style: blur_style,
+                        alpha: u8::MAX,
+                    },
+                },
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::Content,
+                    item_index: 2,
+                },
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::Content,
+                    item_index: 3,
+                },
+            ];
+
+            (vec![deep, upper, occluder, small], elements)
+        };
+
+        // Warm both buffers.
+        let (items1, elems1) = make_scene(None, None);
+        let plan1 = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            items1,
+            Vec::new(),
+            elems1,
+            None,
+            false,
+            false,
+        );
+        submit_composited_and_flip(&mut core, plan1);
+        let (items2, elems2) = make_scene(None, None);
+        let plan2 = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            items2,
+            Vec::new(),
+            elems2,
+            None,
+            false,
+            false,
+        );
+        submit_composited_and_flip(&mut core, plan2);
+
+        // Disjoint damage on item 3: blurs stay inactive, occluder still hides upper backdrop,
+        // and sample_damage_padding expands once without compounding.
+        let (items3, elems3) = make_scene(Some(RectI::new(14, 14, 4, 4).unwrap()), None);
+        let plan3 = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            items3,
+            Vec::new(),
+            elems3,
+            None,
+            false,
+            false,
+        );
+        assert!(plan3
+            .history_damage
+            .covers_rect(RectI::new(12, 12, 8, 8).unwrap()));
+        assert!(!plan3
+            .history_damage
+            .intersects_rect(RectI::new(10, 10, 2, 2).unwrap()));
+        assert!(plan3
+            .damage
+            .covers_rect(RectI::new(10, 10, 12, 12).unwrap()));
+        assert!(!plan3
+            .damage
+            .intersects_rect(RectI::new(8, 8, 2, 2).unwrap()));
+        assert!(!plan3.damage.intersects_rect(padded_rect1));
+        assert!(!plan3.damage.intersects_rect(padded_rect2));
+        assert!(!plan3.items[1].damage.intersects_rect(occluder_rect));
+        submit_composited_and_flip(&mut core, plan3);
+
+        // Damage inside blur1's padding margin (outside blur1_rect) expands render_damage to
+        // padded_rect1 and cascades to padded_rect2, unculling upper backdrop (item 1) beneath
+        // the blurs while upper still occludes deep (item 0).
+        let margin_hit = RectI::new(93, 93, 2, 2).unwrap();
+        let (items4, elems4) = make_scene(None, Some(margin_hit));
+        let plan4 = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            items4,
+            Vec::new(),
+            elems4,
+            None,
+            false,
+            false,
+        );
+        assert!(plan4.history_damage.covers_rect(blur1_rect));
+        assert!(!plan4.history_damage.intersects_rect(blur2_rect));
+        assert!(plan4.damage.covers_rect(padded_rect1));
+        assert!(plan4.damage.covers_rect(padded_rect2));
+        assert!(plan4.items[1].damage.covers_rect(padded_rect1));
+        assert!(plan4.items[1].damage.covers_rect(padded_rect2));
+        assert!(!plan4.items[0].damage.intersects_rect(padded_rect1));
+        assert!(!plan4.items[0].damage.intersects_rect(padded_rect2));
+    }
+
+    #[test]
+    fn idle_frame_with_nonempty_history_produces_empty_render_damage_for_no_present() {
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+        let bounds = output_bounds();
+        let rect_a = RectI::new(10, 10, 10, 10).unwrap();
+        let make_frame = |damage: Option<RectI>| {
+            let mut win = item(1, bounds, u8::MAX, super::super::SceneItemMask::None, bounds);
+            win.damage = damage.map(DamageRegion::from_rect).unwrap_or_default();
+            let elements = vec![super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 0,
+            }];
+            (vec![win], elements)
+        };
+
+        let (items1, elems1) = make_frame(Some(bounds));
+        let plan1 = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            items1,
+            Vec::new(),
+            elems1,
+            None,
+            false,
+            false,
+        );
+        submit_composited_and_flip(&mut core, plan1);
+
+        let (items2, elems2) = make_frame(Some(rect_a));
+        let plan2 = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            items2,
+            Vec::new(),
+            elems2,
+            None,
+            false,
+            false,
+        );
+        assert!(plan2.history_damage.covers_rect(rect_a));
+        submit_composited_and_flip(&mut core, plan2);
+
+        let (items3, elems3) = make_frame(None);
+        let plan3 = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            items3,
+            Vec::new(),
+            elems3,
+            None,
+            false,
+            false,
+        );
+        assert!(plan3.history_damage.is_empty());
+        assert!(plan3.damage.is_empty());
     }
 }

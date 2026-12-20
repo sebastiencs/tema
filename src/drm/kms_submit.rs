@@ -1,7 +1,7 @@
 use crate::{region::DamageRegion, state::OutputId, sync::BufferReleaseToken};
 
 use super::{
-    CursorPlaneCandidate, DirectScanoutCandidate, Drm, SceneItemState,
+    CursorPlaneCandidate, DirectScanoutCandidate, Drm, RecordedEffectState, SceneItemState,
     SubmissionPresentationFeedback, SubmittedFrameRegistration, SurfaceKey,
 };
 
@@ -10,6 +10,7 @@ pub(super) fn submit_render_buffer(
     drm_crtc_id: u32,
     render_completion: &crate::render::RenderCompletion,
     damage: &DamageRegion,
+    history_damage: &DamageRegion,
     output_id: Option<OutputId>,
     scene: Vec<SceneItemState>,
     in_frame_surfaces: Vec<SurfaceKey>,
@@ -17,7 +18,7 @@ pub(super) fn submit_render_buffer(
     presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
     cursor_plane: Option<CursorPlaneCandidate>,
     release_tokens: Vec<BufferReleaseToken>,
-    had_effects: bool,
+    effects: Vec<RecordedEffectState>,
     scene_build_duration: std::time::Duration,
     render_started_at: std::time::Instant,
     protected: bool,
@@ -27,6 +28,7 @@ pub(super) fn submit_render_buffer(
         drm_crtc_id,
         render_completion,
         damage,
+        history_damage,
         output_id,
         scene,
         in_frame_surfaces,
@@ -34,7 +36,7 @@ pub(super) fn submit_render_buffer(
         presentation_feedbacks,
         cursor_plane,
         release_tokens,
-        had_effects,
+        effects,
         scene_build_duration,
         render_started_at,
         protected,
