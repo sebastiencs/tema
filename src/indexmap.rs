@@ -450,6 +450,38 @@ impl Grab<ObjectId, Box<dyn Object>> {
     }
 }
 
+pub trait DisjointObjectKeys {
+    type Output<'a>;
+
+    fn try_ref_mut<'a>(
+        self,
+        objects: &'a mut IndexMap<ObjectId, Box<dyn Object>>,
+    ) -> Option<Self::Output<'a>>;
+}
+
+macro_rules! impl_disjoint_object_keys {
+    ($($name:ident : $key:ident),+ $(,)?) => {
+        impl<$($key: crate::object::IdToObject),+> DisjointObjectKeys
+            for ($(crate::clients::Resolved<$key>,)+)
+        {
+            type Output<'a> = ($(&'a mut $key::Object,)+);
+
+            fn try_ref_mut<'a>(
+                self,
+                objects: &'a mut IndexMap<ObjectId, Box<dyn Object>>,
+            ) -> Option<Self::Output<'a>> {
+                let ($($name,)+) = self;
+                let [$($name,)+] = objects.get_disjoint_mut([$($name.object_id(),)+])?;
+                Some(($($name.downcast_mut::<$key::Object>()?,)+))
+            }
+        }
+    };
+}
+
+impl_disjoint_object_keys!(a: A, b: B);
+impl_disjoint_object_keys!(a: A, b: B, c: C);
+impl_disjoint_object_keys!(a: A, b: B, c: C, d: D);
+
 impl IndexMap<ObjectId, Box<dyn Object>> {
     pub fn try_ref_object<T: Object>(&self, key: ObjectId) -> Option<&T> {
         self.try_get(key)
@@ -461,15 +493,11 @@ impl IndexMap<ObjectId, Box<dyn Object>> {
             .and_then(|object| object.downcast_mut::<T>())
     }
 
-    pub fn try_ref_objects_mut_2<A: Object, B: Object>(
-        &mut self,
-        a: ObjectId,
-        b: ObjectId,
-    ) -> Option<(&mut A, &mut B)> {
-        let [obj_a, obj_b] = self.get_disjoint_mut([a, b])?;
-        let a = obj_a.downcast_mut::<A>()?;
-        let b = obj_b.downcast_mut::<B>()?;
-        Some((a, b))
+    pub fn try_ref_objects_mut<'a, Keys: DisjointObjectKeys>(
+        &'a mut self,
+        keys: Keys,
+    ) -> Option<Keys::Output<'a>> {
+        keys.try_ref_mut(self)
     }
 
     pub fn try_grab_object<T: Object>(
@@ -497,8 +525,8 @@ mod tests {
     use {
         super::*,
         crate::{
-            clients::{Client, ClientDispatcher, RawRequest},
-            object::RequestResult,
+            clients::{Client, ClientDispatcher, ClientId, RawRequest, Resolved},
+            object::{IdToObject, ObjectWithId, RequestResult},
             protocol_generated::WaylandId,
         },
     };
@@ -523,6 +551,22 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct TestObjAId(WaylandId);
+    impl From<WaylandId> for TestObjAId {
+        fn from(id: WaylandId) -> Self {
+            Self(id)
+        }
+    }
+    impl From<TestObjAId> for WaylandId {
+        fn from(id: TestObjAId) -> Self {
+            id.0
+        }
+    }
+    impl IdToObject for TestObjAId {
+        type Object = TestObjA;
+    }
+
     struct TestObjA(u32);
     impl Object for TestObjA {
         fn id(&self) -> WaylandId {
@@ -538,6 +582,25 @@ mod tests {
         ) -> RequestResult {
             Ok(())
         }
+    }
+    impl ObjectWithId for TestObjA {
+        type Id = TestObjAId;
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct TestObjBId(WaylandId);
+    impl From<WaylandId> for TestObjBId {
+        fn from(id: WaylandId) -> Self {
+            Self(id)
+        }
+    }
+    impl From<TestObjBId> for WaylandId {
+        fn from(id: TestObjBId) -> Self {
+            id.0
+        }
+    }
+    impl IdToObject for TestObjBId {
+        type Object = TestObjB;
     }
 
     struct TestObjB(i32);
@@ -555,6 +618,45 @@ mod tests {
         ) -> RequestResult {
             Ok(())
         }
+    }
+    impl ObjectWithId for TestObjB {
+        type Id = TestObjBId;
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct TestObjCId(WaylandId);
+    impl From<WaylandId> for TestObjCId {
+        fn from(id: WaylandId) -> Self {
+            Self(id)
+        }
+    }
+    impl From<TestObjCId> for WaylandId {
+        fn from(id: TestObjCId) -> Self {
+            id.0
+        }
+    }
+    impl IdToObject for TestObjCId {
+        type Object = TestObjC;
+    }
+
+    struct TestObjC(bool);
+    impl Object for TestObjC {
+        fn id(&self) -> WaylandId {
+            WaylandId::from(3u32)
+        }
+
+        fn on(
+            self: GrabbedObject<Self>,
+            _client: &mut Client,
+            _state: &mut State,
+            _request: RawRequest,
+            _dispatcher: &mut ClientDispatcher,
+        ) -> RequestResult {
+            Ok(())
+        }
+    }
+    impl ObjectWithId for TestObjC {
+        type Id = TestObjCId;
     }
 
     #[test]
@@ -622,40 +724,45 @@ mod tests {
     }
 
     #[test]
-    fn try_ref_objects_mut_2_downcasts_distinct_types_and_rejects_duplicates_or_mismatches() {
+    fn try_ref_objects_mut_downcasts_tuples_and_rejects_duplicates_or_mismatches() {
         let mut map = IndexMap::<ObjectId, Box<dyn Object>>::default();
-        let a1 = map.insert(Box::new(TestObjA(10)));
-        let a2 = map.insert(Box::new(TestObjA(20)));
-        let b1 = map.insert(Box::new(TestObjB(-5)));
-        let missing = ObjectId::from_parts(999, 0);
+        let client_id = ClientId::from_raw(1);
+        let a1_oid = map.insert(Box::new(TestObjA(10)));
+        let a2_oid = map.insert(Box::new(TestObjA(20)));
+        let b1_oid = map.insert(Box::new(TestObjB(-5)));
+        let c1_oid = map.insert(Box::new(TestObjC(false)));
+        let missing_oid = ObjectId::from_parts(999, 0);
 
-        let (ra, rb) = map
-            .try_ref_objects_mut_2::<TestObjA, TestObjB>(a1, b1)
-            .unwrap();
+        let a1 = Resolved::new(client_id, TestObjAId(WaylandId::from(1u32)), a1_oid);
+        let a2 = Resolved::new(client_id, TestObjAId(WaylandId::from(2u32)), a2_oid);
+        let b1 = Resolved::new(client_id, TestObjBId(WaylandId::from(3u32)), b1_oid);
+        let c1 = Resolved::new(client_id, TestObjCId(WaylandId::from(4u32)), c1_oid);
+        let wrong_type = Resolved::new(client_id, TestObjAId(WaylandId::from(5u32)), b1_oid);
+        let missing = Resolved::new(client_id, TestObjAId(WaylandId::from(6u32)), missing_oid);
+
+        let (ra, rb) = map.try_ref_objects_mut((a1, b1)).unwrap();
         ra.0 += 5;
         rb.0 -= 5;
-        assert_eq!(map.try_ref_object::<TestObjA>(a1).unwrap().0, 15);
-        assert_eq!(map.try_ref_object::<TestObjB>(b1).unwrap().0, -10);
+        assert_eq!(map.try_ref_object::<TestObjA>(a1_oid).unwrap().0, 15);
+        assert_eq!(map.try_ref_object::<TestObjB>(b1_oid).unwrap().0, -10);
 
-        let (ra1, ra2) = map
-            .try_ref_objects_mut_2::<TestObjA, TestObjA>(a1, a2)
-            .unwrap();
+        let (ra, rb, rc) = map.try_ref_objects_mut((a1, b1, c1)).unwrap();
+        ra.0 += 1;
+        rb.0 -= 1;
+        rc.0 = true;
+        assert_eq!(map.try_ref_object::<TestObjA>(a1_oid).unwrap().0, 16);
+        assert_eq!(map.try_ref_object::<TestObjB>(b1_oid).unwrap().0, -11);
+        assert!(map.try_ref_object::<TestObjC>(c1_oid).unwrap().0);
+
+        let (ra1, ra2) = map.try_ref_objects_mut((a1, a2)).unwrap();
         ra1.0 += 1;
         ra2.0 += 2;
-        assert_eq!(map.try_ref_object::<TestObjA>(a1).unwrap().0, 16);
-        assert_eq!(map.try_ref_object::<TestObjA>(a2).unwrap().0, 22);
+        assert_eq!(map.try_ref_object::<TestObjA>(a1_oid).unwrap().0, 17);
+        assert_eq!(map.try_ref_object::<TestObjA>(a2_oid).unwrap().0, 22);
 
-        assert!(map
-            .try_ref_objects_mut_2::<TestObjA, TestObjA>(a1, a1)
-            .is_none());
-        assert!(map
-            .try_ref_objects_mut_2::<TestObjA, TestObjA>(a1, b1)
-            .is_none());
-        assert!(map
-            .try_ref_objects_mut_2::<TestObjB, TestObjB>(a1, b1)
-            .is_none());
-        assert!(map
-            .try_ref_objects_mut_2::<TestObjA, TestObjB>(missing, b1)
-            .is_none());
+        assert!(map.try_ref_objects_mut((a1, a1)).is_none());
+        assert!(map.try_ref_objects_mut((a1, b1, a1)).is_none());
+        assert!(map.try_ref_objects_mut((a1, wrong_type)).is_none());
+        assert!(map.try_ref_objects_mut((missing, b1)).is_none());
     }
 }
