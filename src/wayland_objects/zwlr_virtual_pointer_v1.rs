@@ -9,8 +9,8 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
-    object::{Object, Parser, RequestResult},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_display, wl_pointer, zwlr_virtual_pointer_v1, WaylandId, ZwlrVirtualPointerV1Id,
     },
@@ -21,7 +21,7 @@ use crate::{
         PointerScrollDirection, PointerScrollFrame, PointerScrollSource,
     },
     seats::SeatId,
-    state::{GrabbedObject, OutputId, State},
+    state::{OutputId, State},
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -147,13 +147,13 @@ impl ZwlrVirtualPointerV1 {
     }
 
     fn error(
-        &self,
+        this: Resolved<ZwlrVirtualPointerV1Id>,
         client: &mut Client,
         dispatcher: &mut ClientDispatcher,
         code: u32,
         message: &str,
     ) {
-        client.protocol_violation_disconnect(dispatcher, self.id.into(), code, message);
+        client.protocol_violation_disconnect(dispatcher, this.wayland_id().into(), code, message);
     }
 
     /// Input reaches the seat only from a live pointer while the session is
@@ -162,13 +162,21 @@ impl ZwlrVirtualPointerV1 {
     ///
     /// Before a request is accepted, buttons this pointer no longer owns are
     /// forgotten, so they are never released on its behalf later.
-    fn accepts_input(&mut self, state: &State, dispatcher: &Dispatcher) -> bool {
-        if !state.seats.contains(self.seat) {
+    fn accepts_input(
+        this: Resolved<ZwlrVirtualPointerV1Id>,
+        state: &mut State,
+        dispatcher: &Dispatcher,
+    ) -> bool {
+        let (seat, inert) = {
+            let obj = this.rref(state);
+            (obj.seat, obj.inert)
+        };
+        if !state.seats.contains(seat) {
             return false;
         }
-        let accepted = !self.inert && state.session_active && !dispatcher.shutdown_requested();
+        let accepted = !inert && state.session_active && !dispatcher.shutdown_requested();
         if accepted {
-            self.forget_stale(state);
+            Self::forget_stale(this, state);
         }
         accepted
     }
@@ -184,27 +192,47 @@ impl ZwlrVirtualPointerV1 {
             == Some(id)
     }
 
-    fn forget_stale(&mut self, state: &State) {
-        let seat = self.seat;
-        self.pressed
-            .retain(|button, id| Self::owns(state, seat, *button, *id));
+    fn forget_stale(this: Resolved<ZwlrVirtualPointerV1Id>, state: &mut State) {
+        let stale: Vec<u32> = {
+            let obj = this.rref(state);
+            let seat = obj.seat;
+            obj.pressed
+                .iter()
+                .filter(|(button, id)| !Self::owns(state, seat, **button, **id))
+                .map(|(button, _)| *button)
+                .collect()
+        };
+        if !stale.is_empty() {
+            let obj = this.ref_mut(state);
+            for button in stale {
+                obj.pressed.remove(&button);
+            }
+        }
     }
 
     /// Layout rectangle that `motion_absolute` spans.
-    fn absolute_rect(&self, state: &State) -> Option<RectI> {
-        self.output
+    fn absolute_rect(this: Resolved<ZwlrVirtualPointerV1Id>, state: &State) -> Option<RectI> {
+        let output = this.rref(state).output;
+        output
             .and_then(|output_id| state.output_bounds(output_id))
             .or_else(|| state.output_layout_bounds())
     }
 
     /// Release the buttons this pointer still holds. Not activity.
-    fn release_pressed(&mut self, state: &mut State, dispatcher: &mut Dispatcher) {
-        if self.pressed.is_empty() {
-            return;
-        }
-        let held: Vec<(u32, u64)> = std::mem::take(&mut self.pressed).into_iter().collect();
+    fn release_pressed(
+        this: Resolved<ZwlrVirtualPointerV1Id>,
+        state: &mut State,
+        dispatcher: &mut Dispatcher,
+    ) {
+        let (held, seat) = {
+            let obj = this.ref_mut(state);
+            if obj.pressed.is_empty() {
+                return;
+            }
+            let held: Vec<(u32, u64)> = std::mem::take(&mut obj.pressed).into_iter().collect();
+            (held, obj.seat)
+        };
         let time = monotonic_time_msec();
-        let seat = self.seat;
         for (button, id) in held {
             if Self::owns(state, seat, button, id) {
                 seat::handle_pointer_button(state, dispatcher, seat, button, 0, time);
@@ -265,13 +293,13 @@ fn scroll_source(source: u32) -> Option<PointerScrollSource> {
     }
 }
 
-impl Object for ZwlrVirtualPointerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwlrVirtualPointerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -281,16 +309,17 @@ impl Object for ZwlrVirtualPointerV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Motion { time: _, dx, dy } => {
-                if !self.accepts_input(state, dispatcher) {
+                if !Self::accepts_input(this, state, dispatcher) {
                     return Ok(());
                 }
-                seat::record_real_input(state, dispatcher, self.seat);
+                let seat_id = this.rref(state).seat;
+                seat::record_real_input(state, dispatcher, seat_id);
                 crate::output_power::wake_on_input(state, dispatcher);
                 let (dx, dy) = (f64::from(dx), f64::from(dy));
                 seat::handle_pointer_motion(
                     state,
                     dispatcher,
-                    self.seat,
+                    seat_id,
                     dx,
                     dy,
                     dx,
@@ -300,21 +329,22 @@ impl Object for ZwlrVirtualPointerV1 {
                 );
             }
             MotionAbsolute { time: _, x, y, x_extent, y_extent } => {
-                if !self.accepts_input(state, dispatcher) {
+                if !Self::accepts_input(this, state, dispatcher) {
                     return Ok(());
                 }
-                let Some(rect) = self.absolute_rect(state) else {
+                let Some(rect) = Self::absolute_rect(this, state) else {
                     return Ok(());
                 };
                 let Some((x, y)) = absolute_position(state, rect, x, y, x_extent, y_extent) else {
                     return Ok(());
                 };
-                seat::record_real_input(state, dispatcher, self.seat);
+                let seat_id = this.rref(state).seat;
+                seat::record_real_input(state, dispatcher, seat_id);
                 crate::output_power::wake_on_input(state, dispatcher);
                 seat::handle_pointer_motion_absolute(
                     state,
                     dispatcher,
-                    self.seat,
+                    seat_id,
                     x,
                     y,
                     monotonic_time_msec(),
@@ -322,7 +352,8 @@ impl Object for ZwlrVirtualPointerV1 {
             }
             Button { time: _, button, state: button_state } => {
                 if button_state > 1 {
-                    self.error(
+                    Self::error(
+                        this,
                         client,
                         dispatcher,
                         wl_display::Error::InvalidMethod as u32,
@@ -331,48 +362,49 @@ impl Object for ZwlrVirtualPointerV1 {
                     return Ok(());
                 }
                 let pressed = button_state == 1;
-                if !self.accepts_input(state, dispatcher) {
+                if !Self::accepts_input(this, state, dispatcher) {
                     if !pressed {
-                        self.pressed.remove(&button);
+                        this.ref_mut(state).pressed.remove(&button);
                     }
                     return Ok(());
                 }
+                let seat_id = this.rref(state).seat;
                 if pressed {
-                    if self.pressed.contains_key(&button)
-                        || state.seats[self.seat].pointer_button_pressed(button)
+                    if this.rref(state).pressed.contains_key(&button)
+                        || state.seats[seat_id].pointer_button_pressed(button)
                     {
                         return Ok(());
                     }
                     // Only accepted presses wake: a duplicate press returned above,
                     // and releases never reach this branch.
-                    seat::record_real_input(state, dispatcher, self.seat);
+                    seat::record_real_input(state, dispatcher, seat_id);
                     crate::output_power::wake_on_input(state, dispatcher);
                     seat::handle_pointer_button(
                         state,
                         dispatcher,
-                        self.seat,
+                        seat_id,
                         button,
                         1,
                         monotonic_time_msec(),
                     );
                     // The seat records every press it is handed before any gate or
                     // binding can return, so the id is present; keep it to own the press.
-                    if let Some(id) = state.seats[self.seat].pointer_button_press_id(button) {
-                        self.pressed.insert(button, id);
+                    if let Some(id) = state.seats[seat_id].pointer_button_press_id(button) {
+                        this.ref_mut(state).pressed.insert(button, id);
                     }
                     return Ok(());
                 }
-                let Some(id) = self.pressed.remove(&button) else {
+                let Some(id) = this.ref_mut(state).pressed.remove(&button) else {
                     return Ok(());
                 };
-                if !Self::owns(state, self.seat, button, id) {
+                if !Self::owns(state, seat_id, button, id) {
                     return Ok(());
                 }
-                seat::record_real_input(state, dispatcher, self.seat);
+                seat::record_real_input(state, dispatcher, seat_id);
                 seat::handle_pointer_button(
                     state,
                     dispatcher,
-                    self.seat,
+                    seat_id,
                     button,
                     button_state,
                     monotonic_time_msec(),
@@ -380,7 +412,8 @@ impl Object for ZwlrVirtualPointerV1 {
             }
             Axis { time: _, axis, value } => {
                 let Some(axis) = scroll_axis(axis) else {
-                    self.error(
+                    Self::error(
+                        this,
                         client,
                         dispatcher,
                         zwlr_virtual_pointer_v1::Error::InvalidAxis as u32,
@@ -388,11 +421,12 @@ impl Object for ZwlrVirtualPointerV1 {
                     );
                     return Ok(());
                 };
-                self.scroll.add(axis, value, 0);
+                this.ref_mut(state).scroll.add(axis, value, 0);
             }
             AxisSource { axis_source } => {
                 let Some(source) = scroll_source(axis_source) else {
-                    self.error(
+                    Self::error(
+                        this,
                         client,
                         dispatcher,
                         zwlr_virtual_pointer_v1::Error::InvalidAxisSource as u32,
@@ -400,11 +434,12 @@ impl Object for ZwlrVirtualPointerV1 {
                     );
                     return Ok(());
                 };
-                self.scroll.source = Some(source);
+                this.ref_mut(state).scroll.source = Some(source);
             }
             AxisStop { time: _, axis } => {
                 let Some(axis) = scroll_axis(axis) else {
-                    self.error(
+                    Self::error(
+                        this,
                         client,
                         dispatcher,
                         zwlr_virtual_pointer_v1::Error::InvalidAxis as u32,
@@ -412,11 +447,12 @@ impl Object for ZwlrVirtualPointerV1 {
                     );
                     return Ok(());
                 };
-                self.scroll.stop(axis);
+                this.ref_mut(state).scroll.stop(axis);
             }
             AxisDiscrete { time: _, axis, value, discrete } => {
                 let Some(axis) = scroll_axis(axis) else {
-                    self.error(
+                    Self::error(
+                        this,
                         client,
                         dispatcher,
                         zwlr_virtual_pointer_v1::Error::InvalidAxis as u32,
@@ -424,42 +460,59 @@ impl Object for ZwlrVirtualPointerV1 {
                     );
                     return Ok(());
                 };
-                self.scroll.add(axis, value, discrete);
+                this.ref_mut(state).scroll.add(axis, value, discrete);
             }
             Frame => {
-                let Some(frame) = self.scroll.take_frame(monotonic_time_msec()) else {
+                let Some(frame) = this.ref_mut(state).scroll.take_frame(monotonic_time_msec())
+                else {
                     return Ok(());
                 };
-                if !self.accepts_input(state, dispatcher) {
+                if !Self::accepts_input(this, state, dispatcher) {
                     return Ok(());
                 }
-                seat::record_real_input(state, dispatcher, self.seat);
+                let seat_id = this.rref(state).seat;
+                seat::record_real_input(state, dispatcher, seat_id);
                 crate::output_power::wake_on_input(state, dispatcher);
-                seat::handle_pointer_scroll(state, dispatcher, self.seat, frame);
+                seat::handle_pointer_scroll(state, dispatcher, seat_id, frame);
             }
             Destroy => {
-                self.release_pressed(state, dispatcher);
-                if !self.inert {
-                    crate::seats::note_virtual_pointer(state, dispatcher, self.seat, false);
+                Self::release_pressed(this, state, dispatcher);
+                let (inert, seat_id) = {
+                    let obj = this.rref(state);
+                    (obj.inert, obj.seat)
+                };
+                if !inert {
+                    crate::seats::note_virtual_pointer(state, dispatcher, seat_id, false);
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
+        this: Resolved<Self::Id>,
         _client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        self.release_pressed(state, dispatcher);
-        if !self.inert {
-            crate::seats::note_virtual_pointer(state, dispatcher, self.seat, false);
+        Self::release_pressed(this, state, dispatcher);
+        let (inert, seat_id) = {
+            let obj = this.rref(state);
+            (obj.inert, obj.seat)
+        };
+        if !inert {
+            crate::seats::note_virtual_pointer(state, dispatcher, seat_id, false);
         }
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwlrVirtualPointerV1);
 
 #[cfg(test)]
 mod tests {
@@ -467,9 +520,10 @@ mod tests {
 
     use crate::{
         clients::{Arguments, Client, ClientId, ClientManagerAction, RawRequest},
-        object::{Object, RequestResult},
+        object::RequestResult,
         protocol_generated::{
-            wl_display, WlOutputId, WlSeatId, ZwlrVirtualPointerManagerV1Id, ZwlrVirtualPointerV1Id,
+            wl_display, WaylandId, WlOutputId, WlSeatId, ZwlrVirtualPointerManagerV1Id,
+            ZwlrVirtualPointerV1Id,
         },
         runner::Dispatcher,
         state::{OutputId, State},
@@ -525,9 +579,6 @@ mod tests {
         request_id: u16,
         words: &[u32],
     ) -> RequestResult {
-        let object = client
-            .object_id_for_wayland(wire_id)
-            .unwrap_or_else(|| panic!("missing object {wire_id}"));
         let request = RawRequest {
             object_id: wire_id,
             request_id,
@@ -536,10 +587,12 @@ mod tests {
         };
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(wire_id.into());
-        state
-            .objects
-            .grab(object)
-            .on(client, state, request, &mut client_dispatcher)
+        client.dispatch_request_for_tests(
+            WaylandId::from(wire_id),
+            state,
+            request,
+            &mut client_dispatcher,
+        )
     }
 
     fn send(fixture: &mut Fixture, wire_id: u32, request_id: u16, words: &[u32]) -> RequestResult {
@@ -646,16 +699,12 @@ mod tests {
     fn client_disconnect_releases_held_buttons() {
         let mut f = new_fixture();
         send(&mut f, 40, 2, &[5, 0x110, 1]).unwrap();
-        let object_id = f.vp.object_id_for_wayland(40).unwrap();
         let mut client_dispatcher = f.vp.test_dispatcher(&mut f.dispatcher);
-        {
-            let mut pointer = f
-                .state
-                .objects
-                .try_grab_object::<ZwlrVirtualPointerV1>(object_id)
-                .unwrap();
-            pointer.on_client_disconnect(&mut f.vp, &mut f.state, &mut client_dispatcher);
-        }
+        f.vp.dispatch_disconnect_for_tests(
+            ZwlrVirtualPointerV1Id::from(40),
+            &mut f.state,
+            &mut client_dispatcher,
+        );
         assert!(!f.state.seats.seat0.pointer_button_pressed(0x110));
         assert_eq!(f.state.seats.seat0.pointer_button_count(), 0);
     }
@@ -937,7 +986,7 @@ mod tests {
         let pointer = f
             .state
             .objects
-            .try_grab_object::<ZwlrVirtualPointerV1>(object_id)
+            .try_ref_object::<ZwlrVirtualPointerV1>(object_id)
             .unwrap();
         assert!(pointer.pressed.is_empty());
     }
@@ -1000,10 +1049,9 @@ mod tests {
         let pointer = f
             .state
             .objects
-            .try_grab_object::<ZwlrVirtualPointerV1>(object_id)
+            .try_ref_object::<ZwlrVirtualPointerV1>(object_id)
             .unwrap();
         assert!(pointer.pressed.is_empty());
-        drop(pointer);
         crate::seat::handle_pointer_button(
             &mut f.state,
             &mut f.dispatcher,
