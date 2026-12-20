@@ -106,6 +106,23 @@ impl RectI {
             scale.scale_edge_ceil(self.y2()),
         )
     }
+
+    /// Map a logical opaque rectangle strictly inside the covered physical pixels.
+    ///
+    /// Returns `None` when rounding inward collapses the rectangle to zero width or height.
+    pub(crate) fn scaled_in(self, scale: FractionalScale) -> Option<Self> {
+        if scale.is_one() {
+            return Some(self);
+        }
+        let x1 = scale.scale_edge_ceil(self.x);
+        let y1 = scale.scale_edge_ceil(self.y);
+        let x2 = scale.scale_edge_floor(self.x2());
+        let y2 = scale.scale_edge_floor(self.y2());
+        if x2 <= x1 || y2 <= y1 {
+            return None;
+        }
+        RectI::from_extents(x1, y1, x2, y2)
+    }
 }
 
 impl DamageRegion {
@@ -115,6 +132,13 @@ impl DamageRegion {
 
     pub(crate) fn scaled_out(&self, scale: FractionalScale) -> Self {
         scale_region(self, |rect| rect.scaled_out(scale))
+    }
+
+    pub(crate) fn scaled_in(&self, scale: FractionalScale) -> Self {
+        if scale.is_one() {
+            return self.clone();
+        }
+        scale_region(self, |rect| rect.scaled_in(scale))
     }
 }
 
@@ -323,5 +347,21 @@ mod tests {
                 .radius,
             0
         );
+    }
+
+    #[test]
+    fn rect_scaled_in_rounds_edges_inward_and_collapses_tiny_rects() {
+        let scale = FractionalScale::from_v120(150);
+        let normal = rect(1, 1, 3, 3);
+        assert_eq!(normal.scaled_in(scale), Some(rect(2, 2, 3, 3)));
+        assert_eq!(normal.scaled_in(FractionalScale::ONE), Some(normal));
+
+        let tiny = rect(1, 1, 1, 1);
+        assert_eq!(tiny.scaled_in(scale), None);
+
+        let mut region = DamageRegion::from_rect(normal);
+        region.add_rect(tiny);
+        let scaled = region.scaled_in(scale);
+        assert_eq!(scaled.rects(), &[rect(2, 2, 3, 3)]);
     }
 }

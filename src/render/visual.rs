@@ -433,15 +433,15 @@ pub fn map_layout_rect(logical: RectI, visual: RectI, rect: RectI) -> RectI {
     }
     let scale_x = f64::from(visual.width) / f64::from(logical.width);
     let scale_y = f64::from(visual.height) / f64::from(logical.height);
-    let x = f64::from(visual.x) + (f64::from(rect.x) - f64::from(logical.x)) * scale_x;
-    let y = f64::from(visual.y) + (f64::from(rect.y) - f64::from(logical.y)) * scale_y;
-    RectI::new(
-        round_to_i32(x),
-        round_to_i32(y),
-        round_to_i32(f64::from(rect.width) * scale_x).max(0),
-        round_to_i32(f64::from(rect.height) * scale_y).max(0),
-    )
-    .unwrap_or(rect)
+    let x1 =
+        round_to_i32(f64::from(visual.x) + (f64::from(rect.x) - f64::from(logical.x)) * scale_x);
+    let y1 =
+        round_to_i32(f64::from(visual.y) + (f64::from(rect.y) - f64::from(logical.y)) * scale_y);
+    let x2 =
+        round_to_i32(f64::from(visual.x) + (f64::from(rect.x2()) - f64::from(logical.x)) * scale_x);
+    let y2 =
+        round_to_i32(f64::from(visual.y) + (f64::from(rect.y2()) - f64::from(logical.y)) * scale_y);
+    RectI::from_extents(x1, y1, x2.max(x1), y2.max(y1)).unwrap_or(rect)
 }
 
 /// Map a global point from the logical layout rectangle into the sampled visual rectangle.
@@ -732,6 +732,18 @@ mod tests {
             super::map_layout_rect(logical, visual, popup),
             RectI::new(80, 40, 10, 8).unwrap()
         );
+    }
+
+    #[test]
+    fn map_layout_rect_preserves_shared_edge_between_adjacent_subsurfaces() {
+        let logical = RectI::new(0, 0, 20, 10).unwrap();
+        let visual = RectI::new(0, 0, 13, 10).unwrap();
+        let sub_a = RectI::new(0, 0, 10, 10).unwrap();
+        let sub_b = RectI::new(10, 0, 10, 10).unwrap();
+        let mapped_a = super::map_layout_rect(logical, visual, sub_a);
+        let mapped_b = super::map_layout_rect(logical, visual, sub_b);
+        assert_eq!(mapped_a.x2(), mapped_b.x);
+        assert_eq!(mapped_b.x2(), visual.x2());
     }
 
     #[test]

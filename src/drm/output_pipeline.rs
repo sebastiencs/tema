@@ -33,7 +33,10 @@ struct OutputPipelineCore {
     damage_history: VecDeque<DamageRegion>,
     last_scene: Vec<SceneItemState>,
     last_submission_had_effects: bool,
-    force_full_redraw: bool,
+    force_full_redraw_generation: u64,
+    completed_full_redraw_generation: u64,
+    planned_full_redraw_generation: Option<u64>,
+    submitted_full_redraw_generation: Option<u64>,
     commits_stopped: bool,
     rendered_buffer_present_id: [Option<u64>; 2],
     in_flight_frame: Option<SubmittedFrame>,
@@ -74,7 +77,9 @@ impl OutputPipeline {
         self.core.render_buffer_index = 1 - displayed;
         self.core.rendered_buffer_present_id = [None, None];
         self.core.damage_history.clear();
-        self.core.force_full_redraw = true;
+        self.core.set_force_full_redraw(true);
+        self.core.planned_full_redraw_generation = None;
+        self.core.submitted_full_redraw_generation = None;
         old
     }
 
@@ -89,7 +94,10 @@ impl OutputPipeline {
                 damage_history: VecDeque::new(),
                 last_scene: Vec::new(),
                 last_submission_had_effects: false,
-                force_full_redraw: true,
+                force_full_redraw_generation: 1,
+                completed_full_redraw_generation: 0,
+                planned_full_redraw_generation: None,
+                submitted_full_redraw_generation: None,
                 commits_stopped: false,
                 rendered_buffer_present_id: [None, None],
                 in_flight_frame: None,
@@ -152,11 +160,11 @@ impl OutputPipeline {
     }
 
     pub(super) fn force_full_redraw(&self) -> bool {
-        self.core.force_full_redraw
+        self.core.force_full_redraw()
     }
 
     pub(super) fn set_force_full_redraw(&mut self, force: bool) {
-        self.core.force_full_redraw = force;
+        self.core.set_force_full_redraw(force);
     }
 
     pub(super) fn accumulate_damage_from_age(
@@ -176,7 +184,7 @@ impl OutputPipeline {
     }
 
     pub(super) fn preserve_render_buffer_contents(&self) -> bool {
-        super::ENABLE_DAMAGE && self.core.buffer_age().is_some() && !self.core.force_full_redraw
+        super::ENABLE_DAMAGE && self.core.buffer_age().is_some() && !self.core.force_full_redraw()
     }
 
     pub(super) fn displayed_cursor_slot(&self) -> Option<usize> {
@@ -318,7 +326,9 @@ impl OutputPipelineCore {
             }
         }
         self.phase = PipelinePhase::Idle;
-        self.force_full_redraw = true;
+        self.set_force_full_redraw(true);
+        self.planned_full_redraw_generation = None;
+        self.submitted_full_redraw_generation = None;
         self.waiting_for_flip_since = None;
         self.submitted_damage_through = None;
     }
@@ -349,6 +359,7 @@ impl OutputPipelineCore {
         }
         self.open_damage_generation = self.open_damage_generation.saturating_add(1);
         self.planned_damage_through = Some(through);
+        self.planned_full_redraw_generation = Some(self.force_full_redraw_generation);
         region
     }
 
@@ -379,7 +390,7 @@ impl OutputPipelineCore {
             damage.add_rect(output_bounds);
             return damage;
         };
-        if age == 0 || self.force_full_redraw {
+        if age == 0 || self.force_full_redraw() {
             damage.add_rect(output_bounds);
             return damage;
         }
@@ -395,6 +406,22 @@ impl OutputPipelineCore {
 
     fn mark_frame_idle(&mut self) {
         self.phase = PipelinePhase::Idle;
+        self.planned_full_redraw_generation = None;
+    }
+
+    fn force_full_redraw(&self) -> bool {
+        self.force_full_redraw_generation > self.completed_full_redraw_generation
+    }
+
+    fn set_force_full_redraw(&mut self, force: bool) {
+        if force {
+            self.force_full_redraw_generation = self
+                .force_full_redraw_generation
+                .saturating_add(1)
+                .max(self.completed_full_redraw_generation.saturating_add(1));
+        } else {
+            self.completed_full_redraw_generation = self.force_full_redraw_generation;
+        }
     }
 
     fn buffer_age(&self) -> Option<usize> {
@@ -443,6 +470,10 @@ impl OutputPipelineCore {
         self.waiting_for_flip_since = Some(Instant::now());
         self.in_flight_frame = Some(frame);
         self.submitted_damage_through = self.planned_damage_through;
+        self.submitted_full_redraw_generation = Some(
+            self.planned_full_redraw_generation
+                .unwrap_or(self.force_full_redraw_generation),
+        );
         self.retiring_external_fb = self.displayed_external_fb.take();
         self.retiring_cursor_slot = self.displayed_cursor_slot.take();
     }
@@ -475,7 +506,17 @@ impl OutputPipelineCore {
                 self.last_submission_had_effects = submission.had_effects;
                 self.displayed_external_fb = None;
                 self.displayed_cursor_slot = cursor_slot;
-                self.force_full_redraw = false;
+                let submitted_gen = self.submitted_full_redraw_generation.take();
+                if let Some(generation) = submitted_gen {
+                    self.completed_full_redraw_generation =
+                        self.completed_full_redraw_generation.max(generation);
+                    if self
+                        .planned_full_redraw_generation
+                        .is_some_and(|planned| planned <= generation)
+                    {
+                        self.planned_full_redraw_generation = None;
+                    }
+                }
                 self.retire_submitted_pending_damage();
                 Some(CompletedSubmission { submission, damage_blob })
             }
@@ -485,7 +526,9 @@ impl OutputPipelineCore {
                 cursor_slot,
                 cursor_release_tokens: _,
             }) => {
-                self.force_full_redraw = true;
+                self.submitted_full_redraw_generation = None;
+                self.planned_full_redraw_generation = None;
+                self.set_force_full_redraw(true);
                 self.retire_submitted_pending_damage();
                 self.last_scene = submission.scene.clone();
                 self.last_submission_had_effects = false;
@@ -507,6 +550,7 @@ impl OutputPipelineCore {
     ) -> (Vec<SubmissionPresentationFeedback>, Option<u64>) {
         self.phase = PipelinePhase::Idle;
         self.waiting_for_flip_since = None;
+        self.submitted_full_redraw_generation = None;
         let Some(in_flight) = self.in_flight_frame.take() else {
             if self.displayed_external_fb.is_none() {
                 self.displayed_external_fb = self.retiring_external_fb.take();
@@ -568,7 +612,8 @@ mod tests {
         let mut core = OutputPipelineCore {
             phase: PipelinePhase::Idle,
             render_buffer_index: 1,
-            force_full_redraw: true,
+            force_full_redraw_generation: 1,
+            completed_full_redraw_generation: 0,
             next_submission_id: 1,
             ..Default::default()
         };
@@ -589,11 +634,11 @@ mod tests {
     fn stopping_commits_blocks_render_and_marks_a_full_redraw() {
         let mut core = OutputPipelineCore::default();
         core.phase = PipelinePhase::WaitingForFlip;
-        core.force_full_redraw = false;
+        core.set_force_full_redraw(false);
         core.commits_stopped = true;
         core.mark_render_failed();
         assert_eq!(core.phase(), PipelinePhase::Idle);
-        assert!(core.force_full_redraw);
+        assert!(core.force_full_redraw());
         assert!(!core.begin_render());
     }
 
@@ -602,7 +647,8 @@ mod tests {
         let mut core = OutputPipelineCore {
             phase: PipelinePhase::Idle,
             render_buffer_index: 1,
-            force_full_redraw: true,
+            force_full_redraw_generation: 1,
+            completed_full_redraw_generation: 0,
             next_submission_id: 1,
             ..Default::default()
         };
@@ -712,7 +758,8 @@ mod tests {
         let pending = rect(20, 0, 10, 10);
         let history = rect(40, 0, 10, 10);
         let mut core = OutputPipelineCore {
-            force_full_redraw: false,
+            force_full_redraw_generation: 0,
+            completed_full_redraw_generation: 0,
             present_count: 2,
             rendered_buffer_present_id: [Some(1), None],
             ..Default::default()
@@ -745,7 +792,8 @@ mod tests {
         let mut core = OutputPipelineCore {
             phase: PipelinePhase::Idle,
             render_buffer_index: 1,
-            force_full_redraw: true,
+            force_full_redraw_generation: 1,
+            completed_full_redraw_generation: 0,
             next_submission_id: 1,
             ..Default::default()
         };
@@ -940,5 +988,49 @@ mod tests {
         submitted.mark_render_failed();
         assert_eq!(submitted.displayed_cursor_slot, Some(1));
         assert_eq!(submitted.phase(), PipelinePhase::Idle);
+    }
+
+    #[test]
+    fn force_full_redraw_queued_during_in_flight_flip_survives_flip_completion() {
+        let mut core = OutputPipelineCore {
+            phase: PipelinePhase::Idle,
+            render_buffer_index: 1,
+            force_full_redraw_generation: 1,
+            completed_full_redraw_generation: 0,
+            next_submission_id: 1,
+            ..Default::default()
+        };
+        assert!(core.force_full_redraw());
+
+        assert!(core.begin_render());
+        let _ = core.snapshot_pending_damage();
+        let id1 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 1,
+            damage: DamageRegion::new(),
+            submission: test_submission(id1),
+            damage_blob: None,
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+        });
+
+        // A new full-redraw request arrives while flip 1 is in flight.
+        core.set_force_full_redraw(true);
+        assert!(core.finish_page_flip(id1).is_some());
+        assert!(core.force_full_redraw());
+
+        assert!(core.begin_render());
+        let _ = core.snapshot_pending_damage();
+        let id2 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 0,
+            damage: DamageRegion::new(),
+            submission: test_submission(id2),
+            damage_blob: None,
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id2).is_some());
+        assert!(!core.force_full_redraw());
     }
 }

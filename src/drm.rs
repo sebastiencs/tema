@@ -10172,12 +10172,13 @@ fn surface_allows_direct_scanout(
     root_clip.is_none() && alpha == u8::MAX && alpha_multiplier == u32::MAX
 }
 
-fn multiplier_hides_opaque_region(
+fn opacity_hides_opaque_region(
     opaque_region: DamageRegion,
     opaque: bool,
+    alpha: u8,
     alpha_multiplier: u32,
 ) -> (DamageRegion, bool) {
-    if alpha_multiplier < u32::MAX {
+    if alpha < u8::MAX || alpha_multiplier < u32::MAX {
         (DamageRegion::new(), false)
     } else {
         (opaque_region, opaque)
@@ -10783,8 +10784,12 @@ fn push_scene_items_from_snapshots(
             let opaque = !opaque_region.is_empty();
             (SceneItemMask::None, opaque_region, opaque)
         };
-        let (opaque_region, opaque) =
-            multiplier_hides_opaque_region(opaque_region, opaque, surface_state.alpha_multiplier);
+        let (opaque_region, opaque) = opacity_hides_opaque_region(
+            opaque_region,
+            opaque,
+            alpha,
+            surface_state.alpha_multiplier,
+        );
         items.push(SceneItem {
             state: SceneItemState {
                 key: SceneItemKey::Surface(surface_key),
@@ -10803,7 +10808,9 @@ fn push_scene_items_from_snapshots(
             texture,
             damage,
             sample_damage_padding,
-            state_has_alpha: buffer.format().has_alpha || surface_state.alpha_multiplier < u32::MAX,
+            state_has_alpha: buffer.format().has_alpha
+                || alpha < u8::MAX
+                || surface_state.alpha_multiplier < u32::MAX,
             alpha,
             alpha_multiplier: surface_state.alpha_multiplier,
             opaque_region,
@@ -12431,8 +12438,11 @@ fn scale_scene_items(items: &mut [SceneItem], scale: crate::state::FractionalSca
             continue;
         };
         item.damage = item.damage.scaled_out(scale);
-        item.opaque_region = item.opaque_region.scaled(scale);
+        item.opaque_region = item.opaque_region.scaled_in(scale);
         item.opaque_region.intersect_rect(bounds);
+        if item.opaque_region.is_empty() {
+            item.opaque = false;
+        }
         item.state.bounds = bounds;
         scale_scene_item_mask(&mut item.mask, scale);
         scale_scene_item_mask(&mut item.state.mask, scale);
@@ -15621,22 +15631,22 @@ mod presentation_timing_tests {
             einval_counts_as_content_type_rejection, find_cursor_slot_index_for_key,
             flip_watchdog_duration, hdr_property_update, import_cursor_render_target,
             is_transient_modeset_commit_error, log_async_flip_rejection, mode_blob_replaced,
-            multiplier_hides_opaque_region, optional_plane_attempts, pending_modeset_scope,
+            opacity_hides_opaque_region, optional_plane_attempts, pending_modeset_scope,
             primary_plane_geometry, rejected_explicit_kms_sync, render_buffer_commit_flags,
             render_commit_attempts, render_output_failure_decision,
             render_planner::select_presentation_output_for_scene, request_active_output_for_seat,
             request_output, request_outputs_for_rects, restore_plan_frame_callbacks,
-            retired_mode_blob, rgba_to_drm_argb8888, scene_item_requires_compositor_compositing,
-            select_cursor_upload_slot, select_retired_mode_on_install,
-            surface_allows_direct_scanout, surface_frame_callbacks_owned_by_output,
-            take_plan_frame_callbacks, take_retired_mode_for_rollback, AsyncFencePlan,
-            AsyncFlipBlock, AsyncFlipGate, AsyncFlipStep, CommittedCursor, ContentTypeWrite,
-            CursorBufferAllocation, CursorPlaneContentKey, CursorSurfaceContentKey, Duration,
-            Instant, Modifier, PendingModesetScope, ProgrammedHdr, RecordedCursor,
-            RenderFailureAction, RenderSyncMode, SceneItem, SceneItemContentKey, SceneItemKey,
-            SceneItemMask, SceneItemState, SubmissionPresentationFeedback, ARGB8888,
-            CONTENT_TYPE_WRITE_INTERVAL, CURSOR_CLEAR, DRM_CONTENT_TYPE_NO_DATA,
-            MODESET_FLIP_WATCHDOG_FLOOR,
+            retired_mode_blob, rgba_to_drm_argb8888, scale_scene_items,
+            scene_item_requires_compositor_compositing, select_cursor_upload_slot,
+            select_retired_mode_on_install, surface_allows_direct_scanout,
+            surface_frame_callbacks_owned_by_output, take_plan_frame_callbacks,
+            take_retired_mode_for_rollback, AsyncFencePlan, AsyncFlipBlock, AsyncFlipGate,
+            AsyncFlipStep, CommittedCursor, ContentTypeWrite, CursorBufferAllocation,
+            CursorPlaneContentKey, CursorSurfaceContentKey, Duration, Instant, Modifier,
+            PendingModesetScope, ProgrammedHdr, RecordedCursor, RenderFailureAction,
+            RenderSyncMode, SceneItem, SceneItemContentKey, SceneItemKey, SceneItemMask,
+            SceneItemState, SubmissionPresentationFeedback, ARGB8888, CONTENT_TYPE_WRITE_INTERVAL,
+            CURSOR_CLEAR, DRM_CONTENT_TYPE_NO_DATA, MODESET_FLIP_WATCHDOG_FLOOR,
         },
         crate::{
             clients::{ClientId, Resolved},
@@ -17010,12 +17020,66 @@ mod presentation_timing_tests {
     #[test]
     fn alpha_multiplier_below_one_is_not_opaque() {
         let region = DamageRegion::from_rect(RectI::new(0, 0, 10, 10).unwrap());
-        let (kept, opaque) = multiplier_hides_opaque_region(region.clone(), true, u32::MAX);
+        let (kept, opaque) = opacity_hides_opaque_region(region.clone(), true, u8::MAX, u32::MAX);
         assert!(opaque);
         assert_eq!(kept.rects(), region.rects());
-        let (cleared, translucent) = multiplier_hides_opaque_region(region, true, 1);
-        assert!(!translucent);
-        assert!(cleared.is_empty());
+        let (cleared_mult, translucent_mult) =
+            opacity_hides_opaque_region(region.clone(), true, u8::MAX, 1);
+        assert!(!translucent_mult);
+        assert!(cleared_mult.is_empty());
+        let (cleared_alpha, translucent_alpha) =
+            opacity_hides_opaque_region(region, true, 200, u32::MAX);
+        assert!(!translucent_alpha);
+        assert!(cleared_alpha.is_empty());
+    }
+
+    #[test]
+    fn scale_scene_items_rounds_opaque_region_inward_at_fractional_scale() {
+        let make_item = |bounds: RectI| SceneItem {
+            state: SceneItemState {
+                key: SceneItemKey::Cursor,
+                surface_key: None,
+                content_key: SceneItemContentKey::NamedCursor(CursorImageContentKey {
+                    width: 1,
+                    height: 1,
+                    fingerprint: 1,
+                }),
+                bounds,
+                tex_transform: transform::Mat3::identity(),
+                alpha: u8::MAX,
+                alpha_multiplier: u32::MAX,
+                mask: SceneItemMask::None,
+                color_description_id: 0,
+                render_intent: crate::color::RenderIntent::Perceptual,
+                representation: crate::color::ColorRepresentation::default(),
+            },
+            mask: SceneItemMask::None,
+            texture: crate::render::inert_texture(),
+            damage: DamageRegion::from_rect(bounds),
+            sample_damage_padding: 0,
+            state_has_alpha: false,
+            alpha: u8::MAX,
+            alpha_multiplier: u32::MAX,
+            opaque_region: DamageRegion::from_rect(bounds),
+            opaque: true,
+            sync: crate::sync::SurfaceSyncState::default(),
+            direct_scanout: None,
+            color: None,
+            scanout_candidate: false,
+            presentation_feedbacks: Vec::new(),
+            release_token: None,
+        };
+
+        let mut items = vec![
+            make_item(RectI::new(1, 1, 3, 3).unwrap()),
+            make_item(RectI::new(1, 1, 1, 3).unwrap()),
+        ];
+        scale_scene_items(&mut items, FractionalScale::from_v120(150));
+
+        assert!(items[0].opaque);
+        assert_eq!(items[0].opaque_region.rects(), &[RectI::new(2, 2, 3, 3).unwrap()]);
+        assert!(!items[1].opaque);
+        assert!(items[1].opaque_region.is_empty());
     }
 
     #[test]
