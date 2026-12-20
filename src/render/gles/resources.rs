@@ -230,6 +230,7 @@ pub(super) struct TextureProgram {
     pub(super) yuv_row2: gl::Int,
     pub(super) tonemap_max: gl::Int,
     pub(super) tonemap_dst_max: gl::Int,
+    pub(super) tonemap_dst_peak: gl::Int,
     pub(super) tonemap_dst_min: gl::Int,
     pub(super) tonemap_dst_ref: gl::Int,
     pub(super) tonemap_to_lms_0: gl::Int,

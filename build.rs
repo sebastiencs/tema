@@ -105,6 +105,7 @@ layout(std140, set = 0, binding = 0) uniform ColorParams {
     float u_dst_power_exponent;
     float u_tonemap_max;
     float u_tonemap_dst_max;
+    float u_tonemap_dst_peak;
     float u_tonemap_dst_min;
     float u_tonemap_dst_ref;
     vec4 u_tonemap_to_lms_0;

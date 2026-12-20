@@ -6124,10 +6124,18 @@ mod tests {
         .map_rgb([1.0, 1.0, 1.0]);
         let nits = TransferFunction::St2084Pq.decode(mapped[0]) * description.luminances().max;
         assert!((nits - REFERENCE_WHITE).abs() < 1.0, "sdr white maps to {nits} nits");
-        assert!(ColorTransform::between(
+        let pq_to_hdr = ColorTransform::between(
             &manager.windows_bt2100(),
             &description,
             RenderIntent::Perceptual,
+        )
+        .transform()
+        .expect("10000-nit PQ -> 800-nit PQ perceptual must tone map");
+        assert!(pq_to_hdr.tonemap.is_some());
+        assert!(ColorTransform::between(
+            &manager.windows_bt2100(),
+            &description,
+            RenderIntent::Relative,
         )
         .is_identity());
 

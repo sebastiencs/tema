@@ -623,6 +623,7 @@ impl GlesDraw<'_> {
                         }
                         gl::Uniform1f(program.tonemap_max, color.tonemap_max);
                         gl::Uniform1f(program.tonemap_dst_max, color.tonemap_dst_max);
+                        gl::Uniform1f(program.tonemap_dst_peak, color.tonemap_dst_peak);
                         gl::Uniform1f(program.tonemap_dst_min, color.tonemap_dst_min);
                         gl::Uniform1f(program.tonemap_dst_ref, color.tonemap_dst_ref);
                         gl::Uniform4fv(
@@ -1667,6 +1668,9 @@ fn create_texture_program_from(fragment_source: &str) -> Result<TextureProgram, 
         tonemap_max: unsafe { gl::GetUniformLocation(program, b"u_tonemap_max\0".as_ptr().cast()) },
         tonemap_dst_max: unsafe {
             gl::GetUniformLocation(program, b"u_tonemap_dst_max\0".as_ptr().cast())
+        },
+        tonemap_dst_peak: unsafe {
+            gl::GetUniformLocation(program, b"u_tonemap_dst_peak\0".as_ptr().cast())
         },
         tonemap_dst_min: unsafe {
             gl::GetUniformLocation(program, b"u_tonemap_dst_min\0".as_ptr().cast())

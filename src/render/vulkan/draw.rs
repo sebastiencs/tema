@@ -73,9 +73,11 @@ struct DrawUniforms {
     tonemap_from_lms_0: [f32; 4],
     tonemap_from_lms_1: [f32; 4],
     tonemap_from_lms_2: [f32; 4],
+    tonemap_dst_peak: f32,
+    _pad_tonemap: [f32; 3],
 }
 
-const _: () = assert!(std::mem::size_of::<DrawUniforms>() == 400);
+const _: () = assert!(std::mem::size_of::<DrawUniforms>() == 416);
 const _: () = assert!(std::mem::offset_of!(DrawUniforms, item_size) == 96);
 const _: () = assert!(std::mem::offset_of!(DrawUniforms, outer_rect) == 112);
 const _: () = assert!(std::mem::offset_of!(DrawUniforms, color_matrix_0) == 160);
@@ -84,6 +86,7 @@ const _: () = assert!(std::mem::offset_of!(DrawUniforms, dst_power_exponent) == 
 const _: () = assert!(std::mem::offset_of!(DrawUniforms, yuv_size) == 224);
 const _: () = assert!(std::mem::offset_of!(DrawUniforms, tonemap_max) == 288);
 const _: () = assert!(std::mem::offset_of!(DrawUniforms, tonemap_to_lms_0) == 304);
+const _: () = assert!(std::mem::offset_of!(DrawUniforms, tonemap_dst_peak) == 400);
 
 struct QuadDraw {
     pipeline: vk::Pipeline,
@@ -844,6 +847,8 @@ fn prepare_sampled(
         tonemap_from_lms_0: color.tonemap_from_lms[0],
         tonemap_from_lms_1: color.tonemap_from_lms[1],
         tonemap_from_lms_2: color.tonemap_from_lms[2],
+        tonemap_dst_peak: color.tonemap_dst_peak,
+        _pad_tonemap: [0.0; 3],
     };
     let uniform = uniform_buffer(device, &uniforms).map_err(|error| {
         log::error!("{error}");

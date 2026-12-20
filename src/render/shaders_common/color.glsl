@@ -47,6 +47,7 @@ uniform float u_src_power_exponent;
 uniform float u_dst_power_exponent;
 uniform float u_tonemap_max;
 uniform float u_tonemap_dst_max;
+uniform float u_tonemap_dst_peak;
 uniform float u_tonemap_dst_min;
 uniform float u_tonemap_dst_ref;
 uniform vec4 u_tonemap_to_lms_0;
@@ -305,9 +306,12 @@ vec3 tonemap_mul(vec4 row0, vec4 row1, vec4 row2, vec3 value) {
 // The rows are the CPU's column-major LMS matrices.
 vec3 tonemap_ictcp(vec3 linear) {
     float span = u_tonemap_dst_max - u_tonemap_dst_min;
+    if (span <= 1e-6 || u_tonemap_dst_ref <= 0.0 || u_tonemap_dst_peak <= 0.0) {
+        return linear;
+    }
     vec3 nits = linear * span + vec3(u_tonemap_dst_min);
-    if (u_tonemap_max < u_tonemap_dst_max * 1.01) {
-        nits = clamp(nits, vec3(0.0), vec3(u_tonemap_dst_max));
+    if (u_tonemap_max < u_tonemap_dst_peak * 1.01) {
+        nits = clamp(nits, vec3(0.0), vec3(u_tonemap_dst_peak));
         return (nits - vec3(u_tonemap_dst_min)) / span;
     }
     vec3 lms = encode_pq(tonemap_mul(
@@ -321,7 +325,7 @@ vec3 tonemap_ictcp(vec3 linear) {
     float cp = dot(vec3(4.378173828125, -4.24560546875, -0.132568359375), lms);
     float luminance = decode_pq_channel(clamp(i, 0.0, 1.0)) * 10000.0;
     float src_scale = u_tonemap_max / u_tonemap_dst_ref;
-    float dst_scale = u_tonemap_dst_max / u_tonemap_dst_ref;
+    float dst_scale = u_tonemap_dst_peak / u_tonemap_dst_ref;
     float ratio = max(luminance / u_tonemap_dst_ref, 0.0);
     float v = (dst_scale * (1.0 + src_scale) - src_scale) / (src_scale * src_scale);
     float new_luminance = (ratio * (1.0 + ratio * v) / (1.0 + ratio)) * u_tonemap_dst_ref;
@@ -337,7 +341,7 @@ vec3 tonemap_ictcp(vec3 linear) {
         u_tonemap_from_lms_2,
         restored * 10000.0
     );
-    nits = clamp(nits, vec3(0.0), vec3(u_tonemap_dst_max));
+    nits = clamp(nits, vec3(0.0), vec3(u_tonemap_dst_peak));
     return (nits - vec3(u_tonemap_dst_min)) / span;
 }
 

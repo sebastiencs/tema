@@ -1080,7 +1080,7 @@ fn build_color_ps_uniforms(
         outer_rect: mask_ubo.outer_rect,
         inner_rect: mask_ubo.inner_rect,
         radii_powers: mask_ubo.radii_powers,
-        alpha_pad: mask_ubo.params,
+        alpha_tonemap_peak_pad: [mask_ubo.params[0], cu.tonemap_dst_peak, 0.0, 0.0],
         clip_mode_pad: mask_ubo.clip_mode_pad,
         color_matrix: cu.matrix,
         tf_params: [

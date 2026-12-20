@@ -43,6 +43,7 @@ layout(std140, set = 0, binding = 1) uniform Draw {
     vec4 tonemap_from_lms_0;
     vec4 tonemap_from_lms_1;
     vec4 tonemap_from_lms_2;
+    float tonemap_dst_peak;
 } draw;
 
 // Defaults match TexturePipelineKey::identity. An empty specialization list
@@ -65,6 +66,7 @@ const int NEEDS_COLOR_PATH =
 #define u_dst_power_exponent draw.dst_power_exponent
 #define u_tonemap_max draw.tonemap_max
 #define u_tonemap_dst_max draw.tonemap_dst_max
+#define u_tonemap_dst_peak draw.tonemap_dst_peak
 #define u_tonemap_dst_min draw.tonemap_dst_min
 #define u_tonemap_dst_ref draw.tonemap_dst_ref
 #define u_tonemap_to_lms_0 draw.tonemap_to_lms_0

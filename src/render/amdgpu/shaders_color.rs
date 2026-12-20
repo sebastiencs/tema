@@ -101,8 +101,8 @@ pub struct ColorTexturePsUniforms {
     pub inner_rect: [f32; 4],
     /// Offset 32: `[outer_radius, outer_power, inner_radius, inner_power]`
     pub radii_powers: [f32; 4],
-    /// Offset 48: `[alpha, 0.0, 0.0, 0.0]`
-    pub alpha_pad: [f32; 4],
+    /// Offset 48: `[alpha, tonemap_dst_peak, 0.0, 0.0]`
+    pub alpha_tonemap_peak_pad: [f32; 4],
     /// Offset 64: `[clip_mode, 0, 0, 0]` (`clip_mode` in `0..=4`)
     pub clip_mode_pad: [u32; 4],
     /// Offset 80: 3x4 color matrix rows (offsets 80, 96, 112)
@@ -131,7 +131,7 @@ impl ColorTexturePsUniforms {
         write_f32x4(&mut out, 0, self.outer_rect);
         write_f32x4(&mut out, 16, self.inner_rect);
         write_f32x4(&mut out, 32, self.radii_powers);
-        write_f32x4(&mut out, 48, self.alpha_pad);
+        write_f32x4(&mut out, 48, self.alpha_tonemap_peak_pad);
         write_u32_slice(&mut out, 64, &self.clip_mode_pad);
         write_f32x4_rows3(&mut out, 80, self.color_matrix);
         write_f32x4(&mut out, 128, self.tf_params);
@@ -439,6 +439,7 @@ fn emit_tonemap_ictcp(b: &mut IrBuilder, linear: [VVal; 3], ubo_ptr: SGroup) -> 
     let dst_max = params[1];
     let dst_min = params[2];
     let dst_ref = params[3];
+    let dst_peak = load_f32_from_ubo(b, ubo_ptr, 52);
 
     let zero = b.vconst_f32(0.0);
     let eps = b.vconst_f32(1e-6);
@@ -451,9 +452,9 @@ fn emit_tonemap_ictcp(b: &mut IrBuilder, linear: [VVal; 3], ubo_ptr: SGroup) -> 
         b.vfma_f32(linear[2], span, dst_min),
     ];
     let clamped_nits = [
-        b.clamp_f32(nits[0], zero, dst_max),
-        b.clamp_f32(nits[1], zero, dst_max),
-        b.clamp_f32(nits[2], zero, dst_max),
+        b.clamp_f32(nits[0], zero, dst_peak),
+        b.clamp_f32(nits[1], zero, dst_peak),
+        b.clamp_f32(nits[2], zero, dst_peak),
     ];
 
     let inv_hdr = b.vconst_f32(1.0 / 10_000.0);
@@ -503,7 +504,7 @@ fn emit_tonemap_ictcp(b: &mut IrBuilder, linear: [VVal; 3], ubo_ptr: SGroup) -> 
     let dst_ref_safe = b.vmax_f32(dst_ref, eps);
     let src_scale = b.div_f32(tonemap_max, dst_ref_safe);
     let src_scale_safe = b.vmax_f32(src_scale, eps);
-    let dst_scale = b.div_f32(dst_max, dst_ref_safe);
+    let dst_scale = b.div_f32(dst_peak, dst_ref_safe);
     let ratio_raw = b.div_f32(luminance, dst_ref_safe);
     let ratio = b.vmax_f32(ratio_raw, zero);
 
@@ -549,22 +550,22 @@ fn emit_tonemap_ictcp(b: &mut IrBuilder, linear: [VVal; 3], ubo_ptr: SGroup) -> 
     let sh_nits_0 = {
         let row = load_vec4_from_ubo(b, ubo_ptr, 208);
         let d = b.dot3([row[0], row[1], row[2]], restored);
-        b.clamp_f32(d, zero, dst_max)
+        b.clamp_f32(d, zero, dst_peak)
     };
     let sh_nits_1 = {
         let row = load_vec4_from_ubo(b, ubo_ptr, 224);
         let d = b.dot3([row[0], row[1], row[2]], restored);
-        b.clamp_f32(d, zero, dst_max)
+        b.clamp_f32(d, zero, dst_peak)
     };
     let sh_nits_2 = {
         let row = load_vec4_from_ubo(b, ubo_ptr, 240);
         let d = b.dot3([row[0], row[1], row[2]], restored);
-        b.clamp_f32(d, zero, dst_max)
+        b.clamp_f32(d, zero, dst_peak)
     };
     let sh_nits = [sh_nits_0, sh_nits_1, sh_nits_2];
 
     let k_101 = b.vconst_f32(1.01);
-    let threshold = b.vmul_f32(dst_max, k_101);
+    let threshold = b.vmul_f32(dst_peak, k_101);
     let is_passthrough = b.vcmp_f32(CmpOp::Lt, tonemap_max, threshold);
 
     let sel_0 = b.vselect(is_passthrough, clamped_nits[0], sh_nits[0]);
@@ -575,7 +576,20 @@ fn emit_tonemap_ictcp(b: &mut IrBuilder, linear: [VVal; 3], ubo_ptr: SGroup) -> 
     let diff_1 = b.vsub_f32(sel_1, dst_min);
     let diff_2 = b.vsub_f32(sel_2, dst_min);
 
-    [b.div_f32(diff_0, span), b.div_f32(diff_1, span), b.div_f32(diff_2, span)]
+    let out_0 = b.div_f32(diff_0, span);
+    let out_1 = b.div_f32(diff_1, span);
+    let out_2 = b.div_f32(diff_2, span);
+
+    let bad_span = b.vcmp_f32(CmpOp::Le, span_raw, eps);
+    let bad_ref = b.vcmp_f32(CmpOp::Le, dst_ref, zero);
+    let bad_peak = b.vcmp_f32(CmpOp::Le, dst_peak, zero);
+    let bad_sr = b.pred_or(bad_span, bad_ref);
+    let is_invalid = b.pred_or(bad_sr, bad_peak);
+    [
+        b.vselect(is_invalid, linear[0], out_0),
+        b.vselect(is_invalid, linear[1], out_1),
+        b.vselect(is_invalid, linear[2], out_2),
+    ]
 }
 
 /// Builds a specialized GFX1100 Wave32 pixel shader for color-managed / YUV / masked 2D textures.
@@ -835,7 +849,7 @@ mod tests {
         assert_eq!(core::mem::offset_of!(ColorTexturePsUniforms, outer_rect), 0);
         assert_eq!(core::mem::offset_of!(ColorTexturePsUniforms, inner_rect), 16);
         assert_eq!(core::mem::offset_of!(ColorTexturePsUniforms, radii_powers), 32);
-        assert_eq!(core::mem::offset_of!(ColorTexturePsUniforms, alpha_pad), 48);
+        assert_eq!(core::mem::offset_of!(ColorTexturePsUniforms, alpha_tonemap_peak_pad), 48);
         assert_eq!(core::mem::offset_of!(ColorTexturePsUniforms, clip_mode_pad), 64);
         assert_eq!(core::mem::offset_of!(ColorTexturePsUniforms, color_matrix), 80);
         assert_eq!(core::mem::offset_of!(ColorTexturePsUniforms, tf_params), 128);
@@ -850,7 +864,7 @@ mod tests {
             outer_rect: [1.0, 2.0, 3.0, 4.0],
             inner_rect: [5.0, 6.0, 7.0, 8.0],
             radii_powers: [9.0, 10.0, 11.0, 12.0],
-            alpha_pad: [0.5, 0.0, 0.0, 0.0],
+            alpha_tonemap_peak_pad: [0.5, 800.0, 0.0, 0.0],
             clip_mode_pad: [3, 0, 0, 0],
             color_matrix: [[1.0; 4], [2.0; 4], [3.0; 4]],
             tf_params: [0.01, 0.02, 1.8, 2.4],
