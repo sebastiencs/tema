@@ -39,8 +39,8 @@ use crate::{
     runner::{isolate_session_fault, Dispatcher, Model, ModelInstanceId, SessionFault},
     scene::{ComposedEntry, CompositionTier, OutputCompositionView},
     state::{
-        BackendOutputRef, ColorTransformMatrix, DrmId, ObjectId, OutputId, OutputMode,
-        RootSurfaceClip, State, WorkspaceId,
+        drm_mode_is_supported, BackendOutputRef, ColorTransformMatrix, DrmId, ObjectId, OutputId,
+        OutputMode, RootSurfaceClip, State, WorkspaceId,
     },
     sync::BufferReleaseToken,
     transform::{self, OutputPresentationTransform},
@@ -2518,6 +2518,13 @@ fn output_disable_request(in_use: &ConnectorInUse) -> TaggedAtomicModeReq {
     if let Some(mode_id_prop) = in_use.crtc.mode_id_prop {
         changes.add_property(in_use.crtc.handle, mode_id_prop, control::property::Value::Blob(0));
     }
+    if let Some(vrr_prop) = in_use.crtc.vrr_enabled_prop {
+        changes.add_property(
+            in_use.crtc.handle,
+            vrr_prop,
+            control::property::Value::Boolean(false),
+        );
+    }
     if let Some(crtc_id_prop) = in_use.connector.crtc_id_prop {
         changes.add_property(
             in_use.connector.handler,
@@ -2525,11 +2532,27 @@ fn output_disable_request(in_use: &ConnectorInUse) -> TaggedAtomicModeReq {
             control::property::Value::CRTC(None),
         );
     }
+    if let Some(max_bpc) = in_use.connector.max_bpc {
+        if max_bpc.min <= max_bpc.max {
+            changes.add_property(
+                in_use.connector.handler,
+                max_bpc.handle,
+                control::property::Value::UnsignedRange(8u64.clamp(max_bpc.min, max_bpc.max)),
+            );
+        }
+    }
     for plane in &in_use.planes {
         changes.add_property(plane.handle, plane.fb_id, control::property::Value::Object(None));
         changes.add_property(plane.handle, plane.crtc_id, control::property::Value::CRTC(None));
     }
     changes
+}
+
+fn output_pause_vrr_reset_request(in_use: &ConnectorInUse) -> Option<TaggedAtomicModeReq> {
+    let prop = in_use.crtc.vrr_enabled_prop?;
+    let mut changes = TaggedAtomicModeReq::new();
+    changes.add_property(in_use.crtc.handle, prop, control::property::Value::Boolean(false));
+    Some(changes)
 }
 
 fn color_matrix_fixed_point(value: f32) -> u64 {
@@ -2679,6 +2702,18 @@ fn colorspace_enum(info: &control::property::Info, name: &[u8]) -> Option<u64> {
         .map(|value| value.value())
 }
 
+fn decode_enum_property_name(value: u64, info: &control::property::Info) -> Option<String> {
+    let control::property::ValueType::Enum(values) = info.value_type() else {
+        return None;
+    };
+    values
+        .values()
+        .1
+        .iter()
+        .find(|entry| entry.value() == value)
+        .map(|entry| entry.name().to_string_lossy().into_owned())
+}
+
 #[derive(Clone, Debug)]
 pub struct Connector {
     pub handler: connector::Handle,
@@ -2693,6 +2728,8 @@ pub struct Connector {
     pub model_name: Option<String>,
     pub manufacturer_id: String,
     pub interface_name: String,
+    pub non_desktop: bool,
+    pub panel_orientation: Option<String>,
     pub vrr_capable: bool,
     pub crtc_id_prop: Option<control::property::Handle>,
     /// CRTC the connector was routed to when it was probed.
@@ -3627,6 +3664,26 @@ impl Drm {
             .map_err(|error| format!("{error:?}"))
     }
 
+    fn best_effort_reset_outputs_for_pause(&mut self) {
+        for output in self.outputs.values_mut() {
+            output.committed_vrr_enabled = None;
+            if output.unplugged || output.layout_disabled || !output.crtc_powered {
+                continue;
+            }
+            if let Some(req) = output_pause_vrr_reset_request(&output.in_use) {
+                if let Err(err) =
+                    self.fd
+                        .atomic_commit_tagged(control::AtomicCommitFlags::NONBLOCK, req, 0)
+                {
+                    log::debug!(
+                        "best-effort pause VRR reset failed for {}: {err:?}",
+                        output.in_use.connector.interface_name
+                    );
+                }
+            }
+        }
+    }
+
     /// DPMS off: CRTC `ACTIVE=0` only. Mode, planes and connector routing stay.
     /// Blocking, without a page-flip event; the caller makes sure no flip is in flight.
     ///
@@ -3680,6 +3737,7 @@ impl Drm {
                 .ok_or_else(|| "missing DRM output".to_string())?;
             output.crtc_powered = false;
             output.in_use.crtc.active = false;
+            output.committed_vrr_enabled = None;
             output.pipeline.clear_external_scanout_fbs();
             let pending = output
                 .pending_modeset
@@ -5925,13 +5983,11 @@ fn intersect_scanout_modifiers(
 fn scanout_max_bpc(in_use: &ConnectorInUse, fourcc: DrmFourcc) -> Option<ScanoutMaxBpc> {
     let bits = match fourcc {
         DrmFourcc::Xrgb2101010 | DrmFourcc::Xbgr2101010 => 10,
+        DrmFourcc::Xrgb8888 => 8,
         _ => return None,
     };
     let range = in_use.connector.max_bpc?;
-    if !range.includes(bits) {
-        return None;
-    }
-    Some(ScanoutMaxBpc {
+    range.includes(bits).then_some(ScanoutMaxBpc {
         connector: in_use.connector.handler,
         property: range.handle,
         bits,
@@ -6234,6 +6290,13 @@ impl Drm {
                 control::property::Value::UnsignedRange(setting.bits),
             );
         }
+        if let Some(vrr_prop) = in_use.crtc.vrr_enabled_prop {
+            changes.add_property(
+                in_use.crtc.handle,
+                vrr_prop,
+                control::property::Value::Boolean(false),
+            );
+        }
         let hdr_blob = match hdr_metadata {
             Some(bytes) => {
                 let properties = in_use.connector.hdr.as_ref().ok_or_else(|| {
@@ -6458,6 +6521,14 @@ impl Drm {
         let connected: Vec<&Connector> = connectors
             .values()
             .filter(|connector| matches!(connector.state, connector::State::Connected))
+            .filter(|connector| {
+                if connector.non_desktop {
+                    log::info!("Skipping non-desktop connector {}", connector.interface_name);
+                    false
+                } else {
+                    true
+                }
+            })
             .collect();
         // A CRTC that is off is as good as a lit one: the first commit is then a full
         // modeset. Only a CRTC without an unclaimed usable primary plane is left out.
@@ -6647,10 +6718,7 @@ impl Drm {
                 ctm: props.get("CTM").map(|(_, info)| info.handle()),
             },
             vrr_enabled_prop: props.get("VRR_ENABLED").map(|(_, info)| info.handle()),
-            vrr_enabled: props
-                .get("VRR_ENABLED")
-                .map(|(value, _)| *value != 0)
-                .unwrap_or(false),
+            vrr_enabled: false,
         };
 
         Some((handle, crtc))
@@ -6842,12 +6910,7 @@ impl Drm {
             .flat_map(|encoder| encoder.possible_crtcs.iter().copied())
             .collect();
 
-        let preferred_mode = connector
-            .modes()
-            .iter()
-            .find(|mode| mode.mode_type().contains(ModeTypeFlags::PREFERRED))
-            .or_else(|| connector.modes().first())
-            .cloned();
+        let (modes, preferred_mode) = filter_supported_connector_modes(connector.modes());
 
         let state = connector.state();
 
@@ -6877,19 +6940,32 @@ impl Drm {
 
         let interface_name =
             format!("{}-{}", connector.interface().as_str(), connector.interface_id());
+        let non_desktop = props.get("non-desktop").is_some_and(|(v, _)| *v != 0);
+        let panel_orientation = props
+            .get("panel orientation")
+            .and_then(|(v, info)| decode_enum_property_name(*v, info));
+        if let Some(orientation) = panel_orientation.as_deref().filter(|o| *o != "Normal") {
+            log::warn!(
+                "Connector {} reports panel orientation '{}' (rotated output rendering not yet supported)",
+                interface_name,
+                orientation
+            );
+        }
 
         let connector = Connector {
             handler: connector_handle,
             edid,
             crtcs,
             preferred_mode,
-            modes: connector.modes().to_vec(),
+            modes,
             state,
             mm_width,
             mm_height,
             model_name,
             manufacturer_id,
             interface_name,
+            non_desktop,
+            panel_orientation,
             vrr_capable: props
                 .get("vrr_capable")
                 .map(|(value, _)| *value != 0)
@@ -6914,6 +6990,22 @@ impl Drm {
 
         Some((connector_handle, connector))
     }
+}
+
+fn filter_supported_connector_modes(
+    modes: &[drm::control::Mode],
+) -> (Vec<drm::control::Mode>, Option<drm::control::Mode>) {
+    let supported: Vec<drm::control::Mode> = modes
+        .iter()
+        .copied()
+        .filter(drm_mode_is_supported)
+        .collect();
+    let preferred = supported
+        .iter()
+        .find(|mode| mode.mode_type().contains(ModeTypeFlags::PREFERRED))
+        .or_else(|| supported.first())
+        .copied();
+    (supported, preferred)
 }
 
 fn connector_hdr_properties(
@@ -9773,6 +9865,9 @@ pub(crate) fn quiesce_backend(state: &mut State, dispatcher: &mut Dispatcher, dr
     let output_ids = state.output_ids_for_backend(BackendOutputRef::new(drm_id));
     for output_id in output_ids {
         quiesce_output(state, dispatcher, drm_id, output_id);
+    }
+    if let Some(drm) = state.drm.try_get_mut(drm_id) {
+        drm.best_effort_reset_outputs_for_pause();
     }
 }
 
@@ -18296,13 +18391,14 @@ mod crtc_assignment_tests {
         num::NonZeroU32,
     };
 
-    use drm::control::{connector, crtc, plane, property};
+    use drm::control::{connector, crtc, plane, property, ModeTypeFlags};
 
     use super::{
         append_cursor_hotspot_properties, assign_crtcs, crtcs_to_reset,
-        intersect_scanout_modifiers, known_format, Connector, ConnectorInUse, Crtc, CrtcChoice,
-        CrtcColorProperties, Drm, DrmFourcc, Geometry, Modifier, Plane, PlaneFormat, PlaneType,
-        Property, TaggedAtomicModeReq,
+        filter_supported_connector_modes, intersect_scanout_modifiers, known_format,
+        output_disable_request, output_pause_vrr_reset_request, scanout_max_bpc, Connector,
+        ConnectorInUse, ConnectorMaxBpc, Crtc, CrtcChoice, CrtcColorProperties, Drm, DrmFourcc,
+        Geometry, Modifier, Plane, PlaneFormat, PlaneType, Property, TaggedAtomicModeReq,
     };
 
     fn raw(id: u32) -> NonZeroU32 {
@@ -18386,6 +18482,8 @@ mod crtc_assignment_tests {
             model_name: None,
             manufacturer_id: String::new(),
             interface_name: format!("DP-{id}"),
+            non_desktop: false,
+            panel_orientation: None,
             vrr_capable: false,
             crtc_id_prop: Some(prop(930)),
             current_crtc: current.map(crtc_handle),
@@ -18781,6 +18879,132 @@ mod crtc_assignment_tests {
         assert_eq!(hidden.count_props_per_object, vec![2]);
         assert_eq!(hidden.props, vec![950, 951]);
         assert_eq!(hidden.values, vec![0, 0]);
+    }
+
+    fn req_prop_value(req: &TaggedAtomicModeReq, obj_id: u32, prop_id: u32) -> Option<u64> {
+        let pos = req.objects.iter().position(|&id| id == obj_id)?;
+        let start: usize = req.count_props_per_object[..pos]
+            .iter()
+            .map(|&count| count as usize)
+            .sum();
+        let end = start + req.count_props_per_object[pos] as usize;
+        req.props[start..end]
+            .iter()
+            .position(|&prop| prop == prop_id)
+            .map(|idx| req.values[start + idx])
+    }
+
+    #[test]
+    fn filter_supported_connector_modes_skips_interlaced_preferred_and_picks_progressive() {
+        let make_mode =
+            |width: u16, height: u16, flags: u32, mode_type: u32| -> drm::control::Mode {
+                let mut raw: drm_ffi::drm_sys::drm_mode_modeinfo = unsafe { std::mem::zeroed() };
+                raw.clock = 148_500;
+                raw.hdisplay = width;
+                raw.vdisplay = height;
+                raw.htotal = width + 280;
+                raw.vtotal = height + 45;
+                raw.flags = flags;
+                raw.type_ = mode_type;
+                unsafe { std::mem::transmute::<_, drm::control::Mode>(raw) }
+            };
+
+        let interlaced_preferred = make_mode(
+            1920,
+            1080,
+            drm::control::ModeFlags::INTERLACE.bits(),
+            ModeTypeFlags::PREFERRED.bits(),
+        );
+        let progressive = make_mode(1920, 1080, 0, 0);
+        let (modes, preferred) =
+            filter_supported_connector_modes(&[interlaced_preferred, progressive]);
+        assert_eq!(modes, vec![progressive]);
+        assert_eq!(preferred, Some(progressive));
+    }
+
+    #[test]
+    fn non_desktop_connector_is_skipped_by_find_valid_connectors() {
+        let planes: BTreeMap<_, _> = [test_primary_plane(140)].into_iter().collect();
+        let crtcs: BTreeMap<_, _> = [test_crtc(40, 0, false, 140)].into_iter().collect();
+        let (handle, mut connector) =
+            test_connector(7, connector::State::Connected, &[40], Some(40));
+        connector.non_desktop = true;
+        let connectors: BTreeMap<_, _> = [(handle, connector)].into_iter().collect();
+        assert!(
+            Drm::find_valid_connectors(&connectors, &crtcs, &planes, &HashSet::new()).is_empty()
+        );
+    }
+
+    #[test]
+    fn scanout_max_bpc_normalizes_eight_bit_and_ten_bit() {
+        let (_, plane) = test_primary_plane(140);
+        let (_, crtc) = test_crtc(40, 0, false, 140);
+        let (_, mut connector) = test_connector(7, connector::State::Connected, &[40], None);
+        connector.max_bpc = Some(ConnectorMaxBpc { handle: prop(960), min: 6, max: 12 });
+        let mut in_use = ConnectorInUse {
+            crtc,
+            connector,
+            planes: vec![plane],
+            primary_plane_index: 0,
+            cursor_plane_index: None,
+        };
+
+        assert_eq!(scanout_max_bpc(&in_use, DrmFourcc::Xrgb8888).map(|s| s.bits), Some(8));
+        assert_eq!(scanout_max_bpc(&in_use, DrmFourcc::Xrgb2101010).map(|s| s.bits), Some(10));
+
+        in_use.connector.max_bpc = Some(ConnectorMaxBpc { handle: prop(960), min: 10, max: 12 });
+        assert!(scanout_max_bpc(&in_use, DrmFourcc::Xrgb8888).is_none());
+        assert_eq!(scanout_max_bpc(&in_use, DrmFourcc::Xrgb2101010).map(|s| s.bits), Some(10));
+
+        in_use.connector.max_bpc = Some(ConnectorMaxBpc { handle: prop(960), min: 6, max: 8 });
+        assert_eq!(scanout_max_bpc(&in_use, DrmFourcc::Xrgb8888).map(|s| s.bits), Some(8));
+        assert!(scanout_max_bpc(&in_use, DrmFourcc::Xrgb2101010).is_none());
+    }
+
+    #[test]
+    fn output_disable_request_resets_vrr_and_max_bpc() {
+        let (_, plane) = test_primary_plane(140);
+        let (_, mut crtc) = test_crtc(40, 0, true, 140);
+        crtc.vrr_enabled_prop = Some(prop(961));
+        crtc.vrr_enabled = true;
+        let (_, mut connector) = test_connector(7, connector::State::Connected, &[40], Some(40));
+        connector.max_bpc = Some(ConnectorMaxBpc { handle: prop(962), min: 6, max: 12 });
+        let mut in_use = ConnectorInUse {
+            crtc,
+            connector,
+            planes: vec![plane],
+            primary_plane_index: 0,
+            cursor_plane_index: None,
+        };
+
+        let req = output_disable_request(&in_use);
+        assert_eq!(req_prop_value(&req, 40, 961), Some(0));
+        assert_eq!(req_prop_value(&req, 7, 962), Some(8));
+
+        in_use.connector.max_bpc = Some(ConnectorMaxBpc { handle: prop(962), min: 10, max: 12 });
+        let clamped = output_disable_request(&in_use);
+        assert_eq!(req_prop_value(&clamped, 7, 962), Some(10));
+    }
+
+    #[test]
+    fn output_pause_vrr_reset_request_emits_vrr_false_only_when_prop_present() {
+        let (_, plane) = test_primary_plane(140);
+        let (_, crtc) = test_crtc(40, 0, true, 140);
+        let (_, connector) = test_connector(7, connector::State::Connected, &[40], Some(40));
+        let mut in_use = ConnectorInUse {
+            crtc,
+            connector,
+            planes: vec![plane],
+            primary_plane_index: 0,
+            cursor_plane_index: None,
+        };
+
+        assert!(output_pause_vrr_reset_request(&in_use).is_none());
+
+        in_use.crtc.vrr_enabled_prop = Some(prop(963));
+        in_use.crtc.vrr_enabled = true;
+        let req = output_pause_vrr_reset_request(&in_use).expect("VRR reset request expected");
+        assert_eq!(req_prop_value(&req, 40, 963), Some(0));
     }
 }
 

@@ -166,6 +166,13 @@ pub struct OutputMode {
     pub refresh_millihz: i32,
 }
 
+pub(crate) fn drm_mode_is_supported(mode: &drm::control::Mode) -> bool {
+    let flags = mode.flags();
+    !flags.contains(drm::control::ModeFlags::INTERLACE)
+        && !flags.contains(drm::control::ModeFlags::DBLSCAN)
+        && mode.vscan() <= 1
+}
+
 impl OutputMode {
     pub(crate) fn has_area(&self) -> bool {
         self.width > 0 && self.height > 0
@@ -174,6 +181,9 @@ impl OutputMode {
     /// The mode the compositor intends to program. A zero display size or blank
     /// sync totals is not a mode.
     pub(crate) fn from_drm_mode(mode: &drm::control::Mode) -> Option<Self> {
+        if !drm_mode_is_supported(mode) {
+            return None;
+        }
         let (width, height) = mode.size();
         if width == 0 || height == 0 {
             return None;
@@ -8287,5 +8297,31 @@ mod tests {
         assert_eq!(state.closing_snapshots.len(), 1);
         assert_eq!(state.closing_snapshots[0].id(), 2);
         assert_eq!(state.closing_snapshots[0].drm_id(), DrmId::from(1usize));
+    }
+
+    #[test]
+    fn from_drm_mode_rejects_interlaced_doublescan_and_vscan() {
+        let make_mode = |flags: u32, vscan: u16| -> drm::control::Mode {
+            let mut raw: drm_ffi::drm_sys::drm_mode_modeinfo = unsafe { std::mem::zeroed() };
+            raw.clock = 148_500;
+            raw.hdisplay = 1920;
+            raw.vdisplay = 1080;
+            raw.htotal = 2200;
+            raw.vtotal = 1125;
+            raw.flags = flags;
+            raw.vscan = vscan;
+            // `Mode` wraps the same C struct from the drm crate's own bindings.
+            unsafe { std::mem::transmute::<_, drm::control::Mode>(raw) }
+        };
+
+        let progressive = make_mode(0, 0);
+        let interlaced = make_mode(drm::control::ModeFlags::INTERLACE.bits(), 0);
+        let doublescan = make_mode(drm::control::ModeFlags::DBLSCAN.bits(), 0);
+        let vscan_two = make_mode(0, 2);
+
+        assert!(OutputMode::from_drm_mode(&progressive).is_some());
+        assert!(OutputMode::from_drm_mode(&interlaced).is_none());
+        assert!(OutputMode::from_drm_mode(&doublescan).is_none());
+        assert!(OutputMode::from_drm_mode(&vscan_two).is_none());
     }
 }
