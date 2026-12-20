@@ -3213,18 +3213,79 @@ impl State {
     /// Union of the logical influence and the sampled visual influence.
     ///
     /// Scheduling and render membership use this so a window stays on every output it is leaving
-    /// or entering. The sample includes the shadow around the visual box.
+    /// or entering. The sample includes the shadow around the visual box and attached
+    /// popups/subsurfaces.
     pub(crate) fn root_surface_motion_bounds(
         &self,
         surface: Resolved<WlSurfaceId>,
     ) -> Option<RectI> {
-        let logical = self.root_surface_visual_damage_rect(surface);
+        let logical = self.root_surface_posed_damage_rect(surface, None);
         let animated = self
             .managed_window(surface)
             .and_then(|managed| managed.geometry_animation.visual_rect())
-            .and_then(|rect| self.geometry_sample_influence(surface, rect));
+            .and_then(|pose| self.root_surface_posed_damage_rect(surface, Some(pose)));
         match (logical, animated) {
             (Some(logical), Some(animated)) => Some(union_rect(logical, animated)),
+            (Some(rect), None) | (None, Some(rect)) => Some(rect),
+            (None, None) => None,
+        }
+    }
+
+    fn root_surface_tree_global_bounds(&self, root: Resolved<WlSurfaceId>) -> Option<RectI> {
+        let mut bounds = self
+            .root_surface_surface_bounds_global(root)
+            .or_else(|| self.surface_scene_bounds(root));
+        self.collect_popup_tree_bounds(root, 0, &mut bounds);
+        bounds
+    }
+
+    fn collect_popup_tree_bounds(
+        &self,
+        surface: Resolved<WlSurfaceId>,
+        depth: usize,
+        bounds: &mut Option<RectI>,
+    ) {
+        if depth >= crate::wayland_objects::wl_surface::MAX_SURFACE_TREE_DEPTH {
+            return;
+        }
+        for popup in self.popup_child_surfaces(surface) {
+            if let Some(popup_bounds) = self.surface_scene_bounds(popup) {
+                *bounds = Some(match *bounds {
+                    Some(existing) => union_rect(existing, popup_bounds),
+                    None => popup_bounds,
+                });
+            }
+            self.collect_popup_tree_bounds(popup, depth + 1, bounds);
+        }
+    }
+
+    fn window_content_mapping_for_visual(
+        &self,
+        root: Resolved<WlSurfaceId>,
+        visual_frame: Option<RectI>,
+    ) -> Option<crate::render::RectMapping> {
+        self.window_render_mapping_for_animated_frame(root, None, visual_frame)
+            .content
+    }
+
+    fn root_surface_posed_damage_rect(
+        &self,
+        surface: Resolved<WlSurfaceId>,
+        visual_frame: Option<RectI>,
+    ) -> Option<RectI> {
+        let visual_influence = match visual_frame {
+            Some(pose) => self.geometry_sample_influence(surface, pose),
+            None => self.root_surface_visual_damage_rect(surface),
+        };
+        let tree_bounds = self.root_surface_tree_global_bounds(surface).map(|bounds| {
+            if let Some(mapping) = self.window_content_mapping_for_visual(surface, visual_frame) {
+                mapping.map_rect(bounds)
+            } else {
+                bounds
+            }
+        });
+        match (visual_influence, tree_bounds) {
+            (Some(a), Some(b)) => Some(union_rect(a, b)),
             (Some(rect), None) | (None, Some(rect)) => Some(rect),
             (None, None) => None,
         }
@@ -3255,6 +3316,18 @@ impl State {
         root: Resolved<WlSurfaceId>,
         fallback_logical: Option<RectI>,
     ) -> crate::render::WindowRenderMapping {
+        let animated = self
+            .managed_window(root)
+            .and_then(|managed| managed.geometry_animation.visual_rect());
+        self.window_render_mapping_for_animated_frame(root, fallback_logical, animated)
+    }
+
+    fn window_render_mapping_for_animated_frame(
+        &self,
+        root: Resolved<WlSurfaceId>,
+        fallback_logical: Option<RectI>,
+        animated: Option<RectI>,
+    ) -> crate::render::WindowRenderMapping {
         let geometry = self.geometry_for_mapping(root);
         let Some(frame_logical) = geometry
             .map(|geometry| geometry.layout_rect_global)
@@ -3262,9 +3335,6 @@ impl State {
         else {
             return crate::render::WindowRenderMapping::default();
         };
-        let animated = self
-            .managed_window(root)
-            .and_then(|managed| managed.geometry_animation.visual_rect());
         let Some(geometry) = geometry else {
             let Some(visual) = animated else {
                 return crate::render::WindowRenderMapping::default();
@@ -3460,15 +3530,15 @@ impl State {
             }
             advanced_surfaces.insert(surface);
             let goal = self.focus_visual_base(surface);
-            let damage_rect = self.root_surface_visual_damage_rect(surface);
             let before_visual = self
                 .managed_window_state(window)
                 .and_then(|managed| managed.geometry_animation.visual_rect());
+            let before_damage = self.root_surface_posed_damage_rect(surface, before_visual);
             let output = self
                 .root_surface_workspace(surface)
                 .and_then(|workspace_id| self.workspace_output_id(workspace_id))
                 .and_then(|output_id| self.output_bounds(output_id));
-            let after_visual = {
+            let (style_changed, after_visual) = {
                 let Some(managed) = self.managed_window_state_mut(window) else {
                     continue;
                 };
@@ -3511,21 +3581,24 @@ impl State {
                     managed.focus_animation.current(),
                     managed.lifecycle_animation.sample(),
                 );
-                if previous != next {
-                    if let Some(rect) = damage_rect {
-                        damaged_rects.push(rect);
-                    }
-                }
                 let after_visual = managed.geometry_animation.visual_rect();
                 let geometry_active = managed.geometry_animation.is_active();
                 has_active_animations |= managed.focus_animation.is_active()
                     || managed.lifecycle_animation.is_active()
                     || geometry_active;
-                after_visual
+                (previous != next, after_visual)
             };
-            if before_visual != after_visual {
-                for sample in [before_visual, after_visual].into_iter().flatten() {
-                    if let Some(rect) = self.geometry_sample_influence(surface, sample) {
+            if style_changed || before_visual != after_visual {
+                if let Some(rect) = before_damage {
+                    damaged_rects.push(rect);
+                }
+                let after_damage = if before_visual == after_visual {
+                    None
+                } else {
+                    self.root_surface_posed_damage_rect(surface, after_visual)
+                };
+                if let Some(rect) = after_damage {
+                    if Some(rect) != before_damage {
                         damaged_rects.push(rect);
                     }
                 }
@@ -8262,5 +8335,261 @@ mod tests {
         assert_eq!(state.closing_snapshots.len(), 1);
         assert_eq!(state.closing_snapshots[0].id(), 2);
         assert_eq!(state.closing_snapshots[0].drm_id(), DrmId::from(1usize));
+    }
+
+    fn rect_covers(outer: RectI, inner: RectI) -> bool {
+        outer.x <= inner.x
+            && outer.y <= inner.y
+            && outer.x2() >= inner.x2()
+            && outer.y2() >= inner.y2()
+    }
+
+    #[test]
+    fn alpha_only_animation_step_damages_active_visual_pose() {
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id =
+            state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
+        let workspace_id = state.active_workspace_for_output(output_id).unwrap();
+        let (_, object_id) = state.insert_object(WlSurface::new(
+            WlSurfaceId::from(110u32),
+            ClientId::from_raw(12),
+            6,
+        ));
+        {
+            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            surface.test_map(ObjectId::from(1usize), 0, 0, 160, 120);
+            surface.set_root_position(10, 20);
+        }
+        state.config.effects.opacity.active_alpha = 255;
+        state.config.effects.opacity.inactive_alpha = 100;
+        state.config.animations.set_focus_duration_msec(100);
+        state
+            .config
+            .animations
+            .set_linear(crate::animation_config::AnimationNode::Fade);
+        state
+            .config
+            .animations
+            .set_duration_msec(crate::animation_config::AnimationNode::Windows, 100_000);
+        state
+            .config
+            .animations
+            .set_linear(crate::animation_config::AnimationNode::Windows);
+
+        let surface = root(&state, object_id);
+        state.register_root_surface(surface);
+        crate::test_support::insert_window(&mut state, surface);
+        state.assign_root_surface_to_workspace(surface, workspace_id);
+        state.managed_window_mut(surface).unwrap().mode = ManagedWindowMode::Floating;
+        state.mark_root_geometry_dirty(surface);
+
+        let logical_rect = state
+            .committed_root_geometry(surface)
+            .unwrap()
+            .layout_rect_global;
+        assert_eq!(logical_rect, RectI::new(10, 20, 160, 120).unwrap());
+
+        let pose_rect = RectI::new(600, 400, 160, 120).unwrap();
+        let now = Instant::now();
+        {
+            let managed = state.managed_window_mut(surface).unwrap();
+            managed
+                .geometry_animation
+                .set_goal(pose_rect, WindowGeometryMotion::Warp);
+        }
+        state.advance_visual_animations(now);
+        {
+            let managed = state.managed_window_mut(surface).unwrap();
+            managed
+                .geometry_animation
+                .set_goal(logical_rect, WindowGeometryMotion::Layout);
+        }
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
+        state
+            .config
+            .animations
+            .set_duration_msec(crate::animation_config::AnimationNode::Windows, 1_000_000);
+        state.advance_visual_animations(now);
+
+        let step = state.advance_visual_animations(now + Duration::from_millis(2));
+        assert!(step.has_active_animations);
+        assert_eq!(
+            state
+                .managed_window(surface)
+                .unwrap()
+                .geometry_animation
+                .visual_rect(),
+            Some(pose_rect)
+        );
+        assert!(
+            step.damaged_rects
+                .iter()
+                .any(|rect| rect_covers(*rect, pose_rect)),
+            "expected damage to cover active visual pose {pose_rect:?}, got {:?}",
+            step.damaged_rects
+        );
+    }
+
+    #[test]
+    fn geometry_animation_damage_includes_overhanging_popup_and_settled_logical_rect() {
+        use crate::{
+            protocol_generated::{XdgPopupId, XdgSurfaceId, XdgWmBaseId},
+            wayland_objects::{xdg_popup::XdgPopup, xdg_positioner::PositionerState},
+        };
+
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id =
+            state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
+        let workspace_id = state.active_workspace_for_output(output_id).unwrap();
+
+        let (_, parent_oid) = state.insert_object(WlSurface::new(
+            WlSurfaceId::from(111u32),
+            ClientId::from_raw(1),
+            6,
+        ));
+        {
+            let mut wl = state.objects.grab_object::<WlSurface>(parent_oid);
+            wl.test_map(ObjectId::from(1usize), 0, 0, 160, 120);
+            wl.set_root_position(100, 100);
+        }
+        let parent_wl = root(&state, parent_oid);
+        let (_, parent_xdg_oid) = state.insert_object(XdgSurface::new(
+            XdgSurfaceId::from(112u32),
+            Resolved::new(ClientId::from_raw(1), XdgWmBaseId::from(1u32), ObjectId::from(1usize)),
+            parent_wl,
+            7,
+        ));
+        let parent_xdg =
+            Resolved::new(ClientId::from_raw(1), XdgSurfaceId::from(112u32), parent_xdg_oid);
+        state
+            .objects
+            .grab_object::<WlSurface>(parent_oid)
+            .set_xdg_surface_impl(parent_xdg);
+
+        state.register_root_surface(parent_wl);
+        crate::test_support::insert_window(&mut state, parent_wl);
+        state.assign_root_surface_to_workspace(parent_wl, workspace_id);
+        state.managed_window_mut(parent_wl).unwrap().mode = ManagedWindowMode::Floating;
+        state.mark_root_geometry_dirty(parent_wl);
+
+        let (_, popup_oid) = state.insert_object(WlSurface::new(
+            WlSurfaceId::from(113u32),
+            ClientId::from_raw(1),
+            6,
+        ));
+        {
+            let mut wl = state.objects.grab_object::<WlSurface>(popup_oid);
+            wl.test_map(ObjectId::from(2usize), 0, 0, 80, 60);
+        }
+        let popup_wl = root(&state, popup_oid);
+        let (_, popup_xdg_oid) = state.insert_object(XdgSurface::new(
+            XdgSurfaceId::from(114u32),
+            Resolved::new(ClientId::from_raw(1), XdgWmBaseId::from(1u32), ObjectId::from(1usize)),
+            popup_wl,
+            7,
+        ));
+        let popup_xdg =
+            Resolved::new(ClientId::from_raw(1), XdgSurfaceId::from(114u32), popup_xdg_oid);
+        state
+            .objects
+            .grab_object::<WlSurface>(popup_oid)
+            .set_xdg_surface_impl(popup_xdg);
+
+        let (_, popup_role_oid) = state.insert_object(XdgPopup::new(
+            XdgPopupId::from(115u32),
+            popup_xdg,
+            Some(parent_xdg),
+            PositionerState::default(),
+            7,
+        ));
+        let popup_role =
+            Resolved::new(ClientId::from_raw(1), XdgPopupId::from(115u32), popup_role_oid);
+        state
+            .objects
+            .grab_object::<XdgPopup>(popup_role_oid)
+            .apply_acked_configure(RectI::new(180, 40, 80, 60).unwrap());
+        {
+            let mut xdg = state.objects.grab_object::<XdgSurface>(popup_xdg_oid);
+            xdg.test_set_current_window_geometry(Some(RectI::new(0, 0, 80, 60).unwrap()));
+            xdg.test_set_popup_role(popup_role);
+        }
+        state
+            .objects
+            .grab_object::<XdgSurface>(parent_xdg_oid)
+            .add_popup_child(popup_role);
+
+        let logical_rect = state
+            .committed_root_geometry(parent_wl)
+            .unwrap()
+            .layout_rect_global;
+        assert_eq!(logical_rect, RectI::new(100, 100, 160, 120).unwrap());
+        let popup_bounds = RectI::new(280, 140, 80, 60).unwrap();
+        let settled_tree = RectI::new(100, 100, 260, 120).unwrap();
+        assert_eq!(state.root_surface_tree_global_bounds(parent_wl), Some(settled_tree));
+
+        state.config.animations.set_focus_duration_msec(0);
+        state
+            .config
+            .animations
+            .set_duration_msec(crate::animation_config::AnimationNode::Windows, 100);
+        state
+            .config
+            .animations
+            .set_linear(crate::animation_config::AnimationNode::Windows);
+
+        let pose_rect = RectI::new(400, 300, 320, 240).unwrap();
+        let now = Instant::now();
+        {
+            let managed = state.managed_window_mut(parent_wl).unwrap();
+            managed
+                .geometry_animation
+                .set_goal(pose_rect, WindowGeometryMotion::Warp);
+        }
+        state.advance_visual_animations(now);
+        {
+            let managed = state.managed_window_mut(parent_wl).unwrap();
+            managed
+                .geometry_animation
+                .set_goal(logical_rect, WindowGeometryMotion::Layout);
+        }
+        state.advance_visual_animations(now);
+
+        let mid = state.advance_visual_animations(now + Duration::from_millis(50));
+        assert!(mid.has_active_animations);
+        let mid_pose = state
+            .managed_window(parent_wl)
+            .unwrap()
+            .geometry_animation
+            .visual_rect()
+            .unwrap();
+        let mid_popup = state
+            .window_content_mapping_for_visual(parent_wl, Some(mid_pose))
+            .unwrap()
+            .map_rect(popup_bounds);
+        assert!(
+            !rect_covers(mid_pose, mid_popup),
+            "test setup requires overhanging popup outside frame {mid_pose:?}, got {mid_popup:?}"
+        );
+        assert!(
+            mid.damaged_rects
+                .iter()
+                .any(|rect| rect_covers(*rect, mid_popup)),
+            "expected mid-animation damage to cover overhanging popup {mid_popup:?}, got {:?}",
+            mid.damaged_rects
+        );
+
+        let settled = state.advance_visual_animations(now + Duration::from_millis(100));
+        assert!(!settled.has_active_animations);
+        assert!(
+            settled
+                .damaged_rects
+                .iter()
+                .any(|rect| rect_covers(*rect, settled_tree)),
+            "expected settled damage to cover logical + popup bounds {settled_tree:?}, got {:?}",
+            settled.damaged_rects
+        );
+        assert_eq!(state.root_surface_posed_damage_rect(parent_wl, None), Some(settled_tree));
     }
 }
