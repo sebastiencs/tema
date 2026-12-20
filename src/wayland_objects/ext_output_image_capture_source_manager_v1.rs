@@ -2,14 +2,14 @@
 
 use crate::{
     capture::CaptureTarget,
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         ext_output_image_capture_source_manager_v1, Constants,
         ExtOutputImageCaptureSourceManagerV1Id, NewId, WaylandId,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         ext_image_capture_source_v1::ExtImageCaptureSourceV1, wl_display::WlDisplay,
         zwlr_screencopy_manager_v1::live_output,
@@ -57,13 +57,13 @@ impl ExtOutputImageCaptureSourceManagerV1 {
     }
 }
 
-impl Object for ExtOutputImageCaptureSourceManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ExtOutputImageCaptureSourceManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -72,11 +72,16 @@ impl Object for ExtOutputImageCaptureSourceManagerV1 {
         use ext_output_image_capture_source_manager_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             CreateSource { source, output } => {
                 let Some(output_id) =
-                    live_output(client, state, dispatcher, self.id.into(), output)
+                    live_output(client, state, dispatcher, this.wayland_id().into(), output)
                 else {
                     return Ok(());
                 };
@@ -89,3 +94,5 @@ impl Object for ExtOutputImageCaptureSourceManagerV1 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ExtOutputImageCaptureSourceManagerV1);

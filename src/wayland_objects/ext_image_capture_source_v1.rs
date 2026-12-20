@@ -3,10 +3,10 @@
 
 use crate::{
     capture::CaptureTarget,
-    clients::{Client, ClientDispatcher, RawRequest},
-    object::{Object, Parser, RequestResult},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{ext_image_capture_source_v1, ExtImageCaptureSourceV1Id, WaylandId},
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -26,13 +26,13 @@ impl ExtImageCaptureSourceV1 {
     }
 }
 
-impl Object for ExtImageCaptureSourceV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ExtImageCaptureSourceV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -41,9 +41,16 @@ impl Object for ExtImageCaptureSourceV1 {
         use ext_image_capture_source_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ExtImageCaptureSourceV1);

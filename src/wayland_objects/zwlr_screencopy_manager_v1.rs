@@ -3,14 +3,14 @@
 
 use crate::{
     capture::{self, CaptureTarget},
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_display, zwlr_screencopy_manager_v1, Constants, NewId, WaylandId, WlOutputId,
         ZwlrScreencopyFrameV1Id, ZwlrScreencopyManagerV1Id,
     },
-    state::{GrabbedObject, OutputId, State},
+    state::{OutputId, State},
     wayland_objects::{
         wl_display::WlDisplay, wl_output::WlOutput, zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
     },
@@ -55,22 +55,22 @@ impl ZwlrScreencopyManagerV1 {
     }
 
     fn delete_self(
-        &self,
+        id: Resolved<ZwlrScreencopyManagerV1Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+        client.delete_id(&WlDisplay::default(), state, dispatcher, id.wayland_id().into());
     }
 }
 
-impl Object for ZwlrScreencopyManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwlrScreencopyManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -78,13 +78,13 @@ impl Object for ZwlrScreencopyManagerV1 {
     ) -> RequestResult {
         use zwlr_screencopy_manager_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
-            Destroy => self.delete_self(client, state, dispatcher),
+            Destroy => Self::delete_self(this, client, state, dispatcher),
             CaptureOutput { frame, overlay_cursor, output } => {
-                start_frame(&self, client, state, dispatcher, frame, overlay_cursor, output, None);
+                start_frame(this, client, state, dispatcher, frame, overlay_cursor, output, None);
             }
             CaptureOutputRegion { frame, overlay_cursor, output, x, y, width, height } => {
                 start_frame(
-                    &self,
+                    this,
                     client,
                     state,
                     dispatcher,
@@ -99,8 +99,10 @@ impl Object for ZwlrScreencopyManagerV1 {
     }
 }
 
+crate::object::impl_object_for_wayland!(ZwlrScreencopyManagerV1);
+
 fn start_frame(
-    manager: &ZwlrScreencopyManagerV1,
+    id: Resolved<ZwlrScreencopyManagerV1Id>,
     client: &mut Client,
     state: &mut State,
     dispatcher: &mut ClientDispatcher,
@@ -109,12 +111,14 @@ fn start_frame(
     output: WlOutputId,
     region: Option<(i32, i32, i32, i32)>,
 ) {
-    let Some(output_id) = live_output(client, state, dispatcher, manager.id.into(), output) else {
+    let version = id.rref(state).version;
+    let Some(output_id) = live_output(client, state, dispatcher, id.wayland_id().into(), output)
+    else {
         return;
     };
     let (resolved, _) = client.insert_object(
         state,
-        ZwlrScreencopyFrameV1::new(frame, manager.version, output_id, overlay_cursor != 0, region),
+        ZwlrScreencopyFrameV1::new(frame, version, output_id, overlay_cursor != 0, region),
     );
     state.capture.track_screencopy(resolved, output_id);
     let rect = state.outputs.try_get(output_id).and_then(|output| {

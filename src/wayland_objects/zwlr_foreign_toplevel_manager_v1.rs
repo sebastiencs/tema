@@ -8,12 +8,12 @@
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         zwlr_foreign_toplevel_manager_v1, Constants, NewId, WaylandId,
         ZwlrForeignToplevelHandleV1Id, ZwlrForeignToplevelManagerV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -90,25 +90,23 @@ impl ZwlrForeignToplevelManagerV1 {
     }
 
     fn delete_self(
-        &self,
+        id: Resolved<ZwlrForeignToplevelManagerV1Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        if let Some(manager) = client.resolve(self.id, state) {
-            state.capture.forget_wlr_manager(manager);
-        }
-        client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+        state.capture.forget_wlr_manager(id);
+        client.delete_id(&WlDisplay::default(), state, dispatcher, id.wayland_id().into());
     }
 }
 
-impl Object for ZwlrForeignToplevelManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwlrForeignToplevelManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -117,10 +115,21 @@ impl Object for ZwlrForeignToplevelManagerV1 {
         use zwlr_foreign_toplevel_manager_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
             Stop => {
-                if !self.finished {
-                    self.finished = true;
-                    self.send_event(zwlr_foreign_toplevel_manager_v1::Event::Finished, dispatcher);
-                    self.delete_self(client, state, dispatcher);
+                let should_delete = {
+                    let manager = this.ref_mut(state);
+                    if !manager.finished {
+                        manager.finished = true;
+                        manager.send_event(
+                            zwlr_foreign_toplevel_manager_v1::Event::Finished,
+                            dispatcher,
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_delete {
+                    Self::delete_self(this, client, state, dispatcher);
                 }
             }
         }
@@ -128,13 +137,13 @@ impl Object for ZwlrForeignToplevelManagerV1 {
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        id: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        if let Some(manager) = client.resolve(self.id, state) {
-            state.capture.forget_wlr_manager(manager);
-        }
+        state.capture.forget_wlr_manager(id);
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwlrForeignToplevelManagerV1);

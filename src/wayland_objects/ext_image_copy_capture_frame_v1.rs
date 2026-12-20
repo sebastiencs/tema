@@ -5,13 +5,13 @@
 use crate::{
     capture::{self, CaptureCursor, CaptureQueueError, CaptureSample},
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         ext_image_copy_capture_frame_v1, wl_display, ExtImageCopyCaptureFrameV1Id,
         ExtImageCopyCaptureSessionV1Id, WaylandId, WlBufferId,
     },
     seats::SeatId,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -84,14 +84,17 @@ impl ExtImageCopyCaptureFrameV1 {
     }
 
     fn queue_capture(
-        &mut self,
-        _client: &mut Client,
+        id: Resolved<ExtImageCopyCaptureFrameV1Id>,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
         use crate::capture::CaptureTarget;
-        let Some(session) = self.session.try_ref(state) else {
-            self.fail_stopped(dispatcher);
+        let (session_id, buffer) = {
+            let frame = id.rref(state);
+            (frame.session, frame.buffer)
+        };
+        let Some(session) = session_id.try_ref(state) else {
+            id.ref_mut(state).fail_stopped(dispatcher);
             return;
         };
         let target = session.target();
@@ -112,26 +115,26 @@ impl ExtImageCopyCaptureFrameV1 {
         let dmabuf =
             crate::capture_dmabuf::session_dmabuf_constraints(state, target, cursor_capture);
         if advertised != size || advertised_dmabuf != dmabuf {
-            if let Some(session) = self.session.try_ref_mut(state) {
+            if let Some(session) = session_id.try_ref_mut(state) {
                 session.send_constraints(size, dmabuf.clone(), dispatcher);
             }
         }
         let Some((width, height)) = size else {
-            self.fail_reason(
+            id.ref_mut(state).fail_reason(
                 ext_image_copy_capture_frame_v1::FailureReason::Unknown as u32,
                 dispatcher,
             );
             return;
         };
-        let Some(buffer) = self.buffer else {
-            self.fail_reason(
+        let Some(buffer) = buffer else {
+            id.ref_mut(state).fail_reason(
                 ext_image_copy_capture_frame_v1::FailureReason::BufferConstraints as u32,
                 dispatcher,
             );
             return;
         };
         let Some(buffer_ref) = buffer.try_ref(state) else {
-            self.fail_reason(
+            id.ref_mut(state).fail_reason(
                 ext_image_copy_capture_frame_v1::FailureReason::Unknown as u32,
                 dispatcher,
             );
@@ -157,14 +160,15 @@ impl ExtImageCopyCaptureFrameV1 {
             }
         };
         if !matches {
-            self.fail_reason(
+            id.ref_mut(state).fail_reason(
                 ext_image_copy_capture_frame_v1::FailureReason::BufferConstraints as u32,
                 dispatcher,
             );
             return;
         }
         if let Some(seat) = cursor_seat {
-            self.capture_cursor(
+            Self::capture_cursor(
+                id,
                 state,
                 dispatcher,
                 target,
@@ -186,9 +190,9 @@ impl ExtImageCopyCaptureFrameV1 {
             }
         };
         match queued {
-            Ok(job) => state.capture.bind_ext_frame_job(self.id, job),
+            Ok(job) => state.capture.bind_ext_frame_job(id.wayland_id(), job),
             Err(CaptureQueueError::Protected | CaptureQueueError::SourceGone) => {
-                self.fail_stopped(dispatcher);
+                id.ref_mut(state).fail_stopped(dispatcher);
             }
             Err(
                 CaptureQueueError::Buffer(_)
@@ -196,13 +200,13 @@ impl ExtImageCopyCaptureFrameV1 {
                 | CaptureQueueError::EmptyRegion
                 | CaptureQueueError::Dmabuf(_),
             ) => {
-                self.fail_reason(
+                id.ref_mut(state).fail_reason(
                     ext_image_copy_capture_frame_v1::FailureReason::BufferConstraints as u32,
                     dispatcher,
                 );
             }
             Err(CaptureQueueError::BufferBusy) => {
-                self.fail_reason(
+                id.ref_mut(state).fail_reason(
                     ext_image_copy_capture_frame_v1::FailureReason::Unknown as u32,
                     dispatcher,
                 );
@@ -211,7 +215,7 @@ impl ExtImageCopyCaptureFrameV1 {
     }
 
     fn capture_cursor(
-        &mut self,
+        id: Resolved<ExtImageCopyCaptureFrameV1Id>,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         target: capture::CaptureTarget,
@@ -227,7 +231,7 @@ impl ExtImageCopyCaptureFrameV1 {
             if let Some(cursor) = cursor_session.and_then(|cursor| cursor.try_ref_mut(state)) {
                 cursor.note_left(dispatcher);
             }
-            self.fail_reason(
+            id.ref_mut(state).fail_reason(
                 ext_image_copy_capture_frame_v1::FailureReason::Unknown as u32,
                 dispatcher,
             );
@@ -244,11 +248,11 @@ impl ExtImageCopyCaptureFrameV1 {
             } else {
                 ext_image_copy_capture_frame_v1::FailureReason::Unknown
             };
-            self.fail_reason(reason as u32, dispatcher);
+            id.ref_mut(state).fail_reason(reason as u32, dispatcher);
             return;
         }
         let Some(buffer_ref) = buffer.try_ref(state) else {
-            self.fail_reason(
+            id.ref_mut(state).fail_reason(
                 ext_image_copy_capture_frame_v1::FailureReason::Unknown as u32,
                 dispatcher,
             );
@@ -264,7 +268,7 @@ impl ExtImageCopyCaptureFrameV1 {
                 .is_ok()
         };
         if !written {
-            self.fail_reason(
+            id.ref_mut(state).fail_reason(
                 ext_image_copy_capture_frame_v1::FailureReason::Unknown as u32,
                 dispatcher,
             );
@@ -278,7 +282,7 @@ impl ExtImageCopyCaptureFrameV1 {
             );
         }
         let now = capture::capture_timestamp_now();
-        self.ready(
+        id.ref_mut(state).ready(
             &CaptureSample {
                 rect: capture::CapturePixelRect { x: 0, y: 0, width, height },
                 stride: (width as usize).saturating_mul(4),
@@ -293,18 +297,17 @@ impl ExtImageCopyCaptureFrameV1 {
     }
 
     fn delete_self(
-        &self,
+        id: Resolved<ExtImageCopyCaptureFrameV1Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        if let Some(mut session) = self.session.try_ref_mut(state) {
-            session.clear_frame(self.id);
+        let session_id = id.rref(state).session;
+        if let Some(session) = session_id.try_ref_mut(state) {
+            session.clear_frame(id.wayland_id());
         }
-        if let Some(frame) = client.resolve(self.id, state) {
-            state.capture.forget_ext_frame(frame);
-        }
-        client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+        state.capture.forget_ext_frame(id);
+        client.delete_id(&WlDisplay::default(), state, dispatcher, id.wayland_id().into());
     }
 
     fn reject_after_capture(&self, client: &mut Client, dispatcher: &mut ClientDispatcher) -> bool {
@@ -322,13 +325,13 @@ impl ExtImageCopyCaptureFrameV1 {
     }
 }
 
-impl Object for ExtImageCopyCaptureFrameV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ExtImageCopyCaptureFrameV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -336,30 +339,30 @@ impl Object for ExtImageCopyCaptureFrameV1 {
     ) -> RequestResult {
         use ext_image_copy_capture_frame_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
-            Destroy => self.delete_self(client, state, dispatcher),
+            Destroy => Self::delete_self(this, client, state, dispatcher),
             AttachBuffer { buffer } => {
-                if self.reject_after_capture(client, dispatcher) {
+                if this.rref(state).reject_after_capture(client, dispatcher) {
                     return Ok(());
                 }
                 let Some(buffer) = client.resolve(buffer, state) else {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidObject as u32,
                         "ext_image_copy_capture_frame_v1.attach_buffer requires a live wl_buffer",
                     );
                     return Ok(());
                 };
-                self.buffer = Some(buffer);
+                this.ref_mut(state).buffer = Some(buffer);
             }
             DamageBuffer { x, y, width, height } => {
-                if self.reject_after_capture(client, dispatcher) {
+                if this.rref(state).reject_after_capture(client, dispatcher) {
                     return Ok(());
                 }
                 if x < 0 || y < 0 || width <= 0 || height <= 0 {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         ext_image_copy_capture_frame_v1::Error::InvalidBufferDamage as u32,
                         "ext_image_copy_capture_frame_v1.damage_buffer region is invalid",
                     );
@@ -367,41 +370,47 @@ impl Object for ExtImageCopyCaptureFrameV1 {
                 }
             }
             Capture => {
-                if self.reject_after_capture(client, dispatcher) {
+                if this.rref(state).reject_after_capture(client, dispatcher) {
                     return Ok(());
                 }
-                if self.buffer.is_none() {
+                let (has_buffer, session_id) = {
+                    let frame = this.rref(state);
+                    (frame.buffer.is_some(), frame.session)
+                };
+                if !has_buffer {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         ext_image_copy_capture_frame_v1::Error::NoBuffer as u32,
                         "ext_image_copy_capture_frame_v1.capture without attach_buffer",
                     );
                     return Ok(());
                 }
-                let stopped = self
-                    .session
+                let stopped = session_id
                     .try_ref(state)
                     .is_some_and(|session| session.is_stopped());
-                self.captured = true;
-                if stopped {
-                    self.fail_stopped(dispatcher);
-                    return Ok(());
+                {
+                    let frame = this.ref_mut(state);
+                    frame.captured = true;
+                    if stopped {
+                        frame.fail_stopped(dispatcher);
+                        return Ok(());
+                    }
                 }
-                self.queue_capture(client, state, dispatcher);
+                Self::queue_capture(this, state, dispatcher);
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        id: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        if let Some(frame) = client.resolve(self.id, state) {
-            state.capture.forget_ext_frame(frame);
-        }
+        state.capture.forget_ext_frame(id);
     }
 }
+
+crate::object::impl_object_for_wayland!(ExtImageCopyCaptureFrameV1);

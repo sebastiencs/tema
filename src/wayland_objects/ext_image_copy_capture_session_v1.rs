@@ -5,12 +5,12 @@ use crate::{
     capture::CaptureTarget,
     capture_dmabuf::CaptureDmabufConstraints,
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         ext_image_copy_capture_session_v1, ExtImageCopyCaptureCursorSessionV1Id,
         ExtImageCopyCaptureFrameV1Id, ExtImageCopyCaptureSessionV1Id, WaylandId, WlPointerId,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, wl_display::WlDisplay,
     },
@@ -156,25 +156,23 @@ impl ExtImageCopyCaptureSessionV1 {
     }
 
     fn delete_self(
-        &self,
+        id: Resolved<ExtImageCopyCaptureSessionV1Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        if let Some(session) = client.resolve(self.id, state) {
-            state.capture.forget_session(session);
-        }
-        client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+        state.capture.forget_session(id);
+        client.delete_id(&WlDisplay::default(), state, dispatcher, id.wayland_id().into());
     }
 }
 
-impl Object for ExtImageCopyCaptureSessionV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ExtImageCopyCaptureSessionV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -182,26 +180,24 @@ impl Object for ExtImageCopyCaptureSessionV1 {
     ) -> RequestResult {
         use ext_image_copy_capture_session_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
-            Destroy => self.delete_self(client, state, dispatcher),
+            Destroy => Self::delete_self(this, client, state, dispatcher),
             CreateFrame { frame } => {
-                if self
-                    .frame
-                    .is_some_and(|existing| existing.try_ref(state).is_some())
-                {
+                let (existing_frame, target, pointer) = {
+                    let session = this.rref(state);
+                    (session.frame, session.target, session.pointer)
+                };
+                if existing_frame.is_some_and(|existing| existing.try_ref(state).is_some()) {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         ext_image_copy_capture_session_v1::Error::DuplicateFrame as u32,
                         "ext_image_copy_capture_session_v1.create_frame while a frame exists",
                     );
                     return Ok(());
                 }
-                let target = self.target;
-                let pointer = self.pointer;
-                let session = client.resolve_this(&self, state);
                 let (resolved, _) =
-                    client.insert_object(state, ExtImageCopyCaptureFrameV1::new(frame, session));
-                self.frame = Some(resolved);
+                    client.insert_object(state, ExtImageCopyCaptureFrameV1::new(frame, this));
+                this.ref_mut(state).frame = Some(resolved);
                 state.capture.track_ext_frame(resolved, target, pointer);
             }
         }
@@ -209,13 +205,13 @@ impl Object for ExtImageCopyCaptureSessionV1 {
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        id: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        if let Some(session) = client.resolve(self.id, state) {
-            state.capture.forget_session(session);
-        }
+        state.capture.forget_session(id);
     }
 }
+
+crate::object::impl_object_for_wayland!(ExtImageCopyCaptureSessionV1);
