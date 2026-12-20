@@ -379,21 +379,21 @@ pub mod wl_display {
     impl EventWriter for crate::wayland_objects::wl_display::WlDisplay {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Error { object_id, code, message } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 3);
                     raw.id(object_id);
                     raw.uint(code);
                     raw.string(message);
                     raw
                 }
                 DeleteId { id } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.uint(id);
                     raw
                 }
@@ -518,21 +518,21 @@ pub mod wl_registry {
     impl EventWriter for crate::wayland_objects::wl_registry::WlRegistry {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Global { name, interface, version } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 3);
                     raw.uint(name);
                     raw.string(interface);
                     raw.uint(version);
                     raw
                 }
                 GlobalRemove { name } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.uint(name);
                     raw
                 }
@@ -573,14 +573,14 @@ pub mod wl_callback {
     impl EventWriter for crate::wayland_objects::wl_callback::WlCallback {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Done { callback_data } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.uint(callback_data);
                     raw
                 }
@@ -832,14 +832,14 @@ pub mod wl_shm {
     impl EventWriter for crate::wayland_objects::wl_shm::WlShm {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Format { format } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.uint(format);
                     raw
                 }
@@ -1234,14 +1234,14 @@ pub mod wl_buffer {
     impl EventWriter for crate::wayland_objects::wl_buffer::WlBuffer {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Release {} => {
-                    let mut raw = RawEvent::new(self.id(), 0, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 0);
                     raw
                 }
             }
@@ -1465,24 +1465,24 @@ pub mod wl_data_offer {
     impl EventWriter for crate::wayland_objects::wl_data_offer::WlDataOffer {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Offer { mime_type } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.string(mime_type);
                     raw
                 }
                 SourceActions { source_actions } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.uint(source_actions);
                     raw
                 }
                 Action { dnd_action } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 1);
                     raw.uint(dnd_action);
                     raw
                 }
@@ -1678,37 +1678,37 @@ pub mod wl_data_source {
     impl EventWriter for crate::wayland_objects::wl_data_source::WlDataSource {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Target { mime_type } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.string(mime_type);
                     raw
                 }
                 Send { mime_type, fd } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 2);
                     raw.string(mime_type);
                     raw.fd(fd);
                     raw
                 }
                 Cancelled {} => {
-                    let mut raw = RawEvent::new(self.id(), 2, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 0);
                     raw
                 }
                 DndDropPerformed {} => {
-                    let mut raw = RawEvent::new(self.id(), 3, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 0);
                     raw
                 }
                 DndFinished {} => {
-                    let mut raw = RawEvent::new(self.id(), 4, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 0);
                     raw
                 }
                 Action { dnd_action } => {
-                    let mut raw = RawEvent::new(self.id(), 5, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 5, 1);
                     raw.uint(dnd_action);
                     raw
                 }
@@ -1918,19 +1918,19 @@ pub mod wl_data_device {
     impl EventWriter for crate::wayland_objects::wl_data_device::WlDataDevice {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 DataOffer { id } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.id(id);
                     raw
                 }
                 Enter { serial, surface, x, y, id } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 5);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 5);
                     raw.uint(serial);
                     raw.id(surface);
                     raw.fixed(x);
@@ -1939,22 +1939,22 @@ pub mod wl_data_device {
                     raw
                 }
                 Leave {} => {
-                    let mut raw = RawEvent::new(self.id(), 2, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 0);
                     raw
                 }
                 Motion { time, x, y } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 3);
                     raw.uint(time);
                     raw.fixed(x);
                     raw.fixed(y);
                     raw
                 }
                 Drop {} => {
-                    let mut raw = RawEvent::new(self.id(), 4, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 0);
                     raw
                 }
                 Selection { id } => {
-                    let mut raw = RawEvent::new(self.id(), 5, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 5, 1);
                     raw.id(id);
                     raw
                 }
@@ -2429,26 +2429,26 @@ pub mod wl_shell_surface {
     impl EventWriter for crate::wayland_objects::wl_shell_surface::WlShellSurface {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Ping { serial } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.uint(serial);
                     raw
                 }
                 Configure { edges, width, height } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 3);
                     raw.uint(edges);
                     raw.int(width);
                     raw.int(height);
                     raw
                 }
                 PopupDone {} => {
-                    let mut raw = RawEvent::new(self.id(), 2, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 0);
                     raw
                 }
             }
@@ -3094,29 +3094,29 @@ pub mod wl_surface {
     impl EventWriter for crate::wayland_objects::wl_surface::WlSurface {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Enter { output } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.id(output);
                     raw
                 }
                 Leave { output } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.id(output);
                     raw
                 }
                 PreferredBufferScale { factor } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 1);
                     raw.int(factor);
                     raw
                 }
                 PreferredBufferTransform { transform } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 1);
                     raw.uint(transform);
                     raw
                 }
@@ -3288,19 +3288,19 @@ pub mod wl_seat {
     impl EventWriter for crate::wayland_objects::wl_seat::WlSeat {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Capabilities { capabilities } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.uint(capabilities);
                     raw
                 }
                 Name { name } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.string(name);
                     raw
                 }
@@ -3764,14 +3764,14 @@ pub mod wl_pointer {
     impl EventWriter for crate::wayland_objects::wl_pointer::WlPointer {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Enter { serial, surface, surface_x, surface_y } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 4);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 4);
                     raw.uint(serial);
                     raw.id(surface);
                     raw.fixed(surface_x);
@@ -3779,20 +3779,20 @@ pub mod wl_pointer {
                     raw
                 }
                 Leave { serial, surface } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 2);
                     raw.uint(serial);
                     raw.id(surface);
                     raw
                 }
                 Motion { time, surface_x, surface_y } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 3);
                     raw.uint(time);
                     raw.fixed(surface_x);
                     raw.fixed(surface_y);
                     raw
                 }
                 Button { serial, time, button, state } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 4);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 4);
                     raw.uint(serial);
                     raw.uint(time);
                     raw.uint(button);
@@ -3800,47 +3800,47 @@ pub mod wl_pointer {
                     raw
                 }
                 Axis { time, axis, value } => {
-                    let mut raw = RawEvent::new(self.id(), 4, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 3);
                     raw.uint(time);
                     raw.uint(axis);
                     raw.fixed(value);
                     raw
                 }
                 Frame {} => {
-                    let mut raw = RawEvent::new(self.id(), 5, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 5, 0);
                     raw
                 }
                 AxisSource { axis_source } => {
-                    let mut raw = RawEvent::new(self.id(), 6, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 6, 1);
                     raw.uint(axis_source);
                     raw
                 }
                 AxisStop { time, axis } => {
-                    let mut raw = RawEvent::new(self.id(), 7, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 7, 2);
                     raw.uint(time);
                     raw.uint(axis);
                     raw
                 }
                 AxisDiscrete { axis, discrete } => {
-                    let mut raw = RawEvent::new(self.id(), 8, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 8, 2);
                     raw.uint(axis);
                     raw.int(discrete);
                     raw
                 }
                 AxisValue120 { axis, value120 } => {
-                    let mut raw = RawEvent::new(self.id(), 9, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 9, 2);
                     raw.uint(axis);
                     raw.int(value120);
                     raw
                 }
                 AxisRelativeDirection { axis, direction } => {
-                    let mut raw = RawEvent::new(self.id(), 10, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 10, 2);
                     raw.uint(axis);
                     raw.uint(direction);
                     raw
                 }
                 Warp { surface_x, surface_y } => {
-                    let mut raw = RawEvent::new(self.id(), 11, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 11, 2);
                     raw.fixed(surface_x);
                     raw.fixed(surface_y);
                     raw
@@ -4109,34 +4109,34 @@ pub mod wl_keyboard {
     impl EventWriter for crate::wayland_objects::wl_keyboard::WlKeyboard {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Keymap { format, fd, size } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 3);
                     raw.uint(format);
                     raw.fd(fd);
                     raw.uint(size);
                     raw
                 }
                 Enter { serial, surface, keys } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 3);
                     raw.uint(serial);
                     raw.id(surface);
                     raw.array(keys);
                     raw
                 }
                 Leave { serial, surface } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 2);
                     raw.uint(serial);
                     raw.id(surface);
                     raw
                 }
                 Key { serial, time, key, state } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 4);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 4);
                     raw.uint(serial);
                     raw.uint(time);
                     raw.uint(key);
@@ -4144,7 +4144,7 @@ pub mod wl_keyboard {
                     raw
                 }
                 Modifiers { serial, mods_depressed, mods_latched, mods_locked, group } => {
-                    let mut raw = RawEvent::new(self.id(), 4, 5);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 5);
                     raw.uint(serial);
                     raw.uint(mods_depressed);
                     raw.uint(mods_latched);
@@ -4153,7 +4153,7 @@ pub mod wl_keyboard {
                     raw
                 }
                 RepeatInfo { rate, delay } => {
-                    let mut raw = RawEvent::new(self.id(), 5, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 5, 2);
                     raw.int(rate);
                     raw.int(delay);
                     raw
@@ -4380,14 +4380,14 @@ pub mod wl_touch {
     impl EventWriter for crate::wayland_objects::wl_touch::WlTouch {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Down { serial, time, surface, id, x, y } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 6);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 6);
                     raw.uint(serial);
                     raw.uint(time);
                     raw.id(surface);
@@ -4397,14 +4397,14 @@ pub mod wl_touch {
                     raw
                 }
                 Up { serial, time, id } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 3);
                     raw.uint(serial);
                     raw.uint(time);
                     raw.int(id);
                     raw
                 }
                 Motion { time, id, x, y } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 4);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 4);
                     raw.uint(time);
                     raw.int(id);
                     raw.fixed(x);
@@ -4412,22 +4412,22 @@ pub mod wl_touch {
                     raw
                 }
                 Frame {} => {
-                    let mut raw = RawEvent::new(self.id(), 3, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 0);
                     raw
                 }
                 Cancel {} => {
-                    let mut raw = RawEvent::new(self.id(), 4, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 0);
                     raw
                 }
                 Shape { id, major, minor } => {
-                    let mut raw = RawEvent::new(self.id(), 5, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 5, 3);
                     raw.int(id);
                     raw.fixed(major);
                     raw.fixed(minor);
                     raw
                 }
                 Orientation { id, orientation } => {
-                    let mut raw = RawEvent::new(self.id(), 6, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 6, 2);
                     raw.int(id);
                     raw.fixed(orientation);
                     raw
@@ -4663,11 +4663,11 @@ pub mod wl_output {
     impl EventWriter for crate::wayland_objects::wl_output::WlOutput {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Geometry {
                     x,
@@ -4679,7 +4679,7 @@ pub mod wl_output {
                     model,
                     transform,
                 } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 8);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 8);
                     raw.int(x);
                     raw.int(y);
                     raw.int(physical_width);
@@ -4691,7 +4691,7 @@ pub mod wl_output {
                     raw
                 }
                 Mode { flags, width, height, refresh } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 4);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 4);
                     raw.uint(flags);
                     raw.int(width);
                     raw.int(height);
@@ -4699,21 +4699,21 @@ pub mod wl_output {
                     raw
                 }
                 Done {} => {
-                    let mut raw = RawEvent::new(self.id(), 2, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 0);
                     raw
                 }
                 Scale { factor } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 1);
                     raw.int(factor);
                     raw
                 }
                 Name { name } => {
-                    let mut raw = RawEvent::new(self.id(), 4, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 1);
                     raw.string(name);
                     raw
                 }
                 Description { description } => {
-                    let mut raw = RawEvent::new(self.id(), 5, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 5, 1);
                     raw.string(description);
                     raw
                 }
@@ -5384,19 +5384,19 @@ pub mod zwp_linux_dmabuf_v1 {
     impl EventWriter for crate::wayland_objects::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Format { format } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.uint(format);
                     raw
                 }
                 Modifier { format, modifier_hi, modifier_lo } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 3);
                     raw.uint(format);
                     raw.uint(modifier_hi);
                     raw.uint(modifier_lo);
@@ -5672,19 +5672,19 @@ pub mod zwp_linux_buffer_params_v1 {
     impl EventWriter for crate::wayland_objects::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Created { buffer } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.id(buffer);
                     raw
                 }
                 Failed {} => {
-                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
                     raw
                 }
             }
@@ -5940,43 +5940,43 @@ pub mod zwp_linux_dmabuf_feedback_v1 {
     {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Done {} => {
-                    let mut raw = RawEvent::new(self.id(), 0, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 0);
                     raw
                 }
                 FormatTable { fd, size } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 2);
                     raw.fd(fd);
                     raw.uint(size);
                     raw
                 }
                 MainDevice { device } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 1);
                     raw.array(device);
                     raw
                 }
                 TrancheDone {} => {
-                    let mut raw = RawEvent::new(self.id(), 3, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 0);
                     raw
                 }
                 TrancheTargetDevice { device } => {
-                    let mut raw = RawEvent::new(self.id(), 4, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 1);
                     raw.array(device);
                     raw
                 }
                 TrancheFormats { indices } => {
-                    let mut raw = RawEvent::new(self.id(), 5, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 5, 1);
                     raw.array(indices);
                     raw
                 }
                 TrancheFlags { flags } => {
-                    let mut raw = RawEvent::new(self.id(), 6, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 6, 1);
                     raw.uint(flags);
                     raw
                 }
@@ -6130,24 +6130,24 @@ pub mod zwp_tablet_seat_v2 {
     impl EventWriter for crate::wayland_objects::zwp_tablet_seat_v2::ZwpTabletSeatV2 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 TabletAdded { id } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.id(id);
                     raw
                 }
                 ToolAdded { id } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.id(id);
                     raw
                 }
                 PadAdded { id } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 1);
                     raw.id(id);
                     raw
                 }
@@ -6524,109 +6524,109 @@ pub mod zwp_tablet_tool_v2 {
     impl EventWriter for crate::wayland_objects::zwp_tablet_tool_v2::ZwpTabletToolV2 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Type { tool_type } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.uint(tool_type);
                     raw
                 }
                 HardwareSerial { hardware_serial_hi, hardware_serial_lo } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 2);
                     raw.uint(hardware_serial_hi);
                     raw.uint(hardware_serial_lo);
                     raw
                 }
                 HardwareIdWacom { hardware_id_hi, hardware_id_lo } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 2);
                     raw.uint(hardware_id_hi);
                     raw.uint(hardware_id_lo);
                     raw
                 }
                 Capability { capability } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 1);
                     raw.uint(capability);
                     raw
                 }
                 Done {} => {
-                    let mut raw = RawEvent::new(self.id(), 4, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 0);
                     raw
                 }
                 Removed {} => {
-                    let mut raw = RawEvent::new(self.id(), 5, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 5, 0);
                     raw
                 }
                 ProximityIn { serial, tablet, surface } => {
-                    let mut raw = RawEvent::new(self.id(), 6, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 6, 3);
                     raw.uint(serial);
                     raw.id(tablet);
                     raw.id(surface);
                     raw
                 }
                 ProximityOut {} => {
-                    let mut raw = RawEvent::new(self.id(), 7, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 7, 0);
                     raw
                 }
                 Down { serial } => {
-                    let mut raw = RawEvent::new(self.id(), 8, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 8, 1);
                     raw.uint(serial);
                     raw
                 }
                 Up {} => {
-                    let mut raw = RawEvent::new(self.id(), 9, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 9, 0);
                     raw
                 }
                 Motion { x, y } => {
-                    let mut raw = RawEvent::new(self.id(), 10, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 10, 2);
                     raw.fixed(x);
                     raw.fixed(y);
                     raw
                 }
                 Pressure { pressure } => {
-                    let mut raw = RawEvent::new(self.id(), 11, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 11, 1);
                     raw.uint(pressure);
                     raw
                 }
                 Distance { distance } => {
-                    let mut raw = RawEvent::new(self.id(), 12, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 12, 1);
                     raw.uint(distance);
                     raw
                 }
                 Tilt { tilt_x, tilt_y } => {
-                    let mut raw = RawEvent::new(self.id(), 13, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 13, 2);
                     raw.fixed(tilt_x);
                     raw.fixed(tilt_y);
                     raw
                 }
                 Rotation { degrees } => {
-                    let mut raw = RawEvent::new(self.id(), 14, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 14, 1);
                     raw.fixed(degrees);
                     raw
                 }
                 Slider { position } => {
-                    let mut raw = RawEvent::new(self.id(), 15, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 15, 1);
                     raw.int(position);
                     raw
                 }
                 Wheel { degrees, clicks } => {
-                    let mut raw = RawEvent::new(self.id(), 16, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 16, 2);
                     raw.fixed(degrees);
                     raw.int(clicks);
                     raw
                 }
                 Button { serial, button, state } => {
-                    let mut raw = RawEvent::new(self.id(), 17, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 17, 3);
                     raw.uint(serial);
                     raw.uint(button);
                     raw.uint(state);
                     raw
                 }
                 Frame { time } => {
-                    let mut raw = RawEvent::new(self.id(), 18, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 18, 1);
                     raw.uint(time);
                     raw
                 }
@@ -6830,38 +6830,38 @@ pub mod zwp_tablet_v2 {
     impl EventWriter for crate::wayland_objects::zwp_tablet_v2::ZwpTabletV2 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Name { name } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.string(name);
                     raw
                 }
                 Id { vid, pid } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 2);
                     raw.uint(vid);
                     raw.uint(pid);
                     raw
                 }
                 Path { path } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 1);
                     raw.string(path);
                     raw
                 }
                 Done {} => {
-                    let mut raw = RawEvent::new(self.id(), 3, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 0);
                     raw
                 }
                 Removed {} => {
-                    let mut raw = RawEvent::new(self.id(), 4, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 0);
                     raw
                 }
                 Bustype { bustype } => {
-                    let mut raw = RawEvent::new(self.id(), 5, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 5, 1);
                     raw.uint(bustype);
                     raw
                 }
@@ -7019,28 +7019,28 @@ pub mod zwp_tablet_pad_ring_v2 {
     impl EventWriter for crate::wayland_objects::zwp_tablet_pad_ring_v2::ZwpTabletPadRingV2 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Source { source } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.uint(source);
                     raw
                 }
                 Angle { degrees } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.fixed(degrees);
                     raw
                 }
                 Stop {} => {
-                    let mut raw = RawEvent::new(self.id(), 2, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 0);
                     raw
                 }
                 Frame { time } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 1);
                     raw.uint(time);
                     raw
                 }
@@ -7195,28 +7195,28 @@ pub mod zwp_tablet_pad_strip_v2 {
     impl EventWriter for crate::wayland_objects::zwp_tablet_pad_strip_v2::ZwpTabletPadStripV2 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Source { source } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.uint(source);
                     raw
                 }
                 Position { position } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.uint(position);
                     raw
                 }
                 Stop {} => {
-                    let mut raw = RawEvent::new(self.id(), 2, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 0);
                     raw
                 }
                 Frame { time } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 1);
                     raw.uint(time);
                     raw
                 }
@@ -7403,45 +7403,45 @@ pub mod zwp_tablet_pad_group_v2 {
     impl EventWriter for crate::wayland_objects::zwp_tablet_pad_group_v2::ZwpTabletPadGroupV2 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Buttons { buttons } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.array(buttons);
                     raw
                 }
                 Ring { ring } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.id(ring);
                     raw
                 }
                 Strip { strip } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 1);
                     raw.id(strip);
                     raw
                 }
                 Modes { modes } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 1);
                     raw.uint(modes);
                     raw
                 }
                 Done {} => {
-                    let mut raw = RawEvent::new(self.id(), 4, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 0);
                     raw
                 }
                 ModeSwitch { time, serial, mode } => {
-                    let mut raw = RawEvent::new(self.id(), 5, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 5, 3);
                     raw.uint(time);
                     raw.uint(serial);
                     raw.uint(mode);
                     raw
                 }
                 Dial { dial } => {
-                    let mut raw = RawEvent::new(self.id(), 6, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 6, 1);
                     raw.id(dial);
                     raw
                 }
@@ -7632,53 +7632,53 @@ pub mod zwp_tablet_pad_v2 {
     impl EventWriter for crate::wayland_objects::zwp_tablet_pad_v2::ZwpTabletPadV2 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Group { pad_group } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.id(pad_group);
                     raw
                 }
                 Path { path } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.string(path);
                     raw
                 }
                 Buttons { buttons } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 1);
                     raw.uint(buttons);
                     raw
                 }
                 Done {} => {
-                    let mut raw = RawEvent::new(self.id(), 3, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 0);
                     raw
                 }
                 Button { time, button, state } => {
-                    let mut raw = RawEvent::new(self.id(), 4, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 3);
                     raw.uint(time);
                     raw.uint(button);
                     raw.uint(state);
                     raw
                 }
                 Enter { serial, tablet, surface } => {
-                    let mut raw = RawEvent::new(self.id(), 5, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 5, 3);
                     raw.uint(serial);
                     raw.id(tablet);
                     raw.id(surface);
                     raw
                 }
                 Leave { serial, surface } => {
-                    let mut raw = RawEvent::new(self.id(), 6, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 6, 2);
                     raw.uint(serial);
                     raw.id(surface);
                     raw
                 }
                 Removed {} => {
-                    let mut raw = RawEvent::new(self.id(), 7, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 7, 0);
                     raw
                 }
             }
@@ -7802,19 +7802,19 @@ pub mod zwp_tablet_pad_dial_v2 {
     impl EventWriter for crate::wayland_objects::zwp_tablet_pad_dial_v2::ZwpTabletPadDialV2 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Delta { value120 } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.int(value120);
                     raw
                 }
                 Frame { time } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.uint(time);
                     raw
                 }
@@ -7931,14 +7931,14 @@ pub mod wp_presentation {
     impl EventWriter for crate::wayland_objects::wp_presentation::WpPresentation {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 ClockId { clk_id } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.uint(clk_id);
                     raw
                 }
@@ -8076,14 +8076,14 @@ pub mod wp_presentation_feedback {
     impl EventWriter for crate::wayland_objects::wp_presentation_feedback::WpPresentationFeedback {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 SyncOutput { output } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.id(output);
                     raw
                 }
@@ -8096,7 +8096,7 @@ pub mod wp_presentation_feedback {
                     seq_lo,
                     flags,
                 } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 7);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 7);
                     raw.uint(tv_sec_hi);
                     raw.uint(tv_sec_lo);
                     raw.uint(tv_nsec);
@@ -8107,7 +8107,7 @@ pub mod wp_presentation_feedback {
                     raw
                 }
                 Discarded {} => {
-                    let mut raw = RawEvent::new(self.id(), 2, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 0);
                     raw
                 }
             }
@@ -8482,14 +8482,14 @@ pub mod xdg_wm_base {
     impl EventWriter for crate::wayland_objects::xdg_wm_base::XdgWmBase {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Ping { serial } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.uint(serial);
                     raw
                 }
@@ -9067,14 +9067,14 @@ pub mod xdg_surface {
     impl EventWriter for crate::wayland_objects::xdg_surface::XdgSurface {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Configure { serial } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.uint(serial);
                     raw
                 }
@@ -9617,31 +9617,31 @@ pub mod xdg_toplevel {
     impl EventWriter for crate::wayland_objects::xdg_toplevel::XdgToplevel {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Configure { width, height, states } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 3);
                     raw.int(width);
                     raw.int(height);
                     raw.array(states);
                     raw
                 }
                 Close {} => {
-                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
                     raw
                 }
                 ConfigureBounds { width, height } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 2);
                     raw.int(width);
                     raw.int(height);
                     raw
                 }
                 WmCapabilities { capabilities } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 1);
                     raw.array(capabilities);
                     raw
                 }
@@ -9995,14 +9995,14 @@ pub mod xdg_popup {
     impl EventWriter for crate::wayland_objects::xdg_popup::XdgPopup {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Configure { x, y, width, height } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 4);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 4);
                     raw.int(x);
                     raw.int(y);
                     raw.int(width);
@@ -10010,11 +10010,11 @@ pub mod xdg_popup {
                     raw
                 }
                 PopupDone {} => {
-                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
                     raw
                 }
                 Repositioned { token } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 1);
                     raw.uint(token);
                     raw
                 }
@@ -10399,34 +10399,34 @@ pub mod wp_color_manager_v1 {
     impl EventWriter for crate::wayland_objects::wp_color_manager_v1::WpColorManagerV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 SupportedIntent { render_intent } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.uint(render_intent);
                     raw
                 }
                 SupportedFeature { feature } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.uint(feature);
                     raw
                 }
                 SupportedTfNamed { tf } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 1);
                     raw.uint(tf);
                     raw
                 }
                 SupportedPrimariesNamed { primaries } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 1);
                     raw.uint(primaries);
                     raw
                 }
                 Done {} => {
-                    let mut raw = RawEvent::new(self.id(), 4, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 0);
                     raw
                 }
             }
@@ -10804,14 +10804,14 @@ pub mod wp_color_management_output_v1 {
     {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 ImageDescriptionChanged {} => {
-                    let mut raw = RawEvent::new(self.id(), 0, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 0);
                     raw
                 }
             }
@@ -11063,20 +11063,20 @@ pub mod wp_color_management_surface_feedback_v1 {
     impl EventWriter for crate::wayland_objects::wp_color_management_surface_feedback_v1::WpColorManagementSurfaceFeedbackV1 {
     type Event = Event;
     fn object_id(&self) -> WaylandId {
-      use crate::object::Object;
-      self.id()
+      use crate::object::WaylandObject;
+      self.wayland_id()
     }
     fn to_raw_event(&self, event: Event) -> RawEvent {
       use Event::*;
-      use crate::object::Object;
+      use crate::object::WaylandObject;
       match event {
         PreferredChanged { identity } => {
-          let mut raw = RawEvent::new(self.id(), 0, 1);
+          let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
           raw.uint(identity);
         raw
         },
         PreferredChanged2 { identity_hi,identity_lo } => {
-          let mut raw = RawEvent::new(self.id(), 1, 2);
+          let mut raw = RawEvent::new(self.wayland_id(), 1, 2);
           raw.uint(identity_hi);
           raw.uint(identity_lo);
         raw
@@ -11826,25 +11826,25 @@ pub mod wp_image_description_v1 {
     impl EventWriter for crate::wayland_objects::wp_image_description_v1::WpImageDescriptionV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Failed { cause, msg } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 2);
                     raw.uint(cause);
                     raw.string(msg);
                     raw
                 }
                 Ready { identity } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.uint(identity);
                     raw
                 }
                 Ready2 { identity_hi, identity_lo } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 2);
                     raw.uint(identity_hi);
                     raw.uint(identity_lo);
                     raw
@@ -12088,24 +12088,24 @@ pub mod wp_image_description_info_v1 {
     {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Done {} => {
-                    let mut raw = RawEvent::new(self.id(), 0, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 0);
                     raw
                 }
                 IccFile { icc, icc_size } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 2);
                     raw.fd(icc);
                     raw.uint(icc_size);
                     raw
                 }
                 Primaries { r_x, r_y, g_x, g_y, b_x, b_y, w_x, w_y } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 8);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 8);
                     raw.int(r_x);
                     raw.int(r_y);
                     raw.int(g_x);
@@ -12117,29 +12117,29 @@ pub mod wp_image_description_info_v1 {
                     raw
                 }
                 PrimariesNamed { primaries } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 1);
                     raw.uint(primaries);
                     raw
                 }
                 TfPower { eexp } => {
-                    let mut raw = RawEvent::new(self.id(), 4, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 1);
                     raw.uint(eexp);
                     raw
                 }
                 TfNamed { tf } => {
-                    let mut raw = RawEvent::new(self.id(), 5, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 5, 1);
                     raw.uint(tf);
                     raw
                 }
                 Luminances { min_lum, max_lum, reference_lum } => {
-                    let mut raw = RawEvent::new(self.id(), 6, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 6, 3);
                     raw.uint(min_lum);
                     raw.uint(max_lum);
                     raw.uint(reference_lum);
                     raw
                 }
                 TargetPrimaries { r_x, r_y, g_x, g_y, b_x, b_y, w_x, w_y } => {
-                    let mut raw = RawEvent::new(self.id(), 7, 8);
+                    let mut raw = RawEvent::new(self.wayland_id(), 7, 8);
                     raw.int(r_x);
                     raw.int(r_y);
                     raw.int(g_x);
@@ -12151,18 +12151,18 @@ pub mod wp_image_description_info_v1 {
                     raw
                 }
                 TargetLuminance { min_lum, max_lum } => {
-                    let mut raw = RawEvent::new(self.id(), 8, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 8, 2);
                     raw.uint(min_lum);
                     raw.uint(max_lum);
                     raw
                 }
                 TargetMaxCll { max_cll } => {
-                    let mut raw = RawEvent::new(self.id(), 9, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 9, 1);
                     raw.uint(max_cll);
                     raw
                 }
                 TargetMaxFall { max_fall } => {
-                    let mut raw = RawEvent::new(self.id(), 10, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 10, 1);
                     raw.uint(max_fall);
                     raw
                 }
@@ -12306,26 +12306,26 @@ pub mod wp_color_representation_manager_v1 {
     impl EventWriter for crate::wayland_objects::wp_color_representation_manager_v1::WpColorRepresentationManagerV1 {
     type Event = Event;
     fn object_id(&self) -> WaylandId {
-      use crate::object::Object;
-      self.id()
+      use crate::object::WaylandObject;
+      self.wayland_id()
     }
     fn to_raw_event(&self, event: Event) -> RawEvent {
       use Event::*;
-      use crate::object::Object;
+      use crate::object::WaylandObject;
       match event {
         SupportedAlphaMode { alpha_mode } => {
-          let mut raw = RawEvent::new(self.id(), 0, 1);
+          let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
           raw.uint(alpha_mode);
         raw
         },
         SupportedCoefficientsAndRanges { coefficients,range } => {
-          let mut raw = RawEvent::new(self.id(), 1, 2);
+          let mut raw = RawEvent::new(self.wayland_id(), 1, 2);
           raw.uint(coefficients);
           raw.uint(range);
         raw
         },
         Done {  } => {
-          let mut raw = RawEvent::new(self.id(), 2, 0);
+          let mut raw = RawEvent::new(self.wayland_id(), 2, 0);
         raw
         },
       }
@@ -13085,28 +13085,28 @@ pub mod wp_drm_lease_device_v1 {
     impl EventWriter for crate::wayland_objects::wp_drm_lease_device_v1::WpDrmLeaseDeviceV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 DrmFd { fd } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.fd(fd);
                     raw
                 }
                 Connector { id } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.id(id);
                     raw
                 }
                 Done {} => {
-                    let mut raw = RawEvent::new(self.id(), 2, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 0);
                     raw
                 }
                 Released {} => {
-                    let mut raw = RawEvent::new(self.id(), 3, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 0);
                     raw
                 }
             }
@@ -13219,33 +13219,33 @@ pub mod wp_drm_lease_connector_v1 {
     impl EventWriter for crate::wayland_objects::wp_drm_lease_connector_v1::WpDrmLeaseConnectorV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Name { name } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.string(name);
                     raw
                 }
                 Description { description } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.string(description);
                     raw
                 }
                 ConnectorId { connector_id } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 1);
                     raw.uint(connector_id);
                     raw
                 }
                 Done {} => {
-                    let mut raw = RawEvent::new(self.id(), 3, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 0);
                     raw
                 }
                 Withdrawn {} => {
-                    let mut raw = RawEvent::new(self.id(), 4, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 0);
                     raw
                 }
             }
@@ -13403,19 +13403,19 @@ pub mod wp_drm_lease_v1 {
     impl EventWriter for crate::wayland_objects::wp_drm_lease_v1::WpDrmLeaseV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 LeaseFd { leased_fd } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.fd(leased_fd);
                     raw
                 }
                 Finished {} => {
-                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
                     raw
                 }
             }
@@ -13502,14 +13502,14 @@ pub mod ext_background_effect_manager_v1 {
     {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Capabilities { flags } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.uint(flags);
                     raw
                 }
@@ -13776,28 +13776,28 @@ pub mod ext_data_control_device_v1 {
     impl EventWriter for crate::wayland_objects::ext_data_control_device_v1::ExtDataControlDeviceV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 DataOffer { id } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.id(id);
                     raw
                 }
                 Selection { id } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.id(id);
                     raw
                 }
                 Finished {} => {
-                    let mut raw = RawEvent::new(self.id(), 2, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 0);
                     raw
                 }
                 PrimarySelection { id } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 1);
                     raw.id(id);
                     raw
                 }
@@ -13884,20 +13884,20 @@ pub mod ext_data_control_source_v1 {
     impl EventWriter for crate::wayland_objects::ext_data_control_source_v1::ExtDataControlSourceV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Send { mime_type, fd } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 2);
                     raw.string(mime_type);
                     raw.fd(fd);
                     raw
                 }
                 Cancelled {} => {
-                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
                     raw
                 }
             }
@@ -13981,14 +13981,14 @@ pub mod ext_data_control_offer_v1 {
     impl EventWriter for crate::wayland_objects::ext_data_control_offer_v1::ExtDataControlOfferV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Offer { mime_type } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.string(mime_type);
                     raw
                 }
@@ -14092,19 +14092,19 @@ pub mod ext_foreign_toplevel_list_v1 {
     {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Toplevel { toplevel } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.id(toplevel);
                     raw
                 }
                 Finished {} => {
-                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
                     raw
                 }
             }
@@ -14230,32 +14230,32 @@ pub mod ext_foreign_toplevel_handle_v1 {
     {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Closed {} => {
-                    let mut raw = RawEvent::new(self.id(), 0, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 0);
                     raw
                 }
                 Done {} => {
-                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
                     raw
                 }
                 Title { title } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 1);
                     raw.string(title);
                     raw
                 }
                 AppId { app_id } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 1);
                     raw.string(app_id);
                     raw
                 }
                 Identifier { identifier } => {
-                    let mut raw = RawEvent::new(self.id(), 4, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 1);
                     raw.string(identifier);
                     raw
                 }
@@ -14426,18 +14426,18 @@ pub mod ext_idle_notification_v1 {
     impl EventWriter for crate::wayland_objects::ext_idle_notification_v1::ExtIdleNotificationV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Idled {} => {
-                    let mut raw = RawEvent::new(self.id(), 0, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 0);
                     raw
                 }
                 Resumed {} => {
-                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
                     raw
                 }
             }
@@ -14819,40 +14819,40 @@ pub mod ext_image_copy_capture_session_v1 {
     {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 BufferSize { width, height } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 2);
                     raw.uint(width);
                     raw.uint(height);
                     raw
                 }
                 ShmFormat { format } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.uint(format);
                     raw
                 }
                 DmabufDevice { device } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 1);
                     raw.array(device);
                     raw
                 }
                 DmabufFormat { format, modifiers } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 2);
                     raw.uint(format);
                     raw.array(modifiers);
                     raw
                 }
                 Done {} => {
-                    let mut raw = RawEvent::new(self.id(), 4, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 0);
                     raw
                 }
                 Stopped {} => {
-                    let mut raw = RawEvent::new(self.id(), 5, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 5, 0);
                     raw
                 }
             }
@@ -15046,19 +15046,19 @@ pub mod ext_image_copy_capture_frame_v1 {
     {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Transform { transform } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.uint(transform);
                     raw
                 }
                 Damage { x, y, width, height } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 4);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 4);
                     raw.int(x);
                     raw.int(y);
                     raw.int(width);
@@ -15066,18 +15066,18 @@ pub mod ext_image_copy_capture_frame_v1 {
                     raw
                 }
                 PresentationTime { tv_sec_hi, tv_sec_lo, tv_nsec } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 3);
                     raw.uint(tv_sec_hi);
                     raw.uint(tv_sec_lo);
                     raw.uint(tv_nsec);
                     raw
                 }
                 Ready {} => {
-                    let mut raw = RawEvent::new(self.id(), 3, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 0);
                     raw
                 }
                 Failed { reason } => {
-                    let mut raw = RawEvent::new(self.id(), 4, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 1);
                     raw.uint(reason);
                     raw
                 }
@@ -15217,29 +15217,29 @@ pub mod ext_image_copy_capture_cursor_session_v1 {
     impl EventWriter for crate::wayland_objects::ext_image_copy_capture_cursor_session_v1::ExtImageCopyCaptureCursorSessionV1 {
     type Event = Event;
     fn object_id(&self) -> WaylandId {
-      use crate::object::Object;
-      self.id()
+      use crate::object::WaylandObject;
+      self.wayland_id()
     }
     fn to_raw_event(&self, event: Event) -> RawEvent {
       use Event::*;
-      use crate::object::Object;
+      use crate::object::WaylandObject;
       match event {
         Enter {  } => {
-          let mut raw = RawEvent::new(self.id(), 0, 0);
+          let mut raw = RawEvent::new(self.wayland_id(), 0, 0);
         raw
         },
         Leave {  } => {
-          let mut raw = RawEvent::new(self.id(), 1, 0);
+          let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
         raw
         },
         Position { x,y } => {
-          let mut raw = RawEvent::new(self.id(), 2, 2);
+          let mut raw = RawEvent::new(self.wayland_id(), 2, 2);
           raw.int(x);
           raw.int(y);
         raw
         },
         Hotspot { x,y } => {
-          let mut raw = RawEvent::new(self.id(), 3, 2);
+          let mut raw = RawEvent::new(self.wayland_id(), 3, 2);
           raw.int(x);
           raw.int(y);
         raw
@@ -15474,18 +15474,18 @@ pub mod ext_session_lock_v1 {
     impl EventWriter for crate::wayland_objects::ext_session_lock_v1::ExtSessionLockV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Locked {} => {
-                    let mut raw = RawEvent::new(self.id(), 0, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 0);
                     raw
                 }
                 Finished {} => {
-                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
                     raw
                 }
             }
@@ -15614,14 +15614,14 @@ pub mod ext_session_lock_surface_v1 {
     impl EventWriter for crate::wayland_objects::ext_session_lock_surface_v1::ExtSessionLockSurfaceV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Configure { serial, width, height } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 3);
                     raw.uint(serial);
                     raw.uint(width);
                     raw.uint(height);
@@ -15757,19 +15757,19 @@ pub mod ext_transient_seat_v1 {
     impl EventWriter for crate::wayland_objects::ext_transient_seat_v1::ExtTransientSeatV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Ready { global_name } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.uint(global_name);
                     raw
                 }
                 Denied {} => {
-                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
                     raw
                 }
             }
@@ -16049,14 +16049,14 @@ pub mod wp_fractional_scale_v1 {
     impl EventWriter for crate::wayland_objects::wp_fractional_scale_v1::WpFractionalScaleV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 PreferredScale { scale } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.uint(scale);
                     raw
                 }
@@ -16751,14 +16751,14 @@ pub mod xdg_activation_token_v1 {
     impl EventWriter for crate::wayland_objects::xdg_activation_token_v1::XdgActivationTokenV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Done { token } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.string(token);
                     raw
                 }
@@ -17170,23 +17170,23 @@ pub mod xdg_session_v1 {
     impl EventWriter for crate::wayland_objects::xdg_session_v1::XdgSessionV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Created { session_id } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.string(session_id);
                     raw
                 }
                 Restored {} => {
-                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
                     raw
                 }
                 Replaced {} => {
-                    let mut raw = RawEvent::new(self.id(), 2, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 0);
                     raw
                 }
             }
@@ -17270,14 +17270,14 @@ pub mod xdg_toplevel_session_v1 {
     impl EventWriter for crate::wayland_objects::xdg_toplevel_session_v1::XdgToplevelSessionV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Restored {} => {
-                    let mut raw = RawEvent::new(self.id(), 0, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 0);
                     raw
                 }
             }
@@ -17443,19 +17443,19 @@ pub mod xdg_toplevel_icon_manager_v1 {
     {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 IconSize { size } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.int(size);
                     raw
                 }
                 Done {} => {
-                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
                     raw
                 }
             }
@@ -18604,14 +18604,14 @@ pub mod zwp_input_timestamps_v1 {
     impl EventWriter for crate::wayland_objects::zwp_input_timestamps_v1::ZwpInputTimestampsV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Timestamp { tv_sec_hi, tv_sec_lo, tv_nsec } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 3);
                     raw.uint(tv_sec_hi);
                     raw.uint(tv_sec_lo);
                     raw.uint(tv_nsec);
@@ -18771,19 +18771,19 @@ pub mod zwp_keyboard_shortcuts_inhibitor_v1 {
     impl EventWriter for crate::wayland_objects::zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1 {
     type Event = Event;
     fn object_id(&self) -> WaylandId {
-      use crate::object::Object;
-      self.id()
+      use crate::object::WaylandObject;
+      self.wayland_id()
     }
     fn to_raw_event(&self, event: Event) -> RawEvent {
       use Event::*;
-      use crate::object::Object;
+      use crate::object::WaylandObject;
       match event {
         Active {  } => {
-          let mut raw = RawEvent::new(self.id(), 0, 0);
+          let mut raw = RawEvent::new(self.wayland_id(), 0, 0);
         raw
         },
         Inactive {  } => {
-          let mut raw = RawEvent::new(self.id(), 1, 0);
+          let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
         raw
         },
       }
@@ -19087,19 +19087,19 @@ pub mod zwp_linux_buffer_release_v1 {
     impl EventWriter for crate::wayland_objects::zwp_linux_buffer_release_v1::ZwpLinuxBufferReleaseV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 FencedRelease { fence } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.fd(fence);
                     raw
                 }
                 ImmediateRelease {} => {
-                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
                     raw
                 }
             }
@@ -19387,18 +19387,18 @@ pub mod zwp_locked_pointer_v1 {
     impl EventWriter for crate::wayland_objects::zwp_locked_pointer_v1::ZwpLockedPointerV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Locked {} => {
-                    let mut raw = RawEvent::new(self.id(), 0, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 0);
                     raw
                 }
                 Unlocked {} => {
-                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
                     raw
                 }
             }
@@ -19498,18 +19498,18 @@ pub mod zwp_confined_pointer_v1 {
     impl EventWriter for crate::wayland_objects::zwp_confined_pointer_v1::ZwpConfinedPointerV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Confined {} => {
-                    let mut raw = RawEvent::new(self.id(), 0, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 0);
                     raw
                 }
                 Unconfined {} => {
-                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
                     raw
                 }
             }
@@ -19693,14 +19693,14 @@ pub mod zwp_pointer_gesture_swipe_v1 {
     {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Begin { serial, time, surface, fingers } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 4);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 4);
                     raw.uint(serial);
                     raw.uint(time);
                     raw.id(surface);
@@ -19708,14 +19708,14 @@ pub mod zwp_pointer_gesture_swipe_v1 {
                     raw
                 }
                 Update { time, dx, dy } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 3);
                     raw.uint(time);
                     raw.fixed(dx);
                     raw.fixed(dy);
                     raw
                 }
                 End { serial, time, cancelled } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 3);
                     raw.uint(serial);
                     raw.uint(time);
                     raw.int(cancelled);
@@ -19838,14 +19838,14 @@ pub mod zwp_pointer_gesture_pinch_v1 {
     {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Begin { serial, time, surface, fingers } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 4);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 4);
                     raw.uint(serial);
                     raw.uint(time);
                     raw.id(surface);
@@ -19853,7 +19853,7 @@ pub mod zwp_pointer_gesture_pinch_v1 {
                     raw
                 }
                 Update { time, dx, dy, scale, rotation } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 5);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 5);
                     raw.uint(time);
                     raw.fixed(dx);
                     raw.fixed(dy);
@@ -19862,7 +19862,7 @@ pub mod zwp_pointer_gesture_pinch_v1 {
                     raw
                 }
                 End { serial, time, cancelled } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 3);
                     raw.uint(serial);
                     raw.uint(time);
                     raw.int(cancelled);
@@ -19965,14 +19965,14 @@ pub mod zwp_pointer_gesture_hold_v1 {
     impl EventWriter for crate::wayland_objects::zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Begin { serial, time, surface, fingers } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 4);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 4);
                     raw.uint(serial);
                     raw.uint(time);
                     raw.id(surface);
@@ -19980,7 +19980,7 @@ pub mod zwp_pointer_gesture_hold_v1 {
                     raw
                 }
                 End { serial, time, cancelled } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 3);
                     raw.uint(serial);
                     raw.uint(time);
                     raw.int(cancelled);
@@ -20121,19 +20121,19 @@ pub mod zwp_primary_selection_device_v1 {
     {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 DataOffer { offer } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.id(offer);
                     raw
                 }
                 Selection { id } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.id(id);
                     raw
                 }
@@ -20212,14 +20212,14 @@ pub mod zwp_primary_selection_offer_v1 {
     {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Offer { mime_type } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.string(mime_type);
                     raw
                 }
@@ -20295,20 +20295,20 @@ pub mod zwp_primary_selection_source_v1 {
     {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Send { mime_type, fd } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 2);
                     raw.string(mime_type);
                     raw.fd(fd);
                     raw
                 }
                 Cancelled {} => {
-                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
                     raw
                 }
             }
@@ -20456,14 +20456,14 @@ pub mod zwp_relative_pointer_v1 {
     impl EventWriter for crate::wayland_objects::zwp_relative_pointer_v1::ZwpRelativePointerV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 RelativeMotion { utime_hi, utime_lo, dx, dy, dx_unaccel, dy_unaccel } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 6);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 6);
                     raw.uint(utime_hi);
                     raw.uint(utime_lo);
                     raw.fixed(dx);
@@ -20937,58 +20937,58 @@ pub mod zwp_text_input_v3 {
     impl EventWriter for crate::wayland_objects::zwp_text_input_v3::ZwpTextInputV3 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Enter { surface } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.id(surface);
                     raw
                 }
                 Leave { surface } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.id(surface);
                     raw
                 }
                 PreeditString { text, cursor_begin, cursor_end } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 3);
                     raw.string(text);
                     raw.int(cursor_begin);
                     raw.int(cursor_end);
                     raw
                 }
                 CommitString { text } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 1);
                     raw.string(text);
                     raw
                 }
                 DeleteSurroundingText { before_length, after_length } => {
-                    let mut raw = RawEvent::new(self.id(), 4, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 2);
                     raw.uint(before_length);
                     raw.uint(after_length);
                     raw
                 }
                 Done { serial } => {
-                    let mut raw = RawEvent::new(self.id(), 5, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 5, 1);
                     raw.uint(serial);
                     raw
                 }
                 Action { action, serial } => {
-                    let mut raw = RawEvent::new(self.id(), 6, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 6, 2);
                     raw.uint(action);
                     raw.uint(serial);
                     raw
                 }
                 Language { language } => {
-                    let mut raw = RawEvent::new(self.id(), 7, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 7, 1);
                     raw.string(language);
                     raw
                 }
                 PreeditHint { start, end, hint } => {
-                    let mut raw = RawEvent::new(self.id(), 8, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 8, 3);
                     raw.uint(start);
                     raw.uint(end);
                     raw.uint(hint);
@@ -21344,14 +21344,14 @@ pub mod zxdg_toplevel_decoration_v1 {
     impl EventWriter for crate::wayland_objects::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Configure { mode } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.uint(mode);
                     raw
                 }
@@ -21541,14 +21541,14 @@ pub mod zxdg_exported_v1 {
     impl EventWriter for crate::wayland_objects::zxdg_exported_v1::ZxdgExportedV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Handle { handle } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.string(handle);
                     raw
                 }
@@ -21618,14 +21618,14 @@ pub mod zxdg_imported_v1 {
     impl EventWriter for crate::wayland_objects::zxdg_imported_v1::ZxdgImportedV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Destroyed {} => {
-                    let mut raw = RawEvent::new(self.id(), 0, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 0);
                     raw
                 }
             }
@@ -21803,14 +21803,14 @@ pub mod zxdg_exported_v2 {
     impl EventWriter for crate::wayland_objects::zxdg_exported_v2::ZxdgExportedV2 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Handle { handle } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.string(handle);
                     raw
                 }
@@ -21881,14 +21881,14 @@ pub mod zxdg_imported_v2 {
     impl EventWriter for crate::wayland_objects::zxdg_imported_v2::ZxdgImportedV2 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Destroyed {} => {
-                    let mut raw = RawEvent::new(self.id(), 0, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 0);
                     raw
                 }
             }
@@ -22117,35 +22117,35 @@ pub mod zxdg_output_v1 {
     impl EventWriter for crate::wayland_objects::zxdg_output_v1::ZxdgOutputV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 LogicalPosition { x, y } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 2);
                     raw.int(x);
                     raw.int(y);
                     raw
                 }
                 LogicalSize { width, height } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 2);
                     raw.int(width);
                     raw.int(height);
                     raw
                 }
                 Done {} => {
-                    let mut raw = RawEvent::new(self.id(), 2, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 0);
                     raw
                 }
                 Name { name } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 1);
                     raw.string(name);
                     raw
                 }
                 Description { description } => {
-                    let mut raw = RawEvent::new(self.id(), 4, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 1);
                     raw.string(description);
                     raw
                 }
@@ -22436,28 +22436,28 @@ pub mod ext_workspace_manager_v1 {
     impl EventWriter for crate::wayland_objects::ext_workspace_manager_v1::ExtWorkspaceManagerV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 WorkspaceGroup { workspace_group } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.id(workspace_group);
                     raw
                 }
                 Workspace { workspace } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.id(workspace);
                     raw
                 }
                 Done {} => {
-                    let mut raw = RawEvent::new(self.id(), 2, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 0);
                     raw
                 }
                 Finished {} => {
-                    let mut raw = RawEvent::new(self.id(), 3, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 0);
                     raw
                 }
             }
@@ -22585,39 +22585,39 @@ pub mod ext_workspace_group_handle_v1 {
     {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Capabilities { capabilities } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.uint(capabilities);
                     raw
                 }
                 OutputEnter { output } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.id(output);
                     raw
                 }
                 OutputLeave { output } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 1);
                     raw.id(output);
                     raw
                 }
                 WorkspaceEnter { workspace } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 1);
                     raw.id(workspace);
                     raw
                 }
                 WorkspaceLeave { workspace } => {
-                    let mut raw = RawEvent::new(self.id(), 4, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 1);
                     raw.id(workspace);
                     raw
                 }
                 Removed {} => {
-                    let mut raw = RawEvent::new(self.id(), 5, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 5, 0);
                     raw
                 }
             }
@@ -22806,39 +22806,39 @@ pub mod ext_workspace_handle_v1 {
     impl EventWriter for crate::wayland_objects::ext_workspace_handle_v1::ExtWorkspaceHandleV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Id { id } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.string(id);
                     raw
                 }
                 Name { name } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.string(name);
                     raw
                 }
                 Coordinates { coordinates } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 1);
                     raw.array(coordinates);
                     raw
                 }
                 State { state } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 1);
                     raw.uint(state);
                     raw
                 }
                 Capabilities { capabilities } => {
-                    let mut raw = RawEvent::new(self.id(), 4, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 1);
                     raw.uint(capabilities);
                     raw
                 }
                 Removed {} => {
-                    let mut raw = RawEvent::new(self.id(), 5, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 5, 0);
                     raw
                 }
             }
@@ -23047,28 +23047,28 @@ pub mod zwlr_data_control_device_v1 {
     impl EventWriter for crate::wayland_objects::zwlr_data_control_device_v1::ZwlrDataControlDeviceV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 DataOffer { id } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.id(id);
                     raw
                 }
                 Selection { id } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.id(id);
                     raw
                 }
                 Finished {} => {
-                    let mut raw = RawEvent::new(self.id(), 2, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 0);
                     raw
                 }
                 PrimarySelection { id } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 1);
                     raw.id(id);
                     raw
                 }
@@ -23155,20 +23155,20 @@ pub mod zwlr_data_control_source_v1 {
     impl EventWriter for crate::wayland_objects::zwlr_data_control_source_v1::ZwlrDataControlSourceV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Send { mime_type, fd } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 2);
                     raw.string(mime_type);
                     raw.fd(fd);
                     raw
                 }
                 Cancelled {} => {
-                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
                     raw
                 }
             }
@@ -23252,14 +23252,14 @@ pub mod zwlr_data_control_offer_v1 {
     impl EventWriter for crate::wayland_objects::zwlr_data_control_offer_v1::ZwlrDataControlOfferV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Offer { mime_type } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.string(mime_type);
                     raw
                 }
@@ -23342,19 +23342,19 @@ pub mod zwlr_foreign_toplevel_manager_v1 {
     {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Toplevel { toplevel } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.id(toplevel);
                     raw
                 }
                 Finished {} => {
-                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
                     raw
                 }
             }
@@ -23549,47 +23549,47 @@ pub mod zwlr_foreign_toplevel_handle_v1 {
     {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Title { title } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.string(title);
                     raw
                 }
                 AppId { app_id } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.string(app_id);
                     raw
                 }
                 OutputEnter { output } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 1);
                     raw.id(output);
                     raw
                 }
                 OutputLeave { output } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 1);
                     raw.id(output);
                     raw
                 }
                 State { state } => {
-                    let mut raw = RawEvent::new(self.id(), 4, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 1);
                     raw.array(state);
                     raw
                 }
                 Done {} => {
-                    let mut raw = RawEvent::new(self.id(), 5, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 5, 0);
                     raw
                 }
                 Closed {} => {
-                    let mut raw = RawEvent::new(self.id(), 6, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 6, 0);
                     raw
                 }
                 Parent { parent } => {
-                    let mut raw = RawEvent::new(self.id(), 7, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 7, 1);
                     raw.id(parent);
                     raw
                 }
@@ -23725,24 +23725,24 @@ pub mod zwlr_output_manager_v1 {
     impl EventWriter for crate::wayland_objects::zwlr_output_manager_v1::ZwlrOutputManagerV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Head { head } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.id(head);
                     raw
                 }
                 Done { serial } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.uint(serial);
                     raw
                 }
                 Finished {} => {
-                    let mut raw = RawEvent::new(self.id(), 2, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 0);
                     raw
                 }
             }
@@ -23985,80 +23985,80 @@ pub mod zwlr_output_head_v1 {
     impl EventWriter for crate::wayland_objects::zwlr_output_head_v1::ZwlrOutputHeadV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Name { name } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.string(name);
                     raw
                 }
                 Description { description } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.string(description);
                     raw
                 }
                 PhysicalSize { width, height } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 2);
                     raw.int(width);
                     raw.int(height);
                     raw
                 }
                 Mode { mode } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 1);
                     raw.id(mode);
                     raw
                 }
                 Enabled { enabled } => {
-                    let mut raw = RawEvent::new(self.id(), 4, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 1);
                     raw.int(enabled);
                     raw
                 }
                 CurrentMode { mode } => {
-                    let mut raw = RawEvent::new(self.id(), 5, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 5, 1);
                     raw.id(mode);
                     raw
                 }
                 Position { x, y } => {
-                    let mut raw = RawEvent::new(self.id(), 6, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 6, 2);
                     raw.int(x);
                     raw.int(y);
                     raw
                 }
                 Transform { transform } => {
-                    let mut raw = RawEvent::new(self.id(), 7, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 7, 1);
                     raw.int(transform);
                     raw
                 }
                 Scale { scale } => {
-                    let mut raw = RawEvent::new(self.id(), 8, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 8, 1);
                     raw.fixed(scale);
                     raw
                 }
                 Finished {} => {
-                    let mut raw = RawEvent::new(self.id(), 9, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 9, 0);
                     raw
                 }
                 Make { make } => {
-                    let mut raw = RawEvent::new(self.id(), 10, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 10, 1);
                     raw.string(make);
                     raw
                 }
                 Model { model } => {
-                    let mut raw = RawEvent::new(self.id(), 11, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 11, 1);
                     raw.string(model);
                     raw
                 }
                 SerialNumber { serial_number } => {
-                    let mut raw = RawEvent::new(self.id(), 12, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 12, 1);
                     raw.string(serial_number);
                     raw
                 }
                 AdaptiveSync { state } => {
-                    let mut raw = RawEvent::new(self.id(), 13, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 13, 1);
                     raw.uint(state);
                     raw
                 }
@@ -24153,29 +24153,29 @@ pub mod zwlr_output_mode_v1 {
     impl EventWriter for crate::wayland_objects::zwlr_output_mode_v1::ZwlrOutputModeV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Size { width, height } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 2);
                     raw.int(width);
                     raw.int(height);
                     raw
                 }
                 Refresh { refresh } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.int(refresh);
                     raw
                 }
                 Preferred {} => {
-                    let mut raw = RawEvent::new(self.id(), 2, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 0);
                     raw
                 }
                 Finished {} => {
-                    let mut raw = RawEvent::new(self.id(), 3, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 0);
                     raw
                 }
             }
@@ -24316,22 +24316,22 @@ pub mod zwlr_output_configuration_v1 {
     {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Succeeded {} => {
-                    let mut raw = RawEvent::new(self.id(), 0, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 0);
                     raw
                 }
                 Failed {} => {
-                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
                     raw
                 }
                 Cancelled {} => {
-                    let mut raw = RawEvent::new(self.id(), 2, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 0);
                     raw
                 }
             }
@@ -24701,14 +24701,14 @@ pub mod zwlr_screencopy_frame_v1 {
     impl EventWriter for crate::wayland_objects::zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Buffer { format, width, height, stride } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 4);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 4);
                     raw.uint(format);
                     raw.uint(width);
                     raw.uint(height);
@@ -24716,23 +24716,23 @@ pub mod zwlr_screencopy_frame_v1 {
                     raw
                 }
                 Flags { flags } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 1);
                     raw.uint(flags);
                     raw
                 }
                 Ready { tv_sec_hi, tv_sec_lo, tv_nsec } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 3);
                     raw.uint(tv_sec_hi);
                     raw.uint(tv_sec_lo);
                     raw.uint(tv_nsec);
                     raw
                 }
                 Failed {} => {
-                    let mut raw = RawEvent::new(self.id(), 3, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 0);
                     raw
                 }
                 Damage { x, y, width, height } => {
-                    let mut raw = RawEvent::new(self.id(), 4, 4);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 4);
                     raw.uint(x);
                     raw.uint(y);
                     raw.uint(width);
@@ -24740,14 +24740,14 @@ pub mod zwlr_screencopy_frame_v1 {
                     raw
                 }
                 LinuxDmabuf { format, width, height } => {
-                    let mut raw = RawEvent::new(self.id(), 5, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 5, 3);
                     raw.uint(format);
                     raw.uint(width);
                     raw.uint(height);
                     raw
                 }
                 BufferDone {} => {
-                    let mut raw = RawEvent::new(self.id(), 6, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 6, 0);
                     raw
                 }
             }
@@ -24900,19 +24900,19 @@ pub mod zwlr_gamma_control_v1 {
     impl EventWriter for crate::wayland_objects::zwlr_gamma_control_v1::ZwlrGammaControlV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 GammaSize { size } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.uint(size);
                     raw
                 }
                 Failed {} => {
-                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
                     raw
                 }
             }
@@ -25271,21 +25271,21 @@ pub mod zwlr_layer_surface_v1 {
     impl EventWriter for crate::wayland_objects::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Configure { serial, width, height } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 3);
                     raw.uint(serial);
                     raw.uint(width);
                     raw.uint(height);
                     raw
                 }
                 Closed {} => {
-                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
                     raw
                 }
             }
@@ -25499,19 +25499,19 @@ pub mod zwlr_output_power_v1 {
     impl EventWriter for crate::wayland_objects::zwlr_output_power_v1::ZwlrOutputPowerV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Mode { mode } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.uint(mode);
                     raw
                 }
                 Failed {} => {
-                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
                     raw
                 }
             }
@@ -25817,15 +25817,15 @@ pub mod org_kde_kwin_server_decoration_manager {
     impl EventWriter for crate::wayland_objects::org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager {
     type Event = Event;
     fn object_id(&self) -> WaylandId {
-      use crate::object::Object;
-      self.id()
+      use crate::object::WaylandObject;
+      self.wayland_id()
     }
     fn to_raw_event(&self, event: Event) -> RawEvent {
       use Event::*;
-      use crate::object::Object;
+      use crate::object::WaylandObject;
       match event {
         DefaultMode { mode } => {
-          let mut raw = RawEvent::new(self.id(), 0, 1);
+          let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
           raw.uint(mode);
         raw
         },
@@ -25916,14 +25916,14 @@ pub mod org_kde_kwin_server_decoration {
     {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Mode { mode } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 1);
                     raw.uint(mode);
                     raw
                 }
@@ -26253,44 +26253,44 @@ pub mod zwp_input_method_v2 {
     impl EventWriter for crate::wayland_objects::zwp_input_method_v2::ZwpInputMethodV2 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Activate {} => {
-                    let mut raw = RawEvent::new(self.id(), 0, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 0);
                     raw
                 }
                 Deactivate {} => {
-                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
                     raw
                 }
                 SurroundingText { text, cursor, anchor } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 3);
                     raw.string(text);
                     raw.uint(cursor);
                     raw.uint(anchor);
                     raw
                 }
                 TextChangeCause { cause } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 1);
                     raw.uint(cause);
                     raw
                 }
                 ContentType { hint, purpose } => {
-                    let mut raw = RawEvent::new(self.id(), 4, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 2);
                     raw.uint(hint);
                     raw.uint(purpose);
                     raw
                 }
                 Done {} => {
-                    let mut raw = RawEvent::new(self.id(), 5, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 5, 0);
                     raw
                 }
                 Unavailable {} => {
-                    let mut raw = RawEvent::new(self.id(), 6, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 6, 0);
                     raw
                 }
             }
@@ -26356,14 +26356,14 @@ pub mod zwp_input_popup_surface_v2 {
     impl EventWriter for crate::wayland_objects::zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 TextInputRectangle { x, y, width, height } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 4);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 4);
                     raw.int(x);
                     raw.int(y);
                     raw.int(width);
@@ -26487,21 +26487,21 @@ pub mod zwp_input_method_keyboard_grab_v2 {
     {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Keymap { format, fd, size } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 3);
                     raw.uint(format);
                     raw.fd(fd);
                     raw.uint(size);
                     raw
                 }
                 Key { serial, time, key, state } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 4);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 4);
                     raw.uint(serial);
                     raw.uint(time);
                     raw.uint(key);
@@ -26509,7 +26509,7 @@ pub mod zwp_input_method_keyboard_grab_v2 {
                     raw
                 }
                 Modifiers { serial, mods_depressed, mods_latched, mods_locked, group } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 5);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 5);
                     raw.uint(serial);
                     raw.uint(mods_depressed);
                     raw.uint(mods_latched);
@@ -26518,7 +26518,7 @@ pub mod zwp_input_method_keyboard_grab_v2 {
                     raw
                 }
                 RepeatInfo { rate, delay } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 2);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 2);
                     raw.int(rate);
                     raw.int(delay);
                     raw
@@ -26843,14 +26843,14 @@ pub mod hyprland_ctm_control_manager_v1 {
     {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Blocked {} => {
-                    let mut raw = RawEvent::new(self.id(), 0, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 0);
                     raw
                 }
             }
@@ -26998,21 +26998,21 @@ pub mod hyprland_global_shortcut_v1 {
     impl EventWriter for crate::wayland_objects::hyprland_global_shortcut_v1::HyprlandGlobalShortcutV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Pressed { tv_sec_hi, tv_sec_lo, tv_nsec } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 3);
                     raw.uint(tv_sec_hi);
                     raw.uint(tv_sec_lo);
                     raw.uint(tv_nsec);
                     raw
                 }
                 Released { tv_sec_hi, tv_sec_lo, tv_nsec } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 3);
                     raw.uint(tv_sec_hi);
                     raw.uint(tv_sec_lo);
                     raw.uint(tv_nsec);
@@ -27143,18 +27143,18 @@ pub mod hyprland_lock_notification_v1 {
     {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Locked {} => {
-                    let mut raw = RawEvent::new(self.id(), 0, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 0);
                     raw
                 }
                 Unlocked {} => {
-                    let mut raw = RawEvent::new(self.id(), 1, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
                     raw
                 }
             }
@@ -27408,14 +27408,14 @@ pub mod hyprland_toplevel_export_frame_v1 {
     {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Buffer { format, width, height, stride } => {
-                    let mut raw = RawEvent::new(self.id(), 0, 4);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 4);
                     raw.uint(format);
                     raw.uint(width);
                     raw.uint(height);
@@ -27423,7 +27423,7 @@ pub mod hyprland_toplevel_export_frame_v1 {
                     raw
                 }
                 Damage { x, y, width, height } => {
-                    let mut raw = RawEvent::new(self.id(), 1, 4);
+                    let mut raw = RawEvent::new(self.wayland_id(), 1, 4);
                     raw.uint(x);
                     raw.uint(y);
                     raw.uint(width);
@@ -27431,30 +27431,30 @@ pub mod hyprland_toplevel_export_frame_v1 {
                     raw
                 }
                 Flags { flags } => {
-                    let mut raw = RawEvent::new(self.id(), 2, 1);
+                    let mut raw = RawEvent::new(self.wayland_id(), 2, 1);
                     raw.uint(flags);
                     raw
                 }
                 Ready { tv_sec_hi, tv_sec_lo, tv_nsec } => {
-                    let mut raw = RawEvent::new(self.id(), 3, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 3, 3);
                     raw.uint(tv_sec_hi);
                     raw.uint(tv_sec_lo);
                     raw.uint(tv_nsec);
                     raw
                 }
                 Failed {} => {
-                    let mut raw = RawEvent::new(self.id(), 4, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 4, 0);
                     raw
                 }
                 LinuxDmabuf { format, width, height } => {
-                    let mut raw = RawEvent::new(self.id(), 5, 3);
+                    let mut raw = RawEvent::new(self.wayland_id(), 5, 3);
                     raw.uint(format);
                     raw.uint(width);
                     raw.uint(height);
                     raw
                 }
                 BufferDone {} => {
-                    let mut raw = RawEvent::new(self.id(), 6, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 6, 0);
                     raw
                 }
             }
@@ -27609,14 +27609,14 @@ pub mod hyprland_focus_grab_v1 {
     impl EventWriter for crate::wayland_objects::hyprland_focus_grab_v1::HyprlandFocusGrabV1 {
         type Event = Event;
         fn object_id(&self) -> WaylandId {
-            use crate::object::Object;
-            self.id()
+            use crate::object::WaylandObject;
+            self.wayland_id()
         }
         fn to_raw_event(&self, event: Event) -> RawEvent {
-            use {crate::object::Object, Event::*};
+            use {crate::object::WaylandObject, Event::*};
             match event {
                 Cleared {} => {
-                    let mut raw = RawEvent::new(self.id(), 0, 0);
+                    let mut raw = RawEvent::new(self.wayland_id(), 0, 0);
                     raw
                 }
             }
@@ -27878,21 +27878,21 @@ pub mod hyprland_toplevel_window_mapping_handle_v1 {
     impl EventWriter for crate::wayland_objects::hyprland_toplevel_window_mapping_handle_v1::HyprlandToplevelWindowMappingHandleV1 {
     type Event = Event;
     fn object_id(&self) -> WaylandId {
-      use crate::object::Object;
-      self.id()
+      use crate::object::WaylandObject;
+      self.wayland_id()
     }
     fn to_raw_event(&self, event: Event) -> RawEvent {
       use Event::*;
-      use crate::object::Object;
+      use crate::object::WaylandObject;
       match event {
         WindowAddress { address_hi,address } => {
-          let mut raw = RawEvent::new(self.id(), 0, 2);
+          let mut raw = RawEvent::new(self.wayland_id(), 0, 2);
           raw.uint(address_hi);
           raw.uint(address);
         raw
         },
         Failed {  } => {
-          let mut raw = RawEvent::new(self.id(), 1, 0);
+          let mut raw = RawEvent::new(self.wayland_id(), 1, 0);
         raw
         },
       }

@@ -7373,8 +7373,13 @@ mod tests {
         state: &State,
         window: WindowId,
     ) -> Resolved<crate::protocol_generated::XdgToplevelId> {
+        use crate::object::WaylandObject;
         let role = state.window_role_object(window).expect("role");
-        let wayland_id = state.objects.try_get(role).expect("role object").id();
+        let wayland_id = state
+            .objects
+            .try_ref_object::<crate::wayland_objects::xdg_toplevel::XdgToplevel>(role)
+            .expect("xdg toplevel role object")
+            .wayland_id();
         let client_id = state.window_root_surface(window).expect("root").client_id();
         Resolved::new(
             client_id,

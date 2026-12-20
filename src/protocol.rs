@@ -174,12 +174,12 @@ fn write_event_writer(
     )?;
     writeln!(f, "    type Event = Event;")?;
     writeln!(f, "    fn object_id(&self) -> WaylandId {{")?;
-    writeln!(f, "      use crate::object::Object;")?;
-    writeln!(f, "      self.id()")?;
+    writeln!(f, "      use crate::object::WaylandObject;")?;
+    writeln!(f, "      self.wayland_id()")?;
     writeln!(f, "    }}")?;
     writeln!(f, "    fn to_raw_event(&self, event: Event) -> RawEvent {{")?;
     writeln!(f, "      use Event::*;")?;
-    writeln!(f, "      use crate::object::Object;")?;
+    writeln!(f, "      use crate::object::WaylandObject;")?;
     writeln!(f, "      match event {{")?;
 
     for (index, event) in msgs.iter().enumerate() {
@@ -188,7 +188,7 @@ fn write_event_writer(
         writeln!(f, "        {} {{ {} }} => {{", name, args)?;
         writeln!(
             f,
-            "          let mut raw = RawEvent::new(self.id(), {}, {});",
+            "          let mut raw = RawEvent::new(self.wayland_id(), {}, {});",
             index,
             event.args.len()
         )?;
@@ -207,10 +207,9 @@ fn write_event_writer(
     Ok(())
 }
 
-/// Requests with an object argument that can name the receiver itself. The receiver is
-/// grabbed out of the object table while its request runs, so dereferencing a handle to it
-/// aborts: each handler listed here compares the argument with its own id and answers with
-/// the protocol's error before resolving it.
+/// Requests with an object argument that can name the receiver itself. Each handler listed here
+/// compares the argument against the receiver's own id and responds with the protocol's
+/// self-parenting error before resolving or mutating it.
 const RECEIVER_CHECKED_REQUESTS: [(&str, &str); 2] =
     [("xdg_surface", "get_popup"), ("xdg_toplevel", "set_parent")];
 
