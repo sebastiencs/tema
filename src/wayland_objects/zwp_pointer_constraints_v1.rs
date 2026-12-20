@@ -1,14 +1,14 @@
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{AbortRequest, Object, Parser, RequestResult},
+    object::{AbortRequest, Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_display, zwp_pointer_constraints_v1, Constants, NewId, WaylandId, WlPointerId,
         WlRegionId, WlSurfaceId, ZwpConfinedPointerV1Id, ZwpLockedPointerV1Id,
         ZwpPointerConstraintsV1Id,
     },
     region::RegionValue,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         pointer_constraint::{constraint_lifetime, SurfacePointerConstraint},
         wl_display::WlDisplay,
@@ -68,13 +68,13 @@ impl ZwpPointerConstraintsV1 {
     }
 
     fn reject_constraint(
-        &self,
+        this: Resolved<ZwpPointerConstraintsV1Id>,
         client: &mut Client,
         dispatcher: &mut ClientDispatcher,
         code: u32,
         message: &str,
     ) {
-        client.protocol_violation_disconnect(dispatcher, self.id.into(), code, message);
+        client.protocol_violation_disconnect(dispatcher, this.wayland_id().into(), code, message);
     }
 }
 
@@ -83,13 +83,13 @@ enum ConstraintRequest {
     Confine(ZwpConfinedPointerV1Id),
 }
 
-impl Object for ZwpPointerConstraintsV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpPointerConstraintsV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -100,7 +100,12 @@ impl Object for ZwpPointerConstraintsV1 {
         let (request, surface_id, pointer_id, region_id, lifetime) =
             match client.parse::<Self>(req, dispatcher)? {
                 Destroy => {
-                    client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                    client.delete_id(
+                        &WlDisplay::default(),
+                        state,
+                        dispatcher,
+                        this.wayland_id().into(),
+                    );
                     return Ok(());
                 }
                 LockPointer { id, surface, pointer, region, lifetime } => {
@@ -116,7 +121,8 @@ impl Object for ZwpPointerConstraintsV1 {
         let pointer =
             client.resolve_or_disconnect(WlPointerId::from(pointer_id), state, dispatcher)?;
         let Some(lifetime) = constraint_lifetime(lifetime) else {
-            self.reject_constraint(
+            Self::reject_constraint(
+                this,
                 client,
                 dispatcher,
                 wl_display::Error::InvalidMethod as u32,
@@ -130,7 +136,8 @@ impl Object for ZwpPointerConstraintsV1 {
         if seat != crate::seats::SeatId::TOMBSTONE
             && surface.rref(state).pointer_constraint(seat).is_some()
         {
-            self.reject_constraint(
+            Self::reject_constraint(
+                this,
                 client,
                 dispatcher,
                 zwp_pointer_constraints_v1::Error::AlreadyConstrained as u32,
@@ -164,6 +171,8 @@ impl Object for ZwpPointerConstraintsV1 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwpPointerConstraintsV1);
 
 pub(crate) fn apply_pointer_constraint_commit(
     surface: &WlSurface,

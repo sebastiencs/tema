@@ -1,13 +1,13 @@
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{wl_pointer, WaylandId, WlPointerId, WlSurfaceId},
     seat::{
         pointer_scroll_protocol_events, PointerScrollAxis, PointerScrollDirection,
         PointerScrollFrame, PointerScrollSource, PointerScrollWireEvent,
     },
     seats::SeatId,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -162,13 +162,13 @@ fn scroll_direction_code(direction: PointerScrollDirection) -> u32 {
     }
 }
 
-impl Object for WlPointer {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WlPointer {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -176,9 +176,11 @@ impl Object for WlPointer {
     ) -> RequestResult {
         use wl_pointer::Request::*;
 
-        match client.parse::<Self>(req, dispatcher)? {
+        let request = client.parse::<Self>(req, dispatcher)?;
+        let seat = this.rref(state).seat;
+        match request {
             SetCursor { serial, surface, hotspot_x, hotspot_y } => {
-                if !state.seats.contains(self.seat) {
+                if !state.seats.contains(seat) {
                     return Ok(());
                 }
                 let surface = match surface.to_opt() {
@@ -187,14 +189,12 @@ impl Object for WlPointer {
                     }
                     None => None,
                 };
-                if !state.seats[self.seat]
-                    .pointer_cursor_request_allowed(client.client_id(), serial)
-                {
+                if !state.seats[seat].pointer_cursor_request_allowed(client.client_id(), serial) {
                     return Ok(());
                 }
-                let previous_cursor_owner = state.seats[self.seat].cursor_owner_client_id();
+                let previous_cursor_owner = state.seats[seat].cursor_owner_client_id();
                 let cursor_changed = match surface {
-                    None => state.seats[self.seat].clear_cursor(),
+                    None => state.seats[seat].clear_cursor(),
                     Some(surface) => {
                         {
                             let mut surface_object = surface.ref_mut(state);
@@ -206,7 +206,7 @@ impl Object for WlPointer {
                         // cursor surface's attach offset is already logical:
                         // its commit divided that offset by S.
                         let scale = dispatcher.wire_scale();
-                        state.seats[self.seat].set_cursor_surface(
+                        state.seats[seat].set_cursor_surface(
                             surface,
                             scale.pos_to_logical(hotspot_x),
                             scale.pos_to_logical(hotspot_y),
@@ -226,23 +226,28 @@ impl Object for WlPointer {
                         client.client_id(),
                         crate::clients::ClientAction::RefreshSurfaceOutputs,
                     );
-                    let pointer_pos = state.seats[self.seat].pointer_position();
+                    let pointer_pos = state.seats[seat].pointer_position();
                     crate::drm::request_outputs_for_points(state, [pointer_pos], dispatcher);
                 }
             }
             Release => {
-                if let Some(pointer) = client.resolve(self.id, state) {
-                    if state.seats.contains(self.seat) {
-                        state.seats[self.seat].unregister_pointer(pointer);
-                    }
-                    crate::capture::pointer_released(state, dispatcher, pointer);
+                if state.seats.contains(seat) {
+                    state.seats[seat].unregister_pointer(this);
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                crate::capture::pointer_released(state, dispatcher, this);
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WlPointer);
 
 #[cfg(test)]
 mod tests {
@@ -282,11 +287,9 @@ mod tests {
             .record_pointer_enter(client.client_id(), 7);
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(pointer.wayland_id().into());
-        state
-            .objects
-            .grab(pointer.object_id())
-            .on(
-                &mut client,
+        client
+            .dispatch_request_for_tests(
+                pointer.wayland_id(),
                 &mut state,
                 RawRequest {
                     object_id: 5,
@@ -337,11 +340,9 @@ mod tests {
             .record_pointer_enter(client.client_id(), 7);
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(pointer.wayland_id().into());
-        state
-            .objects
-            .grab(pointer.object_id())
-            .on(
-                &mut client,
+        client
+            .dispatch_request_for_tests(
+                pointer.wayland_id(),
                 &mut state,
                 RawRequest {
                     object_id: 5,
@@ -386,11 +387,9 @@ mod tests {
             .record_pointer_enter(client2.client_id(), 11);
         let mut client_dispatcher = client2.test_dispatcher(&mut dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(pointer.wayland_id().into());
-        state
-            .objects
-            .grab(pointer.object_id())
-            .on(
-                &mut client2,
+        client2
+            .dispatch_request_for_tests(
+                pointer.wayland_id(),
                 &mut state,
                 RawRequest {
                     object_id: 15,

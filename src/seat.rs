@@ -10562,11 +10562,9 @@ mod xdg_seat_tests {
             rect: super::SurfaceRect { x: 0, y: 0, width: 20, height: 20 },
         });
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-        state
-            .objects
-            .grab(relative.object_id())
-            .on(
-                &mut client,
+        client
+            .dispatch_request_for_tests(
+                relative.wayland_id(),
                 &mut state,
                 crate::clients::RawRequest {
                     object_id: 7,

@@ -1,12 +1,12 @@
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_display, wp_cursor_shape_manager_v1, Constants, NewId, WaylandId, WlPointerId,
         WpCursorShapeDeviceV1Id, WpCursorShapeManagerV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{wl_display::WlDisplay, wp_cursor_shape_device_v1::WpCursorShapeDeviceV1},
 };
 
@@ -48,13 +48,13 @@ impl WpCursorShapeManagerV1 {
     }
 }
 
-impl Object for WpCursorShapeManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpCursorShapeManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -62,9 +62,16 @@ impl Object for WpCursorShapeManagerV1 {
     ) -> RequestResult {
         use wp_cursor_shape_manager_v1::Request::*;
 
-        match client.parse::<Self>(req, dispatcher)? {
+        let request = client.parse::<Self>(req, dispatcher)?;
+        let version = this.rref(state).version;
+        match request {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetPointer { cursor_shape_device, pointer } => {
                 let cursor_shape_device = WpCursorShapeDeviceV1Id::from(cursor_shape_device);
@@ -72,17 +79,19 @@ impl Object for WpCursorShapeManagerV1 {
                     client.resolve_or_disconnect(WlPointerId::from(pointer), state, dispatcher)?;
                 client.insert_object(
                     state,
-                    WpCursorShapeDeviceV1::new_pointer(cursor_shape_device, pointer, self.version),
+                    WpCursorShapeDeviceV1::new_pointer(cursor_shape_device, pointer, version),
                 );
             }
             GetTabletToolV2 { cursor_shape_device, tablet_tool: _ } => {
                 let cursor_shape_device = WpCursorShapeDeviceV1Id::from(cursor_shape_device);
                 client.insert_object(
                     state,
-                    WpCursorShapeDeviceV1::new_inert(cursor_shape_device, self.version),
+                    WpCursorShapeDeviceV1::new_inert(cursor_shape_device, version),
                 );
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WpCursorShapeManagerV1);

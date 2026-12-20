@@ -1,11 +1,11 @@
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         zwp_locked_pointer_v1, WlPointerId, WlRegionId, WlSurfaceId, ZwpLockedPointerV1Id,
     },
     region::RegionValue,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         pointer_constraint::{ConstraintLifetime, PointerConstraintCore, SurfacePointerConstraint},
         wl_display::WlDisplay,
@@ -82,7 +82,6 @@ impl ZwpLockedPointerV1 {
     }
 
     fn snapshot_region(
-        &self,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
@@ -107,13 +106,13 @@ fn logical_fixed(scale: crate::wire_scale::WireScale, value: f32) -> f32 {
     }
 }
 
-impl Object for ZwpLockedPointerV1 {
-    fn id(&self) -> crate::protocol_generated::WaylandId {
+impl WaylandObject for ZwpLockedPointerV1 {
+    fn wayland_id(&self) -> crate::protocol_generated::WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -123,48 +122,55 @@ impl Object for ZwpLockedPointerV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                if let Some(resolved) = client.resolve(self.id, state) {
-                    // The client destroyed the lock. Release the freeze and warp to a valid
-                    // hint, but do not send `unlocked`: the object is going away.
-                    crate::input::pointer_lock::release_grabbed_pointer_lock(
-                        &self,
-                        resolved,
-                        state,
-                        dispatcher,
-                        crate::input::pointer_lock::PointerLockRelease {
-                            send_unlocked: false,
-                            apply_lifetime: false,
-                            warp: true,
-                        },
-                    );
-                    if let Some(mut surface) = self.core.surface.try_ref_mut(state) {
-                        surface.clear_pointer_constraint(SurfacePointerConstraint::Lock(resolved));
-                    }
+                // The client destroyed the lock. Release the freeze and warp to a valid
+                // hint, but do not send `unlocked`: the object is going away.
+                crate::input::pointer_lock::release_pointer_lock(
+                    this,
+                    state,
+                    dispatcher,
+                    crate::input::pointer_lock::PointerLockRelease {
+                        send_unlocked: false,
+                        apply_lifetime: false,
+                        warp: true,
+                    },
+                );
+                let surface = this.rref(state).core.surface;
+                if let Some(mut surface) = surface.try_ref_mut(state) {
+                    surface.clear_pointer_constraint(SurfacePointerConstraint::Lock(this));
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             SetCursorPositionHint { surface_x, surface_y } => {
-                if self.core.status
-                    == crate::wayland_objects::pointer_constraint::ConstraintStatus::Terminal
+                let (status, seat, surface) = {
+                    let lock = this.rref(state);
+                    (lock.core.status, lock.core.seat, lock.core.surface)
+                };
+                if status == crate::wayland_objects::pointer_constraint::ConstraintStatus::Terminal
                 {
                     return Ok(());
                 }
                 let scale = dispatcher.wire_scale();
                 let hint = (logical_fixed(scale, surface_x), logical_fixed(scale, surface_y));
-                let seat = self.core.seat;
-                if let Some(mut surface) = self.core.surface.try_ref_mut(state) {
+                if let Some(mut surface) = surface.try_ref_mut(state) {
                     surface.set_pending_pointer_constraint_hint(seat, hint);
                 }
             }
             SetRegion { region } => {
-                if self.core.status
-                    == crate::wayland_objects::pointer_constraint::ConstraintStatus::Terminal
+                let (status, seat, surface) = {
+                    let lock = this.rref(state);
+                    (lock.core.status, lock.core.seat, lock.core.surface)
+                };
+                if status == crate::wayland_objects::pointer_constraint::ConstraintStatus::Terminal
                 {
                     return Ok(());
                 }
-                let region = self.snapshot_region(client, state, dispatcher, region)?;
-                let seat = self.core.seat;
-                if let Some(mut surface) = self.core.surface.try_ref_mut(state) {
+                let region = Self::snapshot_region(client, state, dispatcher, region)?;
+                if let Some(mut surface) = surface.try_ref_mut(state) {
                     surface.set_pending_pointer_constraint_region(seat, region);
                 }
             }
@@ -173,27 +179,27 @@ impl Object for ZwpLockedPointerV1 {
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        this: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
-        _dispatcher: &mut ClientDispatcher,
+        dispatcher: &mut ClientDispatcher,
     ) {
-        if let Some(resolved) = client.resolve(self.id, state) {
-            crate::input::pointer_lock::release_grabbed_pointer_lock(
-                self,
-                resolved,
-                state,
-                _dispatcher,
-                crate::input::pointer_lock::PointerLockRelease {
-                    send_unlocked: false,
-                    apply_lifetime: false,
-                    warp: false,
-                },
-            );
-            if let Some(mut surface) = self.core.surface.try_ref_mut(state) {
-                surface.clear_pointer_constraint(SurfacePointerConstraint::Lock(resolved));
-            }
+        crate::input::pointer_lock::release_pointer_lock(
+            this,
+            state,
+            dispatcher,
+            crate::input::pointer_lock::PointerLockRelease {
+                send_unlocked: false,
+                apply_lifetime: false,
+                warp: false,
+            },
+        );
+        let surface = this.rref(state).core.surface;
+        if let Some(mut surface) = surface.try_ref_mut(state) {
+            surface.clear_pointer_constraint(SurfacePointerConstraint::Lock(this));
         }
-        self.core.mark_terminal();
+        this.ref_mut(state).core.mark_terminal();
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwpLockedPointerV1);

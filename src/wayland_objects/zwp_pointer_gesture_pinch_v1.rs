@@ -1,11 +1,11 @@
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         zwp_pointer_gesture_pinch_v1, WaylandId, WlPointerId, WlSurfaceId,
         ZwpPointerGesturePinchV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -20,9 +20,10 @@ impl ZwpPointerGesturePinchV1 {
         Self { id, pointer }
     }
 
-    fn unregister(&self, state: &mut State) {
+    fn unregister(this: Resolved<ZwpPointerGesturePinchV1Id>, state: &mut State) {
+        let pointer = this.rref(state).pointer;
         for seat in state.seats.ids() {
-            state.seats[seat].unregister_pointer_gesture(self.pointer, self.id.into());
+            state.seats[seat].unregister_pointer_gesture(pointer, this.wayland_id().into());
         }
     }
 
@@ -78,13 +79,13 @@ impl ZwpPointerGesturePinchV1 {
     }
 }
 
-impl Object for ZwpPointerGesturePinchV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpPointerGesturePinchV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -92,19 +93,26 @@ impl Object for ZwpPointerGesturePinchV1 {
     ) -> RequestResult {
         match client.parse::<Self>(req, dispatcher)? {
             zwp_pointer_gesture_pinch_v1::Request::Destroy => {
-                self.unregister(state);
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                Self::unregister(this, state);
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
+        this: Resolved<Self::Id>,
         _client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        self.unregister(state);
+        Self::unregister(this, state);
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwpPointerGesturePinchV1);

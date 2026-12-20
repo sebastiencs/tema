@@ -1,14 +1,14 @@
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
     input::gesture::PointerGestureResource,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_display, zwp_pointer_gestures_v1, Constants, NewId, WaylandId, WlPointerId,
         ZwpPointerGestureHoldV1Id, ZwpPointerGesturePinchV1Id, ZwpPointerGestureSwipeV1Id,
         ZwpPointerGesturesV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         wl_display::WlDisplay, zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1,
         zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1,
@@ -51,13 +51,13 @@ pub struct ZwpPointerGesturesV1 {
     version: u32,
 }
 
-impl Object for ZwpPointerGesturesV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpPointerGesturesV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -65,7 +65,9 @@ impl Object for ZwpPointerGesturesV1 {
     ) -> RequestResult {
         use zwp_pointer_gestures_v1::Request::*;
 
-        match client.parse::<Self>(req, dispatcher)? {
+        let request = client.parse::<Self>(req, dispatcher)?;
+        let version = this.rref(state).version;
+        match request {
             GetSwipeGesture { id, pointer } => {
                 let pointer =
                     client.resolve_or_disconnect(WlPointerId::from(pointer), state, dispatcher)?;
@@ -87,22 +89,27 @@ impl Object for ZwpPointerGesturesV1 {
                 }
             }
             Release => {
-                if self.version < zwp_pointer_gestures_v1::RELEASE_SINCE {
+                if version < zwp_pointer_gestures_v1::RELEASE_SINCE {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidMethod as u32,
                         "zwp_pointer_gestures_v1.release requires version >= 2",
                     );
                     return Ok(());
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetHoldGesture { id, pointer } => {
-                if self.version < zwp_pointer_gestures_v1::GET_HOLD_GESTURE_SINCE {
+                if version < zwp_pointer_gestures_v1::GET_HOLD_GESTURE_SINCE {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidMethod as u32,
                         "zwp_pointer_gestures_v1.get_hold_gesture requires version >= 3",
                     );
@@ -121,6 +128,8 @@ impl Object for ZwpPointerGesturesV1 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwpPointerGesturesV1);
 
 #[cfg(test)]
 mod tests {
@@ -199,7 +208,7 @@ mod tests {
 
     fn dispatch(
         fixture: &mut Fixture,
-        object: ObjectId,
+        _object: ObjectId,
         wire_id: u32,
         request_id: u16,
         words: &[u32],
@@ -207,8 +216,8 @@ mod tests {
         let request = request(wire_id, request_id, words);
         let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(wire_id.into());
-        fixture.state.objects.grab(object).on(
-            &mut fixture.client,
+        fixture.client.dispatch_request_for_tests(
+            wire_id,
             &mut fixture.state,
             request,
             &mut client_dispatcher,
@@ -463,18 +472,20 @@ mod tests {
     }
 
     fn destroy_swipe_seven(fixture: &mut WriterFixture) {
-        let object = fixture
+        let swipe = fixture
             .client
             .resolve(ZwpPointerGestureSwipeV1Id::from(7), &fixture.state)
-            .expect("swipe 7 exists")
-            .object_id();
+            .expect("swipe 7 exists");
         let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(7u32.into());
         fixture
-            .state
-            .objects
-            .grab(object)
-            .on(&mut fixture.client, &mut fixture.state, request(7, 0, &[]), &mut client_dispatcher)
+            .client
+            .dispatch_request_for_tests(
+                swipe.wayland_id(),
+                &mut fixture.state,
+                request(7, 0, &[]),
+                &mut client_dispatcher,
+            )
             .unwrap();
     }
 
