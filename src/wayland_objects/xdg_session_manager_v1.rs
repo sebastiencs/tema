@@ -3,15 +3,15 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, RequestResult},
+    object::{RequestResult, WaylandObject},
     protocol_generated::{
         xdg_session_manager_v1, Constants, NewId, WaylandId, XdgSessionManagerV1Id, XdgSessionV1Id,
     },
     session::{LiveSession, SessionReason},
     session_store::SessionStore,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -47,13 +47,13 @@ pub struct XdgSessionManagerV1 {
     id: XdgSessionManagerV1Id,
 }
 
-impl Object for XdgSessionManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for XdgSessionManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -63,7 +63,12 @@ impl Object for XdgSessionManagerV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetSession { id, reason, session_id } => {
                 let reason = match reason {
@@ -73,7 +78,7 @@ impl Object for XdgSessionManagerV1 {
                     _ => {
                         client.protocol_violation_disconnect(
                             dispatcher,
-                            self.id.into(),
+                            this.wayland_id().into(),
                             xdg_session_manager_v1::Error::InvalidReason as u32,
                             "invalid session reason",
                         );
@@ -88,7 +93,7 @@ impl Object for XdgSessionManagerV1 {
                     {
                         client.protocol_violation_disconnect(
                             dispatcher,
-                            self.id.into(),
+                            this.wayland_id().into(),
                             xdg_session_manager_v1::Error::InUse as u32,
                             "session is in use",
                         );
@@ -136,13 +141,15 @@ impl Object for XdgSessionManagerV1 {
     }
 }
 
+crate::object::impl_object_for_wayland!(XdgSessionManagerV1);
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
     use crate::{
         clients::{Client, ClientAction, ClientId, ClientManagerAction, RawEvent, RawRequest},
-        object::{Object, RequestResult},
+        object::RequestResult,
         protocol_generated::{
             WaylandId, WlSurfaceId, XdgSessionManagerV1Id, XdgSessionV1Id, XdgSurfaceId,
             XdgToplevelId, XdgToplevelSessionV1Id, XdgWmBaseId,
@@ -235,11 +242,9 @@ mod tests {
             .objects
             .grab_object::<WlSurface>(root.object_id())
             .set_xdg_surface_impl(xdg_surface);
-        state
-            .objects
-            .grab_object::<XdgSurface>(xdg_surface.object_id())
-            .on(
-                client,
+        client
+            .dispatch_request_for_tests(
+                xdg_surface_id,
                 state,
                 get_toplevel_request(xdg_surface_id, XdgToplevelId::from(toplevel)),
                 &mut client_dispatcher,
@@ -258,16 +263,18 @@ mod tests {
         client: &mut Client,
         state: &mut crate::state::State,
         dispatcher: &mut Dispatcher,
-        object: ObjectId,
+        _object: ObjectId,
         wire: u32,
         request: RawRequest<'static>,
     ) -> RequestResult {
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(WaylandId::from(wire));
-        state
-            .objects
-            .grab(object)
-            .on(client, state, request, &mut client_dispatcher)
+        client.dispatch_request_for_tests(
+            WaylandId::from(wire),
+            state,
+            request,
+            &mut client_dispatcher,
+        )
     }
 
     fn get_session(

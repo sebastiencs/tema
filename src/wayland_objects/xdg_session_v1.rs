@@ -2,12 +2,12 @@
 
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, RequestResult},
+    object::{RequestResult, WaylandObject},
     protocol_generated::{
         xdg_session_v1, WaylandId, XdgSessionV1Id, XdgToplevelId, XdgToplevelSessionV1Id,
     },
     session::LiveToplevel,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{wl_display::WlDisplay, xdg_toplevel_session_v1::XdgToplevelSessionV1},
 };
 
@@ -28,17 +28,22 @@ impl XdgSessionV1 {
     }
 
     fn protocol_error(
-        &self,
+        this: Resolved<XdgSessionV1Id>,
         client: &mut Client,
         dispatcher: &mut ClientDispatcher,
         code: xdg_session_v1::Error,
         message: &str,
     ) {
-        client.protocol_violation_disconnect(dispatcher, self.id.into(), code as u32, message);
+        client.protocol_violation_disconnect(
+            dispatcher,
+            this.wayland_id().into(),
+            code as u32,
+            message,
+        );
     }
 
     fn link_toplevel(
-        &mut self,
+        this: Resolved<XdgSessionV1Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
@@ -48,18 +53,20 @@ impl XdgSessionV1 {
         restore: bool,
     ) -> RequestResult {
         let toplevel = client.resolve_or_disconnect(toplevel_id, state, dispatcher)?;
-        let parent = client
-            .resolve(self.id, state)
-            .expect("grabbed session stays resolvable");
-        if self.inert {
+        let (inert, session_id) = {
+            let session = this.rref(state);
+            (session.inert, session.session_id.clone())
+        };
+        if inert {
             client.insert_object(
                 state,
-                XdgToplevelSessionV1::new(id, self.session_id.clone(), name, None, true, parent),
+                XdgToplevelSessionV1::new(id, session_id, name, None, true, this),
             );
             return Ok(());
         }
         if name.is_empty() {
-            self.protocol_error(
+            Self::protocol_error(
+                this,
                 client,
                 dispatcher,
                 xdg_session_v1::Error::InvalidName,
@@ -68,7 +75,8 @@ impl XdgSessionV1 {
             return Ok(());
         }
         if toplevel.rref(state).session().is_some() {
-            self.protocol_error(
+            Self::protocol_error(
+                this,
                 client,
                 dispatcher,
                 xdg_session_v1::Error::AlreadyAdded,
@@ -78,10 +86,11 @@ impl XdgSessionV1 {
         }
         if state
             .live_sessions
-            .get(&self.session_id)
+            .get(&session_id)
             .is_some_and(|live| live.toplevels.contains_key(&name))
         {
-            self.protocol_error(
+            Self::protocol_error(
+                this,
                 client,
                 dispatcher,
                 xdg_session_v1::Error::NameInUse,
@@ -92,7 +101,8 @@ impl XdgSessionV1 {
         if restore {
             let xdg_surface = toplevel.rref(state).xdg_surface();
             if xdg_surface.rref(state).initial_commit_requested() {
-                self.protocol_error(
+                Self::protocol_error(
+                    this,
                     client,
                     dispatcher,
                     xdg_session_v1::Error::AlreadyMapped,
@@ -103,7 +113,6 @@ impl XdgSessionV1 {
         }
 
         let window = toplevel.rref(state).window();
-        let session_id = self.session_id.clone();
         let object = {
             let (object, _) = client.insert_object(
                 state,
@@ -113,7 +122,7 @@ impl XdgSessionV1 {
                     name.clone(),
                     Some(toplevel),
                     false,
-                    parent,
+                    this,
                 ),
             );
             object
@@ -178,13 +187,13 @@ pub(crate) fn send_replaced(
     session.send_event(xdg_session_v1::Event::Replaced, dispatcher);
 }
 
-impl Object for XdgSessionV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for XdgSessionV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -194,46 +203,84 @@ impl Object for XdgSessionV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                if !self.inert {
-                    self.inert = true;
-                    crate::session::release_live_session(state, &self.session_id, true);
+                let session_id = {
+                    let session = this.ref_mut(state);
+                    if session.inert {
+                        None
+                    } else {
+                        session.inert = true;
+                        Some(session.session_id.clone())
+                    }
+                };
+                if let Some(session_id) = session_id {
+                    crate::session::release_live_session(state, &session_id, true);
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             Remove => {
-                if self.inert {
-                    client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                let session_id = {
+                    let session = this.ref_mut(state);
+                    if session.inert {
+                        None
+                    } else {
+                        session.inert = true;
+                        Some(session.session_id.clone())
+                    }
+                };
+                let Some(session_id) = session_id else {
+                    client.delete_id(
+                        &WlDisplay::default(),
+                        state,
+                        dispatcher,
+                        this.wayland_id().into(),
+                    );
                     return Ok(());
-                }
-                self.inert = true;
-                let session_id = self.session_id.clone();
+                };
                 crate::session::release_live_session(state, &session_id, false);
                 if let Some(store) = state.session_store.as_mut() {
                     store.remove_session(&session_id);
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
                 crate::session_store::model::note_dirty(state, dispatcher);
             }
             AddToplevel { id, toplevel, name } => {
-                return self.link_toplevel(client, state, dispatcher, id, toplevel, name, false);
+                return Self::link_toplevel(
+                    this, client, state, dispatcher, id, toplevel, name, false,
+                );
             }
             RestoreToplevel { id, toplevel, name } => {
-                return self.link_toplevel(client, state, dispatcher, id, toplevel, name, true);
+                return Self::link_toplevel(
+                    this, client, state, dispatcher, id, toplevel, name, true,
+                );
             }
             RemoveToplevel { name } => {
-                if self.inert {
-                    return Ok(());
-                }
+                let session_id = {
+                    let session = this.rref(state);
+                    if session.inert {
+                        return Ok(());
+                    }
+                    session.session_id.clone()
+                };
                 let Some(toplevel) = state
                     .live_sessions
-                    .get_mut(&self.session_id)
+                    .get_mut(&session_id)
                     .and_then(|live| live.toplevels.remove(&name))
                 else {
                     return Ok(());
                 };
                 crate::session::detach_toplevel_session(state, toplevel.object);
                 if let Some(store) = state.session_store.as_mut() {
-                    store.remove_toplevel(&self.session_id, &name);
+                    store.remove_toplevel(&session_id, &name);
                 }
                 crate::session_store::model::note_dirty(state, dispatcher);
             }
@@ -242,15 +289,21 @@ impl Object for XdgSessionV1 {
     }
 
     fn on_client_disconnect(
-        &mut self,
+        this: Resolved<Self::Id>,
         _client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        if self.inert {
-            return;
-        }
-        self.inert = true;
-        crate::session::release_live_session(state, &self.session_id, true);
+        let session_id = {
+            let session = this.ref_mut(state);
+            if session.inert {
+                return;
+            }
+            session.inert = true;
+            session.session_id.clone()
+        };
+        crate::session::release_live_session(state, &session_id, true);
     }
 }
+
+crate::object::impl_object_for_wayland!(XdgSessionV1);

@@ -249,7 +249,6 @@ mod tests {
         super::*,
         crate::{
             clients::{Client, ClientAction, ClientId, RawEvent, Resolved},
-            object::Object,
             protocol_generated::{WlSurfaceId, XdgSurfaceId, XdgToplevelId, XdgWmBaseId},
             runner::Model,
             state::ObjectId,
@@ -307,14 +306,14 @@ mod tests {
             let mut surface = state.objects.grab_object::<WlSurface>(root.object_id());
             surface.set_xdg_surface_impl(xdg_surface);
         }
-        {
-            let xdg_surface = state
-                .objects
-                .grab_object::<XdgSurface>(xdg_surface.object_id());
-            xdg_surface
-                .on(client, state, get_toplevel_request(xdg_surface_id, toplevel_id), dispatcher)
-                .unwrap();
-        }
+        client
+            .dispatch_request_for_tests(
+                xdg_surface_id,
+                state,
+                get_toplevel_request(xdg_surface_id, toplevel_id),
+                dispatcher,
+            )
+            .unwrap();
         let window = state.window_for_root(root).unwrap();
         Opened {
             window,
@@ -334,12 +333,11 @@ mod tests {
         client: &mut Client,
         dispatcher: &mut crate::clients::ClientDispatcher<'_>,
         xdg_surface_id: XdgSurfaceId,
-        xdg_surface_object: ObjectId,
+        _xdg_surface_object: ObjectId,
     ) {
-        let xdg_surface = state.objects.grab_object::<XdgSurface>(xdg_surface_object);
-        xdg_surface
-            .on(
-                client,
+        client
+            .dispatch_request_for_tests(
+                xdg_surface_id,
                 state,
                 raw_request_from_event(RawEvent::new(xdg_surface_id.into(), 0, 0)),
                 dispatcher,
@@ -380,17 +378,14 @@ mod tests {
         let (mut client, mut dispatcher) = test_client_and_dispatcher(3);
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         let opened = open_toplevel(&mut state, &mut client, &mut client_dispatcher, 10, 11, 12);
-        {
-            let toplevel = client.grab_object(opened.toplevel_id, &mut state);
-            toplevel
-                .on(
-                    &mut client,
-                    &mut state,
-                    destroy_request(opened.toplevel_id),
-                    &mut client_dispatcher,
-                )
-                .unwrap();
-        }
+        client
+            .dispatch_request_for_tests(
+                opened.toplevel_id,
+                &mut state,
+                destroy_request(opened.toplevel_id),
+                &mut client_dispatcher,
+            )
+            .unwrap();
         assert_no_windows(&state, opened.root);
         state.destroy_window(opened.window);
         assert_no_windows(&state, opened.root);
@@ -405,17 +400,14 @@ mod tests {
         let (mut client, mut dispatcher) = test_client_and_dispatcher(3);
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         let opened = open_toplevel(&mut state, &mut client, &mut client_dispatcher, 10, 11, 12);
-        {
-            let toplevel = client.grab_object(opened.toplevel_id, &mut state);
-            toplevel
-                .on(
-                    &mut client,
-                    &mut state,
-                    destroy_request(opened.toplevel_id),
-                    &mut client_dispatcher,
-                )
-                .unwrap();
-        }
+        client
+            .dispatch_request_for_tests(
+                opened.toplevel_id,
+                &mut state,
+                destroy_request(opened.toplevel_id),
+                &mut client_dispatcher,
+            )
+            .unwrap();
         destroy_xdg_surface(
             &mut state,
             &mut client,
@@ -448,19 +440,14 @@ mod tests {
                 .is_ok());
             surface.set_xdg_surface_impl(xdg_surface);
         }
-        {
-            let xdg_surface = state
-                .objects
-                .grab_object::<XdgSurface>(xdg_surface.object_id());
-            xdg_surface
-                .on(
-                    &mut client,
-                    &mut state,
-                    get_toplevel_request(xdg_surface_id, toplevel_id),
-                    &mut client_dispatcher,
-                )
-                .unwrap();
-        }
+        client
+            .dispatch_request_for_tests(
+                xdg_surface_id,
+                &mut state,
+                get_toplevel_request(xdg_surface_id, toplevel_id),
+                &mut client_dispatcher,
+            )
+            .unwrap();
 
         let again = state.window_for_root(opened.root).unwrap();
         assert!(again > opened.window);
@@ -498,17 +485,14 @@ mod tests {
         let opened = open_toplevel(&mut state, &mut client, &mut client_dispatcher, 10, 11, 12);
         state.unregister_root_surface(opened.root);
         assert_no_windows(&state, opened.root);
-        {
-            let toplevel = client.grab_object(opened.toplevel_id, &mut state);
-            toplevel
-                .on(
-                    &mut client,
-                    &mut state,
-                    destroy_request(opened.toplevel_id),
-                    &mut client_dispatcher,
-                )
-                .unwrap();
-        }
+        client
+            .dispatch_request_for_tests(
+                opened.toplevel_id,
+                &mut state,
+                destroy_request(opened.toplevel_id),
+                &mut client_dispatcher,
+            )
+            .unwrap();
         assert_no_windows(&state, opened.root);
     }
 
@@ -547,8 +531,9 @@ mod tests {
         toplevel_id: XdgToplevelId,
         request: crate::clients::RawRequest<'static>,
     ) {
-        let toplevel = client.grab_object(toplevel_id, state);
-        toplevel.on(client, state, request, dispatcher).unwrap();
+        client
+            .dispatch_request_for_tests(toplevel_id, state, request, dispatcher)
+            .unwrap();
     }
 
     #[test]
@@ -794,17 +779,14 @@ mod tests {
             managed.awaiting_initial_layout = false;
             managed.mapped = true;
         }
-        {
-            let toplevel = client.grab_object(opened.toplevel_id, &mut state);
-            toplevel
-                .on(
-                    &mut client,
-                    &mut state,
-                    destroy_request(opened.toplevel_id),
-                    &mut client_dispatcher,
-                )
-                .unwrap();
-        }
+        client
+            .dispatch_request_for_tests(
+                opened.toplevel_id,
+                &mut state,
+                destroy_request(opened.toplevel_id),
+                &mut client_dispatcher,
+            )
+            .unwrap();
         assert!(state.managed_window(opened.root).is_none());
         destroy_xdg_surface(
             &mut state,
@@ -838,19 +820,14 @@ mod tests {
                 .is_ok());
             surface.set_xdg_surface_impl(xdg_surface);
         }
-        {
-            let xdg_surface = state
-                .objects
-                .grab_object::<XdgSurface>(xdg_surface.object_id());
-            xdg_surface
-                .on(
-                    &mut client,
-                    &mut state,
-                    get_toplevel_request(xdg_surface_id, toplevel_id),
-                    &mut client_dispatcher,
-                )
-                .unwrap();
-        }
+        client
+            .dispatch_request_for_tests(
+                xdg_surface_id,
+                &mut state,
+                get_toplevel_request(xdg_surface_id, toplevel_id),
+                &mut client_dispatcher,
+            )
+            .unwrap();
 
         let again = state.window_for_root(opened.root).unwrap();
         assert!(again > opened.window);

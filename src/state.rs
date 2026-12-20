@@ -8877,19 +8877,15 @@ mod tests {
         ));
         let popup_role =
             Resolved::new(ClientId::from_raw(1), XdgPopupId::from(115u32), popup_role_oid);
-        state
-            .objects
-            .grab_object::<XdgPopup>(popup_role_oid)
+        popup_role
+            .ref_mut(&mut state)
             .apply_acked_configure(RectI::new(180, 40, 80, 60).unwrap());
         {
-            let mut xdg = state.objects.grab_object::<XdgSurface>(popup_xdg_oid);
+            let xdg = popup_xdg.ref_mut(&mut state);
             xdg.test_set_current_window_geometry(Some(RectI::new(0, 0, 80, 60).unwrap()));
             xdg.test_set_popup_role(popup_role);
         }
-        state
-            .objects
-            .grab_object::<XdgSurface>(parent_xdg_oid)
-            .add_popup_child(popup_role);
+        parent_xdg.ref_mut(&mut state).add_popup_child(popup_role);
 
         let logical_rect = state
             .committed_root_geometry(parent_wl)

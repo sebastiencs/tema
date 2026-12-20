@@ -336,7 +336,6 @@ mod tests {
                 connection::{IpcConnection, IpcConnectionAction},
                 proto, snapshot,
             },
-            object::Object,
             protocol_generated::{WlSurfaceId, XdgSurfaceId, XdgToplevelId, XdgWmBaseId},
             runner::{Dispatcher, Model},
             state::{BackendOutputRef, DrmId, ObjectId, State},
@@ -690,11 +689,9 @@ mod tests {
                 .objects
                 .grab_object::<WlSurface>(root.object_id())
                 .set_xdg_surface_impl(xdg_surface);
-            state
-                .objects
-                .grab_object::<XdgSurface>(xdg_surface.object_id())
-                .on(
-                    &mut client,
+            client
+                .dispatch_request_for_tests(
+                    xdg_surface_id,
                     &mut state,
                     get_toplevel_request(xdg_surface_id, XdgToplevelId::from(22)),
                     &mut client_dispatcher,
