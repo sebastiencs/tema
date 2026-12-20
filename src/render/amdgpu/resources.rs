@@ -487,13 +487,16 @@ fn import_yuv_dmabuf_texture(
     if source.planes.len() != 2 || tile == Some(AmdGfx11TileMode::Sw64KbD) {
         return Err(RendererError::UnsupportedFormat);
     }
-    let w = source.width as u32;
-    let h = source.height as u32;
-    if w % 2 != 0 || h % 2 != 0 || w > GFX11_MAX_DIM || h > GFX11_MAX_DIM {
+    if source.width <= 0 || source.height <= 0 {
         return Err(RendererError::UnsupportedFormat);
     }
-    let cw = w / 2;
-    let ch = h / 2;
+    let w = source.width as u32;
+    let h = source.height as u32;
+    if w > GFX11_MAX_DIM || h > GFX11_MAX_DIM {
+        return Err(RendererError::UnsupportedFormat);
+    }
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
 
     let (luma_min_size, chroma_min_size, va_align) = match tile {
         None => (
@@ -952,7 +955,7 @@ pub(crate) fn checked_rows(
     let row_bytes = (w as usize)
         .checked_mul(bpp)
         .ok_or(RendererError::UploadFailed)?;
-    if stride < row_bytes || stride % bpp != 0 {
+    if stride < row_bytes {
         return Err(RendererError::UploadFailed);
     }
     let needed = (h as usize)
@@ -1298,18 +1301,12 @@ pub(crate) fn make_test_linear_yuv_dmabuf(
         DrmFourcc::P010 => (crate::drm::P010, 2u32, 4u32),
         _ => return Err(format!("unsupported test YUV fourcc: {fourcc:?}")),
     };
-    if width == 0
-        || height == 0
-        || width % 2 != 0
-        || height % 2 != 0
-        || width > GFX11_MAX_DIM
-        || height > GFX11_MAX_DIM
-    {
+    if width == 0 || height == 0 || width > GFX11_MAX_DIM || height > GFX11_MAX_DIM {
         return Err(format!("invalid YUV dimensions {width}x{height}"));
     }
 
-    let cw = width / 2;
-    let ch = height / 2;
+    let cw = width.div_ceil(2);
+    let ch = height.div_ceil(2);
     let luma_row_bytes = (width * luma_bpp) as usize;
     let chroma_row_bytes = (cw * chroma_bpp) as usize;
     let expected_luma_len = luma_row_bytes * height as usize;
@@ -1486,7 +1483,9 @@ mod tests {
         assert_eq!(checked_rows(16385, 1, 65540, 4, 65540), Err(RendererError::UploadFailed));
         assert_eq!(checked_rows(4, 16385, 16, 4, 16 * 16385), Err(RendererError::UploadFailed));
         assert_eq!(checked_rows(4, 4, 12, 4, 64), Err(RendererError::UploadFailed));
-        assert_eq!(checked_rows(4, 4, 18, 4, 100), Err(RendererError::UploadFailed));
+        assert_eq!(checked_rows(4, 4, 18, 4, 100), Ok((4, 4, 16)));
+        assert_eq!(checked_rows(4, 4, 18, 4, 71), Err(RendererError::UploadFailed));
+        assert_eq!(checked_rows(4, 4, 18, 4, 72), Ok((4, 4, 16)));
         assert_eq!(checked_rows(4, 4, 16, 4, 63), Err(RendererError::UploadFailed));
         assert_eq!(checked_rows(4, 4, 16, 4, 64), Ok((4, 4, 16)));
 
@@ -1696,10 +1695,8 @@ mod tests {
             RendererError::UnsupportedFormat
         );
 
-        // Invalid two-plane linear YUV dma-bufs: odd dimensions, wrong plane count, unaligned chroma offset/stride.
+        // Invalid two-plane linear YUV dma-bufs: wrong plane count, unaligned chroma offset/stride.
         for (w, h, planes) in [
-            (63, 64, vec![(0, 256), (16384, 256)]),
-            (64, 63, vec![(0, 256), (16384, 256)]),
             (64, 64, vec![(0, 256)]),
             (64, 64, vec![(0, 256), (16384 + 128, 256)]),
             (64, 64, vec![(0, 256), (16384, 260)]),
@@ -2206,6 +2203,129 @@ mod tests {
                 );
                 assert!(downcast_texture(&tex, dev.device_id()).is_some());
             }
+        }
+    }
+
+    #[test]
+    fn resources_checked_rows_accepts_non_bpp_aligned_stride() {
+        assert_eq!(checked_rows(4, 4, 18, 4, 100), Ok((4, 4, 16)));
+        assert_eq!(checked_rows(4, 4, 18, 4, 71), Err(RendererError::UploadFailed));
+        assert_eq!(checked_rows(4, 4, 18, 4, 72), Ok((4, 4, 16)));
+
+        let Some(dev) = open_test_navi31() else {
+            return;
+        };
+        let w = 5usize;
+        let h = 3usize;
+        let stride = w * 4 + 2;
+        let mut bytes = vec![0u8; stride * h];
+        for y in 0..h {
+            for x in 0..(w * 4) {
+                bytes[y * stride + x] = ((y * 31 + x + 1) & 0xFF) as u8;
+            }
+        }
+        let tex = import_shm_texture(
+            &dev,
+            ShmImage {
+                bytes: &bytes,
+                width: w as i32,
+                height: h as i32,
+                stride,
+                fourcc: DrmFourcc::Argb8888,
+            },
+        )
+        .expect("import_shm_texture with non-bpp-aligned stride");
+        assert_eq!(tex.surface.width, w as u32);
+        assert_eq!(tex.surface.height, h as u32);
+        let bo_bytes = tex.bo.as_slice().expect("SHM upload BO is CPU mapped");
+        let gpu_stride = tex.surface.stride_bytes as usize;
+        for y in 0..h {
+            assert_eq!(
+                &bo_bytes[y * gpu_stride..y * gpu_stride + w * 4],
+                &bytes[y * stride..y * stride + w * 4]
+            );
+        }
+    }
+
+    #[test]
+    fn odd_dimension_yuv_dmabuf_imports_cleanly() {
+        let Some(dev) = open_test_navi31() else {
+            return;
+        };
+
+        let w = 63u32;
+        let h = 65u32;
+        let cw = w.div_ceil(2);
+        let ch = h.div_ceil(2);
+        assert_eq!((cw, ch), (32, 33));
+
+        let nv12_luma: Vec<u8> = (0..(w * h) as usize)
+            .map(|i| ((i * 7) & 0xFF) as u8)
+            .collect();
+        let nv12_chroma: Vec<u8> = (0..(cw * ch * 2) as usize)
+            .map(|i| ((i * 11 + 3) & 0xFF) as u8)
+            .collect();
+
+        let mut p010_luma = Vec::with_capacity((w * h * 2) as usize);
+        for i in 0..(w * h) as usize {
+            let sample = (((i * 13) & 0x3FF) as u16) << 6;
+            p010_luma.extend_from_slice(&sample.to_le_bytes());
+        }
+        let mut p010_chroma = Vec::with_capacity((cw * ch * 4) as usize);
+        for i in 0..(cw * ch * 2) as usize {
+            let sample = (((i * 19 + 5) & 0x3FF) as u16) << 6;
+            p010_chroma.extend_from_slice(&sample.to_le_bytes());
+        }
+
+        for (fourcc, expected_yuv_mode, luma_fmt, chroma_fmt, luma_rows, chroma_rows) in [
+            (
+                DrmFourcc::Nv12,
+                YUV_BT709_LIMITED_8,
+                LinearTexFormat::R8Unorm,
+                LinearTexFormat::Rg88Unorm,
+                &nv12_luma[..],
+                &nv12_chroma[..],
+            ),
+            (
+                DrmFourcc::P010,
+                YUV_BT709_LIMITED_10,
+                LinearTexFormat::R16Unorm,
+                LinearTexFormat::Rg1616Unorm,
+                &p010_luma[..],
+                &p010_chroma[..],
+            ),
+        ] {
+            let dmabuf = make_test_linear_yuv_dmabuf(
+                dev.raw_fd(),
+                fourcc,
+                w,
+                h,
+                luma_rows,
+                chroma_rows,
+                false,
+            )
+            .unwrap_or_else(|e| panic!("make_test_linear_yuv_dmabuf({fourcc:?}) failed: {e}"));
+
+            let tex = import_dmabuf_texture(&dev, &dmabuf)
+                .unwrap_or_else(|e| panic!("import_dmabuf_texture({fourcc:?}) failed: {e}"));
+
+            assert_eq!(tex.yuv_mode(), expected_yuv_mode);
+            assert_eq!(tex.surface.width, 63);
+            assert_eq!(tex.surface.height, 65);
+            assert_eq!(tex.yuv_size(), [63.0, 65.0]);
+            assert_eq!(tex.img_rsrc, build_sq_img_rsrc_linear(tex.surface, luma_fmt).unwrap());
+
+            let chroma_bo = tex.chroma_bo.as_ref().expect("YUV texture has chroma_bo");
+            let chroma_surface = LinearSurfaceDesc {
+                va: chroma_bo.va().expect("chroma_bo VA") + u64::from(dmabuf.planes[1].offset),
+                width: cw,
+                height: ch,
+                stride_bytes: dmabuf.planes[1].stride,
+            };
+            assert_eq!(
+                tex.chroma_img_rsrc,
+                Some(build_sq_img_rsrc_linear(chroma_surface, chroma_fmt).unwrap())
+            );
         }
     }
 
