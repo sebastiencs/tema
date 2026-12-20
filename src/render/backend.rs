@@ -103,6 +103,8 @@ pub enum RendererError {
     AcquireWaitFailed,
     #[error("fence wait failed")]
     FenceWaitFailed,
+    #[error("renderer device lost")]
+    DeviceLost,
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),
 }

@@ -205,6 +205,16 @@ impl DamageRegion {
             .any(|candidate| candidate.intersects(rect))
     }
 
+    /// Returns true when `self` covers every pixel of `rect`. Returns false for an empty `rect`.
+    pub fn covers_rect(&self, rect: RectI) -> bool {
+        if rect.is_empty() {
+            return false;
+        }
+        let mut remaining = Self::from_rect(rect);
+        remaining.subtract_region(self);
+        remaining.is_empty()
+    }
+
     pub fn translate(&mut self, dx: i32, dy: i32) {
         for rect in &mut self.rects {
             *rect = rect.translate(dx, dy);
@@ -818,5 +828,27 @@ mod tests {
         let rect =
             RectI::from_f32_bounds(RectF { x: 1.25, y: 2.75, width: 3.1, height: 4.2 }).unwrap();
         assert_eq!(rect, RectI::new(1, 2, 4, 5).unwrap());
+    }
+
+    #[test]
+    fn damage_region_covers_rect_distinguishes_full_coverage_from_bounding_box() {
+        let target = RectI::new(0, 0, 100, 100).unwrap();
+
+        let full = DamageRegion::from_rect(target);
+        assert!(full.covers_rect(target));
+
+        let mut halves = DamageRegion::new();
+        halves.add_rect(RectI::new(0, 0, 50, 100).unwrap());
+        halves.add_rect(RectI::new(50, 0, 50, 100).unwrap());
+        assert!(halves.covers_rect(target));
+
+        let mut corners = DamageRegion::new();
+        corners.add_rect(RectI::new(0, 0, 10, 10).unwrap());
+        corners.add_rect(RectI::new(90, 90, 10, 10).unwrap());
+        assert_eq!(corners.extents(), Some(target));
+        assert!(!corners.covers_rect(target));
+
+        let empty = RectI::new(0, 0, 0, 0).unwrap();
+        assert!(!full.covers_rect(empty));
     }
 }
