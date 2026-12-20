@@ -1,12 +1,12 @@
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_display, zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1, Constants, NewId,
         WaylandId, XdgToplevelId, ZxdgDecorationManagerV1Id, ZxdgToplevelDecorationV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         wl_display::WlDisplay, wl_surface::WlSurface, xdg_surface::xdg_toplevel::XdgToplevel,
         zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
@@ -47,13 +47,13 @@ pub struct ZxdgDecorationManagerV1 {
     version: u32,
 }
 
-impl Object for ZxdgDecorationManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZxdgDecorationManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -63,66 +63,82 @@ impl Object for ZxdgDecorationManagerV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetToplevelDecoration { id, toplevel } => {
                 let id = ZxdgToplevelDecorationV1Id::from(id);
                 let toplevel = client.resolve_or_disconnect(toplevel, state, dispatcher)?;
-                let retain_previous_mode = self.version >= 2
+                let version = this.rref(state).version;
+                let retain_previous_mode = version >= 2
                     && toplevel
                         .try_ref(state)
                         .is_some_and(|toplevel| toplevel.decoration_revert_on_commit());
-                let toplevel_ref = toplevel.rref(state);
-                if toplevel_ref.has_decoration_object() {
-                    client.send_protocol_error(
-                        dispatcher,
-                        self.id.into(),
-                        zxdg_toplevel_decoration_v1::Error::AlreadyConstructed as u32,
-                        "xdg_toplevel already has a zxdg_toplevel_decoration_v1 object",
-                    );
-                    return Ok(());
-                }
-                let Some(xdg_surface_ref) = toplevel_ref.xdg_surface().try_ref(state) else {
-                    client.protocol_violation_disconnect(
-                        dispatcher,
-                        self.id.into(),
-                        wl_display::Error::InvalidObject as u32,
-                        "get_toplevel_decoration requires a live xdg_surface",
-                    );
-                    return Ok(());
+                let wl_surface_object = {
+                    let toplevel_ref = toplevel.rref(state);
+                    if toplevel_ref.has_decoration_object() {
+                        client.send_protocol_error(
+                            dispatcher,
+                            this.wayland_id().into(),
+                            zxdg_toplevel_decoration_v1::Error::AlreadyConstructed as u32,
+                            "xdg_toplevel already has a zxdg_toplevel_decoration_v1 object",
+                        );
+                        return Ok(());
+                    }
+                    let Some(xdg_surface_ref) = toplevel_ref.xdg_surface().try_ref(state) else {
+                        client.protocol_violation_disconnect(
+                            dispatcher,
+                            this.wayland_id().into(),
+                            wl_display::Error::InvalidObject as u32,
+                            "get_toplevel_decoration requires a live xdg_surface",
+                        );
+                        return Ok(());
+                    };
+                    xdg_surface_ref.wl_surface()
                 };
-                let wl_surface_object = xdg_surface_ref.wl_surface();
-                if self.version < 2
+                if version < 2
                     && wl_surface_object
                         .try_ref(state)
                         .is_some_and(WlSurface::has_attached_or_committed_buffer)
                 {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         zxdg_toplevel_decoration_v1::Error::UnconfiguredBuffer as u32,
                         "xdg_toplevel_decoration must not have a buffer at creation",
                     );
                     return Ok(());
                 }
 
-                let decoration = ZxdgToplevelDecorationV1::new(id, toplevel, self.version);
+                let decoration = ZxdgToplevelDecorationV1::new(id, toplevel, version);
                 let (decoration_resolved, _) = client.insert_object(state, decoration);
                 assert!(toplevel
                     .ref_mut(state)
                     .set_decoration_object(decoration_resolved));
-                let mut decoration = client.grab_object(id, state);
                 if retain_previous_mode {
                     let mode = toplevel.rref(state).decoration_mode();
-                    decoration.send_configure_mode(mode, dispatcher);
+                    decoration_resolved
+                        .rref(state)
+                        .send_configure_mode(mode, dispatcher);
                 } else {
-                    decoration.initialize_negotiation(client, state, dispatcher);
+                    ZxdgToplevelDecorationV1::initialize_negotiation(
+                        decoration_resolved,
+                        client,
+                        state,
+                        dispatcher,
+                    );
                 }
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ZxdgDecorationManagerV1);
 
 #[cfg(test)]
 mod tests {
@@ -132,7 +148,7 @@ mod tests {
             clients::{Client, ClientId, RawEvent},
             protocol_generated::{WlBufferId, WlSurfaceId, XdgSurfaceId, XdgWmBaseId},
             runner::Dispatcher,
-            state::{GrabbedObject, ObjectId, State},
+            state::{ObjectId, State},
             test_support::{insert_test_shm_buffer, state_for_tests},
             wayland_objects::{wl_surface::Role, xdg_surface::XdgSurface},
         },
@@ -206,15 +222,12 @@ mod tests {
         let toplevel_object_id = toplevel_resolved.object_id();
         state.insert_window(window, surface_resolved, toplevel_resolved.object_id());
 
-        {
-            let mut manager = client.grab_object(manager_id, &mut state);
-            manager.on(
-                &mut client,
-                &mut state,
-                get_toplevel_decoration_request(manager_id, decoration_id, toplevel_id),
-                &mut client_dispatcher,
-            );
-        }
+        let _ = client.dispatch_request_for_tests(
+            manager_id,
+            &mut state,
+            get_toplevel_decoration_request(manager_id, decoration_id, toplevel_id),
+            &mut client_dispatcher,
+        );
         drop(client_dispatcher);
 
         assert!(!client.contains_object(decoration_id, &state));
@@ -277,15 +290,12 @@ mod tests {
         );
         state.insert_window(window, surface_resolved, toplevel_resolved.object_id());
 
-        {
-            let mut manager = client.grab_object(manager_id, &mut state);
-            manager.on(
-                &mut client,
-                &mut state,
-                get_toplevel_decoration_request(manager_id, decoration_id, toplevel_id),
-                &mut client_dispatcher,
-            );
-        }
+        let _ = client.dispatch_request_for_tests(
+            manager_id,
+            &mut state,
+            get_toplevel_decoration_request(manager_id, decoration_id, toplevel_id),
+            &mut client_dispatcher,
+        );
         drop(client_dispatcher);
 
         assert!(client.contains_object(decoration_id, &state));

@@ -1,11 +1,12 @@
 use std::cmp::min;
 
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
-    object::{Object, Parser, RequestResult},
-    protocol_generated::{wl_display, xdg_positioner, WaylandId, XdgPositionerId},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
+    object::{Parser, RequestResult, WaylandObject},
+    protocol_generated::{xdg_positioner, WaylandId, XdgPositionerId},
     region::RectI,
-    state::{GrabbedObject, State},
+    state::State,
+    wayland_objects::wl_display::WlDisplay,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -305,24 +306,14 @@ impl XdgPositioner {
         self.state.clone()
     }
 
-    fn delete_self(
-        &self,
-        client: &mut Client,
-        state: &mut State,
-        dispatcher: &mut ClientDispatcher,
-    ) {
-        use crate::wayland_objects::wl_display::WlDisplay;
-        client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
-    }
-
     fn send_error(
-        &self,
+        this: Resolved<XdgPositionerId>,
         client: &Client,
         dispatcher: &mut ClientDispatcher,
         code: xdg_positioner::Error,
         message: impl AsRef<str>,
     ) {
-        client.send_protocol_error(dispatcher, self.id.into(), code as u32, message);
+        client.send_protocol_error(dispatcher, this.wayland_id().into(), code as u32, message);
     }
 }
 
@@ -366,13 +357,13 @@ fn valid_constraint_adjustment(mask: u32) -> bool {
     mask & !VALID_BITS == 0
 }
 
-impl Object for XdgPositioner {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for XdgPositioner {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -381,10 +372,18 @@ impl Object for XdgPositioner {
         use xdg_positioner::Request::*;
 
         match client.parse::<Self>(req, dispatcher)? {
-            Destroy => self.delete_self(client, state, dispatcher),
+            Destroy => {
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
+            }
             SetSize { width, height } => {
                 if width <= 0 || height <= 0 {
-                    self.send_error(
+                    Self::send_error(
+                        this,
                         client,
                         dispatcher,
                         xdg_positioner::Error::InvalidInput,
@@ -392,11 +391,12 @@ impl Object for XdgPositioner {
                     );
                     return Ok(());
                 }
-                self.state.size = Some((width, height));
+                this.ref_mut(state).state.size = Some((width, height));
             }
             SetAnchorRect { x, y, width, height } => {
                 let Some(anchor_rect) = RectI::new(x, y, width, height) else {
-                    self.send_error(
+                    Self::send_error(
+                        this,
                         client,
                         dispatcher,
                         xdg_positioner::Error::InvalidInput,
@@ -404,11 +404,12 @@ impl Object for XdgPositioner {
                     );
                     return Ok(());
                 };
-                self.state.anchor_rect = Some(anchor_rect);
+                this.ref_mut(state).state.anchor_rect = Some(anchor_rect);
             }
             SetAnchor { anchor } => {
                 let Some(anchor) = decode_anchor(anchor) else {
-                    self.send_error(
+                    Self::send_error(
+                        this,
                         client,
                         dispatcher,
                         xdg_positioner::Error::InvalidInput,
@@ -416,11 +417,12 @@ impl Object for XdgPositioner {
                     );
                     return Ok(());
                 };
-                self.state.anchor = anchor;
+                this.ref_mut(state).state.anchor = anchor;
             }
             SetGravity { gravity } => {
                 let Some(gravity) = decode_gravity(gravity) else {
-                    self.send_error(
+                    Self::send_error(
+                        this,
                         client,
                         dispatcher,
                         xdg_positioner::Error::InvalidInput,
@@ -428,11 +430,12 @@ impl Object for XdgPositioner {
                     );
                     return Ok(());
                 };
-                self.state.gravity = gravity;
+                this.ref_mut(state).state.gravity = gravity;
             }
             SetConstraintAdjustment { constraint_adjustment } => {
                 if !valid_constraint_adjustment(constraint_adjustment) {
-                    self.send_error(
+                    Self::send_error(
+                        this,
                         client,
                         dispatcher,
                         xdg_positioner::Error::InvalidInput,
@@ -440,17 +443,18 @@ impl Object for XdgPositioner {
                     );
                     return Ok(());
                 }
-                self.state.constraint_adjustment = constraint_adjustment;
+                this.ref_mut(state).state.constraint_adjustment = constraint_adjustment;
             }
             SetOffset { x, y } => {
-                self.state.offset = (x, y);
+                this.ref_mut(state).state.offset = (x, y);
             }
             SetReactive => {
-                self.state.reactive = true;
+                this.ref_mut(state).state.reactive = true;
             }
             SetParentSize { parent_width, parent_height } => {
                 if parent_width < 0 || parent_height < 0 {
-                    self.send_error(
+                    Self::send_error(
+                        this,
                         client,
                         dispatcher,
                         xdg_positioner::Error::InvalidInput,
@@ -458,15 +462,17 @@ impl Object for XdgPositioner {
                     );
                     return Ok(());
                 }
-                self.state.parent_size = Some((parent_width, parent_height));
+                this.ref_mut(state).state.parent_size = Some((parent_width, parent_height));
             }
             SetParentConfigure { serial } => {
-                self.state.parent_configure = Some(serial);
+                this.ref_mut(state).state.parent_configure = Some(serial);
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(XdgPositioner);
 
 #[cfg(test)]
 mod tests {

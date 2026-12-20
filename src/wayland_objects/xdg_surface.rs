@@ -5,13 +5,13 @@ use std::{
 
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, PostAction, RequestResult},
+    object::{Parser, PostAction, RequestResult, WaylandObject},
     protocol_generated::{
         xdg_surface, xdg_wm_base, WaylandId, WlSurfaceId, XdgPopupId, XdgSurfaceId, XdgToplevelId,
         XdgWmBaseId,
     },
     region::RectI,
-    state::{GrabbedObject, ObjectId, State},
+    state::State,
     transform::SizeI,
     wayland_objects::{
         wl_display::WlDisplay, wl_surface::WlSurface, xdg_popup::XdgPopup,
@@ -353,30 +353,33 @@ impl XdgSurface {
     }
 
     fn delete_self(
-        &self,
+        this: Resolved<XdgSurfaceId>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        let this = client.resolve(self.id, state).unwrap();
-        // Popups of this surface lose their parent now and are dismissed once
-        // this object is gone.
-        let popups: Vec<_> = self
-            .popup_children
-            .iter()
-            .copied()
-            .filter(|popup| popup.exists(state))
-            .collect();
+        let (wl_surface, wm_base, popups) = {
+            let xdg = this.rref(state);
+            // Popups of this surface lose their parent now and are dismissed once
+            // this object is gone.
+            let popups: Vec<_> = xdg
+                .popup_children
+                .iter()
+                .copied()
+                .filter(|popup| popup.exists(state))
+                .collect();
+            (xdg.wl_surface, xdg.wm_base, popups)
+        };
         for popup in &popups {
             popup.ref_mut(state).parent_destroyed();
         }
-        if let Some(mut wl_surface) = self.wl_surface.try_ref_mut(state) {
+        if let Some(mut wl_surface) = wl_surface.try_ref_mut(state) {
             wl_surface.clear_xdg_surface_role(this);
         }
-        if let Some(mut wm_base) = self.wm_base.try_ref_mut(state) {
+        if let Some(mut wm_base) = wm_base.try_ref_mut(state) {
             wm_base.unregister_surface(this);
         }
-        client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+        client.delete_id(&WlDisplay::default(), state, dispatcher, this.wayland_id().into());
         if !popups.is_empty() {
             dispatcher.dispatch_post_action(DismissOrphanedPopups { popups });
         }
@@ -610,26 +613,32 @@ impl XdgSurface {
     }
 
     pub(crate) fn apply_commit_role_changes(
-        &mut self,
+        this: Resolved<XdgSurfaceId>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         role_changes: CommitRoleChanges,
         capture: &XdgCommitCapture,
     ) {
-        // Committed unless an ack arrived after this commit was captured.
-        self.last_acked_committed = self.acked_serial() == capture.acked_serial;
-        if role_changes.apply_window_geometry {
-            if let Some(geometry) = capture.window_geometry {
-                self.current_window_geometry = Some(geometry);
+        let (role_object, current_window_geometry) = {
+            let xdg = this.ref_mut(state);
+            // Committed unless an ack arrived after this commit was captured.
+            xdg.last_acked_committed = xdg.acked_serial() == capture.acked_serial;
+            if role_changes.apply_window_geometry {
+                if let Some(geometry) = capture.window_geometry {
+                    xdg.current_window_geometry = Some(geometry);
+                }
             }
-            if let RoleObject::Toplevel(id) = self.role_object {
+            (xdg.role_object, xdg.current_window_geometry)
+        };
+        if role_changes.apply_window_geometry {
+            if let RoleObject::Toplevel(id) = role_object {
                 if let Some(toplevel) = id.try_ref_mut(state) {
-                    toplevel.set_window_geometry(self.current_window_geometry);
+                    toplevel.set_window_geometry(current_window_geometry);
                 }
             }
         }
-        if let (RoleObject::Toplevel(id), Some(icon)) = (self.role_object, capture.icon.clone()) {
+        if let (RoleObject::Toplevel(id), Some(icon)) = (role_object, capture.icon.clone()) {
             let applied = id.try_ref_mut(state).map(|toplevel| {
                 toplevel.set_icon(icon);
                 let window = toplevel.window();
@@ -648,16 +657,19 @@ impl XdgSurface {
             }
         }
         if role_changes.initial_commit_complete {
-            self.initial_commit_complete = true;
+            this.ref_mut(state).initial_commit_complete = true;
         }
         if role_changes.reset_on_unmap {
-            if let RoleObject::Toplevel(id) = self.role_object {
+            if let RoleObject::Toplevel(id) = role_object {
                 id.ref_mut(state).reset_on_unmap();
             }
-            self.reset_configure_state();
+            this.ref_mut(state).reset_configure_state();
         }
-        if self.release_resize_throttle_on_commit(capture.acked_serial) {
-            if let RoleObject::Toplevel(xdg_toplevel) = self.role_object {
+        let release = this
+            .ref_mut(state)
+            .release_resize_throttle_on_commit(capture.acked_serial);
+        if release {
+            if let RoleObject::Toplevel(xdg_toplevel) = role_object {
                 dispatcher.dispatch_to(
                     client.client_id(),
                     crate::clients::ClientAction::FlushDeferredResizeConfigure { xdg_toplevel },
@@ -731,21 +743,25 @@ impl XdgSurface {
     /// Request-time capture of the xdg part of a commit. Runs only after every
     /// check of the commit passed.
     pub(crate) fn take_commit_capture(
-        &mut self,
+        this: Resolved<XdgSurfaceId>,
         state: &mut State,
         kind: XdgCommitKind,
     ) -> XdgCommitCapture {
-        let acked_serial = self.acked_serial();
-        match kind {
-            XdgCommitKind::Initial => self.initial_commit_requested = true,
-            XdgCommitKind::Unmap => {
-                self.initial_commit_requested = false;
-                self.last_acked = None;
-                self.pending_configures.clear();
+        let (acked_serial, role_object, window_geometry) = {
+            let xdg = this.ref_mut(state);
+            let acked_serial = xdg.acked_serial();
+            match kind {
+                XdgCommitKind::Initial => xdg.initial_commit_requested = true,
+                XdgCommitKind::Unmap => {
+                    xdg.initial_commit_requested = false;
+                    xdg.last_acked = None;
+                    xdg.pending_configures.clear();
+                }
+                XdgCommitKind::Map | XdgCommitKind::Other => {}
             }
-            XdgCommitKind::Map | XdgCommitKind::Other => {}
-        }
-        if let RoleObject::Popup(id) = self.role_object {
+            (acked_serial, xdg.role_object, xdg.pending_window_geometry.take())
+        };
+        if let RoleObject::Popup(id) = role_object {
             match kind {
                 XdgCommitKind::Map => {
                     if let Some(mut popup) = id.try_ref_mut(state) {
@@ -760,7 +776,7 @@ impl XdgSurface {
                 XdgCommitKind::Initial | XdgCommitKind::Other => {}
             }
         }
-        let icon = match self.role_object {
+        let icon = match role_object {
             RoleObject::Toplevel(id) => id
                 .try_ref_mut(state)
                 .and_then(|toplevel| toplevel.take_pending_icon()),
@@ -768,7 +784,7 @@ impl XdgSurface {
         };
         XdgCommitCapture {
             initial: kind == XdgCommitKind::Initial,
-            window_geometry: self.pending_window_geometry.take(),
+            window_geometry,
             acked_serial,
             reset_on_unmap: kind == XdgCommitKind::Unmap,
             icon,
@@ -777,14 +793,17 @@ impl XdgSurface {
 
     /// Apply half of the xdg part of a commit, from its check and capture.
     pub(crate) fn apply_commit(
-        &mut self,
+        this: Resolved<XdgSurfaceId>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         capture: &XdgCommitCapture,
         configure_bounds: Option<(i32, i32)>,
     ) -> CommitRoleChanges {
-        let surface_id = self.wl_surface;
+        let (surface_id, role_object, committed_window_geometry) = {
+            let xdg = this.rref(state);
+            (xdg.wl_surface, xdg.role_object, xdg.geometry_after_this_commit(capture))
+        };
         let mut role_changes = CommitRoleChanges {
             apply_window_geometry: capture.window_geometry.is_some(),
             reset_on_unmap: capture.reset_on_unmap,
@@ -792,7 +811,7 @@ impl XdgSurface {
         };
 
         if capture.initial {
-            match self.role_object {
+            match role_object {
                 RoleObject::None => {
                     unreachable!("check_commit rejects an initial commit without a role object")
                 }
@@ -806,7 +825,6 @@ impl XdgSurface {
                         }
                     }
                     let fallback_decoration_insets = state.frame_insets();
-                    let committed_window_geometry = self.geometry_after_this_commit(capture);
                     let target_min_size = id
                         .try_ref(state)
                         .and_then(|toplevel| toplevel.minimum_size());
@@ -886,22 +904,20 @@ impl XdgSurface {
                             );
                         }
                     }
-                    let mut xdg_toplevel = id.grab(state);
-                    xdg_toplevel.send_initial_configure(
-                        client,
+                    xdg_toplevel::XdgToplevel::send_initial_configure(
+                        id,
                         state,
                         configure_bounds,
                         initial_tiled_geometry,
                         floating_restore,
-                        self,
+                        this,
                         dispatcher,
                     );
                     role_changes.initial_commit_complete = true;
                     return role_changes;
                 }
                 RoleObject::Popup(id) => {
-                    let mut popup = id.grab(state);
-                    popup.send_initial_configure(self, client, state, dispatcher);
+                    XdgPopup::send_initial_configure(id, this, client, state, dispatcher);
                     role_changes.initial_commit_complete = true;
                     return role_changes;
                 }
@@ -914,7 +930,7 @@ impl XdgSurface {
     /// Check, capture and apply one commit of the xdg part, back to back.
     #[cfg(test)]
     pub(crate) fn test_commit(
-        &mut self,
+        this: Resolved<XdgSurfaceId>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
@@ -922,15 +938,16 @@ impl XdgSurface {
         is_null_buffer_commit: bool,
         configure_bounds: Option<(i32, i32)>,
     ) -> Option<CommitRoleChanges> {
-        let kind = self.check_commit(
+        let kind = this.rref(state).check_commit(
             client,
             dispatcher,
             has_pending_buffer_attach,
             is_null_buffer_commit,
         )?;
-        let capture = self.take_commit_capture(state, kind);
-        let role_changes = self.apply_commit(client, state, dispatcher, &capture, configure_bounds);
-        self.apply_commit_role_changes(client, state, dispatcher, role_changes, &capture);
+        let capture = Self::take_commit_capture(this, state, kind);
+        let role_changes =
+            Self::apply_commit(this, client, state, dispatcher, &capture, configure_bounds);
+        Self::apply_commit_role_changes(this, client, state, dispatcher, role_changes, &capture);
         Some(role_changes)
     }
 
@@ -955,28 +972,42 @@ impl XdgSurface {
     }
 
     pub(crate) fn destroy_toplevel_role(
-        &mut self,
+        this: Resolved<XdgSurfaceId>,
         state: &mut State,
         toplevel: Resolved<XdgToplevelId>,
     ) {
-        if self.role_object == RoleObject::Toplevel(toplevel) {
-            self.role_object = RoleObject::None;
-            self.reset_configure_state();
-            self.clear_request_state();
-            if let Some(surface) = self.wl_surface.try_ref_mut(state) {
-                surface.bump_role_epoch();
+        let wl_surface = {
+            let xdg = this.ref_mut(state);
+            if xdg.role_object != RoleObject::Toplevel(toplevel) {
+                return;
             }
+            xdg.role_object = RoleObject::None;
+            xdg.reset_configure_state();
+            xdg.clear_request_state();
+            xdg.wl_surface
+        };
+        if let Some(surface) = wl_surface.try_ref_mut(state) {
+            surface.bump_role_epoch();
         }
     }
 
-    pub(crate) fn destroy_popup_role(&mut self, state: &mut State, popup: Resolved<XdgPopupId>) {
-        if self.role_object == RoleObject::Popup(popup) {
-            self.role_object = RoleObject::None;
-            self.reset_configure_state();
-            self.clear_request_state();
-            if let Some(surface) = self.wl_surface.try_ref_mut(state) {
-                surface.bump_role_epoch();
+    pub(crate) fn destroy_popup_role(
+        this: Resolved<XdgSurfaceId>,
+        state: &mut State,
+        popup: Resolved<XdgPopupId>,
+    ) {
+        let wl_surface = {
+            let xdg = this.ref_mut(state);
+            if xdg.role_object != RoleObject::Popup(popup) {
+                return;
             }
+            xdg.role_object = RoleObject::None;
+            xdg.reset_configure_state();
+            xdg.clear_request_state();
+            xdg.wl_surface
+        };
+        if let Some(surface) = wl_surface.try_ref_mut(state) {
+            surface.bump_role_epoch();
         }
     }
 }
@@ -998,13 +1029,13 @@ impl PostAction for DismissOrphanedPopups {
     }
 }
 
-impl Object for XdgSurface {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for XdgSurface {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -1013,10 +1044,10 @@ impl Object for XdgSurface {
         use xdg_surface::Request::*;
 
         match client.parse::<Self>(req, dispatcher)? {
-            request if self.surface_gone(state) && !matches!(request, Destroy) => {}
+            request if this.rref(state).surface_gone(state) && !matches!(request, Destroy) => {}
             Destroy => {
-                if self.has_live_role_object() {
-                    self.send_surface_error(
+                if this.rref(state).has_live_role_object() {
+                    this.rref(state).send_surface_error(
                         client,
                         dispatcher,
                         xdg_surface::Error::DefunctRoleObject,
@@ -1024,35 +1055,36 @@ impl Object for XdgSurface {
                     );
                     return Ok(());
                 }
-                self.delete_self(client, state, dispatcher);
+                Self::delete_self(this, client, state, dispatcher);
             }
             GetToplevel { id } => {
-                if self
+                if this
+                    .ref_mut(state)
                     .set_role_kind(RoleKind::Toplevel, client, dispatcher)
                     .is_err()
                 {
                     return Ok(());
                 }
                 let window = state.allocate_window_id();
-                let xdg_surface = client.resolve(self.id, state).unwrap();
+                let (wm_base_version, wl_surface) = {
+                    let xdg = this.rref(state);
+                    (xdg.wm_base_version, xdg.wl_surface)
+                };
                 let xdg_toplevel =
-                    xdg_toplevel::XdgToplevel::new(id, xdg_surface, self.wm_base_version, window);
+                    xdg_toplevel::XdgToplevel::new(id, this, wm_base_version, window);
                 xdg_toplevel.send_capabilities(dispatcher);
-                client.insert_object(state, xdg_toplevel);
-                let toplevel = client.resolve(id, state).unwrap();
+                let (toplevel, _) = client.insert_object(state, xdg_toplevel);
                 toplevel.ref_mut(state).bind_object_id(toplevel.object_id());
-                self.role_object = RoleObject::Toplevel(toplevel);
-                state.insert_window(window, self.wl_surface, toplevel.object_id());
+                this.ref_mut(state).role_object = RoleObject::Toplevel(toplevel);
+                state.insert_window(window, wl_surface, toplevel.object_id());
             }
             GetPopup { id, parent, positioner } => {
                 let positioner = client.resolve_or_disconnect(positioner, state, dispatcher)?;
 
                 let parent = match parent.to_opt() {
                     None => None,
-                    // This surface is the one becoming a popup; it is grabbed while its
-                    // request runs, so it must not be looked up as the parent.
-                    Some(parent) if parent == self.id => {
-                        self.send_wm_base_error(
+                    Some(parent) if parent == this.wayland_id() => {
+                        this.rref(state).send_wm_base_error(
                             client,
                             dispatcher,
                             xdg_wm_base::Error::InvalidPopupParent,
@@ -1065,7 +1097,7 @@ impl Object for XdgSurface {
 
                 let positioner_state = positioner.rref(state).snapshot();
                 if !positioner_state.is_complete() {
-                    self.send_wm_base_error(
+                    this.rref(state).send_wm_base_error(
                         client,
                         dispatcher,
                         xdg_wm_base::Error::InvalidPositioner,
@@ -1083,7 +1115,7 @@ impl Object for XdgSurface {
                                     && parent_surface.popup_has_explicit_grab(client, state)))
                     };
                     if !valid_parent {
-                        self.send_wm_base_error(
+                        this.rref(state).send_wm_base_error(
                             client,
                             dispatcher,
                             xdg_wm_base::Error::InvalidPopupParent,
@@ -1092,44 +1124,37 @@ impl Object for XdgSurface {
                         return Ok(());
                     }
                     if let Some(parent_wl) =
-                        (!state.objects.is_grabbed(parent_surface_id.object_id()))
-                            .then(|| parent_surface_id.try_ref(state))
-                            .flatten()
-                            .map(XdgSurface::wl_surface)
+                        parent_surface_id.try_ref(state).map(XdgSurface::wl_surface)
                     {
                         let parent_depth =
                             crate::wayland_objects::wl_surface::surface_tree_ancestor_depth(
                                 parent_wl, state,
                             );
+                        let (wl_surface, popup_children) = {
+                            let xdg = this.rref(state);
+                            (xdg.wl_surface, xdg.popup_children.clone())
+                        };
                         let mut child_height =
                             crate::wayland_objects::wl_surface::surface_tree_descendant_depth(
-                                self.wl_surface,
-                                state,
+                                wl_surface, state,
                             );
-                        for popup_id in self.popup_children() {
-                            if !state.objects.is_grabbed(popup_id.object_id()) {
-                                if let Some(popup_wl) = popup_id
-                                    .try_ref(state)
-                                    .and_then(|popup| {
-                                        let xdg_id = popup.xdg_surface();
-                                        (!state.objects.is_grabbed(xdg_id.object_id()))
-                                            .then(|| xdg_id.try_ref(state))
-                                            .flatten()
-                                    })
-                                    .map(XdgSurface::wl_surface)
-                                {
-                                    let h = crate::wayland_objects::wl_surface::surface_tree_descendant_depth(
-                                        popup_wl, state,
-                                    )
-                                    .saturating_add(1);
-                                    child_height = child_height.max(h);
-                                }
+                        for popup_id in &popup_children {
+                            if let Some(popup_wl) = popup_id
+                                .try_ref(state)
+                                .and_then(|popup| popup.xdg_surface().try_ref(state))
+                                .map(XdgSurface::wl_surface)
+                            {
+                                let h = crate::wayland_objects::wl_surface::surface_tree_descendant_depth(
+                                    popup_wl, state,
+                                )
+                                .saturating_add(1);
+                                child_height = child_height.max(h);
                             }
                         }
                         if parent_depth.saturating_add(1).saturating_add(child_height)
                             > crate::wayland_objects::wl_surface::MAX_SURFACE_TREE_DEPTH
                         {
-                            self.send_wm_base_error(
+                            this.rref(state).send_wm_base_error(
                                 client,
                                 dispatcher,
                                 xdg_wm_base::Error::InvalidPopupParent,
@@ -1140,27 +1165,29 @@ impl Object for XdgSurface {
                     }
                 }
 
-                if self
+                if this
+                    .ref_mut(state)
                     .set_role_kind(RoleKind::Popup, client, dispatcher)
                     .is_err()
                 {
                     return Ok(());
                 }
-                let this = client.resolve(self.id, state).unwrap();
-                let popup_obj =
-                    XdgPopup::new(id, this, parent, positioner_state, self.wm_base_version);
+                let (wm_base_version, wl_surface) = {
+                    let xdg = this.rref(state);
+                    (xdg.wm_base_version, xdg.wl_surface)
+                };
+                let popup_obj = XdgPopup::new(id, this, parent, positioner_state, wm_base_version);
                 let (popup, _) = client.insert_object(state, popup_obj);
-                self.role_object = RoleObject::Popup(popup);
-                let _ = state.clear_root_surface_workspace_assignment(self.wl_surface);
+                this.ref_mut(state).role_object = RoleObject::Popup(popup);
+                let _ = state.clear_root_surface_workspace_assignment(wl_surface);
                 if let Some(parent_surface_id) = parent {
-                    let popup_surface = self.wl_surface;
                     let parent_surface = parent_surface_id.ref_mut(state);
                     parent_surface.add_popup_child(popup);
                 }
             }
             SetWindowGeometry { x, y, width, height } => {
                 let Some(window_geometry) = RectI::new(x, y, width, height) else {
-                    self.send_surface_error(
+                    this.rref(state).send_surface_error(
                         client,
                         dispatcher,
                         xdg_surface::Error::InvalidSize,
@@ -1169,7 +1196,7 @@ impl Object for XdgSurface {
                     return Ok(());
                 };
                 if window_geometry.is_empty() {
-                    self.send_surface_error(
+                    this.rref(state).send_surface_error(
                         client,
                         dispatcher,
                         xdg_surface::Error::InvalidSize,
@@ -1177,52 +1204,61 @@ impl Object for XdgSurface {
                     );
                     return Ok(());
                 }
-                self.pending_window_geometry = Some(window_geometry);
+                this.ref_mut(state).pending_window_geometry = Some(window_geometry);
             }
             AckConfigure { serial } => {
-                let Some(position) = self
-                    .pending_configures
-                    .iter()
-                    .position(|configure| configure.serial == serial)
-                else {
-                    self.send_surface_error(
-                        client,
-                        dispatcher,
-                        xdg_surface::Error::InvalidSerial,
-                        "xdg_surface.ack_configure referenced an unknown serial",
-                    );
-                    return Ok(());
+                let (role_object, acked) = {
+                    let xdg = this.ref_mut(state);
+                    let Some(position) = xdg
+                        .pending_configures
+                        .iter()
+                        .position(|configure| configure.serial == serial)
+                    else {
+                        xdg.send_surface_error(
+                            client,
+                            dispatcher,
+                            xdg_surface::Error::InvalidSerial,
+                            "xdg_surface.ack_configure referenced an unknown serial",
+                        );
+                        return Ok(());
+                    };
+
+                    let acked = xdg.pending_configures[position].clone();
+                    xdg.pending_configures.drain(..=position);
+                    xdg.last_acked = Some(acked.clone());
+                    xdg.last_acked_committed = false;
+                    (xdg.role_object, acked)
                 };
 
-                let acked = self.pending_configures[position].clone();
-                self.pending_configures.drain(..=position);
-                self.last_acked = Some(acked.clone());
-                self.last_acked_committed = false;
-
-                match acked.state {
-                    ConfigureState::Toplevel(ToplevelConfigureState {
-                        width,
-                        height,
-                        states,
-                        decoration_mode,
-                    }) => {
-                        if let RoleObject::Toplevel(id) = self.role_object {
-                            let mut toplevel = id.ref_mut(state);
-                            toplevel.apply_acked_configure(width, height, states, decoration_mode);
-                        }
+                match (role_object, acked.state) {
+                    (
+                        RoleObject::Toplevel(id),
+                        ConfigureState::Toplevel(ToplevelConfigureState {
+                            width,
+                            height,
+                            states,
+                            decoration_mode,
+                        }),
+                    ) => {
+                        let toplevel = id.ref_mut(state);
+                        toplevel.apply_acked_configure(width, height, states, decoration_mode);
                     }
-                    ConfigureState::Popup(PopupConfigureState { geometry }) => {
-                        if let RoleObject::Popup(popup_resolved) = self.role_object {
-                            let mut popup = popup_resolved.ref_mut(state);
-                            popup.apply_acked_configure(geometry);
-                        }
+                    (
+                        RoleObject::Popup(popup_resolved),
+                        ConfigureState::Popup(PopupConfigureState { geometry }),
+                    ) => {
+                        let popup = popup_resolved.ref_mut(state);
+                        popup.apply_acked_configure(geometry);
                     }
+                    _ => {}
                 }
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(XdgSurface);
 
 pub mod xdg_toplevel {
     use std::{collections::BTreeSet, rc::Rc};
@@ -1233,18 +1269,17 @@ pub mod xdg_toplevel {
             RawRequest, Resolved,
         },
         drm::{begin_managed_toplevel_close_id, request_outputs},
-        object::{Object, Parser, PostAction, RequestResult},
+        object::{Parser, PostAction, RequestResult, WaylandObject},
         protocol_generated::{
             xdg_toplevel as proto_xdg_toplevel, zxdg_toplevel_decoration_v1, Array, WaylandId,
-            WlOutputId, WlSeatId, WlSurfaceId, XdgDialogV1Id, XdgToplevelDragV1Id, XdgToplevelId,
-            XdgToplevelSessionV1Id, ZxdgToplevelDecorationV1Id,
+            WlSurfaceId, XdgDialogV1Id, XdgToplevelDragV1Id, XdgToplevelId, XdgToplevelSessionV1Id,
+            ZxdgToplevelDecorationV1Id,
         },
         region::RectI,
         runner::Dispatcher,
-        state::{GrabbedObject, ObjectId, State},
+        state::{ObjectId, State},
         wayland_objects::{
-            wl_display::WlDisplay, wl_surface::WlSurface,
-            zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
+            wl_display::WlDisplay, zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
         },
         window::{Toplevel, WindowId},
     };
@@ -1387,15 +1422,6 @@ pub mod xdg_toplevel {
             }
         }
 
-        fn delete_self(
-            &self,
-            client: &mut Client,
-            state: &mut State,
-            dispatcher: &mut ClientDispatcher,
-        ) {
-            client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
-        }
-
         fn send_error(
             &self,
             client: &Client,
@@ -1497,23 +1523,34 @@ pub mod xdg_toplevel {
         }
 
         pub(crate) fn schedule_configure(
-            &mut self,
-            client: &Client,
-            state: &State,
+            toplevel: Resolved<XdgToplevelId>,
+            state: &mut State,
             configure_bounds: Option<(i32, i32)>,
-            xdg_surface: &mut XdgSurface,
+            xdg_surface: Resolved<super::XdgSurfaceId>,
             dispatcher: &mut ClientDispatcher,
         ) {
-            let states = self.effective_states();
-            self.note_published_shell_state(client, state, dispatcher, &states);
-            self.send_configure_bounds(configure_bounds, dispatcher);
-            self.send_configure(dispatcher);
-            self.send_decoration_configure_if_needed(state, dispatcher);
-            xdg_surface.queue_toplevel_configure(
-                self.current_width,
-                self.current_height,
+            let (width, height, states, decoration_mode, decoration_object) = {
+                let toplevel_ref = toplevel.ref_mut(state);
+                let states = toplevel_ref.effective_states();
+                toplevel_ref.note_published_shell_state(toplevel, dispatcher, &states);
+                toplevel_ref.send_configure_bounds(configure_bounds, dispatcher);
+                toplevel_ref.send_configure(dispatcher);
+                (
+                    toplevel_ref.current_width,
+                    toplevel_ref.current_height,
+                    states,
+                    toplevel_ref.decoration_mode_for_configure(),
+                    toplevel_ref.decoration_object,
+                )
+            };
+            if let Some(decoration) = decoration_object.and_then(|d| d.try_ref(state)) {
+                decoration.send_configure_mode(decoration_mode, dispatcher);
+            }
+            xdg_surface.ref_mut(state).queue_toplevel_configure(
+                width,
+                height,
                 states,
-                self.decoration_mode_for_configure(),
+                decoration_mode,
                 dispatcher,
             );
         }
@@ -1522,63 +1559,43 @@ pub mod xdg_toplevel {
         /// repeat the last one sent. Replies to client requests must use the
         /// plain method, which always sends.
         pub(crate) fn schedule_configure_if_changed(
-            &mut self,
-            client: &Client,
-            state: &State,
+            toplevel: Resolved<XdgToplevelId>,
+            state: &mut State,
             configure_bounds: Option<(i32, i32)>,
-            xdg_surface: &mut XdgSurface,
+            xdg_surface: Resolved<super::XdgSurfaceId>,
             dispatcher: &mut ClientDispatcher,
         ) {
-            let states = self.effective_states();
-            if self.configure_is_current(
-                xdg_surface,
-                self.current_width,
-                self.current_height,
-                &states,
-                configure_bounds,
-            ) {
+            let is_current = {
+                let toplevel_ref = toplevel.rref(state);
+                let xdg_surface_ref = xdg_surface.rref(state);
+                let states = toplevel_ref.effective_states();
+                toplevel_ref.configure_is_current(
+                    xdg_surface_ref,
+                    toplevel_ref.current_width,
+                    toplevel_ref.current_height,
+                    &states,
+                    configure_bounds,
+                )
+            };
+            if is_current {
                 return;
             }
-            self.schedule_configure(client, state, configure_bounds, xdg_surface, dispatcher);
-        }
-
-        pub(crate) fn schedule_configure_with_known_decoration(
-            &mut self,
-            client: &Client,
-            decoration: &ZxdgToplevelDecorationV1,
-            state: &State,
-            configure_bounds: Option<(i32, i32)>,
-            xdg_surface: &mut XdgSurface,
-            dispatcher: &mut ClientDispatcher,
-        ) {
-            let states = self.effective_states();
-            self.note_published_shell_state(client, state, dispatcher, &states);
-            self.send_configure_bounds(configure_bounds, dispatcher);
-            self.send_configure(dispatcher);
-            decoration.send_configure_mode(self.decoration_mode_for_configure(), dispatcher);
-            xdg_surface.queue_toplevel_configure(
-                self.current_width,
-                self.current_height,
-                states,
-                self.decoration_mode_for_configure(),
-                dispatcher,
-            );
+            Self::schedule_configure(toplevel, state, configure_bounds, xdg_surface, dispatcher);
         }
 
         pub fn send_initial_configure(
-            &mut self,
-            client: &Client,
-            state: &State,
+            toplevel: Resolved<XdgToplevelId>,
+            state: &mut State,
             configure_bounds: Option<(i32, i32)>,
             initial_tiled_geometry: Option<crate::root_geometry::CommittedRootGeometry>,
             floating_restore: Option<crate::state::RememberedFloatingState>,
-            xdg_surface: &mut XdgSurface,
+            xdg_surface: Resolved<super::XdgSurfaceId>,
             dispatcher: &mut ClientDispatcher,
         ) {
             if let Some(geometry) = initial_tiled_geometry {
                 let configure_geometry = crate::root_geometry::project_configure_geometry(geometry);
-                self.send_tiled_layout_configure(
-                    client,
+                Self::send_tiled_layout_configure(
+                    toplevel,
                     state,
                     xdg_surface,
                     geometry,
@@ -1587,8 +1604,8 @@ pub mod xdg_toplevel {
                     dispatcher,
                 );
             } else if let Some(restored) = floating_restore {
-                self.send_interactive_resize_configure(
-                    client,
+                Self::send_interactive_resize_configure(
+                    toplevel,
                     state,
                     configure_bounds,
                     xdg_surface,
@@ -1598,23 +1615,28 @@ pub mod xdg_toplevel {
                     dispatcher,
                 );
             } else {
-                self.schedule_configure(client, state, configure_bounds, xdg_surface, dispatcher);
+                Self::schedule_configure(
+                    toplevel,
+                    state,
+                    configure_bounds,
+                    xdg_surface,
+                    dispatcher,
+                );
             }
         }
 
         pub fn send_tiled_layout_configure(
-            &mut self,
-            client: &Client,
-            state: &State,
-            xdg_surface: &mut XdgSurface,
+            toplevel: Resolved<XdgToplevelId>,
+            state: &mut State,
+            xdg_surface: Resolved<super::XdgSurfaceId>,
             geometry: crate::root_geometry::CommittedRootGeometry,
             configure_geometry: crate::root_geometry::ConfigureGeometry,
             resizing: bool,
             dispatcher: &mut ClientDispatcher,
         ) {
             let (width, height) = configure_geometry.size;
-            self.send_layout_configure(
-                client,
+            Self::send_layout_configure(
+                toplevel,
                 state,
                 Some(configure_geometry.size),
                 xdg_surface,
@@ -1630,28 +1652,32 @@ pub mod xdg_toplevel {
         /// repeat the last one sent. Replies to client requests must use the
         /// plain method, which always sends.
         pub fn send_tiled_layout_configure_if_changed(
-            &mut self,
-            client: &Client,
-            state: &State,
-            xdg_surface: &mut XdgSurface,
+            toplevel: Resolved<XdgToplevelId>,
+            state: &mut State,
+            xdg_surface: Resolved<super::XdgSurfaceId>,
             geometry: crate::root_geometry::CommittedRootGeometry,
             configure_geometry: crate::root_geometry::ConfigureGeometry,
             resizing: bool,
             dispatcher: &mut ClientDispatcher,
         ) {
             let (width, height) = configure_geometry.size;
-            let states = self.layout_states(geometry.fullscreen, resizing);
-            if self.configure_is_current(
-                xdg_surface,
-                width,
-                height,
-                &states,
-                Some(configure_geometry.size),
-            ) {
+            let is_current = {
+                let toplevel_ref = toplevel.rref(state);
+                let xdg_surface_ref = xdg_surface.rref(state);
+                let states = toplevel_ref.layout_states(geometry.fullscreen, resizing);
+                toplevel_ref.configure_is_current(
+                    xdg_surface_ref,
+                    width,
+                    height,
+                    &states,
+                    Some(configure_geometry.size),
+                )
+            };
+            if is_current {
                 return;
             }
-            self.send_tiled_layout_configure(
-                client,
+            Self::send_tiled_layout_configure(
+                toplevel,
                 state,
                 xdg_surface,
                 geometry,
@@ -1665,31 +1691,35 @@ pub mod xdg_toplevel {
         /// and held back while the previous resize configure is not committed yet
         /// (up to `RESIZE_CONFIGURE_TIMEOUT`).
         pub fn send_tiled_resize_configure_throttled(
-            &mut self,
-            client: &Client,
-            state: &State,
-            xdg_surface: &mut XdgSurface,
+            toplevel: Resolved<XdgToplevelId>,
+            state: &mut State,
+            xdg_surface: Resolved<super::XdgSurfaceId>,
             geometry: crate::root_geometry::CommittedRootGeometry,
             configure_geometry: crate::root_geometry::ConfigureGeometry,
             now: std::time::Instant,
             dispatcher: &mut ClientDispatcher,
         ) {
             let (width, height) = configure_geometry.size;
-            let states = self.layout_states(geometry.fullscreen, true);
-            if self.configure_is_current(
-                xdg_surface,
-                width,
-                height,
-                &states,
-                Some(configure_geometry.size),
-            ) {
+            let is_current = {
+                let toplevel_ref = toplevel.rref(state);
+                let xdg_surface_ref = xdg_surface.rref(state);
+                let states = toplevel_ref.layout_states(geometry.fullscreen, true);
+                toplevel_ref.configure_is_current(
+                    xdg_surface_ref,
+                    width,
+                    height,
+                    &states,
+                    Some(configure_geometry.size),
+                )
+            };
+            if is_current {
                 return;
             }
-            if !xdg_surface.resize_configure_allowed(now) {
+            if !xdg_surface.ref_mut(state).resize_configure_allowed(now) {
                 return;
             }
-            self.send_tiled_layout_configure(
-                client,
+            Self::send_tiled_layout_configure(
+                toplevel,
                 state,
                 xdg_surface,
                 geometry,
@@ -1697,38 +1727,47 @@ pub mod xdg_toplevel {
                 true,
                 dispatcher,
             );
-            xdg_surface.note_resize_configure_sent(now);
+            xdg_surface.ref_mut(state).note_resize_configure_sent(now);
         }
 
         pub fn send_layout_configure(
-            &mut self,
-            client: &Client,
-            state: &State,
+            toplevel: Resolved<XdgToplevelId>,
+            state: &mut State,
             configure_bounds: Option<(i32, i32)>,
-            xdg_surface: &mut XdgSurface,
+            xdg_surface: Resolved<super::XdgSurfaceId>,
             width: i32,
             height: i32,
             fullscreen: bool,
             resizing: bool,
             dispatcher: &mut ClientDispatcher,
         ) {
-            let states = self.layout_states(fullscreen, resizing);
-            self.note_published_shell_state(client, state, dispatcher, &states);
-            self.send_configure_bounds(configure_bounds, dispatcher);
-            self.send_event(
-                proto_xdg_toplevel::Event::Configure {
-                    width,
-                    height,
-                    states: Array::from_u32s(&states),
-                },
-                dispatcher,
-            );
-            self.send_decoration_configure_if_needed(state, dispatcher);
-            xdg_surface.queue_toplevel_configure(
+            let (states, decoration_mode, decoration_object) = {
+                let toplevel_ref = toplevel.ref_mut(state);
+                let states = toplevel_ref.layout_states(fullscreen, resizing);
+                toplevel_ref.note_published_shell_state(toplevel, dispatcher, &states);
+                toplevel_ref.send_configure_bounds(configure_bounds, dispatcher);
+                toplevel_ref.send_event(
+                    proto_xdg_toplevel::Event::Configure {
+                        width,
+                        height,
+                        states: Array::from_u32s(&states),
+                    },
+                    dispatcher,
+                );
+                (
+                    states,
+                    toplevel_ref.decoration_mode_for_configure(),
+                    toplevel_ref.decoration_object,
+                )
+            };
+            if let Some(decoration) = decoration_object.and_then(|d| d.try_ref(state)) {
+                decoration.send_configure_mode(decoration_mode, dispatcher);
+            }
+            xdg_surface.ref_mut(state).queue_toplevel_configure(
                 width,
                 height,
                 states,
-                self.decoration_mode_for_configure(),
+                decoration_mode,
                 dispatcher,
             );
         }
@@ -2018,8 +2057,7 @@ pub mod xdg_toplevel {
         /// the shared capture record after this handler releases its grabbed objects.
         fn note_published_shell_state(
             &mut self,
-            client: &Client,
-            state: &State,
+            toplevel: Resolved<XdgToplevelId>,
             dispatcher: &mut ClientDispatcher,
             states: &[u32],
         ) {
@@ -2032,9 +2070,6 @@ pub mod xdg_toplevel {
             }
             self.published_maximized = maximized;
             self.published_fullscreen = fullscreen;
-            let Some(toplevel) = client.resolve(self.id, state) else {
-                return;
-            };
             dispatcher.dispatch_post_action(SyncPublishedShellState { toplevel });
         }
 
@@ -2099,20 +2134,6 @@ pub mod xdg_toplevel {
             self.decoration_revert_on_commit = false;
         }
 
-        fn send_decoration_configure_if_needed(
-            &self,
-            state: &State,
-            dispatcher: &mut ClientDispatcher,
-        ) {
-            let Some(decoration) = self
-                .decoration_object
-                .and_then(|decoration| decoration.try_ref(state))
-            else {
-                return;
-            };
-            decoration.send_configure_mode(self.decoration_mode_for_configure(), dispatcher);
-        }
-
         pub fn set_requested_fullscreen(&mut self, fullscreen: bool) {
             self.requested_fullscreen = fullscreen;
         }
@@ -2143,12 +2164,10 @@ pub mod xdg_toplevel {
         }
 
         fn relayout_after_constraint_change(
-            &self,
-            _client: &Client,
+            window: WindowId,
             state: &mut State,
             dispatcher: &mut ClientDispatcher,
         ) {
-            let window = self.window();
             if !state.window_is_tiled(window) && !state.window_is_fullscreen(window) {
                 return;
             }
@@ -2165,42 +2184,53 @@ pub mod xdg_toplevel {
         }
 
         pub fn send_interactive_resize_configure(
-            &mut self,
-            client: &Client,
-            state: &State,
+            toplevel: Resolved<XdgToplevelId>,
+            state: &mut State,
             configure_bounds: Option<(i32, i32)>,
-            xdg_surface: &mut XdgSurface,
+            xdg_surface: Resolved<super::XdgSurfaceId>,
             width: i32,
             height: i32,
             resizing: bool,
             dispatcher: &mut ClientDispatcher,
         ) {
-            let (width, height) = self.clamp_interactive_size(width, height);
-            let mut states = self.effective_states();
-            if resizing {
-                let resizing_flag = proto_xdg_toplevel::State::Resizing as u32;
-                if !states.contains(&resizing_flag) {
-                    states.push(resizing_flag);
+            let (width, height, states, decoration_mode, decoration_object) = {
+                let toplevel_ref = toplevel.ref_mut(state);
+                let (width, height) = toplevel_ref.clamp_interactive_size(width, height);
+                let mut states = toplevel_ref.effective_states();
+                if resizing {
+                    let resizing_flag = proto_xdg_toplevel::State::Resizing as u32;
+                    if !states.contains(&resizing_flag) {
+                        states.push(resizing_flag);
+                    }
+                } else {
+                    states.retain(|state| *state != proto_xdg_toplevel::State::Resizing as u32);
                 }
-            } else {
-                states.retain(|state| *state != proto_xdg_toplevel::State::Resizing as u32);
-            }
-            self.note_published_shell_state(client, state, dispatcher, &states);
-            self.send_configure_bounds(configure_bounds, dispatcher);
-            self.send_event(
-                proto_xdg_toplevel::Event::Configure {
+                toplevel_ref.note_published_shell_state(toplevel, dispatcher, &states);
+                toplevel_ref.send_configure_bounds(configure_bounds, dispatcher);
+                toplevel_ref.send_event(
+                    proto_xdg_toplevel::Event::Configure {
+                        width,
+                        height,
+                        states: Array::from_u32s(&states),
+                    },
+                    dispatcher,
+                );
+                (
                     width,
                     height,
-                    states: Array::from_u32s(&states),
-                },
-                dispatcher,
-            );
-            self.send_decoration_configure_if_needed(state, dispatcher);
-            xdg_surface.queue_toplevel_configure(
+                    states,
+                    toplevel_ref.decoration_mode_for_configure(),
+                    toplevel_ref.decoration_object,
+                )
+            };
+            if let Some(decoration) = decoration_object.and_then(|d| d.try_ref(state)) {
+                decoration.send_configure_mode(decoration_mode, dispatcher);
+            }
+            xdg_surface.ref_mut(state).queue_toplevel_configure(
                 width,
                 height,
                 states,
-                self.decoration_mode_for_configure(),
+                decoration_mode,
                 dispatcher,
             );
         }
@@ -2210,21 +2240,20 @@ pub mod xdg_toplevel {
         /// `RESIZE_CONFIGURE_TIMEOUT`). The grab keeps the newest size in
         /// `last_size`; the deferred flush reads it from there.
         pub fn send_interactive_resize_configure_throttled(
-            &mut self,
-            client: &Client,
-            state: &State,
+            toplevel: Resolved<XdgToplevelId>,
+            state: &mut State,
             configure_bounds: Option<(i32, i32)>,
-            xdg_surface: &mut XdgSurface,
+            xdg_surface: Resolved<super::XdgSurfaceId>,
             width: i32,
             height: i32,
             now: std::time::Instant,
             dispatcher: &mut ClientDispatcher,
         ) {
-            if !xdg_surface.resize_configure_allowed(now) {
+            if !xdg_surface.ref_mut(state).resize_configure_allowed(now) {
                 return;
             }
-            self.send_interactive_resize_configure(
-                client,
+            Self::send_interactive_resize_configure(
+                toplevel,
                 state,
                 configure_bounds,
                 xdg_surface,
@@ -2233,7 +2262,7 @@ pub mod xdg_toplevel {
                 true,
                 dispatcher,
             );
-            xdg_surface.note_resize_configure_sent(now);
+            xdg_surface.ref_mut(state).note_resize_configure_sent(now);
         }
 
         #[cfg(test)]
@@ -2540,21 +2569,13 @@ pub mod xdg_toplevel {
         in_layout.then(|| state.workspace_output_ids(workspace_id))
     }
 
-    impl Object for XdgToplevel {
-        fn id(&self) -> WaylandId {
+    impl WaylandObject for XdgToplevel {
+        fn wayland_id(&self) -> WaylandId {
             self.id.into()
         }
 
-        fn as_toplevel(&self) -> Option<&dyn Toplevel> {
-            Some(self)
-        }
-
-        fn as_toplevel_mut(&mut self) -> Option<&mut dyn Toplevel> {
-            Some(self)
-        }
-
         fn on(
-            mut self: GrabbedObject<Self>,
+            this: Resolved<Self::Id>,
             client: &mut Client,
             state: &mut State,
             req: RawRequest,
@@ -2563,19 +2584,38 @@ pub mod xdg_toplevel {
             use proto_xdg_toplevel::Request::*;
 
             match client.parse::<Self>(req, dispatcher)? {
-                request if self.surface_gone(state) && !matches!(request, Destroy) => {}
+                request if this.rref(state).surface_gone(state) && !matches!(request, Destroy) => {}
                 Destroy => {
-                    if let Some(surface_id) = self
-                        .xdg_surface
+                    let (
+                        window,
+                        decoration_mode,
+                        xdg_surface,
+                        session,
+                        toplevel_drag,
+                        dialog,
+                        decoration_object,
+                    ) = {
+                        let toplevel = this.ref_mut(state);
+                        (
+                            toplevel.window,
+                            toplevel.decoration_mode(),
+                            toplevel.xdg_surface,
+                            toplevel.session.take(),
+                            toplevel.toplevel_drag.take(),
+                            toplevel.dialog.take(),
+                            toplevel.decoration_object,
+                        )
+                    };
+                    if let Some(surface_id) = xdg_surface
                         .try_ref(state)
                         .filter(|xdg_surface| !xdg_surface.surface_gone(state))
                         .map(|xdg_surface| xdg_surface.wl_surface())
                     {
                         begin_managed_toplevel_close_id(
                             state,
-                            self.window,
+                            window,
                             surface_id,
-                            Some(self.decoration_mode()),
+                            Some(decoration_mode),
                             dispatcher,
                         );
                         // `destroy_window` below drops the managed window. The
@@ -2592,43 +2632,40 @@ pub mod xdg_toplevel {
                     // Role destroy does not commit. A null-buffer unmap flushes
                     // the dirty tile tree from that commit; without this, the
                     // sibling keeps its old size until the client socket closes.
-                    let affected_outputs = workspace_outputs_if_in_layout(state, self.window);
-                    if let Some(session) = self.session.take() {
-                        crate::session::toplevel_gone(state, client, session, self.window);
+                    let affected_outputs = workspace_outputs_if_in_layout(state, window);
+                    if let Some(session) = session {
+                        crate::session::toplevel_gone(state, client, session, window);
                     }
                     release_toplevel_drag(
                         state,
-                        self.toplevel_drag.take(),
-                        self.id,
-                        self.client_id,
+                        toplevel_drag,
+                        this.wayland_id(),
+                        client.client_id(),
                     );
-                    if let Some(dialog) = self.dialog.take() {
+                    if let Some(dialog) = dialog {
                         if let Some(dialog) = dialog.try_ref_mut(state) {
                             dialog.toplevel_destroyed();
                         }
                     }
-                    self.dialog_modal = false;
+                    this.ref_mut(state).dialog_modal = false;
                     // A dialog of this window may have been modal; IPC re-reads it.
                     crate::ipc::mark_dirty(state, dispatcher);
-                    // Exports of this toplevel end; importers get `destroyed`. `self` is grabbed,
-                    // but this only touches children of this toplevel's exports, and `self` can
-                    // never be one (set_parent_of refuses a cycle), so no grabbed slot is read.
-                    if let Some(this) = self.resolved() {
-                        crate::wayland_objects::xdg_foreign::toplevel_destroyed(
-                            state, dispatcher, this,
-                        );
-                    }
-                    crate::capture::unmap_window(state, dispatcher, self.window);
-                    state.destroy_window(self.window);
+                    // Exports of this toplevel end; importers get `destroyed`.
+                    crate::wayland_objects::xdg_foreign::toplevel_destroyed(
+                        state, dispatcher, this,
+                    );
+                    crate::capture::unmap_window(state, dispatcher, window);
+                    state.destroy_window(window);
                     if let Some(affected_outputs) = affected_outputs {
                         if !affected_outputs.is_empty() {
                             request_outputs(state, affected_outputs, dispatcher);
                         }
                         dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
                     }
-                    if let Some(decoration) = self.decoration_object() {
-                        let decoration_id =
-                            decoration.try_ref(state).map(|decoration| decoration.id());
+                    if let Some(decoration) = decoration_object {
+                        let decoration_id = decoration
+                            .exists(state)
+                            .then(|| decoration.wayland_id().into());
                         if let Some(decoration_id) = decoration_id {
                             client.protocol_violation_disconnect(
                                 dispatcher,
@@ -2637,19 +2674,21 @@ pub mod xdg_toplevel {
                                 "xdg_toplevel destroyed before xdg_toplevel_decoration",
                             );
                         }
-                        self.decoration_object = None;
+                        this.ref_mut(state).decoration_object = None;
                     }
-                    let mut xdg_surface = self.xdg_surface.grab(state);
-                    let this = client.resolve(self.id, state).unwrap();
-                    xdg_surface.destroy_toplevel_role(state, this);
-                    self.delete_self(client, state, dispatcher);
+                    XdgSurface::destroy_toplevel_role(xdg_surface, state, this);
+                    client.delete_id(
+                        &WlDisplay::default(),
+                        state,
+                        dispatcher,
+                        this.wayland_id().into(),
+                    );
                 }
                 SetParent { parent } => {
-                    let modal_before = self.dialog_modal_parent();
                     let parent = match parent.to_opt() {
                         None => None,
-                        Some(parent) if parent == self.id => {
-                            self.send_error(
+                        Some(parent) if parent == this.wayland_id() => {
+                            this.rref(state).send_error(
                                 client,
                                 dispatcher,
                                 proto_xdg_toplevel::Error::InvalidParent,
@@ -2661,8 +2700,8 @@ pub mod xdg_toplevel {
                             Some(client.resolve_or_disconnect(parent, state, dispatcher)?)
                         }
                     };
-                    if !self.validate_parent(parent, state) {
-                        self.send_error(
+                    if !this.rref(state).validate_parent(parent, state) {
+                        this.rref(state).send_error(
                             client,
                             dispatcher,
                             proto_xdg_toplevel::Error::InvalidParent,
@@ -2670,37 +2709,36 @@ pub mod xdg_toplevel {
                         );
                         return Ok(());
                     }
-                    self.parent = parent;
-                    self.foreign_parent = None;
-                    self.parent_window = parent
+                    let parent_window = parent
                         .and_then(|parent| parent.try_ref(state).map(|parent| parent.window()));
-                    crate::capture::note_window_parent(
-                        state,
-                        dispatcher,
-                        self.window,
-                        self.parent_window,
-                    );
-                    if self.dialog_modal_parent() != modal_before {
+                    let (window, modal_changed) = {
+                        let toplevel = this.ref_mut(state);
+                        let modal_before = toplevel.dialog_modal_parent();
+                        toplevel.parent = parent;
+                        toplevel.foreign_parent = None;
+                        toplevel.parent_window = parent_window;
+                        (toplevel.window, toplevel.dialog_modal_parent() != modal_before)
+                    };
+                    crate::capture::note_window_parent(state, dispatcher, window, parent_window);
+                    if modal_changed {
                         crate::ipc::mark_dirty(state, dispatcher);
                     }
                 }
                 SetTitle { title } => {
-                    self.title = title;
-                    crate::capture::retitle_window(
-                        state,
-                        dispatcher,
-                        self.window,
-                        self.title.clone(),
-                    );
+                    let window = {
+                        let toplevel = this.ref_mut(state);
+                        toplevel.title = title.clone();
+                        toplevel.window
+                    };
+                    crate::capture::retitle_window(state, dispatcher, window, title);
                 }
                 SetAppId { app_id } => {
-                    self.app_id = app_id;
-                    crate::capture::reapp_window(
-                        state,
-                        dispatcher,
-                        self.window,
-                        self.app_id.clone(),
-                    );
+                    let window = {
+                        let toplevel = this.ref_mut(state);
+                        toplevel.app_id = app_id.clone();
+                        toplevel.window
+                    };
+                    crate::capture::reapp_window(state, dispatcher, window, app_id);
                 }
                 ShowWindowMenu { seat: _, serial: _, x: _, y: _ } => {
                     log::debug!("xdg_toplevel.show_window_menu is not integrated yet");
@@ -2710,15 +2748,20 @@ pub mod xdg_toplevel {
                     let Some(seat) = crate::seats::seat_of_wl_seat(state, seat) else {
                         return Ok(());
                     };
-                    let xdg_surface = self.xdg_surface.rref(state);
-                    let surface = xdg_surface.wl_surface();
-                    let Some(surface_ref) = surface.try_ref(state) else {
-                        return Ok(());
+                    let (xdg_surface, decoration_mode, is_maximized, window) = {
+                        let toplevel = this.rref(state);
+                        (
+                            toplevel.xdg_surface,
+                            toplevel.decoration_mode_for_configure(),
+                            toplevel.is_maximized(),
+                            toplevel.window,
+                        )
                     };
+                    let surface = xdg_surface.rref(state).wl_surface();
+                    if surface.try_ref(state).is_none() {
+                        return Ok(());
+                    }
                     let root_surface = state.root_surface_for_surface(surface).unwrap_or(surface);
-                    let Some(xdg_toplevel) = client.resolve(self.id, state) else {
-                        return Ok(());
-                    };
                     if !crate::input::request_toplevel_move(
                         state,
                         dispatcher,
@@ -2727,10 +2770,10 @@ pub mod xdg_toplevel {
                         surface,
                         serial,
                         root_surface,
-                        xdg_toplevel,
-                        self.decoration_mode_for_configure(),
-                        self.is_maximized(),
-                        state.window_is_fullscreen(self.window),
+                        this,
+                        decoration_mode,
+                        is_maximized,
+                        state.window_is_fullscreen(window),
                     ) {
                         log::debug!(
                             "xdg_toplevel.move ignored due to invalid pointer grab serial {}",
@@ -2740,7 +2783,7 @@ pub mod xdg_toplevel {
                 }
                 Resize { seat, serial, edges } => {
                     if edges == proto_xdg_toplevel::ResizeEdge::None as u32 {
-                        self.send_error(
+                        this.rref(state).send_error(
                             client,
                             dispatcher,
                             proto_xdg_toplevel::Error::InvalidResizeEdge,
@@ -2749,7 +2792,7 @@ pub mod xdg_toplevel {
                         return Ok(());
                     }
                     if decode_resize_edge(edges).is_none() {
-                        self.send_error(
+                        this.rref(state).send_error(
                             client,
                             dispatcher,
                             proto_xdg_toplevel::Error::InvalidResizeEdge,
@@ -2761,8 +2804,23 @@ pub mod xdg_toplevel {
                     let Some(seat) = crate::seats::seat_of_wl_seat(state, seat) else {
                         return Ok(());
                     };
-                    let xdg_surface = self.xdg_surface.rref(state);
-                    let surface = xdg_surface.wl_surface();
+                    let (
+                        xdg_surface,
+                        configure_decoration_mode,
+                        size_constraints,
+                        is_maximized,
+                        window,
+                    ) = {
+                        let toplevel = this.rref(state);
+                        (
+                            toplevel.xdg_surface,
+                            toplevel.decoration_mode_for_configure(),
+                            toplevel.interactive_size_constraints(),
+                            toplevel.is_maximized(),
+                            toplevel.window,
+                        )
+                    };
+                    let surface = xdg_surface.rref(state).wl_surface();
                     let Some(surface_ref) = surface.try_ref(state) else {
                         return Ok(());
                     };
@@ -2771,9 +2829,6 @@ pub mod xdg_toplevel {
                         return Ok(());
                     }
                     let root_surface = state.root_surface_for_surface(surface).unwrap_or(surface);
-                    let Some(xdg_toplevel) = client.resolve(self.id, state) else {
-                        return Ok(());
-                    };
 
                     dispatcher.dispatch_post_action(PostXdgToplevel::RequestResize {
                         client_id: client.client_id(),
@@ -2781,56 +2836,71 @@ pub mod xdg_toplevel {
                         surface,
                         serial,
                         root_surface,
-                        xdg_toplevel,
-                        configure_decoration_mode: self.decoration_mode_for_configure(),
-                        size_constraints: self.interactive_size_constraints(),
-                        is_maximized: self.is_maximized(),
-                        is_fullscreen: state.window_is_fullscreen(self.window),
+                        xdg_toplevel: this,
+                        configure_decoration_mode,
+                        size_constraints,
+                        is_maximized,
+                        is_fullscreen: state.window_is_fullscreen(window),
                         edges,
                     });
                 }
                 SetMaxSize { width, height } => {
-                    if !self.store_size_pair(client, dispatcher, width, height, false) {
+                    if !this
+                        .ref_mut(state)
+                        .store_size_pair(client, dispatcher, width, height, false)
+                    {
                         return Ok(());
                     }
-                    self.relayout_after_constraint_change(client, state, dispatcher);
+                    let window = this.rref(state).window();
+                    Self::relayout_after_constraint_change(window, state, dispatcher);
                 }
                 SetMinSize { width, height } => {
-                    if !self.store_size_pair(client, dispatcher, width, height, true) {
+                    if !this
+                        .ref_mut(state)
+                        .store_size_pair(client, dispatcher, width, height, true)
+                    {
                         return Ok(());
                     }
-                    self.relayout_after_constraint_change(client, state, dispatcher);
+                    let window = this.rref(state).window();
+                    Self::relayout_after_constraint_change(window, state, dispatcher);
                 }
                 SetMaximized => {
-                    self.requested_maximized = true;
-                    if !self.has_known_configure_size() {
-                        return Ok(());
-                    }
-                    let xdg_surface = self.xdg_surface;
-                    let (mut this, bounds) = client.with_ungrabbed(self, state, |state| {
-                        let mut xdg_surface = xdg_surface.rref(state);
-                        Self::configure_bounds_for_xdg_surface(client, state, &xdg_surface)
-                    });
-                    let mut xdg_surface = this.xdg_surface.grab(state);
-                    this.schedule_configure(client, state, bounds, &mut xdg_surface, dispatcher);
+                    let xdg_surface = {
+                        let toplevel = this.ref_mut(state);
+                        toplevel.requested_maximized = true;
+                        if !toplevel.has_known_configure_size() {
+                            return Ok(());
+                        }
+                        toplevel.xdg_surface
+                    };
+                    let bounds = {
+                        let xdg_surface = xdg_surface.rref(state);
+                        Self::configure_bounds_for_xdg_surface(client, state, xdg_surface)
+                    };
+                    Self::schedule_configure(this, state, bounds, xdg_surface, dispatcher);
                 }
                 UnsetMaximized => {
-                    self.requested_maximized = false;
-                    if !self.has_known_configure_size() {
-                        return Ok(());
-                    }
-                    let xdg_surface = self.xdg_surface;
-                    let (mut this, bounds) = client.with_ungrabbed(self, state, |state| {
+                    let xdg_surface = {
+                        let toplevel = this.ref_mut(state);
+                        toplevel.requested_maximized = false;
+                        if !toplevel.has_known_configure_size() {
+                            return Ok(());
+                        }
+                        toplevel.xdg_surface
+                    };
+                    let bounds = {
                         let xdg_surface = xdg_surface.rref(state);
-                        Self::configure_bounds_for_xdg_surface(client, state, &xdg_surface)
-                    });
-                    let mut xdg_surface = this.xdg_surface.grab(state);
-                    this.schedule_configure(client, state, bounds, &mut xdg_surface, dispatcher);
+                        Self::configure_bounds_for_xdg_surface(client, state, xdg_surface)
+                    };
+                    Self::schedule_configure(this, state, bounds, xdg_surface, dispatcher);
                 }
                 SetFullscreen { output: _ } => {
-                    self.requested_fullscreen = true;
-                    let xdg_surface = self.xdg_surface.rref(state);
-                    let surface = xdg_surface.wl_surface();
+                    let (xdg_surface, window) = {
+                        let toplevel = this.ref_mut(state);
+                        toplevel.requested_fullscreen = true;
+                        (toplevel.xdg_surface, toplevel.window)
+                    };
+                    let surface = xdg_surface.rref(state).wl_surface();
                     let Some(root_surface) = state.root_surface_for_surface(surface) else {
                         return Ok(());
                     };
@@ -2838,8 +2908,6 @@ pub mod xdg_toplevel {
                         .root_surface_workspace(root_surface)
                         .map(|workspace_id| state.workspace_output_ids(workspace_id))
                         .unwrap_or_default();
-                    let window = self.window;
-                    drop(self);
                     if state.set_window_fullscreen(window, true) {
                         if !affected_outputs.is_empty() {
                             request_outputs(state, affected_outputs.into_iter(), dispatcher);
@@ -2856,9 +2924,12 @@ pub mod xdg_toplevel {
                     }
                 }
                 UnsetFullscreen => {
-                    self.requested_fullscreen = false;
-                    let xdg_surface = self.xdg_surface.rref(state);
-                    let surface = xdg_surface.wl_surface();
+                    let (xdg_surface, window) = {
+                        let toplevel = this.ref_mut(state);
+                        toplevel.requested_fullscreen = false;
+                        (toplevel.xdg_surface, toplevel.window)
+                    };
+                    let surface = xdg_surface.rref(state).wl_surface();
                     let Some(root_surface) = state.root_surface_for_surface(surface) else {
                         return Ok(());
                     };
@@ -2866,8 +2937,6 @@ pub mod xdg_toplevel {
                         .root_surface_workspace(root_surface)
                         .map(|workspace_id| state.workspace_output_ids(workspace_id))
                         .unwrap_or_default();
-                    let window = self.window;
-                    drop(self);
                     if state.set_window_fullscreen(window, false) {
                         if !affected_outputs.is_empty() {
                             request_outputs(state, affected_outputs.into_iter(), dispatcher);
@@ -2888,24 +2957,33 @@ pub mod xdg_toplevel {
         }
 
         fn on_client_disconnect(
-            &mut self,
+            this: Resolved<Self::Id>,
             client: &mut Client,
             state: &mut State,
             dispatcher: &mut ClientDispatcher,
         ) {
             // Same as the Destroy arm. Idempotent: the exported object's own disconnect
             // hook may already have ended the export, and then nothing is found.
-            if let Some(this) = self.resolved() {
-                crate::wayland_objects::xdg_foreign::toplevel_destroyed(state, dispatcher, this);
+            crate::wayland_objects::xdg_foreign::toplevel_destroyed(state, dispatcher, this);
+            let (window, session, toplevel_drag, client_id) = {
+                let toplevel = this.ref_mut(state);
+                (
+                    toplevel.window,
+                    toplevel.session.take(),
+                    toplevel.toplevel_drag.take(),
+                    toplevel.client_id,
+                )
+            };
+            if let Some(session) = session {
+                crate::session::toplevel_gone(state, client, session, window);
             }
-            if let Some(session) = self.session.take() {
-                crate::session::toplevel_gone(state, client, session, self.window);
-            }
-            release_toplevel_drag(state, self.toplevel_drag.take(), self.id, self.client_id);
-            crate::capture::unmap_window(state, dispatcher, self.window);
-            state.destroy_window(self.window);
+            release_toplevel_drag(state, toplevel_drag, this.wayland_id(), client_id);
+            crate::capture::unmap_window(state, dispatcher, window);
+            state.destroy_window(window);
         }
     }
+
+    crate::object::impl_object_for_wayland!(toplevel XdgToplevel);
 
     enum PostXdgToplevel {
         RequestResize {
@@ -3221,34 +3299,36 @@ pub mod xdg_toplevel {
 
         #[test]
         fn tiled_layout_configure_uses_content_size_for_server_side_mode() {
-            let state = crate::test_support::state_for_tests();
+            let mut state = crate::test_support::state_for_tests();
             let mut client =
                 crate::clients::Client::new_for_tests(crate::clients::ClientId::from_raw(1));
             let mut dispatcher = crate::runner::Dispatcher::default();
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut xdg_surface = XdgSurface::new(
-                crate::protocol_generated::XdgSurfaceId::from(9),
-                Resolved::new(
-                    crate::clients::ClientId::from_raw(1),
-                    crate::protocol_generated::XdgWmBaseId::from(10),
-                    ObjectId::from(10usize),
-                ),
-                Resolved::new(
-                    crate::clients::ClientId::from_raw(1),
-                    crate::protocol_generated::WlSurfaceId::from(11),
-                    ObjectId::from(11usize),
-                ),
-                7,
-            );
-            let mut toplevel = XdgToplevel::new(
-                XdgToplevelId::from(12),
-                Resolved::new(
-                    crate::clients::ClientId::from_raw(1),
+            let (xdg_surface, _) = client.insert_object(
+                &mut state,
+                XdgSurface::new(
                     crate::protocol_generated::XdgSurfaceId::from(9),
-                    ObjectId::from(9usize),
+                    Resolved::new(
+                        crate::clients::ClientId::from_raw(1),
+                        crate::protocol_generated::XdgWmBaseId::from(10),
+                        ObjectId::from(10usize),
+                    ),
+                    Resolved::new(
+                        crate::clients::ClientId::from_raw(1),
+                        crate::protocol_generated::WlSurfaceId::from(11),
+                        ObjectId::from(11usize),
+                    ),
+                    7,
                 ),
-                7,
-                WindowId::for_tests(u64::MAX),
+            );
+            let (toplevel, _) = client.insert_object(
+                &mut state,
+                XdgToplevel::new(
+                    XdgToplevelId::from(12),
+                    xdg_surface,
+                    7,
+                    WindowId::for_tests(u64::MAX),
+                ),
             );
             let geometry = crate::root_geometry::CommittedRootGeometry {
                 layout_rect_global: RectI { x: 20, y: 20, width: 1240, height: 760 },
@@ -3266,18 +3346,21 @@ pub mod xdg_toplevel {
                 fullscreen: false,
             };
 
-            toplevel.schedule_decoration_mode(ToplevelDecorationMode::ServerSide);
-            toplevel.send_tiled_layout_configure(
-                &client,
-                &state,
-                &mut xdg_surface,
+            toplevel
+                .ref_mut(&mut state)
+                .schedule_decoration_mode(ToplevelDecorationMode::ServerSide);
+            XdgToplevel::send_tiled_layout_configure(
+                toplevel,
+                &mut state,
+                xdg_surface,
                 geometry,
                 crate::root_geometry::project_configure_geometry(geometry),
                 false,
                 &mut client_dispatcher,
             );
 
-            let pending = xdg_surface
+            let xdg_surface_ref = xdg_surface.rref(&state);
+            let pending = xdg_surface_ref
                 .pending_configures
                 .back()
                 .expect("pending configure");
@@ -3290,34 +3373,36 @@ pub mod xdg_toplevel {
 
         #[test]
         fn tiled_layout_configure_uses_frame_size_when_pending_mode_switches_to_client_side() {
-            let state = crate::test_support::state_for_tests();
+            let mut state = crate::test_support::state_for_tests();
             let mut client =
                 crate::clients::Client::new_for_tests(crate::clients::ClientId::from_raw(1));
             let mut dispatcher = crate::runner::Dispatcher::default();
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut xdg_surface = XdgSurface::new(
-                crate::protocol_generated::XdgSurfaceId::from(9),
-                Resolved::new(
-                    crate::clients::ClientId::from_raw(1),
-                    crate::protocol_generated::XdgWmBaseId::from(10),
-                    ObjectId::from(10usize),
-                ),
-                Resolved::new(
-                    crate::clients::ClientId::from_raw(1),
-                    crate::protocol_generated::WlSurfaceId::from(11),
-                    ObjectId::from(11usize),
-                ),
-                7,
-            );
-            let mut toplevel = XdgToplevel::new(
-                XdgToplevelId::from(12),
-                Resolved::new(
-                    crate::clients::ClientId::from_raw(1),
+            let (xdg_surface, _) = client.insert_object(
+                &mut state,
+                XdgSurface::new(
                     crate::protocol_generated::XdgSurfaceId::from(9),
-                    ObjectId::from(9usize),
+                    Resolved::new(
+                        crate::clients::ClientId::from_raw(1),
+                        crate::protocol_generated::XdgWmBaseId::from(10),
+                        ObjectId::from(10usize),
+                    ),
+                    Resolved::new(
+                        crate::clients::ClientId::from_raw(1),
+                        crate::protocol_generated::WlSurfaceId::from(11),
+                        ObjectId::from(11usize),
+                    ),
+                    7,
                 ),
-                7,
-                WindowId::for_tests(u64::MAX),
+            );
+            let (toplevel, _) = client.insert_object(
+                &mut state,
+                XdgToplevel::new(
+                    XdgToplevelId::from(12),
+                    xdg_surface,
+                    7,
+                    WindowId::for_tests(u64::MAX),
+                ),
             );
             let geometry = crate::root_geometry::CommittedRootGeometry {
                 layout_rect_global: RectI { x: 20, y: 20, width: 1240, height: 760 },
@@ -3335,18 +3420,21 @@ pub mod xdg_toplevel {
                 fullscreen: false,
             };
 
-            toplevel.schedule_decoration_mode(ToplevelDecorationMode::ClientSide);
-            toplevel.send_tiled_layout_configure(
-                &client,
-                &state,
-                &mut xdg_surface,
+            toplevel
+                .ref_mut(&mut state)
+                .schedule_decoration_mode(ToplevelDecorationMode::ClientSide);
+            XdgToplevel::send_tiled_layout_configure(
+                toplevel,
+                &mut state,
+                xdg_surface,
                 geometry,
                 crate::root_geometry::project_configure_geometry(geometry),
                 false,
                 &mut client_dispatcher,
             );
 
-            let pending = xdg_surface
+            let xdg_surface_ref = xdg_surface.rref(&state);
+            let pending = xdg_surface_ref
                 .pending_configures
                 .back()
                 .expect("pending configure");
@@ -3386,6 +3474,7 @@ mod tests {
         super::*,
         crate::{
             clients::{Client, ClientId, ClientManagerAction, RawEvent},
+            object::Object,
             protocol_generated::{
                 WaylandId, WlSurfaceId, XdgPopupId, XdgToplevelId, ZwlrLayerShellV1Id,
                 ZwlrLayerSurfaceV1Id,
@@ -3415,12 +3504,10 @@ mod tests {
             XdgSurfaceId::from(13),
         );
         let toplevel = Resolved::new(client_id, XdgToplevelId::from(14), ObjectId::from(14usize));
-        xdg_surface.grab(&mut state).role_object = RoleObject::Toplevel(toplevel);
+        xdg_surface.ref_mut(&mut state).role_object = RoleObject::Toplevel(toplevel);
         let epoch = wl_surface.rref(&state).test_role_epoch();
 
-        xdg_surface
-            .grab(&mut state)
-            .destroy_toplevel_role(&mut state, toplevel);
+        XdgSurface::destroy_toplevel_role(xdg_surface, &mut state, toplevel);
         assert_eq!(wl_surface.rref(&state).test_role_epoch(), epoch + 1);
     }
 
@@ -3435,12 +3522,10 @@ mod tests {
             XdgSurfaceId::from(17),
         );
         let popup = Resolved::new(client_id, XdgPopupId::from(18), ObjectId::from(18usize));
-        xdg_surface.grab(&mut state).role_object = RoleObject::Popup(popup);
+        xdg_surface.ref_mut(&mut state).role_object = RoleObject::Popup(popup);
         let epoch = wl_surface.rref(&state).test_role_epoch();
 
-        xdg_surface
-            .grab(&mut state)
-            .destroy_popup_role(&mut state, popup);
+        XdgSurface::destroy_popup_role(xdg_surface, &mut state, popup);
         assert_eq!(wl_surface.rref(&state).test_role_epoch(), epoch + 1);
     }
 
@@ -3606,12 +3691,16 @@ mod tests {
                 Some(RectI { x: 0, y: -12, width: 80, height: 72 });
         }
 
-        {
-            let mut xdg_surface = client.grab_object(xdg_surface_id, &mut state);
-            xdg_surface
-                .test_commit(&mut client, &mut state, &mut client_dispatcher, false, false, None)
-                .expect("geometry-only commit should be accepted");
-        }
+        XdgSurface::test_commit(
+            xdg_surface_resolved,
+            &mut client,
+            &mut state,
+            &mut client_dispatcher,
+            false,
+            false,
+            None,
+        )
+        .expect("geometry-only commit should be accepted");
 
         let toplevel = state
             .objects
@@ -4001,22 +4090,31 @@ mod tests {
         }
     }
 
+    fn insert_test_surface_and_toplevel(
+        state: &mut State,
+        client: &mut Client,
+    ) -> (Resolved<XdgSurfaceId>, Resolved<XdgToplevelId>) {
+        let (xdg_surface, _) = client.insert_object(state, test_xdg_surface());
+        let (toplevel, _) = client.insert_object(state, test_toplevel());
+        (xdg_surface, toplevel)
+    }
+
     fn send_tiled_resize(
-        toplevel: &mut XdgToplevel,
-        xdg_surface: &mut XdgSurface,
+        state: &mut State,
+        toplevel: Resolved<XdgToplevelId>,
+        xdg_surface: Resolved<XdgSurfaceId>,
         width: i32,
         height: i32,
         now: std::time::Instant,
     ) {
-        let state = state_for_tests();
         let client = Client::new_for_tests(ClientId::from_raw(1));
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         let geometry = geometry_for_size(width, height);
         let configure_geometry = crate::root_geometry::project_configure_geometry(geometry);
-        toplevel.send_tiled_resize_configure_throttled(
-            &client,
-            &state,
+        XdgToplevel::send_tiled_resize_configure_throttled(
+            toplevel,
+            state,
             xdg_surface,
             geometry,
             configure_geometry,
@@ -4027,68 +4125,77 @@ mod tests {
 
     #[test]
     fn tiled_resize_configure_is_throttled_to_one_in_flight() {
-        let mut xdg_surface = test_xdg_surface();
-        let mut toplevel = test_toplevel();
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let (xdg_surface, toplevel) = insert_test_surface_and_toplevel(&mut state, &mut client);
         let t0 = std::time::Instant::now();
 
-        send_tiled_resize(&mut toplevel, &mut xdg_surface, 100, 80, t0);
-        assert_eq!(xdg_surface.test_pending_configure_count(), 1);
+        send_tiled_resize(&mut state, toplevel, xdg_surface, 100, 80, t0);
+        assert_eq!(xdg_surface.rref(&state).test_pending_configure_count(), 1);
 
         send_tiled_resize(
-            &mut toplevel,
-            &mut xdg_surface,
+            &mut state,
+            toplevel,
+            xdg_surface,
             110,
             80,
             t0 + std::time::Duration::from_millis(10),
         );
-        assert_eq!(xdg_surface.test_pending_configure_count(), 1);
-        assert!(xdg_surface.deferred_resize_configure);
+        assert_eq!(xdg_surface.rref(&state).test_pending_configure_count(), 1);
+        assert!(xdg_surface.rref(&state).deferred_resize_configure);
 
         send_tiled_resize(
-            &mut toplevel,
-            &mut xdg_surface,
+            &mut state,
+            toplevel,
+            xdg_surface,
             100,
             80,
             t0 + std::time::Duration::from_millis(10),
         );
-        assert_eq!(xdg_surface.test_pending_configure_count(), 1);
+        assert_eq!(xdg_surface.rref(&state).test_pending_configure_count(), 1);
 
         send_tiled_resize(
-            &mut toplevel,
-            &mut xdg_surface,
+            &mut state,
+            toplevel,
+            xdg_surface,
             110,
             80,
             t0 + std::time::Duration::from_millis(60),
         );
-        assert_eq!(xdg_surface.test_pending_configure_count(), 2);
+        assert_eq!(xdg_surface.rref(&state).test_pending_configure_count(), 2);
 
-        xdg_surface.last_acked = xdg_surface.pending_configures.pop_back();
-        xdg_surface.pending_configures.clear();
-        assert!(!xdg_surface.release_resize_throttle_on_commit(xdg_surface.acked_serial()));
+        {
+            let xdg = xdg_surface.ref_mut(&mut state);
+            xdg.last_acked = xdg.pending_configures.pop_back();
+            xdg.pending_configures.clear();
+            let acked = xdg.acked_serial();
+            assert!(!xdg.release_resize_throttle_on_commit(acked));
+        }
         send_tiled_resize(
-            &mut toplevel,
-            &mut xdg_surface,
+            &mut state,
+            toplevel,
+            xdg_surface,
             120,
             80,
             t0 + std::time::Duration::from_millis(1),
         );
-        assert_eq!(xdg_surface.test_pending_configure_count(), 1);
+        assert_eq!(xdg_surface.rref(&state).test_pending_configure_count(), 1);
     }
 
     fn send_floating_resize(
-        toplevel: &mut XdgToplevel,
-        xdg_surface: &mut XdgSurface,
+        state: &mut State,
+        toplevel: Resolved<XdgToplevelId>,
+        xdg_surface: Resolved<XdgSurfaceId>,
         width: i32,
         height: i32,
         now: std::time::Instant,
     ) {
-        let state = state_for_tests();
         let client = Client::new_for_tests(ClientId::from_raw(1));
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-        toplevel.send_interactive_resize_configure_throttled(
-            &client,
-            &state,
+        XdgToplevel::send_interactive_resize_configure_throttled(
+            toplevel,
+            state,
             None,
             xdg_surface,
             width,
@@ -4100,69 +4207,76 @@ mod tests {
 
     #[test]
     fn floating_resize_configure_is_throttled_to_one_in_flight() {
-        let mut xdg_surface = test_xdg_surface();
-        let mut toplevel = test_toplevel();
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let (xdg_surface, toplevel) = insert_test_surface_and_toplevel(&mut state, &mut client);
         let t0 = std::time::Instant::now();
 
-        send_floating_resize(&mut toplevel, &mut xdg_surface, 200, 100, t0);
-        assert_eq!(xdg_surface.test_pending_configure_count(), 1);
+        send_floating_resize(&mut state, toplevel, xdg_surface, 200, 100, t0);
+        assert_eq!(xdg_surface.rref(&state).test_pending_configure_count(), 1);
 
         send_floating_resize(
-            &mut toplevel,
-            &mut xdg_surface,
+            &mut state,
+            toplevel,
+            xdg_surface,
             220,
             100,
             t0 + std::time::Duration::from_millis(10),
         );
-        assert_eq!(xdg_surface.test_pending_configure_count(), 1);
-        assert!(xdg_surface.deferred_resize_configure);
+        assert_eq!(xdg_surface.rref(&state).test_pending_configure_count(), 1);
+        assert!(xdg_surface.rref(&state).deferred_resize_configure);
 
         send_floating_resize(
-            &mut toplevel,
-            &mut xdg_surface,
+            &mut state,
+            toplevel,
+            xdg_surface,
             240,
             100,
             t0 + std::time::Duration::from_millis(60),
         );
-        assert_eq!(xdg_surface.test_pending_configure_count(), 2);
+        assert_eq!(xdg_surface.rref(&state).test_pending_configure_count(), 2);
 
-        xdg_surface.last_acked = xdg_surface.pending_configures.pop_back();
-        xdg_surface.pending_configures.clear();
-        assert!(!xdg_surface.release_resize_throttle_on_commit(xdg_surface.acked_serial()));
+        {
+            let xdg = xdg_surface.ref_mut(&mut state);
+            xdg.last_acked = xdg.pending_configures.pop_back();
+            xdg.pending_configures.clear();
+            let acked = xdg.acked_serial();
+            assert!(!xdg.release_resize_throttle_on_commit(acked));
+        }
         send_floating_resize(
-            &mut toplevel,
-            &mut xdg_surface,
+            &mut state,
+            toplevel,
+            xdg_surface,
             260,
             100,
             t0 + std::time::Duration::from_millis(1),
         );
-        assert_eq!(xdg_surface.test_pending_configure_count(), 1);
+        assert_eq!(xdg_surface.rref(&state).test_pending_configure_count(), 1);
     }
 
     #[test]
     fn floating_resize_end_still_sends_while_a_throttle_is_active() {
-        let mut xdg_surface = test_xdg_surface();
-        let mut toplevel = test_toplevel();
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let (xdg_surface, toplevel) = insert_test_surface_and_toplevel(&mut state, &mut client);
         let t0 = std::time::Instant::now();
-        send_floating_resize(&mut toplevel, &mut xdg_surface, 200, 100, t0);
-        assert!(xdg_surface.resize_throttle.is_some());
+        send_floating_resize(&mut state, toplevel, xdg_surface, 200, 100, t0);
+        assert!(xdg_surface.rref(&state).resize_throttle.is_some());
 
-        let state = state_for_tests();
-        let client = Client::new_for_tests(ClientId::from_raw(1));
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-        toplevel.send_interactive_resize_configure(
-            &client,
-            &state,
+        XdgToplevel::send_interactive_resize_configure(
+            toplevel,
+            &mut state,
             None,
-            &mut xdg_surface,
+            xdg_surface,
             180,
             90,
             false,
             &mut client_dispatcher,
         );
-        assert_eq!(xdg_surface.test_pending_configure_count(), 2);
-        assert!(xdg_surface.resize_throttle.is_some());
+        assert_eq!(xdg_surface.rref(&state).test_pending_configure_count(), 2);
+        assert!(xdg_surface.rref(&state).resize_throttle.is_some());
     }
 
     #[test]
@@ -4240,10 +4354,12 @@ mod tests {
             (&*crate::clients::RawEvent::new(toplevel_id.into(), 0, 0).into_bytes())
                 .try_into()
                 .unwrap();
-        {
-            let mut toplevel = client.grab_object(toplevel_id, &mut state);
-            toplevel.on(&mut client, &mut state, destroy_request, &mut client_dispatcher);
-        }
+        let _ = client.dispatch_request_for_tests(
+            toplevel_id,
+            &mut state,
+            destroy_request,
+            &mut client_dispatcher,
+        );
         drop(client_dispatcher);
 
         assert!(!client.contains_object(toplevel_id, &state));
@@ -4348,10 +4464,12 @@ mod tests {
             .try_into()
             .unwrap();
 
-        {
-            let mut toplevel = client.grab_object(toplevel_id, &mut state);
-            toplevel.on(&mut client, &mut state, set_min_size_request, &mut client_dispatcher);
-        }
+        let _ = client.dispatch_request_for_tests(
+            toplevel_id,
+            &mut state,
+            set_min_size_request,
+            &mut client_dispatcher,
+        );
 
         assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| matches!(
             action,
@@ -4450,12 +4568,14 @@ mod tests {
             .into_bytes())
             .try_into()
             .unwrap();
-        {
-            let mut toplevel = client.grab_object(toplevel_id, &mut state);
-            toplevel
-                .on(&mut client, &mut state, destroy_request, &mut client_dispatcher)
-                .unwrap();
-        }
+        client
+            .dispatch_request_for_tests(
+                toplevel_id,
+                &mut state,
+                destroy_request,
+                &mut client_dispatcher,
+            )
+            .unwrap();
 
         assert!(state.window_for_root(surface_resolved).is_none());
         assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
@@ -4581,12 +4701,14 @@ mod tests {
             .into_bytes())
             .try_into()
             .unwrap();
-        {
-            let mut toplevel = client.grab_object(toplevel_id, &mut state);
-            toplevel
-                .on(&mut client, &mut state, destroy_request, &mut client_dispatcher)
-                .unwrap();
-        }
+        client
+            .dispatch_request_for_tests(
+                toplevel_id,
+                &mut state,
+                destroy_request,
+                &mut client_dispatcher,
+            )
+            .unwrap();
         assert_eq!(
             state
                 .seats
@@ -4835,30 +4957,26 @@ mod tests {
     fn capture_takes_window_geometry_and_icon() {
         let mut state = state_for_tests();
         let client_id = ClientId::from_raw(1);
-        let mut xdg_surface = test_xdg_surface();
+        let (_, xdg_object) = state.insert_object(test_xdg_surface());
+        let xdg_surface = Resolved::new(client_id, XdgSurfaceId::from(11), xdg_object);
         let geometry = RectI { x: 1, y: 2, width: 30, height: 40 };
-        xdg_surface.test_set_pending_window_geometry(Some(geometry));
+        xdg_surface
+            .ref_mut(&mut state)
+            .test_set_pending_window_geometry(Some(geometry));
         let (_, toplevel_object) = state.insert_object(test_toplevel());
         let toplevel = Resolved::new(client_id, XdgToplevelId::from(12), toplevel_object);
-        state
-            .objects
-            .get_mut(toplevel_object)
-            .downcast_mut::<XdgToplevel>()
-            .unwrap()
-            .set_pending_icon(None);
-        xdg_surface.test_assign_toplevel_role(toplevel);
+        toplevel.ref_mut(&mut state).set_pending_icon(None);
+        xdg_surface
+            .ref_mut(&mut state)
+            .test_assign_toplevel_role(toplevel);
 
-        let capture = xdg_surface.take_commit_capture(&mut state, XdgCommitKind::Other);
+        let capture =
+            XdgSurface::take_commit_capture(xdg_surface, &mut state, XdgCommitKind::Other);
 
         assert_eq!(capture.window_geometry, Some(geometry));
         assert!(matches!(capture.icon, Some(None)));
-        assert_eq!(xdg_surface.pending_window_geometry, None);
-        let pending_icon = state
-            .objects
-            .get_mut(toplevel_object)
-            .downcast_mut::<XdgToplevel>()
-            .unwrap()
-            .take_pending_icon();
+        assert_eq!(xdg_surface.rref(&state).pending_window_geometry, None);
+        let pending_icon = toplevel.ref_mut(&mut state).take_pending_icon();
         assert!(pending_icon.is_none());
     }
 
@@ -4868,21 +4986,30 @@ mod tests {
         let mut client = Client::new_for_tests(ClientId::from_raw(1));
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-        let mut xdg_surface = test_xdg_surface();
-        queue_test_toplevel_configure(&mut xdg_surface);
-        xdg_surface.last_acked = xdg_surface.pending_configures.pop_back();
-        let serial = xdg_surface.acked_serial();
-        xdg_surface.test_set_initial_commit_complete(true);
+        let (xdg_surface, _) = client.insert_object(&mut state, test_xdg_surface());
+        let serial = {
+            let xdg = xdg_surface.ref_mut(&mut state);
+            queue_test_toplevel_configure(xdg);
+            xdg.last_acked = xdg.pending_configures.pop_back();
+            let serial = xdg.acked_serial();
+            xdg.test_set_initial_commit_complete(true);
+            serial
+        };
 
-        let kind = xdg_surface.check_commit(&mut client, &mut client_dispatcher, false, true);
+        let kind =
+            xdg_surface
+                .rref(&state)
+                .check_commit(&mut client, &mut client_dispatcher, false, true);
         assert_eq!(kind, Some(XdgCommitKind::Unmap));
-        let capture = xdg_surface.take_commit_capture(&mut state, XdgCommitKind::Unmap);
+        let capture =
+            XdgSurface::take_commit_capture(xdg_surface, &mut state, XdgCommitKind::Unmap);
 
         assert_eq!(capture.acked_serial, serial);
         assert!(capture.reset_on_unmap);
-        assert!(xdg_surface.last_acked.is_none());
-        assert!(xdg_surface.pending_configures.is_empty());
-        assert!(!xdg_surface.initial_commit_requested());
+        let xdg = xdg_surface.rref(&state);
+        assert!(xdg.last_acked.is_none());
+        assert!(xdg.pending_configures.is_empty());
+        assert!(!xdg.initial_commit_requested());
     }
 
     #[test]
@@ -4904,15 +5031,13 @@ mod tests {
             RectI { x: 0, y: 0, width: 10, height: 10 },
             RectI { x: 0, y: 0, width: 10, height: 10 },
         );
-        popup_xdg_surface
-            .grab(&mut state)
-            .take_commit_capture(&mut state, XdgCommitKind::Map);
+        XdgSurface::take_commit_capture(popup_xdg_surface, &mut state, XdgCommitKind::Map);
         assert!(popup.rref(&state).test_map_requested());
 
         let layer =
             Resolved::new(client_id, ZwlrLayerSurfaceV1Id::from(45), ObjectId::from(45usize));
         assert_eq!(
-            popup.grab(&mut state).assign_layer_parent(layer),
+            popup.ref_mut(&mut state).assign_layer_parent(layer),
             Err(crate::wayland_objects::xdg_popup::AssignLayerParentError::AlreadyMapped)
         );
     }
@@ -4923,14 +5048,22 @@ mod tests {
         let mut client = Client::new_for_tests(ClientId::from_raw(1));
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-        let mut xdg_surface = test_xdg_surface();
-        queue_test_toplevel_configure(&mut xdg_surface);
-        xdg_surface.last_acked = xdg_surface.pending_configures.pop_back();
-        let capture = xdg_surface.take_commit_capture(&mut state, XdgCommitKind::Other);
+        let (xdg_surface, _) = client.insert_object(&mut state, test_xdg_surface());
+        {
+            let xdg = xdg_surface.ref_mut(&mut state);
+            queue_test_toplevel_configure(xdg);
+            xdg.last_acked = xdg.pending_configures.pop_back();
+        }
+        let capture =
+            XdgSurface::take_commit_capture(xdg_surface, &mut state, XdgCommitKind::Other);
 
-        queue_test_toplevel_configure(&mut xdg_surface);
-        xdg_surface.last_acked = xdg_surface.pending_configures.pop_back();
-        xdg_surface.apply_commit_role_changes(
+        {
+            let xdg = xdg_surface.ref_mut(&mut state);
+            queue_test_toplevel_configure(xdg);
+            xdg.last_acked = xdg.pending_configures.pop_back();
+        }
+        XdgSurface::apply_commit_role_changes(
+            xdg_surface,
             &mut client,
             &mut state,
             &mut client_dispatcher,
@@ -4938,7 +5071,7 @@ mod tests {
             &capture,
         );
 
-        assert!(!xdg_surface.last_acked_committed);
+        assert!(!xdg_surface.rref(&state).last_acked_committed);
     }
 
     #[test]
@@ -4969,14 +5102,14 @@ mod tests {
             .set_xdg_surface_impl(xdg_surface);
         let geometry = RectI { x: 0, y: 0, width: 50, height: 40 };
         {
-            let mut xdg = xdg_surface.grab(&mut state);
+            let xdg = xdg_surface.ref_mut(&mut state);
             xdg.test_assign_toplevel_role(Resolved::new(
                 client_id,
                 XdgToplevelId::from(48),
                 ObjectId::from(48usize),
             ));
             xdg.test_set_initial_commit_complete(true);
-            queue_test_toplevel_configure(&mut xdg);
+            queue_test_toplevel_configure(xdg);
             xdg.test_commit_answered_configure();
             xdg.test_set_pending_window_geometry(Some(geometry));
         }
@@ -5046,10 +5179,13 @@ mod tests {
             arguments: Arguments::from_words(VecDeque::from([30, 11, 20])),
             fds: None,
         };
-        state
-            .objects
-            .grab(xdg_surface.object_id())
-            .on(&mut client, &mut state, request, &mut client_dispatcher)
+        client
+            .dispatch_request_for_tests(
+                xdg_surface.wayland_id(),
+                &mut state,
+                request,
+                &mut client_dispatcher,
+            )
             .unwrap();
         assert_eq!(
             queued_protocol_errors(&dispatcher),
@@ -5089,10 +5225,13 @@ mod tests {
             arguments: Arguments::from_words(VecDeque::from([12])),
             fds: None,
         };
-        state
-            .objects
-            .grab(toplevel.object_id())
-            .on(&mut client, &mut state, request, &mut client_dispatcher)
+        client
+            .dispatch_request_for_tests(
+                toplevel.wayland_id(),
+                &mut state,
+                request,
+                &mut client_dispatcher,
+            )
             .unwrap();
         assert_eq!(
             queued_protocol_errors(&dispatcher),
@@ -5138,10 +5277,13 @@ mod tests {
             arguments: Arguments::from_words(VecDeque::from([4, 1])),
             fds: None,
         };
-        state
-            .objects
-            .grab(toplevel.object_id())
-            .on(&mut client, &mut state, request, &mut client_dispatcher)
+        client
+            .dispatch_request_for_tests(
+                toplevel.wayland_id(),
+                &mut state,
+                request,
+                &mut client_dispatcher,
+            )
             .unwrap();
         assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         assert!(state.seats.tombstone_is_pristine());
@@ -5188,7 +5330,7 @@ mod tests {
             ),
         );
         parent_xdg
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .test_assign_toplevel_role(parent_toplevel);
 
         // Popup wl_surface & xdg_surface.
@@ -5228,11 +5370,9 @@ mod tests {
             client.insert_object(&mut state, XdgPositioner::new(XdgPositionerId::from(30)));
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(30.into());
-        state
-            .objects
-            .grab(positioner.object_id())
-            .on(
-                &mut client,
+        client
+            .dispatch_request_for_tests(
+                positioner.wayland_id(),
                 &mut state,
                 RawRequest {
                     object_id: 30,
@@ -5243,11 +5383,9 @@ mod tests {
                 &mut client_dispatcher,
             )
             .unwrap();
-        state
-            .objects
-            .grab(positioner.object_id())
-            .on(
-                &mut client,
+        client
+            .dispatch_request_for_tests(
+                positioner.wayland_id(),
                 &mut state,
                 RawRequest {
                     object_id: 30,
@@ -5266,10 +5404,13 @@ mod tests {
             arguments: Arguments::from_words(VecDeque::from([40, 11, 30])),
             fds: None,
         };
-        state
-            .objects
-            .grab(popup_xdg.object_id())
-            .on(&mut client, &mut state, request, &mut client_dispatcher)
+        client
+            .dispatch_request_for_tests(
+                popup_xdg.wayland_id(),
+                &mut state,
+                request,
+                &mut client_dispatcher,
+            )
             .unwrap();
         drop(client_dispatcher);
 

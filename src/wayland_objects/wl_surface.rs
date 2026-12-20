@@ -3566,10 +3566,7 @@ impl WlSurface {
 
         let role = match (pending_xdg_check, pending_layer_check) {
             (Some((xdg_surface_id, kind)), _) => {
-                let capture = {
-                    let mut xdg_surface = xdg_surface_id.grab(state);
-                    xdg_surface.take_commit_capture(state, kind)
-                };
+                let capture = XdgSurface::take_commit_capture(xdg_surface_id, state, kind);
                 RoleUpdate::Xdg { xdg_surface: xdg_surface_id, capture }
             }
             (None, Some((layer_surface_id, kind))) => {
@@ -3734,8 +3731,8 @@ impl WlSurface {
                 this = ungrabbed;
                 let (ungrabbed, role_changes) =
                     client.with_ungrabbed_mut(this, state, |state, client| {
-                        let mut xdg_surface = xdg_surface_id.grab(state);
-                        xdg_surface.apply_commit(
+                        XdgSurface::apply_commit(
+                            xdg_surface_id,
                             client,
                             state,
                             dispatcher,
@@ -3779,9 +3776,9 @@ impl WlSurface {
         }
 
         if let Some((xdg_surface_id, role_changes, capture)) = pending_xdg_role_changes {
-            let mut xdg_surface = xdg_surface_id.grab(state);
             (this, _) = client.with_ungrabbed_mut(this, state, |state, client| {
-                xdg_surface.apply_commit_role_changes(
+                XdgSurface::apply_commit_role_changes(
+                    xdg_surface_id,
                     client,
                     state,
                     dispatcher,
@@ -6865,15 +6862,13 @@ mod tests {
         );
         let update = initial_xdg_update(&client, surface_object_id, XdgSurfaceId::from(60), &state);
         {
-            let mut xdg_surface = state
-                .objects
-                .grab_object::<XdgSurface>(client.object_id(XdgSurfaceId::from(60)));
+            let xdg_surface = client.resolve(XdgSurfaceId::from(60), &state).unwrap();
             let toplevel = Resolved::new(
                 client.client_id(),
                 XdgToplevelId::from(70),
                 client.object_id(XdgToplevelId::from(70)),
             );
-            xdg_surface.destroy_toplevel_role(&mut state, toplevel);
+            XdgSurface::destroy_toplevel_role(xdg_surface, &mut state, toplevel);
         }
         assert_eq!(pending_toplevel_configures(&state, &client, XdgSurfaceId::from(60)), 0);
 
@@ -11712,15 +11707,13 @@ mod tests {
             WlSurface::test_enqueue(&mut grabbed, &mut state, surface, update);
         }
         {
-            let mut xdg_surface = state
-                .objects
-                .grab_object::<XdgSurface>(client.object_id(XdgSurfaceId::from(60)));
+            let xdg_surface = client.resolve(XdgSurfaceId::from(60), &state).unwrap();
             let toplevel = Resolved::new(
                 client.client_id(),
                 XdgToplevelId::from(70),
                 client.object_id(XdgToplevelId::from(70)),
             );
-            xdg_surface.destroy_toplevel_role(&mut state, toplevel);
+            XdgSurface::destroy_toplevel_role(xdg_surface, &mut state, toplevel);
         }
         surface.grab(&mut state).test_release_head();
         flush_queued_commits(&mut client, &mut state, &mut dispatcher);

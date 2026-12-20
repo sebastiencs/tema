@@ -1,13 +1,13 @@
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     input::SurfaceFocus,
-    object::{Object, Parser, PostAction, RequestResult},
+    object::{Parser, PostAction, RequestResult, WaylandObject},
     protocol_generated::{
-        xdg_popup, xdg_wm_base, WaylandId, WlSeatId, WlSurfaceId, XdgPopupId, XdgSurfaceId,
+        xdg_popup, xdg_wm_base, WaylandId, WlSurfaceId, XdgPopupId, XdgSurfaceId,
         ZwlrLayerSurfaceV1Id,
     },
     region::RectI,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         wl_display::WlDisplay, xdg_positioner::PositionerState, xdg_surface::XdgSurface,
         zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
@@ -232,38 +232,43 @@ impl XdgPopup {
     }
 
     fn send_configure_sequence(
-        &mut self,
-        xdg_surface: &mut XdgSurface,
+        popup: Resolved<XdgPopupId>,
+        xdg_surface: Resolved<XdgSurfaceId>,
         client: &Client,
-        state: &State,
+        state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        let geometry = self.computed_geometry(client, state);
-        if let Some(token) = self.pending_reposition_token.take() {
-            if self.wm_base_version >= xdg_popup::REPOSITIONED_SINCE {
-                self.send_event(xdg_popup::Event::Repositioned { token }, dispatcher);
+        let geometry = popup.rref(state).computed_geometry(client, state);
+        {
+            let popup = popup.ref_mut(state);
+            if let Some(token) = popup.pending_reposition_token.take() {
+                if popup.wm_base_version >= xdg_popup::REPOSITIONED_SINCE {
+                    popup.send_event(xdg_popup::Event::Repositioned { token }, dispatcher);
+                }
             }
+            popup.send_event(
+                xdg_popup::Event::Configure {
+                    x: geometry.x,
+                    y: geometry.y,
+                    width: geometry.width,
+                    height: geometry.height,
+                },
+                dispatcher,
+            );
         }
-        self.send_event(
-            xdg_popup::Event::Configure {
-                x: geometry.x,
-                y: geometry.y,
-                width: geometry.width,
-                height: geometry.height,
-            },
-            dispatcher,
-        );
-        xdg_surface.queue_popup_configure(geometry, dispatcher);
+        xdg_surface
+            .ref_mut(state)
+            .queue_popup_configure(geometry, dispatcher);
     }
 
     pub fn send_initial_configure(
-        &mut self,
-        xdg_surface: &mut XdgSurface,
+        popup: Resolved<XdgPopupId>,
+        xdg_surface: Resolved<XdgSurfaceId>,
         client: &Client,
-        state: &State,
+        state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        self.send_configure_sequence(xdg_surface, client, state, dispatcher);
+        Self::send_configure_sequence(popup, xdg_surface, client, state, dispatcher);
     }
 
     pub fn dismiss(&mut self, dispatcher: &mut ClientDispatcher) {
@@ -273,13 +278,13 @@ impl XdgPopup {
     }
 }
 
-impl Object for XdgPopup {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for XdgPopup {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -289,22 +294,29 @@ impl Object for XdgPopup {
 
         match client.parse::<Self>(req, dispatcher)? {
             request
-                if self
+                if this
+                    .rref(state)
                     .xdg_surface
                     .try_ref(state)
                     .is_some_and(|xdg_surface| xdg_surface.surface_gone(state))
                     && !matches!(request, Destroy) => {}
             Destroy => {
                 let mut fallback_focus = None;
-                let popup = client.resolve(self.id, state).unwrap();
-                match self.live_parent(state) {
+                let (xdg_surface, live_parent) = {
+                    let popup = this.rref(state);
+                    (popup.xdg_surface, popup.live_parent(state))
+                };
+                match live_parent {
                     PopupParent::XdgSurface(parent_surface_id) => {
-                        let parent_surface = parent_surface_id.rref(state);
-                        let not_topmost = parent_surface.has_popup_child(popup)
-                            && !parent_surface.is_topmost_popup(popup);
+                        let not_topmost = {
+                            let parent_surface = parent_surface_id.rref(state);
+                            parent_surface.has_popup_child(this)
+                                && !parent_surface.is_topmost_popup(this)
+                        };
                         if not_topmost {
-                            self.send_wm_base_error(
-                                self.xdg_surface.rref(state),
+                            let popup = this.rref(state);
+                            popup.send_wm_base_error(
+                                xdg_surface.rref(state),
                                 client,
                                 dispatcher,
                                 xdg_wm_base::Error::NotTheTopmostPopup,
@@ -314,14 +326,16 @@ impl Object for XdgPopup {
                         }
                         let parent_surface = parent_surface_id.ref_mut(state);
                         fallback_focus = Some(SurfaceFocus::new(parent_surface.wl_surface()));
-                        parent_surface.remove_popup_child(popup);
+                        parent_surface.remove_popup_child(this);
                     }
                     PopupParent::LayerSurface(parent_surface_id) => {
-                        let parent_surface = parent_surface_id.rref(state);
-                        let not_topmost = parent_surface.has_popup_child(popup)
-                            && !parent_surface.is_topmost_popup(popup);
+                        let not_topmost = {
+                            let parent_surface = parent_surface_id.rref(state);
+                            parent_surface.has_popup_child(this)
+                                && !parent_surface.is_topmost_popup(this)
+                        };
                         if not_topmost {
-                            self.send_error(
+                            this.rref(state).send_error(
                                 client,
                                 dispatcher,
                                 xdg_popup::Error::InvalidGrab,
@@ -331,19 +345,19 @@ impl Object for XdgPopup {
                         }
                         let parent_surface = parent_surface_id.ref_mut(state);
                         fallback_focus = Some(SurfaceFocus::new(parent_surface.surface()));
-                        parent_surface.remove_popup_child(popup);
+                        parent_surface.remove_popup_child(this);
                     }
                     PopupParent::None | PopupParent::Gone => {}
                 }
                 dispatcher.dispatch_post_action(PostXdgPopup::DestroyPopup {
-                    popup,
-                    xdg_surface: self.xdg_surface,
+                    popup: this,
+                    xdg_surface,
                     fallback_focus,
                 });
             }
             Grab { seat, serial } => {
-                if self.map_requested {
-                    self.send_error(
+                if this.rref(state).map_requested {
+                    this.rref(state).send_error(
                         client,
                         dispatcher,
                         xdg_popup::Error::InvalidGrab,
@@ -351,10 +365,10 @@ impl Object for XdgPopup {
                     );
                     return Ok(());
                 }
-                let parent = self.live_parent(state);
+                let parent = this.rref(state).live_parent(state);
                 if parent == PopupParent::Gone {
                     // Destroying the parent dismissed this popup: no grab.
-                    self.dismiss(dispatcher);
+                    this.ref_mut(state).dismiss(dispatcher);
                     return Ok(());
                 }
                 if let PopupParent::XdgSurface(parent_surface_id) = parent {
@@ -365,7 +379,7 @@ impl Object for XdgPopup {
                     };
                     if invalid_parent {
                         let parent_surface = parent_surface_id.rref(state);
-                        self.send_wm_base_error(
+                        this.rref(state).send_wm_base_error(
                             parent_surface,
                             client,
                             dispatcher,
@@ -389,7 +403,7 @@ impl Object for XdgPopup {
                         parent_surface_id.rref(state).surface()
                     }
                     PopupParent::None | PopupParent::Gone => {
-                        self.send_error(
+                        this.rref(state).send_error(
                             client,
                             dispatcher,
                             xdg_popup::Error::InvalidGrab,
@@ -398,11 +412,14 @@ impl Object for XdgPopup {
                         return Ok(());
                     }
                 };
-                self.explicit_grab = true;
-                let popup = client.resolve(self.id, state).unwrap();
-                let popup_surface = self.xdg_surface.rref(state).wl_surface();
+                let xdg_surface = {
+                    let popup = this.ref_mut(state);
+                    popup.explicit_grab = true;
+                    popup.xdg_surface
+                };
+                let popup_surface = xdg_surface.rref(state).wl_surface();
                 dispatcher.dispatch_post_action(PostXdgPopup::RequestPopupGrab {
-                    popup,
+                    popup: this,
                     client_id: client.client_id(),
                     seat,
                     parent_wl_surface,
@@ -414,8 +431,9 @@ impl Object for XdgPopup {
                 let positioner = client.resolve_or_disconnect(positioner, state, dispatcher)?;
                 let positioner = positioner.rref(state).snapshot();
                 if !positioner.is_complete() {
-                    let xdg_surface = self.xdg_surface.rref(state);
-                    self.send_wm_base_error(
+                    let popup = this.rref(state);
+                    let xdg_surface = popup.xdg_surface.rref(state);
+                    popup.send_wm_base_error(
                         xdg_surface,
                         client,
                         dispatcher,
@@ -424,15 +442,20 @@ impl Object for XdgPopup {
                     );
                     return Ok(());
                 }
-                self.positioner = positioner;
-                self.pending_reposition_token = Some(token);
-                let mut xdg_surface = self.xdg_surface.grab(state);
-                self.send_configure_sequence(&mut xdg_surface, client, state, dispatcher);
+                let xdg_surface = {
+                    let popup = this.ref_mut(state);
+                    popup.positioner = positioner;
+                    popup.pending_reposition_token = Some(token);
+                    popup.xdg_surface
+                };
+                Self::send_configure_sequence(this, xdg_surface, client, state, dispatcher);
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(XdgPopup);
 
 enum PostXdgPopup {
     DestroyPopup {
@@ -463,8 +486,7 @@ impl PostAction for PostXdgPopup {
                     crate::seat::remove_popup_grab(state, dispatcher, popup, fallback_focus);
                 }
                 if xdg_surface.exists(state) {
-                    let mut xdg_surface = xdg_surface.grab(state);
-                    xdg_surface.destroy_popup_role(state, popup);
+                    XdgSurface::destroy_popup_role(xdg_surface, state, popup);
                 }
                 client.delete_id(
                     &WlDisplay::default(),

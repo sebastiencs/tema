@@ -1,11 +1,11 @@
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, PostAction, RequestResult},
+    object::{Parser, PostAction, RequestResult, WaylandObject},
     protocol_generated::{
         zxdg_toplevel_decoration_v1, Constants, WaylandId, XdgSurfaceId, XdgToplevelId,
         ZxdgToplevelDecorationV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         wl_display::WlDisplay,
         xdg_surface::{
@@ -48,80 +48,94 @@ impl ZxdgToplevelDecorationV1 {
     }
 
     fn update_effective_mode(
-        &mut self,
+        this: Resolved<ZxdgToplevelDecorationV1Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         force_xdg_configure: bool,
         send_xdg_configure: bool,
     ) {
+        let toplevel_id = this.rref(state).toplevel;
         let effective_mode = state.xdg_decoration_mode_for_surface(true);
-        let Some(toplevel) = self.toplevel.try_ref_mut(state) else {
+        let Some(xdg_surface) = toplevel_id.try_ref_mut(state).map(|toplevel| {
+            toplevel.schedule_decoration_mode(effective_mode);
+            toplevel.xdg_surface()
+        }) else {
             return;
         };
-        toplevel.schedule_decoration_mode(effective_mode);
-        let xdg_surface = toplevel.xdg_surface();
         if !send_xdg_configure {
             return;
         }
-        let configure_bounds = {
-            let xdg_surface = xdg_surface.rref(state);
-            XdgToplevel::configure_bounds_for_xdg_surface(client, state, xdg_surface)
+        let (configure_bounds, initial_commit_complete) = {
+            let xdg_surface_ref = xdg_surface.rref(state);
+            (
+                XdgToplevel::configure_bounds_for_xdg_surface(client, state, xdg_surface_ref),
+                xdg_surface_ref.initial_commit_complete(),
+            )
         };
-        let mut xdg_surface = xdg_surface.grab(state);
-        if !xdg_surface.initial_commit_complete() {
+        if !initial_commit_complete {
             return;
         }
-        let mut toplevel = self.toplevel.grab(state);
-        if !force_xdg_configure
-            && toplevel.decoration_mode_for_configure() == toplevel.decoration_mode()
-        {
+        let should_configure = {
+            let toplevel = toplevel_id.rref(state);
+            force_xdg_configure
+                || toplevel.decoration_mode_for_configure() != toplevel.decoration_mode()
+        };
+        if !should_configure {
             return;
         }
-        toplevel.schedule_configure_with_known_decoration(
-            client,
-            self,
+        XdgToplevel::schedule_configure(
+            toplevel_id,
             state,
             configure_bounds,
-            &mut xdg_surface,
+            xdg_surface,
             dispatcher,
         );
     }
 
     pub fn initialize_negotiation(
-        &mut self,
+        this: Resolved<ZxdgToplevelDecorationV1Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        self.update_effective_mode(client, state, dispatcher, true, true);
+        Self::update_effective_mode(this, client, state, dispatcher, true, true);
     }
 
     fn revert_to_unnegotiated_mode(
-        &self,
+        this: Resolved<ZxdgToplevelDecorationV1Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
+        let toplevel_id = this.rref(state).toplevel;
         let target_mode = state.xdg_decoration_mode_for_surface(false);
-        let Some(toplevel) = self.toplevel.try_ref_mut(state) else {
+        let Some((changed, xdg_surface)) = toplevel_id.try_ref_mut(state).map(|toplevel| {
+            let changed = toplevel.schedule_decoration_mode(target_mode);
+            (changed, toplevel.xdg_surface())
+        }) else {
             return;
         };
-        let changed = toplevel.schedule_decoration_mode(target_mode);
-        let xdg_surface = toplevel.xdg_surface();
         if !changed {
             return;
         }
-        let configure_bounds = {
-            let xdg_surface = xdg_surface.rref(state);
-            XdgToplevel::configure_bounds_for_xdg_surface(client, state, xdg_surface)
+        let (configure_bounds, initial_commit_complete) = {
+            let xdg_surface_ref = xdg_surface.rref(state);
+            (
+                XdgToplevel::configure_bounds_for_xdg_surface(client, state, xdg_surface_ref),
+                xdg_surface_ref.initial_commit_complete(),
+            )
         };
-        let mut xdg_surface = xdg_surface.grab(state);
-        if !xdg_surface.initial_commit_complete() {
+        if !initial_commit_complete {
             return;
         }
-        let mut toplevel = self.toplevel.grab(state);
-        toplevel.schedule_configure(client, state, configure_bounds, &mut xdg_surface, dispatcher);
+        XdgToplevel::schedule_configure(
+            toplevel_id,
+            state,
+            configure_bounds,
+            xdg_surface,
+            dispatcher,
+        );
     }
 }
 
@@ -171,27 +185,35 @@ impl PostAction for RevertUnnegotiatedDecoration {
             }
         }
         let target_mode = state.xdg_decoration_mode_for_surface(false);
-        let Some(mut toplevel) = self.toplevel.try_ref_mut(state) else {
+        let Some((changed, xdg_surface)) = self.toplevel.try_ref_mut(state).map(|toplevel| {
+            if toplevel.has_decoration_object() {
+                return (false, toplevel.xdg_surface());
+            }
+            let changed = toplevel.schedule_decoration_mode(target_mode);
+            (changed, toplevel.xdg_surface())
+        }) else {
             return;
         };
-        if toplevel.has_decoration_object() {
-            return;
-        }
-        let changed = toplevel.schedule_decoration_mode(target_mode);
-        let xdg_surface = toplevel.xdg_surface();
         if !changed {
             return;
         }
-        let configure_bounds = {
-            let xdg_surface = xdg_surface.rref(state);
-            XdgToplevel::configure_bounds_for_xdg_surface(client, state, xdg_surface)
+        let (configure_bounds, initial_commit_complete) = {
+            let xdg_surface_ref = xdg_surface.rref(state);
+            (
+                XdgToplevel::configure_bounds_for_xdg_surface(client, state, xdg_surface_ref),
+                xdg_surface_ref.initial_commit_complete(),
+            )
         };
-        let mut xdg_surface = xdg_surface.grab(state);
-        if !xdg_surface.initial_commit_complete() {
+        if !initial_commit_complete {
             return;
         }
-        let mut toplevel = self.toplevel.grab(state);
-        toplevel.schedule_configure(client, state, configure_bounds, &mut xdg_surface, dispatcher);
+        XdgToplevel::schedule_configure(
+            self.toplevel,
+            state,
+            configure_bounds,
+            xdg_surface,
+            dispatcher,
+        );
     }
 }
 
@@ -214,13 +236,13 @@ fn encode_mode(mode: ToplevelDecorationMode) -> zxdg_toplevel_decoration_v1::Mod
     }
 }
 
-impl Object for ZxdgToplevelDecorationV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZxdgToplevelDecorationV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -230,54 +252,61 @@ impl Object for ZxdgToplevelDecorationV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                let version = self.version;
-                let this = client.resolve(self.id, state).unwrap();
-                if let Some(toplevel) = self.toplevel.try_ref_mut(state) {
+                let (version, toplevel_id) = {
+                    let decoration = this.rref(state);
+                    (decoration.version, decoration.toplevel)
+                };
+                if let Some(toplevel) = toplevel_id.try_ref_mut(state) {
                     toplevel.clear_decoration_object(this);
                     if version >= 2 {
                         toplevel.mark_decoration_revert_on_commit();
                     }
                 }
                 if version < 2 {
-                    self.revert_to_unnegotiated_mode(client, state, dispatcher);
+                    Self::revert_to_unnegotiated_mode(this, client, state, dispatcher);
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             SetMode { mode } => {
                 let Some(mode) = decode_mode(mode) else {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         zxdg_toplevel_decoration_v1::Error::InvalidMode as u32,
                         "invalid zxdg_toplevel_decoration_v1 mode",
                     );
                     return Ok(());
                 };
-                self.requested_mode = Some(mode);
-                self.update_effective_mode(client, state, dispatcher, true, true);
+                this.ref_mut(state).requested_mode = Some(mode);
+                Self::update_effective_mode(this, client, state, dispatcher, true, true);
             }
             UnsetMode => {
-                self.requested_mode = None;
-                self.update_effective_mode(client, state, dispatcher, true, true);
+                this.ref_mut(state).requested_mode = None;
+                Self::update_effective_mode(this, client, state, dispatcher, true, true);
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        this: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        let Some(decoration) = client.resolve(self.id, state) else {
-            return;
-        };
-        if let Some(toplevel) = self.toplevel.try_ref_mut(state) {
-            toplevel.clear_decoration_object(decoration);
+        let toplevel_id = this.rref(state).toplevel;
+        if let Some(toplevel) = toplevel_id.try_ref_mut(state) {
+            toplevel.clear_decoration_object(this);
         }
     }
 }
+
+crate::object::impl_object_for_wayland!(ZxdgToplevelDecorationV1);
 
 #[cfg(test)]
 mod tests {
@@ -287,7 +316,7 @@ mod tests {
             clients::{Client, ClientId, RawEvent},
             protocol_generated::{WlSurfaceId, XdgSurfaceId, XdgToplevelId, XdgWmBaseId},
             runner::Dispatcher,
-            state::{GrabbedObject, ObjectId, State},
+            state::{ObjectId, State},
             test_support::state_for_tests,
             wayland_objects::wl_surface::{Role, WlSurface},
         },
@@ -385,15 +414,12 @@ mod tests {
             )));
         }
 
-        {
-            let mut decoration = client.grab_object(decoration_id, &mut state);
-            decoration.on(
-                &mut client,
-                &mut state,
-                set_mode_request(decoration_id, zxdg_toplevel_decoration_v1::Mode::ClientSide),
-                &mut client_dispatcher,
-            );
-        }
+        let _ = client.dispatch_request_for_tests(
+            decoration_id,
+            &mut state,
+            set_mode_request(decoration_id, zxdg_toplevel_decoration_v1::Mode::ClientSide),
+            &mut client_dispatcher,
+        );
 
         {
             let xdg_surface = state
@@ -508,17 +534,14 @@ mod tests {
             )));
         }
 
-        {
-            let mut decoration = client.grab_object(decoration_id, &mut state);
-            decoration.on(
-                &mut client,
-                &mut state,
-                (&*RawEvent::new(decoration_id.into(), 2, 0).into_bytes())
-                    .try_into()
-                    .unwrap(),
-                &mut client_dispatcher,
-            );
-        }
+        let _ = client.dispatch_request_for_tests(
+            decoration_id,
+            &mut state,
+            (&*RawEvent::new(decoration_id.into(), 2, 0).into_bytes())
+                .try_into()
+                .unwrap(),
+            &mut client_dispatcher,
+        );
 
         let xdg_surface = state
             .objects

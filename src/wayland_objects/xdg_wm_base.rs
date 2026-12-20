@@ -1,12 +1,11 @@
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
-        wl_display, xdg_wm_base, Constants, NewId, WaylandId, XdgPositionerId, XdgSurfaceId,
-        XdgWmBaseId,
+        xdg_wm_base, Constants, NewId, WaylandId, XdgPositionerId, XdgSurfaceId, XdgWmBaseId,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         wl_surface::{Role, WlSurface},
         xdg_positioner::XdgPositioner,
@@ -63,13 +62,13 @@ impl XdgWmBase {
     }
 }
 
-impl Object for XdgWmBase {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for XdgWmBase {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -79,17 +78,22 @@ impl Object for XdgWmBase {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                if !self.surfaces.is_empty() {
+                if !this.rref(state).surfaces.is_empty() {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         xdg_wm_base::Error::DefunctSurfaces as u32,
                         "xdg_wm_base destroyed while created xdg_surfaces are still alive",
                     );
                     return Ok(());
                 }
                 use crate::wayland_objects::wl_display::WlDisplay;
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             CreatePositioner { id } => {
                 client.insert_object(state, XdgPositioner::new(id));
@@ -101,7 +105,7 @@ impl Object for XdgWmBase {
                     if wl_surface.has_attached_or_committed_buffer() {
                         client.send_protocol_error(
                             dispatcher,
-                            self.id.into(),
+                            this.wayland_id().into(),
                             xdg_wm_base::Error::InvalidSurfaceState as u32,
                             "wl_surface must not have an attached or committed buffer before get_xdg_surface",
                         );
@@ -112,17 +116,18 @@ impl Object for XdgWmBase {
                     }
                 }
 
-                let wm_base = client.resolve(self.id, state).unwrap();
-                let xdg_surface = XdgSurface::new(id, wm_base, surface, self.version);
-                client.insert_object(state, xdg_surface);
-                let xdg_surface_resolved = client.resolve(id, state).unwrap();
+                let version = this.rref(state).version;
+                let xdg_surface = XdgSurface::new(id, this, surface, version);
+                let (xdg_surface_resolved, _) = client.insert_object(state, xdg_surface);
                 surface
                     .ref_mut(state)
                     .set_xdg_surface_impl(xdg_surface_resolved);
-                self.surfaces.push(xdg_surface_resolved);
+                this.ref_mut(state).surfaces.push(xdg_surface_resolved);
             }
             Pong { serial: _ } => {}
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(XdgWmBase);

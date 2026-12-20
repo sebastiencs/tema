@@ -855,17 +855,15 @@ mod tests {
         fn initial_configure_size(&mut self) -> Option<(i32, i32)> {
             let xdg = self.xdg();
             let mut client_dispatcher = self.client.test_dispatcher(&mut self.dispatcher);
-            {
-                let mut xdg = xdg.grab(&mut self.state);
-                xdg.test_commit(
-                    &mut self.client,
-                    &mut self.state,
-                    &mut client_dispatcher,
-                    false,
-                    false,
-                    None,
-                );
-            }
+            XdgSurface::test_commit(
+                xdg,
+                &mut self.client,
+                &mut self.state,
+                &mut client_dispatcher,
+                false,
+                false,
+                None,
+            );
             xdg.try_ref(&self.state)
                 .unwrap()
                 .test_latest_toplevel_configure_size()

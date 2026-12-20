@@ -606,10 +606,12 @@ mod tests {
 
     fn initial_commit(shell: &mut Shell) {
         let mut client_dispatcher = shell.client.test_dispatcher(&mut shell.dispatcher);
-        let mut xdg = shell
+        let xdg = shell
             .client
-            .grab_object(XdgSurfaceId::from(21), &mut shell.state);
-        xdg.test_commit(
+            .resolve(XdgSurfaceId::from(21), &shell.state)
+            .unwrap();
+        XdgSurface::test_commit(
+            xdg,
             &mut shell.client,
             &mut shell.state,
             &mut client_dispatcher,

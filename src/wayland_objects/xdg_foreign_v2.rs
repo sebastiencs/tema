@@ -581,8 +581,15 @@ mod tests {
         f.state.ensure_root_surface_workspace(f.p.root);
         let xdg_surface = f.portal.resolve(XdgSurfaceId::from(21), &f.state).unwrap();
         let mut cd = f.portal.test_dispatcher(&mut f.dispatcher);
-        let mut xdg = xdg_surface.grab(&mut f.state);
-        xdg.test_commit(&mut f.portal, &mut f.state, &mut cd, false, false, None);
+        crate::wayland_objects::xdg_surface::XdgSurface::test_commit(
+            xdg_surface,
+            &mut f.portal,
+            &mut f.state,
+            &mut cd,
+            false,
+            false,
+            None,
+        );
     }
 
     #[test]

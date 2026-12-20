@@ -298,16 +298,15 @@ mod tests {
     }
 
     fn apply(fixture: &mut Fixture) {
-        let mut xdg_surface = fixture
-            .state
-            .objects
-            .grab_object::<XdgSurface>(fixture.xdg_surface.object_id());
         let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
-        let icon = xdg_surface
+        let icon = fixture
+            .xdg_surface
+            .rref(&fixture.state)
             .toplevel_role()
-            .and_then(|toplevel| toplevel.try_grab(&mut fixture.state))
+            .and_then(|toplevel| toplevel.try_ref_mut(&mut fixture.state))
             .and_then(|mut toplevel| toplevel.take_pending_icon());
-        xdg_surface.apply_commit_role_changes(
+        XdgSurface::apply_commit_role_changes(
+            fixture.xdg_surface,
             &mut fixture.client,
             &mut fixture.state,
             &mut client_dispatcher,

@@ -3553,35 +3553,37 @@ impl Client {
             Some(state.xdg_decoration_mode_for_surface(has_decoration_object));
 
         {
-            let mut xdg_surface = xdg_surface.grab(state);
-            let mut toplevel = toplevel.grab(state);
-            toplevel.set_activated(activated);
+            let toplevel_ref = toplevel.ref_mut(state);
+            toplevel_ref.set_activated(activated);
             if let Some(mode) = desired_decoration_mode {
-                toplevel.schedule_decoration_mode(mode);
+                toplevel_ref.schedule_decoration_mode(mode);
             }
-            let tiled_configure_geometry = tiled_geometry
-                .map(|geometry| crate::root_geometry::project_configure_geometry(geometry));
-            let configure_bounds = tiled_configure_geometry
-                .map(|geometry| geometry.size)
-                .or(surface_configure_bounds);
+        }
+        let tiled_configure_geometry = tiled_geometry
+            .map(|geometry| crate::root_geometry::project_configure_geometry(geometry));
+        let configure_bounds = tiled_configure_geometry
+            .map(|geometry| geometry.size)
+            .or(surface_configure_bounds);
+        {
+            use crate::wayland_objects::xdg_surface::xdg_toplevel::XdgToplevel;
             if let Some((geometry, configure_geometry)) =
                 tiled_geometry.zip(tiled_configure_geometry)
             {
                 if resizing {
-                    toplevel.send_tiled_resize_configure_throttled(
-                        self,
+                    XdgToplevel::send_tiled_resize_configure_throttled(
+                        toplevel,
                         state,
-                        &mut xdg_surface,
+                        xdg_surface,
                         geometry,
                         configure_geometry,
                         std::time::Instant::now(),
                         dispatcher,
                     );
                 } else {
-                    toplevel.send_tiled_layout_configure_if_changed(
-                        self,
+                    XdgToplevel::send_tiled_layout_configure_if_changed(
+                        toplevel,
                         state,
-                        &mut xdg_surface,
+                        xdg_surface,
                         geometry,
                         configure_geometry,
                         resizing,
@@ -3589,22 +3591,22 @@ impl Client {
                     );
                 }
             } else if let Some(remembered_state) = scheduled_floating_restore {
-                toplevel.send_interactive_resize_configure(
-                    self,
+                XdgToplevel::send_interactive_resize_configure(
+                    toplevel,
                     state,
                     configure_bounds,
-                    &mut xdg_surface,
+                    xdg_surface,
                     remembered_state.configure_size.0,
                     remembered_state.configure_size.1,
                     false,
                     dispatcher,
                 );
             } else {
-                toplevel.schedule_configure_if_changed(
-                    self,
+                XdgToplevel::schedule_configure_if_changed(
+                    toplevel,
                     state,
                     configure_bounds,
-                    &mut xdg_surface,
+                    xdg_surface,
                     dispatcher,
                 );
             }
@@ -4756,25 +4758,24 @@ impl Model for Client {
                     })
                 };
                 {
-                    let mut xdg_surface = xdg_surface.grab(state);
-                    let mut toplevel = xdg_toplevel.grab(state);
+                    use crate::wayland_objects::xdg_surface::xdg_toplevel::XdgToplevel;
                     if resizing {
-                        toplevel.send_interactive_resize_configure_throttled(
-                            self,
+                        XdgToplevel::send_interactive_resize_configure_throttled(
+                            xdg_toplevel,
                             state,
                             configure_bounds,
-                            &mut xdg_surface,
+                            xdg_surface,
                             width,
                             height,
                             std::time::Instant::now(),
                             &mut dispatcher,
                         );
                     } else {
-                        toplevel.send_interactive_resize_configure(
-                            self,
+                        XdgToplevel::send_interactive_resize_configure(
+                            xdg_toplevel,
                             state,
                             configure_bounds,
-                            &mut xdg_surface,
+                            xdg_surface,
                             width,
                             height,
                             resizing,
