@@ -1,6 +1,7 @@
 use std::{
     num::NonZeroU32,
     os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
+    rc::Rc,
 };
 
 use crate::{
@@ -37,31 +38,46 @@ pub(crate) fn allocator_fallback_order() -> [AllocatorOrigin; 3] {
 }
 
 #[derive(Debug)]
-pub struct GbmDevice {
+struct GbmDeviceInner {
     drm: DrmFd,
-    pub gbm_device: *mut sys::gbm_device,
+    raw: *mut sys::gbm_device,
     origin: AllocatorOrigin,
+}
+
+impl Drop for GbmDeviceInner {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { sys::gbm_device_destroy(self.raw) };
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct GbmDevice {
+    pub gbm_device: *mut sys::gbm_device,
+    inner: Rc<GbmDeviceInner>,
 }
 
 impl AsFd for GbmDevice {
     fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-        self.drm.as_fd()
+        self.inner.drm.as_fd()
     }
 }
 
 impl AsRawFd for GbmDevice {
     fn as_raw_fd(&self) -> RawFd {
-        self.drm.as_raw_fd()
+        self.inner.drm.as_raw_fd()
     }
 }
 
 impl GbmDevice {
     pub(crate) fn describe_node(&self) -> String {
-        self.drm.describe_node()
+        self.inner.drm.describe_node()
     }
 
     pub(crate) fn allocator_fd(&self) -> DrmFd {
-        self.drm.clone()
+        self.inner.drm.clone()
     }
 }
 
@@ -99,9 +115,9 @@ impl GbmDevice {
                 Ok(device) => {
                     log::info!(
                         "GBM allocator selected {:?}: primary={} allocator={}",
-                        device.origin,
+                        device.inner.origin,
                         kms.describe_node(),
-                        device.drm.describe_node()
+                        device.inner.drm.describe_node()
                     );
                     return Ok(device);
                 }
@@ -136,7 +152,10 @@ impl GbmDevice {
                 "{origin:?}: rendering export probe failed"
             )));
         }
-        Ok(Self { drm, gbm_device, origin })
+        Ok(Self {
+            gbm_device,
+            inner: Rc::new(GbmDeviceInner { drm, raw: gbm_device, origin }),
+        })
     }
 
     pub fn create_surface(
@@ -156,7 +175,7 @@ impl GbmDevice {
             unsafe { sys::gbm_surface_create(self.gbm_device, width, height, format, flags) };
         assert!(!surface.is_null());
 
-        GbmSurface { surface }
+        GbmSurface { surface, _device: Rc::clone(&self.inner) }
     }
 
     pub fn create_bo(
@@ -179,7 +198,10 @@ impl GbmDevice {
         modifiers: &[Modifier],
     ) -> Option<BufferObject> {
         let (width, height) = mode.size();
-        exported_bo(self.allocate_bo_ptr(width as u32, height as u32, format, flags, modifiers))
+        exported_bo(
+            self.allocate_bo_ptr(width as u32, height as u32, format, flags, modifiers),
+            Rc::clone(&self.inner),
+        )
     }
 
     pub fn create_bo_with_size(
@@ -192,7 +214,7 @@ impl GbmDevice {
     ) -> BufferObject {
         let bo = self.allocate_bo(width, height, format, flags, modifiers);
         let dmabuf = make_dmabuf(bo);
-        BufferObject { bo, dmabuf: Some(dmabuf) }
+        BufferObject { bo, dmabuf: Some(dmabuf), _device: Rc::clone(&self.inner) }
     }
 
     pub(crate) fn try_create_bo_with_size(
@@ -205,7 +227,7 @@ impl GbmDevice {
         let bo = unsafe {
             sys::gbm_bo_create(self.gbm_device, width, height, format as u32, flags.bits())
         };
-        exported_bo(bo)
+        exported_bo(bo, Rc::clone(&self.inner))
     }
 
     /// Cursor scanout buffers are linear and renderer-owned. `explicit_flags`
@@ -258,7 +280,7 @@ impl GbmDevice {
                 flags.bits(),
             )
         };
-        exported_bo(bo)
+        exported_bo(bo, Rc::clone(&self.inner))
     }
 
     fn allocate_bo(
@@ -364,7 +386,7 @@ fn probe_rendering_export(device: *mut sys::gbm_device) -> bool {
     true
 }
 
-fn exported_bo(bo: *mut gbm_bo) -> Option<BufferObject> {
+fn exported_bo(bo: *mut gbm_bo, device: Rc<GbmDeviceInner>) -> Option<BufferObject> {
     if bo.is_null() {
         return None;
     }
@@ -372,7 +394,7 @@ fn exported_bo(bo: *mut gbm_bo) -> Option<BufferObject> {
         unsafe { sys::gbm_bo_destroy(bo) };
         return None;
     };
-    Some(BufferObject { bo, dmabuf: Some(dmabuf) })
+    Some(BufferObject { bo, dmabuf: Some(dmabuf), _device: device })
 }
 
 fn make_dmabuf(bo: *mut libc::c_void) -> DmaBuf {
@@ -420,6 +442,7 @@ fn try_export_dmabuf(bo: *mut libc::c_void) -> Option<DmaBuf> {
 #[derive(Debug)]
 pub struct GbmSurface {
     surface: *mut gbm_surface,
+    _device: Rc<GbmDeviceInner>,
 }
 
 impl GbmSurface {
@@ -452,6 +475,19 @@ impl Drop for GbmSurface {
 pub struct BufferObject {
     bo: *mut gbm_bo,
     dmabuf: Option<DmaBuf>,
+    _device: Rc<GbmDeviceInner>,
+}
+
+fn parse_gbm_plane_handle(raw: u64) -> Option<NonZeroU32> {
+    let handle = raw as u32;
+    if handle == 0 || handle == u32::MAX {
+        return None;
+    }
+    NonZeroU32::new(handle)
+}
+
+fn clamped_plane_count(raw: i32) -> usize {
+    raw.clamp(0, 4) as usize
 }
 
 impl BufferObject {
@@ -495,10 +531,10 @@ impl drm::buffer::Buffer for BufferObject {
     }
 
     fn handle(&self) -> drm::buffer::Handle {
-        let handle = unsafe { sys::gbm_bo_get_handle(self.bo) };
-        let handle = handle as u32;
-
-        unsafe { std::mem::transmute(handle) }
+        let raw = unsafe { sys::gbm_bo_get_handle(self.bo) };
+        parse_gbm_plane_handle(raw)
+            .expect("GBM buffer returned an invalid GEM handle")
+            .into()
     }
 }
 
@@ -520,37 +556,27 @@ impl drm::buffer::PlanarBuffer for BufferObject {
 
     fn pitches(&self) -> [u32; 4] {
         let mut pitches = [0; 4];
-        for index in 0..self.plane_count() {
-            pitches[index as usize] = unsafe { sys::gbm_bo_get_stride_for_plane(self.bo, index) };
+        for index in 0..clamped_plane_count(self.plane_count()) {
+            pitches[index] = unsafe { sys::gbm_bo_get_stride_for_plane(self.bo, index as i32) };
         }
         pitches
     }
 
     fn handles(&self) -> [Option<drm::buffer::Handle>; 4] {
         let mut handles = [None; 4];
-        for index in 0..self.plane_count() {
-            let handle = unsafe { sys::gbm_bo_get_handle_for_plane(self.bo, index) as u32 };
-            let raw = NonZeroU32::new(handle).unwrap();
-            handles[index as usize] = Some(raw.into());
+        for index in 0..clamped_plane_count(self.plane_count()) {
+            let raw = unsafe { sys::gbm_bo_get_handle_for_plane(self.bo, index as i32) };
+            handles[index] = parse_gbm_plane_handle(raw).map(Into::into);
         }
         handles
     }
 
     fn offsets(&self) -> [u32; 4] {
         let mut offsets = [0; 4];
-        for index in 0..self.plane_count() {
-            offsets[index as usize] = unsafe { sys::gbm_bo_get_offset(self.bo, index) };
+        for index in 0..clamped_plane_count(self.plane_count()) {
+            offsets[index] = unsafe { sys::gbm_bo_get_offset(self.bo, index as i32) };
         }
         offsets
-    }
-}
-
-impl Drop for GbmDevice {
-    fn drop(&mut self) {
-        if !self.gbm_device.is_null() {
-            unsafe { sys::gbm_device_destroy(self.gbm_device) };
-            self.gbm_device = std::ptr::null_mut();
-        }
     }
 }
 
@@ -617,6 +643,55 @@ mod tests {
         let dmabuf = bo.dmabuf().expect("linear scanout BO exports dmabuf");
         assert_eq!(dmabuf.modifier, crate::drm::Modifier::LINEAR);
         assert_eq!(dmabuf.planes[0].stride % 256, 0);
+    }
+
+    #[test]
+    fn parse_gbm_plane_handle_rejects_zero_and_error_sentinel() {
+        use std::num::NonZeroU32;
+        assert_eq!(super::parse_gbm_plane_handle(0), None);
+        assert_eq!(super::parse_gbm_plane_handle(u32::MAX as u64), None);
+        assert_eq!(super::parse_gbm_plane_handle(u64::MAX), None);
+        assert_eq!(super::parse_gbm_plane_handle((-1i32 as u32) as u64), None);
+        assert_eq!(super::parse_gbm_plane_handle(1), NonZeroU32::new(1));
+        assert_eq!(super::parse_gbm_plane_handle(42), NonZeroU32::new(42));
+    }
+
+    #[test]
+    fn clamped_plane_count_bounds_invalid_counts() {
+        assert_eq!(super::clamped_plane_count(-1), 0);
+        assert_eq!(super::clamped_plane_count(0), 0);
+        assert_eq!(super::clamped_plane_count(1), 1);
+        assert_eq!(super::clamped_plane_count(4), 4);
+        assert_eq!(super::clamped_plane_count(5), 4);
+        assert_eq!(super::clamped_plane_count(i32::MAX), 4);
+    }
+
+    #[test]
+    fn buffer_object_keeps_gbm_device_alive_after_device_drop() {
+        use drm::buffer::PlanarBuffer;
+
+        let Some(dev) = crate::render::amdgpu::open_test_navi31() else {
+            return;
+        };
+        let gbm_fd = crate::drm::node::open_matching_render_node(dev.raw_fd())
+            .expect("open matching render node for Navi 31");
+        let gbm = GbmDevice::new(&DrmFd::from_owned(gbm_fd)).expect("create GbmDevice");
+        let bo = gbm.create_bo_with_size(
+            64,
+            64,
+            drm::buffer::DrmFourcc::Xrgb8888,
+            super::UseFlags::RENDERING | super::UseFlags::SCANOUT,
+            &[crate::drm::Modifier::LINEAR],
+        );
+        drop(gbm);
+
+        let handles = bo.handles();
+        let pitches = bo.pitches();
+        let offsets = bo.offsets();
+        assert!(handles[0].is_some());
+        assert!(pitches[0] > 0);
+        assert_eq!(offsets[0], 0);
+        drop(bo);
     }
 }
 
