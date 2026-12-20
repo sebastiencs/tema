@@ -5232,10 +5232,7 @@ pub(crate) fn test_commit_null_buffer(
     dispatcher: &mut crate::runner::Dispatcher,
     surface: Resolved<WlSurfaceId>,
 ) {
-    {
-        let mut wl_surface = surface.grab(state);
-        wl_surface.pending.buffer = Some(None);
-    }
+    surface.ref_mut(state).pending.buffer = Some(None);
     let mut client_dispatcher = client.test_dispatcher(dispatcher);
     {
         let mut wl_surface = surface.grab(state);
@@ -5267,10 +5264,7 @@ pub(crate) fn test_commit_new_buffer(
         Resolved::new(client.client_id(), buffer_id, object_id),
     )
     .expect("test buffer");
-    {
-        let mut wl_surface = surface.grab(state);
-        wl_surface.pending.buffer = Some(Some(buffer));
-    }
+    surface.ref_mut(state).pending.buffer = Some(Some(buffer));
     let mut client_dispatcher = client.test_dispatcher(dispatcher);
     {
         let mut wl_surface = surface.grab(state);
@@ -5294,7 +5288,7 @@ mod tests {
             cursor::CursorSourceRef,
             drm::VisualAnimationPumpAction,
             input::{focus::set_keyboard_focus, SurfaceFocus, SurfaceFocusPick, SurfaceRect},
-            object::{Object, RequestResult},
+            object::RequestResult,
             protocol_generated::{
                 xdg_wm_base, ExtSessionLockSurfaceV1Id, ExtSessionLockV1Id, WaylandId, WlBufferId,
                 WlCallbackId, WlKeyboardId, WlPointerId, WlSubsurfaceId, WlSurfaceId,
@@ -5409,8 +5403,11 @@ mod tests {
         let object_id = state
             .insert_object(WpFractionalScaleV1::new(fractional_id, root(state, surface_object_id)))
             .1;
-        let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-        surface
+        state
+            .objects
+            .get_mut(surface_object_id)
+            .downcast_mut::<WlSurface>()
+            .unwrap()
             .set_fractional_scale_object(Resolved::new(
                 ClientId::from_raw(1),
                 fractional_id,
@@ -5633,7 +5630,7 @@ mod tests {
                     WlSurface::new(WlSurfaceId::from(4), client.client_id(), 6),
                 )
                 .0;
-            assert!(surface.grab(&mut state).assign_xwayland_role());
+            assert!(surface.ref_mut(&mut state).assign_xwayland_role());
             let (xsurface, _) = client.insert_object(
                 &mut state,
                 crate::wayland_objects::xwayland_surface_v1::XwaylandSurfaceV1::new(
@@ -5642,7 +5639,7 @@ mod tests {
                 ),
             );
             surface
-                .grab(&mut state)
+                .ref_mut(&mut state)
                 .set_xwayland_surface_object(xsurface);
             Self { state, client, dispatcher: Dispatcher::default(), surface }
         }
@@ -5777,7 +5774,7 @@ mod tests {
             .expect("the role object is associated");
         xwayland
             .surface
-            .grab(&mut xwayland.state)
+            .ref_mut(&mut xwayland.state)
             .clear_xwayland_surface_object(object);
 
         let client_id = xwayland.client.client_id();
@@ -5860,18 +5857,18 @@ mod tests {
         );
 
         // Captured for lock A, applied after the surface switched to lock B.
-        surface.grab(&mut state).set_pointer_constraint(
+        surface.ref_mut(&mut state).set_pointer_constraint(
             crate::seats::SeatId::SEAT0,
             SurfacePointerConstraint::Lock(lock_a),
         );
         surface
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .set_pending_pointer_constraint_region(
                 crate::seats::SeatId::SEAT0,
                 Some(region_value(1, 1, 5, 5)),
             );
         let update = capture_update(&mut client, &mut state, &mut dispatcher, surface);
-        surface.grab(&mut state).set_pointer_constraint(
+        surface.ref_mut(&mut state).set_pointer_constraint(
             crate::seats::SeatId::SEAT0,
             SurfacePointerConstraint::Lock(lock_b),
         );
@@ -5880,12 +5877,12 @@ mod tests {
         assert!(lock_b.try_ref(&state).unwrap().region().is_none());
 
         // The same constraint at apply time takes the region.
-        surface.grab(&mut state).set_pointer_constraint(
+        surface.ref_mut(&mut state).set_pointer_constraint(
             crate::seats::SeatId::SEAT0,
             SurfacePointerConstraint::Lock(lock_b),
         );
         surface
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .set_pending_pointer_constraint_region(
                 crate::seats::SeatId::SEAT0,
                 Some(region_value(2, 2, 3, 3)),
@@ -5922,15 +5919,17 @@ mod tests {
             ),
         );
         state.register_root_surface(parent);
-        parent.grab(&mut state).add_pending_child(child);
-        child.grab(&mut state).assign_subsurface(subsurface, parent);
-        child.grab(&mut state).set_subsurface_sync_mode(true);
-        child.grab(&mut state).set_pointer_constraint(
+        parent.ref_mut(&mut state).add_pending_child(child);
+        child
+            .ref_mut(&mut state)
+            .assign_subsurface(subsurface, parent);
+        child.ref_mut(&mut state).set_subsurface_sync_mode(true);
+        child.ref_mut(&mut state).set_pointer_constraint(
             crate::seats::SeatId::SEAT0,
             SurfacePointerConstraint::Lock(lock),
         );
         child
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .set_pending_pointer_constraint_region(
                 crate::seats::SeatId::SEAT0,
                 Some(region_value(1, 1, 5, 5)),
@@ -5984,7 +5983,7 @@ mod tests {
     fn a_rejected_commit_keeps_the_serial_uncommitted() {
         let mut xwayland = XwaylandCommit::new();
         {
-            let mut surface = xwayland.surface.grab(&mut xwayland.state);
+            let surface = xwayland.surface.ref_mut(&mut xwayland.state);
             surface.syncobj_surface_object = Some(Resolved::new(
                 xwayland.client.client_id(),
                 WpLinuxDrmSyncobjSurfaceV1Id::from(9),
@@ -6241,7 +6240,11 @@ mod tests {
         );
 
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
+            let surface = state
+                .objects
+                .get_mut(surface_object_id)
+                .downcast_mut::<WlSurface>()
+                .unwrap();
             surface
                 .set_fractional_scale_object(fractional_resolved)
                 .unwrap();
@@ -7595,12 +7598,15 @@ mod tests {
         let _output_id =
             state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
         let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
-        let surface_object_id =
+        let _surface_object_id =
             map_closing_candidate(&mut state, &mut client, &mut dispatcher, 230);
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.on_client_disconnect(&mut client, &mut state, &mut client_dispatcher);
+            client.dispatch_disconnect_for_tests(
+                WlSurfaceId::from(230),
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
         assert_eq!(state.closing_snapshots.len(), 1);
     }
@@ -7622,8 +7628,11 @@ mod tests {
         state.mark_root_geometry_dirty(root_surface);
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.on_client_disconnect(&mut client, &mut state, &mut client_dispatcher);
+            client.dispatch_disconnect_for_tests(
+                WlSurfaceId::from(232),
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
         assert_eq!(state.closing_snapshots.len(), 1);
     }
@@ -7642,8 +7651,11 @@ mod tests {
             Some(focus_for_surface(focused.client_id(), focused.wayland_id(), surface_object_id));
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.on_client_disconnect(&mut client, &mut state, &mut client_dispatcher);
+            client.dispatch_disconnect_for_tests(
+                WlSurfaceId::from(231),
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
         assert_eq!(state.closing_snapshots.len(), 1);
         assert_eq!(state.closing_snapshots[0].source(), focused);
@@ -8630,12 +8642,12 @@ mod tests {
         let (_, surface_object_id) =
             state.insert_object(WlSurface::new(WlSurfaceId::from(11u32), ClientId::from_raw(4), 6));
 
-        let surface = state.objects.grab_object::<WlSurface>(surface_object_id);
         let resolved =
             Resolved::new(ClientId::from_raw(4), WlSurfaceId::from(11u32), surface_object_id);
+        let surface = resolved.rref(&state);
         assert_eq!(surface.preferred_output_id_for_object(&state, resolved), Some(output_id));
         assert_eq!(
-            state.configure_bounds_for_surface_with_ref(resolved, &surface, None),
+            state.configure_bounds_for_surface_with_ref(resolved, surface, None),
             Some((200, 120))
         );
     }
@@ -8938,12 +8950,12 @@ mod tests {
                     WlSurface::new(WlSurfaceId::from(4), client.client_id(), 6),
                 )
                 .0;
-            assert!(surface.grab(&mut state).assign_xwayland_role());
+            assert!(surface.ref_mut(&mut state).assign_xwayland_role());
             Self { state, client, dispatcher: Dispatcher::default(), surface }
         }
 
         fn with_surface(&mut self, with: impl FnOnce(&mut WlSurface)) {
-            with(&mut self.surface.grab(&mut self.state));
+            with(self.surface.ref_mut(&mut self.state));
         }
 
         fn attach_buffer(&mut self, id: u32, width: i32, height: i32) {
@@ -9242,7 +9254,7 @@ mod tests {
         )
         .expect("test buffer");
         {
-            let mut surface = surface.grab(&mut state);
+            let surface = surface.ref_mut(&mut state);
             surface.pending.buffer = Some(Some(attached));
             surface.pending.input_region = Some(region_value(0, 0, 100, 100));
         }
@@ -9545,10 +9557,11 @@ mod tests {
         let mut state = state_for_tests();
         let (parent_object_id, _parent, a, _b) = parent_with_two_children(&mut state);
 
-        let first = {
-            let parent = state.objects.grab_object::<WlSurface>(parent_object_id);
-            parent.capture_tree(&state)
-        };
+        let first = state
+            .objects
+            .try_ref_object::<WlSurface>(parent_object_id)
+            .unwrap()
+            .capture_tree(&state);
         {
             let parent = state
                 .objects
@@ -9557,10 +9570,11 @@ mod tests {
                 .unwrap();
             assert!(parent.restack_child_relative(a, None, true));
         }
-        let second = {
-            let parent = state.objects.grab_object::<WlSurface>(parent_object_id);
-            parent.capture_tree(&state)
-        };
+        let second = state
+            .objects
+            .try_ref_object::<WlSurface>(parent_object_id)
+            .unwrap()
+            .capture_tree(&state);
         assert_ne!(first.stack, second.stack);
 
         let mut parent = state.objects.grab_object::<WlSurface>(parent_object_id);
@@ -9577,10 +9591,11 @@ mod tests {
         let mut state = state_for_tests();
         let (parent_object_id, _parent, a, _b) = parent_with_two_children(&mut state);
 
-        let older = {
-            let parent = state.objects.grab_object::<WlSurface>(parent_object_id);
-            parent.capture_tree(&state)
-        };
+        let older = state
+            .objects
+            .try_ref_object::<WlSurface>(parent_object_id)
+            .unwrap()
+            .capture_tree(&state);
         {
             let parent = state
                 .objects
@@ -9980,7 +9995,7 @@ mod tests {
         let (callback, _) =
             client.insert_object(&mut state, WlCallback::new(WlCallbackId::from(30)));
         child
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .pending_frame_callbacks
             .push(callback);
         surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(2), 6, &[]);
@@ -10148,19 +10163,22 @@ mod tests {
         assert!(client.contains_object(WlSubsurfaceId::from(62), &state));
 
         {
-            let mut subsurface = client.grab_object(WlSubsurfaceId::from(61), &mut state);
             let mut event = RawEvent::new(WlSubsurfaceId::from(61).into(), 1, 2);
             event.int(3);
             event.int(4);
-            subsurface
-                .on(&mut client, &mut state, raw_request_from_event(event), &mut dispatcher)
+            client
+                .dispatch_request_for_tests(
+                    WlSubsurfaceId::from(61),
+                    &mut state,
+                    raw_request_from_event(event),
+                    &mut dispatcher,
+                )
                 .unwrap();
         }
         {
-            let mut subsurface = client.grab_object(WlSubsurfaceId::from(61), &mut state);
-            subsurface
-                .on(
-                    &mut client,
+            client
+                .dispatch_request_for_tests(
+                    WlSubsurfaceId::from(61),
                     &mut state,
                     raw_request_from_event(RawEvent::new(WlSubsurfaceId::from(61).into(), 0, 0)),
                     &mut dispatcher,
@@ -10168,10 +10186,9 @@ mod tests {
                 .unwrap();
         }
         {
-            let mut subsurface = client.grab_object(WlSubsurfaceId::from(62), &mut state);
-            subsurface
-                .on(
-                    &mut client,
+            client
+                .dispatch_request_for_tests(
+                    WlSubsurfaceId::from(62),
                     &mut state,
                     raw_request_from_event(RawEvent::new(WlSubsurfaceId::from(62).into(), 0, 0)),
                     &mut dispatcher,
@@ -10253,21 +10270,20 @@ mod tests {
     fn client_disconnect_stops_the_acquire_waiter() {
         let mut state = state_for_tests();
         let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
-        let mut surface = make_surface();
+        let (resolved, _) = client.insert_object(&mut state, make_surface());
         let waiter = crate::sync::AcquireReadyWaiterId::from(42u64);
-        surface.acquire_waiter = Some(waiter);
+        resolved.ref_mut(&mut state).acquire_waiter = Some(waiter);
 
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            crate::object::Object::on_client_disconnect(
-                &mut surface,
-                &mut client,
+            client.dispatch_disconnect_for_tests(
+                resolved.wayland_id(),
                 &mut state,
                 &mut client_dispatcher,
             );
         }
 
-        assert_eq!(surface.acquire_waiter, None);
+        assert_eq!(resolved.rref(&state).acquire_waiter, None);
         assert!(dispatcher.test_stop_queued(waiter));
     }
 
@@ -10518,7 +10534,7 @@ mod tests {
         fn commit_buffer(&mut self, buffer: Resolved<WlBufferId>) {
             let attached = crate::buffer_content::AttachedBuffer::resolve(&self.state, buffer)
                 .expect("test buffer");
-            self.surface.grab(&mut self.state).pending.buffer = Some(Some(attached));
+            self.surface.ref_mut(&mut self.state).pending.buffer = Some(Some(attached));
             let mut client_dispatcher = self.client.test_dispatcher(&mut self.dispatcher);
             let surface = self.surface.grab(&mut self.state);
             surface.on_commit(&mut self.client, &mut self.state, &mut client_dispatcher);
@@ -10645,7 +10661,7 @@ mod tests {
         assert!(!life.client.contains_object(first.wayland_id(), &life.state));
         let shown = content.upgrade().expect("surface still shows the pixels");
         {
-            let surface = life.surface.grab(&mut life.state);
+            let surface = life.surface.rref(&life.state);
             let attached = surface.on_screen.buffer.as_ref().unwrap();
             assert!(std::rc::Rc::ptr_eq(&attached.content, &shown));
         }
@@ -10743,10 +10759,10 @@ mod tests {
     fn a_single_pixel_buffer_takes_its_size_from_the_viewport() {
         let mut life = BufferLifetime::new();
         let buffer = life.insert_single_pixel_buffer(20, [0, 0, 0, u32::MAX]);
-        life.surface.grab(&mut life.state).pending.viewport =
+        life.surface.ref_mut(&mut life.state).pending.viewport =
             SurfaceViewport { src: None, dst: Some(SizeI { width: 100, height: 50 }) };
         life.commit_buffer(buffer);
-        let surface = life.surface.grab(&mut life.state);
+        let surface = life.surface.rref(&life.state);
         let attached = surface.on_screen.buffer.as_ref().expect("buffer on screen");
         assert_eq!(attached.content.dimensions(), (1, 1));
         assert_eq!(surface.on_screen.logical_size, Some(SizeI { width: 100, height: 50 }));
@@ -10759,7 +10775,7 @@ mod tests {
         let attached = crate::buffer_content::AttachedBuffer::resolve(&life.state, buffer)
             .expect("single-pixel buffer");
         {
-            let mut surface = life.surface.grab(&mut life.state);
+            let surface = life.surface.ref_mut(&mut life.state);
             surface.pending.buffer = Some(Some(attached));
             surface.pending.viewport =
                 SurfaceViewport { src: None, dst: Some(SizeI { width: 1920, height: 1080 }) };
@@ -10817,7 +10833,7 @@ mod tests {
             WpLinuxDrmSyncobjSurfaceV1::new(WpLinuxDrmSyncobjSurfaceV1Id::from(30), life.surface),
         );
         life.surface
-            .grab(&mut life.state)
+            .ref_mut(&mut life.state)
             .set_syncobj_surface_object(syncobj)
             .unwrap();
 
@@ -10826,7 +10842,7 @@ mod tests {
             release: crate::sync::ReleasePoint::TimelinePoint { timeline: release.clone(), point },
         };
         let first = life.insert_single_pixel_buffer(20, [0, 0, 0, u32::MAX]);
-        life.surface.grab(&mut life.state).pending.sync = sync_points(1);
+        life.surface.ref_mut(&mut life.state).pending.sync = sync_points(1);
         life.commit_buffer(first);
         assert!(!life
             .dispatcher
@@ -10837,7 +10853,7 @@ mod tests {
         assert!(!release_signaled(1));
 
         let second = life.insert_single_pixel_buffer(21, [u32::MAX, 0, 0, u32::MAX]);
-        life.surface.grab(&mut life.state).pending.sync = sync_points(2);
+        life.surface.ref_mut(&mut life.state).pending.sync = sync_points(2);
         life.commit_buffer(second);
         life.release_retired();
         assert!(release_signaled(1));
@@ -10922,9 +10938,13 @@ mod tests {
         }
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(surface.into());
-        let mut object = client.grab_object(surface, state);
-        object
-            .on(client, state, raw_request_from_event(event), &mut client_dispatcher)
+        client
+            .dispatch_request_for_tests(
+                surface,
+                state,
+                raw_request_from_event(event),
+                &mut client_dispatcher,
+            )
             .unwrap();
     }
 
@@ -10955,8 +10975,8 @@ mod tests {
         state.register_root_surface(child);
         let subsurface =
             insert_client_subsurface_object(client, state, WlSubsurfaceId::from(61), child, parent);
-        parent.grab(state).add_pending_child(child);
-        child.grab(state).assign_subsurface(subsurface, parent);
+        parent.ref_mut(state).add_pending_child(child);
+        child.ref_mut(state).assign_subsurface(subsurface, parent);
         (parent, child)
     }
 
@@ -10969,10 +10989,9 @@ mod tests {
     ) {
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(subsurface.into());
-        let mut object = client.grab_object(subsurface, state);
-        object
-            .on(
-                client,
+        client
+            .dispatch_request_for_tests(
+                subsurface,
                 state,
                 raw_request_from_event(RawEvent::new(subsurface.into(), 0, 0)),
                 &mut client_dispatcher,
@@ -11011,7 +11030,7 @@ mod tests {
         let (mut client, mut dispatcher) = test_client_and_dispatcher(8);
         let (surface, _) = client
             .insert_object(&mut state, WlSurface::new(WlSurfaceId::from(4), client.client_id(), 6));
-        surface.grab(&mut state).pending.input_region = Some(region_value(0, 0, 10, 10));
+        surface.ref_mut(&mut state).pending.input_region = Some(region_value(0, 0, 10, 10));
         commit_surface(&mut client, &mut state, &mut dispatcher, surface);
         assert_eq!(surface.rref(&state).committed_input_region(), &region_value(0, 0, 10, 10));
 
@@ -11026,7 +11045,7 @@ mod tests {
         let (surface, _) = client
             .insert_object(&mut state, WlSurface::new(WlSurfaceId::from(4), client.client_id(), 6));
         surface
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .test_map(ObjectId::from(20usize), 0, 0, 2, 2);
         assert!(surface.rref(&state).test_latest_buffer_is_some());
 
@@ -11049,10 +11068,9 @@ mod tests {
     ) {
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(subsurface.into());
-        let mut object = client.grab_object(subsurface, state);
-        object
-            .on(
-                client,
+        client
+            .dispatch_request_for_tests(
+                subsurface,
                 state,
                 raw_request_from_event(RawEvent::new(subsurface.into(), opcode, 0)),
                 &mut client_dispatcher,
@@ -11076,8 +11094,10 @@ mod tests {
             grandchild,
             child,
         );
-        child.grab(state).add_pending_child(grandchild);
-        grandchild.grab(state).assign_subsurface(subsurface, child);
+        child.ref_mut(state).add_pending_child(grandchild);
+        grandchild
+            .ref_mut(state)
+            .assign_subsurface(subsurface, child);
         grandchild
     }
 
@@ -11317,7 +11337,7 @@ mod tests {
         let surface = insert_plain_root(&mut client, &mut state, 1);
         insert_request_buffer(&mut client, &mut state, 20);
         insert_request_buffer(&mut client, &mut state, 21);
-        surface.grab(&mut state).test_hold_next_commit();
+        surface.ref_mut(&mut state).test_hold_next_commit();
         surface_request(
             &mut client,
             &mut state,
@@ -11342,7 +11362,7 @@ mod tests {
         assert_eq!(surface.rref(&state).test_queue_len(), 2);
         assert!(surface.rref(&state).on_screen.buffer.is_none());
 
-        surface.grab(&mut state).test_release_head();
+        surface.ref_mut(&mut state).test_release_head();
         flush_queued_commits(&mut client, &mut state, &mut dispatcher);
         assert_eq!(surface.rref(&state).test_queue_len(), 0);
         assert_eq!(surface.rref(&state).test_applied_update_seq(), 2);
@@ -11365,7 +11385,7 @@ mod tests {
         let free = insert_plain_root(&mut client, &mut state, 5);
         insert_request_buffer(&mut client, &mut state, 20);
         insert_request_buffer(&mut client, &mut state, 21);
-        held.grab(&mut state).test_hold_next_commit();
+        held.ref_mut(&mut state).test_hold_next_commit();
         surface_request(
             &mut client,
             &mut state,
@@ -11399,7 +11419,7 @@ mod tests {
         insert_request_buffer(&mut client, &mut state, 21);
         // Desynchronized, the child's first commit is its own queued update.
         subsurface_request(&mut client, &mut state, &mut dispatcher, WlSubsurfaceId::from(61), 5);
-        child.grab(&mut state).test_hold_next_commit();
+        child.ref_mut(&mut state).test_hold_next_commit();
         surface_request(
             &mut client,
             &mut state,
@@ -11430,7 +11450,7 @@ mod tests {
         assert_eq!(parent.rref(&state).test_queue_len(), 1);
         assert_eq!(parent.rref(&state).test_applied_update_seq(), 0);
 
-        child.grab(&mut state).test_release_head();
+        child.ref_mut(&mut state).test_release_head();
         flush_queued_commits(&mut client, &mut state, &mut dispatcher);
         assert_eq!(parent.rref(&state).test_queue_len(), 0);
         assert_eq!(parent.rref(&state).test_applied_update_seq(), 1);
@@ -11454,7 +11474,7 @@ mod tests {
             &[20, 0, 0],
         );
         surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(2), 6, &[]);
-        parent.grab(&mut state).test_hold_next_commit();
+        parent.ref_mut(&mut state).test_hold_next_commit();
         commit_surface(&mut client, &mut state, &mut dispatcher, parent);
         assert_eq!(parent.rref(&state).test_queue_len(), 1);
         assert!(child.rref(&state).cached_update.is_none());
@@ -11474,7 +11494,7 @@ mod tests {
         assert_eq!(child.rref(&state).test_queue_len(), 1);
         assert_eq!(child.rref(&state).test_applied_update_seq(), 0);
 
-        parent.grab(&mut state).test_release_head();
+        parent.ref_mut(&mut state).test_release_head();
         flush_queued_commits(&mut client, &mut state, &mut dispatcher);
         assert_eq!(parent.rref(&state).test_applied_update_seq(), 1);
         assert_eq!(child.rref(&state).test_queue_len(), 0);
@@ -11489,12 +11509,12 @@ mod tests {
         let limit = super::commit_queue::MAX_QUEUED_UPDATES_PER_CLIENT;
         // Held commits without a buffer queue behind one another.
         for _ in 0..limit {
-            surface.grab(&mut state).test_hold_next_commit();
+            surface.ref_mut(&mut state).test_hold_next_commit();
             surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(1), 6, &[]);
         }
         assert_eq!(state.commit_queues.depth(client.client_id()), limit);
 
-        surface.grab(&mut state).test_hold_next_commit();
+        surface.ref_mut(&mut state).test_hold_next_commit();
         surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(1), 6, &[]);
         assert_eq!(state.commit_queues.depth(client.client_id()), limit);
         assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
@@ -11509,7 +11529,7 @@ mod tests {
         let surface = insert_plain_root(&mut client, &mut state, 1);
         insert_request_buffer(&mut client, &mut state, 20);
         insert_request_buffer(&mut client, &mut state, 21);
-        surface.grab(&mut state).test_hold_next_commit();
+        surface.ref_mut(&mut state).test_hold_next_commit();
         surface_request(
             &mut client,
             &mut state,
@@ -11552,7 +11572,7 @@ mod tests {
             &[20, 0, 0],
         );
         surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(2), 6, &[]);
-        parent.grab(&mut state).test_hold_next_commit();
+        parent.ref_mut(&mut state).test_hold_next_commit();
         commit_surface(&mut client, &mut state, &mut dispatcher, parent);
         subsurface_request(&mut client, &mut state, &mut dispatcher, WlSubsurfaceId::from(61), 5);
         surface_request(
@@ -11597,7 +11617,7 @@ mod tests {
         let surface = insert_plain_root(&mut client, &mut state, 1);
         insert_request_buffer(&mut client, &mut state, 20);
         insert_request_buffer(&mut client, &mut state, 21);
-        surface.grab(&mut state).test_hold_next_commit();
+        surface.ref_mut(&mut state).test_hold_next_commit();
         surface_request(
             &mut client,
             &mut state,
@@ -11637,7 +11657,7 @@ mod tests {
         let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
         let surface = insert_plain_root(&mut client, &mut state, 1);
         insert_request_buffer(&mut client, &mut state, 20);
-        surface.grab(&mut state).test_hold_next_commit();
+        surface.ref_mut(&mut state).test_hold_next_commit();
         surface_request(
             &mut client,
             &mut state,
@@ -11662,7 +11682,7 @@ mod tests {
         let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
         let surface = insert_plain_root(&mut client, &mut state, 1);
         insert_request_buffer(&mut client, &mut state, 20);
-        surface.grab(&mut state).test_hold_next_commit();
+        surface.ref_mut(&mut state).test_hold_next_commit();
         surface_request(
             &mut client,
             &mut state,
@@ -11676,7 +11696,7 @@ mod tests {
 
         // wl_buffer.destroy while the commit that attaches it waits.
         buffer_request(&mut client, &mut state, &mut dispatcher, WlBufferId::from(20), 0);
-        surface.grab(&mut state).test_release_head();
+        surface.ref_mut(&mut state).test_release_head();
         flush_queued_commits(&mut client, &mut state, &mut dispatcher);
         assert_eq!(surface.rref(&state).test_applied_update_seq(), 1);
         assert!(surface.rref(&state).on_screen.buffer.is_some());
@@ -11715,7 +11735,7 @@ mod tests {
             );
             XdgSurface::destroy_toplevel_role(xdg_surface, &mut state, toplevel);
         }
-        surface.grab(&mut state).test_release_head();
+        surface.ref_mut(&mut state).test_release_head();
         flush_queued_commits(&mut client, &mut state, &mut dispatcher);
 
         assert_eq!(pending_toplevel_configures(&state, &client, XdgSurfaceId::from(60)), 0);
@@ -11863,7 +11883,7 @@ mod tests {
         let mut state = state_for_tests();
         let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
         let surface = insert_plain_root(&mut client, &mut state, 1);
-        surface.grab(&mut state).test_force_waiter_error = true;
+        surface.ref_mut(&mut state).test_force_waiter_error = true;
         let (read, _write) = acquire_pipe();
         let update = acquire_gated_update(&client, &mut state, 90, 1, read);
         {
@@ -12204,7 +12224,7 @@ mod tests {
         dispatcher: &mut Dispatcher,
         surface: Resolved<WlSurfaceId>,
     ) {
-        surface.grab(state).test_release_head();
+        surface.ref_mut(state).test_release_head();
         flush_queued_commits(client, state, dispatcher);
     }
 
@@ -12214,7 +12234,7 @@ mod tests {
         let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
         let (parent, child) = synchronized_child_of_root_parent(&mut client, &mut state);
         insert_request_buffer(&mut client, &mut state, 20);
-        parent.grab(&mut state).test_hold_next_commit();
+        parent.ref_mut(&mut state).test_hold_next_commit();
         surface_request(
             &mut client,
             &mut state,
@@ -12259,7 +12279,7 @@ mod tests {
         let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
         let surface = insert_plain_root(&mut client, &mut state, 1);
         insert_request_buffer(&mut client, &mut state, 20);
-        surface.grab(&mut state).test_hold_next_commit();
+        surface.ref_mut(&mut state).test_hold_next_commit();
         surface_request(
             &mut client,
             &mut state,
@@ -12268,7 +12288,7 @@ mod tests {
             1,
             &[20, 0, 0],
         );
-        surface.grab(&mut state).pending.offset = (3, 5);
+        surface.ref_mut(&mut state).pending.offset = (3, 5);
         surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(1), 6, &[]);
         assert_eq!(surface.rref(&state).test_queue_len(), 1);
         assert_eq!((surface.rref(&state).on_screen.x, surface.rref(&state).on_screen.y), (0, 0));
@@ -12282,7 +12302,7 @@ mod tests {
         let mut xwayland = XwaylandCommit::new();
         xwayland
             .surface
-            .grab(&mut xwayland.state)
+            .ref_mut(&mut xwayland.state)
             .test_hold_next_commit();
         xwayland.set_serial(7, 0);
         xwayland.commit();
@@ -12296,7 +12316,7 @@ mod tests {
 
         xwayland
             .surface
-            .grab(&mut xwayland.state)
+            .ref_mut(&mut xwayland.state)
             .test_release_head();
         xwayland
             .client
@@ -12346,13 +12366,13 @@ mod tests {
         );
 
         // Held for lock A: the region is taken at capture and applied at release.
-        surface.grab(&mut state).test_hold_next_commit();
-        surface.grab(&mut state).set_pointer_constraint(
+        surface.ref_mut(&mut state).test_hold_next_commit();
+        surface.ref_mut(&mut state).set_pointer_constraint(
             crate::seats::SeatId::SEAT0,
             SurfacePointerConstraint::Lock(lock_a),
         );
         surface
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .set_pending_pointer_constraint_region(
                 crate::seats::SeatId::SEAT0,
                 Some(region_value(1, 1, 5, 5)),
@@ -12363,15 +12383,15 @@ mod tests {
         assert!(lock_a.try_ref(&state).unwrap().region().is_some());
 
         // Held for lock A, but the surface switches to lock B before release.
-        surface.grab(&mut state).test_hold_next_commit();
+        surface.ref_mut(&mut state).test_hold_next_commit();
         surface
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .set_pending_pointer_constraint_region(
                 crate::seats::SeatId::SEAT0,
                 Some(region_value(2, 2, 3, 3)),
             );
         commit_surface(&mut client, &mut state, &mut dispatcher, surface);
-        surface.grab(&mut state).set_pointer_constraint(
+        surface.ref_mut(&mut state).set_pointer_constraint(
             crate::seats::SeatId::SEAT0,
             SurfacePointerConstraint::Lock(lock_b),
         );
@@ -12395,8 +12415,8 @@ mod tests {
                 OutputId::from(0usize),
             ),
         );
-        surface.grab(&mut state).set_lock_surface(lock_surface);
-        assert!(surface.grab(&mut state).assign_lock_surface_role());
+        surface.ref_mut(&mut state).set_lock_surface(lock_surface);
+        assert!(surface.ref_mut(&mut state).assign_lock_surface_role());
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             lock_surface
@@ -12413,7 +12433,7 @@ mod tests {
         );
         assert!(!lock_surface.rref(&state).is_mapped());
 
-        surface.grab(&mut state).test_hold_next_commit();
+        surface.ref_mut(&mut state).test_hold_next_commit();
         insert_request_buffer(&mut client, &mut state, 20);
         surface_request(
             &mut client,
@@ -12456,7 +12476,7 @@ mod tests {
                 "panel".to_string(),
             ),
         );
-        surface.grab(&mut state).set_layer_surface_impl(layer);
+        surface.ref_mut(&mut state).set_layer_surface_impl(layer);
         state.register_layer_surface_object(layer);
         object_request(
             &mut client,
@@ -12487,7 +12507,7 @@ mod tests {
         );
         assert!(!layer.rref(&state).is_mapped());
 
-        surface.grab(&mut state).test_hold_next_commit();
+        surface.ref_mut(&mut state).test_hold_next_commit();
         insert_request_buffer(&mut client, &mut state, 20);
         surface_request(
             &mut client,
@@ -12523,7 +12543,7 @@ mod tests {
         let surface = root(&state, surface_object_id);
         let before = pending_toplevel_configures(&state, &client, XdgSurfaceId::from(60));
 
-        surface.grab(&mut state).test_hold_next_commit();
+        surface.ref_mut(&mut state).test_hold_next_commit();
         commit_surface(&mut client, &mut state, &mut dispatcher, surface);
         assert_eq!(surface.rref(&state).test_queue_len(), 1);
         assert_eq!(pending_toplevel_configures(&state, &client, XdgSurfaceId::from(60)), before);
@@ -12542,10 +12562,10 @@ mod tests {
         let (callback, _) =
             client.insert_object(&mut state, WlCallback::new(WlCallbackId::from(30)));
         surface
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .pending_frame_callbacks
             .push(callback);
-        surface.grab(&mut state).test_hold_next_commit();
+        surface.ref_mut(&mut state).test_hold_next_commit();
         surface_request(
             &mut client,
             &mut state,
@@ -12575,10 +12595,10 @@ mod tests {
             WpPresentationFeedback::new(WpPresentationFeedbackId::from(40), 1),
         );
         surface
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .pending_presentation_feedbacks
             .push(SurfacePresentationFeedback { feedback, version: 1, output_id: None });
-        surface.grab(&mut state).test_hold_next_commit();
+        surface.ref_mut(&mut state).test_hold_next_commit();
         surface_request(
             &mut client,
             &mut state,
@@ -12933,7 +12953,7 @@ mod tests {
             state
                 .commit_gate
                 .insert_barrier(child, t0 + Duration::from_secs(1));
-            child.grab(&mut state).set_pending_fifo_wait();
+            child.ref_mut(&mut state).set_pending_fifo_wait();
             commit_surface(&mut client, &mut state, &mut dispatcher, child);
             // Synchronized: the wait is ignored and cleared before the cache.
             let cached = child.rref(&state).cached_update.as_ref().expect("cached");
