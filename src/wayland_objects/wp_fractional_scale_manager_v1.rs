@@ -1,12 +1,12 @@
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wp_fractional_scale_manager_v1, Constants, NewId, WaylandId, WlSurfaceId,
         WpFractionalScaleManagerV1Id, WpFractionalScaleV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         wl_display::WlDisplay, wl_surface::WlSurface, wp_fractional_scale_v1::WpFractionalScaleV1,
     },
@@ -43,13 +43,13 @@ pub struct WpFractionalScaleManagerV1 {
     id: WpFractionalScaleManagerV1Id,
 }
 
-impl Object for WpFractionalScaleManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpFractionalScaleManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -59,7 +59,12 @@ impl Object for WpFractionalScaleManagerV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetFractionalScale { id, surface } => {
                 let id = WpFractionalScaleV1Id::from(id);
@@ -70,7 +75,7 @@ impl Object for WpFractionalScaleManagerV1 {
                     if surface.is_some_and(|s| s.has_fractional_scale_object()) {
                         client.send_protocol_error(
                             dispatcher,
-                            self.id.into(),
+                            this.wayland_id().into(),
                             wp_fractional_scale_manager_v1::Error::FractionalScaleExists as u32,
                             "wl_surface already has a wp_fractional_scale_v1 object",
                         );
@@ -88,8 +93,8 @@ impl Object for WpFractionalScaleManagerV1 {
                 let preferred_output_id =
                     surface.preferred_output_id_for_object(&state, surface_resolved);
 
-                let mut surface = surface_resolved.grab(state);
-                surface.send_preferred_fractional_scale_for_object(
+                WlSurface::send_preferred_fractional_scale_for_resolved(
+                    surface_resolved,
                     state,
                     preferred_output_id,
                     dispatcher,
@@ -99,6 +104,8 @@ impl Object for WpFractionalScaleManagerV1 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WpFractionalScaleManagerV1);
 
 #[cfg(test)]
 mod tests {
@@ -138,15 +145,12 @@ mod tests {
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(manager_id.into());
 
-        {
-            let mut manager = client.grab_object(manager_id, &mut state);
-            manager.on(
-                &mut client,
-                &mut state,
-                get_fractional_scale_request(manager_id, fractional_id, region_id.into()),
-                &mut client_dispatcher,
-            );
-        }
+        let _ = client.dispatch_request_for_tests(
+            manager_id,
+            &mut state,
+            get_fractional_scale_request(manager_id, fractional_id, region_id.into()),
+            &mut client_dispatcher,
+        );
         drop(client_dispatcher);
 
         assert!(!client.contains_object(fractional_id, &state));
@@ -169,15 +173,14 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
 
-        {
-            let mut manager = client.grab_object(manager_id, &mut state);
-            manager.on(
-                &mut client,
+        client
+            .dispatch_request_for_tests(
+                manager_id,
                 &mut state,
                 get_fractional_scale_request(manager_id, fractional_id, surface_id.into()),
                 &mut client_dispatcher,
-            );
-        }
+            )
+            .unwrap();
         drop(client_dispatcher);
 
         assert!(client.contains_object(fractional_id, &state));

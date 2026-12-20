@@ -1,8 +1,8 @@
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{wp_viewport, WaylandId, WlSurfaceId, WpViewportId},
-    state::{GrabbedObject, State},
+    state::State,
     transform::{RectF, SizeI},
     wayland_objects::wl_surface::WlSurface,
 };
@@ -19,13 +19,13 @@ impl WpViewport {
     }
 }
 
-impl Object for WpViewport {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpViewport {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -35,18 +35,24 @@ impl Object for WpViewport {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                let this = client.resolve(self.id, state).unwrap();
-                if let Some(surface) = self.surface.try_ref_mut(state) {
+                let surface_id = this.rref(state).surface;
+                if let Some(surface) = surface_id.try_ref_mut(state) {
                     surface.clear_viewport_object(this);
                 }
                 use crate::wayland_objects::wl_display::WlDisplay;
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             SetSource { x, y, width, height } => {
-                let Some(surface) = self.surface.try_ref_mut(state) else {
+                let surface_id = this.rref(state).surface;
+                let Some(surface) = surface_id.try_ref_mut(state) else {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wp_viewport::Error::NoSurface as u32,
                         "wp_viewport surface no longer exists",
                     );
@@ -59,7 +65,7 @@ impl Object for WpViewport {
                 if x < 0.0 || y < 0.0 || width <= 0.0 || height <= 0.0 {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wp_viewport::Error::BadValue as u32,
                         "wp_viewport source must have positive size and non-negative origin",
                     );
@@ -68,10 +74,11 @@ impl Object for WpViewport {
                 surface.pending_viewport_mut().src = Some(RectF { x, y, width, height });
             }
             SetDestination { width, height } => {
-                let Some(surface) = self.surface.try_ref_mut(state) else {
+                let surface_id = this.rref(state).surface;
+                let Some(surface) = surface_id.try_ref_mut(state) else {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wp_viewport::Error::NoSurface as u32,
                         "wp_viewport surface no longer exists",
                     );
@@ -84,7 +91,7 @@ impl Object for WpViewport {
                 if width <= 0 || height <= 0 {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wp_viewport::Error::BadValue as u32,
                         "wp_viewport destination must have positive size",
                     );
@@ -96,3 +103,5 @@ impl Object for WpViewport {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WpViewport);

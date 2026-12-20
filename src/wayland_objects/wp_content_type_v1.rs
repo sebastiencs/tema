@@ -3,11 +3,11 @@
 
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_display, wp_content_type_v1, WaylandId, WlSurfaceId, WpContentTypeV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -69,13 +69,13 @@ impl WpContentTypeV1 {
     }
 }
 
-impl Object for WpContentTypeV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpContentTypeV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -88,43 +88,51 @@ impl Object for WpContentTypeV1 {
                 let Some(content_type) = ContentType::from_wire(content_type) else {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidMethod as u32,
                         format!("unknown wp_content_type_v1 content type {content_type}"),
                     );
                     return Ok(());
                 };
                 // The surface may already be gone. The protocol makes this object inert then.
-                let Some(surface) = self.surface.try_ref_mut(state) else {
+                let surface_id = this.rref(state).surface;
+                let Some(surface) = surface_id.try_ref_mut(state) else {
                     return Ok(());
                 };
                 surface.set_pending_content_type(content_type);
             }
             Destroy => {
-                let this = client.resolve(self.id, state).unwrap();
-                if let Some(surface) = self.surface.try_ref_mut(state) {
+                let surface_id = this.rref(state).surface;
+                if let Some(surface) = surface_id.try_ref_mut(state) {
                     surface.clear_content_type_object(this);
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        id: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        let Some(object) = client.resolve(self.id, state) else {
+        let Some(surface) = id.try_ref(state).map(|obj| obj.surface) else {
             return;
         };
-        if let Some(surface) = self.surface.try_ref_mut(state) {
-            surface.clear_content_type_object(object);
+        if let Some(surface) = surface.try_ref_mut(state) {
+            surface.clear_content_type_object(id);
         }
     }
 }
+
+crate::object::impl_object_for_wayland!(WpContentTypeV1);
 
 /// A surface's committed content type changed. Outputs showing it as their
 /// fullscreen root redraw in full, so the next frame commits the connector
@@ -171,7 +179,7 @@ mod tests {
         super::{content_type_applied, WpContentTypeV1},
         crate::{
             clients::{Client, RawEvent, RawRequest, Resolved},
-            object::{IdToObject, Object, RequestResult},
+            object::{IdToObject, RequestResult},
             protocol_generated::{WaylandId, WlSurfaceId, WpContentTypeV1Id},
             runner::Dispatcher,
             state::{BackendOutputRef, DrmId, OutputId, State},
@@ -236,13 +244,16 @@ mod tests {
     ) -> RequestResult
     where
         K: IdToObject + Copy + Into<WaylandId>,
-        K::Object: Object,
     {
         let wire: WaylandId = id.into();
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(wire);
-        let mut object = client.grab_object(id, state);
-        let result = object.on(client, state, request(wire, opcode, args), &mut client_dispatcher);
+        let result = client.dispatch_request_for_tests(
+            id,
+            state,
+            request(wire, opcode, args),
+            &mut client_dispatcher,
+        );
         client_dispatcher.drain_post_actions(client, state);
         result
     }

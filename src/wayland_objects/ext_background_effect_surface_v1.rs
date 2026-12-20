@@ -1,11 +1,11 @@
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         ext_background_effect_surface_v1, ExtBackgroundEffectSurfaceV1Id, WaylandId, WlSurfaceId,
     },
     region::RegionValue,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{wl_display::WlDisplay, wl_surface::WlSurface},
 };
 
@@ -21,13 +21,13 @@ impl ExtBackgroundEffectSurfaceV1 {
     }
 }
 
-impl Object for ExtBackgroundEffectSurfaceV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ExtBackgroundEffectSurfaceV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -37,10 +37,11 @@ impl Object for ExtBackgroundEffectSurfaceV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             SetBlurRegion { region } => {
-                if !self.surface.exists(state) {
+                let surface_id = this.rref(state).surface;
+                if !surface_id.exists(state) {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         ext_background_effect_surface_v1::Error::SurfaceDestroyed as u32,
                         "wl_surface was destroyed",
                     );
@@ -63,10 +64,10 @@ impl Object for ExtBackgroundEffectSurfaceV1 {
                         Some(region)
                     }
                 };
-                let Some(surface) = self.surface.try_ref_mut(state) else {
+                let Some(surface) = surface_id.try_ref_mut(state) else {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         ext_background_effect_surface_v1::Error::SurfaceDestroyed as u32,
                         "wl_surface was destroyed",
                     );
@@ -78,27 +79,34 @@ impl Object for ExtBackgroundEffectSurfaceV1 {
                 // The spec makes this object inert once the surface is gone, and
                 // still removes the region on the next commit when the surface
                 // remains. Destroy itself is not a protocol error.
-                let this = client.resolve(self.id, state).unwrap();
-                if let Some(surface) = self.surface.try_ref_mut(state) {
+                let surface_id = this.rref(state).surface;
+                if let Some(surface) = surface_id.try_ref_mut(state) {
                     surface.clear_background_effect_object(this);
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        id: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        let Some(object) = client.resolve(self.id, state) else {
+        let Some(surface) = id.try_ref(state).map(|obj| obj.surface) else {
             return;
         };
-        if let Some(surface) = self.surface.try_ref_mut(state) {
-            surface.clear_background_effect_object(object);
+        if let Some(surface) = surface.try_ref_mut(state) {
+            surface.clear_background_effect_object(id);
         }
     }
 }
+
+crate::object::impl_object_for_wayland!(ExtBackgroundEffectSurfaceV1);

@@ -1,12 +1,12 @@
 use crate::{
-    clients::{Client, ClientDispatcher, EventWriter, RawRequest},
+    clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     globals::Global,
-    object::{Object, RequestResult},
+    object::{RequestResult, WaylandObject},
     protocol_generated::{
         wp_color_representation_manager_v1, wp_color_representation_surface_v1, Constants, NewId,
         WaylandId, WpColorRepresentationManagerV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         wl_display::WlDisplay, wp_color_representation_surface_v1::WpColorRepresentationSurfaceV1,
     },
@@ -82,13 +82,13 @@ impl WpColorRepresentationManagerV1 {
     }
 }
 
-impl Object for WpColorRepresentationManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpColorRepresentationManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -97,7 +97,12 @@ impl Object for WpColorRepresentationManagerV1 {
         use wp_color_representation_manager_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetSurface { id, surface } => {
                 let surface = client.resolve_or_disconnect(surface, state, dispatcher)?;
@@ -106,7 +111,7 @@ impl Object for WpColorRepresentationManagerV1 {
                     if surface.has_color_representation_object() {
                         client.send_protocol_error(
                             dispatcher,
-                            self.id.into(),
+                            this.wayland_id().into(),
                             wp_color_representation_manager_v1::Error::SurfaceExists as u32,
                             "wl_surface already has a wp_color_representation_surface_v1",
                         );
@@ -125,12 +130,14 @@ impl Object for WpColorRepresentationManagerV1 {
     }
 }
 
+crate::object::impl_object_for_wayland!(WpColorRepresentationManagerV1);
+
 #[cfg(test)]
 mod tests {
     use crate::{
         clients::{Client, RawEvent},
         globals::Globals,
-        object::{IdToObject, Object, RequestResult},
+        object::{IdToObject, RequestResult},
         protocol_generated::{
             wp_color_representation_manager_v1, wp_color_representation_surface_v1, NewId,
             WaylandId, WlBufferId, WlSubsurfaceId, WlSurfaceId, WpColorRepresentationManagerV1Id,
@@ -170,13 +177,16 @@ mod tests {
     ) -> RequestResult
     where
         K: IdToObject + Copy + Into<WaylandId>,
-        K::Object: Object,
     {
         let wire: WaylandId = id.into();
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(wire);
-        let mut object = client.grab_object(id, state);
-        object.on(client, state, request(wire, opcode, args), &mut client_dispatcher)
+        client.dispatch_request_for_tests(
+            id,
+            state,
+            request(wire, opcode, args),
+            &mut client_dispatcher,
+        )
     }
 
     fn display_error(dispatcher: &Dispatcher) -> Option<(u32, u32)> {

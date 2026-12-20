@@ -1,10 +1,10 @@
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wp_alpha_modifier_surface_v1, WaylandId, WlSurfaceId, WpAlphaModifierSurfaceV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -20,13 +20,13 @@ impl WpAlphaModifierSurfaceV1 {
     }
 }
 
-impl Object for WpAlphaModifierSurfaceV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpAlphaModifierSurfaceV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -36,10 +36,11 @@ impl Object for WpAlphaModifierSurfaceV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             SetMultiplier { factor } => {
-                let Some(surface) = self.surface.try_ref_mut(state) else {
+                let surface_id = this.rref(state).surface;
+                let Some(surface) = surface_id.try_ref_mut(state) else {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wp_alpha_modifier_surface_v1::Error::NoSurface as u32,
                         "wl_surface was destroyed",
                     );
@@ -51,34 +52,41 @@ impl Object for WpAlphaModifierSurfaceV1 {
                 // The XML raises `no_surface` for every request once `wl_surface` is gone,
                 // including this destructor. The object stays so a later request still
                 // reports `no_surface` rather than an unknown object.
-                let this = client.resolve(self.id, state).unwrap();
-                let Some(surface) = self.surface.try_ref_mut(state) else {
+                let surface_id = this.rref(state).surface;
+                let Some(surface) = surface_id.try_ref_mut(state) else {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wp_alpha_modifier_surface_v1::Error::NoSurface as u32,
                         "wl_surface was destroyed",
                     );
                     return Ok(());
                 };
                 surface.clear_alpha_modifier_object(this);
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        id: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        let Some(object) = client.resolve(self.id, state) else {
+        let Some(surface) = id.try_ref(state).map(|obj| obj.surface) else {
             return;
         };
-        if let Some(surface) = self.surface.try_ref_mut(state) {
-            surface.clear_alpha_modifier_object(object);
+        if let Some(surface) = surface.try_ref_mut(state) {
+            surface.clear_alpha_modifier_object(id);
         }
     }
 }
+
+crate::object::impl_object_for_wayland!(WpAlphaModifierSurfaceV1);

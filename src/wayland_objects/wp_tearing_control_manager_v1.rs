@@ -1,11 +1,11 @@
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wp_tearing_control_manager_v1, Constants, NewId, WaylandId, WpTearingControlManagerV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         wl_display::WlDisplay, wl_surface::WlSurface, wp_tearing_control_v1::WpTearingControlV1,
     },
@@ -42,13 +42,13 @@ pub struct WpTearingControlManagerV1 {
     id: WpTearingControlManagerV1Id,
 }
 
-impl Object for WpTearingControlManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpTearingControlManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -58,7 +58,12 @@ impl Object for WpTearingControlManagerV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetTearingControl { id, surface } => {
                 let surface = client.resolve_or_disconnect(surface, state, dispatcher)?;
@@ -67,7 +72,7 @@ impl Object for WpTearingControlManagerV1 {
                     if surface.has_tearing_control_object() {
                         client.send_protocol_error(
                             dispatcher,
-                            self.id.into(),
+                            this.wayland_id().into(),
                             wp_tearing_control_manager_v1::Error::TearingControlExists as u32,
                             "wl_surface already has a wp_tearing_control_v1 object",
                         );
@@ -86,12 +91,14 @@ impl Object for WpTearingControlManagerV1 {
     }
 }
 
+crate::object::impl_object_for_wayland!(WpTearingControlManagerV1);
+
 #[cfg(test)]
 mod tests {
     use crate::{
         clients::{Client, ClientId, RawEvent, Resolved},
         globals::Globals,
-        object::{IdToObject, Object, RequestResult},
+        object::{IdToObject, RequestResult},
         protocol_generated::{
             wl_display, wp_tearing_control_v1, NewId, WaylandId, WlRegionId, WlSubsurfaceId,
             WlSurfaceId, WpTearingControlManagerV1Id, WpTearingControlV1Id,
@@ -129,13 +136,16 @@ mod tests {
     ) -> RequestResult
     where
         K: IdToObject + Copy + Into<WaylandId>,
-        K::Object: Object,
     {
         let wire: WaylandId = id.into();
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(wire);
-        let mut object = client.grab_object(id, state);
-        object.on(client, state, request(wire, opcode, args), &mut client_dispatcher)
+        client.dispatch_request_for_tests(
+            id,
+            state,
+            request(wire, opcode, args),
+            &mut client_dispatcher,
+        )
     }
 
     fn display_error(dispatcher: &Dispatcher) -> Option<(u32, u32)> {
@@ -426,9 +436,8 @@ mod tests {
             .set_pending_presentation_hint(PresentationHint::Async);
 
         {
-            let mut control_object = client.grab_object(control, &mut state);
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            control_object.on_client_disconnect(&mut client, &mut state, &mut client_dispatcher);
+            client.dispatch_disconnect_for_tests(control, &mut state, &mut client_dispatcher);
         }
         assert!(!surface_resolved.rref(&state).has_tearing_control_object());
         dispatch(&mut client, &mut state, &mut dispatcher, surface, 6, &[]).unwrap();

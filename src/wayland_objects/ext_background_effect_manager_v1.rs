@@ -1,12 +1,12 @@
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         ext_background_effect_manager_v1, Constants, ExtBackgroundEffectManagerV1Id,
         ExtBackgroundEffectSurfaceV1Id, NewId, WaylandId,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1, wl_display::WlDisplay,
         wl_surface::WlSurface,
@@ -67,13 +67,13 @@ pub struct ExtBackgroundEffectManagerV1 {
     id: ExtBackgroundEffectManagerV1Id,
 }
 
-impl Object for ExtBackgroundEffectManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ExtBackgroundEffectManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -83,7 +83,12 @@ impl Object for ExtBackgroundEffectManagerV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetBackgroundEffect { id, surface } => {
                 let surface = client.resolve_or_disconnect(surface, state, dispatcher)?;
@@ -92,7 +97,7 @@ impl Object for ExtBackgroundEffectManagerV1 {
                     if surface.has_background_effect_object() {
                         client.send_protocol_error(
                             dispatcher,
-                            self.id.into(),
+                            this.wayland_id().into(),
                             ext_background_effect_manager_v1::Error::BackgroundEffectExists as u32,
                             "wl_surface already has an ext_background_effect_surface_v1 object",
                         );
@@ -110,6 +115,8 @@ impl Object for ExtBackgroundEffectManagerV1 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ExtBackgroundEffectManagerV1);
 
 #[cfg(test)]
 mod tests {
@@ -479,9 +486,8 @@ mod tests {
             .is_some());
 
         {
-            let mut effect_object = client.grab_object(effect, &mut state);
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            effect_object.on_client_disconnect(&mut client, &mut state, &mut client_dispatcher);
+            client.dispatch_disconnect_for_tests(effect, &mut state, &mut client_dispatcher);
         }
         assert!(!surface_resolved.rref(&state).has_background_effect_object());
         assert!(surface_resolved

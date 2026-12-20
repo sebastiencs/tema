@@ -1,12 +1,12 @@
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
     color::{alpha_from_wire, chroma_from_wire, coefficients_from_wire},
-    object::{Object, RequestResult},
+    object::{RequestResult, WaylandObject},
     protocol_generated::{
         wp_color_representation_surface_v1, WaylandId, WlSurfaceId,
         WpColorRepresentationSurfaceV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -21,10 +21,14 @@ impl WpColorRepresentationSurfaceV1 {
         Self { id, surface }
     }
 
-    fn inert(&self, client: &mut Client, dispatcher: &mut ClientDispatcher) -> RequestResult {
+    fn inert(
+        this: Resolved<WpColorRepresentationSurfaceV1Id>,
+        client: &mut Client,
+        dispatcher: &mut ClientDispatcher,
+    ) -> RequestResult {
         client.send_protocol_error(
             dispatcher,
-            self.id.into(),
+            this.wayland_id().into(),
             wp_color_representation_surface_v1::Error::Inert as u32,
             "wl_surface was destroyed",
         );
@@ -32,13 +36,13 @@ impl WpColorRepresentationSurfaceV1 {
     }
 }
 
-impl Object for WpColorRepresentationSurfaceV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpColorRepresentationSurfaceV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -47,21 +51,27 @@ impl Object for WpColorRepresentationSurfaceV1 {
         use wp_color_representation_surface_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                let this = client.resolve(self.id, state).unwrap();
-                if let Some(surface) = self.surface.try_ref_mut(state) {
+                let surface_id = this.rref(state).surface;
+                if let Some(surface) = surface_id.try_ref_mut(state) {
                     surface.clear_color_representation_object(this);
                     surface.unset_pending_representation();
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             SetAlphaMode { alpha_mode } => {
-                let Some(surface) = self.surface.try_ref_mut(state) else {
-                    return self.inert(client, dispatcher);
+                let surface_id = this.rref(state).surface;
+                let Some(surface) = surface_id.try_ref_mut(state) else {
+                    return Self::inert(this, client, dispatcher);
                 };
                 let Some(mode) = alpha_from_wire(alpha_mode) else {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wp_color_representation_surface_v1::Error::AlphaMode as u32,
                         "unsupported alpha mode",
                     );
@@ -70,13 +80,14 @@ impl Object for WpColorRepresentationSurfaceV1 {
                 surface.set_pending_alpha_mode(Some(mode));
             }
             SetCoefficientsAndRange { coefficients, range } => {
-                let Some(surface) = self.surface.try_ref_mut(state) else {
-                    return self.inert(client, dispatcher);
+                let surface_id = this.rref(state).surface;
+                let Some(surface) = surface_id.try_ref_mut(state) else {
+                    return Self::inert(this, client, dispatcher);
                 };
                 let Some(coefficients) = coefficients_from_wire(coefficients, range) else {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wp_color_representation_surface_v1::Error::Coefficients as u32,
                         "unsupported coefficients and range",
                     );
@@ -85,13 +96,14 @@ impl Object for WpColorRepresentationSurfaceV1 {
                 surface.set_pending_coefficients(Some(coefficients));
             }
             SetChromaLocation { chroma_location } => {
-                let Some(surface) = self.surface.try_ref_mut(state) else {
-                    return self.inert(client, dispatcher);
+                let surface_id = this.rref(state).surface;
+                let Some(surface) = surface_id.try_ref_mut(state) else {
+                    return Self::inert(this, client, dispatcher);
                 };
                 let Some(site) = chroma_from_wire(chroma_location) else {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wp_color_representation_surface_v1::Error::ChromaLocation as u32,
                         "invalid chroma location",
                     );
@@ -104,16 +116,18 @@ impl Object for WpColorRepresentationSurfaceV1 {
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        id: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        let Some(object) = client.resolve(self.id, state) else {
+        let Some(surface) = id.try_ref(state).map(|obj| obj.surface) else {
             return;
         };
-        if let Some(surface) = self.surface.try_ref_mut(state) {
-            surface.clear_color_representation_object(object);
+        if let Some(surface) = surface.try_ref_mut(state) {
+            surface.clear_color_representation_object(id);
         }
     }
 }
+
+crate::object::impl_object_for_wayland!(WpColorRepresentationSurfaceV1);

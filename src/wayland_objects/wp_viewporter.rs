@@ -1,9 +1,9 @@
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{wp_viewporter, Constants, NewId, WaylandId, WpViewporterId},
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{wl_surface::WlSurface, wp_viewport::WpViewport},
 };
 
@@ -38,13 +38,13 @@ pub struct WpViewporter {
     id: WpViewporterId,
 }
 
-impl Object for WpViewporter {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpViewporter {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -55,7 +55,12 @@ impl Object for WpViewporter {
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
                 use crate::wayland_objects::wl_display::WlDisplay;
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetViewport { id, surface } => {
                 let surface = client.resolve_or_disconnect(surface, state, dispatcher)?;
@@ -64,7 +69,7 @@ impl Object for WpViewporter {
                     if surface.has_viewport_object() {
                         client.send_protocol_error(
                             dispatcher,
-                            self.id.into(),
+                            this.wayland_id().into(),
                             wp_viewporter::Error::ViewportExists as u32,
                             "wl_surface already has a wp_viewport object",
                         );
@@ -81,3 +86,5 @@ impl Object for WpViewporter {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WpViewporter);
