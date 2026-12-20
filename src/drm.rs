@@ -1057,7 +1057,6 @@ impl PropertyBlobGuard {
         Self { fd, id: Some(id) }
     }
 
-    #[cfg(test)]
     fn id(&self) -> Option<u64> {
         self.id
     }
@@ -3593,6 +3592,216 @@ fn mark_crtcs_disabled_in_resources(
     }
 }
 
+struct RestoreModesetTarget<'a> {
+    in_use: &'a ConnectorInUse,
+    mode_blob_id: u64,
+    fb: control::framebuffer::Handle,
+    size: (u16, u16),
+    max_bpc: Option<ScanoutMaxBpc>,
+}
+
+fn append_modeset_request(
+    changes: &mut TaggedAtomicModeReq,
+    in_use: &ConnectorInUse,
+    mode_blob_id: u64,
+    fb: control::framebuffer::Handle,
+    (width, height): (u16, u16),
+    max_bpc: Option<ScanoutMaxBpc>,
+) {
+    let (plane, _) = in_use.primary_plane();
+    if let Some(active_prop) = in_use.crtc.active_prop {
+        changes.add_property(
+            in_use.crtc.handle,
+            active_prop,
+            control::property::Value::UnsignedRange(1),
+        );
+    }
+    if let Some(mode_id_prop) = in_use.crtc.mode_id_prop {
+        changes.add_property(
+            in_use.crtc.handle,
+            mode_id_prop,
+            control::property::Value::Blob(mode_blob_id),
+        );
+    }
+    if let Some(crtc_id_prop) = in_use.connector.crtc_id_prop {
+        changes.add_property(
+            in_use.connector.handler,
+            crtc_id_prop,
+            control::property::Value::CRTC(Some(in_use.crtc.handle)),
+        );
+    }
+    changes.add_property(
+        plane.handle,
+        plane.fb_id,
+        control::property::Value::Object(Some(fb.into())),
+    );
+    changes.add_property(
+        plane.handle,
+        plane.crtc_id,
+        control::property::Value::CRTC(Some(in_use.crtc.handle)),
+    );
+    append_primary_plane_geometry(
+        changes,
+        plane.commit_props(),
+        primary_plane_geometry(u64::from(width), u64::from(height)),
+    );
+    if let Some(property) = plane.in_fence_fd {
+        changes.add_property(plane.handle, property, control::property::Value::SignedRange(-1));
+    }
+    if let Some(property) = plane.fb_damage_clips {
+        changes.add_property(plane.handle, property, control::property::Value::Blob(0));
+    }
+    for extra in &in_use.planes {
+        if extra.handle == plane.handle {
+            continue;
+        }
+        detach_plane(changes, extra.handle, extra.fb_id, extra.crtc_id);
+    }
+    if let Some(setting) = max_bpc {
+        changes.add_property(
+            setting.connector,
+            setting.property,
+            control::property::Value::UnsignedRange(setting.bits),
+        );
+    }
+    if let Some((prop, good)) = in_use.connector.link_status_reset() {
+        changes.add_property(
+            in_use.connector.handler,
+            prop,
+            control::property::Value::Unknown(good),
+        );
+    }
+}
+
+/// Build a combined multi-CRTC restore `TaggedAtomicModeReq` in exact overwrite order:
+/// 1. `build_crtc_reset_request(disabled_crtcs, crtcs, connectors, planes)` (switches off unused/disabled CRTCs),
+/// 2. unroute (`CRTC_ID = None`) every connector in `connectors` whose `current_crtc` is in `restored_crtcs`
+///    and whose `handler` is NOT in `restored_connectors` (prevents EINVAL from foreign connectors left on a restored CRTC),
+/// 3. detach every foreign plane in `planes` whose `crtc_handle` is in `restored_crtcs`
+///    and whose `handle` is NOT in that CRTC's `in_use.planes`,
+/// 4. append `append_modeset_request` for every target in `restored` (overwriting any prior clear on restored objects).
+fn build_multi_crtc_restore_request(
+    crtcs: &BTreeMap<crtc::Handle, Crtc>,
+    connectors: &BTreeMap<connector::Handle, Connector>,
+    planes: &BTreeMap<plane::Handle, Plane>,
+    disabled_crtcs: &BTreeSet<crtc::Handle>,
+    restored: &[RestoreModesetTarget<'_>],
+) -> TaggedAtomicModeReq {
+    let mut changes = build_crtc_reset_request(disabled_crtcs, crtcs, connectors, planes);
+    let restored_crtcs: BTreeSet<crtc::Handle> = restored
+        .iter()
+        .map(|target| target.in_use.crtc.handle)
+        .collect();
+    let restored_connectors: BTreeSet<connector::Handle> = restored
+        .iter()
+        .map(|target| target.in_use.connector.handler)
+        .collect();
+    let restored_owned_planes: BTreeMap<crtc::Handle, HashSet<plane::Handle>> = restored
+        .iter()
+        .map(|target| {
+            (
+                target.in_use.crtc.handle,
+                target
+                    .in_use
+                    .planes
+                    .iter()
+                    .map(|plane| plane.handle)
+                    .collect(),
+            )
+        })
+        .collect();
+    for connector in connectors.values() {
+        let foreign_on_restored = connector
+            .current_crtc
+            .is_some_and(|crtc| restored_crtcs.contains(&crtc))
+            && !restored_connectors.contains(&connector.handler);
+        if let (true, Some(crtc_id_prop)) = (foreign_on_restored, connector.crtc_id_prop) {
+            changes.add_property(
+                connector.handler,
+                crtc_id_prop,
+                control::property::Value::CRTC(None),
+            );
+        }
+    }
+    for plane in planes.values() {
+        let Some(crtc_handle) = plane.crtc_handle else {
+            continue;
+        };
+        if let Some(owned) = restored_owned_planes.get(&crtc_handle) {
+            if !owned.contains(&plane.handle) {
+                detach_plane(&mut changes, plane.handle, plane.fb_id, plane.crtc_id);
+            }
+        }
+    }
+    for target in restored {
+        append_modeset_request(
+            &mut changes,
+            target.in_use,
+            target.mode_blob_id,
+            target.fb,
+            target.size,
+            target.max_bpc,
+        );
+    }
+    changes
+}
+
+/// CRTCs that must be switched off via a blocking `ALLOW_MODESET` reset commit before
+/// deferred per-output `PendingModeset` frames run:
+/// - any unused/disabled CRTC in `crtcs` (not in `restored_crtcs`) that is currently active, routed, or has attached planes
+///   (reusing `active_or_routed_crtcs_excluding`);
+/// - any restored CRTC whose connector is currently routed to a DIFFERENT CRTC in `connectors`,
+///   or that currently has a DIFFERENT connector routed to it, or foreign planes attached (preventing cross-CRTC EINVAL on per-output commits).
+fn restore_crtcs_to_reset(
+    crtcs: &BTreeMap<crtc::Handle, Crtc>,
+    connectors: &BTreeMap<connector::Handle, Connector>,
+    planes: &BTreeMap<plane::Handle, Plane>,
+    restored_assignments: &[(crtc::Handle, connector::Handle)],
+    restored_owned_planes: &BTreeMap<crtc::Handle, HashSet<plane::Handle>>,
+) -> BTreeSet<crtc::Handle> {
+    let restored_crtcs: BTreeSet<crtc::Handle> =
+        restored_assignments.iter().map(|(crtc, _)| *crtc).collect();
+    let restored_by_crtc: BTreeMap<crtc::Handle, connector::Handle> =
+        restored_assignments.iter().copied().collect();
+    let mut reset = active_or_routed_crtcs_excluding(crtcs, connectors, planes, &restored_crtcs);
+    for &(restored_crtc, restored_connector) in restored_assignments {
+        if let Some(current) = connectors
+            .get(&restored_connector)
+            .and_then(|c| c.current_crtc)
+        {
+            if current != restored_crtc {
+                reset.insert(restored_crtc);
+                if crtcs.contains_key(&current) {
+                    reset.insert(current);
+                }
+            }
+        }
+    }
+    for connector in connectors.values() {
+        let Some(crtc) = connector.current_crtc else {
+            continue;
+        };
+        if let Some(&expected_connector) = restored_by_crtc.get(&crtc) {
+            if connector.handler != expected_connector {
+                reset.insert(crtc);
+            }
+        }
+    }
+    for plane in planes.values() {
+        let Some(crtc) = plane.crtc_handle else {
+            continue;
+        };
+        if restored_crtcs.contains(&crtc)
+            && restored_owned_planes
+                .get(&crtc)
+                .is_none_or(|owned| !owned.contains(&plane.handle))
+        {
+            reset.insert(crtc);
+        }
+    }
+    reset
+}
+
 /// Return `(handle, fb_id, crtc_id)` for every non-primary plane in `in_use.planes`,
 /// optionally including the claimed cursor plane.
 fn stale_non_primary_planes(
@@ -4789,22 +4998,222 @@ impl Drm {
         let crtc_ids: Vec<u32> = self
             .outputs
             .iter()
-            .filter(|(_, output)| !output.layout_disabled)
+            .filter(|(_, output)| !output.layout_disabled && !output.unplugged)
             .map(|(id, _)| *id)
             .collect();
-        crtc_ids
-            .into_iter()
-            .map(|crtc_id| (crtc_id, self.restore_output(crtc_id)))
-            .collect()
-    }
+        if crtc_ids.is_empty() {
+            return Vec::new();
+        }
+        self.resources = match Self::list_resources(&self.fd) {
+            Ok(res) => res,
+            Err(err) => {
+                return crtc_ids
+                    .into_iter()
+                    .map(|id| (id, Err(OutputRestoreError::Refresh(err.clone()))))
+                    .collect();
+            }
+        };
 
-    fn restore_output(
-        &mut self,
-        drm_crtc_id: u32,
-    ) -> Result<(Vec<SubmissionPresentationFeedback>, Option<u64>), OutputRestoreError> {
-        self.refresh_retained_output(drm_crtc_id)
-            .map_err(OutputRestoreError::Refresh)?;
-        self.arm_crtc_restore(drm_crtc_id)
+        let mut results: BTreeMap<
+            u32,
+            Result<(Vec<SubmissionPresentationFeedback>, Option<u64>), OutputRestoreError>,
+        > = BTreeMap::new();
+        let mut candidates: Vec<(u32, PropertyBlobGuard)> = Vec::new();
+
+        // Phase A: refresh & stage per candidate.
+        for crtc_id in crtc_ids {
+            if let Err(err) = self.refresh_retained_output_from_resources(crtc_id) {
+                results.insert(crtc_id, Err(OutputRestoreError::Refresh(err)));
+                continue;
+            }
+            self.install_staged_mode(crtc_id);
+            let drm_mode = {
+                let Some(output) = self.output_mut(crtc_id) else {
+                    results.insert(
+                        crtc_id,
+                        Err(OutputRestoreError::Refresh("missing DRM output".into())),
+                    );
+                    continue;
+                };
+                output.scanout_max_bpc = output
+                    .render_buffer()
+                    .bo
+                    .dmabuf()
+                    .and_then(|d| scanout_max_bpc(&output.in_use, d.format.drm));
+                output.drm_mode
+            };
+            if OutputMode::from_drm_mode(&drm_mode).is_none() {
+                results.insert(
+                    crtc_id,
+                    Err(OutputRestoreError::Refresh("unsupported retained DRM mode".into())),
+                );
+                continue;
+            }
+            let blob = match self
+                .fd
+                .create_property_blob(&Self::modeinfo_from_mode(drm_mode))
+            {
+                Ok(blob) => blob,
+                Err(err) => {
+                    results.insert(
+                        crtc_id,
+                        Err(OutputRestoreError::Refresh(format!("mode blob: {err}"))),
+                    );
+                    continue;
+                }
+            };
+            let control::property::Value::Blob(mode_blob_id) = blob else {
+                results.insert(
+                    crtc_id,
+                    Err(OutputRestoreError::Refresh("mode blob id missing".into())),
+                );
+                continue;
+            };
+            candidates.push((crtc_id, PropertyBlobGuard::new(self.fd.clone(), mode_blob_id)));
+        }
+
+        fn target_for(output: &DrmOutput, mode_blob_id: u64) -> RestoreModesetTarget<'_> {
+            RestoreModesetTarget {
+                in_use: &output.in_use,
+                mode_blob_id,
+                fb: output.render_buffer().drm_fb.id(),
+                size: output.drm_mode.size(),
+                max_bpc: output.scanout_max_bpc,
+            }
+        }
+
+        // Phase B: combined multi-CRTC TEST_ONLY with greedy incremental fallback.
+        let passing = if candidates.is_empty() {
+            Vec::new()
+        } else {
+            let candidate_crtcs: BTreeSet<crtc::Handle> = candidates
+                .iter()
+                .map(|(crtc_id, _)| self.outputs[crtc_id].in_use.crtc.handle)
+                .collect();
+            let disabled_crtcs = active_or_routed_crtcs_excluding(
+                &self.resources.crtcs,
+                &self.resources.connectors,
+                &self.resources.planes,
+                &candidate_crtcs,
+            );
+            let targets: Vec<RestoreModesetTarget<'_>> = candidates
+                .iter()
+                .map(|(crtc_id, guard)| {
+                    target_for(&self.outputs[crtc_id], guard.id().expect("mode blob id"))
+                })
+                .collect();
+            let req = build_multi_crtc_restore_request(
+                &self.resources.crtcs,
+                &self.resources.connectors,
+                &self.resources.planes,
+                &disabled_crtcs,
+                &targets,
+            );
+            let combined = self.fd.atomic_commit_tagged(
+                control::AtomicCommitFlags::ALLOW_MODESET | control::AtomicCommitFlags::TEST_ONLY,
+                req,
+                0,
+            );
+            if combined.is_ok() {
+                candidates
+            } else {
+                let mut passing: Vec<(u32, PropertyBlobGuard)> = Vec::new();
+                for (crtc_id, guard) in candidates {
+                    let mut keep: BTreeSet<crtc::Handle> = passing
+                        .iter()
+                        .map(|(id, _)| self.outputs[id].in_use.crtc.handle)
+                        .collect();
+                    keep.insert(self.outputs[&crtc_id].in_use.crtc.handle);
+                    let disabled = active_or_routed_crtcs_excluding(
+                        &self.resources.crtcs,
+                        &self.resources.connectors,
+                        &self.resources.planes,
+                        &keep,
+                    );
+                    let mut trial_targets: Vec<RestoreModesetTarget<'_>> = passing
+                        .iter()
+                        .map(|(id, g)| target_for(&self.outputs[id], g.id().expect("mode blob id")))
+                        .collect();
+                    trial_targets.push(target_for(
+                        &self.outputs[&crtc_id],
+                        guard.id().expect("mode blob id"),
+                    ));
+                    let req = build_multi_crtc_restore_request(
+                        &self.resources.crtcs,
+                        &self.resources.connectors,
+                        &self.resources.planes,
+                        &disabled,
+                        &trial_targets,
+                    );
+                    match self.fd.atomic_commit_tagged(
+                        control::AtomicCommitFlags::ALLOW_MODESET
+                            | control::AtomicCommitFlags::TEST_ONLY,
+                        req,
+                        0,
+                    ) {
+                        Ok(()) => passing.push((crtc_id, guard)),
+                        Err(err) => {
+                            results
+                                .insert(crtc_id, Err(OutputRestoreError::Modeset(err.to_string())));
+                        }
+                    }
+                }
+                passing
+            }
+        };
+
+        // Phase C: reset unused or conflicting CRTCs before deferred per-output commits.
+        let passing_assignments: Vec<(crtc::Handle, connector::Handle)> = passing
+            .iter()
+            .map(|(crtc_id, _)| {
+                let output = &self.outputs[crtc_id];
+                (output.in_use.crtc.handle, output.in_use.connector.handler)
+            })
+            .collect();
+        let passing_owned_planes: BTreeMap<crtc::Handle, HashSet<plane::Handle>> = passing
+            .iter()
+            .map(|(crtc_id, _)| {
+                let output = &self.outputs[crtc_id];
+                (output.in_use.crtc.handle, output.in_use.planes.iter().map(|p| p.handle).collect())
+            })
+            .collect();
+        let reset = restore_crtcs_to_reset(
+            &self.resources.crtcs,
+            &self.resources.connectors,
+            &self.resources.planes,
+            &passing_assignments,
+            &passing_owned_planes,
+        );
+        if !reset.is_empty() {
+            let req = build_crtc_reset_request(
+                &reset,
+                &self.resources.crtcs,
+                &self.resources.connectors,
+                &self.resources.planes,
+            );
+            match self
+                .fd
+                .atomic_commit_tagged(control::AtomicCommitFlags::ALLOW_MODESET, req, 0)
+            {
+                Ok(()) => mark_crtcs_disabled_in_resources(
+                    &mut self.resources.crtcs,
+                    &mut self.resources.connectors,
+                    &mut self.resources.planes,
+                    &reset,
+                ),
+                Err(err) => {
+                    log::warn!("failed to reset conflicting/unused CRTCs before restore: {err:?}");
+                }
+            }
+        }
+
+        // Phase D: arm passing candidates.
+        for (crtc_id, mut guard) in passing {
+            let mode_blob_id = guard.disarm().expect("mode blob id");
+            results.insert(crtc_id, self.arm_tested_crtc_restore(crtc_id, mode_blob_id));
+        }
+
+        results.into_iter().collect()
     }
 
     /// TEST_ONLY a full CRTC + connector + primary plane modeset and leave it for the next rendered frame. Used by the VT restore and by power-on.
@@ -5248,65 +5657,84 @@ impl Drm {
         let _ = self.fd.destroy_property_blob(mode_blob_id);
     }
 
-    fn refresh_retained_output(&mut self, drm_crtc_id: u32) -> Result<(), String> {
-        let (connector_handle, retained_mode, crtc_handle, plane_handle) = {
+    fn refresh_retained_output_from_resources(&mut self, drm_crtc_id: u32) -> Result<(), String> {
+        let (
+            connector_handle,
+            retained_mode,
+            crtc_handle,
+            primary_plane_handle,
+            cursor_plane_handle,
+        ) = {
             let output = self
                 .output(drm_crtc_id)
                 .ok_or_else(|| "missing DRM output".to_string())?;
             let (plane, _) = output.in_use.primary_plane();
             (
                 output.in_use.connector.handler,
-                Some(output.drm_mode),
+                output.drm_mode,
                 output.in_use.crtc.handle,
                 plane.handle,
+                output.in_use.cursor_plane().map(|p| p.handle),
             )
         };
-        let info = self
-            .fd
-            .get_connector(connector_handle, true)
-            .map_err(|error| format!("connector refresh: {error}"))?;
-        let connected = matches!(info.state(), connector::State::Connected);
-        let advertised = retained_mode.is_some_and(|mode| {
-            info.modes()
+        let connector = self.resources.connectors.get(&connector_handle);
+        let connected = connector
+            .is_some_and(|c| matches!(c.state, connector::State::Connected) && !c.non_desktop);
+        let advertised = connector.is_some_and(|c| {
+            c.modes
                 .iter()
-                .any(|candidate| candidate.size() == mode.size())
+                .any(|candidate| same_drm_mode(candidate, &retained_mode))
         });
-        if let Some(reason) =
-            Self::retained_assignment_failure(connected, retained_mode.is_some(), advertised)
-        {
+        if let Some(reason) = Self::retained_assignment_failure(connected, true, advertised) {
             return Err(reason.into());
         }
-        let crtc_props = Self::readable_properties(&self.fd, crtc_handle)?;
-        let plane_props = Self::readable_properties(&self.fd, plane_handle)?;
-        let connector_props = Self::readable_properties(&self.fd, connector_handle)?;
-        let active_prop = crtc_props
-            .get("ACTIVE")
-            .map(|(_, info)| info.handle())
-            .ok_or_else(|| "CRTC has no ACTIVE property".to_string())?;
-        let mode_id_prop = crtc_props
-            .get("MODE_ID")
-            .map(|(_, info)| info.handle())
-            .ok_or_else(|| "CRTC has no MODE_ID property".to_string())?;
-        let fb_id = plane_props
-            .get("FB_ID")
-            .map(|(_, info)| info.handle())
-            .ok_or_else(|| "primary plane has no FB_ID property".to_string())?;
-        let plane_crtc = plane_props
-            .get("CRTC_ID")
-            .map(|(_, info)| info.handle())
-            .ok_or_else(|| "primary plane has no CRTC_ID property".to_string())?;
-        let connector_crtc = connector_props
-            .get("CRTC_ID")
-            .map(|(_, info)| info.handle())
-            .ok_or_else(|| "connector has no CRTC_ID property".to_string())?;
+        let connector = connector.expect("connected implies connector exists");
+        if connector.crtc_id_prop.is_none() {
+            return Err("connector has no CRTC_ID property".into());
+        }
+        let crtc = self
+            .resources
+            .crtcs
+            .get(&crtc_handle)
+            .ok_or_else(|| "missing DRM CRTC".to_string())?;
+        if crtc.active_prop.is_none() {
+            return Err("CRTC has no ACTIVE property".into());
+        }
+        if crtc.mode_id_prop.is_none() {
+            return Err("CRTC has no MODE_ID property".into());
+        }
+        let plane = self
+            .resources
+            .planes
+            .get(&primary_plane_handle)
+            .ok_or_else(|| "missing primary plane".to_string())?;
+        if !plane.formats.contains_key(&DrmFourcc::Xrgb8888) {
+            return Err("primary plane no longer supports XRGB8888".into());
+        }
+        let refreshed_cursor =
+            cursor_plane_handle.and_then(|ch| self.resources.planes.get(&ch).cloned());
+        let connector = connector.clone();
+        let crtc_active_prop = crtc.active_prop;
+        let crtc_mode_id_prop = crtc.mode_id_prop;
+        let crtc_color = crtc.color.clone();
+        let crtc_vrr_enabled_prop = crtc.vrr_enabled_prop;
+        let crtc_current_mode = crtc.current_mode;
+        let plane = plane.clone();
+
         let output = self.output_mut(drm_crtc_id).unwrap();
-        output.in_use.connector.state = info.state();
-        output.in_use.crtc.active_prop = Some(active_prop);
-        output.in_use.crtc.mode_id_prop = Some(mode_id_prop);
-        output.in_use.connector.crtc_id_prop = Some(connector_crtc);
-        let plane = &mut output.in_use.planes[output.in_use.primary_plane_index];
-        plane.fb_id = fb_id;
-        plane.crtc_id = plane_crtc;
+        output.in_use.connector = connector;
+        output.in_use.crtc.active_prop = crtc_active_prop;
+        output.in_use.crtc.mode_id_prop = crtc_mode_id_prop;
+        output.in_use.crtc.color = crtc_color;
+        output.in_use.crtc.vrr_enabled_prop = crtc_vrr_enabled_prop;
+        output.in_use.crtc.current_mode = crtc_current_mode;
+        let primary_idx = output.in_use.primary_plane_index;
+        output.in_use.planes[primary_idx] = plane;
+        if let (Some(cursor_idx), Some(cursor_plane)) =
+            (output.in_use.cursor_plane_index, refreshed_cursor)
+        {
+            output.in_use.planes[cursor_idx] = cursor_plane;
+        }
         Ok(())
     }
 
@@ -5382,69 +5810,14 @@ impl Drm {
         max_bpc: Option<ScanoutMaxBpc>,
     ) -> TaggedAtomicModeReq {
         let mut changes = TaggedAtomicModeReq::new();
-        let (plane, _) = output.in_use.primary_plane();
-        if let Some(active_prop) = output.in_use.crtc.active_prop {
-            changes.add_property(
-                output.in_use.crtc.handle,
-                active_prop,
-                control::property::Value::UnsignedRange(1),
-            );
-        }
-        if let Some(mode_id_prop) = output.in_use.crtc.mode_id_prop {
-            changes.add_property(
-                output.in_use.crtc.handle,
-                mode_id_prop,
-                control::property::Value::Blob(mode_blob_id),
-            );
-        }
-        if let Some(crtc_id_prop) = output.in_use.connector.crtc_id_prop {
-            changes.add_property(
-                output.in_use.connector.handler,
-                crtc_id_prop,
-                control::property::Value::CRTC(Some(output.in_use.crtc.handle)),
-            );
-        }
-        changes.add_property(
-            plane.handle,
-            plane.fb_id,
-            control::property::Value::Object(Some(fb.into())),
-        );
-        changes.add_property(
-            plane.handle,
-            plane.crtc_id,
-            control::property::Value::CRTC(Some(output.in_use.crtc.handle)),
-        );
-        append_primary_plane_geometry(
+        append_modeset_request(
             &mut changes,
-            plane.commit_props(),
-            primary_plane_geometry(u64::from(width), u64::from(height)),
+            &output.in_use,
+            mode_blob_id,
+            fb,
+            (width, height),
+            max_bpc,
         );
-        if let Some(property) = plane.in_fence_fd {
-            changes.add_property(plane.handle, property, control::property::Value::SignedRange(-1));
-        }
-        if let Some(property) = plane.fb_damage_clips {
-            changes.add_property(plane.handle, property, control::property::Value::Blob(0));
-        }
-        for extra in &output.in_use.planes {
-            if extra.handle == plane.handle {
-                continue;
-            }
-            detach_plane(&mut changes, extra.handle, extra.fb_id, extra.crtc_id);
-        }
-        if let Some(setting) = max_bpc {
-            changes.add_property(
-                setting.connector,
-                setting.property,
-                control::property::Value::UnsignedRange(setting.bits),
-            );
-        }
-        if let Some((prop, good)) = output.in_use.connector.link_status_reset() {
-            changes.add_property(
-                output.in_use.connector.handler,
-                prop,
-                control::property::Value::Unknown(good),
-            );
-        }
         changes
     }
 
@@ -11278,7 +11651,11 @@ pub(crate) fn quiesce_output(
         return;
     };
     let (feedbacks, damage_blob) = {
-        let Some(output) = state.drm.get_mut(drm_id).output_mut(drm_crtc_id) else {
+        let Some(output) = state
+            .drm
+            .try_get_mut(drm_id)
+            .and_then(|drm| drm.output_mut(drm_crtc_id))
+        else {
             return;
         };
         output.pipeline.quiesce()
@@ -20595,16 +20972,18 @@ mod crtc_assignment_tests {
         num::NonZeroU32,
     };
 
-    use drm::control::{connector, crtc, plane, property, AtomicCommitFlags, ModeTypeFlags};
+    use drm::control::{
+        connector, crtc, framebuffer, plane, property, AtomicCommitFlags, ModeTypeFlags,
+    };
 
     use super::{
         append_cursor_hotspot_properties, append_pending_crtc_properties, assign_crtcs,
-        crtcs_to_reset, filter_supported_connector_modes, intersect_scanout_modifiers,
-        known_format, output_disable_request, output_pause_reset_plan, scanout_max_bpc,
-        stale_non_primary_planes, Connector, ConnectorHdrProperties, ConnectorInUse,
-        ConnectorLinkStatus, ConnectorMaxBpc, Crtc, CrtcChoice, CrtcColorProperties, Drm,
-        DrmFourcc, Geometry, Modifier, PendingCrtcCommit, Plane, PlaneFormat, PlaneType, Property,
-        TaggedAtomicModeReq,
+        build_multi_crtc_restore_request, crtcs_to_reset, filter_supported_connector_modes,
+        intersect_scanout_modifiers, known_format, output_disable_request, output_pause_reset_plan,
+        restore_crtcs_to_reset, scanout_max_bpc, stale_non_primary_planes, Connector,
+        ConnectorHdrProperties, ConnectorInUse, ConnectorLinkStatus, ConnectorMaxBpc, Crtc,
+        CrtcChoice, CrtcColorProperties, Drm, DrmFourcc, Geometry, Modifier, PendingCrtcCommit,
+        Plane, PlaneFormat, PlaneType, Property, RestoreModesetTarget, TaggedAtomicModeReq,
     };
 
     fn raw(id: u32) -> NonZeroU32 {
@@ -21639,6 +22018,188 @@ mod crtc_assignment_tests {
             },
         );
         assert_eq!(req_prop_value(&without_reset, 7, 990), None);
+    }
+
+    #[test]
+    fn build_multi_crtc_restore_request_combines_restored_crtcs_and_disables_unused_and_foreign_planes(
+    ) {
+        use connector::State::{Connected, Disconnected};
+
+        // Restored CRTCs: 40 (primary 140, connector 7) and 41 (primary 141, connector 8).
+        // Unused active CRTC: 42 (primary 142 attached, disconnected connector 9 routed).
+        // Foreign connector 10 still routed to restored CRTC 40.
+        // Foreign overlay plane 340 still attached to restored CRTC 40 (not in in_use40.planes).
+        let (_, p40) = test_primary_plane(140);
+        let (_, p41) = test_primary_plane(141);
+        let (_, mut p42) = test_primary_plane(142);
+        p42.crtc_handle = Some(crtc_handle(42));
+        let (_, foreign_overlay) =
+            test_typed_plane(340, PlaneType::Overlay, DrmFourcc::Xrgb8888, Some(crtc_handle(40)));
+        let planes: BTreeMap<_, _> = [
+            (p40.handle, p40.clone()),
+            (p41.handle, p41.clone()),
+            (p42.handle, p42),
+            (foreign_overlay.handle, foreign_overlay),
+        ]
+        .into_iter()
+        .collect();
+
+        let (_, c40) = test_crtc(40, 0, true, 140);
+        let (_, c41) = test_crtc(41, 1, true, 141);
+        let (_, c42) = test_crtc(42, 2, true, 142);
+        let crtcs: BTreeMap<_, _> =
+            [(c40.handle, c40.clone()), (c41.handle, c41.clone()), (c42.handle, c42)]
+                .into_iter()
+                .collect();
+
+        let (_, conn7) = test_connector(7, Connected, &[40], Some(40));
+        let (_, conn8) = test_connector(8, Connected, &[41], Some(41));
+        let (_, conn9) = test_connector(9, Disconnected, &[42], Some(42));
+        let (_, conn10) = test_connector(10, Disconnected, &[40], Some(40));
+        let connectors: BTreeMap<_, _> = [
+            (conn7.handler, conn7.clone()),
+            (conn8.handler, conn8.clone()),
+            (conn9.handler, conn9),
+            (conn10.handler, conn10),
+        ]
+        .into_iter()
+        .collect();
+
+        let in_use40 = ConnectorInUse {
+            crtc: c40,
+            connector: conn7,
+            planes: vec![p40],
+            primary_plane_index: 0,
+            cursor_plane_index: None,
+        };
+        let in_use41 = ConnectorInUse {
+            crtc: c41,
+            connector: conn8,
+            planes: vec![p41],
+            primary_plane_index: 0,
+            cursor_plane_index: None,
+        };
+        let targets = [
+            RestoreModesetTarget {
+                in_use: &in_use40,
+                mode_blob_id: 700,
+                fb: framebuffer::Handle::from(raw(501)),
+                size: (1920, 1080),
+                max_bpc: None,
+            },
+            RestoreModesetTarget {
+                in_use: &in_use41,
+                mode_blob_id: 701,
+                fb: framebuffer::Handle::from(raw(502)),
+                size: (2560, 1440),
+                max_bpc: None,
+            },
+        ];
+        let disabled = BTreeSet::from([crtc_handle(42)]);
+        let req =
+            build_multi_crtc_restore_request(&crtcs, &connectors, &planes, &disabled, &targets);
+
+        // Unused CRTC 42 disabled, connector 9 unrouted, plane 142 detached.
+        assert_eq!(req_prop_value(&req, 42, 900), Some(0));
+        assert_eq!(req_prop_value(&req, 42, 901), Some(0));
+        assert_eq!(req_prop_value(&req, 9, 930), Some(0));
+        assert_eq!(req_prop_value(&req, 142, 920), Some(0));
+        assert_eq!(req_prop_value(&req, 142, 921), Some(0));
+
+        // Foreign connector 10 unrouted and foreign overlay 340 detached from CRTC 40.
+        assert_eq!(req_prop_value(&req, 10, 930), Some(0));
+        assert_eq!(req_prop_value(&req, 340, 920), Some(0));
+        assert_eq!(req_prop_value(&req, 340, 921), Some(0));
+
+        // Both restored CRTCs programmed with ACTIVE=1, MODE_ID, CRTC_ID, primary FB & CRTC.
+        assert_eq!(req_prop_value(&req, 40, 900), Some(1));
+        assert_eq!(req_prop_value(&req, 40, 901), Some(700));
+        assert_eq!(req_prop_value(&req, 7, 930), Some(40));
+        assert_eq!(req_prop_value(&req, 140, 920), Some(501));
+        assert_eq!(req_prop_value(&req, 140, 921), Some(40));
+
+        assert_eq!(req_prop_value(&req, 41, 900), Some(1));
+        assert_eq!(req_prop_value(&req, 41, 901), Some(701));
+        assert_eq!(req_prop_value(&req, 8, 930), Some(41));
+        assert_eq!(req_prop_value(&req, 141, 920), Some(502));
+        assert_eq!(req_prop_value(&req, 141, 921), Some(41));
+    }
+
+    #[test]
+    fn restore_crtcs_to_reset_detects_unused_active_swapped_routing_and_foreign_planes() {
+        use connector::State::Connected;
+
+        let (_, mut p40) = test_primary_plane(140);
+        p40.crtc_handle = Some(crtc_handle(40));
+        let (_, mut p41) = test_primary_plane(141);
+        p41.crtc_handle = Some(crtc_handle(41));
+        let planes: BTreeMap<_, _> = [(p40.handle, p40.clone()), (p41.handle, p41.clone())]
+            .into_iter()
+            .collect();
+
+        let (_, c40) = test_crtc(40, 0, true, 140);
+        let (_, c41) = test_crtc(41, 1, true, 141);
+        let crtcs: BTreeMap<_, _> = [(c40.handle, c40), (c41.handle, c41)].into_iter().collect();
+
+        let (h7, conn7) = test_connector(7, Connected, &[40, 41], Some(40));
+        let (h8, conn8) = test_connector(8, Connected, &[40, 41], Some(41));
+        let connectors: BTreeMap<_, _> = [(h7, conn7), (h8, conn8)].into_iter().collect();
+
+        let assignments = [(crtc_handle(40), h7), (crtc_handle(41), h8)];
+        let owned_planes = BTreeMap::from([
+            (crtc_handle(40), HashSet::from([p40.handle])),
+            (crtc_handle(41), HashSet::from([p41.handle])),
+        ]);
+
+        // (a) Clean matching restore returns empty reset set.
+        assert!(restore_crtcs_to_reset(&crtcs, &connectors, &planes, &assignments, &owned_planes)
+            .is_empty());
+
+        // (b) Unused active CRTC 42 is included.
+        let mut crtcs_with_unused = crtcs.clone();
+        let (_, c42) = test_crtc(42, 2, true, 142);
+        crtcs_with_unused.insert(c42.handle, c42);
+        assert_eq!(
+            restore_crtcs_to_reset(
+                &crtcs_with_unused,
+                &connectors,
+                &planes,
+                &assignments,
+                &owned_planes
+            ),
+            BTreeSet::from([crtc_handle(42)])
+        );
+
+        // (c) Swapped connector routing (connector 7 on CRTC 41 while retained on CRTC 40)
+        // includes both conflicting CRTCs.
+        let mut swapped_connectors = connectors.clone();
+        swapped_connectors.get_mut(&h7).unwrap().current_crtc = Some(crtc_handle(41));
+        assert_eq!(
+            restore_crtcs_to_reset(
+                &crtcs,
+                &swapped_connectors,
+                &planes,
+                &[(crtc_handle(40), h7)],
+                &BTreeMap::from([(crtc_handle(40), HashSet::from([p40.handle]))]),
+            ),
+            BTreeSet::from([crtc_handle(40), crtc_handle(41)])
+        );
+
+        // (d) Foreign overlay plane attached to a restored CRTC includes that CRTC.
+        let mut planes_with_foreign = planes.clone();
+        let (overlay_handle, overlay) =
+            test_typed_plane(340, PlaneType::Overlay, DrmFourcc::Xrgb8888, Some(crtc_handle(40)));
+        planes_with_foreign.insert(overlay_handle, overlay);
+        assert_eq!(
+            restore_crtcs_to_reset(
+                &crtcs,
+                &connectors,
+                &planes_with_foreign,
+                &assignments,
+                &owned_planes
+            ),
+            BTreeSet::from([crtc_handle(40)])
+        );
     }
 }
 

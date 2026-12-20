@@ -136,6 +136,7 @@ pub enum UdevAction {
     FinalizeOutputRemoval {
         drm_id: DrmId,
         drm_crtc_id: u32,
+        retry_plugged: bool,
     },
     /// Logind asked this session to stop using `devnum`.
     PauseDevice {
@@ -222,15 +223,19 @@ impl Model for Udev {
                     state, dispatcher,
                 );
             }
-            UdevAction::FinalizeOutputRemoval { drm_id, drm_crtc_id } => {
+            UdevAction::FinalizeOutputRemoval { drm_id, drm_crtc_id, retry_plugged } => {
                 let Some(drm) = state.drm.try_get_mut(drm_id) else {
                     return Ok(());
                 };
                 drm.drop_unplugged_output(drm_crtc_id);
                 // A monitor plugged in with the same event had to wait for this CRTC.
-                if let Some(devnum) = drm.devnum() {
-                    if self.drm_change_allowed(devnum, state) && !dispatcher.shutdown_requested() {
-                        self.add_plugged_outputs(drm_id, devnum, state, dispatcher);
+                if retry_plugged {
+                    if let Some(devnum) = drm.devnum() {
+                        if self.drm_change_allowed(devnum, state)
+                            && !dispatcher.shutdown_requested()
+                        {
+                            self.add_plugged_outputs(drm_id, devnum, state, dispatcher);
+                        }
                     }
                 }
             }
@@ -456,15 +461,7 @@ impl Udev {
         };
         let retrain_crtcs = self.remove_unplugged_outputs(drm_id, devnum, true, state, dispatcher);
         self.add_plugged_outputs(drm_id, devnum, state, dispatcher);
-        let changed_outputs = sync_output_nodes_for_backend(state, drm_id);
-        crate::drm::request_output_color_redraws(state, dispatcher);
-        for output_id in changed_outputs {
-            dispatcher.dispatch_to(
-                crate::scheduler::output_scheduler_id(output_id),
-                crate::scheduler::OutputSchedulerAction::ModeUpdated,
-            );
-            dispatcher.dispatch(ClientManagerAction::OutputStateChanged { output_id });
-        }
+        Self::sync_and_notify_output_nodes(state, drm_id, dispatcher);
         for crtc_id in retrain_crtcs {
             if let Some(output_id) = state.output_id_for_drm_crtc(drm_id, crtc_id) {
                 state.force_output_redraw(output_id);
@@ -477,6 +474,51 @@ impl Udev {
             }
         }
         sync_color_control_globals(state, dispatcher);
+    }
+
+    fn sync_and_notify_output_nodes(state: &mut State, drm_id: DrmId, dispatcher: &mut Dispatcher) {
+        let changed_outputs = sync_output_nodes_for_backend(state, drm_id);
+        crate::drm::request_output_color_redraws(state, dispatcher);
+        for output_id in changed_outputs {
+            dispatcher.dispatch_to(
+                crate::scheduler::output_scheduler_id(output_id),
+                crate::scheduler::OutputSchedulerAction::ModeUpdated,
+            );
+            dispatcher.dispatch(ClientManagerAction::OutputStateChanged { output_id });
+        }
+    }
+
+    fn teardown_unplugged_crtc(
+        &mut self,
+        drm_id: DrmId,
+        devnum: libc::dev_t,
+        drm_crtc_id: u32,
+        retry_plugged: bool,
+        reason: &str,
+        state: &mut State,
+        dispatcher: &mut Dispatcher,
+    ) {
+        let output_id = state.output_id_for_drm_crtc(drm_id, drm_crtc_id);
+        log::info!("DRM device {devnum}: CRTC {drm_crtc_id}: {reason}");
+        if let Some(output_id) = output_id {
+            crate::drm::quiesce_output(state, dispatcher, drm_id, output_id);
+        }
+        if let Some(drm) = state.drm.try_get_mut(drm_id) {
+            drm.disable_unplugged_output(drm_crtc_id);
+        }
+        if let Some(output_id) = output_id {
+            self.unplug_output_node(output_id, devnum, state, dispatcher);
+        } else if state
+            .output_ids_for_backend(BackendOutputRef::new(drm_id))
+            .is_empty()
+        {
+            self.awaiting_monitor.insert(devnum);
+        }
+        dispatcher.dispatch(UdevAction::FinalizeOutputRemoval {
+            drm_id,
+            drm_crtc_id,
+            retry_plugged,
+        });
     }
 
     /// Probe the connectors again and tear down every output whose monitor is gone,
@@ -503,19 +545,15 @@ impl Udev {
             return outcome.retrain_crtcs;
         }
         for drm_crtc_id in outcome.unplugged_crtcs {
-            let output_id = state.output_id_for_drm_crtc(drm_id, drm_crtc_id);
-            log::info!("DRM device {devnum}: the monitor on CRTC {drm_crtc_id} was unplugged");
-            if let Some(output_id) = output_id {
-                crate::drm::quiesce_output(state, dispatcher, drm_id, output_id);
-            }
-            state
-                .drm
-                .get_mut(drm_id)
-                .disable_unplugged_output(drm_crtc_id);
-            if let Some(output_id) = output_id {
-                self.unplug_output_node(output_id, devnum, state, dispatcher);
-            }
-            dispatcher.dispatch(UdevAction::FinalizeOutputRemoval { drm_id, drm_crtc_id });
+            self.teardown_unplugged_crtc(
+                drm_id,
+                devnum,
+                drm_crtc_id,
+                true,
+                "monitor was unplugged",
+                state,
+                dispatcher,
+            );
         }
         self.publish_outputs_unplugged(state, dispatcher);
         outcome.retrain_crtcs
@@ -872,13 +910,29 @@ impl Udev {
             // failed restore.
             let _ = self.remove_unplugged_outputs(drm_id, devnum, false, state, dispatcher);
             let failed = resume_drm_backend(state, dispatcher, drm_id);
+            if !failed.is_empty() {
+                for crtc_id in failed {
+                    self.teardown_unplugged_crtc(
+                        drm_id,
+                        devnum,
+                        crtc_id,
+                        false,
+                        "restore failed; parking for hotplug",
+                        state,
+                        dispatcher,
+                    );
+                }
+                self.publish_outputs_unplugged(state, dispatcher);
+            }
             crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::refresh_dmabuf_feedback(
                 state, dispatcher,
             );
-            for crtc_id in failed {
-                if let Some(output_id) = state.output_id_for_drm_crtc(drm_id, crtc_id) {
-                    self.remove_output_node(output_id, state, dispatcher);
-                }
+            if !state
+                .output_ids_for_backend(BackendOutputRef::new(drm_id))
+                .is_empty()
+            {
+                Self::sync_and_notify_output_nodes(state, drm_id, dispatcher);
+                sync_color_control_globals(state, dispatcher);
             }
             if state
                 .output_ids_for_backend(BackendOutputRef::new(drm_id))
@@ -1872,6 +1926,7 @@ mod tests {
             super::UdevAction::FinalizeOutputRemoval {
                 drm_id: crate::state::DrmId::from(3usize),
                 drm_crtc_id: 40,
+                retry_plugged: true,
             },
             &mut dispatcher,
         )
@@ -2010,6 +2065,51 @@ mod tests {
             ModelFailure::Shutdown(ShutdownReason::Fatal { source: "drm", ref message })
                 if message == "no usable output"
         ));
+    }
+
+    #[test]
+    fn failed_restore_of_last_output_parks_backend_in_awaiting_monitor_without_session_exit() {
+        let mut udev = Udev::new().expect("udev monitor");
+        let mut state = state_for_tests();
+        state.session_active = true;
+        let drm_id = DrmId::from(0usize);
+        let devnum = 7;
+        let crtc_id = 40;
+        let output_id = state.insert_output(test_output(
+            BackendOutputRef::new(drm_id),
+            crtc_id,
+            0,
+            0,
+            1920,
+            1080,
+            "DP-1",
+        ));
+        let mut dispatcher = crate::runner::Dispatcher::default();
+
+        udev.teardown_unplugged_crtc(
+            drm_id,
+            devnum,
+            crtc_id,
+            false,
+            "restore failed",
+            &mut state,
+            &mut dispatcher,
+        );
+        udev.finish_drm_restore(&state)
+            .expect("parking failed restore output keeps session alive");
+
+        assert!(state.outputs.try_get(output_id).is_none());
+        assert!(udev.awaiting_monitor.contains(&devnum));
+        assert!(dispatcher.test_has_queued_action(|action: &super::UdevAction| {
+            matches!(
+                action,
+                super::UdevAction::FinalizeOutputRemoval {
+                    drm_id: id,
+                    drm_crtc_id: crtc,
+                    retry_plugged: false,
+                } if *id == drm_id && *crtc == crtc_id
+            )
+        }));
     }
 
     fn first_device(subsystem: &str) -> udev::Device {
