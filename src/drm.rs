@@ -447,6 +447,110 @@ mod format_table_tests {
             .iter()
             .all(|format| client_format(format.drm).is_some()));
     }
+
+    fn build_in_formats_blob(
+        version: u32,
+        formats: &[u32],
+        modifiers: &[(u64, u32, u64)],
+    ) -> Vec<u8> {
+        let header_len = std::mem::size_of::<drm_ffi::drm_format_modifier_blob>();
+        let formats_offset = header_len;
+        let modifiers_offset = formats_offset + formats.len() * 4;
+        let total_len = modifiers_offset
+            + modifiers.len() * std::mem::size_of::<drm_ffi::drm_format_modifier>();
+        let mut blob = Vec::with_capacity(total_len);
+        for field in [
+            version,
+            0,
+            formats.len() as u32,
+            formats_offset as u32,
+            modifiers.len() as u32,
+            modifiers_offset as u32,
+        ] {
+            blob.extend_from_slice(&field.to_ne_bytes());
+        }
+        for &format in formats {
+            blob.extend_from_slice(&format.to_ne_bytes());
+        }
+        for &(formats_mask, offset, modifier) in modifiers {
+            blob.extend_from_slice(&formats_mask.to_ne_bytes());
+            blob.extend_from_slice(&offset.to_ne_bytes());
+            blob.extend_from_slice(&0u32.to_ne_bytes());
+            blob.extend_from_slice(&modifier.to_ne_bytes());
+        }
+        blob
+    }
+
+    #[test]
+    fn parse_in_formats_blob_handles_unknown_fourcc_and_preserves_indices() {
+        let blob =
+            build_in_formats_blob(1, &[0xdead_beef, DrmFourcc::Xrgb8888 as u32], &[(0b11, 0, 42)]);
+        let parsed = super::parse_in_formats_blob(&blob).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].format, DrmFourcc::Xrgb8888);
+        assert_eq!(parsed[0].modifiers, [super::Modifier(42)].into_iter().collect());
+    }
+
+    #[test]
+    fn parse_in_formats_blob_handles_bit_63_without_overflow_or_loop() {
+        let mut formats = vec![DrmFourcc::Argb8888 as u32; 63];
+        formats.push(DrmFourcc::Xrgb8888 as u32);
+        let blob = build_in_formats_blob(1, &formats, &[(1u64 << 63, 0, 99)]);
+        let parsed = super::parse_in_formats_blob(&blob).unwrap();
+        assert_eq!(parsed.len(), 64);
+        assert!(parsed[..63].iter().all(|f| f.modifiers.is_empty()));
+        assert_eq!(parsed[63].format, DrmFourcc::Xrgb8888);
+        assert_eq!(parsed[63].modifiers, [super::Modifier(99)].into_iter().collect());
+    }
+
+    #[test]
+    fn parse_in_formats_blob_rejects_bad_version_and_out_of_bounds_offset() {
+        let bad_version = build_in_formats_blob(2, &[DrmFourcc::Xrgb8888 as u32], &[]);
+        assert_eq!(
+            super::parse_in_formats_blob(&bad_version)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        let mut bad_formats_offset = build_in_formats_blob(1, &[DrmFourcc::Xrgb8888 as u32], &[]);
+        bad_formats_offset[12..16].copy_from_slice(&u32::MAX.to_ne_bytes());
+        assert_eq!(
+            super::parse_in_formats_blob(&bad_formats_offset)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        let mut bad_modifiers_offset =
+            build_in_formats_blob(1, &[DrmFourcc::Xrgb8888 as u32], &[(1, 0, 0)]);
+        bad_modifiers_offset[20..24].copy_from_slice(&u32::MAX.to_ne_bytes());
+        assert_eq!(
+            super::parse_in_formats_blob(&bad_modifiers_offset)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        let mut overflow_count = build_in_formats_blob(1, &[DrmFourcc::Xrgb8888 as u32], &[]);
+        overflow_count[8..12].copy_from_slice(&u32::MAX.to_ne_bytes());
+        assert_eq!(
+            super::parse_in_formats_blob(&overflow_count)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        let out_of_range_slot = build_in_formats_blob(
+            1,
+            &[DrmFourcc::Xrgb8888 as u32],
+            &[(0b1, 100, 77), (1u64 << 63, u32::MAX, 88)],
+        );
+        let parsed = super::parse_in_formats_blob(&out_of_range_slot).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].format, DrmFourcc::Xrgb8888);
+        assert!(parsed[0].modifiers.is_empty());
+    }
 }
 
 fn probe_syncobj_eventfd_support(drm: &DrmFd) -> bool {
@@ -2128,21 +2232,6 @@ fn output_disable_request(in_use: &ConnectorInUse) -> control::atomic::AtomicMod
         changes.add_property(plane.handle, plane.crtc_id, control::property::Value::CRTC(None));
     }
     changes
-}
-
-fn get_props<T: control::ResourceHandle>(
-    drm: &DrmFd,
-    plane: T,
-) -> BTreeMap<String, (u64, property::Info)> {
-    drm.get_properties(plane)
-        .unwrap()
-        .into_iter()
-        .map(|(prop, value)| {
-            let prop = drm.get_property(prop).unwrap();
-            let name = prop.name().to_str().expect("invalid name");
-            (name.to_string(), (value, prop))
-        })
-        .collect()
 }
 
 fn color_matrix_fixed_point(value: f32) -> u64 {
@@ -5250,7 +5339,7 @@ impl Drm {
             .iter()
             .copied()
             .enumerate()
-            .map(make_crtc)
+            .filter_map(make_crtc)
             .collect();
 
         let make_encoder = |encoder| Self::make_encoder(drm, encoder, &crtcs);
@@ -5894,14 +5983,20 @@ impl Drm {
         index: usize,
         crtc: crtc::Handle,
         planes: &BTreeMap<plane::Handle, Plane>,
-    ) -> (crtc::Handle, Crtc) {
+    ) -> Option<(crtc::Handle, Crtc)> {
         let possible_planes: HashSet<_> = planes
             .iter()
             .filter(|(_, plane)| plane.possible_crtcs & (1 << index) != 0)
             .map(|(handle, _)| *handle)
             .collect();
 
-        let props = get_props(drm, crtc);
+        let props = match Self::readable_properties(drm, crtc) {
+            Ok(props) => props,
+            Err(error) => {
+                log::warn!("skipping DRM CRTC {crtc:?}: {error}");
+                return None;
+            }
+        };
 
         let handle = crtc;
         let crtc = Crtc {
@@ -5927,7 +6022,7 @@ impl Drm {
                 .unwrap_or(false),
         };
 
-        (handle, crtc)
+        Some((handle, crtc))
     }
 
     fn make_encoder(
@@ -5977,7 +6072,13 @@ impl Drm {
                 return None;
             }
         };
-        let props = get_props(drm, plane);
+        let props = match Self::readable_properties(drm, plane) {
+            Ok(props) => props,
+            Err(error) => {
+                log::warn!("skipping DRM plane {plane:?}: {error}");
+                return None;
+            }
+        };
 
         let formats = match props.get("IN_FORMATS") {
             Some((prop, _)) => match get_in_formats(drm, *prop) {
@@ -6067,7 +6168,13 @@ impl Drm {
             }
         };
 
-        let props = get_props(drm, connector_handle);
+        let props = match Self::readable_properties(drm, connector_handle) {
+            Ok(props) => props,
+            Err(error) => {
+                log::warn!("skipping DRM connector {connector_handle:?}: {error}");
+                return None;
+            }
+        };
 
         let edid_bytes = props
             .get("EDID")
@@ -6175,9 +6282,12 @@ fn connector_hdr_properties(
 }
 
 fn get_in_formats(drm: &DrmFd, prop: u64) -> std::io::Result<Vec<InFormat>> {
-    use std::io::ErrorKind::InvalidData;
+    let blob = drm.get_property_blob(prop)?;
+    parse_in_formats_blob(&blob)
+}
 
-    let blob = drm.get_property_blob(prop).unwrap();
+fn parse_in_formats_blob(blob: &[u8]) -> std::io::Result<Vec<InFormat>> {
+    use std::io::ErrorKind::InvalidData;
 
     if blob.len() < std::mem::size_of::<drm_ffi::drm_format_modifier_blob>() {
         return Err(InvalidData.into());
@@ -6187,33 +6297,50 @@ fn get_in_formats(drm: &DrmFd, prop: u64) -> std::io::Result<Vec<InFormat>> {
     let to_u64 = |bytes: &[u8; 8]| u64::from_ne_bytes(*bytes);
 
     let mut blob_iter = blob.iter().copied().array_chunks::<4>();
-    let mut read_u32 = || -> u32 {
-        let chunk = blob_iter.next().unwrap(); // We already checked length just above
-        to_u32(&chunk)
+    let mut read_header_u32 = || -> std::io::Result<u32> {
+        let chunk = blob_iter
+            .next()
+            .ok_or_else(|| std::io::Error::from(InvalidData))?;
+        Ok(to_u32(&chunk))
     };
 
     let header = drm_ffi::drm_format_modifier_blob {
-        version: read_u32(),
-        flags: read_u32(),
-        count_formats: read_u32(),
-        formats_offset: read_u32(),
-        count_modifiers: read_u32(),
-        modifiers_offset: read_u32(),
+        version: read_header_u32()?,
+        flags: read_header_u32()?,
+        count_formats: read_header_u32()?,
+        formats_offset: read_header_u32()?,
+        count_modifiers: read_header_u32()?,
+        modifiers_offset: read_header_u32()?,
     };
 
-    assert_eq!(header.version, 1);
+    if header.version != 1 {
+        return Err(std::io::Error::new(
+            InvalidData,
+            format!("unsupported IN_FORMATS blob version {}", header.version),
+        ));
+    }
 
+    const MODIFIER_BLOB_ENTRY: usize = std::mem::size_of::<drm_ffi::drm_format_modifier>();
     let formats_start = header.formats_offset as usize;
-    let formats_end = formats_start.wrapping_add((header.count_formats as usize).wrapping_mul(4));
+    let formats_bytes = (header.count_formats as usize)
+        .checked_mul(4)
+        .ok_or_else(|| std::io::Error::from(InvalidData))?;
+    let formats_end = formats_start
+        .checked_add(formats_bytes)
+        .ok_or_else(|| std::io::Error::from(InvalidData))?;
+
     let modifiers_start = header.modifiers_offset as usize;
-    let modifiers_end = modifiers_start.wrapping_add(
-        (header.count_modifiers as usize)
-            .wrapping_mul(std::mem::size_of::<drm_ffi::drm_format_modifier>()),
-    );
-    let formats = blob
+    let modifiers_bytes = (header.count_modifiers as usize)
+        .checked_mul(MODIFIER_BLOB_ENTRY)
+        .ok_or_else(|| std::io::Error::from(InvalidData))?;
+    let modifiers_end = modifiers_start
+        .checked_add(modifiers_bytes)
+        .ok_or_else(|| std::io::Error::from(InvalidData))?;
+
+    let formats_slice = blob
         .get(formats_start..formats_end)
         .ok_or_else(|| std::io::Error::from(InvalidData))?;
-    let mut formats_iter = formats.iter().copied().array_chunks::<4>();
+    let mut formats_iter = formats_slice.iter().copied().array_chunks::<4>();
     let mut read_u32 = || -> std::io::Result<u32> {
         let chunk = formats_iter
             .next()
@@ -6221,19 +6348,20 @@ fn get_in_formats(drm: &DrmFd, prop: u64) -> std::io::Result<Vec<InFormat>> {
         Ok(to_u32(&chunk))
     };
 
-    let mut formats = (0..header.count_formats)
+    // Preserve slot indices for unknown kernel fourccs so modifier bitmasks stay aligned.
+    let mut formats: Vec<Option<InFormat>> = (0..header.count_formats)
         .map(|_| {
-            let format = read_u32()?;
-            let format = DrmFourcc::try_from(format).unwrap();
-            Ok(InFormat { format, modifiers: BTreeSet::new() })
+            let raw = read_u32()?;
+            Ok(DrmFourcc::try_from(raw)
+                .ok()
+                .map(|format| InFormat { format, modifiers: BTreeSet::new() }))
         })
         .collect::<Result<Vec<_>, std::io::Error>>()?;
 
-    let modifiers = blob
+    let modifiers_slice = blob
         .get(modifiers_start..modifiers_end)
         .ok_or_else(|| std::io::Error::from(InvalidData))?;
-    const MODIFIER_BLOB_ENTRY: usize = std::mem::size_of::<drm_ffi::drm_format_modifier>();
-    let mut modifiers_iter = modifiers
+    let mut modifiers_iter = modifiers_slice
         .iter()
         .copied()
         .array_chunks::<MODIFIER_BLOB_ENTRY>();
@@ -6255,14 +6383,17 @@ fn get_in_formats(drm: &DrmFd, prop: u64) -> std::io::Result<Vec<InFormat>> {
 
         while bitfields != 0 {
             let index = bitfields.trailing_zeros();
-            bitfields = (bitfields >> index + 1) << index + 1; // clear last bit
-            formats[(index + offset) as usize]
-                .modifiers
-                .insert(Modifier(modifier));
+            bitfields &= !(1u64 << index);
+            let Some(slot_idx) = (offset as usize).checked_add(index as usize) else {
+                continue;
+            };
+            if let Some(Some(in_format)) = formats.get_mut(slot_idx) {
+                in_format.modifiers.insert(Modifier(modifier));
+            }
         }
     }
 
-    Ok(formats)
+    Ok(formats.into_iter().flatten().collect())
 }
 
 fn prime_fd_to_gem_handle(fd: &DrmFd, prime: RawFd) -> std::io::Result<u32> {
@@ -6493,6 +6624,10 @@ pub enum DrmReaderAction {
     PollReady {
         generation: u64,
     },
+    PollError {
+        error: std::io::Error,
+        generation: u64,
+    },
     ReadChunk {
         buffer: Box<[u8]>,
         generation: u64,
@@ -6509,6 +6644,10 @@ pub enum DrmReaderAction {
         generation: u64,
     },
     Stop,
+}
+
+fn is_terminal_drm_reader_error(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EBADF | libc::ENODEV | libc::ECANCELED))
 }
 
 impl Model for DrmReader {
@@ -6545,11 +6684,23 @@ impl Model for DrmReader {
                 }
                 self.dispatch_read_some(dispatcher);
             }
-            ReadChunk { buffer, generation } => {
-                self.read_op_id = None;
+            PollError { error, generation } => {
                 if generation != self.generation {
                     return Ok(());
                 }
+                self.poll_op_id = None;
+                if is_terminal_drm_reader_error(&error) {
+                    log::warn!("DRM event poll stopped: {:?}", error);
+                } else {
+                    log::error!("DRM event poll error, re-arming: {:?}", error);
+                    self.dispatch_poll(dispatcher);
+                }
+            }
+            ReadChunk { buffer, generation } => {
+                if generation != self.generation {
+                    return Ok(());
+                }
+                self.read_op_id = None;
                 self.read_buffer.append(&buffer);
                 loop {
                     let event = match self.read_buffer.next_event() {
@@ -6560,6 +6711,7 @@ impl Model for DrmReader {
                         }
                         Err(()) => {
                             log::error!("Invalid DRM event stream");
+                            self.read_buffer.clear();
                             self.dispatch_read_some(dispatcher);
                             return Ok(());
                         }
@@ -6596,9 +6748,20 @@ impl Model for DrmReader {
                 }
             }
             ReadError { error, generation } => {
-                if generation == self.generation {
-                    self.read_op_id = None;
+                if generation != self.generation {
+                    return Ok(());
+                }
+                self.read_op_id = None;
+                if is_terminal_drm_reader_error(&error) {
+                    log::warn!("DRM event read stopped: {:?}", error);
+                } else if error.kind() == std::io::ErrorKind::Interrupted {
+                    log::debug!("DRM event read interrupted, retrying");
+                    self.dispatch_read_some(dispatcher);
+                } else {
                     log::error!("Could not read DRM events: {:?}", error);
+                    if self.poll_op_id.is_none() {
+                        self.dispatch_poll(dispatcher);
+                    }
                 }
             }
             Stop => {
@@ -6643,7 +6806,7 @@ impl DrmReader {
                 let generation = self.generation;
                 move |result| match result {
                     Ok(PollCompleted {}) => DrmReaderAction::PollReady { generation },
-                    Err(error) => DrmReaderAction::ReadError { error, generation },
+                    Err(error) => DrmReaderAction::PollError { error, generation },
                 }
             }),
         });
@@ -11894,6 +12057,223 @@ mod drm_event_tests {
         assert_eq!(
             super::Drm::retained_assignment_failure(true, true, false),
             Some("retained mode is no longer advertised")
+        );
+    }
+
+    #[test]
+    fn drm_reader_clears_corrupt_buffer_and_parses_next_flip() {
+        use crate::{
+            io_uring::model::IoUringAction,
+            runner::{Dispatcher, Model},
+            state::DrmId,
+            test_support::{state_for_tests, test_output_with_crtc_name},
+        };
+
+        use super::{DrmAction, DrmReader, DrmReaderAction};
+
+        let drm_id = DrmId::from(1usize);
+        let fd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        let mut reader = DrmReader::new(drm_id, super::DrmFd { fd: std::rc::Rc::new(fd) });
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output_with_crtc_name(
+            crate::state::BackendOutputRef::new(drm_id),
+            7,
+            0,
+            0,
+            100,
+            100,
+        ));
+        let mut dispatcher = Dispatcher::default();
+
+        let mut bad = vec![0u8; 8];
+        bad[0..4].copy_from_slice(&2u32.to_ne_bytes());
+        bad[4..8].copy_from_slice(&4u32.to_ne_bytes());
+
+        reader
+            .process(
+                &mut state,
+                DrmReaderAction::ReadChunk { buffer: bad.into(), generation: 0 },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(reader.read_buffer.pos, 0);
+        assert!(dispatcher.test_has_queued_action(|action: &IoUringAction| {
+            matches!(action, IoUringAction::ReadSome { .. })
+        }));
+        assert!(!dispatcher.test_has_queued_action(|action: &DrmAction| {
+            matches!(action, DrmAction::FlipComplete { .. })
+        }));
+
+        reader
+            .process(
+                &mut state,
+                DrmReaderAction::ReadChunk { buffer: flip_event(7).into(), generation: 0 },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(dispatcher.test_has_queued_action_for::<DrmAction, _>(output_id, |action| {
+            matches!(action, DrmAction::FlipComplete { crtc_id: 7, generation: 0, .. })
+        }));
+    }
+
+    #[test]
+    fn drm_reader_stale_generation_read_chunk_preserves_active_read_op_id() {
+        use crate::{
+            io_uring::model::IoUringAction,
+            runner::{Dispatcher, Model},
+            state::DrmId,
+            test_support::state_for_tests,
+        };
+
+        use super::{DrmReader, DrmReaderAction};
+
+        let drm_id = DrmId::from(1usize);
+        let fd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        let mut reader = DrmReader::new(drm_id, super::DrmFd { fd: std::rc::Rc::new(fd) });
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+
+        reader
+            .process(&mut state, DrmReaderAction::SetGeneration { generation: 2 }, &mut dispatcher)
+            .unwrap();
+        let _ = dispatcher.test_take_queued_actions::<IoUringAction>();
+
+        reader
+            .process(&mut state, DrmReaderAction::PollReady { generation: 2 }, &mut dispatcher)
+            .unwrap();
+        assert!(reader.read_op_id.is_some());
+        let armed = dispatcher.test_take_queued_actions::<IoUringAction>();
+        assert_eq!(
+            armed
+                .iter()
+                .filter(|action| matches!(action, IoUringAction::ReadSome { .. }))
+                .count(),
+            1
+        );
+
+        reader
+            .process(
+                &mut state,
+                DrmReaderAction::ReadChunk { buffer: flip_event(7).into(), generation: 1 },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(reader.read_op_id.is_some());
+
+        reader
+            .process(&mut state, DrmReaderAction::PollReady { generation: 2 }, &mut dispatcher)
+            .unwrap();
+        let after = dispatcher.test_take_queued_actions::<IoUringAction>();
+        assert_eq!(
+            after
+                .iter()
+                .filter(|action| matches!(action, IoUringAction::ReadSome { .. }))
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn drm_reader_rearms_poll_on_recoverable_poll_error_and_stops_on_ebadf() {
+        use crate::{
+            io_uring::model::IoUringAction,
+            runner::{Dispatcher, Model},
+            state::DrmId,
+            test_support::state_for_tests,
+        };
+
+        use super::{DrmReader, DrmReaderAction};
+
+        let drm_id = DrmId::from(1usize);
+        let fd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        let mut reader = DrmReader::new(drm_id, super::DrmFd { fd: std::rc::Rc::new(fd) });
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+
+        reader
+            .process(
+                &mut state,
+                DrmReaderAction::PollError {
+                    error: std::io::Error::from_raw_os_error(libc::EIO),
+                    generation: 0,
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(reader.poll_op_id.is_some());
+        let actions = dispatcher.test_take_queued_actions::<IoUringAction>();
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| matches!(action, IoUringAction::Poll { .. }))
+                .count(),
+            1
+        );
+
+        reader
+            .process(
+                &mut state,
+                DrmReaderAction::PollError {
+                    error: std::io::Error::from_raw_os_error(libc::EBADF),
+                    generation: 0,
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(reader.poll_op_id.is_none());
+        let actions = dispatcher.test_take_queued_actions::<IoUringAction>();
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| matches!(action, IoUringAction::Poll { .. }))
+                .count(),
+            0
+        );
+
+        reader
+            .process(&mut state, DrmReaderAction::PollReady { generation: 0 }, &mut dispatcher)
+            .unwrap();
+        let _ = dispatcher.test_take_queued_actions::<IoUringAction>();
+        reader
+            .process(
+                &mut state,
+                DrmReaderAction::ReadError {
+                    error: std::io::Error::from_raw_os_error(libc::EINTR),
+                    generation: 0,
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(reader.read_op_id.is_some());
+        let actions = dispatcher.test_take_queued_actions::<IoUringAction>();
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| matches!(action, IoUringAction::ReadSome { .. }))
+                .count(),
+            1
+        );
+
+        assert!(reader.poll_op_id.is_none());
+        reader
+            .process(
+                &mut state,
+                DrmReaderAction::ReadError {
+                    error: std::io::Error::from_raw_os_error(libc::EIO),
+                    generation: 0,
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(reader.read_op_id.is_none());
+        assert!(reader.poll_op_id.is_some());
+        let actions = dispatcher.test_take_queued_actions::<IoUringAction>();
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| matches!(action, IoUringAction::Poll { .. }))
+                .count(),
+            1
         );
     }
 }
