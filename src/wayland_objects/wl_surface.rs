@@ -13,11 +13,11 @@ use crate::{
         RenderIntent, RepresentationUpdate,
     },
     drm::{
-        begin_managed_toplevel_close_surface, kick_visual_animation_pump, request_active_output,
+        begin_managed_toplevel_close_id, kick_visual_animation_pump, request_active_output,
         request_outputs, request_outputs_for_rect, request_outputs_for_rects,
     },
     input::{set_keyboard_focus_from_surface, SurfaceFocus},
-    object::{Object, Parser, PostAction, RequestResult},
+    object::{Parser, PostAction, RequestResult, WaylandObject},
     protocol_generated::{
         wl_pointer, wl_surface, wp_fractional_scale_v1, wp_linux_drm_syncobj_surface_v1,
         wp_viewport, xdg_wm_base, ExtBackgroundEffectSurfaceV1Id, ExtSessionLockSurfaceV1Id,
@@ -31,7 +31,7 @@ use crate::{
     },
     region::{DamageRegion, RectI, RegionValue},
     scene::visibility::root_participates_in_input,
-    state::{FractionalScale, GrabbedObject, IndexMapKey, ObjectId, OutputId, State},
+    state::{FractionalScale, IndexMapKey, ObjectId, OutputId, State},
     sync::{
         self, BufferReleaseQueue, BufferReleaseToken, ReleasePoint, RetiredBufferCandidate,
         SurfaceSyncState,
@@ -560,12 +560,11 @@ pub(crate) type SurfaceColor = (Rc<ImageDescription>, RenderIntent);
 /// carries, returning the discarded ones.
 fn split_update_feedbacks(
     update: &mut ContentUpdate,
-    split: &impl Fn(&mut Vec<SurfacePresentationFeedback>, &State) -> Vec<SurfacePresentationFeedback>,
-    state: &State,
+    split: &impl Fn(&mut Vec<SurfacePresentationFeedback>) -> Vec<SurfacePresentationFeedback>,
 ) -> Vec<SurfacePresentationFeedback> {
-    let mut discarded = split(&mut update.presentation_feedbacks, state);
+    let mut discarded = split(&mut update.presentation_feedbacks);
     for child in &mut update.children {
-        discarded.extend(split_update_feedbacks(&mut child.update, split, state));
+        discarded.extend(split_update_feedbacks(&mut child.update, split));
     }
     discarded
 }
@@ -1047,8 +1046,9 @@ impl WlSurface {
         &self.idle_inhibitors
     }
 
-    fn release_idle_inhibitors(&mut self, state: &mut State) {
-        detach_destroyed_surface(std::mem::take(&mut self.idle_inhibitors), state);
+    fn release_idle_inhibitors(surface: Resolved<WlSurfaceId>, state: &mut State) {
+        let inhibitors = std::mem::take(&mut surface.ref_mut(state).idle_inhibitors);
+        detach_destroyed_surface(inhibitors, state);
     }
 
     /// The inhibitor `seat` holds on this surface.
@@ -1097,8 +1097,9 @@ impl WlSurface {
             .retain(|_, attached| *attached != inhibitor);
     }
 
-    fn release_shortcuts_inhibitor(&mut self, state: &mut State) {
-        for inhibitor in std::mem::take(&mut self.shortcuts_inhibitors).into_values() {
+    fn release_shortcuts_inhibitor(surface: Resolved<WlSurfaceId>, state: &mut State) {
+        let inhibitors = std::mem::take(&mut surface.ref_mut(state).shortcuts_inhibitors);
+        for inhibitor in inhibitors.into_values() {
             crate::wayland_objects::zwp_keyboard_shortcuts_inhibitor_v1::detach_destroyed_surface(
                 Some(inhibitor),
                 state,
@@ -1197,15 +1198,17 @@ impl WlSurface {
     /// Detaches the `wp_fifo_v1` and `wp_commit_timer_v1` objects from this surface,
     /// which is being deleted. They stay alive and report `surface_destroyed` on their
     /// requests.
-    fn detach_timing_objects(&mut self, state: &mut State) {
-        // Only this surface is grabbed here: the fifo and timer handlers never
-        // delete a surface.
-        if let Some(fifo) = self.fifo_object.take() {
+    fn detach_timing_objects(surface: Resolved<WlSurfaceId>, state: &mut State) {
+        let (fifo, timer) = {
+            let s = surface.ref_mut(state);
+            (s.fifo_object.take(), s.commit_timer_object.take())
+        };
+        if let Some(fifo) = fifo {
             if let Some(fifo) = fifo.try_ref_mut(state) {
                 fifo.mark_surface_destroyed();
             }
         }
-        if let Some(timer) = self.commit_timer_object.take() {
+        if let Some(timer) = timer {
             if let Some(timer) = timer.try_ref_mut(state) {
                 timer.mark_surface_destroyed();
             }
@@ -1299,12 +1302,11 @@ impl WlSurface {
     /// Queues `update` without flushing the client.
     #[cfg(test)]
     pub(crate) fn test_enqueue(
-        this: &mut GrabbedObject<Self>,
-        state: &mut State,
         surface: Resolved<WlSurfaceId>,
+        state: &mut State,
         update: ContentUpdate,
     ) {
-        this.queue.push_back(update);
+        surface.ref_mut(state).queue.push_back(update);
         state.commit_queues.note_enqueued(surface);
     }
 
@@ -1829,24 +1831,26 @@ impl WlSurface {
     }
 
     pub fn destroy_subsurface_role(
-        &mut self,
+        surface: Resolved<WlSurfaceId>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        if let Some(update) = self.cached_update.take() {
-            content_update::discard_update(
-                client,
-                state,
-                dispatcher,
-                &mut self.applied_update_seq,
-                update,
-            );
+        let cached = surface.ref_mut(state).cached_update.take();
+        if let Some(update) = cached {
+            let mut seq = surface.rref(state).applied_update_seq;
+            content_update::discard_update(client, state, dispatcher, &mut seq, update);
+            if let Some(s) = surface.try_ref_mut(state) {
+                s.applied_update_seq = s.applied_update_seq.max(seq);
+            }
         }
-        self.subsurface = None;
-        if self.role == Role::Subsurface {
-            self.role = Role::None;
-            self.bump_role_epoch();
+        let Some(s) = surface.try_ref_mut(state) else {
+            return;
+        };
+        s.subsurface = None;
+        if s.role == Role::Subsurface {
+            s.role = Role::None;
+            s.bump_role_epoch();
         }
     }
 
@@ -2188,19 +2192,25 @@ impl WlSurface {
     }
 
     pub(crate) fn send_preferred_color_description(
-        &mut self,
-        state: &State,
+        surface: Resolved<WlSurfaceId>,
+        state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        if self.color_feedback.is_empty() {
-            return;
-        }
-        let identity = self.preferred_image_description(state).id();
-        if self.preferred_description_sent == Some(identity) {
-            return;
-        }
-        self.preferred_description_sent = Some(identity);
-        for feedback in self.color_feedback.clone() {
+        let (identity, feedbacks) = {
+            let Some(s) = surface.try_ref(state) else {
+                return;
+            };
+            if s.color_feedback.is_empty() {
+                return;
+            }
+            let identity = s.preferred_image_description(state).id();
+            if s.preferred_description_sent == Some(identity) {
+                return;
+            }
+            (identity, s.color_feedback.clone())
+        };
+        surface.ref_mut(state).preferred_description_sent = Some(identity);
+        for feedback in feedbacks {
             if let Some(feedback) = feedback.try_ref(state) {
                 feedback.send_preferred_changed(identity, dispatcher);
             }
@@ -2309,7 +2319,7 @@ impl WlSurface {
     }
 
     fn on_attach(
-        &mut self,
+        surface: Resolved<WlSurfaceId>,
         client: &mut Client,
         state: &mut State,
         buffer_id: WlBufferId,
@@ -2317,9 +2327,10 @@ impl WlSurface {
         y: i32,
         dispatcher: &mut ClientDispatcher,
     ) -> Result<(), wl_surface::Error> {
-        if self.version >= wl_surface::OFFSET_SINCE {
+        let version = surface.rref(state).version;
+        if version >= wl_surface::OFFSET_SINCE {
             if x != 0 || y != 0 {
-                self.send_error(
+                surface.rref(state).send_error(
                     dispatcher,
                     wl_surface::Error::InvalidOffset as u32,
                     "non-zero attach offset not allowed",
@@ -2327,11 +2338,11 @@ impl WlSurface {
                 return Err(wl_surface::Error::InvalidOffset);
             }
         } else {
-            self.pending.offset = (x, y);
+            surface.ref_mut(state).pending.offset = (x, y);
         }
 
         let Some(buffer_id) = buffer_id.to_opt() else {
-            self.pending.buffer = Some(None);
+            surface.ref_mut(state).pending.buffer = Some(None);
             return Ok(());
         };
 
@@ -2342,7 +2353,7 @@ impl WlSurface {
         let Some(attached) = crate::buffer_content::AttachedBuffer::resolve(state, buffer) else {
             return Ok(());
         };
-        self.pending.buffer = Some(Some(attached));
+        surface.ref_mut(state).pending.buffer = Some(Some(attached));
 
         Ok(())
     }
@@ -2365,7 +2376,7 @@ impl WlSurface {
     }
 
     fn on_set_opaque_region(
-        &mut self,
+        surface: Resolved<WlSurfaceId>,
         client: &mut Client,
         state: &mut State,
         region_id: WlRegionId,
@@ -2380,11 +2391,11 @@ impl WlSurface {
         ) else {
             return;
         };
-        self.pending.opaque_region = Some(region);
+        surface.ref_mut(state).pending.opaque_region = Some(region);
     }
 
     fn on_set_input_region(
-        &mut self,
+        surface: Resolved<WlSurfaceId>,
         client: &mut Client,
         state: &mut State,
         region_id: WlRegionId,
@@ -2399,7 +2410,7 @@ impl WlSurface {
         ) else {
             return;
         };
-        self.pending.input_region = Some(region);
+        surface.ref_mut(state).pending.input_region = Some(region);
     }
 
     fn ensure_pending_stack_parent(&mut self) {
@@ -2434,44 +2445,47 @@ impl WlSurface {
     }
 
     pub(crate) fn unmap_due_to_parent_loss(
-        &mut self,
+        surface: Resolved<WlSurfaceId>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        self.discard_all_presentation_feedbacks(client, state, dispatcher);
-        self.drop_queued_updates(client, state, dispatcher);
-        self.retire_current();
-        self.clear_shm_upload_state();
-        let content_revision = self.next_content_revision();
-        self.on_screen = OnScreen {
+        Self::discard_all_presentation_feedbacks(surface, client, state, dispatcher);
+        Self::drop_queued_updates(surface, client, state, dispatcher);
+        let Some(s) = surface.try_ref_mut(state) else {
+            return;
+        };
+        s.retire_current();
+        s.clear_shm_upload_state();
+        let content_revision = s.next_content_revision();
+        s.on_screen = OnScreen {
             buffer: None,
             content_revision,
-            x: self.on_screen.x,
-            y: self.on_screen.y,
+            x: s.on_screen.x,
+            y: s.on_screen.y,
             sync: SurfaceSyncState::default(),
-            buffer_transform: self.on_screen.buffer_transform,
-            buffer_scale: self.on_screen.buffer_scale,
-            viewport: self.on_screen.viewport,
-            presentation_hint: self.on_screen.presentation_hint,
-            alpha_multiplier: self.on_screen.alpha_multiplier,
-            blur_region: self.on_screen.blur_region.clone(),
-            color: self.on_screen.color.clone(),
-            representation: self.on_screen.representation,
+            buffer_transform: s.on_screen.buffer_transform,
+            buffer_scale: s.on_screen.buffer_scale,
+            viewport: s.on_screen.viewport,
+            presentation_hint: s.on_screen.presentation_hint,
+            alpha_multiplier: s.on_screen.alpha_multiplier,
+            blur_region: s.on_screen.blur_region.clone(),
+            color: s.on_screen.color.clone(),
+            representation: s.on_screen.representation,
             logical_size: None,
             sample_transform: transform::Mat3::identity(),
             damage: DamageRegion::new(),
             damage_history: std::collections::VecDeque::new(),
             damage_history_evicted_revision: content_revision,
-            frame_callbacks: std::mem::take(&mut self.on_screen.frame_callbacks),
+            frame_callbacks: std::mem::take(&mut s.on_screen.frame_callbacks),
             presentation_feedbacks: Vec::new(),
-            input_region: self.on_screen.input_region.clone(),
-            opaque_region: self.on_screen.opaque_region.clone(),
+            input_region: s.on_screen.input_region.clone(),
+            opaque_region: s.on_screen.opaque_region.clone(),
             opaque_region_clipped: DamageRegion::new(),
             release_token: None,
-            wire_inputs: self.on_screen.wire_inputs.clone(),
+            wire_inputs: s.on_screen.wire_inputs.clone(),
         };
-        self.latest.buffer = None;
+        s.latest.buffer = None;
     }
 
     /// Build the payload from the pending state. A region this commit does not
@@ -2686,23 +2700,26 @@ impl WlSurface {
     }
 
     fn reject_release_callbacks_without_buffer(
-        &mut self,
+        surface: Resolved<WlSurfaceId>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) -> bool {
-        if self.pending_release_callbacks.is_empty() || matches!(self.pending.buffer, Some(Some(_)))
-        {
-            return false;
-        }
-        client.send_protocol_error(
-            dispatcher,
-            self.id.into(),
-            wl_surface::Error::NoBuffer as u32,
-            "wl_surface.get_release requires a non-null buffer in the same commit",
-        );
-        let callbacks = std::mem::take(&mut self.pending_release_callbacks);
-        self.clear_failed_surface_commit();
+        let callbacks = {
+            let s = surface.ref_mut(state);
+            if s.pending_release_callbacks.is_empty() || matches!(s.pending.buffer, Some(Some(_))) {
+                return false;
+            }
+            client.send_protocol_error(
+                dispatcher,
+                surface.wayland_id().into(),
+                wl_surface::Error::NoBuffer as u32,
+                "wl_surface.get_release requires a non-null buffer in the same commit",
+            );
+            let callbacks = std::mem::take(&mut s.pending_release_callbacks);
+            s.clear_failed_surface_commit();
+            callbacks
+        };
         use crate::wayland_objects::wl_display::WlDisplay;
         let display = WlDisplay::default();
         for callback in callbacks {
@@ -2712,18 +2729,22 @@ impl WlSurface {
     }
 
     fn complete_release_callbacks_now(
-        &mut self,
+        surface: Resolved<WlSurfaceId>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        let mut callbacks = std::mem::take(&mut self.pending_release_callbacks);
-        if let Some(cached) = self.cached_update.as_mut() {
-            callbacks.extend(std::mem::take(&mut cached.payload.release_callbacks));
-        }
-        for update in self.queue.iter_mut() {
-            callbacks.extend(std::mem::take(&mut update.payload.release_callbacks));
-        }
+        let callbacks = {
+            let s = surface.ref_mut(state);
+            let mut callbacks = std::mem::take(&mut s.pending_release_callbacks);
+            if let Some(cached) = s.cached_update.as_mut() {
+                callbacks.extend(std::mem::take(&mut cached.payload.release_callbacks));
+            }
+            for update in s.queue.iter_mut() {
+                callbacks.extend(std::mem::take(&mut update.payload.release_callbacks));
+            }
+            callbacks
+        };
         use crate::wayland_objects::wl_display::WlDisplay;
         let display = WlDisplay::default();
         for callback in callbacks {
@@ -2760,18 +2781,21 @@ impl WlSurface {
     }
 
     fn reject_lock_surface_commit(
-        &mut self,
+        surface: Resolved<WlSurfaceId>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) -> bool {
-        if self.role != Role::LockSurface {
-            return false;
-        }
-        let Some(lock_surface_id) = self.lock_surface else {
-            return false;
+        let (lock_surface_id, size) = {
+            let s = surface.rref(state);
+            if s.role != Role::LockSurface {
+                return false;
+            }
+            let Some(lock_surface_id) = s.lock_surface else {
+                return false;
+            };
+            (lock_surface_id, s.lock_commit_logical_size(state))
         };
-        let size = self.lock_commit_logical_size(state);
         let Some(mut lock_surface) = lock_surface_id.try_ref_mut(state) else {
             return false;
         };
@@ -2787,8 +2811,8 @@ impl WlSurface {
         true
     }
 
-    fn note_lock_surface_mapped(&self, state: &mut State) -> bool {
-        let Some(lock_surface_id) = self.lock_surface else {
+    fn note_lock_surface_mapped(surface: Resolved<WlSurfaceId>, state: &mut State) -> bool {
+        let Some(lock_surface_id) = surface.rref(state).lock_surface else {
             return false;
         };
         let Some(mut lock_surface) = lock_surface_id.try_ref_mut(state) else {
@@ -2918,7 +2942,6 @@ impl WlSurface {
 
     fn mapped_state_for_buffer(
         &self,
-        _state: &State,
         attached: crate::buffer_content::AttachedBuffer,
         x: i32,
         y: i32,
@@ -2965,7 +2988,6 @@ impl WlSurface {
 
     fn pending_damage_scaffold(
         &self,
-        _state: &State,
         attached: &crate::buffer_content::AttachedBuffer,
         logical_size: SizeI,
         payload: &SurfaceCommitPayload,
@@ -3023,7 +3045,6 @@ impl WlSurface {
 
     fn explicit_damage_region(
         &self,
-        state: &State,
         payload: &SurfaceCommitPayload,
         logical_size: SizeI,
         attached: &crate::buffer_content::AttachedBuffer,
@@ -3034,8 +3055,7 @@ impl WlSurface {
                 damage.add_rect_capped(rect, crate::region::MAX_DAMAGE_RECTS);
             }
         }
-        if let Some(scaffold) = self.pending_damage_scaffold(state, attached, logical_size, payload)
-        {
+        if let Some(scaffold) = self.pending_damage_scaffold(attached, logical_size, payload) {
             for rect in scaffold.buffer_to_surface {
                 if let Some(rect) = RectI::from_f32_bounds(rect) {
                     damage.add_rect_capped(rect, crate::region::MAX_DAMAGE_RECTS);
@@ -3050,7 +3070,6 @@ impl WlSurface {
 
     fn committed_damage_region(
         &self,
-        state: &State,
         payload: &SurfaceCommitPayload,
         buffer_changed: bool,
         mapping_changed: bool,
@@ -3085,7 +3104,7 @@ impl WlSurface {
         {
             return Self::full_damage_for_logical_size(logical_size);
         }
-        self.explicit_damage_region(state, payload, logical_size, attached)
+        self.explicit_damage_region(payload, logical_size, attached)
     }
 
     fn parent_behaves_synchronized(&self, state: &State) -> bool {
@@ -3128,27 +3147,27 @@ impl WlSurface {
     /// Applies a captured subsurface tree. Children no longer in the pending
     /// stack, and children whose `wl_subsurface` changed since the capture, are
     /// skipped. Returns whether the order or a position changed.
-    fn apply_tree(&mut self, state: &mut State, tree: &TreeUpdate) -> bool {
-        let current_stack: Vec<StackEntry> = tree
-            .stack
-            .iter()
-            .copied()
-            .filter(|entry| match entry {
-                StackEntry::Parent => true,
-                StackEntry::Child(_) => self.tree.pending_stack.contains(entry),
-            })
-            .collect();
-        let order_changed = current_stack != self.tree.current_stack;
-        self.tree.current_stack = current_stack;
-        self.ensure_current_stack_parent();
+    fn apply_tree(surface: Resolved<WlSurfaceId>, state: &mut State, tree: &TreeUpdate) -> bool {
+        let (order_changed, pending_stack) = {
+            let s = surface.ref_mut(state);
+            let current_stack: Vec<StackEntry> = tree
+                .stack
+                .iter()
+                .copied()
+                .filter(|entry| match entry {
+                    StackEntry::Parent => true,
+                    StackEntry::Child(_) => s.tree.pending_stack.contains(entry),
+                })
+                .collect();
+            let order_changed = current_stack != s.tree.current_stack;
+            s.tree.current_stack = current_stack;
+            s.ensure_current_stack_parent();
+            (order_changed, s.tree.pending_stack.clone())
+        };
 
         let mut position_changed = false;
         for (child_id, subsurface, position) in &tree.positions {
-            if !self
-                .tree
-                .pending_stack
-                .contains(&StackEntry::Child(*child_id))
-            {
+            if !pending_stack.contains(&StackEntry::Child(*child_id)) {
                 continue;
             }
             let Some(child) = child_id.try_ref_mut(state) else {
@@ -3169,9 +3188,12 @@ impl WlSurface {
     }
 
     #[cfg(test)]
-    pub(crate) fn apply_pending_tree_state(&mut self, state: &mut State) -> bool {
-        let tree = self.capture_tree(state);
-        self.apply_tree(state, &tree)
+    pub(crate) fn apply_pending_tree_state(
+        surface: Resolved<WlSurfaceId>,
+        state: &mut State,
+    ) -> bool {
+        let tree = surface.rref(state).capture_tree(state);
+        Self::apply_tree(surface, state, &tree)
     }
 
     pub(super) fn complete_frame_callbacks(
@@ -3196,189 +3218,205 @@ impl WlSurface {
     }
 
     fn apply_surface_payload(
-        &mut self,
+        surface: Resolved<WlSurfaceId>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         payload: &SurfaceCommitPayload,
     ) -> bool {
-        let changes = self.get_changes_for_payload(payload);
-        let multiplier_changed = payload.alpha_multiplier != self.on_screen.alpha_multiplier;
-        let color_changed = surface_color_changed(&self.on_screen.color, &payload.color);
-        let next_representation = payload.representation.apply(self.on_screen.representation);
-        let representation_changed = next_representation != self.on_screen.representation;
-        let mut committed_damage = DamageRegion::new();
-        let previous_feedbacks = std::mem::take(&mut self.on_screen.presentation_feedbacks);
+        let (
+            changes,
+            multiplier_changed,
+            color_changed,
+            next_representation,
+            representation_changed,
+            previous_feedbacks,
+        ) = {
+            let s = surface.ref_mut(state);
+            let changes = s.get_changes_for_payload(payload);
+            let multiplier_changed = payload.alpha_multiplier != s.on_screen.alpha_multiplier;
+            let color_changed = surface_color_changed(&s.on_screen.color, &payload.color);
+            let next_representation = payload.representation.apply(s.on_screen.representation);
+            let representation_changed = next_representation != s.on_screen.representation;
+            let previous_feedbacks = std::mem::take(&mut s.on_screen.presentation_feedbacks);
+            (
+                changes,
+                multiplier_changed,
+                color_changed,
+                next_representation,
+                representation_changed,
+                previous_feedbacks,
+            )
+        };
 
         match payload.buffer.clone() {
             None => {}
             Some(None) => {
-                let warp = self.pointer_lock_warp_geometry();
-                let resolved = client.resolve(self.id, state);
-                if let Some(resolved) = resolved {
-                    if let Some(window) = state.window_for_root(resolved) {
-                        begin_managed_toplevel_close_surface(
-                            state, window, resolved, self, dispatcher,
-                        );
-                    }
+                let warp = surface.rref(state).pointer_lock_warp_geometry();
+                if let Some(window) = state.window_for_root(surface) {
+                    begin_managed_toplevel_close_id(state, window, surface, None, dispatcher);
                 }
-                self.retire_current();
-                self.clear_shm_upload_state();
-                let content_revision = self.next_content_revision();
-                let color = committed_surface_color(&self.on_screen.color, &payload.color);
-                let representation = next_representation;
-                self.on_screen = OnScreen {
-                    buffer: None,
-                    content_revision,
-                    x: self.on_screen.x,
-                    y: self.on_screen.y,
-                    sync: SurfaceSyncState::default(),
-                    buffer_transform: payload.buffer_transform,
-                    buffer_scale: payload.buffer_scale,
-                    viewport: payload.viewport,
-                    presentation_hint: payload.presentation_hint,
-                    alpha_multiplier: payload.alpha_multiplier,
-                    blur_region: payload.blur_region.clone(),
-                    color,
-                    representation,
-                    logical_size: None,
-                    sample_transform: transform::Mat3::identity(),
-                    damage: DamageRegion::new(),
-                    damage_history: std::collections::VecDeque::new(),
-                    damage_history_evicted_revision: content_revision,
-                    frame_callbacks: std::mem::take(&mut self.on_screen.frame_callbacks),
-                    presentation_feedbacks: Vec::new(),
-                    input_region: payload.input_region.clone(),
-                    opaque_region: payload.opaque_region.clone(),
-                    opaque_region_clipped: DamageRegion::new(),
-                    release_token: None,
-                    wire_inputs: payload.wire_inputs.clone(),
-                };
-                if let Some(resolved) = resolved {
-                    crate::input::pointer_lock::release_pointer_lock_for_surface(
-                        state,
-                        dispatcher,
-                        resolved,
-                        Some(warp),
-                        crate::input::pointer_lock::PointerLockRelease {
-                            send_unlocked: true,
-                            apply_lifetime: true,
-                            warp: true,
-                        },
-                    );
-                    crate::input::pointer_confine::release_pointer_confine_for_surface(
-                        state, dispatcher, resolved, true,
-                    );
+                {
+                    let s = surface.ref_mut(state);
+                    s.retire_current();
+                    s.clear_shm_upload_state();
+                    let content_revision = s.next_content_revision();
+                    let color = committed_surface_color(&s.on_screen.color, &payload.color);
+                    let representation = next_representation;
+                    s.on_screen = OnScreen {
+                        buffer: None,
+                        content_revision,
+                        x: s.on_screen.x,
+                        y: s.on_screen.y,
+                        sync: SurfaceSyncState::default(),
+                        buffer_transform: payload.buffer_transform,
+                        buffer_scale: payload.buffer_scale,
+                        viewport: payload.viewport,
+                        presentation_hint: payload.presentation_hint,
+                        alpha_multiplier: payload.alpha_multiplier,
+                        blur_region: payload.blur_region.clone(),
+                        color,
+                        representation,
+                        logical_size: None,
+                        sample_transform: transform::Mat3::identity(),
+                        damage: DamageRegion::new(),
+                        damage_history: std::collections::VecDeque::new(),
+                        damage_history_evicted_revision: content_revision,
+                        frame_callbacks: std::mem::take(&mut s.on_screen.frame_callbacks),
+                        presentation_feedbacks: Vec::new(),
+                        input_region: payload.input_region.clone(),
+                        opaque_region: payload.opaque_region.clone(),
+                        opaque_region_clipped: DamageRegion::new(),
+                        release_token: None,
+                        wire_inputs: payload.wire_inputs.clone(),
+                    };
                 }
+                crate::input::pointer_lock::release_pointer_lock_for_surface(
+                    state,
+                    dispatcher,
+                    surface,
+                    Some(warp),
+                    crate::input::pointer_lock::PointerLockRelease {
+                        send_unlocked: true,
+                        apply_lifetime: true,
+                        warp: true,
+                    },
+                );
+                crate::input::pointer_confine::release_pointer_confine_for_surface(
+                    state, dispatcher, surface, true,
+                );
             }
             Some(Some(buffer_object_id)) => {
-                let Some(next) = self.mapped_state_for_buffer(
-                    state,
+                let release_queue = state.pending_buffer_releases.clone();
+                let s = surface.ref_mut(state);
+                let Some(next) = s.mapped_state_for_buffer(
                     buffer_object_id.clone(),
-                    self.on_screen.x + payload.offset.0,
-                    self.on_screen.y + payload.offset.1,
+                    s.on_screen.x + payload.offset.0,
+                    s.on_screen.y + payload.offset.1,
                     payload,
                 ) else {
                     log::warn!("failed to derive mapped state for buffer {:?}", buffer_object_id);
-                    self.on_screen.presentation_feedbacks = previous_feedbacks;
+                    s.on_screen.presentation_feedbacks = previous_feedbacks;
                     return false;
                 };
 
-                self.activate_mapped_state(next, state.pending_buffer_releases.clone());
+                s.activate_mapped_state(next, release_queue);
             }
         }
 
-        if !changes.buffer_changed && changes.mapping_changed && self.on_screen.buffer.is_some() {
-            let Some(next) = self.mapped_state_for_buffer(
-                state,
-                self.on_screen.buffer.clone().unwrap(),
-                self.on_screen.x,
-                self.on_screen.y,
-                &SurfaceCommitPayload {
-                    buffer: None,
-                    offset: (0, 0),
-                    sync: self.on_screen.sync.clone(),
-                    buffer_transform: payload.buffer_transform,
-                    buffer_scale: payload.buffer_scale,
-                    viewport: payload.viewport,
-                    presentation_hint: payload.presentation_hint,
-                    alpha_multiplier: payload.alpha_multiplier,
-                    blur_region: payload.blur_region.clone(),
-                    color: None,
-                    representation: RepresentationUpdate::default(),
-                    damage_surface: Vec::new(),
-                    damage_buffer: Vec::new(),
-                    input_region: self.on_screen.input_region.clone(),
-                    opaque_region: self.on_screen.opaque_region.clone(),
-                    release_callbacks: Vec::new(),
-                    wire_inputs: self.on_screen.wire_inputs.clone(),
-                },
-            ) else {
-                log::warn!("failed to recompute mapped state for current surface {:?}", self.id);
-                self.on_screen.presentation_feedbacks = previous_feedbacks;
-                return false;
-            };
-            self.on_screen.buffer_transform = next.buffer_transform;
-            self.on_screen.buffer_scale = next.buffer_scale;
-            self.on_screen.viewport = next.viewport;
-            self.on_screen.logical_size = Some(SizeI { width: next.width, height: next.height });
-            self.on_screen.sample_transform = next.tex_transform;
-        }
+        let (committed_damage, blur_changed, has_pointer_constraints) = {
+            let s = surface.ref_mut(state);
+            if !changes.buffer_changed && changes.mapping_changed && s.on_screen.buffer.is_some() {
+                let Some(next) = s.mapped_state_for_buffer(
+                    s.on_screen.buffer.clone().unwrap(),
+                    s.on_screen.x,
+                    s.on_screen.y,
+                    &SurfaceCommitPayload {
+                        buffer: None,
+                        offset: (0, 0),
+                        sync: s.on_screen.sync.clone(),
+                        buffer_transform: payload.buffer_transform,
+                        buffer_scale: payload.buffer_scale,
+                        viewport: payload.viewport,
+                        presentation_hint: payload.presentation_hint,
+                        alpha_multiplier: payload.alpha_multiplier,
+                        blur_region: payload.blur_region.clone(),
+                        color: None,
+                        representation: RepresentationUpdate::default(),
+                        damage_surface: Vec::new(),
+                        damage_buffer: Vec::new(),
+                        input_region: s.on_screen.input_region.clone(),
+                        opaque_region: s.on_screen.opaque_region.clone(),
+                        release_callbacks: Vec::new(),
+                        wire_inputs: s.on_screen.wire_inputs.clone(),
+                    },
+                ) else {
+                    log::warn!("failed to recompute mapped state for current surface {:?}", s.id);
+                    s.on_screen.presentation_feedbacks = previous_feedbacks;
+                    return false;
+                };
+                s.on_screen.buffer_transform = next.buffer_transform;
+                s.on_screen.buffer_scale = next.buffer_scale;
+                s.on_screen.viewport = next.viewport;
+                s.on_screen.logical_size = Some(SizeI { width: next.width, height: next.height });
+                s.on_screen.sample_transform = next.tex_transform;
+            }
 
-        let blur_changed = payload.blur_region != self.on_screen.blur_region;
-        self.on_screen.presentation_hint = payload.presentation_hint;
-        self.on_screen.alpha_multiplier = payload.alpha_multiplier;
-        self.on_screen.blur_region = payload.blur_region.clone();
-        if let Some(color) = payload.color.clone() {
-            self.on_screen.color = color;
-        }
-        self.on_screen.representation = next_representation;
-        self.on_screen.input_region = payload.input_region.clone();
-        self.on_screen.opaque_region = payload.opaque_region.clone();
-        self.refresh_cached_opaque_region();
-        self.on_screen.wire_inputs = payload.wire_inputs.clone();
-        committed_damage = self.committed_damage_region(
-            state,
-            payload,
-            changes.buffer_changed,
-            changes.mapping_changed,
-            multiplier_changed,
-            color_changed,
-            representation_changed,
-        );
-        if !committed_damage.is_empty() {
-            self.on_screen.damage = committed_damage.clone();
-        }
-        if !matches!(payload.buffer, Some(Some(_)))
-            && self.on_screen.logical_size.is_some()
-            && (changes.buffer_changed || changes.mapping_changed || !committed_damage.is_empty())
-        {
-            self.on_screen.content_revision = self.next_content_revision();
-            self.on_screen
-                .damage_history
-                .push_back((self.on_screen.content_revision, committed_damage.clone()));
-            while self.on_screen.damage_history.len() > SURFACE_DAMAGE_HISTORY_CAP {
-                if let Some((evicted_rev, _)) = self.on_screen.damage_history.pop_front() {
-                    self.on_screen.damage_history_evicted_revision = self
-                        .on_screen
-                        .damage_history_evicted_revision
-                        .max(evicted_rev);
+            let blur_changed = payload.blur_region != s.on_screen.blur_region;
+            s.on_screen.presentation_hint = payload.presentation_hint;
+            s.on_screen.alpha_multiplier = payload.alpha_multiplier;
+            s.on_screen.blur_region = payload.blur_region.clone();
+            if let Some(color) = payload.color.clone() {
+                s.on_screen.color = color;
+            }
+            s.on_screen.representation = next_representation;
+            s.on_screen.input_region = payload.input_region.clone();
+            s.on_screen.opaque_region = payload.opaque_region.clone();
+            s.refresh_cached_opaque_region();
+            s.on_screen.wire_inputs = payload.wire_inputs.clone();
+            let committed_damage = s.committed_damage_region(
+                payload,
+                changes.buffer_changed,
+                changes.mapping_changed,
+                multiplier_changed,
+                color_changed,
+                representation_changed,
+            );
+            if !committed_damage.is_empty() {
+                s.on_screen.damage = committed_damage.clone();
+            }
+            if !matches!(payload.buffer, Some(Some(_)))
+                && s.on_screen.logical_size.is_some()
+                && (changes.buffer_changed
+                    || changes.mapping_changed
+                    || !committed_damage.is_empty())
+            {
+                s.on_screen.content_revision = s.next_content_revision();
+                s.on_screen
+                    .damage_history
+                    .push_back((s.on_screen.content_revision, committed_damage.clone()));
+                while s.on_screen.damage_history.len() > SURFACE_DAMAGE_HISTORY_CAP {
+                    if let Some((evicted_rev, _)) = s.on_screen.damage_history.pop_front() {
+                        s.on_screen.damage_history_evicted_revision =
+                            s.on_screen.damage_history_evicted_revision.max(evicted_rev);
+                    }
                 }
             }
-        }
-        self.record_shm_commit(payload, matches!(payload.buffer, Some(Some(_))));
+            s.record_shm_commit(payload, matches!(payload.buffer, Some(Some(_))));
 
-        if !committed_damage.is_empty() {
-            log::debug!(
-                "wl_surface commit damage applied surface={:?} local_damage={:?}",
-                self.id,
-                committed_damage.rects()
-            );
-        }
+            if !committed_damage.is_empty() {
+                log::debug!(
+                    "wl_surface commit damage applied surface={:?} local_damage={:?}",
+                    s.id,
+                    committed_damage.rects()
+                );
+            }
+            (committed_damage, blur_changed, s.has_pointer_constraints())
+        };
 
         Self::discard_feedbacks(client, state, dispatcher, previous_feedbacks);
 
-        if self.has_pointer_constraints() {
+        if has_pointer_constraints {
             dispatcher.dispatch_post_action(crate::input::pointer_lock::RecheckPointerLock);
         }
 
@@ -3391,7 +3429,6 @@ impl WlSurface {
     /// Applies the carried updates of synchronized children, in stack order.
     /// A child destroyed since the capture has its update discarded.
     fn apply_children(
-        &mut self,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
@@ -3399,49 +3436,48 @@ impl WlSurface {
     ) -> bool {
         let mut changed = false;
         for child in children {
-            let Some(mut child_surface) = child.surface.try_grab(state) else {
-                if child.surface.exists(state) {
-                    unreachable!("carried child grabbed during parent apply");
-                }
+            let Some(dropped_through_seq) =
+                child.surface.try_ref(state).map(|s| s.dropped_through_seq)
+            else {
                 let mut seq = 0;
                 content_update::discard_update(client, state, dispatcher, &mut seq, *child.update);
                 continue;
             };
-            if child.update.last_seq <= child_surface.dropped_through_seq {
+            if child.update.last_seq <= dropped_through_seq {
                 // The child was dropped after this update was captured.
-                content_update::discard_update(
-                    client,
-                    state,
-                    dispatcher,
-                    &mut child_surface.applied_update_seq,
-                    *child.update,
-                );
+                let mut seq = child.surface.rref(state).applied_update_seq;
+                content_update::discard_update(client, state, dispatcher, &mut seq, *child.update);
+                if let Some(child_surface) = child.surface.try_ref_mut(state) {
+                    child_surface.applied_update_seq = child_surface.applied_update_seq.max(seq);
+                }
                 continue;
             }
             let (child_changed, child_needs_frame) =
-                child_surface.apply_content(client, state, dispatcher, *child.update);
+                Self::apply_content(child.surface, client, state, dispatcher, *child.update);
             changed |= child_changed || child_needs_frame;
         }
         changed
     }
 
     fn apply_content(
-        &mut self,
+        surface: Resolved<WlSurfaceId>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         update: ContentUpdate,
     ) -> (bool, bool) {
-        let this = client.resolve(self.id, state).unwrap();
         let set_barrier = update.fifo_set_barrier;
-        self.apply_xwayland_serial(client, this, update.xwayland_serial, dispatcher);
-        if update.content_type != self.committed_content_type {
-            self.committed_content_type = update.content_type;
-            dispatcher.dispatch_post_action(PostWlSurface::ContentTypeChanged { surface: this });
+        {
+            let s = surface.ref_mut(state);
+            s.apply_xwayland_serial(client, surface, update.xwayland_serial, dispatcher);
+            if update.content_type != s.committed_content_type {
+                s.committed_content_type = update.content_type;
+                dispatcher.dispatch_post_action(PostWlSurface::ContentTypeChanged { surface });
+            }
         }
         for pointer_constraint in &update.pointer_constraints {
             apply_pointer_constraint_commit(
-                self,
+                surface,
                 pointer_constraint.seat,
                 pointer_constraint.constraint,
                 state,
@@ -3449,118 +3485,137 @@ impl WlSurface {
                 pointer_constraint.hint,
             );
         }
-        if self.has_pointer_constraints() {
+        if surface.rref(state).has_pointer_constraints() {
             dispatcher.dispatch_post_action(crate::input::pointer_lock::RecheckPointerLock);
         }
         let last_seq = update.last_seq;
         let payload = update.payload;
-        let mut changed = self.apply_surface_payload(client, state, dispatcher, &payload);
+        let mut changed = Self::apply_surface_payload(surface, client, state, dispatcher, &payload);
         let mut cursor_changed = false;
         for (_, seat_state) in state.seats.iter_mut() {
             cursor_changed |=
-                seat_state.apply_cursor_surface_offset(this, payload.offset.0, payload.offset.1);
+                seat_state.apply_cursor_surface_offset(surface, payload.offset.0, payload.offset.1);
         }
         changed |= cursor_changed;
-        changed |= self.apply_tree(state, &update.tree);
-        changed |= self.apply_children(client, state, dispatcher, update.children);
-        let (discarded_feedbacks, needs_presentation_frame) =
-            self.route_presentation_feedbacks(update.presentation_feedbacks);
+        changed |= Self::apply_tree(surface, state, &update.tree);
+        changed |= Self::apply_children(client, state, dispatcher, update.children);
+        let (discarded_feedbacks, needs_presentation_frame) = surface
+            .ref_mut(state)
+            .route_presentation_feedbacks(update.presentation_feedbacks);
         Self::discard_feedbacks(client, state, dispatcher, discarded_feedbacks);
-        let (immediate_callbacks, needs_frame) = self.route_frame_callbacks(update.frame_callbacks);
+        let (immediate_callbacks, needs_frame) = surface
+            .ref_mut(state)
+            .route_frame_callbacks(update.frame_callbacks);
         Self::complete_frame_callbacks(client, state, dispatcher, immediate_callbacks);
-        self.applied_update_seq = self.applied_update_seq.max(last_seq);
+        let active_output = {
+            let s = surface.ref_mut(state);
+            s.applied_update_seq = s.applied_update_seq.max(last_seq);
+            s.active_output_id()
+        };
         if set_barrier {
-            crate::commit_gate::set_barrier(state, dispatcher, this, self.active_output_id());
+            crate::commit_gate::set_barrier(state, dispatcher, surface, active_output);
         }
         (changed, needs_frame || needs_presentation_frame)
     }
 
     fn on_commit(
-        mut self: GrabbedObject<Self>,
+        surface: Resolved<WlSurfaceId>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        if self.reject_faulted_shm_buffer(client, state, dispatcher) {
-            self.clear_failed_surface_commit();
+        if surface
+            .rref(state)
+            .reject_faulted_shm_buffer(client, state, dispatcher)
+        {
+            surface.ref_mut(state).clear_failed_surface_commit();
             return;
         }
-        if self.reject_release_callbacks_without_buffer(client, state, dispatcher) {
+        if Self::reject_release_callbacks_without_buffer(surface, client, state, dispatcher) {
             return;
         }
+        let xdg_surface = surface.rref(state).xdg_surface();
         crate::wayland_objects::zxdg_toplevel_decoration_v1::queue_deferred_decoration_revert(
-            self.xdg_surface(),
+            xdg_surface,
             state,
             dispatcher,
         );
-        let resolved_surface = client.resolve_this(&self, state);
         let mut pending_xdg_check = None;
         let mut pending_layer_check = None;
-        let mut this = if let Some(shell_surface) = self.shell_surface {
-            let (mut this, preferred_output_id) = client.with_ungrabbed(self, state, |state| {
-                let this = resolved_surface.rref(state);
-                this.preferred_output_id_for_object(state, resolved_surface)
-            });
-            this.send_preferred_fractional_scale_for_object(state, preferred_output_id, dispatcher);
-            this.send_preferred_buffer_state_for_object(state, preferred_output_id, dispatcher);
+        let shell_surface = surface.rref(state).shell_surface;
+        if let Some(shell_surface) = shell_surface {
+            let preferred_output_id = surface
+                .rref(state)
+                .preferred_output_id_for_object(state, surface);
+            Self::send_preferred_fractional_scale_for_resolved(
+                surface,
+                state,
+                preferred_output_id,
+                dispatcher,
+            );
+            if let Some((scale, transform)) = preferred_output_id
+                .and_then(|output_id| state.outputs.try_get(output_id))
+                .map(|output| (output.legacy_scale().max(1), output.transform as u32))
+            {
+                surface
+                    .ref_mut(state)
+                    .send_preferred_buffer_state_for_output(scale, transform, dispatcher);
+            }
+            let (has_pending_buffer_attach, is_null_buffer_commit) = {
+                let s = surface.rref(state);
+                (s.has_pending_buffer_attach(), matches!(s.pending.buffer, Some(None)))
+            };
             match shell_surface {
                 ShellSurfaceObject::XdgSurface(xdg_surface_id) => {
-                    let (has_pending_buffer_attach, is_null_buffer_commit) = (
-                        this.has_pending_buffer_attach(),
-                        matches!(this.pending.buffer, Some(None)),
-                    );
-                    drop(this);
                     let Some(kind) = xdg_surface_id.rref(state).check_commit(
                         client,
                         dispatcher,
                         has_pending_buffer_attach,
                         is_null_buffer_commit,
                     ) else {
-                        let mut this = resolved_surface.ref_mut(state);
-                        this.clear_failed_surface_commit();
+                        surface.ref_mut(state).clear_failed_surface_commit();
                         return;
                     };
                     pending_xdg_check = Some((xdg_surface_id, kind));
-                    resolved_surface.grab(state)
                 }
                 ShellSurfaceObject::LayerSurface(layer_surface_id) => {
-                    let has_pending_buffer_attach = this.has_pending_buffer_attach();
-                    let is_null_buffer_commit = matches!(this.pending.buffer, Some(None));
-                    let (this, kind) = client.with_ungrabbed_mut(this, state, |state, client| {
-                        layer_surface_id.rref(state).check_commit(
-                            client,
-                            dispatcher,
-                            has_pending_buffer_attach,
-                            is_null_buffer_commit,
-                        )
-                    });
-                    let Some(kind) = kind else {
-                        let mut this = this;
-                        this.clear_failed_surface_commit();
+                    let Some(kind) = layer_surface_id.rref(state).check_commit(
+                        client,
+                        dispatcher,
+                        has_pending_buffer_attach,
+                        is_null_buffer_commit,
+                    ) else {
+                        surface.ref_mut(state).clear_failed_surface_commit();
                         return;
                     };
                     pending_layer_check = Some((layer_surface_id, kind));
-                    this
                 }
             }
-        } else {
-            self
-        };
+        }
 
-        if this.reject_lock_surface_commit(client, state, dispatcher) {
-            this.clear_failed_surface_commit();
+        if Self::reject_lock_surface_commit(surface, client, state, dispatcher) {
+            surface.ref_mut(state).clear_failed_surface_commit();
             return;
         }
-        if !this.validate_pending_mapping(client, state, dispatcher) {
-            this.clear_failed_surface_commit();
+        if !surface
+            .rref(state)
+            .validate_pending_mapping(client, state, dispatcher)
+        {
+            surface.ref_mut(state).clear_failed_surface_commit();
             return;
         }
-        if !this.validate_pending_sync(client, state, dispatcher) {
-            this.clear_failed_surface_commit();
+        if !surface
+            .rref(state)
+            .validate_pending_sync(client, state, dispatcher)
+        {
+            surface.ref_mut(state).clear_failed_surface_commit();
             return;
         }
-        if !this.validate_pending_representation(client, state, dispatcher) {
-            this.clear_failed_surface_commit();
+        if !surface
+            .rref(state)
+            .validate_pending_representation(client, state, dispatcher)
+        {
+            surface.ref_mut(state).clear_failed_surface_commit();
             return;
         }
 
@@ -3576,21 +3631,22 @@ impl WlSurface {
             (None, None) => RoleUpdate::None,
         };
 
-        let mut update = this.capture_commit(state, dispatcher);
+        let mut update = Self::capture_commit(surface, state, dispatcher);
         update.role = role;
 
-        if this.behaves_synchronized(state) {
+        if surface.rref(state).behaves_synchronized(state) {
             // The constraint is ignored while the commit is synchronized; it
             // stays cleared if the child later applies the cache on its own.
             update.fifo_wait_barrier = false;
-            let (discarded, retired) = this.merge_cached_update(update);
+            let (discarded, retired) = surface.ref_mut(state).merge_cached_update(update);
             Self::discard_feedbacks(client, state, dispatcher, discarded);
             for candidate in retired {
                 crate::sync::resolve_unused_candidate_immediately(state, dispatcher, candidate);
             }
             return;
         }
-        let update = match this.cached_update.take() {
+        let cached = surface.ref_mut(state).cached_update.take();
+        let update = match cached {
             Some(mut cached) => {
                 let mut retired = Vec::new();
                 let discarded = cached.merge(update, &mut retired);
@@ -3602,16 +3658,19 @@ impl WlSurface {
             }
             None => update,
         };
-        commit_queue::submit(this, client, state, dispatcher, update);
+        commit_queue::submit(surface, client, state, dispatcher, update);
     }
 
     /// Request-time half of a commit, after every check passed: moves the
     /// pending state into one `ContentUpdate`.
     /// Request-time capture of the cached update of every synchronized child in
     /// the pending stack. The parent's update carries them.
-    fn capture_children(&self, state: &mut State) -> Vec<content_update::ChildUpdate> {
+    fn capture_children(
+        pending_stack: &[StackEntry],
+        state: &mut State,
+    ) -> Vec<content_update::ChildUpdate> {
         let mut children = Vec::new();
-        for entry in &self.tree.pending_stack {
+        for entry in pending_stack {
             let StackEntry::Child(child_id) = *entry else {
                 continue;
             };
@@ -3628,89 +3687,95 @@ impl WlSurface {
     }
 
     fn capture_commit(
-        &mut self,
+        surface: Resolved<WlSurfaceId>,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) -> ContentUpdate {
-        self.next_update_seq += 1;
-        let seq = self.next_update_seq;
-        // The payload of a wire-scaled client is normalized to logical units
-        // here, once, before it is cached or applied, so synchronized
-        // subsurfaces and the on-screen state both work in logical units.
-        // The pending state above was validated in the client's own wire
-        // units, exactly as the client sent it.
-        let wire_scale = dispatcher.wire_scale();
-        let payload =
-            WlSurface::normalize_commit_payload(self.build_commit_payload(wire_scale), wire_scale);
-        let mut update = ContentUpdate::new(
-            seq,
-            self.role_epoch,
-            payload,
-            std::mem::take(&mut self.pending_frame_callbacks),
-            std::mem::take(&mut self.pending_presentation_feedbacks),
-        );
-        let mut regions = std::mem::take(&mut self.pending.pointer_constraint_region);
-        let mut hints = std::mem::take(&mut self.pending.pointer_constraint_hint);
-        update.pointer_constraints = self
-            .pointer_constraints
-            .iter()
-            .map(|(seat, constraint)| PointerConstraintUpdate {
-                seat: *seat,
-                constraint: *constraint,
-                region: regions.remove(seat),
-                hint: hints.remove(seat),
-            })
-            .collect();
-        update.xwayland_serial = self.pending.xwayland_serial.take();
-        update.fifo_set_barrier = std::mem::take(&mut self.pending.fifo_set_barrier);
-        update.fifo_wait_barrier = std::mem::take(&mut self.pending.fifo_wait_barrier);
-        update.commit_target = self.pending.commit_target.take();
-        update.content_type = self.pending.content_type;
-        update.implicit_fences = content_update::implicit_fences(&update.payload);
-        if update.xwayland_serial.is_some() {
-            self.latest_xwayland_serial = update.xwayland_serial;
-        }
-        update.tree = self.capture_tree(state);
-        update.children = self.capture_children(state);
-        #[cfg(test)]
-        {
-            update.test_hold = std::mem::take(&mut self.pending_test_hold);
-        }
+        let (mut update, pending_stack) = {
+            let s = surface.ref_mut(state);
+            s.next_update_seq += 1;
+            let seq = s.next_update_seq;
+            // The payload of a wire-scaled client is normalized to logical units
+            // here, once, before it is cached or applied, so synchronized
+            // subsurfaces and the on-screen state both work in logical units.
+            // The pending state above was validated in the client's own wire
+            // units, exactly as the client sent it.
+            let wire_scale = dispatcher.wire_scale();
+            let payload =
+                WlSurface::normalize_commit_payload(s.build_commit_payload(wire_scale), wire_scale);
+            let mut update = ContentUpdate::new(
+                seq,
+                s.role_epoch,
+                payload,
+                std::mem::take(&mut s.pending_frame_callbacks),
+                std::mem::take(&mut s.pending_presentation_feedbacks),
+            );
+            let mut regions = std::mem::take(&mut s.pending.pointer_constraint_region);
+            let mut hints = std::mem::take(&mut s.pending.pointer_constraint_hint);
+            update.pointer_constraints = s
+                .pointer_constraints
+                .iter()
+                .map(|(seat, constraint)| PointerConstraintUpdate {
+                    seat: *seat,
+                    constraint: *constraint,
+                    region: regions.remove(seat),
+                    hint: hints.remove(seat),
+                })
+                .collect();
+            update.xwayland_serial = s.pending.xwayland_serial.take();
+            update.fifo_set_barrier = std::mem::take(&mut s.pending.fifo_set_barrier);
+            update.fifo_wait_barrier = std::mem::take(&mut s.pending.fifo_wait_barrier);
+            update.commit_target = s.pending.commit_target.take();
+            update.content_type = s.pending.content_type;
+            update.implicit_fences = content_update::implicit_fences(&update.payload);
+            if update.xwayland_serial.is_some() {
+                s.latest_xwayland_serial = update.xwayland_serial;
+            }
+            #[cfg(test)]
+            {
+                update.test_hold = std::mem::take(&mut s.pending_test_hold);
+            }
+            (update, s.tree.pending_stack.clone())
+        };
+        update.tree = surface.rref(state).capture_tree(state);
+        update.children = Self::capture_children(&pending_stack, state);
         update
     }
 
     fn apply_update(
-        mut this: GrabbedObject<Self>,
+        surface: Resolved<WlSurfaceId>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         mut update: ContentUpdate,
     ) {
         // Measured before any part of the commit applies, as the commit prologue did.
-        let was_mapped = this.global_logical_bounds().is_some();
-        let resolved_surface = client.resolve_this(&this, state);
-        let old_effective_insets = (this.is_root()
-            && this.role == Role::XdgSurface
-            && !this.has_cursor_role()
-            && !this.has_dnd_icon_role())
-        .then(|| {
-            crate::root_geometry::effective_decoration_insets_for_surface(state, resolved_surface)
-        });
-        let role_current = update.role_epoch == this.role_epoch;
+        let (was_mapped, is_root, role, role_epoch, has_cursor, has_dnd_icon) = {
+            let s = surface.rref(state);
+            (
+                s.global_logical_bounds().is_some(),
+                s.is_root(),
+                s.role,
+                s.role_epoch,
+                s.has_cursor_role(),
+                s.has_dnd_icon_role(),
+            )
+        };
+        let old_effective_insets =
+            (is_root && role == Role::XdgSurface && !has_cursor && !has_dnd_icon).then(|| {
+                crate::root_geometry::effective_decoration_insets_for_surface(state, surface)
+            });
+        let role_current = update.role_epoch == role_epoch;
         if let RoleUpdate::Layer { layer_surface, capture } = &update.role {
             // A role object destroyed since the capture leaves its part unapplied.
             if role_current {
-                let layer_surface = *layer_surface;
-                let (ungrabbed, ()) = client.with_ungrabbed_mut(this, state, |state, client| {
-                    ZwlrLayerSurfaceV1::apply_commit(
-                        layer_surface,
-                        client,
-                        state,
-                        dispatcher,
-                        capture,
-                    );
-                });
-                this = ungrabbed;
+                ZwlrLayerSurfaceV1::apply_commit(
+                    *layer_surface,
+                    client,
+                    state,
+                    dispatcher,
+                    capture,
+                );
             }
         }
         let mut pending_xdg_role_changes = None;
@@ -3719,86 +3784,71 @@ impl WlSurface {
         {
             // A role object destroyed since the capture leaves its part unapplied.
             if role_current {
-                let (ungrabbed, configure_bounds) = client.with_ungrabbed(this, state, |state| {
-                    let this = resolved_surface.rref(state);
-                    let layout_snapshot = LayerLayoutObjectSnapshot::for_surface(resolved_surface);
-                    state.configure_bounds_for_surface_with_ref(
-                        resolved_surface,
-                        this,
-                        Some(layout_snapshot),
-                    )
-                });
-                this = ungrabbed;
-                let (ungrabbed, role_changes) =
-                    client.with_ungrabbed_mut(this, state, |state, client| {
-                        XdgSurface::apply_commit(
-                            xdg_surface_id,
-                            client,
-                            state,
-                            dispatcher,
-                            &capture,
-                            configure_bounds,
-                        )
-                    });
-                this = ungrabbed;
+                let configure_bounds = state.configure_bounds_for_surface(
+                    surface,
+                    Some(LayerLayoutObjectSnapshot::for_surface(surface)),
+                );
+                let role_changes = XdgSurface::apply_commit(
+                    xdg_surface_id,
+                    client,
+                    state,
+                    dispatcher,
+                    &capture,
+                    configure_bounds,
+                );
                 pending_xdg_role_changes = Some((xdg_surface_id, role_changes, capture));
             }
         }
-        let lock_output = if role_current && this.role == Role::LockSurface {
-            this.lock_surface
-                .and_then(|lock_surface| lock_surface.try_ref(state))
-                .map(|lock_surface| lock_surface.output_id())
-        } else {
-            None
+        let lock_output = {
+            let s = surface.rref(state);
+            if role_current && s.role == Role::LockSurface {
+                s.lock_surface
+                    .and_then(|lock_surface| lock_surface.try_ref(state))
+                    .map(|lock_surface| lock_surface.output_id())
+            } else {
+                None
+            }
         };
-        let mapped = role_current && this.note_lock_surface_mapped(state);
+        let mapped = role_current && Self::note_lock_surface_mapped(surface, state);
         if let Some(output_id) = lock_output {
             crate::drm::request_output(state, output_id, dispatcher);
         }
 
-        let (mut this, old_blur_bounds) = client
-            .with_ungrabbed(this, state, |state| state.client_blur_padded_bounds(resolved_surface));
-        let (changed, needs_frame) = this.apply_content(client, state, dispatcher, update);
-        let (mut this, new_blur_bounds) = client
-            .with_ungrabbed(this, state, |state| state.client_blur_padded_bounds(resolved_surface));
+        let old_blur_bounds = state.client_blur_padded_bounds(surface);
+        let (changed, needs_frame) =
+            Self::apply_content(surface, client, state, dispatcher, update);
+        let new_blur_bounds = state.client_blur_padded_bounds(surface);
         if old_blur_bounds != new_blur_bounds {
             let rects = old_blur_bounds
                 .into_iter()
                 .chain(new_blur_bounds)
                 .collect::<Vec<_>>();
             crate::drm::queue_global_damage(state, &rects);
-            (this, _) = client.with_ungrabbed(this, state, |state| {
-                request_outputs_for_rects(state, rects.iter().copied(), dispatcher);
-            });
+            request_outputs_for_rects(state, rects.iter().copied(), dispatcher);
         }
         if mapped {
             dispatcher.dispatch_post_action(crate::input::focus::RefreshLockFocus);
         }
 
         if let Some((xdg_surface_id, role_changes, capture)) = pending_xdg_role_changes {
-            (this, _) = client.with_ungrabbed_mut(this, state, |state, client| {
-                XdgSurface::apply_commit_role_changes(
-                    xdg_surface_id,
-                    client,
-                    state,
-                    dispatcher,
-                    role_changes,
-                    &capture,
-                );
-            });
+            XdgSurface::apply_commit_role_changes(
+                xdg_surface_id,
+                client,
+                state,
+                dispatcher,
+                role_changes,
+                &capture,
+            );
         }
 
         if changed {
-            let (ungrabbed, root) = client.with_ungrabbed(this, state, |state| {
-                state.root_surface_for_surface(resolved_surface)
-            });
-            this = ungrabbed;
+            let root = state.root_surface_for_surface(surface);
             match root {
                 Some(root) => {
                     log::debug!(
                         "wl_surface commit scheduling RefreshSurfaceTreeOutputs client={:?} surface={:?} root={:?} changed={}",
                         client.client_id(),
-                        this.id,
+                        surface.wayland_id(),
                         root,
                         changed
                     );
@@ -3811,7 +3861,7 @@ impl WlSurface {
                     log::debug!(
                         "wl_surface commit scheduling RefreshSurfaceOutputs client={:?} surface={:?} changed={}",
                         client.client_id(),
-                        this.id,
+                        surface.wayland_id(),
                         changed
                     );
                     dispatcher.dispatch_to(
@@ -3823,99 +3873,92 @@ impl WlSurface {
         }
         if let Some(old_effective_insets) = old_effective_insets {
             let new_effective_insets =
-                crate::root_geometry::effective_decoration_insets_for_surface(
-                    state,
-                    resolved_surface,
-                );
+                crate::root_geometry::effective_decoration_insets_for_surface(state, surface);
             if old_effective_insets != new_effective_insets
-                && (state.is_tiled_root_surface(resolved_surface)
-                    || state.root_surface_is_fullscreen(resolved_surface))
+                && (state.is_tiled_root_surface(surface)
+                    || state.root_surface_is_fullscreen(surface))
             {
-                if let Some(workspace_id) = state.root_surface_workspace(resolved_surface) {
+                if let Some(workspace_id) = state.root_surface_workspace(surface) {
                     crate::tiling::mark_workspace_dirty(state, workspace_id);
                     dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
                 }
             }
         }
-        if !this.has_cursor_role() && !this.has_dnd_icon_role() && !this.has_input_popup_role() {
-            (this, _) = client.with_ungrabbed(this, state, |state| {
-                state.mark_root_geometry_dirty_for_surface(resolved_surface);
-            });
+        let (has_cursor, has_dnd_icon, has_input_popup) = {
+            let s = surface.rref(state);
+            (s.has_cursor_role(), s.has_dnd_icon_role(), s.has_input_popup_role())
+        };
+        if !has_cursor && !has_dnd_icon && !has_input_popup {
+            state.mark_root_geometry_dirty_for_surface(surface);
             // A commit that only changes the window geometry still has to re-derive a
             // floating window's root from its frame origin.
             let floating_frame = state
-                .managed_window(resolved_surface)
+                .managed_window(surface)
                 .is_some_and(|managed| managed.floating_frame_origin.is_some());
             if changed || floating_frame {
-                let (regrabbed, (moved, old_bounds, new_bounds, snapped, old_blur, new_blur)) =
-                    client.with_ungrabbed(this, state, |state| {
-                        // Tiled root_pos is computed, so a rebuild already sits at
-                        // the anchored origin. Damage the new buffer at the
-                        // surface position from before that rebuild.
-                        let old_blur = state.client_blur_padded_bounds(resolved_surface);
-                        let previous_root_pos = resolved_surface
-                            .try_ref(state)
-                            .map(|surface| surface.root_position());
-                        state.refresh_tiled_content_basis(resolved_surface);
-                        let anchored = (state.is_tiled_root_surface(resolved_surface)
-                            && !state.root_surface_is_fullscreen(resolved_surface))
-                            || state
-                                .managed_window(resolved_surface)
-                                .is_some_and(|managed| managed.floating_frame_origin.is_some());
-                        let old_bounds = if anchored {
-                            previous_root_pos.and_then(|root_pos| {
-                                state
-                                    .committed_root_geometry(resolved_surface)
-                                    .and_then(|geometry| geometry.surface_bounds_at(root_pos))
-                            })
-                        } else {
-                            state.root_surface_surface_bounds_global(resolved_surface)
-                        }
-                        .or_else(|| state.root_surface_content_rect_global(resolved_surface));
-                        let moved = state.apply_resize_anchor(resolved_surface)
-                            || state.sync_anchored_root_position(resolved_surface)
-                            || state.sync_floating_root_position(resolved_surface);
-                        let new_bounds = state
-                            .root_surface_surface_bounds_global(resolved_surface)
-                            .or_else(|| state.root_surface_content_rect_global(resolved_surface));
-                        let snapped = state.snap_settled_floating_geometry(resolved_surface);
-                        state.clear_resize_anchor_if_idle(resolved_surface);
-                        let new_blur = state.client_blur_padded_bounds(resolved_surface);
-                        (moved, old_bounds, new_bounds, snapped, old_blur, new_blur)
-                    });
-                this = regrabbed;
+                // Tiled root_pos is computed, so a rebuild already sits at
+                // the anchored origin. Damage the new buffer at the
+                // surface position from before that rebuild.
+                let old_blur = state.client_blur_padded_bounds(surface);
+                let previous_root_pos = surface
+                    .try_ref(state)
+                    .map(|surface| surface.root_position());
+                state.refresh_tiled_content_basis(surface);
+                let anchored = (state.is_tiled_root_surface(surface)
+                    && !state.root_surface_is_fullscreen(surface))
+                    || state
+                        .managed_window(surface)
+                        .is_some_and(|managed| managed.floating_frame_origin.is_some());
+                let old_bounds = if anchored {
+                    previous_root_pos.and_then(|root_pos| {
+                        state
+                            .committed_root_geometry(surface)
+                            .and_then(|geometry| geometry.surface_bounds_at(root_pos))
+                    })
+                } else {
+                    state.root_surface_surface_bounds_global(surface)
+                }
+                .or_else(|| state.root_surface_content_rect_global(surface));
+                let moved = state.apply_resize_anchor(surface)
+                    || state.sync_anchored_root_position(surface)
+                    || state.sync_floating_root_position(surface);
+                let new_bounds = state
+                    .root_surface_surface_bounds_global(surface)
+                    .or_else(|| state.root_surface_content_rect_global(surface));
+                let snapped = state.snap_settled_floating_geometry(surface);
+                state.clear_resize_anchor_if_idle(surface);
+                let new_blur = state.client_blur_padded_bounds(surface);
                 if moved {
                     if let Some(toplevel) = state
-                        .window_for_root(resolved_surface)
+                        .window_for_root(surface)
                         .and_then(|window| state.toplevel(window))
                     {
                         toplevel.position_changed(dispatcher);
                     }
                     dispatcher.dispatch_to(
                         client.client_id(),
-                        crate::clients::ClientAction::RefreshSurfaceTreeOutputs {
-                            root: resolved_surface,
-                        },
+                        crate::clients::ClientAction::RefreshSurfaceTreeOutputs { root: surface },
                     );
                     let blur_rects = old_blur.into_iter().chain(new_blur).collect::<Vec<_>>();
                     crate::drm::queue_global_damage(state, &blur_rects);
-                    (this, _) = client.with_ungrabbed(this, state, |state| {
-                        request_outputs_for_rects(
-                            state,
-                            old_bounds.into_iter().chain(new_bounds).chain(blur_rects),
-                            dispatcher,
-                        );
-                    });
+                    request_outputs_for_rects(
+                        state,
+                        old_bounds.into_iter().chain(new_bounds).chain(blur_rects),
+                        dispatcher,
+                    );
                 }
                 if snapped {
                     kick_visual_animation_pump(dispatcher);
                 }
             }
         }
-        let is_mapped = this.global_logical_bounds().is_some();
+        let (is_mapped, shell_surface, has_xwayland_role) = {
+            let s = surface.rref(state);
+            (s.global_logical_bounds().is_some(), s.shell_surface, s.has_xwayland_role())
+        };
         let mut bounds_after_first_map_relayout = None;
         if was_mapped != is_mapped {
-            if let Some(ShellSurfaceObject::XdgSurface(xdg_surface_id)) = this.shell_surface {
+            if let Some(ShellSurfaceObject::XdgSurface(xdg_surface_id)) = shell_surface {
                 if xdg_surface_id
                     .try_ref(state)
                     .is_some_and(XdgSurface::is_toplevel_parent)
@@ -3925,48 +3968,39 @@ impl WlSurface {
                             .try_ref(state)
                             .and_then(XdgSurface::toplevel_role);
                         if let Some(toplevel) = toplevel {
-                            (this, _) = client.with_ungrabbed(this, state, |state| {
-                                if let Some(mut toplevel) = toplevel.try_ref_mut(state) {
-                                    toplevel.note_mapped();
-                                }
-                            });
+                            if let Some(mut toplevel) = toplevel.try_ref_mut(state) {
+                                toplevel.note_mapped();
+                            }
                         }
                         let relayout_first_map = state
-                            .managed_root_surface_state(resolved_surface)
+                            .managed_root_surface_state(surface)
                             .is_some_and(|managed| {
                                 managed.awaiting_initial_layout
                                     && (managed.fullscreen
                                         || managed.mode == crate::state::ManagedWindowMode::Tiled)
                             });
-                        state.confirm_root_surface_mapped(resolved_surface);
+                        state.confirm_root_surface_mapped(surface);
                         if relayout_first_map {
-                            let (regrabbed, (relayout_bounds, opened)) =
-                                client.with_ungrabbed(this, state, |state| {
-                                    let opened = state.relayout_dirty_workspaces();
-                                    let bounds = resolved_surface
-                                        .try_ref(state)
-                                        .and_then(|surface| surface.global_logical_bounds());
-                                    (bounds, opened)
-                                });
-                            this = regrabbed;
-                            bounds_after_first_map_relayout = relayout_bounds;
+                            let opened = state.relayout_dirty_workspaces();
+                            bounds_after_first_map_relayout = surface
+                                .try_ref(state)
+                                .and_then(|surface| surface.global_logical_bounds());
                             if !opened.is_empty() {
                                 kick_visual_animation_pump(dispatcher);
                             }
                         }
-                        dispatcher.dispatch_post_action(PostWlSurface::PlaceDialog {
-                            root: resolved_surface,
-                        });
+                        dispatcher
+                            .dispatch_post_action(PostWlSurface::PlaceDialog { root: surface });
                         dispatcher.dispatch_post_action(PostWlSurface::FocusNewToplevel {
-                            root_surface: resolved_surface,
+                            root_surface: surface,
                         });
-                        if crate::input::toplevel_drag::tracks_root(state, resolved_surface) {
+                        if crate::input::toplevel_drag::tracks_root(state, surface) {
                             dispatcher.dispatch_post_action(PostWlSurface::ToplevelDragMapped {
-                                root: resolved_surface,
+                                root: surface,
                             });
                         }
                     }
-                    if let Some(window) = state.window_for_root(resolved_surface) {
+                    if let Some(window) = state.window_for_root(surface) {
                         if is_mapped {
                             crate::capture::map_window(state, dispatcher, window);
                         } else {
@@ -3975,21 +4009,18 @@ impl WlSurface {
                     }
                     dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
                 }
-            } else if this.has_xwayland_role() && state.window_for_root(resolved_surface).is_some()
-            {
+            } else if has_xwayland_role && state.window_for_root(surface).is_some() {
                 if is_mapped {
-                    state.confirm_root_surface_mapped(resolved_surface);
-                    let (regrabbed, opened) = client
-                        .with_ungrabbed(this, state, |state| state.relayout_dirty_workspaces());
-                    this = regrabbed;
+                    state.confirm_root_surface_mapped(surface);
+                    let opened = state.relayout_dirty_workspaces();
                     if !opened.is_empty() {
                         kick_visual_animation_pump(dispatcher);
                     }
                     dispatcher.dispatch_post_action(PostWlSurface::FocusNewToplevel {
-                        root_surface: resolved_surface,
+                        root_surface: surface,
                     });
                 }
-                if let Some(window) = state.window_for_root(resolved_surface) {
+                if let Some(window) = state.window_for_root(surface) {
                     if is_mapped {
                         crate::capture::map_window(state, dispatcher, window);
                         crate::capture::sync_layout_shell_state(state, dispatcher, window);
@@ -3998,62 +4029,51 @@ impl WlSurface {
                         crate::capture::unmap_window(state, dispatcher, window);
                     }
                 }
-                if let Some(workspace_id) = state.root_surface_workspace(resolved_surface) {
+                if let Some(workspace_id) = state.root_surface_workspace(surface) {
                     crate::tiling::mark_workspace_dirty(state, workspace_id);
                 }
                 dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
             }
             if !is_mapped {
-                if let Some(close) =
-                    crate::input::focus::focused_window_close(state, resolved_surface)
-                {
+                if let Some(close) = crate::input::focus::focused_window_close(state, surface) {
                     dispatcher.dispatch_post_action(PostWlSurface::FocusSuccessorAfterClose(close));
                 }
-                if crate::input::tiled_drag_tracks_surface(state, resolved_surface) {
-                    dispatcher.dispatch_post_action(PostWlSurface::CancelTiledDrag {
-                        root: resolved_surface,
-                    });
+                if crate::input::tiled_drag_tracks_surface(state, surface) {
+                    dispatcher
+                        .dispatch_post_action(PostWlSurface::CancelTiledDrag { root: surface });
                 }
-                if crate::input::toplevel_drag::tracks_root(state, resolved_surface) {
-                    dispatcher.dispatch_post_action(PostWlSurface::DetachToplevelDrag {
-                        root: resolved_surface,
-                    });
+                if crate::input::toplevel_drag::tracks_root(state, surface) {
+                    dispatcher
+                        .dispatch_post_action(PostWlSurface::DetachToplevelDrag { root: surface });
                 }
             }
         }
 
         if changed || needs_frame {
-            if let Some(bounds) = match bounds_after_first_map_relayout {
-                Some(bounds) => Some(bounds),
-                None => {
-                    let bounds;
-                    (this, bounds) = client.with_ungrabbed(this, state, |state| {
-                        let surface = resolved_surface.rref(state);
-                        state.surface_scene_bounds_with_ref(resolved_surface, surface)
-                    });
-                    bounds
-                }
-            } {
-                request_outputs(state, this.output_membership_ids(), dispatcher);
-                (this, _) = client.with_ungrabbed(this, state, |state| {
-                    request_outputs_for_rect(state, bounds, dispatcher);
-                });
+            let bounds =
+                bounds_after_first_map_relayout.or_else(|| state.surface_scene_bounds(surface));
+            let outputs = surface.rref(state).output_membership_ids();
+            if let Some(bounds) = bounds {
+                request_outputs(state, outputs, dispatcher);
+                request_outputs_for_rect(state, bounds, dispatcher);
             } else {
-                request_outputs(state, this.output_membership_ids(), dispatcher);
-                (this, _) = client.with_ungrabbed(this, state, |state| {
-                    request_active_output(state, dispatcher);
-                });
+                request_outputs(state, outputs, dispatcher);
+                request_active_output(state, dispatcher);
             }
         }
 
-        if this.role == Role::InputPopup {
+        let (role, shell_surface) = {
+            let s = surface.rref(state);
+            (s.role, s.shell_surface)
+        };
+        if role == Role::InputPopup {
             dispatcher.dispatch_post_action(crate::input::ime::RepositionInputPopups);
         } else if state.seats.iter().any(|(_, seat_state)| {
             !seat_state.ime.input_popups().is_empty()
                 && seat_state.ime.active_text_input().is_some()
                 && seat_state
                     .keyboard_focus()
-                    .is_some_and(|focus| focus.surface == resolved_surface)
+                    .is_some_and(|focus| focus.surface == surface)
         }) {
             // The surface with the caret moved or resized: keep the candidate
             // window next to the cursor rectangle. Only while a text input is
@@ -4064,15 +4084,15 @@ impl WlSurface {
             dispatcher.dispatch_post_action(crate::input::ime::RepositionInputPopups);
         }
 
-        if matches!(this.shell_surface, Some(ShellSurfaceObject::LayerSurface(_))) {
+        if matches!(shell_surface, Some(ShellSurfaceObject::LayerSurface(_))) {
             dispatcher.dispatch(ClientManagerAction::LayerShellLayoutChanged);
         }
     }
 
     fn validate_pending_sync(
-        &mut self,
+        &self,
         client: &mut Client,
-        state: &mut State,
+        state: &State,
         dispatcher: &mut ClientDispatcher,
     ) -> bool {
         if self.syncobj_surface_object.is_none() {
@@ -4171,16 +4191,6 @@ impl WlSurface {
         true
     }
 
-    fn flush_frame_callbacks(
-        &mut self,
-        client: &mut Client,
-        state: &mut State,
-        dispatcher: &mut ClientDispatcher,
-    ) {
-        let callbacks = std::mem::take(&mut self.pending_frame_callbacks);
-        Self::complete_frame_callbacks(client, state, dispatcher, callbacks);
-    }
-
     fn route_frame_callbacks(
         &mut self,
         callbacks: Vec<Resolved<WlCallbackId>>,
@@ -4236,40 +4246,53 @@ impl WlSurface {
     }
 
     pub fn discard_all_presentation_feedbacks(
-        &mut self,
+        surface: Resolved<WlSurfaceId>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        let pending_feedbacks = std::mem::take(&mut self.pending_presentation_feedbacks);
+        let (pending_feedbacks, cached_feedbacks, queued_feedbacks, on_screen_feedbacks) = {
+            let s = surface.ref_mut(state);
+            let pending = std::mem::take(&mut s.pending_presentation_feedbacks);
+            let cached = s
+                .cached_update
+                .as_mut()
+                .map(|cached| std::mem::take(&mut cached.presentation_feedbacks))
+                .unwrap_or_default();
+            let queued: Vec<_> = s
+                .queue
+                .iter_mut()
+                .flat_map(|update| std::mem::take(&mut update.presentation_feedbacks))
+                .collect();
+            let on_screen = std::mem::take(&mut s.on_screen.presentation_feedbacks);
+            (pending, cached, queued, on_screen)
+        };
         Self::discard_feedbacks(client, state, dispatcher, pending_feedbacks);
-        let cached_feedbacks = self
-            .cached_update
-            .as_mut()
-            .map(|cached| std::mem::take(&mut cached.presentation_feedbacks))
-            .unwrap_or_default();
         Self::discard_feedbacks(client, state, dispatcher, cached_feedbacks);
-        for update in self.queue.iter_mut() {
-            let queued_feedbacks = std::mem::take(&mut update.presentation_feedbacks);
-            Self::discard_feedbacks(client, state, dispatcher, queued_feedbacks);
-        }
-        let on_screen_feedbacks = std::mem::take(&mut self.on_screen.presentation_feedbacks);
+        Self::discard_feedbacks(client, state, dispatcher, queued_feedbacks);
         Self::discard_feedbacks(client, state, dispatcher, on_screen_feedbacks);
     }
 
     pub fn discard_presentation_feedbacks_for_backend(
-        &mut self,
+        surface: Resolved<WlSurfaceId>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         backend: crate::state::BackendOutputRef,
     ) {
-        let split_feedbacks = |feedbacks: &mut Vec<SurfacePresentationFeedback>, state: &State| {
+        let matching_outputs: BTreeSet<OutputId> = state
+            .outputs
+            .iter()
+            .filter_map(|(output_id, _)| {
+                (state.backend_for_output(output_id) == Some(backend)).then_some(output_id)
+            })
+            .collect();
+        let split_feedbacks = |feedbacks: &mut Vec<SurfacePresentationFeedback>| {
             let mut retained = Vec::new();
             let mut discarded = Vec::new();
             for feedback in feedbacks.drain(..) {
                 let matches_backend = match feedback.output_id {
-                    Some(output_id) => state.backend_for_output(output_id) == Some(backend),
+                    Some(output_id) => matching_outputs.contains(&output_id),
                     None => true,
                 };
                 if matches_backend {
@@ -4282,22 +4305,25 @@ impl WlSurface {
             discarded
         };
 
-        let pending_feedbacks = split_feedbacks(&mut self.pending_presentation_feedbacks, state);
+        let (pending_feedbacks, cached_feedbacks, queued_feedbacks, on_screen_feedbacks) = {
+            let s = surface.ref_mut(state);
+            let pending = split_feedbacks(&mut s.pending_presentation_feedbacks);
+            let cached = s
+                .cached_update
+                .as_mut()
+                .map(|cached| split_update_feedbacks(cached, &split_feedbacks))
+                .unwrap_or_default();
+            let queued: Vec<SurfacePresentationFeedback> = s
+                .queue
+                .iter_mut()
+                .flat_map(|update| split_update_feedbacks(update, &split_feedbacks))
+                .collect();
+            let on_screen = split_feedbacks(&mut s.on_screen.presentation_feedbacks);
+            (pending, cached, queued, on_screen)
+        };
         Self::discard_feedbacks(client, state, dispatcher, pending_feedbacks);
-        let cached_feedbacks = self
-            .cached_update
-            .as_mut()
-            .map(|cached| split_update_feedbacks(cached, &split_feedbacks, state))
-            .unwrap_or_default();
         Self::discard_feedbacks(client, state, dispatcher, cached_feedbacks);
-        let queued_feedbacks: Vec<SurfacePresentationFeedback> = self
-            .queue
-            .iter_mut()
-            .flat_map(|update| split_update_feedbacks(update, &split_feedbacks, state))
-            .collect();
         Self::discard_feedbacks(client, state, dispatcher, queued_feedbacks);
-        let on_screen_feedbacks =
-            split_feedbacks(&mut self.on_screen.presentation_feedbacks, state);
         Self::discard_feedbacks(client, state, dispatcher, on_screen_feedbacks);
     }
 
@@ -4574,38 +4600,37 @@ impl WlSurface {
     }
 
     pub fn force_unmap_for_role_dismissal(
-        &mut self,
+        surface: Resolved<WlSurfaceId>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        let warp = self.pointer_lock_warp_geometry();
-        let resolved = client.resolve(self.id, state);
-        self.discard_all_presentation_feedbacks(client, state, dispatcher);
-        self.drop_queued_updates(client, state, dispatcher);
-        self.retire_current();
-        self.clear_shm_upload_state();
-        self.on_screen.logical_size = None;
-        self.on_screen.damage.clear();
-        if let Some(resolved) = resolved {
-            crate::input::pointer_lock::release_pointer_lock_for_surface(
-                state,
-                dispatcher,
-                resolved,
-                Some(warp),
-                crate::input::pointer_lock::PointerLockRelease {
-                    send_unlocked: true,
-                    apply_lifetime: true,
-                    warp: true,
-                },
-            );
-            crate::input::pointer_confine::release_pointer_confine_for_surface(
-                state, dispatcher, resolved, true,
-            );
+        let warp = surface.rref(state).pointer_lock_warp_geometry();
+        Self::discard_all_presentation_feedbacks(surface, client, state, dispatcher);
+        Self::drop_queued_updates(surface, client, state, dispatcher);
+        if let Some(s) = surface.try_ref_mut(state) {
+            s.retire_current();
+            s.clear_shm_upload_state();
+            s.on_screen.logical_size = None;
+            s.on_screen.damage.clear();
+            s.latest.buffer = None;
         }
+        crate::input::pointer_lock::release_pointer_lock_for_surface(
+            state,
+            dispatcher,
+            surface,
+            Some(warp),
+            crate::input::pointer_lock::PointerLockRelease {
+                send_unlocked: true,
+                apply_lifetime: true,
+                warp: true,
+            },
+        );
+        crate::input::pointer_confine::release_pointer_confine_for_surface(
+            state, dispatcher, surface, true,
+        );
         dispatcher
             .dispatch_to(client.client_id(), crate::clients::ClientAction::RefreshSurfaceOutputs);
-        self.latest.buffer = None;
     }
 
     #[cfg(test)]
@@ -4857,38 +4882,37 @@ impl WlSurface {
     /// discarded (buffers released, callbacks completed), and the surface is no
     /// longer re-mapped by a copy carried in a parent's update.
     fn drop_queued_updates(
-        &mut self,
+        surface: Resolved<WlSurfaceId>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        self.dropped_through_seq = self.next_update_seq;
-        if let Some(waiter) = self.acquire_waiter.take() {
+        let (waiter, queue, cached, mut seq) = {
+            let s = surface.ref_mut(state);
+            s.dropped_through_seq = s.next_update_seq;
+            (
+                s.acquire_waiter.take(),
+                std::mem::take(&mut s.queue),
+                s.cached_update.take(),
+                s.applied_update_seq,
+            )
+        };
+        if let Some(waiter) = waiter {
             dispatcher.stop_model(waiter);
         }
-        let surface = client.resolve(self.id, state).unwrap();
         state.commit_gate.forget_surface(surface);
-        let count = self.queue.len();
-        for update in std::mem::take(&mut self.queue) {
-            content_update::discard_update(
-                client,
-                state,
-                dispatcher,
-                &mut self.applied_update_seq,
-                update,
-            );
+        let count = queue.len();
+        for update in queue {
+            content_update::discard_update(client, state, dispatcher, &mut seq, update);
         }
-        if let Some(update) = self.cached_update.take() {
-            content_update::discard_update(
-                client,
-                state,
-                dispatcher,
-                &mut self.applied_update_seq,
-                update,
-            );
+        if let Some(update) = cached {
+            content_update::discard_update(client, state, dispatcher, &mut seq, update);
+        }
+        if let Some(s) = surface.try_ref_mut(state) {
+            s.applied_update_seq = s.applied_update_seq.max(seq);
+            s.latest.buffer = None;
         }
         state.commit_queues.forget_surface(surface, count);
-        self.latest.buffer = None;
         // The discarded updates may have been the ones another queue waited for.
         if state.commit_queues.has_queued(client.client_id()) {
             dispatcher
@@ -4899,20 +4923,24 @@ impl WlSurface {
     /// Called when a synchronized subsurface turns desynchronized: its cached
     /// update is applied as a normal update, with the full commit tail.
     pub fn submit_cached_if_parent_desynchronized(
-        mut this: GrabbedObject<Self>,
+        surface: Resolved<WlSurfaceId>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        if this.sync_mode() != Some(SubsurfaceSyncMode::Desync)
-            || this.parent_behaves_synchronized(state)
-        {
-            return;
-        }
-        let Some(update) = this.cached_update.take() else {
+        let update = {
+            let s = surface.rref(state);
+            if s.sync_mode() != Some(SubsurfaceSyncMode::Desync)
+                || s.parent_behaves_synchronized(state)
+            {
+                return;
+            }
+            surface.ref_mut(state).cached_update.take()
+        };
+        let Some(update) = update else {
             return;
         };
-        commit_queue::submit(this, client, state, dispatcher, update);
+        commit_queue::submit(surface, client, state, dispatcher, update);
     }
 
     fn detach_subsurface_tree(
@@ -4932,42 +4960,41 @@ impl WlSurface {
             Self::detach_subsurface_tree(grandchild_surface, client, state, dispatcher);
         }
 
-        {
-            let Some(mut child_surface_ref) = child_surface.try_grab(state) else {
-                return;
-            };
-            child_surface_ref.unmap_due_to_parent_loss(client, state, dispatcher);
+        if child_surface.exists(state) {
+            Self::unmap_due_to_parent_loss(child_surface, client, state, dispatcher);
             // The wl_subsurface protocol object stays. The client destroys it
             // afterward; deleting it here makes that request invalid_object.
-            child_surface_ref.destroy_subsurface_role(client, state, dispatcher);
+            Self::destroy_subsurface_role(child_surface, client, state, dispatcher);
         }
 
         state.register_root_surface(child_surface);
     }
 
     pub fn delete_self(
-        &mut self,
+        surface: Resolved<WlSurfaceId>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        self.complete_release_callbacks_now(client, state, dispatcher);
-        let object = client.resolve(self.id, state).unwrap();
-        if let Some(serial) = self.xwayland_serial {
+        Self::complete_release_callbacks_now(surface, client, state, dispatcher);
+        if let Some(serial) = surface.rref(state).xwayland_serial {
             dispatcher.dispatch(XwaylandAction::Surface {
                 client: client.client_id(),
-                event: SurfaceEvent::Destroyed { serial, surface: object },
+                event: SurfaceEvent::Destroyed { serial, surface },
             });
         }
-        if let Some(window) = state.window_for_root(object) {
-            begin_managed_toplevel_close_surface(state, window, object, self, dispatcher);
+        if let Some(window) = state.window_for_root(surface) {
+            begin_managed_toplevel_close_id(state, window, surface, None, dispatcher);
         }
-        let scene_bounds = state.surface_scene_bounds_with_ref(object, self);
+        let scene_bounds = state.surface_scene_bounds(surface);
         for seat in state.seats.ids() {
-            state.seats[seat].clear_cursor_surface(object);
+            state.seats[seat].clear_cursor_surface(surface);
         }
-        let geometry = self.pointer_lock_warp_geometry();
-        for constraint in std::mem::take(&mut self.pointer_constraints).into_values() {
+        let (geometry, pointer_constraints) = {
+            let s = surface.ref_mut(state);
+            (s.pointer_lock_warp_geometry(), std::mem::take(&mut s.pointer_constraints))
+        };
+        for constraint in pointer_constraints.into_values() {
             defunct_pointer_constraint(
                 Some(constraint),
                 state,
@@ -4976,61 +5003,66 @@ impl WlSurface {
                 Some(geometry.clone()),
             );
         }
-        self.release_idle_inhibitors(state);
-        self.release_shortcuts_inhibitor(state);
-        crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::retire_surface(state, object);
-        self.discard_all_presentation_feedbacks(client, state, dispatcher);
-        state.presentation.remove_surface(object);
-        for child_surface in self.child_surface_ids() {
+        Self::release_idle_inhibitors(surface, state);
+        Self::release_shortcuts_inhibitor(surface, state);
+        crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::retire_surface(state, surface);
+        Self::discard_all_presentation_feedbacks(surface, client, state, dispatcher);
+        state.presentation.remove_surface(surface);
+        let children = surface.rref(state).child_surface_ids();
+        for child_surface in children {
             Self::detach_subsurface_tree(child_surface, client, state, dispatcher);
         }
-        if let Some(parent_surface) = self.parent_surface() {
+        if let Some(parent_surface) = surface.rref(state).parent_surface().copied() {
             if let Some(parent_surface) = parent_surface.try_ref_mut(state) {
-                parent_surface.remove_child_from_tree(object);
+                parent_surface.remove_child_from_tree(surface);
             }
         }
-        self.drop_queued_updates(client, state, dispatcher);
-        self.retire_current();
-        self.clear_shm_upload_state();
-        state.commit_gate.forget_surface(object);
-        self.cleanup_extension_objects();
-        self.detach_timing_objects(state);
+        Self::drop_queued_updates(surface, client, state, dispatcher);
+        {
+            let s = surface.ref_mut(state);
+            s.retire_current();
+            s.clear_shm_upload_state();
+        }
+        state.commit_gate.forget_surface(surface);
+        surface.ref_mut(state).cleanup_extension_objects();
+        Self::detach_timing_objects(surface, state);
         // A role destroy records the close before `destroy_window`. By the time
         // this surface goes away the window is no longer managed, so that record
         // is the only one that still names the focused close. It is used only
         // while this surface still owns the keyboard.
-        let remembered = self.closed_window_focus.take();
+        let remembered = surface.ref_mut(state).closed_window_focus.take();
         let closed_window = if let Some(mut close) = remembered {
-            // This surface is grabbed and `destroy_window` already dropped the
-            // managed window, so keep only seats whose focus is still this surface.
+            // `destroy_window` already dropped the managed window, so keep only
+            // seats whose focus is still this surface.
             close.seats.retain(|seat| {
                 state
                     .seats
                     .get(*seat)
                     .and_then(|seat_state| seat_state.keyboard_focus())
-                    .is_some_and(|focus| focus.surface == object)
+                    .is_some_and(|focus| focus.surface == surface)
             });
             (!close.seats.is_empty()).then_some(close)
         } else {
-            crate::input::focus::focused_window_close(state, object)
+            crate::input::focus::focused_window_close(state, surface)
         };
         // Leave goes out while this id is still live. delete_id below retires it,
         // and the post-action enters the next window without naming this surface.
         let released_keyboard =
-            crate::input::focus::leave_destroyed_surface_focus(state, dispatcher, object);
-        state.unregister_root_surface(object);
+            crate::input::focus::leave_destroyed_surface_focus(state, dispatcher, surface);
+        state.unregister_root_surface(surface);
         dispatcher.dispatch_post_action(PostWlSurface::ClearFocusAfterDestroy {
             closed_window,
             released_keyboard,
         });
         crate::idle_inhibit::queue_refresh(dispatcher);
+        let output_membership = surface.rref(state).output_membership_ids();
         use crate::wayland_objects::wl_display::WlDisplay;
-        client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+        client.delete_id(&WlDisplay::default(), state, dispatcher, surface.wayland_id().into());
         if let Some(bounds) = scene_bounds {
-            request_outputs(state, self.output_membership_ids(), dispatcher);
+            request_outputs(state, output_membership, dispatcher);
             request_outputs_for_rect(state, bounds, dispatcher);
         } else {
-            request_outputs(state, self.output_membership_ids(), dispatcher);
+            request_outputs(state, output_membership, dispatcher);
             request_active_output(state, dispatcher);
         }
     }
@@ -5054,13 +5086,13 @@ impl WlSurface {
     }
 }
 
-impl Object for WlSurface {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WlSurface {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -5070,10 +5102,10 @@ impl Object for WlSurface {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                if self.xwayland_surface_object().is_some() {
+                if this.rref(state).xwayland_surface_object().is_some() {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_surface::Error::DefunctRoleObject as u32,
                         "wl_surface destroyed before its xwayland_surface_v1",
                     );
@@ -5083,117 +5115,118 @@ impl Object for WlSurface {
                 // They survive as inert objects: a layer surface is closed here
                 // and an xdg_surface and its role objects ignore later requests
                 // (see `XdgSurface::surface_gone`).
-                if let Some(layer_surface) = self.layer_surface() {
+                if let Some(layer_surface) = this.rref(state).layer_surface() {
                     if let Some(mut layer_surface) = layer_surface.try_ref_mut(state) {
                         layer_surface.send_closed(dispatcher);
                     }
                     dispatcher
                         .dispatch(crate::clients::ClientManagerAction::LayerShellLayoutChanged);
                 }
-                self.delete_self(client, state, dispatcher);
+                Self::delete_self(this, client, state, dispatcher);
             }
             Attach { buffer, x, y } => {
-                self.on_attach(client, state, buffer, x, y, dispatcher);
+                let _ = Self::on_attach(this, client, state, buffer, x, y, dispatcher);
             }
             Damage { x, y, width, height } => {
-                self.pending
+                this.ref_mut(state)
+                    .pending
                     .damage_surface
                     .push(DamageRect { x, y, width, height });
             }
             Frame { callback } => {
-                client.insert_object(state, WlCallback::new(callback));
-                self.pending_frame_callbacks
-                    .push(client.resolve(callback, state).unwrap());
+                let (cb, _) = client.insert_object(state, WlCallback::new(callback));
+                this.ref_mut(state).pending_frame_callbacks.push(cb);
             }
             SetOpaqueRegion { region } => {
-                self.on_set_opaque_region(client, state, region, dispatcher);
+                Self::on_set_opaque_region(this, client, state, region, dispatcher);
             }
             SetInputRegion { region } => {
-                self.on_set_input_region(client, state, region, dispatcher);
+                Self::on_set_input_region(this, client, state, region, dispatcher);
             }
             Commit => {
-                self.on_commit(client, state, dispatcher);
+                Self::on_commit(this, client, state, dispatcher);
             }
             SetBufferTransform { transform } => {
-                if self.version < wl_surface::SET_BUFFER_TRANSFORM_SINCE {
+                if this.rref(state).version < wl_surface::SET_BUFFER_TRANSFORM_SINCE {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidMethod as u32,
                         "wl_surface.set_buffer_transform requires wl_surface version >= 2",
                     );
                     return Ok(());
                 }
                 let Some(transform) = BufferTransform::from_wayland(transform) else {
-                    self.send_error(
+                    this.rref(state).send_error(
                         dispatcher,
                         wl_surface::Error::InvalidTransform as u32,
                         "invalid wl_surface buffer transform",
                     );
                     return Ok(());
                 };
-                self.pending.buffer_transform = transform;
+                this.ref_mut(state).pending.buffer_transform = transform;
             }
             SetBufferScale { scale } => {
-                if self.version < wl_surface::SET_BUFFER_SCALE_SINCE {
+                if this.rref(state).version < wl_surface::SET_BUFFER_SCALE_SINCE {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidMethod as u32,
                         "wl_surface.set_buffer_scale requires wl_surface version >= 3",
                     );
                     return Ok(());
                 }
                 if scale < 1 {
-                    self.send_error(
+                    this.rref(state).send_error(
                         dispatcher,
                         wl_surface::Error::InvalidScale as u32,
                         "wl_surface buffer scale must be at least 1",
                     );
                     return Ok(());
                 }
-                self.pending.buffer_scale = scale;
+                this.ref_mut(state).pending.buffer_scale = scale;
             }
             DamageBuffer { x, y, width, height } => {
-                if self.version < wl_surface::DAMAGE_BUFFER_SINCE {
+                if this.rref(state).version < wl_surface::DAMAGE_BUFFER_SINCE {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidMethod as u32,
                         "wl_surface.damage_buffer requires wl_surface version >= 4",
                     );
                     return Ok(());
                 }
-                self.pending
+                this.ref_mut(state)
+                    .pending
                     .damage_buffer
                     .push(DamageRect { x, y, width, height });
             }
             GetRelease { callback } => {
-                if self.version < wl_surface::GET_RELEASE_SINCE {
+                if this.rref(state).version < wl_surface::GET_RELEASE_SINCE {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidMethod as u32,
                         "wl_surface.get_release requires wl_surface version >= 7",
                     );
                     return Ok(());
                 }
-                client.insert_object(state, WlCallback::new(callback));
-                self.pending_release_callbacks
-                    .push(client.resolve(callback, state).unwrap());
+                let (cb, _) = client.insert_object(state, WlCallback::new(callback));
+                this.ref_mut(state).pending_release_callbacks.push(cb);
             }
             Offset { x, y } => {
-                if self.version < wl_surface::OFFSET_SINCE {
+                if this.rref(state).version < wl_surface::OFFSET_SINCE {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidMethod as u32,
                         "wl_surface.offset requires wl_surface version >= 5",
                     );
                     return Ok(());
                 }
-                if self.role != Role::Subsurface {
-                    self.pending.offset = (x, y);
+                let s = this.ref_mut(state);
+                if s.role != Role::Subsurface {
+                    s.pending.offset = (x, y);
                 }
             }
         }
@@ -5201,28 +5234,29 @@ impl Object for WlSurface {
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        this: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        if let Some(resolved) = client.resolve(self.id, state) {
-            crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::retire_surface(state, resolved);
-            state.presentation.remove_surface(resolved);
-            if let Some(window) = state.window_for_root(resolved) {
-                begin_managed_toplevel_close_surface(state, window, resolved, self, dispatcher);
-            }
+        crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::retire_surface(state, this);
+        state.presentation.remove_surface(this);
+        if let Some(window) = state.window_for_root(this) {
+            begin_managed_toplevel_close_id(state, window, this, None, dispatcher);
         }
-        for constraint in std::mem::take(&mut self.pointer_constraints).into_values() {
+        let pointer_constraints = std::mem::take(&mut this.ref_mut(state).pointer_constraints);
+        for constraint in pointer_constraints.into_values() {
             defunct_pointer_constraint(Some(constraint), state, dispatcher, false, None);
         }
-        self.release_idle_inhibitors(state);
-        self.release_shortcuts_inhibitor(state);
-        if let Some(waiter) = self.acquire_waiter.take() {
+        Self::release_idle_inhibitors(this, state);
+        Self::release_shortcuts_inhibitor(this, state);
+        if let Some(waiter) = this.ref_mut(state).acquire_waiter.take() {
             dispatcher.stop_model(waiter);
         }
     }
 }
+
+crate::object::impl_object_for_wayland!(WlSurface);
 
 /// Commit a null buffer on a root surface: it unmaps. Test-only, like `test_commit_new_buffer`.
 #[cfg(test)]
@@ -5234,10 +5268,7 @@ pub(crate) fn test_commit_null_buffer(
 ) {
     surface.ref_mut(state).pending.buffer = Some(None);
     let mut client_dispatcher = client.test_dispatcher(dispatcher);
-    {
-        let mut wl_surface = surface.grab(state);
-        wl_surface.on_commit(client, state, &mut client_dispatcher);
-    }
+    WlSurface::on_commit(surface, client, state, &mut client_dispatcher);
     client_dispatcher.drain_post_actions(client, state);
 }
 
@@ -5266,10 +5297,7 @@ pub(crate) fn test_commit_new_buffer(
     .expect("test buffer");
     surface.ref_mut(state).pending.buffer = Some(Some(buffer));
     let mut client_dispatcher = client.test_dispatcher(dispatcher);
-    {
-        let mut wl_surface = surface.grab(state);
-        wl_surface.on_commit(client, state, &mut client_dispatcher);
-    }
+    WlSurface::on_commit(surface, client, state, &mut client_dispatcher);
     client_dispatcher.drain_post_actions(client, state);
 }
 
@@ -5531,10 +5559,7 @@ mod tests {
         xdg_surface_id: XdgSurfaceId,
     ) {
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
-        {
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.on_commit(client, state, &mut client_dispatcher);
-        }
+        WlSurface::on_commit(root(state, surface_object_id), client, state, &mut client_dispatcher);
         {
             let _ = client.dispatch_request_for_tests(
                 xdg_surface_id,
@@ -5661,15 +5686,18 @@ mod tests {
 
         fn commit(&mut self) {
             let mut client_dispatcher = self.client.test_dispatcher(&mut self.dispatcher);
-            let mut surface = self.surface.grab(&mut self.state);
-            surface.on_commit(&mut self.client, &mut self.state, &mut client_dispatcher);
+            WlSurface::on_commit(
+                self.surface,
+                &mut self.client,
+                &mut self.state,
+                &mut client_dispatcher,
+            );
         }
 
         /// Captures the pending commit without applying it.
         fn capture(&mut self) -> ContentUpdate {
             let mut client_dispatcher = self.client.test_dispatcher(&mut self.dispatcher);
-            let mut surface = self.surface.grab(&mut self.state);
-            surface.capture_commit(&mut self.state, &mut client_dispatcher)
+            WlSurface::capture_commit(self.surface, &mut self.state, &mut client_dispatcher)
         }
 
         fn surface_events(&self) -> usize {
@@ -5781,8 +5809,8 @@ mod tests {
         let surface = xwayland.surface;
         {
             let mut client_dispatcher = xwayland.client.test_dispatcher(&mut xwayland.dispatcher);
-            let mut wl_surface = surface.grab(&mut xwayland.state);
-            wl_surface.apply_content(
+            WlSurface::apply_content(
+                surface,
                 &mut xwayland.client,
                 &mut xwayland.state,
                 &mut client_dispatcher,
@@ -5951,8 +5979,7 @@ mod tests {
         surface: Resolved<WlSurfaceId>,
     ) -> ContentUpdate {
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
-        let mut wl_surface = surface.grab(state);
-        wl_surface.capture_commit(state, &mut client_dispatcher)
+        WlSurface::capture_commit(surface, state, &mut client_dispatcher)
     }
 
     fn apply_captured(
@@ -5963,8 +5990,7 @@ mod tests {
         update: ContentUpdate,
     ) {
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
-        let mut wl_surface = surface.grab(state);
-        wl_surface.apply_content(client, state, &mut client_dispatcher, update);
+        WlSurface::apply_content(surface, client, state, &mut client_dispatcher, update);
     }
 
     #[test]
@@ -6114,8 +6140,7 @@ mod tests {
                     && cursor.surface.object_id() == object_id
         ));
 
-        let mut surface = state.objects.grab_object::<WlSurface>(object_id);
-        surface.delete_self(&mut client, &mut state, &mut client_dispatcher);
+        WlSurface::delete_self(surface_resolved, &mut client, &mut state, &mut client_dispatcher);
 
         assert!(state.seats.seat0.visible_cursor_source().is_none());
     }
@@ -6160,7 +6185,7 @@ mod tests {
         let syncobj_surface_object_id = syncobj_surface_resolved.object_id();
 
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
+            let surface = surface_resolved.ref_mut(&mut state);
             surface
                 .set_fractional_scale_object(Resolved::new(
                     client.client_id(),
@@ -6182,8 +6207,8 @@ mod tests {
                     syncobj_surface_object_id,
                 ))
                 .unwrap();
-            surface.delete_self(&mut client, &mut state, &mut client_dispatcher);
         }
+        WlSurface::delete_self(surface_resolved, &mut client, &mut state, &mut client_dispatcher);
         drop(client_dispatcher);
 
         assert!(!client.contains_object(surface_id, &state));
@@ -6256,8 +6281,12 @@ mod tests {
 
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.delete_self(&mut client, &mut state, &mut client_dispatcher);
+            WlSurface::delete_self(
+                surface_resolved,
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
 
         {
@@ -6339,8 +6368,12 @@ mod tests {
 
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.on_commit(&mut client, &mut state, &mut client_dispatcher);
+            WlSurface::on_commit(
+                root(&state, surface_object_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
 
         assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
@@ -6443,8 +6476,12 @@ mod tests {
         }
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.on_commit(&mut client, &mut state, &mut client_dispatcher);
+            WlSurface::on_commit(
+                root(&state, surface_object_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
         state.config.decorations.rounding = 8;
         let surface = root(&state, surface_object_id);
@@ -6560,8 +6597,12 @@ mod tests {
         }
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.on_commit(&mut client, &mut state, &mut client_dispatcher);
+            WlSurface::on_commit(
+                root(&state, surface_object_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
@@ -6650,8 +6691,12 @@ mod tests {
         }
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.on_commit(&mut client, &mut state, &mut client_dispatcher);
+            WlSurface::on_commit(
+                root(&state, surface_object_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
         let surface = root(&state, surface_object_id);
         let geometry = state
@@ -6707,8 +6752,12 @@ mod tests {
         }
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.on_commit(&mut client, &mut state, &mut client_dispatcher);
+            WlSurface::on_commit(
+                root(&state, surface_object_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
 
         assert!(!state
@@ -6775,8 +6824,12 @@ mod tests {
         }
         {
             let mut client_dispatcher = client.test_dispatcher(dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.on_commit(client, state, &mut client_dispatcher);
+            WlSurface::on_commit(
+                root(state, surface_object_id),
+                client,
+                state,
+                &mut client_dispatcher,
+            );
         }
         surface_object_id
     }
@@ -6842,8 +6895,13 @@ mod tests {
         assert_eq!(pending_toplevel_configures(&state, &client, XdgSurfaceId::from(60)), 0);
 
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-        let surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-        WlSurface::apply_update(surface, &mut client, &mut state, &mut client_dispatcher, update);
+        WlSurface::apply_update(
+            root(&state, surface_object_id),
+            &mut client,
+            &mut state,
+            &mut client_dispatcher,
+            update,
+        );
 
         assert_eq!(pending_toplevel_configures(&state, &client, XdgSurfaceId::from(60)), 1);
     }
@@ -6876,8 +6934,13 @@ mod tests {
         assert_eq!(pending_toplevel_configures(&state, &client, XdgSurfaceId::from(60)), 0);
 
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-        let surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-        WlSurface::apply_update(surface, &mut client, &mut state, &mut client_dispatcher, update);
+        WlSurface::apply_update(
+            root(&state, surface_object_id),
+            &mut client,
+            &mut state,
+            &mut client_dispatcher,
+            update,
+        );
 
         assert_eq!(pending_toplevel_configures(&state, &client, XdgSurfaceId::from(60)), 0);
     }
@@ -7200,8 +7263,12 @@ mod tests {
         }
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.on_commit(&mut client, &mut state, &mut client_dispatcher);
+            WlSurface::on_commit(
+                root(&state, surface_object_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
         assert!(flush_deferred_queued(&dispatcher, client.client_id(), toplevel_id));
         let queued = dispatcher.test_count_queued_action::<ClientAction>(|action| {
@@ -7209,8 +7276,12 @@ mod tests {
         });
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.on_commit(&mut client, &mut state, &mut client_dispatcher);
+            WlSurface::on_commit(
+                root(&state, surface_object_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
         assert_eq!(
             dispatcher.test_count_queued_action::<ClientAction>(|action| {
@@ -7245,8 +7316,12 @@ mod tests {
         let _serial = arm_latest_pending_resize(&mut state, &client, xdg_surface_id);
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.on_commit(&mut client, &mut state, &mut client_dispatcher);
+            WlSurface::on_commit(
+                root(&state, surface_object_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
         assert!(!flush_deferred_queued(&dispatcher, client.client_id(), toplevel_id));
     }
@@ -7484,8 +7559,12 @@ mod tests {
         }
         {
             let mut client_dispatcher = client.test_dispatcher(dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.on_commit(client, state, &mut client_dispatcher);
+            WlSurface::on_commit(
+                root(state, surface_object_id),
+                client,
+                state,
+                &mut client_dispatcher,
+            );
         }
         let root_surface = root(state, surface_object_id);
         if let Some(managed) = state.managed_window_mut(root_surface) {
@@ -7513,15 +7592,23 @@ mod tests {
         }
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.on_commit(&mut client, &mut state, &mut client_dispatcher);
+            WlSurface::on_commit(
+                root(&state, surface_object_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
         assert_eq!(state.closing_snapshots.len(), 1);
         assert_eq!(state.closing_snapshots[0].source(), root(&state, surface_object_id));
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.delete_self(&mut client, &mut state, &mut client_dispatcher);
+            WlSurface::delete_self(
+                root(&state, surface_object_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
         assert_eq!(state.closing_snapshots.len(), 1);
         assert!(state
@@ -7552,15 +7639,23 @@ mod tests {
         }
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.on_commit(&mut client, &mut state, &mut client_dispatcher);
+            WlSurface::on_commit(
+                root(&state, surface_object_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
         assert_eq!(state.closing_snapshots.len(), 1);
         assert_eq!(state.closing_snapshots[0].window(), window);
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.delete_self(&mut client, &mut state, &mut client_dispatcher);
+            WlSurface::delete_self(
+                root(&state, surface_object_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
         assert_eq!(state.closing_snapshots.len(), 1);
         assert!(state.managed_window_state(window).is_none());
@@ -7585,8 +7680,12 @@ mod tests {
             map_closing_candidate(&mut state, &mut client, &mut dispatcher, 220);
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.delete_self(&mut client, &mut state, &mut client_dispatcher);
+            WlSurface::delete_self(
+                root(&state, surface_object_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
         assert_eq!(state.closing_snapshots.len(), 1);
     }
@@ -7726,10 +7825,12 @@ mod tests {
         state.seats.seat0.pointer_pos = (x as f64 + 1.0, y as f64 + 1.0);
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            {
-                let mut surface = state.objects.grab_object::<WlSurface>(closing_id);
-                surface.delete_self(&mut client, &mut state, &mut client_dispatcher);
-            }
+            WlSurface::delete_self(
+                root(&state, closing_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
             client_dispatcher.drain_post_actions(&mut client, &mut state);
         }
         assert_eq!(
@@ -7782,10 +7883,12 @@ mod tests {
         });
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            {
-                let mut surface = state.objects.grab_object::<WlSurface>(closing_id);
-                surface.delete_self(&mut client, &mut state, &mut client_dispatcher);
-            }
+            WlSurface::delete_self(
+                root(&state, closing_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
             client_dispatcher.drain_post_actions(&mut client, &mut state);
         }
 
@@ -7867,10 +7970,12 @@ mod tests {
             });
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            {
-                let mut surface = state.objects.grab_object::<WlSurface>(closing_id);
-                surface.delete_self(&mut client, &mut state, &mut client_dispatcher);
-            }
+            WlSurface::delete_self(
+                root(&state, closing_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
             client_dispatcher.drain_post_actions(&mut client, &mut state);
         }
         let after =
@@ -7904,10 +8009,12 @@ mod tests {
         state.seats.seat0.pointer_pos = (x as f64 + 1.0, y as f64 + 1.0);
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            {
-                let mut surface = state.objects.grab_object::<WlSurface>(closing_id);
-                surface.delete_self(&mut client, &mut state, &mut client_dispatcher);
-            }
+            WlSurface::delete_self(
+                root(&state, closing_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
             client_dispatcher.drain_post_actions(&mut client, &mut state);
         }
         assert_eq!(
@@ -7957,8 +8064,7 @@ mod tests {
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             {
-                let mut surface = state.objects.grab_object::<WlSurface>(closing_id);
-                surface.on_commit(&mut client, &mut state, &mut client_dispatcher);
+                WlSurface::on_commit(closing, &mut client, &mut state, &mut client_dispatcher);
             }
             client_dispatcher.drain_post_actions(&mut client, &mut state);
         }
@@ -7998,8 +8104,12 @@ mod tests {
         assert_eq!(state.closing_snapshots.len(), 1);
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.delete_self(&mut client, &mut state, &mut client_dispatcher);
+            WlSurface::delete_self(
+                root(&state, surface_object_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
         assert_eq!(state.closing_snapshots.len(), 1);
     }
@@ -8024,8 +8134,12 @@ mod tests {
         }
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.on_commit(&mut client, &mut state, &mut client_dispatcher);
+            WlSurface::on_commit(
+                root(&state, surface_object_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
         assert!(state.closing_snapshots.is_empty());
 
@@ -8036,8 +8150,12 @@ mod tests {
             map_closing_candidate(&mut state, &mut client, &mut dispatcher, 260);
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.delete_self(&mut client, &mut state, &mut client_dispatcher);
+            WlSurface::delete_self(
+                root(&state, surface_object_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
         assert!(state.closing_snapshots.is_empty());
     }
@@ -8083,8 +8201,12 @@ mod tests {
         }
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.on_commit(&mut client, &mut state, &mut client_dispatcher);
+            WlSurface::on_commit(
+                root(&state, surface_object_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
 
         let surface = root(&state, surface_object_id);
@@ -8180,8 +8302,12 @@ mod tests {
         }
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.on_commit(&mut client, &mut state, &mut client_dispatcher);
+            WlSurface::on_commit(
+                root(&state, surface_object_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
 
         let surface = state
@@ -8258,10 +8384,7 @@ mod tests {
             child_surface.set_subsurface_position(2, 0);
             child_surface.test_map(ObjectId::from(903usize), 0, 0, 2, 2);
         }
-        {
-            let mut root_surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            assert!(root_surface.apply_pending_tree_state(&mut state));
-        }
+        assert!(WlSurface::apply_pending_tree_state(surface_resolved, &mut state));
 
         let initial_buffer_object_id =
             insert_test_shm_buffer(&mut state, client.client_id(), WlBufferId::from(143), 2, 2);
@@ -8297,8 +8420,12 @@ mod tests {
         }
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.on_commit(&mut client, &mut state, &mut client_dispatcher);
+            WlSurface::on_commit(
+                root(&state, surface_object_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
         assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
             matches!(action, ClientManagerAction::WorkspaceStateChanged)
@@ -8343,8 +8470,12 @@ mod tests {
         }
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.on_commit(&mut client, &mut state, &mut client_dispatcher);
+            WlSurface::on_commit(
+                root(&state, surface_object_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
         assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
             matches!(action, ClientManagerAction::WorkspaceStateChanged)
@@ -8494,8 +8625,12 @@ mod tests {
 
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.on_commit(&mut client, &mut state, &mut client_dispatcher);
+            WlSurface::on_commit(
+                root(&state, surface_object_id),
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
 
         let toplevel = state
@@ -8547,10 +8682,7 @@ mod tests {
             surface.set_root_position(50, 60);
         }
 
-        {
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            surface.on_commit(&mut client, &mut state, &mut client_dispatcher);
-        }
+        WlSurface::on_commit(surface_resolved, &mut client, &mut state, &mut client_dispatcher);
 
         let _ = state.committed_root_geometry(root(&state, surface_object_id));
         assert_eq!(
@@ -8977,8 +9109,12 @@ mod tests {
 
         fn commit(&mut self) {
             let mut client_dispatcher = self.client.test_dispatcher(&mut self.dispatcher);
-            let mut surface = self.surface.grab(&mut self.state);
-            surface.on_commit(&mut self.client, &mut self.state, &mut client_dispatcher);
+            WlSurface::on_commit(
+                self.surface,
+                &mut self.client,
+                &mut self.state,
+                &mut client_dispatcher,
+            );
         }
 
         fn check(&self, check: impl FnOnce(&OnScreen)) {
@@ -9260,8 +9396,7 @@ mod tests {
         }
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = surface.grab(&mut state);
-            surface.on_commit(&mut client, &mut state, &mut client_dispatcher);
+            WlSurface::on_commit(surface, &mut client, &mut state, &mut client_dispatcher);
         }
 
         let on_screen = &surface.rref(&state).on_screen;
@@ -9273,9 +9408,8 @@ mod tests {
         // A commit without a region request keeps today's on-screen fallback.
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface = surface.grab(&mut state);
-            surface.pending.buffer = None;
-            surface.on_commit(&mut client, &mut state, &mut client_dispatcher);
+            surface.ref_mut(&mut state).pending.buffer = None;
+            WlSurface::on_commit(surface, &mut client, &mut state, &mut client_dispatcher);
         }
         let on_screen = &surface.rref(&state).on_screen;
         assert_eq!(on_screen.input_region, region_value(0, 0, 100, 100));
@@ -9484,10 +9618,10 @@ mod tests {
             assert!(parent.restack_child_relative(child_a_resolved, None, false));
         }
         {
-            let mut parent = state.objects.grab_object::<WlSurface>(parent_object_id);
-            assert!(parent.apply_pending_tree_state(&mut state));
+            let parent_resolved = root(&state, parent_object_id);
+            assert!(WlSurface::apply_pending_tree_state(parent_resolved, &mut state));
             assert_eq!(
-                parent.current_stack(),
+                parent_resolved.rref(&state).current_stack(),
                 &[
                     super::StackEntry::Child(child_b_resolved),
                     super::StackEntry::Child(child_a_resolved),
@@ -9545,17 +9679,14 @@ mod tests {
                 .unwrap();
             child.assign_subsurface(subsurface, parent);
         }
-        {
-            let mut parent_surface = state.objects.grab_object::<WlSurface>(parent_object_id);
-            assert!(parent_surface.apply_pending_tree_state(state));
-        }
+        assert!(WlSurface::apply_pending_tree_state(parent, state));
         (parent_object_id, parent, a, b)
     }
 
     #[test]
     fn stack_order_is_the_one_at_commit() {
         let mut state = state_for_tests();
-        let (parent_object_id, _parent, a, _b) = parent_with_two_children(&mut state);
+        let (parent_object_id, parent, a, _b) = parent_with_two_children(&mut state);
 
         let first = state
             .objects
@@ -9577,19 +9708,18 @@ mod tests {
             .capture_tree(&state);
         assert_ne!(first.stack, second.stack);
 
-        let mut parent = state.objects.grab_object::<WlSurface>(parent_object_id);
-        parent.apply_tree(&mut state, &first);
-        assert_eq!(parent.current_stack(), first.stack.as_slice());
-        assert_ne!(parent.current_stack(), second.stack.as_slice());
+        WlSurface::apply_tree(parent, &mut state, &first);
+        assert_eq!(parent.rref(&state).current_stack(), first.stack.as_slice());
+        assert_ne!(parent.rref(&state).current_stack(), second.stack.as_slice());
 
-        parent.apply_tree(&mut state, &second);
-        assert_eq!(parent.current_stack(), second.stack.as_slice());
+        WlSurface::apply_tree(parent, &mut state, &second);
+        assert_eq!(parent.rref(&state).current_stack(), second.stack.as_slice());
     }
 
     #[test]
     fn removed_child_is_not_restacked_by_an_older_tree_update() {
         let mut state = state_for_tests();
-        let (parent_object_id, _parent, a, _b) = parent_with_two_children(&mut state);
+        let (parent_object_id, parent, a, _b) = parent_with_two_children(&mut state);
 
         let older = state
             .objects
@@ -9605,9 +9735,9 @@ mod tests {
             parent.remove_child_from_tree(a);
         }
 
-        let mut parent = state.objects.grab_object::<WlSurface>(parent_object_id);
-        parent.apply_tree(&mut state, &older);
+        WlSurface::apply_tree(parent, &mut state, &older);
         assert!(!parent
+            .rref(&state)
             .current_stack()
             .contains(&super::StackEntry::Child(a)));
     }
@@ -9776,19 +9906,16 @@ mod tests {
                 .unwrap();
             child_c.assign_subsurface(child_c_subsurface, parent_resolved);
         }
-        {
-            let mut parent = state.objects.grab_object::<WlSurface>(parent_object_id);
-            assert!(parent.apply_pending_tree_state(&mut state));
-            assert_eq!(
-                parent.current_stack(),
-                &[
-                    super::StackEntry::Child(child_c_resolved),
-                    super::StackEntry::Child(child_b_resolved),
-                    super::StackEntry::Child(child_a_resolved),
-                    super::StackEntry::Parent,
-                ]
-            );
-        }
+        assert!(WlSurface::apply_pending_tree_state(parent_resolved, &mut state));
+        assert_eq!(
+            parent_resolved.rref(&state).current_stack(),
+            &[
+                super::StackEntry::Child(child_c_resolved),
+                super::StackEntry::Child(child_b_resolved),
+                super::StackEntry::Child(child_a_resolved),
+                super::StackEntry::Parent,
+            ]
+        );
     }
 
     #[test]
@@ -9828,14 +9955,8 @@ mod tests {
             child.assign_subsurface(child_subsurface, parent_resolved);
             child.set_subsurface_position(12, 34);
         }
-        {
-            let mut parent = state.objects.grab_object::<WlSurface>(parent_object_id);
-            assert!(parent.apply_pending_tree_state(&mut state));
-        }
-        {
-            let mut parent = state.objects.grab_object::<WlSurface>(parent_object_id);
-            assert!(!parent.apply_pending_tree_state(&mut state));
-        }
+        assert!(WlSurface::apply_pending_tree_state(parent_resolved, &mut state));
+        assert!(!WlSurface::apply_pending_tree_state(parent_resolved, &mut state));
     }
 
     #[test]
@@ -10051,16 +10172,21 @@ mod tests {
         let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
         let mut dispatcher = client.test_dispatcher(&mut dispatcher);
         let mut state = state_for_tests();
+        let (surface, _) = client.insert_object(&mut state, surface);
         let backend = crate::state::BackendOutputRef::new(crate::state::DrmId::from(0usize));
 
-        surface.discard_presentation_feedbacks_for_backend(
+        WlSurface::discard_presentation_feedbacks_for_backend(
+            surface,
             &mut client,
             &mut state,
             &mut dispatcher,
             backend,
         );
 
-        assert!(surface.pending_presentation_feedbacks.is_empty());
+        assert!(surface
+            .rref(&state)
+            .pending_presentation_feedbacks
+            .is_empty());
     }
 
     #[test]
@@ -10129,19 +10255,10 @@ mod tests {
             grandchild.set_subsurface_position(7, 8);
             grandchild.test_map(ObjectId::from(302usize), 0, 0, 10, 10);
         }
-        {
-            let mut parent = state.objects.grab_object::<WlSurface>(parent_object_id);
-            assert!(parent.apply_pending_tree_state(&mut state));
-        }
-        {
-            let mut child = state.objects.grab_object::<WlSurface>(child_object_id);
-            assert!(child.apply_pending_tree_state(&mut state));
-        }
+        assert!(WlSurface::apply_pending_tree_state(parent_resolved, &mut state));
+        assert!(WlSurface::apply_pending_tree_state(child_resolved, &mut state));
 
-        {
-            let mut parent_object = client.grab_object(WlSurfaceId::from(1), &mut state);
-            parent_object.delete_self(&mut client, &mut state, &mut dispatcher);
-        }
+        WlSurface::delete_self(parent_resolved, &mut client, &mut state, &mut dispatcher);
 
         let child = state
             .objects
@@ -10250,7 +10367,7 @@ mod tests {
             wire_inputs: None,
         };
         let mapped = surface
-            .mapped_state_for_buffer(&state, buffer, 1, 2, &payload)
+            .mapped_state_for_buffer(buffer, 1, 2, &payload)
             .expect("buffer maps");
         assert_eq!(mapped.alpha_multiplier, 9);
         assert_eq!(mapped.color.as_ref().unwrap().0.id(), description.id());
@@ -10536,8 +10653,12 @@ mod tests {
                 .expect("test buffer");
             self.surface.ref_mut(&mut self.state).pending.buffer = Some(Some(attached));
             let mut client_dispatcher = self.client.test_dispatcher(&mut self.dispatcher);
-            let surface = self.surface.grab(&mut self.state);
-            surface.on_commit(&mut self.client, &mut self.state, &mut client_dispatcher);
+            WlSurface::on_commit(
+                self.surface,
+                &mut self.client,
+                &mut self.state,
+                &mut client_dispatcher,
+            );
             client_dispatcher.drain_post_actions(&mut self.client, &mut self.state);
         }
 
@@ -10683,9 +10804,12 @@ mod tests {
         assert!(content.upgrade().is_some());
         {
             let mut client_dispatcher = life.client.test_dispatcher(&mut life.dispatcher);
-            let mut surface = life.surface.grab(&mut life.state);
-            surface.delete_self(&mut life.client, &mut life.state, &mut client_dispatcher);
-            drop(surface);
+            WlSurface::delete_self(
+                life.surface,
+                &mut life.client,
+                &mut life.state,
+                &mut client_dispatcher,
+            );
             client_dispatcher.drain_post_actions(&mut life.client, &mut life.state);
         }
         assert!(content.upgrade().is_none());
@@ -10889,9 +11013,12 @@ mod tests {
 
         {
             let mut client_dispatcher = life.client.test_dispatcher(&mut life.dispatcher);
-            let mut surface = life.surface.grab(&mut life.state);
-            surface.delete_self(&mut life.client, &mut life.state, &mut client_dispatcher);
-            drop(surface);
+            WlSurface::delete_self(
+                life.surface,
+                &mut life.client,
+                &mut life.state,
+                &mut client_dispatcher,
+            );
             client_dispatcher.drain_post_actions(&mut life.client, &mut life.state);
         }
         assert!(life
@@ -10955,9 +11082,7 @@ mod tests {
         surface: Resolved<WlSurfaceId>,
     ) {
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
-        surface
-            .grab(state)
-            .on_commit(client, state, &mut client_dispatcher);
+        WlSurface::on_commit(surface, client, state, &mut client_dispatcher);
         client_dispatcher.drain_post_actions(client, state);
     }
 
@@ -11050,7 +11175,8 @@ mod tests {
         assert!(surface.rref(&state).test_latest_buffer_is_some());
 
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-        surface.grab(&mut state).force_unmap_for_role_dismissal(
+        WlSurface::force_unmap_for_role_dismissal(
+            surface,
             &mut client,
             &mut state,
             &mut client_dispatcher,
@@ -11639,7 +11765,8 @@ mod tests {
         assert_eq!(surface.rref(&state).test_queue_len(), 2);
 
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-        surface.grab(&mut state).force_unmap_for_role_dismissal(
+        WlSurface::force_unmap_for_role_dismissal(
+            surface,
             &mut client,
             &mut state,
             &mut client_dispatcher,
@@ -11722,10 +11849,7 @@ mod tests {
         let mut update =
             initial_xdg_update(&client, surface_object_id, XdgSurfaceId::from(60), &state);
         update.test_hold = true;
-        {
-            let mut grabbed = state.objects.grab_object::<WlSurface>(surface_object_id);
-            WlSurface::test_enqueue(&mut grabbed, &mut state, surface, update);
-        }
+        WlSurface::test_enqueue(surface, &mut state, update);
         {
             let xdg_surface = client.resolve(XdgSurfaceId::from(60), &state).unwrap();
             let toplevel = Resolved::new(
@@ -11853,10 +11977,7 @@ mod tests {
         let surface = insert_plain_root(&mut client, &mut state, 1);
         let (read, write) = acquire_pipe();
         let update = acquire_gated_update(&client, &mut state, 90, 1, read);
-        {
-            let mut grabbed = surface.grab(&mut state);
-            WlSurface::test_enqueue(&mut grabbed, &mut state, surface, update);
-        }
+        WlSurface::test_enqueue(surface, &mut state, update);
         flush_queued_commits(&mut client, &mut state, &mut dispatcher);
         assert_eq!(surface.rref(&state).test_queue_len(), 1);
         let waiter = surface
@@ -11886,10 +12007,7 @@ mod tests {
         surface.ref_mut(&mut state).test_force_waiter_error = true;
         let (read, _write) = acquire_pipe();
         let update = acquire_gated_update(&client, &mut state, 90, 1, read);
-        {
-            let mut grabbed = surface.grab(&mut state);
-            WlSurface::test_enqueue(&mut grabbed, &mut state, surface, update);
-        }
+        WlSurface::test_enqueue(surface, &mut state, update);
         flush_queued_commits(&mut client, &mut state, &mut dispatcher);
         assert_eq!(surface.rref(&state).test_queue_len(), 0);
         assert_eq!(surface.rref(&state).test_applied_update_seq(), 1);
@@ -11903,11 +12021,8 @@ mod tests {
         let (read, _write) = acquire_pipe();
         let update = acquire_gated_update(&client, &mut state, 90, 1, read);
         let waiter = crate::sync::AcquireReadyWaiterId::from(77u64);
-        {
-            let mut grabbed = surface.grab(&mut state);
-            grabbed.acquire_waiter = Some(waiter);
-            WlSurface::test_enqueue(&mut grabbed, &mut state, surface, update);
-        }
+        surface.ref_mut(&mut state).acquire_waiter = Some(waiter);
+        WlSurface::test_enqueue(surface, &mut state, update);
         assert_eq!(surface.rref(&state).test_applied_update_seq(), 0);
 
         client
@@ -12018,10 +12133,7 @@ mod tests {
         let surface = insert_plain_root(&mut client, &mut state, 1);
         let (read, write) = acquire_pipe();
         let update = implicit_gated_update(&client, &mut state, 90, 1, read);
-        {
-            let mut grabbed = surface.grab(&mut state);
-            WlSurface::test_enqueue(&mut grabbed, &mut state, surface, update);
-        }
+        WlSurface::test_enqueue(surface, &mut state, update);
         flush_queued_commits(&mut client, &mut state, &mut dispatcher);
         assert_eq!(surface.rref(&state).test_queue_len(), 1);
         let waiter = surface
@@ -12130,11 +12242,8 @@ mod tests {
         let (read, _write) = acquire_pipe();
         let update = acquire_gated_update(&client, &mut state, 90, 1, read);
         let waiter = crate::sync::AcquireReadyWaiterId::from(77u64);
-        {
-            let mut grabbed = surface.grab(&mut state);
-            grabbed.acquire_waiter = Some(waiter);
-            WlSurface::test_enqueue(&mut grabbed, &mut state, surface, update);
-        }
+        surface.ref_mut(&mut state).acquire_waiter = Some(waiter);
+        WlSurface::test_enqueue(surface, &mut state, update);
         client
             .process(
                 &mut state,
@@ -12160,14 +12269,8 @@ mod tests {
         let (second_read, second_write) = acquire_pipe();
         let first = acquire_gated_update(&client, &mut state, 90, 1, first_read);
         let second = acquire_gated_update(&client, &mut state, 91, 2, second_read);
-        {
-            let mut grabbed = surface.grab(&mut state);
-            WlSurface::test_enqueue(&mut grabbed, &mut state, surface, first);
-        }
-        {
-            let mut grabbed = surface.grab(&mut state);
-            WlSurface::test_enqueue(&mut grabbed, &mut state, surface, second);
-        }
+        WlSurface::test_enqueue(surface, &mut state, first);
+        WlSurface::test_enqueue(surface, &mut state, second);
         flush_queued_commits(&mut client, &mut state, &mut dispatcher);
         assert_eq!(surface.rref(&state).test_queue_len(), 2);
 
@@ -12871,10 +12974,7 @@ mod tests {
             surface: Resolved<WlSurfaceId>,
             update: ContentUpdate,
         ) {
-            {
-                let mut grabbed = surface.grab(state);
-                WlSurface::test_enqueue(&mut grabbed, state, surface, update);
-            }
+            WlSurface::test_enqueue(surface, state, update);
             flush_queued_commits(client, state, dispatcher);
         }
 

@@ -397,10 +397,7 @@ mod tests {
             child_surface.set_subsurface_position(0, 0);
             child_surface.test_map(ObjectId::from(42usize), 0, 0, 40, 40);
         }
-        {
-            let mut root_surface = state.objects.grab_object::<WlSurface>(root.object_id());
-            assert!(root_surface.apply_pending_tree_state(state));
-        }
+        assert!(WlSurface::apply_pending_tree_state(root, state));
         child
     }
 

@@ -781,9 +781,11 @@ impl ZwlrLayerSurfaceV1 {
                 popup_surface.set_popup_parent_layer_surface(None);
             }
         }
-        if let Some(mut surface) = surface_id.try_grab(state) {
-            surface.force_unmap_for_role_dismissal(client, state, dispatcher);
-            surface.clear_layer_surface_role(this);
+        if surface_id.exists(state) {
+            WlSurface::force_unmap_for_role_dismissal(surface_id, client, state, dispatcher);
+            if let Some(surface) = surface_id.try_ref_mut(state) {
+                surface.clear_layer_surface_role(this);
+            }
         }
         state.unregister_layer_surface_object(this);
         Self::unregister_from_manager(this, state);
@@ -810,8 +812,8 @@ impl ZwlrLayerSurfaceV1 {
                 .is_some_and(|output_id| state.output_bounds(output_id).is_none());
         if requested_output_missing {
             Self::dismiss_popup_children(this, client, state, dispatcher);
-            if let Some(mut surface) = surface_id.try_grab(state) {
-                surface.force_unmap_for_role_dismissal(client, state, dispatcher);
+            if surface_id.exists(state) {
+                WlSurface::force_unmap_for_role_dismissal(surface_id, client, state, dispatcher);
             }
             this.ref_mut(state).send_closed(dispatcher);
             dispatcher.dispatch(crate::clients::ClientManagerAction::LayerShellLayoutChanged);
