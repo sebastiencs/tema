@@ -1701,6 +1701,56 @@ fn direct_scanout_blocked(pending_modeset: bool, protected: bool) -> bool {
     pending_modeset || protected
 }
 
+fn scanout_sync_is_supported(
+    acquire: &crate::sync::AcquireSync,
+    primary_allows_in_fence_fd: bool,
+) -> bool {
+    acquire.is_none() || primary_allows_in_fence_fd
+}
+
+enum ScanoutAcquireFence<'a> {
+    None,
+    Borrowed(&'a OwnedFd),
+    Owned(OwnedFd),
+}
+
+impl<'a> ScanoutAcquireFence<'a> {
+    fn as_fd(&self) -> Option<&OwnedFd> {
+        match self {
+            Self::None => None,
+            Self::Borrowed(fd) => Some(fd),
+            Self::Owned(fd) => Some(fd),
+        }
+    }
+}
+
+fn resolve_scanout_acquire_fence<'a>(
+    acquire: &'a crate::sync::AcquireSync,
+    primary_allows_in_fence_fd: bool,
+) -> std::io::Result<ScanoutAcquireFence<'a>> {
+    match acquire {
+        crate::sync::AcquireSync::None => Ok(ScanoutAcquireFence::None),
+        crate::sync::AcquireSync::SyncFile(sync_file) => {
+            if !primary_allows_in_fence_fd {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "scanout sync-file acquire requires IN_FENCE_FD support",
+                ));
+            }
+            Ok(ScanoutAcquireFence::Borrowed(sync_file.as_ref()))
+        }
+        crate::sync::AcquireSync::TimelinePoint { .. } => {
+            if !primary_allows_in_fence_fd {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "scanout timeline acquire requires IN_FENCE_FD support",
+                ));
+            }
+            acquire.export_sync_file().map(ScanoutAcquireFence::Owned)
+        }
+    }
+}
+
 /// Startup on a CRTC that is already lit for the connector commits plane geometry only.
 /// A VT restore, and startup on any other CRTC, also program the CRTC and connector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5316,17 +5366,20 @@ impl Drm {
             let (primary_plane, _) = output.in_use.primary_plane();
             (primary_plane.clone(), output.in_use.crtc.handle)
         };
+        let primary_allows_in_fence_fd = primary_plane.in_fence_fd.is_some()
+            && self
+                .output(drm_crtc_id)
+                .is_some_and(|output| output.allow_in_fence_fd);
         let scanout_geometry =
             primary_plane_geometry(candidate.bounds.width as u64, candidate.bounds.height as u64);
-        let acquire_fence = match &candidate.sync.acquire {
-            crate::sync::AcquireSync::SyncFile(sync_file) => Some(sync_file.as_ref()),
-            acquire if acquire.is_none() => None,
-            _ => {
+        let acquire_fence = match resolve_scanout_acquire_fence(
+            &candidate.sync.acquire,
+            primary_allows_in_fence_fd,
+        ) {
+            Ok(fence) => fence,
+            Err(error) => {
                 self.wait_cursor_render_from(cursor_plane.take());
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "scanout currently only supports empty or sync-file acquire fences",
-                ));
+                return Err(error);
             }
         };
         if async_flip
@@ -5346,7 +5399,7 @@ impl Drm {
                 drm_crtc_id,
                 &primary_plane,
                 candidate.framebuffer.id(),
-                acquire_fence,
+                acquire_fence.as_fd(),
                 damage_rects,
                 submission_id,
             ) {
@@ -5418,37 +5471,23 @@ impl Drm {
         if let Some(property) = primary_plane.fb_damage_clips {
             changes.add_property(primary_plane.handle, property, control::property::Value::Blob(0));
         }
-        if let crate::sync::AcquireSync::SyncFile(sync_file) = &candidate.sync.acquire {
-            let Some(property) = primary_plane.in_fence_fd.filter(|_| {
-                self.output(drm_crtc_id)
-                    .is_some_and(|output| output.allow_in_fence_fd)
-            }) else {
-                self.wait_cursor_render_from(cursor_plane.take());
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "scanout sync-file acquire requires IN_FENCE_FD support",
-                ));
-            };
+        if let Some(fence_fd) = acquire_fence.as_fd() {
+            let property = primary_plane
+                .in_fence_fd
+                .expect("resolve_scanout_acquire_fence verified IN_FENCE_FD support");
             changes.add_property(
                 primary_plane.handle,
                 property,
-                control::property::Value::SignedRange(sync_file.as_raw_fd() as i64),
+                control::property::Value::SignedRange(fence_fd.as_raw_fd() as i64),
             );
-        } else if !candidate.sync.acquire.is_none() {
-            self.wait_cursor_render_from(cursor_plane.take());
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "scanout currently only supports empty or sync-file acquire fences",
-            ));
-        } else if let Some(property) = primary_plane.in_fence_fd.filter(|_| {
-            self.output(drm_crtc_id)
-                .is_some_and(|output| output.allow_in_fence_fd)
-        }) {
-            changes.add_property(
-                primary_plane.handle,
-                property,
-                control::property::Value::SignedRange(-1),
-            );
+        } else if primary_allows_in_fence_fd {
+            if let Some(property) = primary_plane.in_fence_fd {
+                changes.add_property(
+                    primary_plane.handle,
+                    property,
+                    control::property::Value::SignedRange(-1),
+                );
+            }
         }
 
         let color_blobs =
@@ -5473,10 +5512,11 @@ impl Drm {
             .unwrap()
             .allocate_submission_id();
         let commit_started_at = Instant::now();
-        if let Err(error) = self
+        let commit_result = self
             .fd
-            .atomic_commit_tagged(scanout_flags, changes, submission_id)
-        {
+            .atomic_commit_tagged(scanout_flags, changes, submission_id);
+        drop(acquire_fence);
+        if let Err(error) = commit_result {
             drop(color_blobs);
             self.wait_cursor_render_from(cursor_plane.take());
             return Err(error);
@@ -11140,8 +11180,9 @@ fn push_scene_items_from_snapshots(
 ) {
     let Drm { outputs, single_pixel_textures, renderer, .. } = drm;
     let output = outputs.get(&drm_crtc_id);
-    let primary_has_in_fence_fd =
-        output.is_some_and(|output| output.in_use.primary_plane().0.in_fence_fd.is_some());
+    let primary_allows_in_fence_fd = output.is_some_and(|output| {
+        output.in_use.primary_plane().0.in_fence_fd.is_some() && output.allow_in_fence_fd
+    });
     push_scene_items_from_snapshots_with(
         items,
         objects,
@@ -11155,7 +11196,7 @@ fn push_scene_items_from_snapshots(
         output_scale,
         output_color,
         consume_for_output,
-        primary_has_in_fence_fd,
+        primary_allows_in_fence_fd,
         |surface| output.and_then(|output| output.pipeline.last_surface_revision(surface)),
         |buffer| import_client_texture_parts(single_pixel_textures, renderer.as_mut(), buffer),
         |dmabuf| {
@@ -11184,7 +11225,7 @@ fn push_scene_items_from_snapshots_with(
     output_scale: crate::state::FractionalScale,
     output_color: Option<&ImageDescription>,
     consume_for_output: bool,
-    primary_has_in_fence_fd: bool,
+    primary_allows_in_fence_fd: bool,
     mut last_surface_revision: impl FnMut(SurfaceKey) -> Option<u64>,
     mut import_texture: impl FnMut(&crate::buffer_content::BufferContent) -> Option<Rc<dyn Texture>>,
     mut make_direct_scanout: impl FnMut(&crate::dmabuf::DmaBuf) -> Option<DrmFrameBuffer>,
@@ -11248,11 +11289,7 @@ fn push_scene_items_from_snapshots_with(
             output_scale,
         );
         let scanout_sync_ok =
-            matches!(
-                surface_state.sync.acquire,
-                crate::sync::AcquireSync::None | crate::sync::AcquireSync::SyncFile(_)
-            ) && (!matches!(surface_state.sync.acquire, crate::sync::AcquireSync::SyncFile(_))
-                || primary_has_in_fence_fd);
+            scanout_sync_is_supported(&surface_state.sync.acquire, primary_allows_in_fence_fd);
         let color_result = surface_output_color(
             &surface_state.color_description,
             output_color,
@@ -16752,19 +16789,20 @@ mod presentation_timing_tests {
             primary_plane_geometry, rejected_explicit_kms_sync, render_buffer_commit_flags,
             render_commit_attempts, render_output_failure_decision,
             render_planner::select_presentation_output_for_scene, request_active_output_for_seat,
-            request_output, request_outputs_for_rects, restore_plan_frame_callbacks,
-            retired_mode_blob, rgba_to_drm_argb8888, scale_scene_items,
+            request_output, request_outputs_for_rects, resolve_scanout_acquire_fence,
+            restore_plan_frame_callbacks, retired_mode_blob, rgba_to_drm_argb8888,
+            scale_scene_items, scanout_sync_is_supported,
             scene_item_requires_compositor_compositing, select_cursor_plane_size,
             select_cursor_upload_slot, select_retired_mode_on_install,
             surface_allows_direct_scanout, surface_frame_callbacks_owned_by_output,
             take_plan_frame_callbacks, take_retired_mode_for_rollback, AsyncFencePlan,
             AsyncFlipBlock, AsyncFlipGate, AsyncFlipStep, CommittedCursor, ContentTypeWrite,
-            CursorBufferAllocation, CursorPlaneContentKey, CursorSurfaceContentKey, Duration,
-            Instant, Modifier, PendingModesetScope, ProgrammedHdr, RecordedCursor,
-            RenderFailureAction, RenderSyncMode, SceneItem, SceneItemContentKey, SceneItemKey,
-            SceneItemMask, SceneItemState, SubmissionPresentationFeedback, ARGB8888,
-            CONTENT_TYPE_WRITE_INTERVAL, CURSOR_CLEAR, DRM_CONTENT_TYPE_NO_DATA,
-            MODESET_FLIP_WATCHDOG_FLOOR,
+            CursorBufferAllocation, CursorPlaneContentKey, CursorSurfaceContentKey, DrmFd,
+            Duration, Instant, Modifier, PendingModesetScope, ProgrammedHdr, RecordedCursor,
+            RenderFailureAction, RenderSyncMode, ScanoutAcquireFence, SceneItem,
+            SceneItemContentKey, SceneItemKey, SceneItemMask, SceneItemState,
+            SubmissionPresentationFeedback, ARGB8888, CONTENT_TYPE_WRITE_INTERVAL, CURSOR_CLEAR,
+            DRM_CONTENT_TYPE_NO_DATA, MODESET_FLIP_WATCHDOG_FLOOR,
         },
         crate::{
             clients::{ClientId, Resolved},
@@ -18503,6 +18541,48 @@ mod presentation_timing_tests {
             u8::MAX,
             u32::MAX,
         ));
+    }
+
+    #[test]
+    fn scanout_sync_is_supported_gates_sync_file_and_timeline_on_allow_in_fence_fd() {
+        let none = crate::sync::AcquireSync::None;
+        assert!(scanout_sync_is_supported(&none, false));
+        assert!(scanout_sync_is_supported(&none, true));
+        assert!(matches!(
+            resolve_scanout_acquire_fence(&none, false),
+            Ok(ScanoutAcquireFence::None)
+        ));
+        assert!(matches!(
+            resolve_scanout_acquire_fence(&none, true),
+            Ok(ScanoutAcquireFence::None)
+        ));
+
+        let (sync_read_fd, _sync_write_fd) = nix::unistd::pipe().expect("pipe");
+        let sync_file = crate::sync::AcquireSync::from_sync_file(sync_read_fd);
+        assert!(!scanout_sync_is_supported(&sync_file, false));
+        assert!(scanout_sync_is_supported(&sync_file, true));
+        match resolve_scanout_acquire_fence(&sync_file, false) {
+            Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput),
+            Ok(_) => panic!("expected InvalidInput when IN_FENCE_FD is disallowed"),
+        }
+        assert!(matches!(
+            resolve_scanout_acquire_fence(&sync_file, true),
+            Ok(ScanoutAcquireFence::Borrowed(_))
+        ));
+
+        let (timeline_read_fd, _timeline_write_fd) = nix::unistd::pipe().expect("pipe");
+        let timeline = crate::sync::SyncTimeline::new(
+            DrmFd::from_owned(timeline_read_fd),
+            drm::control::syncobj::Handle::from(std::num::NonZeroU32::new(1).unwrap()),
+        );
+        let timeline_acquire = crate::sync::AcquireSync::TimelinePoint { timeline, point: 1 };
+        assert!(!scanout_sync_is_supported(&timeline_acquire, false));
+        assert!(scanout_sync_is_supported(&timeline_acquire, true));
+        match resolve_scanout_acquire_fence(&timeline_acquire, false) {
+            Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput),
+            Ok(_) => panic!("expected InvalidInput when IN_FENCE_FD is disallowed"),
+        }
+        assert!(resolve_scanout_acquire_fence(&timeline_acquire, true).is_err());
     }
 }
 

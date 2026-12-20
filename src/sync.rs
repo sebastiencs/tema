@@ -183,7 +183,7 @@ impl AcquireSync {
         }
     }
 
-    fn export_sync_file(&self) -> io::Result<OwnedFd> {
+    pub(crate) fn export_sync_file(&self) -> io::Result<OwnedFd> {
         match self {
             Self::None => Err(io::Error::new(io::ErrorKind::InvalidInput, "no acquire sync")),
             Self::SyncFile(fd) => dup(fd.as_fd()).map_err(io::Error::from),
