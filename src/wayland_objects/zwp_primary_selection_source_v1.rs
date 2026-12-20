@@ -7,12 +7,12 @@ use std::{os::fd::OwnedFd, rc::Rc};
 
 use crate::{
     clients::{Client, ClientAction, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         zwp_primary_selection_source_v1, WaylandId, ZwpPrimarySelectionSourceV1Id,
     },
     runner::Dispatcher,
-    state::{GrabbedObject, PrimarySelectionSourceState, State},
+    state::{PrimarySelectionSourceState, State},
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -51,13 +51,13 @@ impl ZwpPrimarySelectionSourceV1 {
     }
 }
 
-impl Object for ZwpPrimarySelectionSourceV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpPrimarySelectionSourceV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -66,19 +66,28 @@ impl Object for ZwpPrimarySelectionSourceV1 {
         use zwp_primary_selection_source_v1::Request::*;
 
         match client.parse::<Self>(req, dispatcher)? {
-            Offer { mime_type } => self.offer(mime_type),
+            Offer { mime_type } => this.ref_mut(state).offer(mime_type),
             Destroy => {
-                let source_id = self.id;
-                drop(self);
-                destroy_primary_selection_source(client, state, dispatcher, source_id, None)?;
-                client.delete_id(&WlDisplay::default(), state, dispatcher, source_id.into());
+                destroy_primary_selection_source(
+                    client,
+                    state,
+                    dispatcher,
+                    this.wayland_id(),
+                    None,
+                )?;
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
@@ -87,11 +96,13 @@ impl Object for ZwpPrimarySelectionSourceV1 {
             client,
             state,
             dispatcher,
-            self.id,
+            this.wayland_id(),
             Some(client.client_id()),
         );
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwpPrimarySelectionSourceV1);
 
 pub(crate) fn destroy_primary_selection_source(
     client: &mut Client,

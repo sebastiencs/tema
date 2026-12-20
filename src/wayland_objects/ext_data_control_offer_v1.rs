@@ -7,11 +7,11 @@ use std::os::fd::FromRawFd;
 
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         ext_data_control_offer_v1, ExtDataControlDeviceV1Id, ExtDataControlOfferV1Id, WaylandId,
     },
-    state::{GrabbedObject, PrimarySelectionSourceState, SelectionSourceState, State},
+    state::{PrimarySelectionSourceState, SelectionSourceState, State},
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -67,13 +67,13 @@ pub(crate) fn inert_ext_data_control_offer(
     }
 }
 
-impl Object for ExtDataControlOfferV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ExtDataControlOfferV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -82,7 +82,7 @@ impl Object for ExtDataControlOfferV1 {
         use ext_data_control_offer_v1::Request::*;
 
         match client.parse::<Self>(req, dispatcher)? {
-            Receive { mime_type, fd } => match self.source {
+            Receive { mime_type, fd } => match this.rref(state).source {
                 Some(OfferSource::Clipboard(source)) => source.send(mime_type, fd, dispatcher),
                 Some(OfferSource::Primary(source)) => source.send(mime_type, fd, dispatcher),
                 None => {
@@ -90,16 +90,14 @@ impl Object for ExtDataControlOfferV1 {
                 }
             },
             Destroy => {
-                let offer_id = self.id;
-                drop(self);
-                if let Some(offer) = client.resolve(offer_id, state) {
-                    destroy_ext_data_control_offer(client, state, dispatcher, offer);
-                }
+                destroy_ext_data_control_offer(client, state, dispatcher, this);
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ExtDataControlOfferV1);
 
 pub(crate) fn create_ext_data_control_offer(
     client: &mut Client,

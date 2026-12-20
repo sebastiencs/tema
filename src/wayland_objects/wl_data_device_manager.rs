@@ -1,13 +1,13 @@
 use crate::{
-    clients::{Client, ClientAction, ClientDispatcher, RawRequest},
+    clients::{Client, ClientAction, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_data_device_manager, wl_display, Constants, NewId, WaylandId, WlDataDeviceId,
         WlDataDeviceManagerId,
     },
     seats::SeatId,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         wl_data_device::WlDataDevice, wl_data_source::WlDataSource, wl_display::WlDisplay,
     },
@@ -46,13 +46,13 @@ pub struct WlDataDeviceManager {
     version: u32,
 }
 
-impl Object for WlDataDeviceManager {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WlDataDeviceManager {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -60,10 +60,10 @@ impl Object for WlDataDeviceManager {
     ) -> RequestResult {
         use wl_data_device_manager::Request::*;
 
+        let version = this.rref(state).version;
         match client.parse::<Self>(req, dispatcher)? {
             CreateDataSource { id } => {
-                client
-                    .insert_object(state, WlDataSource::new(id, client.client_id(), self.version));
+                client.insert_object(state, WlDataSource::new(id, client.client_id(), version));
             }
             GetDataDevice { id, seat } => {
                 let resolved_seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
@@ -73,8 +73,7 @@ impl Object for WlDataDeviceManager {
                     .unwrap_or(SeatId::TOMBSTONE);
                 let _ = client.insert_object(
                     state,
-                    WlDataDevice::new(WlDataDeviceId::from(id), seat, self.version)
-                        .on_seat(seat_id),
+                    WlDataDevice::new(WlDataDeviceId::from(id), seat, version).on_seat(seat_id),
                 );
                 if !state.seats.contains(seat_id) {
                     return Ok(()); // inert device: never registered, never refreshed
@@ -92,29 +91,35 @@ impl Object for WlDataDeviceManager {
                 }
             }
             Release => {
-                if self.version < wl_data_device_manager::RELEASE_SINCE {
+                if version < wl_data_device_manager::RELEASE_SINCE {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidMethod as u32,
                         "wl_data_device_manager.release requires wl_data_device_manager version >= 4",
                     );
                     return Ok(());
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 }
 
+crate::object::impl_object_for_wayland!(WlDataDeviceManager);
+
 #[cfg(test)]
 mod tests {
     use {
         super::WlDataDeviceManager,
         crate::{
-            clients::{Client, ClientAction, ClientId, ClientManagerAction, RawEvent, Resolved},
-            object::Object,
+            clients::{Client, ClientAction, ClientId, ClientManagerAction, RawEvent},
             protocol_generated::{WlDataDeviceId, WlDataDeviceManagerId, WlDataSourceId, WlSeatId},
             runner::Dispatcher,
             seat::{set_keyboard_focus_from_surface, SurfaceFocus},
@@ -157,7 +162,7 @@ mod tests {
                 &mut state,
                 &mut setup_dispatcher,
                 crate::seats::SeatId::SEAT0,
-                Some(SurfaceFocus::new(Resolved::new(
+                Some(SurfaceFocus::new(crate::clients::Resolved::new(
                     client.client_id(),
                     crate::protocol_generated::WlSurfaceId::from(99u32),
                     client.object_id(crate::protocol_generated::WlSurfaceId::from(99u32)),
@@ -168,8 +173,8 @@ mod tests {
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
 
         client.insert_object(&mut state, WlDataDeviceManager { id: manager_id, version: 3 });
-        client.grab_object(manager_id, &mut state).on(
-            &mut client,
+        let _ = client.dispatch_request_for_tests(
+            manager_id,
             &mut state,
             get_data_device_request(manager_id, WlDataDeviceId::from(4), seat_id),
             &mut client_dispatcher,
@@ -203,7 +208,7 @@ mod tests {
                 &mut state,
                 &mut setup_dispatcher,
                 seat1,
-                Some(SurfaceFocus::new(Resolved::new(
+                Some(SurfaceFocus::new(crate::clients::Resolved::new(
                     client.client_id(),
                     crate::protocol_generated::WlSurfaceId::from(99u32),
                     client.object_id(crate::protocol_generated::WlSurfaceId::from(99u32)),
@@ -214,8 +219,8 @@ mod tests {
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
 
         client.insert_object(&mut state, WlDataDeviceManager { id: manager_id, version: 3 });
-        client.grab_object(manager_id, &mut state).on(
-            &mut client,
+        let _ = client.dispatch_request_for_tests(
+            manager_id,
             &mut state,
             get_data_device_request(manager_id, WlDataDeviceId::from(4), seat_id),
             &mut client_dispatcher,
@@ -257,8 +262,8 @@ mod tests {
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(manager_id.into());
 
-        client.grab_object(manager_id, &mut state).on(
-            &mut client,
+        let _ = client.dispatch_request_for_tests(
+            manager_id,
             &mut state,
             get_data_device_request(manager_id, WlDataDeviceId::from(4), WlSeatId::from(2)),
             &mut client_dispatcher,

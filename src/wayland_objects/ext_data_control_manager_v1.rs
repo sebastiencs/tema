@@ -5,15 +5,15 @@
 //! and `zwlr_data_control_v1`.
 
 use crate::{
-    clients::{Client, ClientAction, ClientDispatcher, RawRequest},
+    clients::{Client, ClientAction, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         ext_data_control_manager_v1, Constants, ExtDataControlDeviceV1Id,
         ExtDataControlManagerV1Id, ExtDataControlSourceV1Id, NewId, WaylandId,
     },
     seats::SeatId,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         ext_data_control_device_v1::ExtDataControlDeviceV1,
         ext_data_control_source_v1::ExtDataControlSourceV1, wl_display::WlDisplay,
@@ -59,13 +59,13 @@ impl ExtDataControlManagerV1 {
     }
 }
 
-impl Object for ExtDataControlManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ExtDataControlManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -73,9 +73,10 @@ impl Object for ExtDataControlManagerV1 {
     ) -> RequestResult {
         use ext_data_control_manager_v1::Request::*;
 
+        let version = this.rref(state).version;
         match client.parse::<Self>(req, dispatcher)? {
             CreateDataSource { id } => {
-                client.insert_object(state, ExtDataControlSourceV1::new(id, self.version.min(1)));
+                client.insert_object(state, ExtDataControlSourceV1::new(id, version.min(1)));
             }
             GetDataDevice { id, seat } => {
                 let resolved_seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
@@ -85,7 +86,7 @@ impl Object for ExtDataControlManagerV1 {
                     .unwrap_or(SeatId::TOMBSTONE);
                 let (device, _) = client.insert_object(
                     state,
-                    ExtDataControlDeviceV1::new(id, seat, self.version).on_seat(seat_id),
+                    ExtDataControlDeviceV1::new(id, seat, version).on_seat(seat_id),
                 );
                 if !state.seats.contains(seat_id) {
                     return Ok(());
@@ -101,9 +102,16 @@ impl Object for ExtDataControlManagerV1 {
                 );
             }
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ExtDataControlManagerV1);

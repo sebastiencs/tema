@@ -8,13 +8,13 @@
 
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         ext_data_control_device_v1, ExtDataControlDeviceV1Id, ExtDataControlOfferV1Id,
         ExtDataControlSourceV1Id, WaylandId, WlSeatId,
     },
     seats::SeatId,
-    state::{GrabbedObject, PrimarySelectionSourceState, SelectionSourceState, State},
+    state::{PrimarySelectionSourceState, SelectionSourceState, State},
     wayland_objects::{
         ext_data_control_offer_v1::inert_ext_data_control_offer, wl_display::WlDisplay,
     },
@@ -140,13 +140,13 @@ impl ExtDataControlDeviceV1 {
     }
 }
 
-impl Object for ExtDataControlDeviceV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ExtDataControlDeviceV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -156,21 +156,18 @@ impl Object for ExtDataControlDeviceV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             SetSelection { source } => {
-                if self.inert {
+                if this.rref(state).inert {
                     return Ok(());
                 }
-                set_selection(&mut self, client, state, dispatcher, source)?;
+                set_selection(this, client, state, dispatcher, source)?;
             }
             Destroy => {
-                let device_id = self.id;
-                let seat = self.seat;
-                let offer = self.selection_offer.take();
-                let primary_offer = self.primary_offer.take();
-                drop(self);
-                if let Some(device) = client.resolve(device_id, state) {
-                    if let Some(seat_state) = state.seats.get_mut(seat) {
-                        seat_state.unregister_ext_data_control_device(device);
-                    }
+                let (seat, offer, primary_offer) = {
+                    let device = this.ref_mut(state);
+                    (device.seat, device.selection_offer.take(), device.primary_offer.take())
+                };
+                if let Some(seat_state) = state.seats.get_mut(seat) {
+                    seat_state.unregister_ext_data_control_device(this);
                 }
                 if let Some(offer) = offer {
                     inert_ext_data_control_offer(offer, state);
@@ -178,40 +175,46 @@ impl Object for ExtDataControlDeviceV1 {
                 if let Some(offer) = primary_offer {
                     inert_ext_data_control_offer(offer, state);
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, device_id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             SetPrimarySelection { source } => {
-                if self.inert {
+                if this.rref(state).inert {
                     return Ok(());
                 }
-                set_primary_selection(&mut self, client, state, dispatcher, source)?;
+                set_primary_selection(this, client, state, dispatcher, source)?;
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        this: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        if let Some(device) = client.resolve(self.id, state) {
-            if let Some(seat_state) = state.seats.get_mut(self.seat) {
-                seat_state.unregister_ext_data_control_device(device);
-            }
+        let seat = this.rref(state).seat;
+        if let Some(seat_state) = state.seats.get_mut(seat) {
+            seat_state.unregister_ext_data_control_device(this);
         }
     }
 }
 
+crate::object::impl_object_for_wayland!(ExtDataControlDeviceV1);
+
 fn set_selection(
-    device: &mut GrabbedObject<ExtDataControlDeviceV1>,
+    device_id: Resolved<ExtDataControlDeviceV1Id>,
     client: &mut Client,
     state: &mut State,
     dispatcher: &mut ClientDispatcher,
     source: ExtDataControlSourceV1Id,
 ) -> RequestResult {
-    let seat = device.seat();
+    let seat = device_id.rref(state).seat();
     if !state.seats.contains(seat) {
         return Ok(());
     }
@@ -219,13 +222,13 @@ fn set_selection(
         None
     } else {
         let source = client.resolve_or_disconnect(source, state, dispatcher)?;
-        let Some(mut source_obj) = source.try_ref_mut(state) else {
+        let Some(source_obj) = source.try_ref_mut(state) else {
             return Ok(());
         };
         if !source_obj.try_use() {
             client.protocol_violation_disconnect(
                 dispatcher,
-                device.id.into(),
+                device_id.wayland_id().into(),
                 ext_data_control_device_v1::Error::UsedSource as u32,
                 "ext_data_control_source_v1 used more than once",
             );
@@ -244,13 +247,13 @@ fn set_selection(
 }
 
 fn set_primary_selection(
-    device: &mut GrabbedObject<ExtDataControlDeviceV1>,
+    device_id: Resolved<ExtDataControlDeviceV1Id>,
     client: &mut Client,
     state: &mut State,
     dispatcher: &mut ClientDispatcher,
     source: ExtDataControlSourceV1Id,
 ) -> RequestResult {
-    let seat = device.seat();
+    let seat = device_id.rref(state).seat();
     if !state.seats.contains(seat) {
         return Ok(());
     }
@@ -258,13 +261,13 @@ fn set_primary_selection(
         None
     } else {
         let source = client.resolve_or_disconnect(source, state, dispatcher)?;
-        let Some(mut source_obj) = source.try_ref_mut(state) else {
+        let Some(source_obj) = source.try_ref_mut(state) else {
             return Ok(());
         };
         if !source_obj.try_use() {
             client.protocol_violation_disconnect(
                 dispatcher,
-                device.id.into(),
+                device_id.wayland_id().into(),
                 ext_data_control_device_v1::Error::UsedSource as u32,
                 "ext_data_control_source_v1 used more than once",
             );
@@ -288,7 +291,7 @@ mod tests {
         super::*,
         crate::{
             capture,
-            clients::{Client, ClientAction, ClientId, RawEvent, Resolved},
+            clients::{Client, ClientAction, ClientId, RawEvent},
             globals::Global,
             protocol_generated::{
                 Constants, ExtDataControlManagerV1Id, ExtDataControlSourceV1Id, WaylandId,
@@ -345,9 +348,8 @@ mod tests {
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             client
-                .grab_object(ExtDataControlManagerV1Id::from(20), &mut state)
-                .on(
-                    &mut client,
+                .dispatch_request_for_tests(
+                    ExtDataControlManagerV1Id::from(20),
                     &mut state,
                     ids(ExtDataControlManagerV1Id::from(20), 1, &[30, 10]),
                     &mut client_dispatcher,
@@ -388,27 +390,24 @@ mod tests {
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             client
-                .grab_object(ExtDataControlSourceV1Id::from(60), &mut state)
-                .on(
-                    &mut client,
+                .dispatch_request_for_tests(
+                    ExtDataControlSourceV1Id::from(60),
                     &mut state,
                     offer_mime(ExtDataControlSourceV1Id::from(60), "text/plain"),
                     &mut client_dispatcher,
                 )
                 .unwrap();
             client
-                .grab_object(ExtDataControlManagerV1Id::from(20), &mut state)
-                .on(
-                    &mut client,
+                .dispatch_request_for_tests(
+                    ExtDataControlManagerV1Id::from(20),
                     &mut state,
                     ids(ExtDataControlManagerV1Id::from(20), 1, &[30, 10]),
                     &mut client_dispatcher,
                 )
                 .unwrap();
             client
-                .grab_object(ExtDataControlDeviceV1Id::from(30), &mut state)
-                .on(
-                    &mut client,
+                .dispatch_request_for_tests(
+                    ExtDataControlDeviceV1Id::from(30),
                     &mut state,
                     ids(ExtDataControlDeviceV1Id::from(30), 0, &[60]),
                     &mut client_dispatcher,
@@ -445,27 +444,24 @@ mod tests {
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             client
-                .grab_object(ExtDataControlSourceV1Id::from(60), &mut state)
-                .on(
-                    &mut client,
+                .dispatch_request_for_tests(
+                    ExtDataControlSourceV1Id::from(60),
                     &mut state,
                     offer_mime(ExtDataControlSourceV1Id::from(60), "text/plain"),
                     &mut client_dispatcher,
                 )
                 .unwrap();
             client
-                .grab_object(ExtDataControlManagerV1Id::from(20), &mut state)
-                .on(
-                    &mut client,
+                .dispatch_request_for_tests(
+                    ExtDataControlManagerV1Id::from(20),
                     &mut state,
                     ids(ExtDataControlManagerV1Id::from(20), 1, &[30, 10]),
                     &mut client_dispatcher,
                 )
                 .unwrap();
             client
-                .grab_object(ExtDataControlDeviceV1Id::from(30), &mut state)
-                .on(
-                    &mut client,
+                .dispatch_request_for_tests(
+                    ExtDataControlDeviceV1Id::from(30),
                     &mut state,
                     ids(ExtDataControlDeviceV1Id::from(30), 2, &[60]),
                     &mut client_dispatcher,
@@ -509,18 +505,16 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client
-            .grab_object(ExtDataControlDeviceV1Id::from(30), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ExtDataControlDeviceV1Id::from(30),
                 &mut state,
                 ids(ExtDataControlDeviceV1Id::from(30), 0, &[60]),
                 &mut client_dispatcher,
             )
             .unwrap();
         client
-            .grab_object(ExtDataControlDeviceV1Id::from(30), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ExtDataControlDeviceV1Id::from(30),
                 &mut state,
                 ids(ExtDataControlDeviceV1Id::from(30), 0, &[60]),
                 &mut client_dispatcher,
@@ -545,18 +539,16 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client
-            .grab_object(ExtDataControlDeviceV1Id::from(30), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ExtDataControlDeviceV1Id::from(30),
                 &mut state,
                 ids(ExtDataControlDeviceV1Id::from(30), 0, &[60]),
                 &mut client_dispatcher,
             )
             .unwrap();
         client
-            .grab_object(ExtDataControlSourceV1Id::from(60), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ExtDataControlSourceV1Id::from(60),
                 &mut state,
                 offer_mime(ExtDataControlSourceV1Id::from(60), "text/plain"),
                 &mut client_dispatcher,
@@ -581,18 +573,16 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client
-            .grab_object(ExtDataControlDeviceV1Id::from(30), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ExtDataControlDeviceV1Id::from(30),
                 &mut state,
                 ids(ExtDataControlDeviceV1Id::from(30), 2, &[60]),
                 &mut client_dispatcher,
             )
             .unwrap();
         client
-            .grab_object(ExtDataControlDeviceV1Id::from(30), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ExtDataControlDeviceV1Id::from(30),
                 &mut state,
                 ids(ExtDataControlDeviceV1Id::from(30), 0, &[60]),
                 &mut client_dispatcher,
@@ -610,9 +600,8 @@ mod tests {
     ) {
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client
-            .grab_object(ExtDataControlManagerV1Id::from(20), state)
-            .on(
-                client,
+            .dispatch_request_for_tests(
+                ExtDataControlManagerV1Id::from(20),
                 state,
                 ids(ExtDataControlManagerV1Id::from(20), 1, &[device, seat]),
                 &mut client_dispatcher,
@@ -726,15 +715,15 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut device = client.grab_object(ExtDataControlDeviceV1Id::from(30), &mut state);
-            device.finish(&mut client_dispatcher);
+            client
+                .ref_object_mut(ExtDataControlDeviceV1Id::from(30), &mut state)
+                .finish(&mut client_dispatcher);
         }
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             client
-                .grab_object(ExtDataControlDeviceV1Id::from(30), &mut state)
-                .on(
-                    &mut client,
+                .dispatch_request_for_tests(
+                    ExtDataControlDeviceV1Id::from(30),
                     &mut state,
                     ids(ExtDataControlDeviceV1Id::from(30), 0, &[60]),
                     &mut client_dispatcher,
@@ -762,9 +751,8 @@ mod tests {
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         for opcode in [0, 2] {
             client
-                .grab_object(ExtDataControlDeviceV1Id::from(30), &mut state)
-                .on(
-                    &mut client,
+                .dispatch_request_for_tests(
+                    ExtDataControlDeviceV1Id::from(30),
                     &mut state,
                     ids(ExtDataControlDeviceV1Id::from(30), opcode, &[60]),
                     &mut client_dispatcher,
