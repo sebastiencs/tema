@@ -123,7 +123,7 @@ pub(super) fn build_frame_plan(
         &mut frame_elements,
         cursor_plane.is_some(),
     );
-    let (scene, in_frame_surfaces, presentation_feedbacks) =
+    let (scene, in_frame_surfaces, presentation_feedbacks, surface_revisions) =
         super::collect_submission_metadata(&items, &software_cursor_items);
     let has_effects = frame_elements
         .iter()
@@ -217,6 +217,7 @@ pub(super) fn build_frame_plan(
         frame_elements,
         scene,
         in_frame_surfaces,
+        surface_revisions,
         presentation_feedbacks,
         damage: base_damage,
         direct_scanout,
@@ -521,6 +522,7 @@ mod tests {
             direct_scanout: None,
             color: None,
             scanout_candidate: false,
+            content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,
         }

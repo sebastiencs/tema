@@ -1038,6 +1038,7 @@ struct SceneItem {
     color: Option<Rc<ColorTransform>>,
     /// Geometric direct-scanout match. The buffer format may still be wrong.
     scanout_candidate: bool,
+    pub(crate) content_revision: u64,
     presentation_feedbacks: Vec<SurfacePresentationFeedback>,
     release_token: Option<BufferReleaseToken>,
 }
@@ -1846,6 +1847,7 @@ struct FramePlan {
     frame_elements: Vec<RecordedFrameElement>,
     scene: Vec<SceneItemState>,
     in_frame_surfaces: Vec<SurfaceKey>,
+    surface_revisions: Vec<(SurfaceKey, u64)>,
     presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
     damage: DamageRegion,
     direct_scanout: Option<DirectScanoutCandidate>,
@@ -2003,6 +2005,7 @@ pub(crate) struct OutputSubmission {
     output_id: Option<OutputId>,
     scene: Vec<SceneItemState>,
     in_frame_surfaces: Vec<SurfaceKey>,
+    surface_revisions: Vec<(SurfaceKey, u64)>,
     presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
     zero_copy: bool,
     had_effects: bool,
@@ -2115,6 +2118,7 @@ impl DrmOutput {
         output_id: Option<OutputId>,
         scene: Vec<SceneItemState>,
         in_frame_surfaces: Vec<SurfaceKey>,
+        surface_revisions: Vec<(SurfaceKey, u64)>,
         presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
         zero_copy: bool,
         had_effects: bool,
@@ -2130,6 +2134,7 @@ impl DrmOutput {
             output_id,
             scene,
             in_frame_surfaces,
+            surface_revisions,
             presentation_feedbacks,
             zero_copy,
             had_effects,
@@ -4677,6 +4682,7 @@ impl Drm {
         output_id: Option<OutputId>,
         scene: Vec<SceneItemState>,
         in_frame_surfaces: Vec<SurfaceKey>,
+        surface_revisions: Vec<(SurfaceKey, u64)>,
         presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
         mut cursor_plane: Option<CursorPlaneCandidate>,
         release_tokens: Vec<BufferReleaseToken>,
@@ -4788,6 +4794,7 @@ impl Drm {
                             output_id,
                             scene,
                             in_frame_surfaces,
+                            surface_revisions,
                             presentation_feedbacks.clone(),
                             false,
                             had_effects,
@@ -5046,6 +5053,7 @@ impl Drm {
                         output_id,
                         scene,
                         in_frame_surfaces,
+                        surface_revisions,
                         presentation_feedbacks.clone(),
                         false,
                         had_effects,
@@ -5123,6 +5131,7 @@ impl Drm {
         output_id: Option<OutputId>,
         scene: Vec<SceneItemState>,
         in_frame_surfaces: Vec<SurfaceKey>,
+        surface_revisions: Vec<(SurfaceKey, u64)>,
         presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
         mut cursor_plane: Option<CursorPlaneCandidate>,
         cursor_release_tokens: Vec<BufferReleaseToken>,
@@ -5188,6 +5197,7 @@ impl Drm {
                         output_id,
                         scene,
                         in_frame_surfaces,
+                        surface_revisions,
                         presentation_feedbacks.clone(),
                         true,
                         false,
@@ -5318,6 +5328,7 @@ impl Drm {
             output_id,
             scene,
             in_frame_surfaces,
+            surface_revisions,
             presentation_feedbacks.clone(),
             true,
             false,
@@ -8090,6 +8101,7 @@ fn render_prepared_toplevels(
                 None,
                 item.scale,
                 None,
+                false,
             );
             push_scene_item_frame_elements(&mut elements, item_start..items.len());
             translate_scene_items(&mut items, -bounds.x, -bounds.y);
@@ -8367,6 +8379,7 @@ impl DrmOutputModel {
                 mut frame_elements,
                 mut scene,
                 mut in_frame_surfaces,
+                mut surface_revisions,
                 mut presentation_feedbacks,
                 mut damage,
                 mut direct_scanout,
@@ -8457,6 +8470,7 @@ impl DrmOutputModel {
                     output_id,
                     scene.clone(),
                     in_frame_surfaces.clone(),
+                    surface_revisions.clone(),
                     presentation_feedbacks.clone(),
                     cursor_plane.take(),
                     cursor_release_tokens,
@@ -8559,6 +8573,7 @@ impl DrmOutputModel {
                     frame_elements = fallback_plan.frame_elements;
                     scene = fallback_plan.scene;
                     in_frame_surfaces = fallback_plan.in_frame_surfaces;
+                    surface_revisions = fallback_plan.surface_revisions;
                     presentation_feedbacks = fallback_plan.presentation_feedbacks;
                     damage = fallback_plan.damage;
                     preserve_contents = fallback_plan.preserve_contents;
@@ -8761,6 +8776,7 @@ impl DrmOutputModel {
                     output_id,
                     scene,
                     in_frame_surfaces,
+                    surface_revisions,
                     presentation_feedbacks.clone(),
                     cursor_plane,
                     release_tokens,
@@ -8871,6 +8887,7 @@ impl DrmOutputModel {
                                 output_id,
                                 fallback_plan.scene,
                                 fallback_plan.in_frame_surfaces,
+                                fallback_plan.surface_revisions,
                                 fallback_plan.presentation_feedbacks.clone(),
                                 None,
                                 fallback_release_tokens,
@@ -9830,6 +9847,7 @@ fn collect_protected_scene(
             None,
             output_scale,
             Some(&output_color),
+            true,
         );
     }
     push_scene_item_frame_elements(&mut frame_elements, surface_start..items.len());
@@ -9866,6 +9884,7 @@ fn lock_blank_item(drm: &mut Drm, bounds: RectI, red: bool) -> Option<SceneItem>
         direct_scanout: None,
         color: None,
         scanout_candidate: false,
+        content_revision: 0,
         presentation_feedbacks: Vec::new(),
         release_token: None,
     })
@@ -9897,10 +9916,13 @@ fn collect_lock_surface_snapshots_bounded(
         return;
     }
     let (stack, mut surface_state) = {
-        let surface_obj = surface.ref_mut(state);
-        let Some(surface_state) = surface_obj.take_render_state_at(surface, base_x, base_y) else {
+        let Some(surface_obj) = surface.try_ref(state) else {
             return;
         };
+        let Some(mut surface_state) = surface_obj.render_state_at(base_x, base_y) else {
+            return;
+        };
+        surface_state.surface = Some(surface);
         (surface_obj.current_stack().to_vec(), surface_state)
     };
     surface_state.inherit_root_clip = false;
@@ -9963,10 +9985,13 @@ fn collect_surface_snapshots_bounded(
         return;
     }
     let (stack, mut surface_state) = {
-        let surface_obj = surface.ref_mut(state);
-        let Some(surface_state) = surface_obj.take_render_state_at(surface, base_x, base_y) else {
+        let Some(surface_obj) = surface.try_ref(state) else {
             return;
         };
+        let Some(mut surface_state) = surface_obj.render_state_at(base_x, base_y) else {
+            return;
+        };
+        surface_state.surface = Some(surface);
         (surface_obj.current_stack().to_vec(), surface_state)
     };
     surface_state.inherit_root_clip = inherit_root_clip;
@@ -10266,6 +10291,7 @@ fn collect_named_cursor_render_item(
                     direct_scanout: None,
                     color: None,
                     scanout_candidate: false,
+                    content_revision: 0,
                     presentation_feedbacks: Vec::new(),
                     release_token: None,
                 },
@@ -10289,9 +10315,15 @@ fn commit_visible_scene_state(items: &mut [SceneItem]) {
 fn collect_submission_metadata(
     items: &[SceneItem],
     software_cursor_items: &[SceneItem],
-) -> (Vec<SceneItemState>, Vec<SurfaceKey>, Vec<SubmissionPresentationFeedback>) {
+) -> (
+    Vec<SceneItemState>,
+    Vec<SurfaceKey>,
+    Vec<SubmissionPresentationFeedback>,
+    Vec<(SurfaceKey, u64)>,
+) {
     let mut scene = Vec::with_capacity(items.len() + software_cursor_items.len());
     let mut in_frame_surfaces = Vec::new();
+    let mut surface_revisions = Vec::new();
     let mut presentation_feedbacks = Vec::new();
     let mut seen_callbacks = BTreeSet::new();
     for item in items.iter().chain(software_cursor_items.iter()) {
@@ -10301,6 +10333,7 @@ fn collect_submission_metadata(
         };
         if seen_callbacks.insert(surface_key) {
             in_frame_surfaces.push(surface_key);
+            surface_revisions.push((surface_key, item.content_revision));
         }
         presentation_feedbacks.extend(item.presentation_feedbacks.iter().copied().map(
             |feedback| SubmissionPresentationFeedback {
@@ -10310,7 +10343,7 @@ fn collect_submission_metadata(
             },
         ));
     }
-    (scene, in_frame_surfaces, presentation_feedbacks)
+    (scene, in_frame_surfaces, presentation_feedbacks, surface_revisions)
 }
 
 /// Seats whose cursor is composited into frames (never on the cursor plane):
@@ -10571,8 +10604,9 @@ fn rgba_to_drm_argb8888(
     dst
 }
 
-fn import_client_texture(
-    drm: &mut Drm,
+fn import_client_texture_parts(
+    single_pixel_textures: &mut crate::render::single_pixel::SinglePixelTextures,
+    renderer: &mut dyn Renderer,
     buffer: &crate::buffer_content::BufferContent,
 ) -> Option<Rc<dyn Texture>> {
     if buffer.import_rejected() {
@@ -10580,10 +10614,7 @@ fn import_client_texture(
         return None;
     }
     if let Some(bgra) = buffer.single_pixel_bgra() {
-        return match drm
-            .single_pixel_textures
-            .get_or_upload(drm.renderer.as_mut(), bgra)
-        {
+        return match single_pixel_textures.get_or_upload(renderer, bgra) {
             Ok(texture) => Some(texture),
             Err(error) => {
                 log::warn!("failed to upload single-pixel wl_buffer: {error}");
@@ -10592,7 +10623,7 @@ fn import_client_texture(
         };
     }
     if let Some(dmabuf) = buffer.dmabuf() {
-        return match drm.renderer.import_dmabuf(dmabuf) {
+        return match renderer.import_dmabuf(dmabuf) {
             Ok(texture) => Some(texture),
             Err(error) => {
                 log::warn!("failed to import dma-buf wl_buffer: {error}");
@@ -10604,7 +10635,7 @@ fn import_client_texture(
         log::warn!("shm wl_buffer has no readable pixels");
         return None;
     };
-    match drm.renderer.import_shm(ShmImage {
+    match renderer.import_shm(ShmImage {
         bytes: sample.bytes,
         width: sample.width,
         height: sample.height,
@@ -10617,6 +10648,13 @@ fn import_client_texture(
             None
         }
     }
+}
+
+fn import_client_texture(
+    drm: &mut Drm,
+    buffer: &crate::buffer_content::BufferContent,
+) -> Option<Rc<dyn Texture>> {
+    import_client_texture_parts(&mut drm.single_pixel_textures, drm.renderer.as_mut(), buffer)
 }
 
 fn wait_scene_acquires(drm: &mut Drm, items: &[SceneItem]) {
@@ -10666,7 +10704,7 @@ fn sample_damage_padding_for(
 
 fn push_scene_items_from_snapshots(
     items: &mut Vec<SceneItem>,
-    _objects: &mut Box<crate::state::IndexMap<ObjectId, Box<dyn Object>>>,
+    objects: &mut Box<crate::state::IndexMap<ObjectId, Box<dyn Object>>>,
     drm: &mut Drm,
     drm_fd: &DrmFd,
     drm_crtc_id: u32,
@@ -10679,6 +10717,58 @@ fn push_scene_items_from_snapshots(
     content_mapping: Option<crate::render::RectMapping>,
     output_scale: crate::state::FractionalScale,
     output_color: Option<&ImageDescription>,
+    consume_for_output: bool,
+) {
+    let Drm { outputs, single_pixel_textures, renderer, .. } = drm;
+    let output = outputs.get(&drm_crtc_id);
+    let primary_has_in_fence_fd =
+        output.is_some_and(|output| output.in_use.primary_plane().0.in_fence_fd.is_some());
+    push_scene_items_from_snapshots_with(
+        items,
+        objects,
+        output_bounds,
+        snapshots,
+        allow_direct_scanout,
+        root_clip,
+        root_clip_under_border,
+        alpha,
+        content_mapping,
+        output_scale,
+        output_color,
+        consume_for_output,
+        primary_has_in_fence_fd,
+        |surface| output.and_then(|output| output.pipeline.last_surface_revision(surface)),
+        |buffer| import_client_texture_parts(single_pixel_textures, renderer.as_mut(), buffer),
+        |dmabuf| {
+            let primary_plane = output?.in_use.primary_plane().0;
+            let plane_format = primary_plane.formats.get(&dmabuf.format.drm)?;
+            if !plane_format.modifiers.contains(&dmabuf.modifier)
+                && !plane_format.modifiers.contains(&Modifier::INVALID)
+            {
+                return None;
+            }
+            Drm::add_framebuffer(drm_fd, dmabuf).ok()
+        },
+    );
+}
+
+fn push_scene_items_from_snapshots_with(
+    items: &mut Vec<SceneItem>,
+    objects: &mut Box<crate::state::IndexMap<ObjectId, Box<dyn Object>>>,
+    output_bounds: RectI,
+    snapshots: Vec<crate::wayland_objects::wl_surface::SurfaceRenderState>,
+    allow_direct_scanout: bool,
+    root_clip: Option<WindowClip>,
+    root_clip_under_border: bool,
+    alpha: u8,
+    content_mapping: Option<crate::render::RectMapping>,
+    output_scale: crate::state::FractionalScale,
+    output_color: Option<&ImageDescription>,
+    consume_for_output: bool,
+    primary_has_in_fence_fd: bool,
+    mut last_surface_revision: impl FnMut(SurfaceKey) -> Option<u64>,
+    mut import_texture: impl FnMut(&crate::buffer_content::BufferContent) -> Option<Rc<dyn Texture>>,
+    mut make_direct_scanout: impl FnMut(&crate::dmabuf::DmaBuf) -> Option<DrmFrameBuffer>,
 ) {
     for surface_state in snapshots {
         let buffer = &surface_state.buffer.content;
@@ -10690,9 +10780,34 @@ fn push_scene_items_from_snapshots(
         if !bounds_visible_on_output(bounds, output_bounds, content_mapping) {
             continue;
         }
-        let mut damage = surface_state.damage.clone();
-        damage.intersect_rect(bounds);
-        damage.intersect_rect(output_bounds);
+        let Some(texture) = import_texture(buffer) else {
+            log::warn!(
+                "collect_render_items: no prepared texture for buffer={:?}",
+                surface_state.buffer
+            );
+            continue;
+        };
+        let surface = surface_state
+            .surface
+            .expect("rendered surface snapshots carry their object id");
+        let (damage, presentation_feedbacks) = if consume_for_output {
+            let last_rev = last_surface_revision(surface);
+            let mut damage = objects
+                .try_ref_object::<WlSurface>(surface.object_id())
+                .map(|wl| wl.damage_since_at_origin(last_rev, surface_state.x, surface_state.y))
+                .unwrap_or_else(|| DamageRegion::from_rect(bounds));
+            damage.intersect_rect(bounds);
+            damage.intersect_rect(output_bounds);
+            let presentation_feedbacks = objects
+                .try_ref_object_mut::<WlSurface>(surface.object_id())
+                .map(|wl| wl.take_presentation_feedbacks())
+                .unwrap_or_default();
+            (damage, presentation_feedbacks)
+        } else {
+            let mut damage = DamageRegion::from_rect(bounds);
+            damage.intersect_rect(output_bounds);
+            (damage, Vec::new())
+        };
         let mut opaque_region = if buffer.format().has_alpha {
             surface_state.opaque_region.clone()
         } else {
@@ -10700,13 +10815,6 @@ fn push_scene_items_from_snapshots(
         };
         opaque_region.intersect_rect(bounds);
         opaque_region.intersect_rect(output_bounds);
-        let Some(texture) = import_client_texture(drm, buffer) else {
-            log::warn!(
-                "collect_render_items: no prepared texture for buffer={:?}",
-                surface_state.buffer
-            );
-            continue;
-        };
         let tex_transform = buffer.base_tex_transform().mul(surface_state.tex_transform);
         let (buffer_width, buffer_height) = buffer.dimensions();
         let destination_matches_buffer =
@@ -10725,9 +10833,7 @@ fn push_scene_items_from_snapshots(
                 surface_state.sync.acquire,
                 crate::sync::AcquireSync::None | crate::sync::AcquireSync::SyncFile(_)
             ) && (!matches!(surface_state.sync.acquire, crate::sync::AcquireSync::SyncFile(_))
-                || drm
-                    .output(drm_crtc_id)
-                    .is_some_and(|output| output.in_use.primary_plane().0.in_fence_fd.is_some()));
+                || primary_has_in_fence_fd);
         let color = surface_output_color(
             &surface_state.color_description,
             output_color,
@@ -10749,22 +10855,10 @@ fn push_scene_items_from_snapshots(
             && tex_transform == transform::Mat3::identity()
             && scanout_sync_ok;
         let direct_scanout = if scanout_candidate && !buffer.format().has_alpha {
-            buffer.dmabuf().and_then(|dmabuf| {
-                let primary_plane = drm.output(drm_crtc_id)?.in_use.primary_plane().0;
-                let plane_format = primary_plane.formats.get(&dmabuf.format.drm)?;
-                if !plane_format.modifiers.contains(&dmabuf.modifier)
-                    && !plane_format.modifiers.contains(&Modifier::INVALID)
-                {
-                    return None;
-                }
-                Drm::add_framebuffer(drm_fd, dmabuf).ok()
-            })
+            buffer.dmabuf().and_then(&mut make_direct_scanout)
         } else {
             None
         };
-        let surface = surface_state
-            .surface
-            .expect("rendered surface snapshots carry their object id");
         let surface_key = surface;
         let (mask, opaque_region, opaque) = if surface_state.inherit_root_clip {
             if let Some(window_clip) = root_clip {
@@ -10819,7 +10913,8 @@ fn push_scene_items_from_snapshots(
             direct_scanout,
             color,
             scanout_candidate,
-            presentation_feedbacks: surface_state.presentation_feedbacks,
+            content_revision: surface_state.content_revision,
+            presentation_feedbacks,
             release_token: surface_state.release_token,
         });
     }
@@ -11066,6 +11161,7 @@ fn collect_software_cursor_items(
         None,
         output_scale,
         Some(output_color),
+        true,
     );
     (items, None)
 }
@@ -11908,6 +12004,7 @@ fn append_closing_snapshots(
             direct_scanout: None,
             color: None,
             scanout_candidate: false,
+            content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,
         });
@@ -12174,6 +12271,7 @@ fn collect_input_popup_render_items(
             None,
             output_scale,
             Some(&output_color),
+            true,
         );
     }
 }
@@ -12237,6 +12335,7 @@ fn collect_dnd_render_items(
         None,
         output_scale,
         Some(&output_color),
+        true,
     );
 }
 
@@ -12697,6 +12796,7 @@ fn render_composed_entry(
         mapping.content,
         output_scale,
         Some(output_color),
+        true,
     );
     push_scene_items_with_client_blur(
         frame_elements,
@@ -14015,6 +14115,7 @@ mod window_animation_tests {
             direct_scanout: None,
             color: None,
             scanout_candidate: false,
+            content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,
         }];
@@ -14782,6 +14883,7 @@ mod render_recipe_tests {
             direct_scanout: None,
             color: None,
             scanout_candidate: false,
+            content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,
         }];
@@ -14837,6 +14939,7 @@ mod render_recipe_tests {
             direct_scanout: None,
             color: None,
             scanout_candidate: false,
+            content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,
         }];
@@ -14932,6 +15035,7 @@ mod render_recipe_tests {
             direct_scanout: None,
             color: None,
             scanout_candidate: false,
+            content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,
         }];
@@ -15088,6 +15192,7 @@ mod render_recipe_tests {
             direct_scanout: None,
             color: None,
             scanout_candidate: false,
+            content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,
         }];
@@ -15160,6 +15265,7 @@ mod render_recipe_tests {
             direct_scanout: None,
             color: None,
             scanout_candidate: false,
+            content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,
         }
@@ -15326,6 +15432,7 @@ mod render_recipe_tests {
                 direct_scanout: None,
                 color: None,
                 scanout_candidate: false,
+                content_revision: 0,
                 presentation_feedbacks: Vec::new(),
                 release_token: None,
             },
@@ -15362,6 +15469,7 @@ mod render_recipe_tests {
                 direct_scanout: None,
                 color: None,
                 scanout_candidate: false,
+                content_revision: 0,
                 presentation_feedbacks: Vec::new(),
                 release_token: None,
             },
@@ -15549,6 +15657,7 @@ mod render_recipe_tests {
             direct_scanout: None,
             color: None,
             scanout_candidate: false,
+            content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,
         }];
@@ -15723,6 +15832,7 @@ mod presentation_timing_tests {
             direct_scanout: None,
             color: None,
             scanout_candidate: false,
+            content_revision: 0,
             presentation_feedbacks: feedbacks,
             release_token: None,
         }
@@ -16623,7 +16733,7 @@ mod presentation_timing_tests {
             vec![surface_feedback(7, 2)],
         );
 
-        let (scene, in_frame_surfaces, presentation_feedbacks) =
+        let (scene, in_frame_surfaces, presentation_feedbacks, _) =
             collect_submission_metadata(&[], &[cursor_item]);
 
         assert_eq!(scene.len(), 1);
@@ -16666,7 +16776,7 @@ mod presentation_timing_tests {
             vec![surface_feedback(9, 1)],
         );
 
-        let (scene, in_frame_surfaces, presentation_feedbacks) =
+        let (scene, in_frame_surfaces, presentation_feedbacks, _) =
             collect_submission_metadata(&[rendered], &[]);
 
         assert_eq!(scene.len(), 1);
@@ -16795,7 +16905,7 @@ mod presentation_timing_tests {
             vec![surface_feedback(8, 1)],
         );
 
-        let (scene, _, _) = collect_submission_metadata(&[], &[cursor_item]);
+        let (scene, _, _, _) = collect_submission_metadata(&[], &[cursor_item]);
         let selected = select_presentation_output_for_scene(&state, drm_id, &scene);
 
         assert_eq!(selected, Some(right));
@@ -17066,6 +17176,7 @@ mod presentation_timing_tests {
             direct_scanout: None,
             color: None,
             scanout_candidate: false,
+            content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,
         };
@@ -17080,6 +17191,159 @@ mod presentation_timing_tests {
         assert_eq!(items[0].opaque_region.rects(), &[RectI::new(2, 2, 3, 3).unwrap()]);
         assert!(!items[1].opaque);
         assert!(items[1].opaque_region.is_empty());
+    }
+
+    #[test]
+    fn culled_or_import_failed_or_offscreen_capture_surface_preserves_presentation_feedbacks() {
+        let mut state = state_for_tests();
+        let object_id = crate::test_support::insert_root_surface(&mut state, 10);
+        let surface_key = crate::test_support::resolved_wl_surface(&state, object_id);
+        let surface_rev = {
+            let mut wl = state.objects.grab_object::<WlSurface>(object_id);
+            wl.test_map(ObjectId::from(100usize), 10, 20, 30, 40);
+            wl.test_push_frame_callback_and_feedback();
+            wl.content_revision()
+        };
+
+        let mut snapshots = Vec::new();
+        super::collect_surface_snapshots(&mut state, surface_key, 0, 0, true, &mut snapshots);
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(
+            state
+                .objects
+                .try_ref_object::<WlSurface>(object_id)
+                .unwrap()
+                .test_presentation_feedback_count(),
+            1
+        );
+
+        let output_bounds = RectI::new(0, 0, 100, 100).unwrap();
+        let offscreen_bounds = RectI::new(200, 200, 100, 100).unwrap();
+        let output_color = state.color_manager.srgb_gamma22();
+
+        // 1. Outside output_bounds (culled) with consume_for_output = true -> feedback stays.
+        let mut items = Vec::new();
+        super::push_scene_items_from_snapshots_with(
+            &mut items,
+            &mut state.objects,
+            offscreen_bounds,
+            snapshots.clone(),
+            false,
+            None,
+            false,
+            u8::MAX,
+            None,
+            FractionalScale::ONE,
+            Some(&output_color),
+            true,
+            false,
+            |_| None,
+            |_| Some(crate::render::inert_texture()),
+            |_| None,
+        );
+        assert!(items.is_empty());
+        assert_eq!(
+            state
+                .objects
+                .try_ref_object::<WlSurface>(object_id)
+                .unwrap()
+                .test_presentation_feedback_count(),
+            1
+        );
+
+        // 2. Inside output_bounds with import_texture failing and consume_for_output = true -> feedback stays.
+        super::push_scene_items_from_snapshots_with(
+            &mut items,
+            &mut state.objects,
+            output_bounds,
+            snapshots.clone(),
+            false,
+            None,
+            false,
+            u8::MAX,
+            None,
+            FractionalScale::ONE,
+            Some(&output_color),
+            true,
+            false,
+            |_| None,
+            |_| None,
+            |_| None,
+        );
+        assert!(items.is_empty());
+        assert_eq!(
+            state
+                .objects
+                .try_ref_object::<WlSurface>(object_id)
+                .unwrap()
+                .test_presentation_feedback_count(),
+            1
+        );
+
+        // 3. Inside output_bounds with consume_for_output = false (offscreen capture):
+        //    damage is full bounds even when last_surface_revision matches current,
+        //    AND feedback stays on WlSurface.
+        super::push_scene_items_from_snapshots_with(
+            &mut items,
+            &mut state.objects,
+            output_bounds,
+            snapshots.clone(),
+            false,
+            None,
+            false,
+            u8::MAX,
+            None,
+            FractionalScale::ONE,
+            Some(&output_color),
+            false,
+            false,
+            |_| Some(surface_rev),
+            |_| Some(crate::render::inert_texture()),
+            |_| None,
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].damage.rects(), &[RectI::new(10, 20, 30, 40).unwrap()]);
+        assert!(items[0].presentation_feedbacks.is_empty());
+        assert_eq!(
+            state
+                .objects
+                .try_ref_object::<WlSurface>(object_id)
+                .unwrap()
+                .test_presentation_feedback_count(),
+            1
+        );
+
+        // 4. Inside output_bounds with consume_for_output = true and successful import -> feedback drained.
+        items.clear();
+        super::push_scene_items_from_snapshots_with(
+            &mut items,
+            &mut state.objects,
+            output_bounds,
+            snapshots,
+            false,
+            None,
+            false,
+            u8::MAX,
+            None,
+            FractionalScale::ONE,
+            Some(&output_color),
+            true,
+            false,
+            |_| None,
+            |_| Some(crate::render::inert_texture()),
+            |_| None,
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].content_revision, surface_rev);
+        assert_eq!(items[0].presentation_feedbacks.len(), 1);
+        assert_eq!(
+            state
+                .objects
+                .try_ref_object::<WlSurface>(object_id)
+                .unwrap()
+                .test_presentation_feedback_count(),
+            0
+        );
     }
 
     #[test]
@@ -18291,6 +18555,7 @@ mod overlay_tests {
             direct_scanout: None,
             color: None,
             scanout_candidate: false,
+            content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,
         }

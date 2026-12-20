@@ -1,4 +1,7 @@
-use std::{collections::VecDeque, time::Instant};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::Instant,
+};
 
 use super::{
     CompletedSubmission, DamageRegion, ExternalScanoutFb, OutputSubmission, RectI, RenderBuffer,
@@ -32,6 +35,7 @@ struct OutputPipelineCore {
     present_count: u64,
     damage_history: VecDeque<DamageRegion>,
     last_scene: Vec<SceneItemState>,
+    last_surface_revisions: BTreeMap<SurfaceKey, u64>,
     last_submission_had_effects: bool,
     force_full_redraw_generation: u64,
     completed_full_redraw_generation: u64,
@@ -77,6 +81,7 @@ impl OutputPipeline {
         self.core.render_buffer_index = 1 - displayed;
         self.core.rendered_buffer_present_id = [None, None];
         self.core.damage_history.clear();
+        self.core.last_surface_revisions.clear();
         self.core.set_force_full_redraw(true);
         self.core.planned_full_redraw_generation = None;
         self.core.submitted_full_redraw_generation = None;
@@ -93,6 +98,7 @@ impl OutputPipeline {
                 present_count: 0,
                 damage_history: VecDeque::new(),
                 last_scene: Vec::new(),
+                last_surface_revisions: BTreeMap::new(),
                 last_submission_had_effects: false,
                 force_full_redraw_generation: 1,
                 completed_full_redraw_generation: 0,
@@ -153,6 +159,10 @@ impl OutputPipeline {
 
     pub(super) fn last_scene(&self) -> &[SceneItemState] {
         self.core.last_scene()
+    }
+
+    pub(super) fn last_surface_revision(&self, surface: SurfaceKey) -> Option<u64> {
+        self.core.last_surface_revisions.get(&surface).copied()
     }
 
     pub(super) fn last_submission_had_effects(&self) -> bool {
@@ -221,6 +231,7 @@ impl OutputPipeline {
         output_id: Option<super::OutputId>,
         scene: Vec<SceneItemState>,
         in_frame_surfaces: Vec<SurfaceKey>,
+        surface_revisions: Vec<(SurfaceKey, u64)>,
         presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
         zero_copy: bool,
         had_effects: bool,
@@ -236,6 +247,7 @@ impl OutputPipeline {
             output_id,
             scene,
             in_frame_surfaces,
+            surface_revisions,
             presentation_feedbacks,
             zero_copy,
             had_effects,
@@ -503,6 +515,8 @@ impl OutputPipelineCore {
                     self.damage_history.pop_back();
                 }
                 self.last_scene = submission.scene.clone();
+                self.last_surface_revisions =
+                    submission.surface_revisions.iter().copied().collect();
                 self.last_submission_had_effects = submission.had_effects;
                 self.displayed_external_fb = None;
                 self.displayed_cursor_slot = cursor_slot;
@@ -531,6 +545,8 @@ impl OutputPipelineCore {
                 self.set_force_full_redraw(true);
                 self.retire_submitted_pending_damage();
                 self.last_scene = submission.scene.clone();
+                self.last_surface_revisions =
+                    submission.surface_revisions.iter().copied().collect();
                 self.last_submission_had_effects = false;
                 self.displayed_external_fb = Some(scanout);
                 self.displayed_cursor_slot = cursor_slot;
@@ -595,6 +611,7 @@ mod tests {
             output_id: None,
             scene: Vec::new(),
             in_frame_surfaces: Vec::new(),
+            surface_revisions: Vec::new(),
             presentation_feedbacks: Vec::new(),
             zero_copy: false,
             had_effects: false,

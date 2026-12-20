@@ -67,6 +67,7 @@ pub(crate) use {
 };
 
 pub(crate) const MAX_SURFACE_TREE_DEPTH: usize = 64;
+const SURFACE_DAMAGE_HISTORY_CAP: usize = 32;
 
 fn safe_popup_parent_surface(
     wl_surface: &WlSurface,
@@ -701,6 +702,8 @@ struct OnScreen {
     logical_size: Option<SizeI>,
     sample_transform: transform::Mat3,
     damage: DamageRegion,
+    damage_history: VecDeque<(u64, DamageRegion)>,
+    damage_history_evicted_revision: u64,
     frame_callbacks: Vec<Resolved<WlCallbackId>>,
     presentation_feedbacks: Vec<SurfacePresentationFeedback>,
     input_region: RegionValue,
@@ -729,6 +732,8 @@ impl Default for OnScreen {
             logical_size: None,
             sample_transform: transform::Mat3::identity(),
             damage: DamageRegion::new(),
+            damage_history: std::collections::VecDeque::new(),
+            damage_history_evicted_revision: 0,
             frame_callbacks: Vec::new(),
             presentation_feedbacks: Vec::new(),
             input_region: RegionValue::infinite(),
@@ -742,6 +747,7 @@ impl Default for OnScreen {
 #[derive(Clone, Debug)]
 pub struct SurfaceRenderState {
     pub surface: Option<Resolved<WlSurfaceId>>,
+    pub content_revision: u64,
     pub buffer: crate::buffer_content::AttachedBuffer,
     pub x: i32,
     pub y: i32,
@@ -2374,9 +2380,10 @@ impl WlSurface {
         self.discard_all_presentation_feedbacks(client, state, dispatcher);
         self.drop_queued_updates(client, state, dispatcher);
         self.retire_current();
+        let content_revision = self.next_content_revision();
         self.on_screen = OnScreen {
             buffer: None,
-            content_revision: self.next_content_revision(),
+            content_revision,
             x: self.on_screen.x,
             y: self.on_screen.y,
             sync: SurfaceSyncState::default(),
@@ -2391,6 +2398,8 @@ impl WlSurface {
             logical_size: None,
             sample_transform: transform::Mat3::identity(),
             damage: DamageRegion::new(),
+            damage_history: std::collections::VecDeque::new(),
+            damage_history_evicted_revision: content_revision,
             frame_callbacks: std::mem::take(&mut self.on_screen.frame_callbacks),
             presentation_feedbacks: Vec::new(),
             input_region: self.on_screen.input_region.clone(),
@@ -3144,11 +3153,12 @@ impl WlSurface {
                     }
                 }
                 self.retire_current();
+                let content_revision = self.next_content_revision();
                 let color = committed_surface_color(&self.on_screen.color, &payload.color);
                 let representation = next_representation;
                 self.on_screen = OnScreen {
                     buffer: None,
-                    content_revision: self.next_content_revision(),
+                    content_revision,
                     x: self.on_screen.x,
                     y: self.on_screen.y,
                     sync: SurfaceSyncState::default(),
@@ -3163,6 +3173,8 @@ impl WlSurface {
                     logical_size: None,
                     sample_transform: transform::Mat3::identity(),
                     damage: DamageRegion::new(),
+                    damage_history: std::collections::VecDeque::new(),
+                    damage_history_evicted_revision: content_revision,
                     frame_callbacks: std::mem::take(&mut self.on_screen.frame_callbacks),
                     presentation_feedbacks: Vec::new(),
                     input_region: payload.input_region.clone(),
@@ -3262,8 +3274,22 @@ impl WlSurface {
             representation_changed,
         );
         self.on_screen.damage.add_region(&committed_damage);
-        if changes.buffer_changed || changes.mapping_changed || !committed_damage.is_empty() {
+        if !matches!(payload.buffer, Some(Some(_)))
+            && self.on_screen.logical_size.is_some()
+            && (changes.buffer_changed || changes.mapping_changed || !committed_damage.is_empty())
+        {
             self.on_screen.content_revision = self.next_content_revision();
+            self.on_screen
+                .damage_history
+                .push_back((self.on_screen.content_revision, committed_damage.clone()));
+            while self.on_screen.damage_history.len() > SURFACE_DAMAGE_HISTORY_CAP {
+                if let Some((evicted_rev, _)) = self.on_screen.damage_history.pop_front() {
+                    self.on_screen.damage_history_evicted_revision = self
+                        .on_screen
+                        .damage_history_evicted_revision
+                        .max(evicted_rev);
+                }
+            }
         }
 
         if !committed_damage.is_empty() {
@@ -4219,6 +4245,7 @@ impl WlSurface {
         let local_bounds = RectI::new(0, 0, logical_size.width, logical_size.height)?;
         Some(SurfaceRenderState {
             surface: None,
+            content_revision: self.on_screen.content_revision,
             buffer: self.on_screen.buffer.clone()?,
             x,
             y,
@@ -4263,6 +4290,45 @@ impl WlSurface {
         state.presentation_feedbacks = std::mem::take(&mut self.on_screen.presentation_feedbacks);
         self.on_screen.damage.clear();
         Some(state)
+    }
+
+    /// Surface damage in global coordinates since `last_revision` was presented on an output,
+    /// given the surface's already-resolved global top-left `(origin_x, origin_y)`.
+    ///
+    /// Returns an empty region when `last_revision` matches the current revision, the union of
+    /// committed damage entries since `last_revision` when still in the ring, or the full surface
+    /// bounds when the surface is new to this output or older revisions were evicted.
+    pub fn damage_since_at_origin(
+        &self,
+        last_revision: Option<u64>,
+        origin_x: i32,
+        origin_y: i32,
+    ) -> DamageRegion {
+        let Some(logical_size) = self.on_screen.logical_size else {
+            return DamageRegion::new();
+        };
+        let current = self.on_screen.content_revision;
+        if last_revision == Some(current) {
+            return DamageRegion::new();
+        }
+        if let Some(last) = last_revision {
+            if last < current && last >= self.on_screen.damage_history_evicted_revision {
+                let mut region = DamageRegion::new();
+                for (rev, entry) in &self.on_screen.damage_history {
+                    if *rev > last {
+                        region.add_region(entry);
+                    }
+                }
+                return region.translated(origin_x, origin_y);
+            }
+        }
+        RectI::new(origin_x, origin_y, logical_size.width, logical_size.height)
+            .map(DamageRegion::from_rect)
+            .unwrap_or_default()
+    }
+
+    pub fn take_presentation_feedbacks(&mut self) -> Vec<SurfacePresentationFeedback> {
+        std::mem::take(&mut self.on_screen.presentation_feedbacks)
     }
 
     pub fn accepts_input_at(&self, x: f64, y: f64) -> bool {
@@ -4413,9 +4479,11 @@ impl WlSurface {
         // wl_buffer replaces this with `test_show_buffer`.
         let attached = crate::buffer_content::AttachedBuffer::placeholder(object, width, height);
         self.latest.buffer = Some(attached.clone());
+        let rev = self.next_content_revision();
+        let initial_damage = Self::full_damage_for_logical_size(SizeI { width, height });
         self.on_screen = OnScreen {
             buffer: Some(attached),
-            content_revision: 1,
+            content_revision: rev,
             x,
             y,
             sync: SurfaceSyncState::default(),
@@ -4429,7 +4497,9 @@ impl WlSurface {
             representation: ColorRepresentation::default(),
             logical_size: Some(SizeI { width, height }),
             sample_transform: transform::Mat3::identity(),
-            damage: Self::full_damage_for_logical_size(SizeI { width, height }),
+            damage: initial_damage.clone(),
+            damage_history: VecDeque::from([(rev, initial_damage)]),
+            damage_history_evicted_revision: rev.saturating_sub(1),
             frame_callbacks: Vec::new(),
             presentation_feedbacks: Vec::new(),
             input_region: RegionValue::infinite(),
@@ -4496,9 +4566,12 @@ impl WlSurface {
             next.release_callbacks,
             release_queue,
         ));
+        let rev = self.next_content_revision();
+        let initial_damage =
+            Self::full_damage_for_logical_size(SizeI { width: next.width, height: next.height });
         self.on_screen = OnScreen {
             buffer: Some(next.buffer),
-            content_revision: self.next_content_revision(),
+            content_revision: rev,
             x: next.x,
             y: next.y,
             sync: SurfaceSyncState { acquire: next.sync.acquire, release: ReleasePoint::None },
@@ -4512,10 +4585,9 @@ impl WlSurface {
             representation: next.representation,
             logical_size: Some(SizeI { width: next.width, height: next.height }),
             sample_transform: next.tex_transform,
-            damage: Self::full_damage_for_logical_size(SizeI {
-                width: next.width,
-                height: next.height,
-            }),
+            damage: initial_damage.clone(),
+            damage_history: VecDeque::from([(rev, initial_damage)]),
+            damage_history_evicted_revision: rev.saturating_sub(1),
             frame_callbacks,
             presentation_feedbacks: next.presentation_feedbacks,
             input_region: next.input_region,
@@ -4532,6 +4604,8 @@ impl WlSurface {
         self.on_screen.logical_size = None;
         self.on_screen.sample_transform = transform::Mat3::identity();
         self.on_screen.damage.clear();
+        self.on_screen.damage_history.clear();
+        self.on_screen.damage_history_evicted_revision = self.on_screen.content_revision;
     }
 
     fn next_content_revision(&self) -> u64 {
@@ -5043,6 +5117,8 @@ mod tests {
             logical_size: Some(SizeI { width: 100, height: 80 }),
             sample_transform: transform::Mat3::identity(),
             damage: DamageRegion::new(),
+            damage_history: std::collections::VecDeque::new(),
+            damage_history_evicted_revision: 1,
             frame_callbacks: Vec::new(),
             presentation_feedbacks: Vec::new(),
             input_region: RegionValue::infinite(),
@@ -12268,6 +12344,88 @@ mod tests {
         assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
             matches!(action, ClientManagerAction::Close { id } if *id == client.client_id())
         }));
+    }
+
+    #[test]
+    fn damage_since_at_origin_tracks_independent_outputs_and_handles_eviction() {
+        let mut commit = WireScaledCommit::new(WireScale::ONE);
+        commit.attach_buffer(9100, 100, 80);
+        commit.commit();
+        let rev1 = commit.surface.rref(&commit.state).content_revision();
+        assert_eq!(rev1, 1);
+
+        commit.with_surface(|surface| {
+            surface
+                .pending
+                .damage_surface
+                .push(DamageRect { x: 0, y: 0, width: 10, height: 10 });
+        });
+        commit.commit();
+        let rev2 = commit.surface.rref(&commit.state).content_revision();
+        assert_eq!(rev2, 2);
+
+        commit.with_surface(|surface| {
+            surface
+                .pending
+                .damage_surface
+                .push(DamageRect { x: 20, y: 20, width: 5, height: 5 });
+        });
+        commit.commit();
+        let rev3 = commit.surface.rref(&commit.state).content_revision();
+        assert_eq!(rev3, 3);
+
+        {
+            let surface = commit.surface.rref(&commit.state);
+            let output_a = surface.damage_since_at_origin(Some(rev1), 100, 200);
+            assert_eq!(
+                output_a.rects(),
+                &[
+                    RectI { x: 100, y: 200, width: 10, height: 10 },
+                    RectI { x: 120, y: 220, width: 5, height: 5 },
+                ]
+            );
+
+            let output_b = surface.damage_since_at_origin(Some(rev2), 10, 20);
+            assert_eq!(output_b.rects(), &[RectI { x: 30, y: 40, width: 5, height: 5 }]);
+
+            let output_c = surface.damage_since_at_origin(Some(rev3), 0, 0);
+            assert!(output_c.is_empty());
+
+            let output_d = surface.damage_since_at_origin(None, 50, 60);
+            assert_eq!(output_d.rects(), &[RectI { x: 50, y: 60, width: 100, height: 80 }]);
+        }
+
+        for _ in 0..(super::SURFACE_DAMAGE_HISTORY_CAP + 2) {
+            commit.with_surface(|surface| {
+                surface
+                    .pending
+                    .damage_surface
+                    .push(DamageRect { x: 0, y: 0, width: 1, height: 1 });
+            });
+            commit.commit();
+        }
+        {
+            let surface = commit.surface.rref(&commit.state);
+            let evicted = surface.damage_since_at_origin(Some(rev2), 5, 6);
+            assert_eq!(evicted.rects(), &[RectI { x: 5, y: 6, width: 100, height: 80 }]);
+        }
+
+        let prev_rev = commit.surface.rref(&commit.state).content_revision();
+        commit.with_surface(|surface| {
+            surface.retire_current();
+            assert_eq!(surface.on_screen.damage_history_evicted_revision, prev_rev);
+            assert!(surface.on_screen.damage_history.is_empty());
+        });
+
+        commit.attach_buffer(9101, 100, 80);
+        commit.commit();
+        let surface = commit.surface.rref(&commit.state);
+        assert_eq!(
+            surface
+                .damage_since_at_origin(Some(prev_rev - 1), 0, 0)
+                .rects(),
+            &[RectI { x: 0, y: 0, width: 100, height: 80 }]
+        );
     }
 
     mod fifo_and_timing {
