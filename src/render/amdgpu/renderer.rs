@@ -58,7 +58,7 @@ use super::{
     shaders_color::{ColorShaderCache, ColorShaderKey, ColorTexturePsUniforms},
     shaders_effects::EffectShaders,
     submit::{PendingFrame, SubmitRequest},
-    sync::SyncObj,
+    sync::{SyncObj, SyncPollStatus, SyncWaitError},
     va::VaZone,
 };
 
@@ -144,6 +144,7 @@ pub struct AmdGpuRenderer {
     dmabuf_textures: HashMap<DmaBufId, Weak<dyn Texture>>,
     capabilities: RendererCapabilities,
     implicit_sync_supported: bool,
+    device_lost: bool,
     ctx: Basic3dContext,
     effect_shaders: EffectShaders,
     color_shaders: ColorShaderCache,
@@ -152,10 +153,22 @@ pub struct AmdGpuRenderer {
 
 impl Drop for AmdGpuRenderer {
     fn drop(&mut self) {
+        let mut lost = self.device_lost;
         for frame in self.pending_frames.drain(..) {
-            if let Err(e) = frame.wait_cpu(DROP_WAIT_TIMEOUT) {
-                log::warn!("amdgpu renderer drop wait failed: {e}");
+            if lost {
+                frame.abandon();
+                continue;
             }
+            if let Err(err) = frame.wait_cpu_typed(DROP_WAIT_TIMEOUT) {
+                log::warn!("amdgpu renderer drop wait failed: {err}");
+                if matches!(err, SyncWaitError::DeviceLost(_) | SyncWaitError::Timeout(_)) {
+                    lost = true;
+                }
+                frame.abandon();
+            }
+        }
+        if lost {
+            self.ctx.submitter.mark_lost();
         }
     }
 }
@@ -223,6 +236,7 @@ impl AmdGpuRenderer {
             dmabuf_textures: HashMap::new(),
             capabilities,
             implicit_sync_supported: true,
+            device_lost: false,
             ctx,
             effect_shaders,
             color_shaders,
@@ -230,8 +244,40 @@ impl AmdGpuRenderer {
         })
     }
 
+    fn mark_device_lost(&mut self, reason: &str) {
+        if !self.device_lost {
+            log::error!("amdgpu renderer device lost: {reason}");
+            self.device_lost = true;
+        }
+        self.ctx.submitter.mark_lost();
+        self.pending_acquires.clear();
+        for frame in self.pending_frames.drain(..) {
+            frame.abandon();
+        }
+    }
+
+    fn ensure_not_lost(&self) -> Result<(), RendererError> {
+        if self.device_lost {
+            Err(RendererError::DeviceLost)
+        } else {
+            Ok(())
+        }
+    }
+
     fn reap(&mut self) {
-        self.pending_frames.retain(|frame| !frame.is_signaled());
+        let mut lost_errno = None;
+        self.pending_frames
+            .retain(|frame| match frame.poll_status() {
+                SyncPollStatus::Signaled => false,
+                SyncPollStatus::Pending => true,
+                SyncPollStatus::DeviceLost(errno) => {
+                    lost_errno.get_or_insert(errno);
+                    true
+                }
+            });
+        if let Some(errno) = lost_errno {
+            self.mark_device_lost(&format!("syncobj poll errno={errno}"));
+        }
     }
 
     fn submit_pm4_with_sync(
@@ -278,10 +324,15 @@ impl AmdGpuRenderer {
         };
         self.ctx
             .submitter
-            .submit(&request, Box::new((ib_bo, retained)))
+            .submit_typed(&request, Box::new((ib_bo, retained)))
             .map_err(|e| {
-                log::warn!("amdgpu queue submission failed: {e}");
-                err
+                if e.is_terminal_loss() {
+                    self.mark_device_lost(&e.to_string());
+                    RendererError::DeviceLost
+                } else {
+                    log::warn!("amdgpu queue submission failed: {e}");
+                    err
+                }
             })
     }
 }
@@ -296,7 +347,9 @@ impl Renderer for AmdGpuRenderer {
     }
 
     fn import_dmabuf(&mut self, source: &DmaBuf) -> Result<Rc<dyn Texture>, RendererError> {
+        self.ensure_not_lost()?;
         self.reap();
+        self.ensure_not_lost()?;
         self.dmabuf_textures
             .retain(|_, weak| weak.strong_count() > 0);
         if let Some(existing) = self.dmabuf_textures.get(&source.id).and_then(Weak::upgrade) {
@@ -309,7 +362,9 @@ impl Renderer for AmdGpuRenderer {
     }
 
     fn import_shm(&mut self, image: ShmImage<'_>) -> Result<Rc<dyn Texture>, RendererError> {
+        self.ensure_not_lost()?;
         self.reap();
+        self.ensure_not_lost()?;
         import_shm_texture(&self.ctx.device, image).map(|tex| Rc::new(tex) as Rc<dyn Texture>)
     }
 
@@ -319,7 +374,9 @@ impl Renderer for AmdGpuRenderer {
         width: i32,
         height: i32,
     ) -> Result<Rc<dyn Texture>, RendererError> {
+        self.ensure_not_lost()?;
         self.reap();
+        self.ensure_not_lost()?;
         upload_rgba_texture(&self.ctx.device, pixels, width, height)
             .map(|tex| Rc::new(tex) as Rc<dyn Texture>)
     }
@@ -328,7 +385,9 @@ impl Renderer for AmdGpuRenderer {
         &mut self,
         source: &DmaBuf,
     ) -> Result<Box<dyn RenderTarget>, RendererError> {
+        self.ensure_not_lost()?;
         self.reap();
+        self.ensure_not_lost()?;
         import_dmabuf_output_target(&self.ctx.device, source)
             .map(|target| Box::new(target) as Box<dyn RenderTarget>)
     }
@@ -338,7 +397,9 @@ impl Renderer for AmdGpuRenderer {
         width: i32,
         height: i32,
     ) -> Result<Box<dyn OffscreenTarget>, RendererError> {
+        self.ensure_not_lost()?;
         self.reap();
+        self.ensure_not_lost()?;
         create_offscreen_target(&self.ctx.device, width, height)
             .map(|target| Box::new(target) as Box<dyn OffscreenTarget>)
     }
@@ -348,7 +409,9 @@ impl Renderer for AmdGpuRenderer {
         target: &mut dyn RenderTarget,
         frame: RenderFrame<'_>,
     ) -> Result<RenderCompletion, RendererError> {
+        self.ensure_not_lost()?;
         self.reap();
+        self.ensure_not_lost()?;
         // Drain pending acquires immediately so an early error never leaves stale acquires blocking a later frame.
         let mut wait_objs = std::mem::take(&mut self.pending_acquires);
 
@@ -360,12 +423,17 @@ impl Renderer for AmdGpuRenderer {
         let Some(output_bounds) = RectI::new(0, 0, w as i32, h_i32) else {
             return Err(RendererError::RenderFailed);
         };
+        let effective_damage = crate::render::effective_frame_damage(
+            frame.damage,
+            output_bounds,
+            frame.preserve_contents,
+        );
 
         let clear_scissors = compute_clear_scissors(
             w,
             h,
             output_bounds,
-            frame.damage,
+            &effective_damage,
             frame.preserve_contents,
             frame.presentation_transform,
         );
@@ -382,7 +450,7 @@ impl Renderer for AmdGpuRenderer {
         if use_linear_blend {
             let output_tf = frame.linear_blend.unwrap();
             let regions = create_regions(&frame.recipe.elements, output_bounds, true);
-            let blend_damage = intersect_damage(&regions.blend, frame.damage);
+            let blend_damage = intersect_damage(&regions.blend, &effective_damage);
 
             if !blend_damage.is_empty() {
                 let bt = ensure_blend_target(&self.ctx.device, &mut self.blend_target, w, h)?;
@@ -430,10 +498,11 @@ impl Renderer for AmdGpuRenderer {
                     &blend_clear_scissors,
                     [0.0, 0.0, 0.0, 0.0],
                     &mut resources,
+                    false,
                 )?;
                 pm4.pws_cb_flush_and_wait(false, false);
 
-                let direct_damage = intersect_damage(&regions.direct, frame.damage);
+                let direct_damage = intersect_damage(&regions.direct, &effective_damage);
                 let direct_frame = RenderFrame {
                     recipe: frame.recipe,
                     damage: &direct_damage,
@@ -454,6 +523,7 @@ impl Renderer for AmdGpuRenderer {
                     &clear_scissors,
                     clear_color,
                     &mut resources,
+                    true,
                 )?;
 
                 if !blend_clear_scissors.is_empty() {
@@ -507,7 +577,7 @@ impl Renderer for AmdGpuRenderer {
             } else {
                 let elided_frame = RenderFrame {
                     recipe: frame.recipe,
-                    damage: frame.damage,
+                    damage: &effective_damage,
                     preserve_contents: frame.preserve_contents,
                     presentation_transform: frame.presentation_transform,
                     sync_mode,
@@ -525,19 +595,22 @@ impl Renderer for AmdGpuRenderer {
                     &clear_scissors,
                     clear_color,
                     &mut resources,
+                    false,
                 )?;
             }
         } else {
+            let effective_frame = RenderFrame { damage: &effective_damage, ..frame };
             prepare_and_emit_pass(
                 &self.ctx,
                 &self.effect_shaders,
                 &mut self.color_shaders,
                 &mut pm4,
                 &target_view,
-                &frame,
+                &effective_frame,
                 &clear_scissors,
                 clear_color,
                 &mut resources,
+                false,
             )?;
         }
 
@@ -575,10 +648,19 @@ impl Renderer for AmdGpuRenderer {
 
         match sync_mode {
             RenderSyncMode::BlockingFinishFallback => {
-                pending.wait_cpu(SYNC_WAIT_TIMEOUT).map_err(|e| {
-                    log::warn!("amdgpu blocking finish wait failed: {e}");
-                    RendererError::RenderFailed
-                })?;
+                if let Err(err) = pending.wait_cpu_typed(SYNC_WAIT_TIMEOUT) {
+                    return match err {
+                        SyncWaitError::DeviceLost(msg) | SyncWaitError::Timeout(msg) => {
+                            pending.abandon();
+                            self.mark_device_lost(&msg);
+                            Err(RendererError::DeviceLost)
+                        }
+                        SyncWaitError::Other(msg) => {
+                            log::warn!("amdgpu blocking finish wait failed: {msg}");
+                            Err(RendererError::RenderFailed)
+                        }
+                    };
+                }
                 Ok(RenderCompletion::blocking_fallback())
             }
             RenderSyncMode::ExplicitInFence => match pending.export_sync_file() {
@@ -603,10 +685,19 @@ impl Renderer for AmdGpuRenderer {
                 }
                 Err(err) => {
                     log::warn!("amdgpu explicit sync-file export failed ({err}); falling back to blocking wait");
-                    pending.wait_cpu(SYNC_WAIT_TIMEOUT).map_err(|e| {
-                        log::warn!("amdgpu explicit fallback wait failed: {e}");
-                        RendererError::RenderFailed
-                    })?;
+                    if let Err(wait_err) = pending.wait_cpu_typed(SYNC_WAIT_TIMEOUT) {
+                        return match wait_err {
+                            SyncWaitError::DeviceLost(msg) | SyncWaitError::Timeout(msg) => {
+                                pending.abandon();
+                                self.mark_device_lost(&msg);
+                                Err(RendererError::DeviceLost)
+                            }
+                            SyncWaitError::Other(msg) => {
+                                log::warn!("amdgpu explicit fallback wait failed: {msg}");
+                                Err(RendererError::RenderFailed)
+                            }
+                        };
+                    }
                     Ok(RenderCompletion::blocking_fallback())
                 }
             },
@@ -620,7 +711,9 @@ impl Renderer for AmdGpuRenderer {
         stride: usize,
         dst: &mut [u8],
     ) -> Result<(), RendererError> {
+        self.ensure_not_lost()?;
         self.reap();
+        self.ensure_not_lost()?;
         let target_view =
             resolve_target(target, self.ctx.device.device_id(), RendererError::ReadbackFailed)?;
         let tw = target_view.surface.width as i32;
@@ -763,10 +856,19 @@ impl Renderer for AmdGpuRenderer {
             Box::new((ubo_bo, Rc::clone(&target_view.bo), wait_objs)),
             RendererError::ReadbackFailed,
         )?;
-        pending_frame.wait_cpu(SYNC_WAIT_TIMEOUT).map_err(|e| {
-            log::warn!("amdgpu readback wait failed: {e}");
-            RendererError::ReadbackFailed
-        })?;
+        if let Err(err) = pending_frame.wait_cpu_typed(SYNC_WAIT_TIMEOUT) {
+            return match err {
+                SyncWaitError::DeviceLost(msg) | SyncWaitError::Timeout(msg) => {
+                    pending_frame.abandon();
+                    self.mark_device_lost(&msg);
+                    Err(RendererError::DeviceLost)
+                }
+                SyncWaitError::Other(msg) => {
+                    log::warn!("amdgpu readback wait failed: {msg}");
+                    Err(RendererError::ReadbackFailed)
+                }
+            };
+        }
 
         let mapped = staging_bo.as_slice().ok_or(RendererError::ReadbackFailed)?;
         let dst_stride_usize = dst_stride as usize;
@@ -787,7 +889,9 @@ impl Renderer for AmdGpuRenderer {
         blur_reference: (i32, i32),
         presentation_transform: OutputPresentationTransform,
     ) -> Result<Rc<dyn Texture>, RendererError> {
+        self.ensure_not_lost()?;
         self.reap();
+        self.ensure_not_lost()?;
         if width <= 0 || height <= 0 {
             self.pending_acquires.clear();
             return Err(RendererError::RenderFailed);
@@ -832,6 +936,7 @@ impl Renderer for AmdGpuRenderer {
     }
 
     fn wait_acquire(&mut self, acquire: &AcquireSync) -> Result<(), RendererError> {
+        self.ensure_not_lost()?;
         let sync_file = match acquire.prepare_wait_fd() {
             Ok(None) => return Ok(()),
             Ok(Some(sync_file)) => sync_file,
@@ -858,6 +963,7 @@ impl Renderer for AmdGpuRenderer {
     fn make_current(&self) {}
 
     fn wait_fence(&mut self, fence: OwnedFd) -> Result<(), RendererError> {
+        self.ensure_not_lost()?;
         wait_sync_file_cpu(fence.as_fd()).map_err(|error| {
             log::warn!("amdgpu fence wait failed: {error}");
             RendererError::FenceWaitFailed
@@ -946,13 +1052,12 @@ fn compute_clear_scissors(
     preserve_contents: bool,
     presentation_transform: OutputPresentationTransform,
 ) -> Vec<ScissorRect> {
-    let mut clear_clipped = damage.clone();
-    clear_clipped.intersect_rect(output_bounds);
-    if !preserve_contents || clear_clipped.extents() == Some(output_bounds) {
+    let effective = crate::render::effective_frame_damage(damage, output_bounds, preserve_contents);
+    if crate::render::should_full_clear(&effective, output_bounds, preserve_contents) {
         vec![ScissorRect { x: 0, y: 0, width: w, height: h }]
     } else {
         let h_i32 = h as i32;
-        clear_clipped
+        effective
             .rects()
             .iter()
             .filter_map(|rect| framebuffer_rect(h_i32, *rect, presentation_transform))
@@ -1009,6 +1114,7 @@ fn prepare_and_emit_pass(
     clear_scissors: &[ScissorRect],
     clear_color: [f32; 4],
     resources: &mut FrameResources,
+    skip_effects: bool,
 ) -> Result<(), RendererError> {
     let device_id = ctx.device.device_id();
     let w = target_view.surface.width;
@@ -1041,10 +1147,12 @@ fn prepare_and_emit_pass(
                 else {
                     continue;
                 };
-                let mut elem_clipped = pass_frame.damage.clone();
-                elem_clipped.intersect_rect(output_bounds);
-                elem_clipped.intersect_rect(item_bounds);
-                elem_clipped.intersect_rect(element.damage.extents().unwrap_or(item_bounds));
+                let elem_clipped = crate::render::clipped_element_damage(
+                    pass_frame.damage,
+                    Some(output_bounds),
+                    item_bounds,
+                    &element.damage,
+                );
                 if elem_clipped.is_empty() {
                     continue;
                 }
@@ -1131,6 +1239,7 @@ fn prepare_and_emit_pass(
 
                 resources.record_texture(tex);
             }
+            FrameElement::Effect { .. } if skip_effects => {}
             FrameElement::Effect { element, .. } => {
                 if let Some(op) = prepare_effect(
                     ctx,
@@ -1314,11 +1423,13 @@ mod tests {
             drm::Modifier,
             region::DamageRegion,
             render::{
-                amdgpu::open_test_navi31, EffectElement, FramePhase, OutputFrameRecipe,
-                TextureElement, TextureSource,
+                amdgpu::open_test_navi31, BlurVisualStyle, EffectElement, FramePhase,
+                OutputFrameRecipe, RoundedRing, TextureElement, TextureSource,
             },
             state::RootSurfaceClip,
+            sync::AcquireSync,
         },
+        std::time::Instant,
     };
 
     #[test]
@@ -1616,5 +1727,161 @@ mod tests {
             None,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn compute_clear_scissors_respects_disjoint_corners_and_preserve_contents() {
+        let bounds = RectI::new(0, 0, 100, 100).expect("bounds");
+        let corner_a = RectI::new(0, 0, 10, 10).expect("corner_a");
+        let corner_b = RectI::new(90, 90, 10, 10).expect("corner_b");
+        let mut disjoint = DamageRegion::from_rect(corner_a);
+        disjoint.add_rect(corner_b);
+        assert_eq!(disjoint.extents(), Some(bounds));
+
+        let scissors = compute_clear_scissors(
+            100,
+            100,
+            bounds,
+            &disjoint,
+            true,
+            OutputPresentationTransform::FlipY,
+        );
+        assert_eq!(
+            scissors,
+            vec![
+                ScissorRect { x: 0, y: 0, width: 10, height: 10 },
+                ScissorRect { x: 90, y: 90, width: 10, height: 10 },
+            ]
+        );
+
+        let left_half = RectI::new(0, 0, 50, 100).expect("left_half");
+        let right_half = RectI::new(50, 0, 50, 100).expect("right_half");
+        let mut full_halves = DamageRegion::from_rect(left_half);
+        full_halves.add_rect(right_half);
+        let scissors = compute_clear_scissors(
+            100,
+            100,
+            bounds,
+            &full_halves,
+            true,
+            OutputPresentationTransform::FlipY,
+        );
+        assert_eq!(scissors, vec![ScissorRect { x: 0, y: 0, width: 100, height: 100 }]);
+
+        let partial = DamageRegion::from_rect(corner_a);
+        let scissors = compute_clear_scissors(
+            100,
+            100,
+            bounds,
+            &partial,
+            false,
+            OutputPresentationTransform::FlipY,
+        );
+        assert_eq!(scissors, vec![ScissorRect { x: 0, y: 0, width: 100, height: 100 }]);
+    }
+
+    #[test]
+    fn device_lost_latch_rejects_operations_and_abandons_pending_without_blocking() {
+        let Some(dev) = open_test_navi31() else {
+            return;
+        };
+        let mut renderer = AmdGpuRenderer::from_drm(&dev.fd()).expect("open AmdGpuRenderer");
+        let unsignaled = SyncObj::new(&renderer.ctx.device, false).expect("unsignaled syncobj");
+        renderer
+            .pending_frames
+            .push(PendingFrame::from_syncobj_for_test(unsignaled));
+
+        let started = Instant::now();
+        renderer.mark_device_lost("test loss");
+        assert!(renderer.pending_frames.is_empty());
+
+        let pixel = [0u8, 0, 0, 255];
+        assert!(matches!(renderer.upload_rgba(&pixel, 1, 1), Err(RendererError::DeviceLost)));
+        assert!(matches!(renderer.create_offscreen_target(4, 4), Err(RendererError::DeviceLost)));
+        assert!(matches!(
+            renderer.wait_acquire(&AcquireSync::None),
+            Err(RendererError::DeviceLost)
+        ));
+
+        drop(renderer);
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn prepare_and_emit_pass_skips_effects_in_hdr_direct_pass() {
+        let Some(dev) = open_test_navi31() else {
+            return;
+        };
+        let mut renderer = AmdGpuRenderer::from_drm(&dev.fd()).expect("open AmdGpuRenderer");
+        let target = renderer
+            .create_offscreen_target(32, 32)
+            .expect("offscreen target");
+        let target_view =
+            resolve_target(&*target, renderer.ctx.device.device_id(), RendererError::RenderFailed)
+                .expect("resolve target");
+
+        let outer = RectI::new(0, 0, 32, 32).expect("outer");
+        let inner = RectI::new(4, 4, 24, 24).expect("inner");
+        let ring = RoundedRing {
+            outer: RootSurfaceClip::new(outer, 0, RoundingPower::DEFAULT),
+            inner: RootSurfaceClip::new(inner, 0, RoundingPower::DEFAULT),
+        };
+        let recipe = OutputFrameRecipe {
+            elements: vec![FrameElement::Effect {
+                phase: FramePhase::UnderWindow,
+                element: EffectElement::WindowBlurBackdrop {
+                    ring,
+                    style: BlurVisualStyle { radius: 2, passes: 1 },
+                    alpha: u8::MAX,
+                },
+            }],
+        };
+        let damage = DamageRegion::from_rect(outer);
+        let frame = RenderFrame {
+            recipe: &recipe,
+            damage: &damage,
+            preserve_contents: false,
+            presentation_transform: OutputPresentationTransform::FlipY,
+            sync_mode: RenderSyncMode::BlockingFinishFallback,
+            clear_color: None,
+            blur_reference: None,
+            linear_blend: None,
+        };
+
+        let mut pm4_skip = Pm4Builder::new();
+        let mut res_skip = FrameResources::with_capacity(recipe.elements.len());
+        prepare_and_emit_pass(
+            &renderer.ctx,
+            &renderer.effect_shaders,
+            &mut renderer.color_shaders,
+            &mut pm4_skip,
+            &target_view,
+            &frame,
+            &[],
+            [0.0; 4],
+            &mut res_skip,
+            true,
+        )
+        .expect("prepare_and_emit_pass with skip_effects=true");
+        assert!(res_skip.scratch_bos.is_empty());
+        assert!(res_skip.ubo_bos.is_empty());
+
+        let mut pm4_keep = Pm4Builder::new();
+        let mut res_keep = FrameResources::with_capacity(recipe.elements.len());
+        prepare_and_emit_pass(
+            &renderer.ctx,
+            &renderer.effect_shaders,
+            &mut renderer.color_shaders,
+            &mut pm4_keep,
+            &target_view,
+            &frame,
+            &[],
+            [0.0; 4],
+            &mut res_keep,
+            false,
+        )
+        .expect("prepare_and_emit_pass with skip_effects=false");
+        assert!(!res_keep.scratch_bos.is_empty());
+        assert!(!res_keep.ubo_bos.is_empty());
     }
 }

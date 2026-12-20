@@ -1017,21 +1017,34 @@ pub(crate) fn amdgpu_ctx_free(fd: RawFd, ctx_id: u32) -> Result<(), String> {
         .map_err(|e| format!("DRM_IOCTL_AMDGPU_CTX(FREE, ctx_id={ctx_id}) failed: {e}"))
 }
 
+pub(crate) fn is_device_lost_errno(errno: Option<i32>) -> bool {
+    matches!(errno, Some(libc::ECANCELED | libc::ENODEV))
+}
+
+pub(crate) fn amdgpu_cs_raw(
+    fd: RawFd,
+    ctx_id: u32,
+    bo_list_handle: u32,
+    chunk_ptrs: &[u64],
+) -> io::Result<u64> {
+    let num_chunks = u32::try_from(chunk_ptrs.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many AMDGPU CS chunks"))?;
+    let chunks = if chunk_ptrs.is_empty() { 0 } else { chunk_ptrs.as_ptr() as u64 };
+    let mut arg = AmdGpuCs {
+        in_: AmdGpuCsIn { ctx_id, bo_list_handle, num_chunks, flags: 0, chunks },
+    };
+    unsafe { ioctl_raw(fd, DRM_IOCTL_AMDGPU_CS, &mut arg) }?;
+    Ok(unsafe { arg.out.handle })
+}
+
 pub(crate) fn amdgpu_cs(
     fd: RawFd,
     ctx_id: u32,
     bo_list_handle: u32,
     chunk_ptrs: &[u64],
 ) -> Result<u64, String> {
-    let num_chunks =
-        u32::try_from(chunk_ptrs.len()).map_err(|_| "too many AMDGPU CS chunks".to_string())?;
-    let chunks = if chunk_ptrs.is_empty() { 0 } else { chunk_ptrs.as_ptr() as u64 };
-    let mut arg = AmdGpuCs {
-        in_: AmdGpuCsIn { ctx_id, bo_list_handle, num_chunks, flags: 0, chunks },
-    };
-    unsafe { ioctl_raw(fd, DRM_IOCTL_AMDGPU_CS, &mut arg) }
-        .map_err(|e| format!("DRM_IOCTL_AMDGPU_CS failed (ctx_id={ctx_id}): {e}"))?;
-    Ok(unsafe { arg.out.handle })
+    amdgpu_cs_raw(fd, ctx_id, bo_list_handle, chunk_ptrs)
+        .map_err(|e| format!("DRM_IOCTL_AMDGPU_CS failed (ctx_id={ctx_id}): {e}"))
 }
 
 pub(crate) fn amdgpu_info_uq_fw_areas_gfx(fd: RawFd) -> Result<AmdGpuInfoUqMetadataGfx, String> {
@@ -1095,13 +1108,21 @@ pub(crate) fn amdgpu_userq_free(fd: RawFd, queue_id: u32) -> Result<(), String> 
         .map_err(|e| format!("DRM_IOCTL_AMDGPU_USERQ(FREE, queue_id={queue_id}) failed: {e}"))
 }
 
-pub(crate) fn amdgpu_userq_wait(fd: RawFd, arg: &mut AmdGpuUserqWait) -> Result<(), String> {
+pub(crate) fn amdgpu_userq_wait_raw(fd: RawFd, arg: &mut AmdGpuUserqWait) -> io::Result<()> {
     unsafe { ioctl_raw(fd, DRM_IOCTL_AMDGPU_USERQ_WAIT, arg) }
+}
+
+pub(crate) fn amdgpu_userq_wait(fd: RawFd, arg: &mut AmdGpuUserqWait) -> Result<(), String> {
+    amdgpu_userq_wait_raw(fd, arg)
         .map_err(|e| format!("DRM_IOCTL_AMDGPU_USERQ_WAIT failed (waitq_id={}): {e}", arg.waitq_id))
 }
 
+pub(crate) fn amdgpu_userq_signal_raw(fd: RawFd, arg: &mut AmdGpuUserqSignal) -> io::Result<()> {
+    unsafe { ioctl_raw(fd, DRM_IOCTL_AMDGPU_USERQ_SIGNAL, arg) }
+}
+
 pub(crate) fn amdgpu_userq_signal(fd: RawFd, arg: &mut AmdGpuUserqSignal) -> Result<(), String> {
-    unsafe { ioctl_raw(fd, DRM_IOCTL_AMDGPU_USERQ_SIGNAL, arg) }.map_err(|e| {
+    amdgpu_userq_signal_raw(fd, arg).map_err(|e| {
         format!("DRM_IOCTL_AMDGPU_USERQ_SIGNAL failed (queue_id={}): {e}", arg.queue_id)
     })
 }

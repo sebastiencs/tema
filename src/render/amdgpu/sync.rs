@@ -9,11 +9,33 @@ use std::{
 use super::{
     device::AmdGpuDevice,
     ioctl::{
-        monotonic_deadline_nsec, syncobj_create, syncobj_destroy, syncobj_export_sync_file,
-        syncobj_import_sync_file, syncobj_reset, syncobj_signal, syncobj_wait,
-        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+        is_device_lost_errno, monotonic_deadline_nsec, syncobj_create, syncobj_destroy,
+        syncobj_export_sync_file, syncobj_import_sync_file, syncobj_reset, syncobj_signal,
+        syncobj_wait, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
     },
 };
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SyncPollStatus {
+    Signaled,
+    Pending,
+    DeviceLost(i32),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SyncWaitError {
+    Timeout(String),
+    DeviceLost(String),
+    Other(String),
+}
+
+impl std::fmt::Display for SyncWaitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout(msg) | Self::DeviceLost(msg) | Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
 
 pub struct SyncObj {
     device: Rc<AmdGpuDevice>,
@@ -52,28 +74,34 @@ impl SyncObj {
         syncobj_export_sync_file(self.device.raw_fd(), self.handle)
     }
 
-    pub fn is_signaled(&self) -> bool {
+    pub fn poll_status(&self) -> SyncPollStatus {
         match syncobj_wait(self.device.raw_fd(), &[self.handle], 0, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL)
         {
-            Ok(()) => true,
+            Ok(()) => SyncPollStatus::Signaled,
             Err(err) => {
-                // Empty/unsignaled binary syncobj returns EINVAL when WAIT_FOR_SUBMIT is unset.
-                match err.raw_os_error() {
-                    Some(libc::ETIME | libc::EINVAL) => {}
-                    _ => {
+                let raw = err.raw_os_error();
+                if is_device_lost_errno(raw) {
+                    SyncPollStatus::DeviceLost(raw.unwrap_or(libc::ECANCELED))
+                } else {
+                    // Empty/unsignaled binary syncobj returns EINVAL when WAIT_FOR_SUBMIT is unset.
+                    if !matches!(raw, Some(libc::ETIME | libc::EINVAL)) {
                         log::warn!(
                             "DRM_IOCTL_SYNCOBJ_WAIT failed unexpectedly (handle={}): {err}",
                             self.handle
                         );
                     }
+                    SyncPollStatus::Pending
                 }
-                false
             }
         }
     }
 
-    pub fn wait_cpu(&self, timeout: Duration) -> Result<(), String> {
-        let deadline = monotonic_deadline_nsec(timeout)?;
+    pub fn is_signaled(&self) -> bool {
+        matches!(self.poll_status(), SyncPollStatus::Signaled)
+    }
+
+    pub fn wait_cpu_typed(&self, timeout: Duration) -> Result<(), SyncWaitError> {
+        let deadline = monotonic_deadline_nsec(timeout).map_err(SyncWaitError::Other)?;
         match syncobj_wait(
             self.device.raw_fd(),
             &[self.handle],
@@ -81,14 +109,21 @@ impl SyncObj {
             DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
         ) {
             Ok(()) => Ok(()),
-            Err(err) if err.raw_os_error() == Some(libc::ETIME) => Err(format!(
-                "timed out waiting for syncobj handle={} after {:?}",
-                self.handle, timeout
+            Err(err) if err.raw_os_error() == Some(libc::ETIME) => Err(SyncWaitError::Timeout(
+                format!("timed out waiting for syncobj handle={} after {:?}", self.handle, timeout),
             )),
-            Err(err) => {
-                Err(format!("DRM_IOCTL_SYNCOBJ_WAIT failed (handle={}): {err}", self.handle))
-            }
+            Err(err) if is_device_lost_errno(err.raw_os_error()) => Err(SyncWaitError::DeviceLost(
+                format!("DRM_IOCTL_SYNCOBJ_WAIT device lost (handle={}): {err}", self.handle),
+            )),
+            Err(err) => Err(SyncWaitError::Other(format!(
+                "DRM_IOCTL_SYNCOBJ_WAIT failed (handle={}): {err}",
+                self.handle
+            ))),
         }
+    }
+
+    pub fn wait_cpu(&self, timeout: Duration) -> Result<(), String> {
+        self.wait_cpu_typed(timeout).map_err(|e| e.to_string())
     }
 
     pub fn signal_cpu(&self) -> Result<(), String> {
