@@ -3250,10 +3250,12 @@ fn live_compare_vulkan_color_transforms_scrgb_pq_and_all_11_tfs() {
     // 1. Abgr16161616f & Xbgr16161616f Windows scRGB -> sRGB Gamma22 with ICtCp tonemap (1.0, 2.0, 203/80).
     let scrgb_to_srgb =
         ColorTransform::between(&manager.windows_scrgb(), &srgb, RenderIntent::Perceptual)
+            .transform()
             .expect("scrgb to srgb perceptual");
     assert!(scrgb_to_srgb.tonemap.is_some(), "scRGB -> sRGB perceptual must enable ICtCp tonemap");
     let scrgb_clipped =
         ColorTransform::between(&manager.windows_scrgb(), &srgb, RenderIntent::RelativeBpc)
+            .transform()
             .expect("scrgb to srgb relative");
     let ct_tonemap = Rc::new(scrgb_to_srgb);
 
@@ -3320,8 +3322,9 @@ fn live_compare_vulkan_color_transforms_scrgb_pq_and_all_11_tfs() {
         max_cll: None,
         max_fall: None,
     });
-    let srgb_to_p3 =
-        ColorTransform::between(&srgb, &display_p3, RenderIntent::Perceptual).expect("srgb to p3");
+    let srgb_to_p3 = ColorTransform::between(&srgb, &display_p3, RenderIntent::Perceptual)
+        .transform()
+        .expect("srgb to p3");
     let p3_rgba = [220u8, 40, 90, 255];
     let p3_bgra = [p3_rgba[2], p3_rgba[1], p3_rgba[0], 255];
     let p3_cpu = bgra_from_transform(&srgb_to_p3, [220.0 / 255.0, 40.0 / 255.0, 90.0 / 255.0], 255);
@@ -3353,8 +3356,9 @@ fn live_compare_vulkan_color_transforms_scrgb_pq_and_all_11_tfs() {
     pq_params.tf = TransferFunction::St2084Pq;
     pq_params.luminances = Luminances::ST2084_PQ;
     let pq_desc = manager.intern(pq_params);
-    let pq_to_srgb =
-        ColorTransform::between(&pq_desc, &srgb, RenderIntent::Perceptual).expect("pq to srgb");
+    let pq_to_srgb = ColorTransform::between(&pq_desc, &srgb, RenderIntent::Perceptual)
+        .transform()
+        .expect("pq to srgb");
     let pq_203_byte = (TransferFunction::St2084Pq
         .encode(203.0 / 10_000.0)
         .clamp(0.0, 1.0)

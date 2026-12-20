@@ -408,9 +408,8 @@ mod tests {
             params.named_primaries = None;
             params.luminances.white = 81.0 + f64::from(index);
             let description = manager.intern(params);
-            assert!(
-                ColorTransform::between(&description, &output, RenderIntent::Perceptual).is_some()
-            );
+            assert!(ColorTransform::between(&description, &output, RenderIntent::Perceptual)
+                .is_transform());
         }
         assert!(manager.complete_cache_len() <= 32, "{}", manager.complete_cache_len());
         assert!(manager.linear_cache_len() <= 32, "{}", manager.linear_cache_len());
@@ -424,13 +423,19 @@ mod tests {
         let manager = ColorManager::new();
         let srgb = manager.srgb_gamma22();
         let bt2100 = manager.windows_bt2100();
-        let first = ColorTransform::between(&srgb, &bt2100, RenderIntent::Perceptual).unwrap();
-        let second = ColorTransform::between(&srgb, &bt2100, RenderIntent::Perceptual).unwrap();
+        let first = ColorTransform::between(&srgb, &bt2100, RenderIntent::Perceptual)
+            .transform()
+            .unwrap();
+        let second = ColorTransform::between(&srgb, &bt2100, RenderIntent::Perceptual)
+            .transform()
+            .unwrap();
         assert_eq!(first.matrix, second.matrix);
         assert_eq!(manager.transform_cache_len(), 1);
-        let _other = ColorTransform::between(&srgb, &bt2100, RenderIntent::Relative).unwrap();
+        let _other = ColorTransform::between(&srgb, &bt2100, RenderIntent::Relative)
+            .transform()
+            .unwrap();
         assert_eq!(manager.transform_cache_len(), 2);
-        assert!(ColorTransform::between(&srgb, &srgb, RenderIntent::Perceptual).is_none());
+        assert!(ColorTransform::between(&srgb, &srgb, RenderIntent::Perceptual).is_identity());
         assert_eq!(manager.transform_cache_len(), 2);
     }
 }

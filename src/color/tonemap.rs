@@ -170,7 +170,7 @@ fn decode_pq(value: f32) -> f32 {
     }
     let p = value.powf(1.0 / PQ_M2);
     let numerator = (p - PQ_C1).max(0.0);
-    let denominator = PQ_C2 - PQ_C3 * p;
+    let denominator = (PQ_C2 - PQ_C3 * p).max(1e-6);
     (numerator / denominator).powf(1.0 / PQ_M1)
 }
 
@@ -265,6 +265,7 @@ mod tests {
         assert_eq!(source_peak(&loud), 10_000.0);
         assert!(ToneMap::prepare(&loud, &manager.srgb_gamma22()).is_some());
         assert!(ColorTransform::between(&loud, &manager.srgb_gamma22(), RenderIntent::Relative)
+            .transform()
             .unwrap()
             .tonemap
             .is_none());
@@ -275,8 +276,12 @@ mod tests {
         let manager = ColorManager::new();
         let src = manager.windows_bt2100();
         let dst = manager.srgb_gamma22();
-        let perceptual = ColorTransform::between(&src, &dst, RenderIntent::Perceptual).unwrap();
-        let relative = ColorTransform::between(&src, &dst, RenderIntent::RelativeBpc).unwrap();
+        let perceptual = ColorTransform::between(&src, &dst, RenderIntent::Perceptual)
+            .transform()
+            .unwrap();
+        let relative = ColorTransform::between(&src, &dst, RenderIntent::RelativeBpc)
+            .transform()
+            .unwrap();
         assert!(perceptual.tonemap.is_some());
         let peak = TransferFunction::St2084Pq.encode(1.0);
         let bright_p = perceptual.map_rgb([peak, peak, peak]);
@@ -292,5 +297,13 @@ mod tests {
         let dark_p = perceptual.map_rgb([dark, dark, dark]);
         let dark_r = relative.map_rgb([dark, dark, dark]);
         assert!((dark_p[0] - dark_r[0]).abs() < 0.02, "{dark_p:?} vs {dark_r:?}");
+    }
+
+    #[test]
+    fn pq_decode_at_and_above_one_is_finite() {
+        for sample in [1.0_f32, 2.0, 10.0] {
+            let decoded = super::decode_pq(sample);
+            assert!(decoded.is_finite(), "decode_pq({sample}) = {decoded}");
+        }
     }
 }

@@ -144,28 +144,42 @@ impl Primaries {
         rgb_from_xyz
     }
 
-    /// Custom primaries from CIE 1931 xy. `None` when a coordinate is non-finite,
-    /// outside `[0, 1]`, has `y` below `1e-4` (white `y == 0` divides in
-    /// `xy_to_xyz`), has `x + y` above 1, repeats another primary, or the
-    /// resulting RGB-to-XYZ matrix is singular.
+    /// Custom primaries from CIE 1931 xy. `None` when the white point is
+    /// non-finite, outside `[0, 1]`, has `y` below `1e-4`, or `x + y` above 1,
+    /// when a primary coordinate is non-finite, repeats another primary, or the
+    /// resulting RGB-to-XYZ or XYZ-to-RGB matrix is non-finite or singular.
     pub fn from_chromaticities(
         r: (f64, f64),
         g: (f64, f64),
         b: (f64, f64),
         w: (f64, f64),
     ) -> Option<Self> {
-        if ![r, g, b, w].into_iter().all(chromaticity_in_gamut) {
+        if !chromaticity_in_gamut(w) {
+            return None;
+        }
+        if ![r, g, b]
+            .into_iter()
+            .all(|(x, y)| x.is_finite() && y.is_finite())
+        {
             return None;
         }
         if r == g || g == b || r == b {
             return None;
         }
         let primaries = Self { r, g, b, w };
-        let matrix = primaries.rgb_to_xyz();
-        if matrix.iter().flatten().any(|value| !value.is_finite()) {
+        let (xyz_from_rgb, rgb_from_xyz) = matrices(primaries);
+        if xyz_from_rgb
+            .iter()
+            .flatten()
+            .any(|value| !value.is_finite())
+            || rgb_from_xyz
+                .iter()
+                .flatten()
+                .any(|value| !value.is_finite())
+        {
             return None;
         }
-        if matrix_det(matrix).abs() <= 1e-8 {
+        if matrix_det(xyz_from_rgb).abs() <= 1e-8 {
             return None;
         }
         Some(primaries)
@@ -438,6 +452,47 @@ mod tests {
                 [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
                 1e-9,
             );
+        }
+    }
+
+    #[test]
+    fn prophoto_and_aces_ap0_wide_gamut_primaries_are_accepted() {
+        let prophoto = Primaries::from_chromaticities(
+            (0.7347, 0.2653),
+            (0.1596, 0.8404),
+            (0.0366, 0.0001),
+            (0.3457, 0.3585),
+        )
+        .expect("ProPhoto RGB primaries");
+        let aces_ap0 = Primaries::from_chromaticities(
+            (0.7347, 0.2653),
+            (0.0, 1.0),
+            (0.0001, -0.077),
+            (0.32168, 0.33767),
+        )
+        .expect("ACES AP0 primaries");
+
+        for primaries in [prophoto, aces_ap0] {
+            let forward = primaries.rgb_to_xyz();
+            let back = primaries.xyz_to_rgb();
+            assert!(forward.iter().flatten().all(|value| value.is_finite()));
+            assert!(back.iter().flatten().all(|value| value.is_finite()));
+            let product = crate::color::mat_mul(back, forward);
+            assert_matrix_close(
+                product,
+                [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+                1e-9,
+            );
+        }
+
+        for bad_white in [(0.3127, 0.0), (0.8, 0.3), (-0.1, 0.3), (f64::NAN, 0.3)] {
+            assert!(Primaries::from_chromaticities(
+                Primaries::SRGB.r,
+                Primaries::SRGB.g,
+                Primaries::SRGB.b,
+                bad_white,
+            )
+            .is_none());
         }
     }
 }

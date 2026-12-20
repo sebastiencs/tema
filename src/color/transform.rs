@@ -14,8 +14,10 @@ pub type Matrix3x4 = [[f64; 4]; 3];
 
 /// Linear 3×4 color matrix plus the transfer functions it sits between.
 ///
-/// `None` from [`ColorTransform::between`] means the interned linear parts and
-/// the transfer functions are equal, so a renderer can skip the color path.
+/// `ColorTransformResult::Identity` from [`ColorTransform::between`] means the
+/// interned linear parts and transfer functions are equal or within identity
+/// tolerance, so a renderer can skip the color path; `Singular` means the
+/// matrix could not be computed.
 #[derive(Copy, Clone, Debug)]
 pub struct ColorTransform {
     pub matrix: Matrix3x4,
@@ -23,6 +25,40 @@ pub struct ColorTransform {
     pub dst_tf: TransferFunction,
     /// Perceptual shoulder. `None` clips through the destination encode.
     pub tonemap: Option<ToneMap>,
+}
+
+/// Tri-state result of computing a color transform between two image descriptions.
+#[derive(Clone, Copy, Debug)]
+pub enum ColorTransformResult {
+    Identity,
+    Transform(ColorTransform),
+    Singular,
+}
+
+impl ColorTransformResult {
+    pub fn transform(self) -> Option<ColorTransform> {
+        match self {
+            Self::Transform(transform) => Some(transform),
+            Self::Identity | Self::Singular => None,
+        }
+    }
+
+    pub fn is_identity(self) -> bool {
+        matches!(self, Self::Identity)
+    }
+
+    pub fn is_transform(self) -> bool {
+        matches!(self, Self::Transform(_))
+    }
+
+    pub fn is_singular(self) -> bool {
+        matches!(self, Self::Singular)
+    }
+}
+
+fn matrix_is_near_identity(matrix: &Matrix3x4, tolerance: f64) -> bool {
+    const IDENTITY: Matrix3x4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+    (0..3).all(|row| (0..4).all(|col| (matrix[row][col] - IDENTITY[row][col]).abs() <= tolerance))
 }
 
 impl ColorTransform {
@@ -40,9 +76,9 @@ impl ColorTransform {
         src: &ImageDescription,
         dst: &ImageDescription,
         intent: RenderIntent,
-    ) -> Option<Self> {
+    ) -> ColorTransformResult {
         if src.linear.id == dst.linear.id && src.tf == dst.tf {
-            return None;
+            return ColorTransformResult::Identity;
         }
         let matrix = if Rc::ptr_eq(&src.shared, &dst.shared) {
             src.shared.cached_matrix(&src.linear, &dst.linear, intent)
@@ -51,12 +87,15 @@ impl ColorTransform {
         };
         let Some(matrix) = matrix else {
             log::warn!("color transform matrix is singular; leaving the pixels unconverted");
-            return None;
+            return ColorTransformResult::Singular;
         };
         let tonemap = (intent == RenderIntent::Perceptual)
             .then(|| ToneMap::prepare(src, dst))
             .flatten();
-        Some(Self { matrix, src_tf: src.tf, dst_tf: dst.tf, tonemap })
+        if src.tf == dst.tf && tonemap.is_none() && matrix_is_near_identity(&matrix, 1e-4) {
+            return ColorTransformResult::Identity;
+        }
+        ColorTransformResult::Transform(Self { matrix, src_tf: src.tf, dst_tf: dst.tf, tonemap })
     }
 
     /// Decode, apply the 3×4 matrix, and encode. This is the CPU reference for
@@ -145,13 +184,21 @@ mod tests {
         let bt2020 = described(&manager, Primaries::BT2020);
         let display_p3 = described(&manager, Primaries::DISPLAY_P3);
         let dci_p3 = described(&manager, Primaries::DCI_P3);
-        let to_bt2020 = ColorTransform::between(&srgb, &bt2020, RenderIntent::Perceptual).unwrap();
-        let from_bt2020 =
-            ColorTransform::between(&bt2020, &srgb, RenderIntent::Perceptual).unwrap();
-        let to_p3 = ColorTransform::between(&srgb, &display_p3, RenderIntent::Perceptual).unwrap();
-        let from_p3 =
-            ColorTransform::between(&display_p3, &srgb, RenderIntent::Perceptual).unwrap();
-        let to_dci = ColorTransform::between(&srgb, &dci_p3, RenderIntent::Perceptual).unwrap();
+        let to_bt2020 = ColorTransform::between(&srgb, &bt2020, RenderIntent::Perceptual)
+            .transform()
+            .unwrap();
+        let from_bt2020 = ColorTransform::between(&bt2020, &srgb, RenderIntent::Perceptual)
+            .transform()
+            .unwrap();
+        let to_p3 = ColorTransform::between(&srgb, &display_p3, RenderIntent::Perceptual)
+            .transform()
+            .unwrap();
+        let from_p3 = ColorTransform::between(&display_p3, &srgb, RenderIntent::Perceptual)
+            .transform()
+            .unwrap();
+        let to_dci = ColorTransform::between(&srgb, &dci_p3, RenderIntent::Perceptual)
+            .transform()
+            .unwrap();
         assert_matrix_close(
             to_bt2020.matrix,
             [
@@ -203,7 +250,7 @@ mod tests {
     fn equal_descriptions_are_identity() {
         let manager = ColorManager::new();
         let srgb = manager.srgb_gamma22();
-        assert!(ColorTransform::between(&srgb, &srgb, RenderIntent::Relative).is_none());
+        assert!(ColorTransform::between(&srgb, &srgb, RenderIntent::Relative).is_identity());
     }
 
     #[test]
@@ -213,7 +260,9 @@ mod tests {
         let mut params = ImageDescriptionParams::srgb_gamma22();
         params.tf = TransferFunction::ExtLinear;
         let linear = manager.intern(params);
-        let transform = ColorTransform::between(&srgb, &linear, RenderIntent::Perceptual).unwrap();
+        let transform = ColorTransform::between(&srgb, &linear, RenderIntent::Perceptual)
+            .transform()
+            .unwrap();
         assert_eq!(transform.src_tf, TransferFunction::Gamma22);
         assert_eq!(transform.dst_tf, TransferFunction::ExtLinear);
         assert_matrix_close(
@@ -232,6 +281,7 @@ mod tests {
         let pq = manager.intern(params);
         let transform =
             ColorTransform::between(&pq, &manager.srgb_gamma22(), RenderIntent::Perceptual)
+                .transform()
                 .unwrap();
         let white = TransferFunction::St2084Pq.encode(203.0 / 10_000.0);
         let mapped = transform.map_rgb([white, white, white]);
@@ -246,9 +296,48 @@ mod tests {
         let manager = ColorManager::new();
         let srgb = described(&manager, Primaries::SRGB);
         let dci = described(&manager, Primaries::DCI_P3);
-        let adapted = ColorTransform::between(&srgb, &dci, RenderIntent::Perceptual).unwrap();
-        let absolute =
-            ColorTransform::between(&srgb, &dci, RenderIntent::AbsoluteNoAdaptation).unwrap();
+        let adapted = ColorTransform::between(&srgb, &dci, RenderIntent::Perceptual)
+            .transform()
+            .unwrap();
+        let absolute = ColorTransform::between(&srgb, &dci, RenderIntent::AbsoluteNoAdaptation)
+            .transform()
+            .unwrap();
         assert!((adapted.matrix[0][0] - absolute.matrix[0][0]).abs() > 0.001);
+    }
+
+    #[test]
+    fn pq_st2084_to_hdr_output_with_small_black_floor_is_identity() {
+        let manager = ColorManager::new();
+        let src = manager.windows_bt2100();
+        let mut dst_params = ImageDescriptionParams::windows_bt2100();
+        dst_params.luminances = Luminances { min: 0.005, max: 10_000.005, white: 203.0 };
+        dst_params.target_luminances = (0.005, 10_000.0);
+        let dst = manager.intern(dst_params);
+        assert!(ColorTransform::between(&src, &dst, RenderIntent::Perceptual).is_identity());
+        assert!(ColorTransform::between(&src, &dst, RenderIntent::Relative).is_identity());
+    }
+
+    #[test]
+    fn between_distinguishes_identity_transform_and_singular() {
+        let manager = ColorManager::new();
+        let srgb = manager.srgb_gamma22();
+        let bt2020 = described(&manager, Primaries::BT2020);
+        let singular_dst = manager.intern(ImageDescriptionParams {
+            tf: TransferFunction::Gamma22,
+            primaries: Primaries::SRGB,
+            named_primaries: None,
+            luminances: Luminances { min: 100.0, max: 100.0, white: 100.0 },
+            target_primaries: Primaries::SRGB,
+            target_luminances: (100.0, 100.0),
+            max_cll: None,
+            max_fall: None,
+        });
+
+        assert!(ColorTransform::between(&srgb, &srgb, RenderIntent::Perceptual).is_identity());
+        assert!(ColorTransform::between(&srgb, &bt2020, RenderIntent::Perceptual).is_transform());
+        let singular = ColorTransform::between(&srgb, &singular_dst, RenderIntent::Perceptual);
+        assert!(singular.is_singular());
+        assert!(!singular.is_identity());
+        assert!(singular.transform().is_none());
     }
 }

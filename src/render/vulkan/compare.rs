@@ -1529,6 +1529,7 @@ fn fp16_windows_scrgb_matches_the_cpu_transform() {
         &manager.srgb_gamma22(),
         RenderIntent::Perceptual,
     )
+    .transform()
     .expect("scrgb to srgb");
     assert!(transform.tonemap.is_some(), "scRGB's 10000 nit target tone maps onto SDR");
     let clipped = ColorTransform::between(
@@ -1536,6 +1537,7 @@ fn fp16_windows_scrgb_matches_the_cpu_transform() {
         &manager.srgb_gamma22(),
         RenderIntent::RelativeBpc,
     )
+    .transform()
     .expect("scrgb clip");
     let signal_one = expected_linear(&transform, [1.0, 1.0, 1.0]);
     let signal_two = expected_linear(&transform, [2.0, 2.0, 2.0]);
@@ -1698,8 +1700,9 @@ fn color_transforms_match_on_gles_and_vulkan() {
         max_cll: None,
         max_fall: None,
     });
-    let to_p3 =
-        ColorTransform::between(&srgb, &display_p3, RenderIntent::Perceptual).expect("srgb to p3");
+    let to_p3 = ColorTransform::between(&srgb, &display_p3, RenderIntent::Perceptual)
+        .transform()
+        .expect("srgb to p3");
     let p3_pixel = [220, 40, 90, 255];
     assert_ne!(
         expected_bgra(&to_p3, p3_pixel)[0..3],
@@ -1712,8 +1715,9 @@ fn color_transforms_match_on_gles_and_vulkan() {
     pq_params.tf = TransferFunction::St2084Pq;
     pq_params.luminances = Luminances::ST2084_PQ;
     let pq = manager.intern(pq_params);
-    let to_srgb =
-        ColorTransform::between(&pq, &srgb, RenderIntent::Perceptual).expect("pq to srgb");
+    let to_srgb = ColorTransform::between(&pq, &srgb, RenderIntent::Perceptual)
+        .transform()
+        .expect("pq to srgb");
     let white = TransferFunction::St2084Pq.encode(203.0 / 10_000.0);
     let white_byte = (white.clamp(0.0, 1.0) * 255.0).round() as u8;
     let pq_white = [white_byte, white_byte, white_byte, 255];
@@ -1726,6 +1730,7 @@ fn color_transforms_match_on_gles_and_vulkan() {
 
     let to_srgb_from_linear =
         ColorTransform::between(&manager.windows_scrgb(), &srgb, RenderIntent::Perceptual)
+            .transform()
             .expect("scrgb to srgb");
     assert_renderers_match(&mut pair, [255, 255, 255, 255], to_srgb_from_linear);
 }

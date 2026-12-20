@@ -20,7 +20,7 @@ use drm::{
 };
 
 use crate::{
-    color::{ColorTransform, ImageDescription, RenderIntent},
+    color::{ColorTransform, ColorTransformResult, ImageDescription, RenderIntent},
     cursor::{CursorImage, CursorImageContentKey, CursorSourceRef},
     dmabuf::DmaBuf,
     gbm::{BufferObject, GbmDevice, UseFlags},
@@ -10727,14 +10727,16 @@ fn push_scene_items_from_snapshots(
                 || drm
                     .output(drm_crtc_id)
                     .is_some_and(|output| output.in_use.primary_plane().0.in_fence_fd.is_some()));
-        let color = surface_output_color(
+        let color_result = surface_output_color(
             &surface_state.color_description,
             output_color,
             surface_state.render_intent,
         );
-        // A non-identity transform has to run in the texture shader. KMS has no color pipeline.
+        let color = color_result.transform().map(Rc::new);
+        // A non-identity or singular transform has to run in the texture shader (or stay off
+        // scanout). KMS has no color pipeline.
         // YUV needs COLOR_ENCODING and COLOR_RANGE on the plane. Keep it in the shader.
-        let scanout_candidate = color.is_none()
+        let scanout_candidate = color_result.is_identity()
             && surface_state
                 .representation
                 .allows_direct_scanout(buffer.format().has_alpha)
@@ -11122,12 +11124,12 @@ fn build_surface_cursor_plane_request(
     if render_state.alpha_multiplier < u32::MAX {
         return None;
     }
-    if surface_output_color(
+    if !surface_output_color(
         &render_state.color_description,
         Some(output_color),
         render_state.render_intent,
     )
-    .is_some()
+    .is_identity()
     {
         return None;
     }
@@ -12283,14 +12285,17 @@ fn output_color_description(state: &State, output_id: OutputId) -> Rc<ImageDescr
         .unwrap_or_else(|| state.color_manager.srgb_gamma22())
 }
 
-/// `None` is the identity shader. An absent output description (an offscreen
+/// `Identity` uses the identity shader. An absent output description (an offscreen
 /// re-render) stays on that path, the same as a matching surface and output.
 fn surface_output_color(
     source: &ImageDescription,
     output: Option<&ImageDescription>,
     intent: RenderIntent,
-) -> Option<Rc<ColorTransform>> {
-    ColorTransform::between(source, output?, intent).map(Rc::new)
+) -> ColorTransformResult {
+    let Some(output) = output else {
+        return ColorTransformResult::Identity;
+    };
+    ColorTransform::between(source, output, intent)
 }
 
 fn effect_color_transform(state: &State, output_id: OutputId) -> Option<ColorTransform> {
@@ -12300,6 +12305,7 @@ fn effect_color_transform(state: &State, output_id: OutputId) -> Option<ColorTra
         &output.color_description,
         RenderIntent::Perceptual,
     )
+    .transform()
 }
 
 fn build_output_frame_recipe(
@@ -14854,21 +14860,21 @@ mod render_recipe_tests {
             Some(&srgb),
             crate::color::RenderIntent::Perceptual,
         )
-        .is_none());
+        .is_identity());
         assert!(super::surface_output_color(
             &srgb,
             Some(&srgb),
             crate::color::RenderIntent::Relative,
         )
-        .is_none());
+        .is_identity());
         assert!(super::surface_output_color(&srgb, None, crate::color::RenderIntent::Perceptual)
-            .is_none());
+            .is_identity());
         assert!(super::surface_output_color(
             &untagged,
             Some(&manager.windows_scrgb()),
             crate::color::RenderIntent::Perceptual,
         )
-        .is_some());
+        .is_transform());
     }
 
     #[test]
@@ -14878,7 +14884,9 @@ mod render_recipe_tests {
             &manager.srgb_gamma22(),
             Some(&manager.windows_scrgb()),
             crate::color::RenderIntent::Perceptual,
-        );
+        )
+        .transform()
+        .map(std::rc::Rc::new);
         let mut item = cursor_scene_item(RectI::new(0, 0, 10, 10).unwrap());
         item.color = color.clone();
         let element = scene_item_to_texture_element(&item);
@@ -15183,6 +15191,7 @@ mod render_recipe_tests {
         assert_eq!(wide.transfer_function(), TransferFunction::Gamma22);
         let transform =
             ColorTransform::between(&manager.srgb_gamma22(), &wide, RenderIntent::Perceptual)
+                .transform()
                 .unwrap();
         let border = RgbaColor::new(220, 40, 90, 255);
         let shadow = RgbaColor::new(10, 20, 30, 180);
@@ -17001,7 +17010,9 @@ mod presentation_timing_tests {
             &manager.srgb_gamma22(),
             Some(&manager.windows_scrgb()),
             crate::color::RenderIntent::Perceptual,
-        );
+        )
+        .transform()
+        .map(std::rc::Rc::new);
         assert!(scene_item_requires_compositor_compositing(&item));
         item.color = None;
         assert!(!scene_item_requires_compositor_compositing(&item));

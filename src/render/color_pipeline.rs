@@ -437,7 +437,7 @@ mod tests {
         let manager = ColorManager::new();
         let output = manager.srgb_gamma22();
         let untagged = ColorManager::untagged_srgb_gamma22();
-        assert!(ColorTransform::between(&untagged, &output, RenderIntent::Perceptual).is_none());
+        assert!(ColorTransform::between(&untagged, &output, RenderIntent::Perceptual).is_identity());
         assert_eq!(manager.transform_cache_len(), 0);
         let key = TexturePipelineKey::from_color(None, true);
         assert!(key.selects_current_shader());

@@ -21,7 +21,7 @@ pub use {
     manager::ColorManager,
     primaries::{NamedPrimaries, Primaries},
     tf::TransferFunction,
-    transform::{ColorTransform, Matrix3x4},
+    transform::{ColorTransform, ColorTransformResult, Matrix3x4},
     yuv::{
         alpha_from_wire, chroma_from_wire, chroma_matches_format, coefficients_from_wire,
         coefficients_match_format, AlphaMode, ChromaSite, Coefficients, ColorRepresentation,

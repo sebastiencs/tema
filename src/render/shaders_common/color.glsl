@@ -197,7 +197,7 @@ float decode_pq_channel(float value) {
     }
     float p = pow(value, 1.0 / 78.84375);
     float numerator = max(p - 0.8359375, 0.0);
-    float denominator = 18.8515625 - 18.6875 * p;
+    float denominator = max(18.8515625 - 18.6875 * p, 1e-6);
     return pow(numerator / denominator, 1.0 / 0.1593017578125);
 }
 

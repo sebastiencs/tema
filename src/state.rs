@@ -6011,7 +6011,7 @@ mod tests {
             description,
             RenderIntent::Perceptual,
         )
-        .is_some());
+        .is_transform());
         assert!(!state.refresh_output_color(output_id));
 
         let manager = ColorManager::new();
@@ -6064,13 +6064,13 @@ mod tests {
         assert!(fell_back);
         assert_eq!(missing.id(), manager.srgb_gamma22().id());
         assert!(ColorTransform::between(&manager.srgb_gamma22(), &wide, RenderIntent::Perceptual)
-            .is_some());
+            .is_transform());
         assert!(ColorTransform::between(
             &manager.srgb_gamma22(),
             &manager.srgb_gamma22(),
             RenderIntent::Perceptual,
         )
-        .is_none());
+        .is_identity());
     }
 
     #[test]
@@ -6119,6 +6119,7 @@ mod tests {
             &description,
             RenderIntent::Perceptual,
         )
+        .transform()
         .unwrap()
         .map_rgb([1.0, 1.0, 1.0]);
         let nits = TransferFunction::St2084Pq.decode(mapped[0]) * description.luminances().max;
@@ -6128,7 +6129,7 @@ mod tests {
             &description,
             RenderIntent::Perceptual,
         )
-        .is_some());
+        .is_identity());
 
         let (rejected, _) = output_image_description(&manager, setting, None, None);
         assert_eq!(rejected.id(), manager.srgb_gamma22().id());

@@ -198,7 +198,7 @@ fn pq_decode(encoded: f64) -> f64 {
     }
     let p = encoded.powf(1.0 / M2);
     let numerator = (p - C1).max(0.0);
-    let denominator = C2 - C3 * p;
+    let denominator = (C2 - C3 * p).max(1e-6);
     (numerator / denominator).powf(1.0 / M1)
 }
 
@@ -279,5 +279,13 @@ mod tests {
         let decoded = tf.decode(-0.5);
         assert!(decoded < 0.0);
         assert!((decoded + 0.5_f64.powf(2.2)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn pq_decode_at_and_above_one_is_finite() {
+        for sample in [1.0, 2.0, 10.0] {
+            let decoded = TransferFunction::St2084Pq.decode(sample);
+            assert!(decoded.is_finite(), "pq_decode({sample}) = {decoded}");
+        }
     }
 }

@@ -7,7 +7,7 @@
 //!
 //! Luminance code values use the CTA formulas: `50·2^(cv/32)` for the desired
 //! maximum and frame-average, and `max·(cv/255)²/100` for the minimum. A
-//! missing byte is `None`. A present `0` is decoded with the formula.
+//! missing byte or a code value of `0` (unspecified per CTA-861) is `None`.
 
 /// BT.2020 bits from the first colorimetry byte.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -119,9 +119,17 @@ fn parse_extended(payload: &[u8], info: &mut Cta861) {
             let Some(eotf) = data.first().copied() else {
                 return;
             };
-            let max_luminance = data.get(2).copied().map(decode_max_luminance);
-            let max_fall = data.get(3).copied().map(decode_max_luminance);
-            let min_luminance = match (max_luminance, data.get(4).copied()) {
+            let max_luminance = data
+                .get(2)
+                .copied()
+                .filter(|&cv| cv != 0)
+                .map(decode_max_luminance);
+            let max_fall = data
+                .get(3)
+                .copied()
+                .filter(|&cv| cv != 0)
+                .map(decode_max_luminance);
+            let min_luminance = match (max_luminance, data.get(4).copied().filter(|&cv| cv != 0)) {
                 (Some(max), Some(cv)) => Some(decode_min_luminance(max, cv)),
                 _ => None,
             };
@@ -182,7 +190,7 @@ mod tests {
         assert!(hdr.static_metadata_type1);
         approx(hdr.max_luminance.unwrap(), 800.0);
         approx(hdr.max_fall.unwrap(), 400.0);
-        approx(hdr.min_luminance.unwrap(), 0.0);
+        assert!(hdr.min_luminance.is_none());
         assert_eq!(
             edid_rs::parse(&mut std::io::Cursor::new(&bytes[..]))
                 .unwrap()
@@ -300,5 +308,42 @@ mod tests {
         assert!(colorimetry.bt2020_ycc);
         assert!(!colorimetry.bt2020_rgb && !colorimetry.bt2020_cycc);
         approx(info.hdr.unwrap().max_luminance.unwrap(), 800.0);
+    }
+
+    #[test]
+    fn zero_hdr_luminance_code_values_parse_as_none() {
+        let edid_with_hdr = |max_cv: u8, fall_cv: u8, min_cv: u8| {
+            let mut bytes = include_bytes!("../../tests/data/edid/base-only.bin").to_vec();
+            bytes[126] = 1;
+            bytes.resize(256, 0);
+            let ext = &mut bytes[128..256];
+            ext[0] = 0x02;
+            ext[1] = 0x03;
+            ext[2] = 11;
+            ext[3] = 0x00;
+            // Extended tag 0x06 HDR static metadata block, length 6 (tag byte + 5 payload bytes).
+            ext[4] = (7 << 5) | 6;
+            ext[5] = 0x06;
+            ext[6] = 0x04; // PQ
+            ext[7] = 0x01; // static metadata type 1
+            ext[8] = max_cv;
+            ext[9] = fall_cv;
+            ext[10] = min_cv;
+            let sum = ext[..127]
+                .iter()
+                .fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+            ext[127] = 0u8.wrapping_sub(sum);
+            bytes
+        };
+
+        let all_zero = parse(&edid_with_hdr(0, 0, 0)).hdr.unwrap();
+        assert!(all_zero.max_luminance.is_none());
+        assert!(all_zero.max_fall.is_none());
+        assert!(all_zero.min_luminance.is_none());
+
+        let max_only = parse(&edid_with_hdr(100, 0, 0)).hdr.unwrap();
+        approx(max_only.max_luminance.unwrap(), 50.0 * (100.0_f64 / 32.0).exp2());
+        assert!(max_only.max_fall.is_none());
+        assert!(max_only.min_luminance.is_none());
     }
 }
