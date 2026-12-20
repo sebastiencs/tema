@@ -645,7 +645,7 @@ impl Drop for Drm {
             .values()
             .flat_map(|output| {
                 [
-                    output.held_hdr_blob,
+                    output.held_hdr_blob.map(|b| b.id),
                     output.color_state.gamma_blob_id,
                     output.color_state.ctm_blob_id,
                     output.in_use.crtc.owned_mode_blob_id,
@@ -715,8 +715,8 @@ pub struct DrmOutput {
     desired_hdr: Option<[u8; 32]>,
     /// Last value a real commit applied. `None` means the properties have not been touched.
     programmed_hdr: Option<ProgrammedHdr>,
-    /// Blob id held for `desired_hdr`. Reused until the bytes change.
-    held_hdr_blob: Option<u64>,
+    /// Blob id and payload held for the last committed HDR infoframe. Reused only while bytes match.
+    held_hdr_blob: Option<HeldHdrBlob>,
     /// The startup atomic test rejected HDR, so a later refresh must not turn it back on.
     hdr_kms_rejected: bool,
     /// `content type` value the output should show. "No Data" by default.
@@ -739,6 +739,16 @@ pub struct DrmOutput {
     unplugged: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeldHdrBlob {
+    id: u64,
+    bytes: [u8; 32],
+}
+
+fn reusable_hdr_blob_id(held: Option<HeldHdrBlob>, desired: [u8; 32]) -> Option<u64> {
+    held.and_then(|blob| (blob.bytes == desired).then_some(blob.id))
+}
+
 /// HDR KMS state after a successful commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProgrammedHdr {
@@ -747,14 +757,14 @@ enum ProgrammedHdr {
     On([u8; 32]),
 }
 
-/// `None` when the connector should be left alone: SDR that was never programmed,
-/// or HDR whose bytes already match.
+/// `None` when the connector already matches the desired HDR state.
+/// When `programmed` is `None` (startup or post-VT-restore), `desired == None` returns
+/// `Some(ProgrammedHdr::Off)` so SDR outputs normalize `Colorspace=Default` and `HDR_OUTPUT_METADATA=0`.
 fn hdr_property_update(
     programmed: Option<ProgrammedHdr>,
     desired: Option<[u8; 32]>,
 ) -> Option<ProgrammedHdr> {
     match (programmed, desired) {
-        (None, None) => None,
         (Some(ProgrammedHdr::Off), None) => None,
         (Some(ProgrammedHdr::On(current)), Some(wanted)) if current == wanted => None,
         (_, Some(wanted)) => Some(ProgrammedHdr::On(wanted)),
@@ -894,6 +904,7 @@ struct PendingCrtc {
 struct CrtcColorProperties {
     gamma_lut: Option<control::property::Handle>,
     gamma_lut_size: u32,
+    degamma_lut: Option<control::property::Handle>,
     ctm: Option<control::property::Handle>,
 }
 
@@ -931,16 +942,30 @@ struct OutputColorState {
     gamma_lut: Option<Vec<u16>>,
     ctm: Option<ColorTransformMatrix>,
     gamma_dirty: bool,
+    degamma_dirty: bool,
     ctm_dirty: bool,
     gamma_blob_id: Option<u64>,
     ctm_blob_id: Option<u64>,
 }
 
 impl OutputColorState {
+    fn arm_for_crtc_properties(&mut self, props: &CrtcColorProperties) {
+        if props.gamma_lut.is_some() {
+            self.gamma_dirty = true;
+        }
+        if props.degamma_lut.is_some() {
+            self.degamma_dirty = true;
+        }
+        if props.ctm.is_some() {
+            self.ctm_dirty = true;
+        }
+    }
+
     fn apply_committed_color_blobs(
         &mut self,
         new_gamma_blob: Option<u64>,
         new_ctm_blob: Option<u64>,
+        degamma_applied: bool,
     ) -> (Option<u64>, Option<u64>) {
         let old_gamma = if self.gamma_dirty || new_gamma_blob.is_some() {
             self.gamma_dirty = false;
@@ -948,6 +973,9 @@ impl OutputColorState {
         } else {
             None
         };
+        if degamma_applied {
+            self.degamma_dirty = false;
+        }
         let old_ctm = if self.ctm_dirty || new_ctm_blob.is_some() {
             self.ctm_dirty = false;
             std::mem::replace(&mut self.ctm_blob_id, new_ctm_blob)
@@ -962,11 +990,25 @@ impl OutputColorState {
 struct PendingColorBlobs {
     gamma_blob: Option<PropertyBlobGuard>,
     ctm_blob: Option<PropertyBlobGuard>,
+    degamma_applied: bool,
     /// Created for this commit. Destroyed automatically on drop if the commit fails.
     new_hdr_blob: Option<PropertyBlobGuard>,
     hdr_applied: Option<ProgrammedHdr>,
     /// The `content type` value this commit writes, if any.
     content_type_applied: Option<u64>,
+}
+
+fn rearm_output_color_and_vrr_for_restore(
+    programmed_content_type: &mut Option<u64>,
+    programmed_hdr: &mut Option<ProgrammedHdr>,
+    committed_vrr_enabled: &mut Option<bool>,
+    color_state: &mut OutputColorState,
+    color_props: &CrtcColorProperties,
+) {
+    *programmed_content_type = None;
+    *programmed_hdr = None;
+    *committed_vrr_enabled = None;
+    color_state.arm_for_crtc_properties(color_props);
 }
 
 type SurfaceKey = Resolved<WlSurfaceId>;
@@ -1559,6 +1601,7 @@ struct AsyncFlipGate {
     cursor: RecordedCursor,
     cursor_newly_uploaded: bool,
     gamma_dirty: bool,
+    degamma_dirty: bool,
     ctm_dirty: bool,
     hdr_dirty: bool,
     content_type_dirty: bool,
@@ -1589,7 +1632,12 @@ fn async_flip_block_reason(gate: &AsyncFlipGate) -> Option<AsyncFlipBlock> {
     if gate.cursor_newly_uploaded || gate.committed_cursor != Some(gate.cursor) {
         return Some(AsyncFlipBlock::Cursor);
     }
-    if gate.gamma_dirty || gate.ctm_dirty || gate.hdr_dirty || gate.content_type_dirty {
+    if gate.gamma_dirty
+        || gate.degamma_dirty
+        || gate.ctm_dirty
+        || gate.hdr_dirty
+        || gate.content_type_dirty
+    {
         return Some(AsyncFlipBlock::Color);
     }
     if gate.committed_vrr_enabled != Some(gate.vrr_enabled) {
@@ -2151,6 +2199,14 @@ struct SubmittedFrameRegistration {
 impl DrmOutput {
     fn output_name(&self) -> &str {
         &self.in_use.connector.interface_name
+    }
+
+    fn hdr_update(&self) -> Option<ProgrammedHdr> {
+        self.in_use
+            .connector
+            .hdr
+            .as_ref()
+            .and_then(|_| hdr_property_update(self.programmed_hdr, self.desired_hdr))
     }
 
     /// The value `content type` should change to, ignoring the rate limit.
@@ -3176,10 +3232,8 @@ impl Drm {
     }
 
     fn hdr_needs_modeset(&self, drm_crtc_id: u32) -> bool {
-        self.output(drm_crtc_id).is_some_and(|output| {
-            hdr_property_update(output.programmed_hdr, output.desired_hdr).is_some()
-                && output.in_use.connector.hdr.is_some()
-        })
+        self.output(drm_crtc_id)
+            .is_some_and(|output| output.hdr_update().is_some())
     }
 
     fn append_output_color_changes(
@@ -3195,6 +3249,7 @@ impl Drm {
         let crtc_handle = output.in_use.crtc.handle;
         let color_props = output.in_use.crtc.color.clone();
         let gamma_dirty = output.color_state.gamma_dirty;
+        let degamma_dirty = output.color_state.degamma_dirty;
         let ctm_dirty = output.color_state.ctm_dirty;
         let gamma_lut = output.color_state.gamma_lut.clone();
         let ctm = output.color_state.ctm;
@@ -3230,6 +3285,13 @@ impl Drm {
                 None => {
                     changes.add_property(crtc_handle, property, control::property::Value::Blob(0));
                 }
+            }
+        }
+
+        if degamma_dirty {
+            if let Some(property) = color_props.degamma_lut {
+                changes.add_property(crtc_handle, property, control::property::Value::Blob(0));
+                pending.degamma_applied = true;
             }
         }
 
@@ -3287,9 +3349,10 @@ impl Drm {
         Ok(pending)
     }
 
-    /// Programs `Colorspace` and `HDR_OUTPUT_METADATA` only when the desired
-    /// infoframe differs from the last successful commit. The first SDR frame
-    /// leaves both properties alone. Leaving HDR writes blob 0, never an SDR infoframe.
+    /// Programs `Colorspace` and `HDR_OUTPUT_METADATA` when the desired HDR state
+    /// differs from the last successful commit. The first SDR commit after startup or
+    /// VT restore normalizes `Colorspace=Default` and `HDR_OUTPUT_METADATA=0` when the
+    /// connector exposes HDR properties. Leaving HDR writes blob 0, never an SDR infoframe.
     fn append_hdr_metadata(
         &mut self,
         drm_crtc_id: u32,
@@ -3301,7 +3364,7 @@ impl Drm {
                 return Ok(());
             };
             (
-                hdr_property_update(output.programmed_hdr, output.desired_hdr),
+                output.hdr_update(),
                 output.in_use.connector.hdr,
                 output.in_use.connector.handler,
                 output.held_hdr_blob,
@@ -3327,10 +3390,8 @@ impl Drm {
                 );
             }
             ProgrammedHdr::On(bytes) => {
-                let blob_id = if held.is_some()
-                    && self.output(drm_crtc_id).unwrap().desired_hdr == Some(bytes)
-                {
-                    held.unwrap()
+                let blob_id = if let Some(id) = reusable_hdr_blob_id(held, bytes) {
+                    id
                 } else {
                     let blob = self.fd.create_property_blob(&bytes)?;
                     let blob_id = blob
@@ -3385,20 +3446,26 @@ impl Drm {
         let new_ctm_blob = blobs.ctm_blob.as_mut().and_then(PropertyBlobGuard::disarm);
         let (old_gamma_blob, old_ctm_blob, old_hdr_blob) = {
             let output = self.output_mut(drm_crtc_id).unwrap();
-            let (old_gamma_blob, old_ctm_blob) = output
-                .color_state
-                .apply_committed_color_blobs(new_gamma_blob, new_ctm_blob);
+            let (old_gamma_blob, old_ctm_blob) = output.color_state.apply_committed_color_blobs(
+                new_gamma_blob,
+                new_ctm_blob,
+                blobs.degamma_applied,
+            );
             let old_hdr_blob = match blobs.hdr_applied {
                 Some(applied) => {
                     output.programmed_hdr = Some(applied);
                     match applied {
-                        ProgrammedHdr::Off => output.held_hdr_blob.take(),
-                        ProgrammedHdr::On(_) => blobs
+                        ProgrammedHdr::Off => output.held_hdr_blob.take().map(|blob| blob.id),
+                        ProgrammedHdr::On(bytes) => blobs
                             .new_hdr_blob
                             .as_mut()
                             .and_then(PropertyBlobGuard::disarm)
                             .and_then(|blob_id| {
-                                std::mem::replace(&mut output.held_hdr_blob, Some(blob_id))
+                                std::mem::replace(
+                                    &mut output.held_hdr_blob,
+                                    Some(HeldHdrBlob { id: blob_id, bytes }),
+                                )
+                                .map(|old| old.id)
                             }),
                     }
                 }
@@ -3617,7 +3684,7 @@ impl Drm {
             return;
         };
         let blobs = [
-            output.held_hdr_blob,
+            output.held_hdr_blob.map(|b| b.id),
             output.color_state.gamma_blob_id,
             output.color_state.ctm_blob_id,
             output.in_use.crtc.owned_mode_blob_id,
@@ -4108,8 +4175,14 @@ impl Drm {
                 .and_then(|pending| pending.crtc)
                 .map(|crtc| crtc.mode_blob_id);
             output.configured_mode = configured_mode;
-            // Another DRM master may have changed it while tema was away.
-            output.programmed_content_type = None;
+            // Another DRM master may have changed color, HDR, or VRR properties while tema was away.
+            rearm_output_color_and_vrr_for_restore(
+                &mut output.programmed_content_type,
+                &mut output.programmed_hdr,
+                &mut output.committed_vrr_enabled,
+                &mut output.color_state,
+                &output.in_use.crtc.color,
+            );
             output.pending_modeset = Some(PendingModeset {
                 geometry: primary_plane_geometry(u64::from(width), u64::from(height)),
                 crtc: Some(PendingCrtc { mode_blob_id }),
@@ -4711,8 +4784,9 @@ impl Drm {
             cursor_newly_uploaded: cursor
                 .is_some_and(|cursor| !cursor.completion.used_blocking_fallback),
             gamma_dirty: output.color_state.gamma_dirty,
+            degamma_dirty: output.color_state.degamma_dirty,
             ctm_dirty: output.color_state.ctm_dirty,
-            hdr_dirty: hdr_property_update(output.programmed_hdr, output.desired_hdr).is_some(),
+            hdr_dirty: output.hdr_update().is_some(),
             content_type_dirty: output.content_type_update(now).is_some(),
             committed_vrr_enabled: output.committed_vrr_enabled,
             vrr_enabled: output.in_use.crtc.vrr_enabled,
@@ -6209,9 +6283,12 @@ impl Drm {
             buffers[0].bo.dmabuf().map(|dmabuf| dmabuf.format.drm)
         );
 
+        let mut color_state = OutputColorState::default();
+        color_state.arm_for_crtc_properties(&in_use.crtc.color);
+
         Ok(DrmOutput {
             in_use,
-            color_state: OutputColorState::default(),
+            color_state,
             presentation_transform: OutputPresentationTransform::FlipY,
             render_sync_mode,
             pipeline: output_pipeline::OutputPipeline::new(buffers),
@@ -6241,7 +6318,9 @@ impl Drm {
             scanout_max_bpc: max_bpc,
             desired_hdr: programmed_metadata,
             programmed_hdr: None,
-            held_hdr_blob: hdr_blob,
+            held_hdr_blob: hdr_blob
+                .zip(programmed_metadata)
+                .map(|(id, bytes)| HeldHdrBlob { id, bytes }),
             hdr_kms_rejected: metadata.is_some() && programmed_metadata.is_none(),
             desired_content_type: DRM_CONTENT_TYPE_NO_DATA,
             programmed_content_type: None,
@@ -6737,6 +6816,7 @@ impl Drm {
                     .get("GAMMA_LUT_SIZE")
                     .map(|(value, _)| *value as u32)
                     .unwrap_or(0),
+                degamma_lut: props.get("DEGAMMA_LUT").map(|(_, info)| info.handle()),
                 ctm: props.get("CTM").map(|(_, info)| info.handle()),
             },
             vrr_enabled_prop: props.get("VRR_ENABLED").map(|(_, info)| info.handle()),
@@ -7744,10 +7824,9 @@ fn dispatch_gamma_control_failed_if_pending(
     let Some(output_id) = output_id else {
         return;
     };
-    if drm
-        .output(drm_crtc_id)
-        .is_some_and(|output| output.color_state.gamma_dirty)
-    {
+    if drm.output(drm_crtc_id).is_some_and(|output| {
+        output.color_state.gamma_dirty && output.color_state.gamma_lut.is_some()
+    }) {
         dispatcher.dispatch(ClientManagerAction::GammaControlFailed { output_id });
     }
 }
@@ -17075,6 +17154,7 @@ mod presentation_timing_tests {
             cursor,
             cursor_newly_uploaded: false,
             gamma_dirty: false,
+            degamma_dirty: false,
             ctm_dirty: false,
             hdr_dirty: false,
             content_type_dirty: false,
@@ -17185,7 +17265,7 @@ mod presentation_timing_tests {
         let mut hdr = matching_async_gate();
         hdr.hdr_dirty = true;
         assert_eq!(async_flip_block_reason(&hdr), Some(AsyncFlipBlock::Color));
-        assert!(hdr_property_update(None, None).is_none());
+        assert_eq!(hdr_property_update(None, None), Some(ProgrammedHdr::Off));
         let infoframe = [2u8; 32];
         assert_eq!(hdr_property_update(None, Some(infoframe)), Some(ProgrammedHdr::On(infoframe)));
         assert!(hdr_property_update(Some(ProgrammedHdr::On(infoframe)), Some(infoframe)).is_none());
@@ -17229,6 +17309,10 @@ mod presentation_timing_tests {
         gamma.gamma_dirty = true;
         assert!(!async_flip_is_allowed(&gamma));
 
+        let mut degamma = matching_async_gate();
+        degamma.degamma_dirty = true;
+        assert_eq!(async_flip_block_reason(&degamma), Some(AsyncFlipBlock::Color));
+
         let mut ctm = matching_async_gate();
         ctm.ctm_dirty = true;
         assert!(!async_flip_is_allowed(&ctm));
@@ -17236,6 +17320,29 @@ mod presentation_timing_tests {
         let mut vrr = matching_async_gate();
         vrr.vrr_enabled = true;
         assert!(!async_flip_is_allowed(&vrr));
+    }
+
+    #[test]
+    fn hdr_property_update_normalizes_unprogrammed_sdr_to_off() {
+        let a = [1u8; 32];
+        let b = [2u8; 32];
+        assert_eq!(hdr_property_update(None, None), Some(ProgrammedHdr::Off));
+        assert_eq!(hdr_property_update(Some(ProgrammedHdr::Off), None), None);
+        assert_eq!(hdr_property_update(None, Some(b)), Some(ProgrammedHdr::On(b)));
+        assert_eq!(
+            hdr_property_update(Some(ProgrammedHdr::On(a)), Some(b)),
+            Some(ProgrammedHdr::On(b))
+        );
+        assert_eq!(hdr_property_update(Some(ProgrammedHdr::On(a)), Some(a)), None);
+        assert_eq!(hdr_property_update(Some(ProgrammedHdr::On(a)), None), Some(ProgrammedHdr::Off));
+    }
+
+    #[test]
+    fn async_flip_gate_blocks_when_degamma_dirty() {
+        let mut gate = matching_async_gate();
+        gate.degamma_dirty = true;
+        assert_eq!(async_flip_block_reason(&gate), Some(AsyncFlipBlock::Color));
+        assert!(!async_flip_is_allowed(&gate));
     }
 
     #[test]
@@ -18824,7 +18931,12 @@ mod crtc_assignment_tests {
             active_prop: Some(prop(900)),
             owned_mode_blob_id: None,
             mode_id_prop: Some(prop(901)),
-            color: CrtcColorProperties { gamma_lut: None, gamma_lut_size: 0, ctm: None },
+            color: CrtcColorProperties {
+                gamma_lut: None,
+                gamma_lut_size: 0,
+                degamma_lut: None,
+                ctm: None,
+            },
             vrr_enabled_prop: None,
             vrr_enabled: false,
         };
@@ -20215,7 +20327,21 @@ mod overlay_tests {
 
 #[cfg(test)]
 mod property_blob_tests {
-    use super::{DrmFd, OutputColorState, PropertyBlobGuard};
+    use std::num::NonZeroU32;
+
+    use drm::control::property;
+
+    use {
+        super::{
+            rearm_output_color_and_vrr_for_restore, reusable_hdr_blob_id, CrtcColorProperties,
+            DrmFd, HeldHdrBlob, OutputColorState, ProgrammedHdr, PropertyBlobGuard,
+        },
+        crate::state::ColorTransformMatrix,
+    };
+
+    fn prop(id: u32) -> property::Handle {
+        NonZeroU32::new(id).unwrap().into()
+    }
 
     #[test]
     fn property_blob_guard_disarm_clears_id_without_double_drop() {
@@ -20233,14 +20359,101 @@ mod property_blob_tests {
         assert!(!color_state.ctm_dirty);
         assert_eq!(color_state.ctm_blob_id, None);
 
-        let (old_gamma, old_ctm) = color_state.apply_committed_color_blobs(None, Some(42));
+        let (old_gamma, old_ctm) = color_state.apply_committed_color_blobs(None, Some(42), false);
         assert_eq!(old_gamma, None);
         assert_eq!(old_ctm, None);
         assert_eq!(color_state.ctm_blob_id, Some(42));
 
-        let (old_gamma, old_ctm) = color_state.apply_committed_color_blobs(None, Some(43));
+        let (old_gamma, old_ctm) = color_state.apply_committed_color_blobs(None, Some(43), false);
         assert_eq!(old_gamma, None);
         assert_eq!(old_ctm, Some(42));
         assert_eq!(color_state.ctm_blob_id, Some(43));
+    }
+
+    #[test]
+    fn reusable_hdr_blob_id_matches_only_identical_payload() {
+        let old = [1u8; 32];
+        let new = [2u8; 32];
+        let held = Some(HeldHdrBlob { id: 77, bytes: old });
+        assert_eq!(reusable_hdr_blob_id(held, old), Some(77));
+        assert_eq!(reusable_hdr_blob_id(held, new), None);
+        assert_eq!(reusable_hdr_blob_id(None, old), None);
+    }
+
+    #[test]
+    fn output_color_state_arm_for_crtc_properties_sets_dirty_only_for_present_props() {
+        let mut empty = OutputColorState::default();
+        empty.arm_for_crtc_properties(&CrtcColorProperties::default());
+        assert!(!empty.gamma_dirty);
+        assert!(!empty.degamma_dirty);
+        assert!(!empty.ctm_dirty);
+
+        let mut partial = OutputColorState::default();
+        partial.arm_for_crtc_properties(&CrtcColorProperties {
+            gamma_lut: Some(prop(1)),
+            gamma_lut_size: 256,
+            degamma_lut: None,
+            ctm: Some(prop(3)),
+        });
+        assert!(partial.gamma_dirty);
+        assert!(!partial.degamma_dirty);
+        assert!(partial.ctm_dirty);
+
+        let mut all = OutputColorState::default();
+        all.arm_for_crtc_properties(&CrtcColorProperties {
+            gamma_lut: Some(prop(1)),
+            gamma_lut_size: 256,
+            degamma_lut: Some(prop(2)),
+            ctm: Some(prop(3)),
+        });
+        assert!(all.gamma_dirty);
+        assert!(all.degamma_dirty);
+        assert!(all.ctm_dirty);
+
+        all.apply_committed_color_blobs(Some(10), Some(20), true);
+        assert!(!all.gamma_dirty);
+        assert!(!all.degamma_dirty);
+        assert!(!all.ctm_dirty);
+    }
+
+    #[test]
+    fn rearm_output_color_and_vrr_for_restore_resets_hdr_vrr_content_type_and_color_dirty() {
+        let mut programmed_content_type = Some(4);
+        let mut programmed_hdr = Some(ProgrammedHdr::On([9u8; 32]));
+        let mut committed_vrr_enabled = Some(true);
+        let lut = vec![0, 0, 0, 65535, 65535, 65535];
+        let ctm = ColorTransformMatrix::identity();
+        let mut color_state = OutputColorState {
+            gamma_lut: Some(lut.clone()),
+            ctm: Some(ctm),
+            gamma_dirty: false,
+            degamma_dirty: false,
+            ctm_dirty: false,
+            gamma_blob_id: Some(11),
+            ctm_blob_id: Some(12),
+        };
+        let props = CrtcColorProperties {
+            gamma_lut: Some(prop(1)),
+            gamma_lut_size: 2,
+            degamma_lut: Some(prop(2)),
+            ctm: Some(prop(3)),
+        };
+
+        rearm_output_color_and_vrr_for_restore(
+            &mut programmed_content_type,
+            &mut programmed_hdr,
+            &mut committed_vrr_enabled,
+            &mut color_state,
+            &props,
+        );
+
+        assert_eq!(programmed_content_type, None);
+        assert_eq!(programmed_hdr, None);
+        assert_eq!(committed_vrr_enabled, None);
+        assert!(color_state.gamma_dirty);
+        assert!(color_state.degamma_dirty);
+        assert!(color_state.ctm_dirty);
+        assert_eq!(color_state.gamma_lut.as_deref(), Some(lut.as_slice()));
+        assert_eq!(color_state.ctm, Some(ctm));
     }
 }
