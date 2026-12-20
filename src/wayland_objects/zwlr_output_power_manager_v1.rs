@@ -1,12 +1,12 @@
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         zwlr_output_power_manager_v1, Constants, NewId, WaylandId, WlOutputId,
         ZwlrOutputPowerManagerV1Id, ZwlrOutputPowerV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{wl_display::WlDisplay, zwlr_output_power_v1::ZwlrOutputPowerV1},
 };
 
@@ -48,7 +48,6 @@ pub struct ZwlrOutputPowerManagerV1 {
 impl ZwlrOutputPowerManagerV1 {
     /// `failed` at once for a removed or disabled output, else the current `mode`.
     fn get_output_power(
-        &self,
         client: &mut Client,
         state: &mut State,
         id: ZwlrOutputPowerV1Id,
@@ -74,13 +73,13 @@ impl ZwlrOutputPowerManagerV1 {
     }
 }
 
-impl Object for ZwlrOutputPowerManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwlrOutputPowerManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -89,14 +88,23 @@ impl Object for ZwlrOutputPowerManagerV1 {
         use zwlr_output_power_manager_v1::Request::*;
 
         match client.parse::<Self>(req, dispatcher)? {
-            Destroy => client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into()),
+            Destroy => {
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
+            }
             GetOutputPower { id, output } => {
-                self.get_output_power(client, state, id, output, dispatcher)?;
+                Self::get_output_power(client, state, id, output, dispatcher)?;
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwlrOutputPowerManagerV1);
 
 #[cfg(test)]
 mod tests {
@@ -105,9 +113,9 @@ mod tests {
     use crate::{
         clients::{Arguments, Client, ClientAction, ClientId, ClientManagerAction, RawRequest},
         globals::{Global, Globals},
-        object::{Object, RequestResult},
+        object::RequestResult,
         protocol_generated::{
-            wl_display, Constants, NewId, WlOutputId, ZwlrOutputPowerManagerV1Id,
+            wl_display, Constants, NewId, WaylandId, WlOutputId, ZwlrOutputPowerManagerV1Id,
             ZwlrOutputPowerV1Id,
         },
         runner::{Dispatcher, Model},
@@ -142,10 +150,6 @@ mod tests {
     }
 
     fn call(f: &mut Fixture, wire_id: u32, request_id: u16, words: &[u32]) -> RequestResult {
-        let object = f
-            .client
-            .object_id_for_wayland(wire_id)
-            .unwrap_or_else(|| panic!("missing object {wire_id}"));
         let request = RawRequest {
             object_id: wire_id,
             request_id,
@@ -154,8 +158,8 @@ mod tests {
         };
         let mut client_dispatcher = f.client.test_dispatcher(&mut f.dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(wire_id.into());
-        f.state.objects.grab(object).on(
-            &mut f.client,
+        f.client.dispatch_request_for_tests(
+            WaylandId::from(wire_id),
             &mut f.state,
             request,
             &mut client_dispatcher,

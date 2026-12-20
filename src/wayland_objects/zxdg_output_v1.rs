@@ -1,8 +1,8 @@
 use crate::{
-    clients::{Client, ClientDispatcher, EventWriter, RawRequest},
-    object::{Object, Parser, RequestResult},
+    clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{zxdg_output_v1, WaylandId, ZxdgOutputV1Id},
-    state::{GrabbedObject, Output, OutputId, State},
+    state::{Output, OutputId, State},
 };
 
 /// `xdg_output.done` is not sent for client objects at version 3+ (use `wl_output.done` instead).
@@ -103,13 +103,13 @@ impl ZxdgOutputV1 {
     }
 }
 
-impl Object for ZxdgOutputV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZxdgOutputV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -120,12 +120,19 @@ impl Object for ZxdgOutputV1 {
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
                 use crate::wayland_objects::wl_display::WlDisplay;
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ZxdgOutputV1);
 
 #[cfg(test)]
 mod tests {

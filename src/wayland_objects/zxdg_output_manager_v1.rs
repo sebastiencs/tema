@@ -1,11 +1,11 @@
 use crate::{
-    clients::{Client, ClientDispatcher, EventWriter, RawRequest},
+    clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_display, zxdg_output_manager_v1, Constants, NewId, WaylandId, ZxdgOutputManagerV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{wl_output::WlOutput, zxdg_output_v1::ZxdgOutputV1},
 };
 
@@ -47,13 +47,13 @@ impl ZxdgOutputManagerV1 {
     }
 }
 
-impl Object for ZxdgOutputManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZxdgOutputManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -64,7 +64,12 @@ impl Object for ZxdgOutputManagerV1 {
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
                 use crate::wayland_objects::wl_display::WlDisplay;
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetXdgOutput { id, output } => {
                 let output = client.resolve_or_disconnect(output, state, dispatcher)?;
@@ -80,7 +85,8 @@ impl Object for ZxdgOutputManagerV1 {
                     return Ok(());
                 };
 
-                let xdg_output = ZxdgOutputV1::new(id, output_id, self.version);
+                let version = this.rref(state).version;
+                let xdg_output = ZxdgOutputV1::new(id, output_id, version);
                 xdg_output.send_logical_position(state, dispatcher);
                 xdg_output.send_logical_size(state, dispatcher);
                 xdg_output.send_name(state, dispatcher);
@@ -94,3 +100,5 @@ impl Object for ZxdgOutputManagerV1 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ZxdgOutputManagerV1);
