@@ -15,7 +15,6 @@ use crate::{
 use super::{
     frame_clock::{
         ClockDisposition, FrameClock, FrameClockMode, FrameClockStateSnapshot, RequestFrameReason,
-        TimingHints,
     },
     FrameCompletionOutcome,
 };
@@ -23,6 +22,7 @@ use super::{
 const MIN_TIMER_ARM_DURATION: Duration = Duration::from_nanos(1);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 const MIN_RETRY_BACKOFF_BASE: Duration = Duration::from_millis(8);
+const FALLBACK_PIPELINE_WATCHDOG: Duration = Duration::from_secs(2);
 
 fn one_shot_expiration(deadline: Instant, now: Instant) -> Expiration {
     Expiration::OneShot(
@@ -84,12 +84,22 @@ pub struct OutputScheduler {
     discarded_frames: u64,
     consecutive_discards: u32,
     retry_backoff_until: Option<Instant>,
+    animation_wakeup: Option<Instant>,
     watchdog_timeouts: u64,
     last_predicted_present: Option<Instant>,
     last_actual_present: Option<Instant>,
     last_present_error_ns: Option<i128>,
     mode_transition_count: u64,
     vrr_transition_count: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RenderAttemptOutcome {
+    Started,
+    /// The DRM output pipeline already has a flip in flight (`WaitingForFlip`).
+    PipelineBusy,
+    /// Session inactive, output unlit/powered off, missing CRTC, or commits stopped.
+    OutputUnavailable,
 }
 
 #[derive(Debug)]
@@ -100,7 +110,7 @@ pub enum OutputSchedulerAction {
     },
     Arm,
     RenderAttempted {
-        started: bool,
+        outcome: RenderAttemptOutcome,
     },
     ScheduleAnimation {
         delay_msec: Option<u32>,
@@ -150,6 +160,7 @@ impl OutputScheduler {
             discarded_frames: 0,
             consecutive_discards: 0,
             retry_backoff_until: None,
+            animation_wakeup: None,
             watchdog_timeouts: 0,
             last_predicted_present: None,
             last_actual_present: None,
@@ -265,20 +276,19 @@ impl OutputScheduler {
         dispatcher: &mut Dispatcher,
         delay_msec: Option<u32>,
     ) {
+        if !self.session_active {
+            return;
+        }
         let Some(delay_msec) = delay_msec else {
             return;
         };
         self.sync_mode_from_state(state);
-        let delay = Duration::from_millis(u64::from(delay_msec));
-        let target = Instant::now() + delay;
-        self.clock.update_timing_hints(TimingHints {
-            min_next_present: Some(target),
-            max_next_present: Some(target),
-            cadence_hint: Some(delay),
-            ..TimingHints::default()
-        });
-        self.clock.request_frame(RequestFrameReason::Animation);
-        self.try_dispatch_render(dispatcher);
+        let delay = Duration::from_millis(u64::from(delay_msec).max(1));
+        let wakeup = Instant::now() + delay;
+        self.animation_wakeup = Some(
+            self.animation_wakeup
+                .map_or(wakeup, |prev| prev.min(wakeup)),
+        );
         self.arm_from_clock(dispatcher);
     }
 
@@ -309,7 +319,11 @@ impl OutputScheduler {
             if let Some(until) = self.retry_backoff_until {
                 one_shot_expiration(until, Instant::now())
             } else {
-                match self.clock.next_deadline() {
+                let next_deadline = match (self.clock.next_deadline(), self.animation_wakeup) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                match next_deadline {
                     Some(deadline) => one_shot_expiration(deadline, Instant::now()),
                     None => {
                         let _ = self.set_expiration(None);
@@ -331,6 +345,7 @@ impl OutputScheduler {
         self.flip_watchdog_deadline = None;
         self.consecutive_discards = 0;
         self.retry_backoff_until = None;
+        self.animation_wakeup = None;
         self.clock.update_mode(FrameClockMode::Passive, 60_000);
         let _ = self.set_expiration(None);
     }
@@ -390,16 +405,29 @@ impl OutputScheduler {
         }
     }
 
-    fn on_render_attempted(&mut self, dispatcher: &mut Dispatcher, started: bool) {
+    fn on_render_attempted(&mut self, dispatcher: &mut Dispatcher, outcome: RenderAttemptOutcome) {
         self.render_dispatched = false;
-        if started {
-            self.blocked_on_pipeline = false;
-            self.flip_watchdog_deadline = None;
-            self.clock.consume_pending_work();
-        } else {
-            self.blocked_on_pipeline = true;
+        match outcome {
+            RenderAttemptOutcome::Started => {
+                self.blocked_on_pipeline = false;
+                self.flip_watchdog_deadline = None;
+                self.clock.consume_pending_work();
+                self.arm_from_clock(dispatcher);
+            }
+            RenderAttemptOutcome::PipelineBusy => {
+                self.blocked_on_pipeline = true;
+                if self.flip_watchdog_deadline.is_none() {
+                    self.flip_watchdog_deadline = Some(Instant::now() + FALLBACK_PIPELINE_WATCHDOG);
+                }
+                self.arm_from_clock(dispatcher);
+            }
+            RenderAttemptOutcome::OutputUnavailable => {
+                // Do NOT set blocked_on_pipeline = true when no flip is in flight, and
+                // unconditionally disarm timerfd so pending_work cannot spin at 1ns while
+                // waiting for Restored / ModeUpdated / Arm / RequestFrame.
+                let _ = self.set_expiration(None);
+            }
         }
-        self.arm_from_clock(dispatcher);
     }
 
     fn on_pipeline_blocked(&mut self, dispatcher: &mut Dispatcher, watchdog_deadline: Instant) {
@@ -530,8 +558,8 @@ impl Model for OutputScheduler {
                 self.try_dispatch_render(dispatcher);
                 self.arm_from_clock(dispatcher);
             }
-            OutputSchedulerAction::RenderAttempted { started } => {
-                self.on_render_attempted(dispatcher, started);
+            OutputSchedulerAction::RenderAttempted { outcome } => {
+                self.on_render_attempted(dispatcher, outcome);
             }
             OutputSchedulerAction::ScheduleAnimation { delay_msec } => {
                 self.schedule_animation(state, dispatcher, delay_msec);
@@ -554,7 +582,31 @@ impl Model for OutputScheduler {
                 self.consecutive_discards = 0;
                 self.retry_backoff_until = None;
                 self.restore_confirmed = true;
-                self.maybe_resume_after_restore(state, dispatcher);
+                if !self.session_active {
+                    self.maybe_resume_after_restore(state, dispatcher);
+                } else {
+                    let waiting_for_flip =
+                        state.output_crtc_id(self.output_id).is_some_and(|crtc| {
+                            state
+                                .drm
+                                .try_get(self.drm_id)
+                                .is_some_and(|drm| drm.output_is_waiting_for_flip(crtc))
+                        });
+                    let cleared_stale_block = self.blocked_on_pipeline && !waiting_for_flip;
+                    if cleared_stale_block {
+                        self.blocked_on_pipeline = false;
+                        self.flip_watchdog_deadline = None;
+                    }
+                    if !dispatcher.shutdown_requested()
+                        && state.session_active
+                        && state.output_wants_crtc(self.output_id)
+                        && (cleared_stale_block || self.clock.pending_work())
+                    {
+                        self.sync_mode_from_state(state);
+                        self.try_dispatch_render(dispatcher);
+                        self.arm_from_clock(dispatcher);
+                    }
+                }
             }
             OutputSchedulerAction::Disarm => self.disarm_clock(),
             OutputSchedulerAction::Fired => {
@@ -578,6 +630,10 @@ impl Model for OutputScheduler {
                     {
                         self.retry_backoff_until = None;
                     }
+                    if self.animation_wakeup.is_some_and(|at| Instant::now() >= at) {
+                        self.animation_wakeup = None;
+                        self.clock.request_frame(RequestFrameReason::Animation);
+                    }
                     self.try_dispatch_render(dispatcher);
                     self.arm_from_clock(dispatcher);
                 }
@@ -588,6 +644,7 @@ impl Model for OutputScheduler {
                 self.dispatch_read(dispatcher);
             }
             OutputSchedulerAction::Stop => {
+                self.animation_wakeup = None;
                 let _ = self.set_expiration(None);
                 if let Some(read_op_id) = self.read_op_id.take() {
                     dispatcher.dispatch(IoUringAction::Cancel { target: read_op_id });
@@ -1046,7 +1103,7 @@ mod tests {
         scheduler
             .process(
                 &mut state,
-                OutputSchedulerAction::RenderAttempted { started: true },
+                OutputSchedulerAction::RenderAttempted { outcome: RenderAttemptOutcome::Started },
                 &mut dispatcher,
             )
             .unwrap();
@@ -1336,5 +1393,112 @@ mod tests {
             .unwrap();
         assert_eq!(scheduler.consecutive_discards, 0);
         assert!(scheduler.retry_backoff_until.is_none());
+    }
+
+    #[test]
+    fn output_unavailable_render_attempt_does_not_wedge_pipeline_and_restored_recovers_pending_work(
+    ) {
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output(
+            BackendOutputRef::new(DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "test-output",
+        ));
+        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut dispatcher = Dispatcher::default();
+
+        state.outputs.get_mut(output_id).powered = false;
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(render_frames(&dispatcher), 1);
+        assert!(scheduler.render_dispatched);
+
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::RenderAttempted {
+                    outcome: RenderAttemptOutcome::OutputUnavailable,
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(!scheduler.blocked_on_pipeline);
+        assert!(!scheduler.render_dispatched);
+        assert!(scheduler.timer_fd.get().ok().flatten().is_none());
+
+        state.outputs.get_mut(output_id).powered = true;
+        let mut restored_dispatcher = Dispatcher::default();
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Restored, &mut restored_dispatcher)
+            .unwrap();
+        assert_eq!(render_frames(&restored_dispatcher), 1);
+    }
+
+    #[test]
+    fn schedule_animation_does_not_stall_concurrent_damage() {
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output(
+            BackendOutputRef::new(DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "test-output",
+        ));
+        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut dispatcher = Dispatcher::default();
+
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::ScheduleAnimation { delay_msec: Some(200) },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(render_frames(&dispatcher), 0);
+        assert!(scheduler.animation_wakeup.is_some());
+
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(render_frames(&dispatcher), 1);
+        assert!(scheduler.animation_wakeup.is_some());
+    }
+
+    #[test]
+    fn schedule_animation_fires_render_when_wakeup_is_due() {
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output(
+            BackendOutputRef::new(DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "test-output",
+        ));
+        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut dispatcher = Dispatcher::default();
+
+        scheduler.animation_wakeup = Some(Instant::now() - Duration::from_millis(1));
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Fired, &mut dispatcher)
+            .unwrap();
+        assert!(scheduler.animation_wakeup.is_none());
+        assert_eq!(render_frames(&dispatcher), 1);
     }
 }

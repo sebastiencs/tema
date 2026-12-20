@@ -13,6 +13,8 @@ pub use {
     completion::{complete_frame_for_timeline, discard_frame_for_timeline, FrameCompletionOutcome},
     frame_clock::{PresentFlags, PresentSample, RequestFrameReason},
     idle_scheduler::IdleScheduler,
-    output_scheduler::{output_scheduler_id, OutputScheduler, OutputSchedulerAction},
+    output_scheduler::{
+        output_scheduler_id, OutputScheduler, OutputSchedulerAction, RenderAttemptOutcome,
+    },
     presentation::PresentationSubsystem,
 };

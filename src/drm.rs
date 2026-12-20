@@ -62,7 +62,7 @@ use crate::{
     scheduler::{
         complete_frame_for_timeline, discard_frame_for_timeline, frame_clock::ClockDecision,
         output_scheduler_id, FrameCompletionOutcome, OutputScheduler, OutputSchedulerAction,
-        PresentationSubsystem, RequestFrameReason,
+        PresentationSubsystem, RenderAttemptOutcome, RequestFrameReason,
     },
     seats::SeatId,
 };
@@ -1955,9 +1955,9 @@ fn note_tearing_submission(
     }
     output.tearing_active = submitted_async;
     if submitted_async {
-        log::info!("output {}: tearing on", output.name);
+        log::debug!("output {}: tearing on", output.name);
     } else {
-        log::info!("output {}: tearing off ({})", output.name, reason.label());
+        log::debug!("output {}: tearing off ({})", output.name, reason.label());
     }
 }
 
@@ -2801,6 +2801,11 @@ impl Drm {
 
     fn output(&self, drm_crtc_id: u32) -> Option<&DrmOutput> {
         self.outputs.get(&drm_crtc_id)
+    }
+
+    pub(crate) fn output_is_waiting_for_flip(&self, drm_crtc_id: u32) -> bool {
+        self.output(drm_crtc_id)
+            .is_some_and(|output| output.pipeline.is_waiting_for_flip())
     }
 
     fn output_mut(&mut self, drm_crtc_id: u32) -> Option<&mut DrmOutput> {
@@ -8230,18 +8235,28 @@ impl DrmOutputModel {
         if !state.session_active {
             dispatcher.dispatch_to(
                 output_scheduler_id(self.output_id),
-                OutputSchedulerAction::RenderAttempted { started: false },
+                OutputSchedulerAction::RenderAttempted {
+                    outcome: RenderAttemptOutcome::OutputUnavailable,
+                },
             );
             return;
         }
         if !output_lit(state, self.drm_id, self.output_id) {
             dispatcher.dispatch_to(
                 output_scheduler_id(self.output_id),
-                OutputSchedulerAction::RenderAttempted { started: false },
+                OutputSchedulerAction::RenderAttempted {
+                    outcome: RenderAttemptOutcome::OutputUnavailable,
+                },
             );
             return;
         }
         let Some(drm_crtc_id) = state.output_crtc_id(self.output_id) else {
+            dispatcher.dispatch_to(
+                output_scheduler_id(self.output_id),
+                OutputSchedulerAction::RenderAttempted {
+                    outcome: RenderAttemptOutcome::OutputUnavailable,
+                },
+            );
             return;
         };
         let frame_time_msec = crate::utils::monotonic_time_msec();
@@ -8257,15 +8272,24 @@ impl DrmOutputModel {
         };
         let (failed_releases, rolled_back) = {
             if !ready {
+                let waiting_for_flip = state
+                    .drm
+                    .try_get(self.drm_id)
+                    .is_some_and(|d| d.output_is_waiting_for_flip(drm_crtc_id));
+                let outcome = if waiting_for_flip {
+                    RenderAttemptOutcome::PipelineBusy
+                } else {
+                    RenderAttemptOutcome::OutputUnavailable
+                };
                 dispatcher.dispatch_to(
                     output_scheduler_id(self.output_id),
-                    OutputSchedulerAction::RenderAttempted { started: false },
+                    OutputSchedulerAction::RenderAttempted { outcome },
                 );
                 return;
             }
             dispatcher.dispatch_to(
                 output_scheduler_id(self.output_id),
-                OutputSchedulerAction::RenderAttempted { started: true },
+                OutputSchedulerAction::RenderAttempted { outcome: RenderAttemptOutcome::Started },
             );
             let planner_started_at = Instant::now();
             if crate::capture::output_capture_pending(state, self.output_id) {
@@ -8494,7 +8518,7 @@ impl DrmOutputModel {
                         }
                     }
                 }
-                if !software_cursor_items.is_empty() {
+                if !software_cursor_items.is_empty() || submitted_cursor {
                     // Plan again with the held cursor so its overlay elements are recorded.
                     let fallback_plan = render_planner::build_frame_plan(
                         drm.output_mut(drm_crtc_id).unwrap(),
@@ -8538,10 +8562,26 @@ impl DrmOutputModel {
                     crate::commit_gate::LatchKind::Soft,
                     dispatcher,
                 );
+                if !presentation_feedbacks.is_empty() {
+                    PresentationSubsystem::dispatch_discarded(
+                        dispatcher,
+                        &[crate::scheduler::presentation::DiscardedFeedback {
+                            feedbacks: presentation_feedbacks,
+                        }],
+                    );
+                }
                 dispatcher.dispatch_to(
                     output_scheduler_id(self.output_id),
                     OutputSchedulerAction::FrameCompleted(FrameCompletionOutcome::NoPresent),
                 );
+                if cursor_animation_delay_msec.is_some() {
+                    dispatcher.dispatch_to(
+                        output_scheduler_id(self.output_id),
+                        OutputSchedulerAction::ScheduleAnimation {
+                            delay_msec: cursor_animation_delay_msec,
+                        },
+                    );
+                }
                 (Some(releases), false)
             } else {
                 wait_scene_acquires(drm, &items);
