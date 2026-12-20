@@ -461,6 +461,11 @@ pub(super) fn paint(
         log::error!("vulkan render target has no positive size");
         return Err(RendererError::RenderFailed);
     }
+    let output_bounds =
+        RectI::new(0, 0, target.width(), target.height()).ok_or(RendererError::RenderFailed)?;
+    let effective_damage =
+        crate::render::effective_frame_damage(frame.damage, output_bounds, frame.preserve_contents);
+    let effective_frame = RenderFrame { damage: &effective_damage, ..frame };
     draw.reset_descriptors().map_err(|error| {
         log::error!("{error}");
         RendererError::RenderFailed
@@ -478,7 +483,7 @@ pub(super) fn paint(
         device,
         draw,
         target,
-        &frame,
+        &effective_frame,
         &mut ops,
         &mut kept_textures,
         &mut foreign_images,
@@ -489,15 +494,19 @@ pub(super) fn paint(
             device,
             draw,
             target,
-            &frame,
+            &effective_frame,
             &mut ops,
             &mut kept_textures,
             &mut foreign_images,
             &mut foreign_textures,
         )?;
     }
-    let clear_rects =
-        clear_rects(target, frame.damage, frame.preserve_contents, frame.presentation_transform);
+    let clear_rects = clear_rects(
+        target,
+        &effective_damage,
+        frame.preserve_contents,
+        frame.presentation_transform,
+    );
     let clear_color = frame.clear_color.unwrap_or_else(|| target.clear_color());
     let explicit = frame.sync_mode == RenderSyncMode::ExplicitInFence;
     let foreign_planes = foreign_plane_fds(&foreign_textures, device.device_id());
@@ -768,10 +777,12 @@ fn prepare_sampled(
     let Some(output_bounds) = RectI::new(0, 0, target.width(), target.height()) else {
         return Ok(None);
     };
-    let mut clipped = frame.damage.clone();
-    clipped.intersect_rect(output_bounds);
-    clipped.intersect_rect(item_bounds);
-    clipped.intersect_rect(damage.extents().unwrap_or(item_bounds));
+    let clipped = crate::render::clipped_element_damage(
+        frame.damage,
+        Some(output_bounds),
+        item_bounds,
+        damage,
+    );
     if clipped.is_empty() {
         return Ok(None);
     }
@@ -988,15 +999,14 @@ fn clear_rects(
     let Some(bounds) = RectI::new(0, 0, target.width(), target.height()) else {
         return Vec::new();
     };
-    let mut clipped = damage.clone();
-    clipped.intersect_rect(bounds);
-    if !preserve_contents || clipped.extents() == Some(bounds) {
+    let effective = crate::render::effective_frame_damage(damage, bounds, preserve_contents);
+    if crate::render::should_full_clear(&effective, bounds, preserve_contents) {
         return vec![vk::Rect2D {
             offset: vk::Offset2D::default(),
             extent: vk::Extent2D { width: target.width() as u32, height: target.height() as u32 },
         }];
     }
-    clipped
+    effective
         .rects()
         .iter()
         .filter_map(|rect| framebuffer_rect(target.height(), *rect, presentation))
@@ -1560,5 +1570,123 @@ fn draw_quad(vulkan: &ash::Device, command: vk::CommandBuffer, quad: &QuadDraw) 
             vulkan.cmd_set_scissor(command, 0, std::slice::from_ref(scissor));
             vulkan.cmd_draw(command, 4, 1, 0, 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::{clear_rects, PaintedTarget},
+        crate::{
+            region::{DamageRegion, RectI},
+            transform::OutputPresentationTransform,
+        },
+        ash::vk,
+        std::cell::Cell,
+    };
+
+    struct TestTarget {
+        width: i32,
+        height: i32,
+        layout: Cell<vk::ImageLayout>,
+    }
+
+    impl TestTarget {
+        fn new(width: i32, height: i32) -> Self {
+            Self { width, height, layout: Cell::new(vk::ImageLayout::UNDEFINED) }
+        }
+    }
+
+    impl PaintedTarget for TestTarget {
+        fn image(&self) -> vk::Image {
+            vk::Image::null()
+        }
+
+        fn framebuffer(&self) -> vk::Framebuffer {
+            vk::Framebuffer::null()
+        }
+
+        fn render_pass(&self) -> vk::RenderPass {
+            vk::RenderPass::null()
+        }
+
+        fn width(&self) -> i32 {
+            self.width
+        }
+
+        fn height(&self) -> i32 {
+            self.height
+        }
+
+        fn layout(&self) -> &Cell<vk::ImageLayout> {
+            &self.layout
+        }
+
+        fn clear_color(&self) -> [f32; 4] {
+            [0.0; 4]
+        }
+
+        fn can_readback(&self) -> bool {
+            false
+        }
+
+        fn external(&self) -> bool {
+            false
+        }
+
+        fn attachment_format(&self) -> vk::Format {
+            vk::Format::B8G8R8A8_UNORM
+        }
+
+        fn readback_opaque(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn clear_rects_does_not_full_clear_disjoint_corners_with_full_extents() {
+        let target = TestTarget::new(100, 100);
+        let mut damage = DamageRegion::new();
+        damage.add_rect(RectI::new(0, 0, 10, 10).unwrap());
+        damage.add_rect(RectI::new(90, 90, 10, 10).unwrap());
+        assert_eq!(damage.extents(), RectI::new(0, 0, 100, 100));
+
+        let rects = clear_rects(&target, &damage, true, OutputPresentationTransform::FlipY);
+        assert_eq!(
+            rects,
+            vec![
+                vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: vk::Extent2D { width: 10, height: 10 },
+                },
+                vk::Rect2D {
+                    offset: vk::Offset2D { x: 90, y: 90 },
+                    extent: vk::Extent2D { width: 10, height: 10 },
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn clear_rects_full_clears_when_region_covers_target_or_not_preserving() {
+        let target = TestTarget::new(100, 100);
+        let full_rect = vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent: vk::Extent2D { width: 100, height: 100 },
+        };
+
+        let mut halves = DamageRegion::new();
+        halves.add_rect(RectI::new(0, 0, 50, 100).unwrap());
+        halves.add_rect(RectI::new(50, 0, 50, 100).unwrap());
+        assert_eq!(
+            clear_rects(&target, &halves, true, OutputPresentationTransform::FlipY),
+            vec![full_rect]
+        );
+
+        let partial = DamageRegion::from_rect(RectI::new(0, 0, 10, 10).unwrap());
+        assert_eq!(
+            clear_rects(&target, &partial, false, OutputPresentationTransform::FlipY),
+            vec![full_rect]
+        );
     }
 }

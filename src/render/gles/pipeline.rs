@@ -75,8 +75,8 @@ impl EglFrameBuffer {
         let Some(output_bounds) = self.output_bounds() else {
             return;
         };
-        let mut clipped_damage = damage.clone();
-        clipped_damage.intersect_rect(output_bounds);
+        let effective =
+            crate::render::effective_frame_damage(damage, output_bounds, preserve_contents);
 
         unsafe {
             gl::BindFramebuffer(gl::FRAMEBUFFER as _, self.framebuffer_object);
@@ -88,7 +88,7 @@ impl EglFrameBuffer {
             gl::BlendFunc(gl::ONE as _, gl::ONE_MINUS_SRC_ALPHA as _);
         }
 
-        if !preserve_contents || clipped_damage.extents() == Some(output_bounds) {
+        if crate::render::should_full_clear(&effective, output_bounds, preserve_contents) {
             unsafe {
                 gl::Disable(gl::SCISSOR_TEST as _);
                 gl::Clear(gl::COLOR_BUFFER_BIT as _);
@@ -99,7 +99,7 @@ impl EglFrameBuffer {
 
         unsafe {
             gl::Enable(gl::SCISSOR_TEST as _);
-            for rect in clipped_damage.rects() {
+            for rect in effective.rects() {
                 gl::Scissor(
                     rect.x,
                     scissor_y(self.height, *rect, output_transform),
@@ -171,7 +171,11 @@ impl EglFrameBuffer {
         linear_blend: Option<crate::color::TransferFunction>,
         blur_reference: Option<(i32, i32)>,
     ) -> RenderCompletion {
-        self.clear_damage(damage, preserve_contents, output_transform, clear_color);
+        let effective_damage = self
+            .output_bounds()
+            .map(|bounds| crate::render::effective_frame_damage(damage, bounds, preserve_contents))
+            .unwrap_or_else(|| damage.clone());
+        self.clear_damage(&effective_damage, preserve_contents, output_transform, clear_color);
 
         if recipe.is_empty() {
             return self.finish_render(render_sync_mode);
@@ -187,7 +191,7 @@ impl EglFrameBuffer {
                 self.height,
                 recipe,
                 projection,
-                damage,
+                &effective_damage,
                 output_transform,
                 output_tf,
             ) {
@@ -206,7 +210,7 @@ impl EglFrameBuffer {
             self.height,
             &recipe.elements,
             projection,
-            damage,
+            &effective_damage,
             output_transform,
         );
 
@@ -456,12 +460,12 @@ impl GlesDraw<'_> {
             let Some(item_bounds) = RectI::new(item.x, item.y, item.width, item.height) else {
                 continue;
             };
-            let mut clipped_damage = damage.clone();
-            if let Some(output_bounds) = output_bounds {
-                clipped_damage.intersect_rect(output_bounds);
-            }
-            clipped_damage.intersect_rect(item_bounds);
-            clipped_damage.intersect_rect(item.damage.extents().unwrap_or(item_bounds));
+            let clipped_damage = crate::render::clipped_element_damage(
+                damage,
+                output_bounds,
+                item_bounds,
+                &item.damage,
+            );
             if clipped_damage.is_empty() {
                 continue;
             }
@@ -1926,5 +1930,33 @@ mod tests {
             device_id
         )
         .is_none());
+    }
+
+    #[test]
+    fn clipped_element_damage_skips_empty_and_respects_disjoint_region() {
+        let target_bounds = RectI::new(0, 0, 100, 100).unwrap();
+        let item_bounds = RectI::new(0, 0, 100, 100).unwrap();
+        let full_frame = crate::region::DamageRegion::from_rect(target_bounds);
+        let empty_item = crate::region::DamageRegion::new();
+        assert!(crate::render::clipped_element_damage(
+            &full_frame,
+            Some(target_bounds),
+            item_bounds,
+            &empty_item,
+        )
+        .is_empty());
+
+        let mut l_shape = crate::region::DamageRegion::new();
+        l_shape.add_rect(RectI::new(0, 0, 100, 20).unwrap());
+        l_shape.add_rect(RectI::new(0, 20, 20, 80).unwrap());
+        let hollow_corner =
+            crate::region::DamageRegion::from_rect(RectI::new(50, 50, 30, 30).unwrap());
+        assert!(crate::render::clipped_element_damage(
+            &hollow_corner,
+            Some(target_bounds),
+            item_bounds,
+            &l_shape,
+        )
+        .is_empty());
     }
 }
