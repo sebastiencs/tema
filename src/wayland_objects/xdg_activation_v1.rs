@@ -318,11 +318,9 @@ mod tests {
         dispatcher: &mut Dispatcher,
         manager_id: ExtWorkspaceManagerV1Id,
     ) {
-        let mut manager = state
-            .objects
-            .grab_object::<ExtWorkspaceManagerV1>(client.object_id(manager_id));
+        let manager = client.resolve(manager_id, state).unwrap();
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
-        manager.sync(client, state, &mut client_dispatcher, true);
+        ExtWorkspaceManagerV1::sync(manager, client, state, &mut client_dispatcher, true);
     }
 
     fn workspace_state_values(dispatcher: &Dispatcher, object: u32) -> Vec<u32> {

@@ -9,12 +9,12 @@ use std::collections::BTreeMap;
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         zwlr_output_manager_v1, Constants, NewId, WaylandId, ZwlrOutputHeadV1Id,
         ZwlrOutputManagerV1Id,
     },
-    state::{GrabbedObject, OutputId, State},
+    state::{OutputId, State},
     wayland_objects::{
         wl_display::WlDisplay, zwlr_output_configuration_v1::ZwlrOutputConfigurationV1,
         zwlr_output_head_v1::ZwlrOutputHeadV1,
@@ -45,8 +45,7 @@ impl Global for ZwlrOutputManagerV1Global {
     ) {
         let id = ZwlrOutputManagerV1Id::from(id);
         let (manager, _) = client.insert_object(state, ZwlrOutputManagerV1::new(id, version));
-        let mut manager = manager.grab(state);
-        manager.sync(client, state, dispatcher, true);
+        ZwlrOutputManagerV1::sync(manager, client, state, dispatcher, true);
     }
 }
 
@@ -90,80 +89,81 @@ impl ZwlrOutputManagerV1 {
     }
 
     fn announce_head(
-        &mut self,
+        id: Resolved<ZwlrOutputManagerV1Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         output_id: OutputId,
     ) {
+        let version = id.rref(state).version;
         let head_id = client.allocate_server_object_id::<ZwlrOutputHeadV1Id>();
-        let manager = Resolved::new(client.client_id(), self.id, client.object_id(self.id));
-        let (head, _) = client
-            .insert_object(state, ZwlrOutputHeadV1::new(head_id, self.version, manager, output_id));
-        self.heads.insert(output_id, Some(head));
-        self.send_event(zwlr_output_manager_v1::Event::Head { head: head_id }, dispatcher);
-        let mut head = head.grab(state);
-        head.send_static(state, dispatcher);
-        head.sync(client, state, dispatcher);
+        let (head, _) =
+            client.insert_object(state, ZwlrOutputHeadV1::new(head_id, version, id, output_id));
+        {
+            let manager = id.ref_mut(state);
+            manager.heads.insert(output_id, Some(head));
+            manager.send_event(zwlr_output_manager_v1::Event::Head { head: head_id }, dispatcher);
+        }
+        head.rref(state).send_static(state, dispatcher);
+        ZwlrOutputHeadV1::sync(head, client, state, dispatcher);
     }
 
     /// Bring this client's heads up to date. Sends `done` with a new serial when
     /// anything was sent, or always when `force_done`.
     pub(crate) fn sync(
-        &mut self,
+        id: Resolved<ZwlrOutputManagerV1Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         force_done: bool,
     ) {
+        let Some(gone) = id.try_ref(state).map(|manager| {
+            manager
+                .heads
+                .keys()
+                .copied()
+                .filter(|output_id| state.outputs.try_get(*output_id).is_none())
+                .collect::<Vec<_>>()
+        }) else {
+            return;
+        };
         let mut changed = false;
-        let gone: Vec<OutputId> = self
-            .heads
-            .keys()
-            .copied()
-            .filter(|output_id| state.outputs.try_get(*output_id).is_none())
-            .collect();
         for output_id in gone {
-            if let Some(Some(head)) = self.heads.remove(&output_id) {
-                if let Some(mut head) = head.try_grab(state) {
-                    head.finish(state, dispatcher);
-                }
+            if let Some(Some(head)) = id.ref_mut(state).heads.remove(&output_id) {
+                ZwlrOutputHeadV1::finish(head, state, dispatcher);
             }
             changed = true;
         }
         let mut output_ids: Vec<OutputId> = state.outputs.iter().map(|(id, _)| id).collect();
         output_ids.sort_unstable();
         for output_id in output_ids {
-            match self.heads.get(&output_id).copied() {
+            match id.rref(state).heads.get(&output_id).copied() {
                 None => {
-                    self.announce_head(client, state, dispatcher, output_id);
+                    Self::announce_head(id, client, state, dispatcher, output_id);
                     changed = true;
                 }
                 Some(Some(head)) => {
-                    if let Some(mut head) = head.try_grab(state) {
-                        changed |= head.sync(client, state, dispatcher);
-                    }
+                    changed |= ZwlrOutputHeadV1::sync(head, client, state, dispatcher);
                 }
                 Some(None) => {}
             }
         }
         if changed || force_done {
-            self.serial = self.serial.wrapping_add(1);
-            self.send_event(
-                zwlr_output_manager_v1::Event::Done { serial: self.serial },
-                dispatcher,
-            );
+            let manager = id.ref_mut(state);
+            manager.serial = manager.serial.wrapping_add(1);
+            let serial = manager.serial;
+            manager.send_event(zwlr_output_manager_v1::Event::Done { serial }, dispatcher);
         }
     }
 }
 
-impl Object for ZwlrOutputManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwlrOutputManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -172,18 +172,25 @@ impl Object for ZwlrOutputManagerV1 {
         use zwlr_output_manager_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
             CreateConfiguration { id, serial } => {
-                let manager = Resolved::new(client.client_id(), self.id, client.object_id(self.id));
-                client.insert_object(state, ZwlrOutputConfigurationV1::new(id, manager, serial));
+                client.insert_object(state, ZwlrOutputConfigurationV1::new(id, this, serial));
             }
             Stop => {
-                self.send_event(zwlr_output_manager_v1::Event::Finished, dispatcher);
-                self.heads.clear();
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                let manager = this.ref_mut(state);
+                manager.send_event(zwlr_output_manager_v1::Event::Finished, dispatcher);
+                manager.heads.clear();
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwlrOutputManagerV1);
 
 #[cfg(test)]
 mod tests {
@@ -193,7 +200,7 @@ mod tests {
             globals::Global,
             object::RequestResult,
             protocol_generated::{
-                NewId, ZwlrOutputHeadV1Id, ZwlrOutputManagerV1Id, ZwlrOutputModeV1Id,
+                NewId, WaylandId, ZwlrOutputHeadV1Id, ZwlrOutputManagerV1Id, ZwlrOutputModeV1Id,
             },
             runner::Dispatcher,
             state::{BackendOutputRef, DrmId, ObjectId, OutputId, OutputMode, State},
@@ -321,7 +328,7 @@ mod tests {
 
     fn dispatch(
         fixture: &mut Fixture,
-        object: ObjectId,
+        _object: ObjectId,
         wire_id: u32,
         request_id: u16,
         words: &[u32],
@@ -329,8 +336,8 @@ mod tests {
         let request = request(wire_id, request_id, words);
         let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(wire_id.into());
-        fixture.state.objects.grab(object).on(
-            &mut fixture.client,
+        fixture.client.dispatch_request_for_tests(
+            WaylandId::from(wire_id),
             &mut fixture.state,
             request,
             &mut client_dispatcher,

@@ -4,13 +4,13 @@ use crate::{
     clients::{Client, ClientDispatcher, ClientManagerAction, EventWriter, RawRequest, Resolved},
     drm::{kick_visual_animation_pump, request_outputs},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         ext_workspace_manager_v1, Constants, ExtWorkspaceGroupHandleV1Id, ExtWorkspaceHandleV1Id,
         ExtWorkspaceManagerV1Id, NewId, WaylandId,
     },
     runner::Dispatcher,
-    state::{GrabbedObject, OutputId, State, WorkspaceGroupId, WorkspaceId},
+    state::{OutputId, State, WorkspaceGroupId, WorkspaceId},
     wayland_objects::{
         ext_workspace_group_handle_v1::ExtWorkspaceGroupHandleV1,
         ext_workspace_handle_v1::ExtWorkspaceHandleV1, wl_display::WlDisplay,
@@ -65,8 +65,7 @@ impl Global for ExtWorkspaceManagerV1Global {
     ) {
         let id = ExtWorkspaceManagerV1Id::from(id);
         let (manager, _) = client.insert_object(state, ExtWorkspaceManagerV1::new(id, version));
-        let mut manager = manager.grab(state);
-        manager.sync(client, state, dispatcher, true);
+        ExtWorkspaceManagerV1::sync(manager, client, state, dispatcher, true);
     }
 }
 
@@ -129,30 +128,24 @@ impl ExtWorkspaceManagerV1 {
     }
 
     fn create_missing_group_resources(
-        &mut self,
+        id: Resolved<ExtWorkspaceManagerV1Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
+        let version = id.rref(state).version;
         for group_id in state.workspace_group_ids() {
-            if self.group_handles.contains_key(&group_id) {
+            if id.rref(state).group_handles.contains_key(&group_id) {
                 continue;
             }
             let resource_id = client.allocate_server_object_id::<ExtWorkspaceGroupHandleV1Id>();
-            client.insert_object(
+            let (group_handle, _) = client.insert_object(
                 state,
-                ExtWorkspaceGroupHandleV1::new(
-                    resource_id,
-                    Resolved::new(client.client_id(), self.id, client.object_id(self.id)),
-                    group_id,
-                    self.version,
-                ),
+                ExtWorkspaceGroupHandleV1::new(resource_id, id, group_id, version),
             );
-            self.group_handles.insert(
-                group_id,
-                Resolved::new(client.client_id(), resource_id, client.object_id(resource_id)),
-            );
-            self.send_event(
+            let manager = id.ref_mut(state);
+            manager.group_handles.insert(group_id, group_handle);
+            manager.send_event(
                 ext_workspace_manager_v1::Event::WorkspaceGroup { workspace_group: resource_id },
                 dispatcher,
             );
@@ -160,25 +153,27 @@ impl ExtWorkspaceManagerV1 {
     }
 
     fn create_missing_workspace_resources(
-        &mut self,
+        id: Resolved<ExtWorkspaceManagerV1Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
+        let version = id.rref(state).version;
         let mut new_workspace_object_ids = Vec::new();
         for workspace_id in state.workspace_ids() {
-            if self.workspace_handles.contains_key(&workspace_id) {
+            if id.rref(state).workspace_handles.contains_key(&workspace_id) {
                 continue;
             }
             let resource_id = client.allocate_server_object_id::<ExtWorkspaceHandleV1Id>();
-            let this = client.resolve(self.id, state).unwrap();
             let (workspace_handle, _) = client.insert_object(
                 state,
-                ExtWorkspaceHandleV1::new(resource_id, this, workspace_id, self.version),
+                ExtWorkspaceHandleV1::new(resource_id, id, workspace_id, version),
             );
-            self.workspace_handles
+            let manager = id.ref_mut(state);
+            manager
+                .workspace_handles
                 .insert(workspace_id, workspace_handle);
-            self.send_event(
+            manager.send_event(
                 ext_workspace_manager_v1::Event::Workspace { workspace: resource_id },
                 dispatcher,
             );
@@ -186,45 +181,60 @@ impl ExtWorkspaceManagerV1 {
         }
 
         for object_id in new_workspace_object_ids {
-            let mut workspace = object_id.grab(state);
-            workspace.sync(state, dispatcher);
+            ExtWorkspaceHandleV1::sync(object_id, state, dispatcher);
         }
     }
 
-    pub fn sync(
-        &mut self,
+    pub(crate) fn sync(
+        id: Resolved<ExtWorkspaceManagerV1Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         send_done: bool,
     ) {
-        self.create_missing_group_resources(client, state, dispatcher);
-        self.create_missing_workspace_resources(client, state, dispatcher);
+        if id.try_ref(state).is_none() {
+            return;
+        }
+        Self::create_missing_group_resources(id, client, state, dispatcher);
+        Self::create_missing_workspace_resources(id, client, state, dispatcher);
 
-        let workspace_handles = self.workspace_handles.clone();
-        let group_object_ids = self.group_handles.values().copied().collect::<Vec<_>>();
+        let (workspace_handles, group_object_ids, workspace_object_ids) = {
+            let manager = id.rref(state);
+            (
+                manager.workspace_handles.clone(),
+                manager.group_handles.values().copied().collect::<Vec<_>>(),
+                manager
+                    .workspace_handles
+                    .values()
+                    .copied()
+                    .collect::<Vec<_>>(),
+            )
+        };
         for resource_id in group_object_ids {
-            let Some(mut group) = resource_id.try_grab(state) else {
-                continue;
-            };
-            group.sync(client, state, dispatcher, &workspace_handles);
+            ExtWorkspaceGroupHandleV1::sync(
+                resource_id,
+                client,
+                state,
+                dispatcher,
+                &workspace_handles,
+            );
         }
 
-        let workspace_object_ids = self.workspace_handles.values().copied().collect::<Vec<_>>();
         for resource_id in workspace_object_ids {
-            let Some(mut workspace) = resource_id.try_grab(state) else {
-                continue;
-            };
-            workspace.sync(state, dispatcher);
+            ExtWorkspaceHandleV1::sync(resource_id, state, dispatcher);
         }
 
         if send_done {
-            self.send_event(ext_workspace_manager_v1::Event::Done, dispatcher);
+            id.rref(state)
+                .send_event(ext_workspace_manager_v1::Event::Done, dispatcher);
         }
     }
 
-    fn apply_pending_requests(&mut self, state: &mut State) -> (Vec<crate::state::OutputId>, bool) {
-        let requests = std::mem::take(&mut self.pending_requests);
+    fn apply_pending_requests(
+        id: Resolved<ExtWorkspaceManagerV1Id>,
+        state: &mut State,
+    ) -> (Vec<crate::state::OutputId>, bool) {
+        let requests = std::mem::take(&mut id.ref_mut(state).pending_requests);
         let had_requests = !requests.is_empty();
         let mut affected_outputs = Vec::new();
         for request in requests {
@@ -273,21 +283,27 @@ impl ExtWorkspaceManagerV1 {
     /// still owns the proxies. They stay in the client map until it sends
     /// `destroy`. Clearing the maps keeps a later sync from touching them
     /// through this manager.
-    fn stop(&mut self, client: &mut Client, state: &mut State, dispatcher: &mut ClientDispatcher) {
-        self.send_event(ext_workspace_manager_v1::Event::Finished, dispatcher);
-        self.group_handles.clear();
-        self.workspace_handles.clear();
-        client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+    fn stop(
+        id: Resolved<ExtWorkspaceManagerV1Id>,
+        client: &mut Client,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+    ) {
+        let manager = id.ref_mut(state);
+        manager.send_event(ext_workspace_manager_v1::Event::Finished, dispatcher);
+        manager.group_handles.clear();
+        manager.workspace_handles.clear();
+        client.delete_id(&WlDisplay::default(), state, dispatcher, id.wayland_id().into());
     }
 }
 
-impl Object for ExtWorkspaceManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ExtWorkspaceManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -297,18 +313,21 @@ impl Object for ExtWorkspaceManagerV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Commit => {
-                let (affected_outputs, had_requests) = self.apply_pending_requests(state);
+                let (affected_outputs, had_requests) = Self::apply_pending_requests(this, state);
                 if !had_requests {
-                    self.send_event(ext_workspace_manager_v1::Event::Done, dispatcher);
+                    this.rref(state)
+                        .send_event(ext_workspace_manager_v1::Event::Done, dispatcher);
                     return Ok(());
                 }
                 publish_workspace_state_changed(state, dispatcher, affected_outputs);
             }
-            Stop => self.stop(client, state, dispatcher),
+            Stop => Self::stop(this, client, state, dispatcher),
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ExtWorkspaceManagerV1);
 
 #[cfg(test)]
 mod tests {
@@ -318,7 +337,6 @@ mod tests {
         super::ExtWorkspaceManagerV1,
         crate::{
             clients::{Arguments, Client, ClientId, ClientManagerAction, RawEvent, Resolved},
-            object::Object,
             protocol_generated::{
                 ExtWorkspaceGroupHandleV1Id, ExtWorkspaceHandleV1Id, ExtWorkspaceManagerV1Id,
                 WaylandId,
@@ -424,13 +442,10 @@ mod tests {
     fn stop(handles: &mut Handles, dispatcher: &mut Dispatcher) {
         let mut client_dispatcher = handles.client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(handles.manager_id.into());
-        let manager = handles
-            .state
-            .objects
-            .grab_object::<ExtWorkspaceManagerV1>(handles.manager.object_id());
-        manager
-            .on(
-                &mut handles.client,
+        handles
+            .client
+            .dispatch_request_for_tests(
+                handles.manager_id,
                 &mut handles.state,
                 empty_request(handles.manager_id, 1),
                 &mut client_dispatcher,
@@ -464,25 +479,19 @@ mod tests {
         stop(&mut handles, &mut dispatcher);
         {
             let mut client_dispatcher = handles.client.test_dispatcher(&mut dispatcher);
-            let workspace = handles
-                .state
-                .objects
-                .grab_object::<ExtWorkspaceHandleV1>(handles.workspace.object_id());
-            workspace
-                .on(
-                    &mut handles.client,
+            handles
+                .client
+                .dispatch_request_for_tests(
+                    handles.workspace_id,
                     &mut handles.state,
                     empty_request(handles.workspace_id, 1),
                     &mut client_dispatcher,
                 )
                 .unwrap();
-            let group = handles
-                .state
-                .objects
-                .grab_object::<ExtWorkspaceGroupHandleV1>(handles.group.object_id());
-            group
-                .on(
-                    &mut handles.client,
+            handles
+                .client
+                .dispatch_request_for_tests(
+                    handles.group_id,
                     &mut handles.state,
                     create_workspace_request(handles.group_id),
                     &mut client_dispatcher,
@@ -500,13 +509,10 @@ mod tests {
         {
             let mut client_dispatcher = handles.client.test_dispatcher(&mut dispatcher);
             client_dispatcher.set_requester_object_id_for_tests(handles.group_id.into());
-            let group = handles
-                .state
-                .objects
-                .grab_object::<ExtWorkspaceGroupHandleV1>(handles.group.object_id());
-            group
-                .on(
-                    &mut handles.client,
+            handles
+                .client
+                .dispatch_request_for_tests(
+                    handles.group_id,
                     &mut handles.state,
                     empty_request(handles.group_id, 1),
                     &mut client_dispatcher,
@@ -516,13 +522,10 @@ mod tests {
         {
             let mut client_dispatcher = handles.client.test_dispatcher(&mut dispatcher);
             client_dispatcher.set_requester_object_id_for_tests(handles.workspace_id.into());
-            let workspace = handles
-                .state
-                .objects
-                .grab_object::<ExtWorkspaceHandleV1>(handles.workspace.object_id());
-            workspace
-                .on(
-                    &mut handles.client,
+            handles
+                .client
+                .dispatch_request_for_tests(
+                    handles.workspace_id,
                     &mut handles.state,
                     empty_request(handles.workspace_id, 0),
                     &mut client_dispatcher,
@@ -545,11 +548,13 @@ mod tests {
 
     fn sync_manager(handles: &mut Handles, dispatcher: &mut Dispatcher) {
         let mut client_dispatcher = handles.client.test_dispatcher(dispatcher);
-        let mut manager = handles
-            .state
-            .objects
-            .grab_object::<ExtWorkspaceManagerV1>(handles.manager.object_id());
-        manager.sync(&mut handles.client, &mut handles.state, &mut client_dispatcher, true);
+        ExtWorkspaceManagerV1::sync(
+            handles.manager,
+            &mut handles.client,
+            &mut handles.state,
+            &mut client_dispatcher,
+            true,
+        );
     }
 
     fn queued_events(dispatcher: &Dispatcher) -> Vec<Wire> {

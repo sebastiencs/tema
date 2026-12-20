@@ -2,15 +2,16 @@
 
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     output_management::{apply_configuration, ApplyKind, HeadRequest, HeadSettings},
     protocol_generated::{
         zwlr_output_configuration_v1, WaylandId, ZwlrOutputConfigurationHeadV1Id,
         ZwlrOutputConfigurationV1Id, ZwlrOutputHeadV1Id, ZwlrOutputManagerV1Id,
     },
-    state::{GrabbedObject, OutputId, State},
+    state::{OutputId, State},
     wayland_objects::{
         wl_display::WlDisplay, zwlr_output_configuration_head_v1::ZwlrOutputConfigurationHeadV1,
+        zwlr_output_manager_v1::ZwlrOutputManagerV1,
     },
 };
 
@@ -67,19 +68,29 @@ impl ZwlrOutputConfigurationV1 {
     }
 
     fn add_head(
-        &mut self,
+        id: Resolved<ZwlrOutputConfigurationV1Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         head: ZwlrOutputHeadV1Id,
         settings_id: Option<ZwlrOutputConfigurationHeadV1Id>,
     ) -> RequestResult {
-        if !self.check_unused(client, dispatcher) {
+        if !id.rref(state).check_unused(client, dispatcher) {
             return Ok(());
         }
         let head = client.resolve_or_disconnect(head, state, dispatcher)?;
-        if self.heads.iter().any(|configured| configured.head == head) {
-            self.violation(
+        let (already_configured, manager) = {
+            let config = id.rref(state);
+            (
+                config
+                    .heads
+                    .iter()
+                    .any(|configured| configured.head == head),
+                config.manager,
+            )
+        };
+        if already_configured {
+            id.rref(state).violation(
                 client,
                 dispatcher,
                 Error::AlreadyConfiguredHead,
@@ -90,45 +101,54 @@ impl ZwlrOutputConfigurationV1 {
         // A head of another manager names no output here (DEFAULT, no spec error fits).
         let output_id = {
             let head = head.rref(state);
-            (head.manager() == self.manager)
+            (head.manager() == manager)
                 .then(|| head.output_id())
                 .flatten()
         };
-        let settings = settings_id.map(|id| {
+        let settings = settings_id.map(|settings_id| {
             client
-                .insert_object(state, ZwlrOutputConfigurationHeadV1::new(id, head, output_id))
+                .insert_object(
+                    state,
+                    ZwlrOutputConfigurationHeadV1::new(settings_id, head, output_id),
+                )
                 .0
         });
-        self.heads
+        id.ref_mut(state)
+            .heads
             .push(ConfiguredHead { head, output_id, settings });
         Ok(())
     }
 
     fn evaluate(
-        &mut self,
+        id: Resolved<ZwlrOutputConfigurationV1Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         kind: ApplyKind,
     ) {
-        if !self.check_unused(client, dispatcher) {
+        if !id.rref(state).check_unused(client, dispatcher) {
             return;
         }
-        self.used = true;
-        let Some(mut manager) = self.manager.try_grab(state) else {
-            self.send_event(Event::Cancelled, dispatcher);
-            return;
+        let (manager, config_serial) = {
+            let config = id.ref_mut(state);
+            config.used = true;
+            (config.manager, config.serial)
         };
-        manager.sync(client, state, dispatcher, false);
-        let serial = manager.serial();
-        let live = manager.live_head_outputs(state);
-        drop(manager);
-        if serial != self.serial {
-            self.send_event(Event::Cancelled, dispatcher);
+        if manager.try_ref(state).is_none() {
+            id.rref(state).send_event(Event::Cancelled, dispatcher);
+            return;
+        }
+        ZwlrOutputManagerV1::sync(manager, client, state, dispatcher, false);
+        let (serial, live) = {
+            let m = manager.rref(state);
+            (m.serial(), m.live_head_outputs(state))
+        };
+        if serial != config_serial {
+            id.rref(state).send_event(Event::Cancelled, dispatcher);
             return;
         }
         if let Some(missing) = live.iter().find(|output_id| {
-            !self
+            !id.rref(state)
                 .heads
                 .iter()
                 .any(|head| head.output_id == Some(**output_id))
@@ -138,7 +158,7 @@ impl ZwlrOutputConfigurationV1 {
                 .try_get(*missing)
                 .map(|output| output.name.clone())
                 .unwrap_or_default();
-            self.violation(
+            id.rref(state).violation(
                 client,
                 dispatcher,
                 Error::UnconfiguredHead,
@@ -146,7 +166,8 @@ impl ZwlrOutputConfigurationV1 {
             );
             return;
         }
-        let requests: Vec<HeadRequest> = self
+        let requests: Vec<HeadRequest> = id
+            .rref(state)
             .heads
             .iter()
             .filter_map(|head| {
@@ -160,22 +181,22 @@ impl ZwlrOutputConfigurationV1 {
             })
             .collect();
         match apply_configuration(state, dispatcher, &requests, kind) {
-            Ok(()) => self.send_event(Event::Succeeded, dispatcher),
+            Ok(()) => id.rref(state).send_event(Event::Succeeded, dispatcher),
             Err(failure) => {
                 log::info!("output configuration {kind:?} failed: {failure:?}");
-                self.send_event(Event::Failed, dispatcher);
+                id.rref(state).send_event(Event::Failed, dispatcher);
             }
         }
     }
 }
 
-impl Object for ZwlrOutputConfigurationV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwlrOutputConfigurationV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -183,12 +204,15 @@ impl Object for ZwlrOutputConfigurationV1 {
     ) -> RequestResult {
         use zwlr_output_configuration_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
-            EnableHead { id, head } => self.add_head(client, state, dispatcher, head, Some(id))?,
-            DisableHead { head } => self.add_head(client, state, dispatcher, head, None)?,
-            Apply => self.evaluate(client, state, dispatcher, ApplyKind::Apply),
-            Test => self.evaluate(client, state, dispatcher, ApplyKind::Test),
+            EnableHead { id, head } => {
+                Self::add_head(this, client, state, dispatcher, head, Some(id))?
+            }
+            DisableHead { head } => Self::add_head(this, client, state, dispatcher, head, None)?,
+            Apply => Self::evaluate(this, client, state, dispatcher, ApplyKind::Apply),
+            Test => Self::evaluate(this, client, state, dispatcher, ApplyKind::Test),
             Destroy => {
-                for head in std::mem::take(&mut self.heads) {
+                let heads = std::mem::take(&mut this.ref_mut(state).heads);
+                for head in heads {
                     if let Some(settings) = head.settings {
                         if client.contains_object(settings.wayland_id(), state) {
                             client.delete_id(
@@ -200,12 +224,19 @@ impl Object for ZwlrOutputConfigurationV1 {
                         }
                     }
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwlrOutputConfigurationV1);
 
 #[cfg(test)]
 mod tests {
@@ -215,7 +246,7 @@ mod tests {
             globals::Global,
             object::{IdToObject, RequestResult},
             protocol_generated::{
-                NewId, ZwlrOutputConfigurationHeadV1Id, ZwlrOutputConfigurationV1Id,
+                NewId, WaylandId, ZwlrOutputConfigurationHeadV1Id, ZwlrOutputConfigurationV1Id,
                 ZwlrOutputManagerV1Id,
             },
             runner::Dispatcher,
@@ -357,7 +388,7 @@ mod tests {
 
     fn dispatch(
         fixture: &mut Fixture,
-        object: ObjectId,
+        _object: ObjectId,
         wire_id: u32,
         request_id: u16,
         words: &[u32],
@@ -365,8 +396,8 @@ mod tests {
         let request = request(wire_id, request_id, words);
         let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(wire_id.into());
-        fixture.state.objects.grab(object).on(
-            &mut fixture.client,
+        fixture.client.dispatch_request_for_tests(
+            WaylandId::from(wire_id),
             &mut fixture.state,
             request,
             &mut client_dispatcher,

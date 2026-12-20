@@ -6,9 +6,9 @@ use std::{
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     drm::request_output,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{zwlr_gamma_control_v1, Constants, WaylandId, ZwlrGammaControlV1Id},
-    state::{GrabbedObject, OutputId, State},
+    state::{OutputId, State},
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -59,62 +59,79 @@ impl ZwlrGammaControlV1 {
         self.output_id
     }
 
-    fn release_gamma(&mut self, state: &mut State) -> Option<OutputId> {
-        let Some(output_id) = self.output_id.take() else {
-            return None;
-        };
+    fn release_gamma(id: Resolved<ZwlrGammaControlV1Id>, state: &mut State) -> Option<OutputId> {
+        let control = id.try_ref_mut(state)?;
+        let output_id = control.output_id.take()?;
+        let gamma_object = control.gamma_object;
         let reset_applied = state.set_output_gamma_lut(output_id, None).is_ok();
-        if let Some(gamma_object) = self.gamma_object {
+        if let Some(gamma_object) = gamma_object {
             state.clear_gamma_control_owner(output_id, gamma_object);
         }
         reset_applied.then_some(output_id)
     }
 
-    fn release_gamma_and_schedule(&mut self, state: &mut State, dispatcher: &mut ClientDispatcher) {
-        let Some(output_id) = self.release_gamma(state) else {
+    fn release_gamma_and_schedule(
+        id: Resolved<ZwlrGammaControlV1Id>,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+    ) {
+        let Some(output_id) = Self::release_gamma(id, state) else {
             return;
         };
         request_output(state, output_id, dispatcher);
     }
 
-    pub fn invalidate(&mut self, state: &mut State, dispatcher: &mut ClientDispatcher) {
-        self.release_gamma_and_schedule(state, dispatcher);
-        self.send_failed(dispatcher);
+    pub(crate) fn invalidate(
+        id: Resolved<ZwlrGammaControlV1Id>,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+    ) {
+        if id.try_ref(state).is_none() {
+            return;
+        }
+        Self::release_gamma_and_schedule(id, state, dispatcher);
+        if let Some(control) = id.try_ref(state) {
+            control.send_failed(dispatcher);
+        }
     }
 
     fn set_gamma_from_fd(
-        &mut self,
+        id: Resolved<ZwlrGammaControlV1Id>,
         client: &mut Client,
         state: &mut State,
         fd: Rc<OwnedFd>,
         dispatcher: &mut ClientDispatcher,
     ) {
         let Ok(fd) = Rc::try_unwrap(fd) else {
-            self.invalidate(state, dispatcher);
+            Self::invalidate(id, state, dispatcher);
             return;
         };
-        let mut file = std::fs::File::from(fd);
+        let file = std::fs::File::from(fd);
         if set_nonblocking(file.as_raw_fd()).is_err() {
-            self.invalidate(state, dispatcher);
+            Self::invalidate(id, state, dispatcher);
             return;
         }
-        let Some(output_id) = self.output_id else {
-            self.send_failed(dispatcher);
-            return;
+        let (output_id, gamma_size) = {
+            let control = id.rref(state);
+            let Some(output_id) = control.output_id else {
+                control.send_failed(dispatcher);
+                return;
+            };
+            (output_id, control.gamma_size)
         };
-        let expected_entries = self.gamma_size as usize * 3;
+        let expected_entries = gamma_size as usize * 3;
         let expected_bytes = expected_entries * std::mem::size_of::<u16>();
         let mut bytes = vec![0u8; expected_bytes];
         let n_read =
             unsafe { libc::pread(file.as_raw_fd(), bytes.as_mut_ptr().cast(), expected_bytes, 0) };
         if n_read < 0 {
-            self.invalidate(state, dispatcher);
+            Self::invalidate(id, state, dispatcher);
             return;
         }
         if n_read as usize != expected_bytes {
             client.protocol_violation_disconnect(
                 dispatcher,
-                self.id.into(),
+                id.wayland_id().into(),
                 zwlr_gamma_control_v1::Error::InvalidGamma as u32,
                 "gamma table size does not match advertised gamma size",
             );
@@ -130,13 +147,13 @@ impl ZwlrGammaControlV1 {
             )
         };
         if extra_read < 0 {
-            self.invalidate(state, dispatcher);
+            Self::invalidate(id, state, dispatcher);
             return;
         }
         if extra_read != 0 {
             client.protocol_violation_disconnect(
                 dispatcher,
-                self.id.into(),
+                id.wayland_id().into(),
                 zwlr_gamma_control_v1::Error::InvalidGamma as u32,
                 "gamma table size does not match advertised gamma size",
             );
@@ -147,7 +164,7 @@ impl ZwlrGammaControlV1 {
             .chunks_exact(2)
             .map(|chunk| u16::from_ne_bytes([chunk[0], chunk[1]]))
             .collect::<Vec<_>>();
-        let ramp_size = self.gamma_size as usize;
+        let ramp_size = gamma_size as usize;
         let (red, rest) = raw.split_at(ramp_size);
         let (green, blue) = rest.split_at(ramp_size);
         let mut interleaved = Vec::with_capacity(raw.len());
@@ -161,7 +178,7 @@ impl ZwlrGammaControlV1 {
             .set_output_gamma_lut(output_id, Some(interleaved))
             .is_err()
         {
-            self.invalidate(state, dispatcher);
+            Self::invalidate(id, state, dispatcher);
             return;
         }
 
@@ -169,13 +186,13 @@ impl ZwlrGammaControlV1 {
     }
 }
 
-impl Object for ZwlrGammaControlV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwlrGammaControlV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -185,20 +202,27 @@ impl Object for ZwlrGammaControlV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                self.release_gamma_and_schedule(state, dispatcher);
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                Self::release_gamma_and_schedule(this, state, dispatcher);
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
-            SetGamma { fd } => self.set_gamma_from_fd(client, state, fd, dispatcher),
+            SetGamma { fd } => Self::set_gamma_from_fd(this, client, state, fd, dispatcher),
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
+        id: Resolved<Self::Id>,
         _client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        self.release_gamma_and_schedule(state, dispatcher);
+        Self::release_gamma_and_schedule(id, state, dispatcher);
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwlrGammaControlV1);
