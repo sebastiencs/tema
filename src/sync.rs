@@ -129,7 +129,7 @@ impl AcquireSync {
                 0,
                 false,
                 false,
-                true,
+                false,
             ) {
                 Ok(_) => true,
                 Err(error) => {
@@ -172,9 +172,12 @@ impl AcquireSync {
                     return Err(io::Error::last_os_error());
                 }
                 let eventfd = unsafe { OwnedFd::from_raw_fd(raw) };
-                timeline
-                    .drm()
-                    .syncobj_eventfd(timeline.handle(), *point, eventfd.as_fd(), true)?;
+                timeline.drm().syncobj_eventfd(
+                    timeline.handle(),
+                    *point,
+                    eventfd.as_fd(),
+                    false,
+                )?;
                 Ok(Some(AcquireWaitFd::Eventfd(eventfd)))
             }
         }
@@ -275,11 +278,30 @@ fn poll_fd_ready(fd: std::os::fd::BorrowedFd<'_>, timeout_ms: i32) -> bool {
     ready > 0 && (pfd.revents & libc::POLLIN) != 0
 }
 
+pub(crate) const SYNC_FILE_CPU_WAIT_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(2);
+
 /// Last-resort correctness fallback when the renderer cannot wait on the native fence.
 pub(crate) fn wait_sync_file_cpu(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
+    wait_sync_file_cpu_timeout(fd, SYNC_FILE_CPU_WAIT_TIMEOUT)
+}
+
+pub(crate) fn wait_sync_file_cpu_timeout(
+    fd: std::os::fd::BorrowedFd<'_>,
+    timeout: std::time::Duration,
+) -> io::Result<()> {
+    let now = std::time::Instant::now();
+    let deadline = now.checked_add(timeout).unwrap_or(now);
     loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let timeout_ms: i32 = if remaining.is_zero() {
+            0
+        } else {
+            let millis = remaining.as_millis().min(i32::MAX as u128) as i32;
+            millis.max(1)
+        };
         let mut pfd = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        let ready = unsafe { libc::poll(&mut pfd, 1, -1) };
+        let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
         if ready < 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {
@@ -287,12 +309,21 @@ pub(crate) fn wait_sync_file_cpu(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<
             }
             return Err(error);
         }
+        if ready == 0 {
+            if std::time::Instant::now() >= deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "sync file wait timed out"));
+            }
+            continue;
+        }
         if (pfd.revents & libc::POLLNVAL) != 0 {
             return Err(io::Error::from_raw_os_error(libc::EBADF));
         }
         // An errored fence reports POLLERR/POLLHUP: it is signaled and will never set POLLIN.
         if (pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
             return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "sync file wait timed out"));
         }
     }
 }
@@ -514,5 +545,34 @@ mod tests {
         assert!(d.test_has_queued_action::<IoUringAction>(|a| {
             matches!(a, IoUringAction::PollRemove { .. })
         }));
+    }
+
+    #[test]
+    fn wait_sync_file_cpu_timeout_returns_timed_out_on_unready_fd() {
+        let (read, _write) = pipe_read_end();
+        let err = wait_sync_file_cpu_timeout(read.as_fd(), std::time::Duration::from_millis(20))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn wait_sync_file_cpu_timeout_succeeds_immediately_when_ready() {
+        let (read, write) = pipe_read_end();
+        assert_eq!(nix::unistd::write(write.as_fd(), &[1u8]).unwrap(), 1);
+        wait_sync_file_cpu_timeout(read.as_fd(), std::time::Duration::ZERO).unwrap();
+    }
+
+    #[test]
+    fn wait_sync_file_cpu_timeout_succeeds_on_pollhup() {
+        let (read, write) = pipe_read_end();
+        drop(write);
+        wait_sync_file_cpu_timeout(read.as_fd(), std::time::Duration::from_millis(20)).unwrap();
+    }
+
+    #[test]
+    fn wait_sync_file_cpu_timeout_zero_on_unready_fd_times_out() {
+        let (read, _write) = pipe_read_end();
+        let err = wait_sync_file_cpu_timeout(read.as_fd(), std::time::Duration::ZERO).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 }
