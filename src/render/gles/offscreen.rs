@@ -135,14 +135,21 @@ impl TextureFrameBuffer {
 /// as a FlipY output framebuffer.
 #[derive(Debug)]
 pub(crate) struct OffscreenColorTarget {
+    pub(super) device_id: RenderDeviceId,
     framebuffer: TextureFrameBuffer,
     /// FP16 intermediate for translucent HDR pixels. Reused while the size matches.
     linear_blend: std::cell::RefCell<super::resources::LinearBlendSlot>,
 }
 
 impl OffscreenColorTarget {
-    pub(super) fn new(context: Rc<EglContextHandle>, width: i32, height: i32) -> Option<Self> {
+    pub(super) fn new(
+        context: Rc<EglContextHandle>,
+        device_id: RenderDeviceId,
+        width: i32,
+        height: i32,
+    ) -> Option<Self> {
         TextureFrameBuffer::new(context, width, height).map(|framebuffer| Self {
+            device_id,
             framebuffer,
             linear_blend: std::cell::RefCell::new(super::resources::LinearBlendSlot::Empty),
         })

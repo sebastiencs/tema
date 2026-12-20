@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     os::fd::{AsRawFd, OwnedFd},
     rc::Rc,
 };
@@ -23,7 +24,7 @@ use {
         region::{DamageRegion, RectI},
         render::{
             shadow_geometry, BlurVisualStyle, EffectElement, FrameElement, OutputFrameRecipe,
-            RenderCompletion, RenderDeviceId, RendererError, Texture, TextureSource,
+            RenderCompletion, RenderDeviceId, RenderFrame, RendererError, Texture, TextureSource,
         },
         state::RootSurfaceClip,
         transform::{Mat3, OutputPresentationTransform},
@@ -46,7 +47,7 @@ pub(super) struct GlesDraw<'a> {
 }
 
 impl EglFrameBuffer {
-    fn blur_format(&self) -> TextureBufferFormat {
+    pub(super) fn blur_format(&self) -> TextureBufferFormat {
         if self.render_buffer.format.kind == FormatKind::Rgb10 {
             TextureBufferFormat::Rgb10A2
         } else {
@@ -80,185 +81,194 @@ impl EglFrameBuffer {
         }
     }
 
-    fn output_bounds(&self) -> Option<RectI> {
-        RectI::new(0, 0, self.width, self.height)
-    }
-
-    fn clear_damage(
-        &self,
-        damage: &DamageRegion,
-        preserve_contents: bool,
-        output_transform: OutputPresentationTransform,
-        clear_color: Option<[f32; 4]>,
-    ) {
-        let Some(output_bounds) = self.output_bounds() else {
-            return;
-        };
-        let effective =
-            crate::render::effective_frame_damage(damage, output_bounds, preserve_contents);
-
-        unsafe {
-            gl::BindFramebuffer(gl::FRAMEBUFFER as _, self.framebuffer_object);
-            gl::Viewport(0, 0, self.width, self.height);
-            match clear_color {
-                Some([red, green, blue, alpha]) => gl::ClearColor(red, green, blue, alpha),
-                None => set_output_clear_color(),
-            }
-            gl::BlendFunc(gl::ONE as _, gl::ONE_MINUS_SRC_ALPHA as _);
-        }
-
-        if crate::render::should_full_clear(&effective, output_bounds, preserve_contents) {
-            unsafe {
-                gl::Disable(gl::SCISSOR_TEST as _);
-                gl::Clear(gl::COLOR_BUFFER_BIT as _);
-                gl::Flush();
-            }
-            return;
-        }
-
-        unsafe {
-            gl::Enable(gl::SCISSOR_TEST as _);
-            for rect in effective.rects() {
-                gl::Scissor(
-                    rect.x,
-                    scissor_y(self.height, *rect, output_transform),
-                    rect.width,
-                    rect.height,
-                );
-                gl::Clear(gl::COLOR_BUFFER_BIT as _);
-            }
-            gl::Disable(gl::SCISSOR_TEST as _);
-            gl::Flush();
-        }
-    }
-
     pub fn clear_with(&self, _r: f32, _g: f32, _b: f32, _a: f32) {
         // let ops = self.take_render_ops();
         // self.render(ops, Some(&Color { r, g, b, a }));
     }
+}
 
-    fn finish_render(
-        &self,
-        render_sync_mode: RenderSyncMode,
-    ) -> Result<RenderCompletion, RendererError> {
-        match render_sync_mode {
-            RenderSyncMode::ExplicitInFence => match self.export_native_render_fence() {
-                Ok(in_fence_fd) => {
-                    if crate::logger::ENABLE_NOISY_LOG {
-                        log::debug!(
-                            "egl finish_render: exported explicit render fence fd={}",
-                            in_fence_fd.as_raw_fd()
-                        );
-                    }
-                    Ok(RenderCompletion::explicit(in_fence_fd))
-                }
-                Err(error) => {
-                    if self.context.note_egl_error(&error) {
-                        return Err(RendererError::DeviceLost);
-                    }
-                    log::warn!(
-                        "egl finish_render: explicit fence export failed, falling back to glFinish: {:?}",
-                        error
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_target_framebuffer(
+    context: &Rc<EglContextHandle>,
+    programs: &Rc<GlesPrograms>,
+    device_id: RenderDeviceId,
+    framebuffer_object: gl::GLuint,
+    width: i32,
+    height: i32,
+    linear_blend_slot: &RefCell<LinearBlendSlot>,
+    target_blur_format: TextureBufferFormat,
+    default_clear_color: [f32; 4],
+    frame: &RenderFrame<'_>,
+) -> Result<RenderCompletion, RendererError> {
+    let Some(target_bounds) = RectI::new(0, 0, width, height) else {
+        return Err(RendererError::RenderFailed);
+    };
+    let effective_damage =
+        crate::render::effective_frame_damage(frame.damage, target_bounds, frame.preserve_contents);
+    clear_target_damage(
+        framebuffer_object,
+        width,
+        height,
+        target_bounds,
+        &effective_damage,
+        frame.preserve_contents,
+        frame.presentation_transform,
+        frame.clear_color.unwrap_or(default_clear_color),
+    );
+
+    if frame.recipe.is_empty() {
+        return finish_render(context, frame.sync_mode);
+    }
+
+    let projection = crate::transform::output_projection(
+        width as f32,
+        height as f32,
+        frame.presentation_transform,
+    );
+    if let Some(output_tf) = frame.linear_blend {
+        if render_linear_blend(
+            context,
+            programs,
+            device_id,
+            linear_blend_slot,
+            framebuffer_object,
+            width,
+            height,
+            frame.recipe,
+            projection,
+            &effective_damage,
+            frame.presentation_transform,
+            output_tf,
+            frame.blur_reference,
+            target_blur_format,
+        ) {
+            return finish_render(context, frame.sync_mode);
+        }
+    }
+
+    let (ref_w, ref_h) = frame.blur_reference.unwrap_or((width, height));
+    let draw = GlesDraw {
+        context: Rc::clone(context),
+        programs,
+        device_id,
+        width: ref_w,
+        height: ref_h,
+        linear_blend: None,
+        blur_format: target_blur_format,
+        skip_effects: false,
+    };
+    draw.render_frame_elements_to_target(
+        framebuffer_object,
+        width,
+        height,
+        &frame.recipe.elements,
+        projection,
+        &effective_damage,
+        frame.presentation_transform,
+    );
+
+    finish_render(context, frame.sync_mode)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clear_target_damage(
+    framebuffer_object: gl::GLuint,
+    width: i32,
+    height: i32,
+    target_bounds: RectI,
+    effective_damage: &DamageRegion,
+    preserve_contents: bool,
+    output_transform: OutputPresentationTransform,
+    clear_color: [f32; 4],
+) {
+    unsafe {
+        gl::BindFramebuffer(gl::FRAMEBUFFER as _, framebuffer_object);
+        gl::Viewport(0, 0, width, height);
+        let [red, green, blue, alpha] = clear_color;
+        gl::ClearColor(red, green, blue, alpha);
+        gl::BlendFunc(gl::ONE as _, gl::ONE_MINUS_SRC_ALPHA as _);
+    }
+
+    if crate::render::should_full_clear(effective_damage, target_bounds, preserve_contents) {
+        unsafe {
+            gl::Disable(gl::SCISSOR_TEST as _);
+            gl::Clear(gl::COLOR_BUFFER_BIT as _);
+            gl::Flush();
+        }
+        return;
+    }
+
+    unsafe {
+        gl::Enable(gl::SCISSOR_TEST as _);
+        for rect in effective_damage.rects() {
+            gl::Scissor(
+                rect.x,
+                scissor_y(height, *rect, output_transform),
+                rect.width,
+                rect.height,
+            );
+            gl::Clear(gl::COLOR_BUFFER_BIT as _);
+        }
+        gl::Disable(gl::SCISSOR_TEST as _);
+        gl::Flush();
+    }
+}
+
+fn finish_render(
+    context: &EglContextHandle,
+    render_sync_mode: RenderSyncMode,
+) -> Result<RenderCompletion, RendererError> {
+    match render_sync_mode {
+        RenderSyncMode::ExplicitInFence => match export_native_render_fence(context) {
+            Ok(in_fence_fd) => {
+                if crate::logger::ENABLE_NOISY_LOG {
+                    log::debug!(
+                        "egl finish_render: exported explicit render fence fd={}",
+                        in_fence_fd.as_raw_fd()
                     );
-                    unsafe { gl::Finish() };
-                    Ok(RenderCompletion::blocking_fallback())
                 }
-            },
-            RenderSyncMode::BlockingFinishFallback => {
+                Ok(RenderCompletion::explicit(in_fence_fd))
+            }
+            Err(error) => {
+                if context.note_egl_error(&error) {
+                    return Err(RendererError::DeviceLost);
+                }
+                log::warn!(
+                    "egl finish_render: explicit fence export failed, falling back to glFinish: {:?}",
+                    error
+                );
                 unsafe { gl::Finish() };
                 Ok(RenderCompletion::blocking_fallback())
             }
+        },
+        RenderSyncMode::BlockingFinishFallback => {
+            unsafe { gl::Finish() };
+            Ok(RenderCompletion::blocking_fallback())
         }
     }
+}
 
-    fn export_native_render_fence(&self) -> Result<OwnedFd, egl::Error> {
-        let sync = self.context.egl.create_sync_khr(
-            self.context.display,
-            EGL_SYNC_NATIVE_FENCE_ANDROID,
-            &[egl::NONE],
-        )?;
-        unsafe { gl::Flush() };
-        let fence_fd = self
-            .context
-            .egl
-            .dup_native_fence_fd_android(self.context.display, sync);
-        let destroy_result = self
-            .context
-            .egl
-            .destroy_sync_khr(self.context.display, sync);
-        if let Err(destroy_error) = destroy_result {
-            if self.context.note_egl_error(&destroy_error) {
-                if let Err(dup_error) = &fence_fd {
-                    self.context.note_egl_error(dup_error);
-                }
-                return Err(destroy_error);
+fn export_native_render_fence(context: &EglContextHandle) -> Result<OwnedFd, egl::Error> {
+    let sync = context.egl.create_sync_khr(
+        context.display,
+        EGL_SYNC_NATIVE_FENCE_ANDROID,
+        &[egl::NONE],
+    )?;
+    unsafe { gl::Flush() };
+    let fence_fd = context
+        .egl
+        .dup_native_fence_fd_android(context.display, sync);
+    let destroy_result = context.egl.destroy_sync_khr(context.display, sync);
+    if let Err(destroy_error) = destroy_result {
+        if context.note_egl_error(&destroy_error) {
+            if let Err(dup_error) = &fence_fd {
+                context.note_egl_error(dup_error);
             }
-            log::warn!("egl destroy_sync_khr failed after fence export: {:?}", destroy_error);
+            return Err(destroy_error);
         }
-        fence_fd
+        log::warn!("egl destroy_sync_khr failed after fence export: {:?}", destroy_error);
     }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn render(
-        &self,
-        recipe: &OutputFrameRecipe,
-        projection: Mat3,
-        render_sync_mode: RenderSyncMode,
-        damage: &DamageRegion,
-        preserve_contents: bool,
-        output_transform: OutputPresentationTransform,
-        clear_color: Option<[f32; 4]>,
-        linear_blend: Option<crate::color::TransferFunction>,
-        blur_reference: Option<(i32, i32)>,
-    ) -> Result<RenderCompletion, RendererError> {
-        let effective_damage = self
-            .output_bounds()
-            .map(|bounds| crate::render::effective_frame_damage(damage, bounds, preserve_contents))
-            .unwrap_or_else(|| damage.clone());
-        self.clear_damage(&effective_damage, preserve_contents, output_transform, clear_color);
-
-        if recipe.is_empty() {
-            return self.finish_render(render_sync_mode);
-        }
-
-        if let Some(output_tf) = linear_blend {
-            if render_linear_blend(
-                &self.context,
-                &self.programs,
-                self.device_id,
-                &self.linear_blend,
-                self.framebuffer_object,
-                self.width,
-                self.height,
-                recipe,
-                projection,
-                &effective_damage,
-                output_transform,
-                output_tf,
-                blur_reference,
-                self.blur_format(),
-            ) {
-                return self.finish_render(render_sync_mode);
-            }
-        }
-
-        let mut draw = self.draw();
-        if let Some((width, height)) = blur_reference {
-            draw.width = width;
-            draw.height = height;
-        }
-        draw.render_frame_elements_to_target(
-            self.framebuffer_object,
-            self.width,
-            self.height,
-            &recipe.elements,
-            projection,
-            &effective_damage,
-            output_transform,
-        );
-
-        self.finish_render(render_sync_mode)
-    }
+    fence_fd
 }
 
 /// Draw translucent pixels into an FP16 linear buffer, then encode them onto

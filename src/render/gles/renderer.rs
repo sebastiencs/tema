@@ -343,7 +343,7 @@ impl Renderer for GlesRenderer {
         height: i32,
     ) -> Result<Box<dyn OffscreenTarget>, RendererError> {
         self.check_and_bind(RendererError::TargetFailed)?;
-        OffscreenColorTarget::new(self.context.handle(), width, height)
+        OffscreenColorTarget::new(self.context.handle(), self.context.device_id(), width, height)
             .map(|target| Box::new(target) as Box<dyn OffscreenTarget>)
             .ok_or(RendererError::TargetFailed)
     }
@@ -354,66 +354,45 @@ impl Renderer for GlesRenderer {
         frame: RenderFrame<'_>,
     ) -> Result<RenderCompletion, RendererError> {
         self.check_and_bind(RendererError::RenderFailed)?;
-        if let Some(framebuffer) = target.as_any_mut().downcast_mut::<EglFrameBuffer>() {
-            let projection = crate::transform::output_projection(
-                framebuffer.width as f32,
-                framebuffer.height as f32,
-                frame.presentation_transform,
-            );
-            let result = framebuffer.render(
-                frame.recipe,
-                projection,
-                frame.sync_mode,
-                frame.damage,
-                frame.preserve_contents,
-                frame.presentation_transform,
-                frame.clear_color,
-                frame.linear_blend,
-                frame.blur_reference,
+        if let Some(framebuffer) = target.as_any().downcast_ref::<EglFrameBuffer>() {
+            if framebuffer.device_id != self.context.device_id() {
+                log::error!("gles render target belongs to another device");
+                return Err(RendererError::RenderFailed);
+            }
+            let result = super::pipeline::render_target_framebuffer(
+                &framebuffer.context,
+                &framebuffer.programs,
+                framebuffer.device_id,
+                framebuffer.framebuffer_object,
+                framebuffer.width,
+                framebuffer.height,
+                &framebuffer.linear_blend,
+                framebuffer.blur_format(),
+                crate::render::OUTPUT_BACKGROUND,
+                &frame,
             );
             return self.clear_cache_on_device_lost(result);
         }
         let Some(offscreen) = target.as_any().downcast_ref::<OffscreenColorTarget>() else {
             return Err(RendererError::RenderFailed);
         };
-        let (reference_width, reference_height) = frame
-            .blur_reference
-            .unwrap_or((offscreen.width(), offscreen.height()));
-        let draw = self.draw(reference_width, reference_height);
-        if let Some(output_tf) = frame.linear_blend {
-            unsafe {
-                gl::BindFramebuffer(gl::FRAMEBUFFER as _, offscreen.framebuffer_object());
-                gl::Viewport(0, 0, offscreen.width(), offscreen.height());
-                gl::Disable(gl::SCISSOR_TEST as _);
-                gl::ClearColor(0.0, 0.0, 0.0, 0.0);
-                gl::Clear(gl::COLOR_BUFFER_BIT as _);
-            }
-            let projection = crate::transform::output_projection(
-                offscreen.width() as f32,
-                offscreen.height() as f32,
-                frame.presentation_transform,
-            );
-            if super::pipeline::render_linear_blend(
-                &draw.context,
-                draw.programs,
-                draw.device_id,
-                offscreen.linear_blend(),
-                offscreen.framebuffer_object(),
-                offscreen.width(),
-                offscreen.height(),
-                frame.recipe,
-                projection,
-                frame.damage,
-                frame.presentation_transform,
-                output_tf,
-                frame.blur_reference,
-                TextureBufferFormat::Rgba8,
-            ) {
-                return Ok(RenderCompletion::blocking_fallback());
-            }
+        if offscreen.device_id != self.context.device_id() {
+            log::error!("gles offscreen target belongs to another device");
+            return Err(RendererError::RenderFailed);
         }
-        offscreen.render_elements(&draw, &frame.recipe.elements, frame.presentation_transform);
-        Ok(RenderCompletion::blocking_fallback())
+        let result = super::pipeline::render_target_framebuffer(
+            &self.context.handle(),
+            &self.context.programs,
+            offscreen.device_id,
+            offscreen.framebuffer_object(),
+            offscreen.width(),
+            offscreen.height(),
+            offscreen.linear_blend(),
+            TextureBufferFormat::Rgba8,
+            [0.0, 0.0, 0.0, 0.0],
+            &frame,
+        );
+        self.clear_cache_on_device_lost(result)
     }
 
     fn readback(
@@ -426,6 +405,10 @@ impl Renderer for GlesRenderer {
         self.check_and_bind(RendererError::ReadbackFailed)?;
         let supports_read_format_bgra = self.context.supports_read_format_bgra();
         let read = if let Some(framebuffer) = target.as_any().downcast_ref::<EglFrameBuffer>() {
+            if framebuffer.device_id != self.context.device_id() {
+                log::error!("gles render target belongs to another device");
+                return Err(RendererError::ReadbackFailed);
+            }
             framebuffer.read_top_left(
                 rect.x,
                 rect.y,
@@ -436,6 +419,10 @@ impl Renderer for GlesRenderer {
                 supports_read_format_bgra,
             )
         } else if let Some(offscreen) = target.as_any().downcast_ref::<OffscreenColorTarget>() {
+            if offscreen.device_id != self.context.device_id() {
+                log::error!("gles offscreen target belongs to another device");
+                return Err(RendererError::ReadbackFailed);
+            }
             offscreen.read_rect(
                 rect.x,
                 rect.y,
