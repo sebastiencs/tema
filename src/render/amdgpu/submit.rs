@@ -14,17 +14,17 @@ use std::{
 use super::{
     device::AmdGpuDevice,
     ioctl::{
-        amdgpu_cs, amdgpu_ctx_alloc, amdgpu_ctx_free, amdgpu_info_uq_fw_areas_gfx,
-        amdgpu_userq_create, amdgpu_userq_free, amdgpu_userq_signal, amdgpu_userq_wait,
-        AmdGpuBoListEntry, AmdGpuBoListIn, AmdGpuCsChunk, AmdGpuCsChunkIb, AmdGpuCsChunkSem,
-        AmdGpuUserqFenceInfo, AmdGpuUserqMqdGfx11, AmdGpuUserqSignal, AmdGpuUserqWait,
-        AMDGPU_CHUNK_ID_BO_HANDLES, AMDGPU_CHUNK_ID_IB, AMDGPU_CHUNK_ID_SYNCOBJ_IN,
-        AMDGPU_CHUNK_ID_SYNCOBJ_OUT, AMDGPU_HW_IP_GFX,
+        amdgpu_cs_raw, amdgpu_ctx_alloc, amdgpu_ctx_free, amdgpu_info_uq_fw_areas_gfx,
+        amdgpu_userq_create, amdgpu_userq_free, amdgpu_userq_signal_raw, amdgpu_userq_wait_raw,
+        is_device_lost_errno, AmdGpuBoListEntry, AmdGpuBoListIn, AmdGpuCsChunk, AmdGpuCsChunkIb,
+        AmdGpuCsChunkSem, AmdGpuUserqFenceInfo, AmdGpuUserqMqdGfx11, AmdGpuUserqSignal,
+        AmdGpuUserqWait, AMDGPU_CHUNK_ID_BO_HANDLES, AMDGPU_CHUNK_ID_IB,
+        AMDGPU_CHUNK_ID_SYNCOBJ_IN, AMDGPU_CHUNK_ID_SYNCOBJ_OUT, AMDGPU_HW_IP_GFX,
         AMDGPU_USERQ_CREATE_FLAGS_QUEUE_PRIORITY_NORMAL_LOW,
     },
     memory::{BoDomain, GpuBo},
     pm4::Pm4Builder,
-    sync::SyncObj,
+    sync::{SyncObj, SyncPollStatus, SyncWaitError},
     va::VaZone,
 };
 
@@ -59,14 +59,38 @@ pub struct SubmitRequest<'a> {
     pub vm_timeline_point: u64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SubmitError {
+    DeviceLost(String),
+    Timeout(String),
+    Other(String),
+}
+
+impl std::fmt::Display for SubmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DeviceLost(msg) | Self::Timeout(msg) | Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl SubmitError {
+    pub fn is_terminal_loss(&self) -> bool {
+        matches!(self, Self::DeviceLost(_) | Self::Timeout(_))
+    }
+}
+
 pub struct PendingFrame {
     completion: SyncObj,
     resources: Option<Box<dyn Any>>,
+    skip_wait_on_drop: bool,
 }
 
 impl Drop for PendingFrame {
     fn drop(&mut self) {
-        if !self.completion.is_signaled() {
+        if !self.skip_wait_on_drop
+            && matches!(self.completion.poll_status(), SyncPollStatus::Pending)
+        {
             if let Err(err) = self.completion.wait_cpu(DRAIN_WAIT_TIMEOUT) {
                 log::warn!("PendingFrame dropped while unsignaled and wait failed: {err}");
             }
@@ -76,8 +100,21 @@ impl Drop for PendingFrame {
 }
 
 impl PendingFrame {
+    #[cfg(test)]
+    pub(crate) fn from_syncobj_for_test(completion: SyncObj) -> Self {
+        Self { completion, resources: None, skip_wait_on_drop: false }
+    }
+
+    pub fn poll_status(&self) -> SyncPollStatus {
+        self.completion.poll_status()
+    }
+
     pub fn is_signaled(&self) -> bool {
         self.completion.is_signaled()
+    }
+
+    pub fn wait_cpu_typed(&self, timeout: Duration) -> Result<(), SyncWaitError> {
+        self.completion.wait_cpu_typed(timeout)
     }
 
     pub fn wait_cpu(&self, timeout: Duration) -> Result<(), String> {
@@ -90,6 +127,12 @@ impl PendingFrame {
 
     pub fn syncobj_handle(&self) -> u32 {
         self.completion.handle()
+    }
+
+    /// Release retained resources immediately without blocking on a wedged/lost GPU fence.
+    pub fn abandon(mut self) {
+        self.skip_wait_on_drop = true;
+        self.resources.take();
     }
 }
 
@@ -133,15 +176,30 @@ impl QueueSubmitter {
         }
     }
 
+    pub fn mark_lost(&mut self) {
+        if let SubmitterInner::Userq(userq) = &mut self.inner {
+            userq.lost = true;
+        }
+    }
+
+    pub fn submit_typed(
+        &mut self,
+        request: &SubmitRequest<'_>,
+        retained: Box<dyn Any>,
+    ) -> Result<PendingFrame, SubmitError> {
+        match &mut self.inner {
+            SubmitterInner::Userq(userq) => userq.submit_typed(request, retained),
+            SubmitterInner::Cs(cs) => cs.submit_typed(request, retained),
+        }
+    }
+
     pub fn submit(
         &mut self,
         request: &SubmitRequest<'_>,
         retained: Box<dyn Any>,
     ) -> Result<PendingFrame, String> {
-        match &mut self.inner {
-            SubmitterInner::Userq(userq) => userq.submit(request, retained),
-            SubmitterInner::Cs(cs) => cs.submit(request, retained),
-        }
+        self.submit_typed(request, retained)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -331,6 +389,7 @@ struct UserqSubmitter {
     wptr_ptr: *mut u64,
     doorbell_ptr: *mut u64,
     next_wptr: u64,
+    lost: bool,
     // Keep queue-backing BOs below `queue_id` and `device` so `Drop::drop` frees
     // the queue via `AMDGPU_USERQ_OP_FREE` before any BO is unmapped/closed.
     _ring_bo: GpuBo,
@@ -343,10 +402,14 @@ struct UserqSubmitter {
 
 impl Drop for UserqSubmitter {
     fn drop(&mut self) {
-        if let Err(err) =
-            wait_user_fence(self.user_fence_ptr.cast_const(), self.next_wptr, DRAIN_WAIT_TIMEOUT)
-        {
-            log::warn!("AMDGPU USERQ drain on drop failed: {err}");
+        if !self.lost {
+            if let Err(err) = wait_user_fence(
+                self.user_fence_ptr.cast_const(),
+                self.next_wptr,
+                DRAIN_WAIT_TIMEOUT,
+            ) {
+                log::warn!("AMDGPU USERQ drain on drop failed: {err}");
+            }
         }
         if let Err(err) = amdgpu_userq_free(self.device.raw_fd(), self.queue_id) {
             log::warn!("AMDGPU_USERQ_OP_FREE failed for queue_id={}: {err}", self.queue_id);
@@ -475,6 +538,7 @@ impl UserqSubmitter {
             wptr_ptr,
             doorbell_ptr,
             next_wptr: 0,
+            lost: false,
             _ring_bo: ring_bo,
             _wptr_bo: wptr_bo,
             _rptr_bo: rptr_bo,
@@ -484,7 +548,7 @@ impl UserqSubmitter {
         })
     }
 
-    fn wait_ring_space(&self, needed_dwords: u64, timeout: Duration) -> Result<(), String> {
+    fn wait_ring_space(&self, needed_dwords: u64, timeout: Duration) -> Result<(), SubmitError> {
         let start = Instant::now();
         let mut spins = 0u32;
         loop {
@@ -493,10 +557,10 @@ impl UserqSubmitter {
                 return Ok(());
             }
             if start.elapsed() >= timeout {
-                return Err(format!(
+                return Err(SubmitError::Timeout(format!(
                     "timed out waiting for AMDGPU USERQ ring space (next_wptr={}, needed={needed_dwords}, completed={completed})",
                     self.next_wptr
-                ));
+                )));
             }
             if spins < 64 {
                 spins += 1;
@@ -507,16 +571,19 @@ impl UserqSubmitter {
         }
     }
 
-    fn submit(
+    fn submit_typed(
         &mut self,
         request: &SubmitRequest<'_>,
         retained: Box<dyn Any>,
-    ) -> Result<PendingFrame, String> {
-        validate_submit_request(request)?;
+    ) -> Result<PendingFrame, SubmitError> {
+        if self.lost {
+            return Err(SubmitError::DeviceLost("AMDGPU USERQ already lost".to_string()));
+        }
+        validate_submit_request(request).map_err(SubmitError::Other)?;
 
         let (read_bos, write_bos) =
             dedup_foreign_bos(request.foreign_read_bos, request.foreign_write_bos);
-        let completion = SyncObj::new(&self.device, false)?;
+        let completion = SyncObj::new(&self.device, false).map_err(SubmitError::Other)?;
 
         let tl_handles_storage = [self.device.vm_timeline_syncobj()];
         let tl_points_storage = [request.vm_timeline_point];
@@ -533,8 +600,19 @@ impl UserqSubmitter {
             request.wait_syncobjs,
             tl_handles,
             tl_points,
-        )?;
-        amdgpu_userq_wait(self.device.raw_fd(), &mut wait_args)?;
+        )
+        .map_err(SubmitError::Other)?;
+        if let Err(err) = amdgpu_userq_wait_raw(self.device.raw_fd(), &mut wait_args) {
+            let msg = format!(
+                "DRM_IOCTL_AMDGPU_USERQ_WAIT failed (waitq_id={}): {err}",
+                wait_args.waitq_id
+            );
+            if is_device_lost_errno(err.raw_os_error()) {
+                self.lost = true;
+                return Err(SubmitError::DeviceLost(msg));
+            }
+            return Err(SubmitError::Other(msg));
+        }
 
         let fences = if wait_args.num_fences == 0 {
             Vec::new()
@@ -542,7 +620,17 @@ impl UserqSubmitter {
             let count = wait_args.num_fences as usize;
             let mut fences = vec![AmdGpuUserqFenceInfo::default(); count];
             wait_args.out_fences = fences.as_mut_ptr() as u64;
-            amdgpu_userq_wait(self.device.raw_fd(), &mut wait_args)?;
+            if let Err(err) = amdgpu_userq_wait_raw(self.device.raw_fd(), &mut wait_args) {
+                let msg = format!(
+                    "DRM_IOCTL_AMDGPU_USERQ_WAIT failed (waitq_id={}): {err}",
+                    wait_args.waitq_id
+                );
+                if is_device_lost_errno(err.raw_os_error()) {
+                    self.lost = true;
+                    return Err(SubmitError::DeviceLost(msg));
+                }
+                return Err(SubmitError::Other(msg));
+            }
             fences.truncate(wait_args.num_fences as usize);
             fences
         };
@@ -556,16 +644,22 @@ impl UserqSubmitter {
         );
         let needed_dwords = builder.len() as u64;
         if needed_dwords > RING_USABLE_DWORDS {
-            return Err(format!(
+            return Err(SubmitError::Other(format!(
                 "USERQ submission packet size ({needed_dwords} dwords) exceeds RING_USABLE_DWORDS ({RING_USABLE_DWORDS})"
-            ));
+            )));
         }
 
         let completion_handle = [completion.handle()];
         let mut signal_args =
-            build_userq_signal_args(self.queue_id, &completion_handle, &read_bos, &write_bos)?;
+            build_userq_signal_args(self.queue_id, &completion_handle, &read_bos, &write_bos)
+                .map_err(SubmitError::Other)?;
 
-        self.wait_ring_space(needed_dwords, RING_SPACE_WAIT_TIMEOUT)?;
+        if let Err(err) = self.wait_ring_space(needed_dwords, RING_SPACE_WAIT_TIMEOUT) {
+            if err.is_terminal_loss() {
+                self.lost = true;
+            }
+            return Err(err);
+        }
 
         unsafe { write_ring_dwords(self.ring_ptr, self.next_wptr, builder.as_slice()) };
         self.next_wptr = final_next_wptr;
@@ -575,7 +669,15 @@ impl UserqSubmitter {
         fence(Ordering::SeqCst);
         unsafe { ptr::write_volatile(self.doorbell_ptr, final_next_wptr) };
 
-        if let Err(err) = amdgpu_userq_signal(self.device.raw_fd(), &mut signal_args) {
+        if let Err(err) = amdgpu_userq_signal_raw(self.device.raw_fd(), &mut signal_args) {
+            let msg = format!(
+                "DRM_IOCTL_AMDGPU_USERQ_SIGNAL failed (queue_id={}): {err}",
+                signal_args.queue_id
+            );
+            if is_device_lost_errno(err.raw_os_error()) {
+                self.lost = true;
+                return Err(SubmitError::DeviceLost(msg));
+            }
             if let Err(wait_err) = wait_user_fence(
                 self.user_fence_ptr.cast_const(),
                 final_next_wptr,
@@ -584,11 +686,19 @@ impl UserqSubmitter {
                 log::warn!(
                     "AMDGPU USERQ fallback poll after USERQ_SIGNAL error also failed: {wait_err}"
                 );
+                self.lost = true;
+                return Err(SubmitError::Timeout(format!(
+                    "{msg}; fallback wait failed: {wait_err}"
+                )));
             }
-            return Err(err);
+            return Err(SubmitError::Other(msg));
         }
 
-        Ok(PendingFrame { completion, resources: Some(retained) })
+        Ok(PendingFrame {
+            completion,
+            resources: Some(retained),
+            skip_wait_on_drop: false,
+        })
     }
 }
 
@@ -611,14 +721,14 @@ impl CsSubmitter {
         Ok(Self { device: Rc::clone(device), ctx_id })
     }
 
-    fn submit(
+    fn submit_typed(
         &mut self,
         request: &SubmitRequest<'_>,
         retained: Box<dyn Any>,
-    ) -> Result<PendingFrame, String> {
-        validate_submit_request(request)?;
+    ) -> Result<PendingFrame, SubmitError> {
+        validate_submit_request(request).map_err(SubmitError::Other)?;
 
-        let completion = SyncObj::new(&self.device, false)?;
+        let completion = SyncObj::new(&self.device, false).map_err(SubmitError::Other)?;
         let (read_bos, write_bos) =
             dedup_foreign_bos(request.foreign_read_bos, request.foreign_write_bos);
 
@@ -641,8 +751,9 @@ impl CsSubmitter {
         let bo_list_in = AmdGpuBoListIn {
             operation: 0,
             list_handle: 0,
-            bo_number: u32::try_from(entries.len())
-                .map_err(|_| "too many foreign BO handles for AMDGPU_CS".to_string())?,
+            bo_number: u32::try_from(entries.len()).map_err(|_| {
+                SubmitError::Other("too many foreign BO handles for AMDGPU_CS".to_string())
+            })?,
             bo_info_size: core::mem::size_of::<AmdGpuBoListEntry>() as u32,
             bo_info_ptr: if entries.is_empty() { 0 } else { entries.as_ptr() as u64 },
         };
@@ -668,8 +779,9 @@ impl CsSubmitter {
             });
         }
         if !wait_sems.is_empty() {
-            let wait_len = u32::try_from(wait_sems.len())
-                .map_err(|_| "too many wait syncobjs for AMDGPU_CS".to_string())?;
+            let wait_len = u32::try_from(wait_sems.len()).map_err(|_| {
+                SubmitError::Other("too many wait syncobjs for AMDGPU_CS".to_string())
+            })?;
             chunks.push(AmdGpuCsChunk {
                 chunk_id: AMDGPU_CHUNK_ID_SYNCOBJ_IN,
                 length_dw: wait_len,
@@ -686,9 +798,19 @@ impl CsSubmitter {
             .iter()
             .map(|chunk| (chunk as *const AmdGpuCsChunk) as u64)
             .collect();
-        amdgpu_cs(self.device.raw_fd(), self.ctx_id, 0, &chunk_ptrs)?;
+        if let Err(err) = amdgpu_cs_raw(self.device.raw_fd(), self.ctx_id, 0, &chunk_ptrs) {
+            let msg = format!("DRM_IOCTL_AMDGPU_CS failed (ctx_id={}): {err}", self.ctx_id);
+            if is_device_lost_errno(err.raw_os_error()) {
+                return Err(SubmitError::DeviceLost(msg));
+            }
+            return Err(SubmitError::Other(msg));
+        }
 
-        Ok(PendingFrame { completion, resources: Some(retained) })
+        Ok(PendingFrame {
+            completion,
+            resources: Some(retained),
+            skip_wait_on_drop: false,
+        })
     }
 }
 
@@ -878,6 +1000,19 @@ mod tests {
         assert!(
             validate_submit_request(&SubmitRequest { ib_dwords: 0x10_0000, ..base_req }).is_err()
         );
+    }
+
+    #[test]
+    fn submit_error_classifies_terminal_loss_and_errno() {
+        assert!(is_device_lost_errno(Some(libc::ECANCELED)));
+        assert!(is_device_lost_errno(Some(libc::ENODEV)));
+        assert!(!is_device_lost_errno(Some(libc::EINVAL)));
+        assert!(!is_device_lost_errno(Some(libc::ETIME)));
+        assert!(!is_device_lost_errno(None));
+
+        assert!(SubmitError::DeviceLost("lost".to_string()).is_terminal_loss());
+        assert!(SubmitError::Timeout("timeout".to_string()).is_terminal_loss());
+        assert!(!SubmitError::Other("other".to_string()).is_terminal_loss());
     }
 
     #[test]
