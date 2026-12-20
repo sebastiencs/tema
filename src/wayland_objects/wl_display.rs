@@ -1,8 +1,8 @@
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
-    object::{Object, Parser, RequestResult},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{wl_display, WaylandId, WlDisplayId},
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{wl_callback::WlCallback, wl_registry::WlRegistry},
 };
 
@@ -17,13 +17,13 @@ impl Default for WlDisplay {
     }
 }
 
-impl Object for WlDisplay {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WlDisplay {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        _this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         request: RawRequest,
@@ -35,7 +35,12 @@ impl Object for WlDisplay {
             Sync { callback } => {
                 let (resolved, callback) = client.insert_object(state, WlCallback::new(callback));
                 callback.done(crate::utils::monotonic_time_msec(), dispatcher);
-                client.delete_id(&self, state, dispatcher, resolved.wayland_id().into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    resolved.wayland_id().into(),
+                );
             }
             GetRegistry { registry } => {
                 let (resolved, _) = client.insert_object(state, WlRegistry::new(registry));
@@ -45,3 +50,5 @@ impl Object for WlDisplay {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WlDisplay);

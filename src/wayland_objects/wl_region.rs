@@ -1,9 +1,9 @@
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
-    object::{Object, Parser, RequestResult},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{wl_display, wl_region, WaylandId, WlRegionId},
     region::{RectI, RegionSpec, RegionValue},
-    state::{GrabbedObject, State},
+    state::State,
 };
 
 #[derive(Debug)]
@@ -22,31 +22,31 @@ impl WlRegion {
     }
 
     fn delete_self(
-        &self,
+        id: Resolved<WlRegionId>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
         use crate::wayland_objects::wl_display::WlDisplay;
-        client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+        client.delete_id(&WlDisplay::default(), state, dispatcher, id.wayland_id().into());
     }
 
-    fn reject_negative_extents(&self, dispatcher: &mut ClientDispatcher) {
+    fn reject_negative_extents(id: Resolved<WlRegionId>, dispatcher: &mut ClientDispatcher) {
         dispatcher.send_wl_display_error(
-            self.id.into(),
+            id.wayland_id().into(),
             wl_display::Error::InvalidMethod as u32,
             "wl_region rectangles must have non-negative width and height",
         );
     }
 }
 
-impl Object for WlRegion {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WlRegion {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -55,25 +55,27 @@ impl Object for WlRegion {
         use wl_region::Request::*;
 
         match client.parse::<Self>(req, dispatcher)? {
-            Destroy => self.delete_self(client, state, dispatcher),
+            Destroy => Self::delete_self(this, client, state, dispatcher),
             Add { x, y, width, height } => {
                 let Some(rect) = RectI::new(x, y, width, height) else {
-                    self.reject_negative_extents(dispatcher);
+                    Self::reject_negative_extents(this, dispatcher);
                     return Ok(());
                 };
-                self.spec.add_rect(rect);
+                this.ref_mut(state).spec.add_rect(rect);
             }
             Subtract { x, y, width, height } => {
                 let Some(rect) = RectI::new(x, y, width, height) else {
-                    self.reject_negative_extents(dispatcher);
+                    Self::reject_negative_extents(this, dispatcher);
                     return Ok(());
                 };
-                self.spec.subtract_rect(rect);
+                this.ref_mut(state).spec.subtract_rect(rect);
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WlRegion);
 
 #[cfg(test)]
 mod tests {

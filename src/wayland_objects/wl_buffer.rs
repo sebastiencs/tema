@@ -2,12 +2,12 @@ use std::rc::Rc;
 
 use crate::{
     buffer_content::BufferContent,
-    clients::{Client, ClientDispatcher, EventWriter, RawRequest},
+    clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     dmabuf::DmaBuf,
     drm::{Format, ARGB8888},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{wl_buffer, WaylandId, WlBufferId},
-    state::{GrabbedObject, State},
+    state::State,
 };
 
 pub use crate::buffer_content::{
@@ -87,13 +87,13 @@ impl WlBuffer {
     }
 }
 
-impl Object for WlBuffer {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WlBuffer {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -104,9 +104,16 @@ impl Object for WlBuffer {
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
                 // Surfaces still showing this buffer hold its BufferContent.
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WlBuffer);

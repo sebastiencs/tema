@@ -5,10 +5,10 @@ use std::{
 };
 
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
-    object::{Object, Parser, RequestResult},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{wl_shm, wl_shm_pool, WaylandId, WlShmPoolId},
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         wl_buffer::{NewWlBufferParams, WlBuffer},
         wl_display::WlDisplay,
@@ -92,13 +92,13 @@ impl WlShmPool {
     }
 }
 
-impl Object for WlShmPool {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WlShmPool {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -106,10 +106,10 @@ impl Object for WlShmPool {
     ) -> RequestResult {
         use wl_shm_pool::Request::*;
 
-        if self.mem.faulted() {
+        if this.rref(state).mem.faulted() {
             client.protocol_violation_disconnect(
                 dispatcher,
-                self.id(),
+                this.wayland_id().into(),
                 wl_shm::Error::InvalidFd as u32,
                 "error accessing SHM pool",
             );
@@ -124,27 +124,30 @@ impl Object for WlShmPool {
                     .copied()
                     .filter(|format| super::wl_shm::shm_format_supported(state, format))
                 else {
+                    let error = this.rref(state).format_error();
                     client.send_protocol_error(
                         dispatcher,
-                        self.id(),
-                        self.format_error(),
+                        this.wayland_id().into(),
+                        error,
                         "invalid SHM buffer format",
                     );
                     return Ok(());
                 };
-                if self
+                if this
+                    .rref(state)
                     .validate_create_buffer(offset, width, height, stride, format.bpp as usize)
                     .is_err()
                 {
+                    let error = this.rref(state).stride_error();
                     client.send_protocol_error(
                         dispatcher,
-                        self.id(),
-                        self.stride_error(),
+                        this.wayland_id().into(),
+                        error,
                         "invalid SHM buffer parameters",
                     );
                     return Ok(());
                 }
-                let mem = self.mem.clone();
+                let mem = this.rref(state).mem.clone();
                 let wl_buffer = match WlBuffer::new(NewWlBufferParams {
                     id,
                     offset,
@@ -156,10 +159,11 @@ impl Object for WlShmPool {
                 }) {
                     Ok(b) => b,
                     Err(_) => {
+                        let error = this.rref(state).stride_error();
                         client.send_protocol_error(
                             dispatcher,
-                            self.id(),
-                            self.stride_error(),
+                            this.wayland_id().into(),
+                            error,
                             "invalid SHM buffer parameters",
                         );
                         return Ok(());
@@ -168,13 +172,18 @@ impl Object for WlShmPool {
                 client.insert_object(state, wl_buffer);
             }
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             Resize { size } => {
                 if size <= 0 {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id(),
+                        this.wayland_id().into(),
                         wl_shm::Error::InvalidStride as u32,
                         "invalid SHM pool size",
                     );
@@ -182,30 +191,33 @@ impl Object for WlShmPool {
                 }
 
                 let size = usize::try_from(size).unwrap();
-                if size < self.size {
+                let current_size = this.rref(state).size;
+                if size < current_size {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id(),
+                        this.wayland_id().into(),
                         wl_shm::Error::InvalidStride as u32,
                         "shrinking a SHM pool is forbidden",
                     );
                     return Ok(());
                 }
 
-                if size == self.size {
+                if size == current_size {
                     return Ok(());
                 }
 
-                match SharedMemory::try_mmap(self.fd.as_raw_fd(), size) {
+                let raw_fd = this.rref(state).fd.as_raw_fd();
+                match SharedMemory::try_mmap(raw_fd, size) {
                     Ok(mem) => {
-                        self.mem = mem;
-                        self.size = size;
+                        let pool = this.ref_mut(state);
+                        pool.mem = mem;
+                        pool.size = size;
                     }
                     Err(err) => {
-                        log::warn!("failed to resize SHM pool {:?}: {:?}", self.id, err);
+                        log::warn!("failed to resize SHM pool {:?}: {:?}", this.wayland_id(), err);
                         client.send_protocol_error(
                             dispatcher,
-                            self.id(),
+                            this.wayland_id().into(),
                             wl_shm::Error::InvalidFd as u32,
                             "failed to resize SHM pool mapping",
                         );
@@ -216,6 +228,8 @@ impl Object for WlShmPool {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WlShmPool);
 
 /// Returns true when `fd` carries `F_SEAL_SHRINK` and is already at least `size` bytes,
 /// so accesses within `0..size` can never fault past EOF.

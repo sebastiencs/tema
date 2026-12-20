@@ -3,11 +3,11 @@
 //! [`crate::state::Output`].
 
 use crate::{
-    clients::{Client, ClientDispatcher, EventWriter, RawRequest},
+    clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{wl_output, Constants, NewId, WaylandId, WlOutputId},
-    state::{GrabbedObject, Output, OutputId, State},
+    state::{Output, OutputId, State},
 };
 
 #[derive(Debug)]
@@ -67,13 +67,13 @@ pub struct WlOutput {
     version: u32,
 }
 
-impl Object for WlOutput {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WlOutput {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -84,12 +84,19 @@ impl Object for WlOutput {
         match client.parse::<Self>(req, dispatcher)? {
             Release => {
                 use crate::wayland_objects::wl_display::WlDisplay;
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WlOutput);
 
 impl WlOutput {
     pub fn new(id: WlOutputId, output_id: OutputId, version: u32) -> Self {

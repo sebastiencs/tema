@@ -1,13 +1,13 @@
 use crate::{
-    clients::{Client, ClientDispatcher, EventWriter, RawRequest},
+    clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     drm::{
         Format, ABGR16161616F, ABGR2101010, ARGB2101010, ARGB8888, XBGR16161616F, XBGR2101010,
         XRGB2101010, XRGB8888,
     },
     globals::{Global, GlobalName},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{wl_shm, Constants, NewId, WaylandId, WlShmId},
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{wl_display::WlDisplay, wl_shm_pool::WlShmPool},
 };
 
@@ -84,13 +84,13 @@ impl WlShm {
     }
 }
 
-impl Object for WlShm {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WlShm {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -103,14 +103,15 @@ impl Object for WlShm {
                 if size <= 0 {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id(),
+                        this.wayland_id().into(),
                         wl_shm::Error::InvalidStride as u32,
                         "invalid SHM pool size",
                     );
                     return Ok(());
                 }
                 let size = usize::try_from(size).unwrap();
-                match WlShmPool::new(id, fd, size, self.version) {
+                let version = this.rref(state).version;
+                match WlShmPool::new(id, fd, size, version) {
                     Ok(pool) => {
                         client.insert_object(state, pool);
                     }
@@ -118,7 +119,7 @@ impl Object for WlShm {
                         log::warn!("failed to map SHM pool {:?}: {:?}", id, err);
                         client.send_protocol_error(
                             dispatcher,
-                            self.id(),
+                            this.wayland_id().into(),
                             wl_shm::Error::InvalidFd as u32,
                             "failed to map SHM pool",
                         );
@@ -126,12 +127,19 @@ impl Object for WlShm {
                 }
             }
             Release => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WlShm);
 
 #[cfg(test)]
 mod tests {
@@ -142,7 +150,6 @@ mod tests {
 
     use crate::{
         clients::{Arguments, Client, ClientManagerAction, RawRequest},
-        object::Object,
         protocol_generated::{wl_shm, WlBufferId, WlShmId, WlShmPoolId},
         runner::Dispatcher,
         state::State,
@@ -174,11 +181,14 @@ mod tests {
         };
         let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(5.into());
-        let object = fixture
+        fixture
             .client
-            .grab_object(WlShmId::from(5), &mut fixture.state);
-        object
-            .on(&mut fixture.client, &mut fixture.state, request, &mut client_dispatcher)
+            .dispatch_request_for_tests(
+                WlShmId::from(5),
+                &mut fixture.state,
+                request,
+                &mut client_dispatcher,
+            )
             .unwrap();
     }
 
@@ -255,12 +265,12 @@ mod tests {
         create_pool(&mut fixture, memfd_with_bytes(&[]), 4096);
         assert!(has_pool(&fixture));
 
-        let mem = {
-            let pool = fixture
-                .client
-                .grab_object(WlShmPoolId::from(9), &mut fixture.state);
-            pool.memory_for_tests()
-        };
+        let mem = fixture
+            .client
+            .resolve(WlShmPoolId::from(9), &fixture.state)
+            .unwrap()
+            .rref(&fixture.state)
+            .memory_for_tests();
         assert_eq!(mem.bytes_at(0, 4), &[0u8; 4]);
         assert!(mem.faulted());
 
@@ -272,11 +282,14 @@ mod tests {
         };
         let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(9.into());
-        let object = fixture
+        fixture
             .client
-            .grab_object(WlShmPoolId::from(9), &mut fixture.state);
-        object
-            .on(&mut fixture.client, &mut fixture.state, request, &mut client_dispatcher)
+            .dispatch_request_for_tests(
+                WlShmPoolId::from(9),
+                &mut fixture.state,
+                request,
+                &mut client_dispatcher,
+            )
             .unwrap();
 
         assert_eq!(errors(&fixture), [(9, wl_shm::Error::InvalidFd as u32)]);

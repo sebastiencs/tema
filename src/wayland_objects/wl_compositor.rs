@@ -1,9 +1,9 @@
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{wl_compositor, wl_display, Constants, NewId, WaylandId, WlCompositorId},
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{wl_display::WlDisplay, wl_region::WlRegion, wl_surface::WlSurface},
 };
 
@@ -39,13 +39,13 @@ pub struct WlCompositor {
     version: u32,
 }
 
-impl Object for WlCompositor {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WlCompositor {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -56,9 +56,10 @@ impl Object for WlCompositor {
         match client.parse::<Self>(req, dispatcher)? {
             CreateSurface { id } => {
                 let untagged = state.color_manager.srgb_gamma22();
+                let version = this.rref(state).version;
                 let resolved = {
                     let (resolved, surface) = client
-                        .insert_object(state, WlSurface::new(id, client.client_id(), self.version));
+                        .insert_object(state, WlSurface::new(id, client.client_id(), version));
                     surface.set_untagged_description(untagged);
                     resolved
                 };
@@ -68,18 +69,25 @@ impl Object for WlCompositor {
                 let _ = client.insert_object(state, WlRegion::new(id));
             }
             Release => {
-                if self.version < wl_compositor::RELEASE_SINCE {
+                if this.rref(state).version < wl_compositor::RELEASE_SINCE {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidMethod as u32,
                         "wl_compositor.release requires wl_compositor version >= 7",
                     );
                     return Ok(());
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WlCompositor);

@@ -1,8 +1,8 @@
 use crate::{
-    clients::{Client, ClientDispatcher, EventWriter, RawRequest},
-    object::{Object, RequestResult},
+    clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
+    object::{RequestResult, WaylandObject},
     protocol_generated::{wl_callback, WaylandId, WlCallbackId},
-    state::{GrabbedObject, State},
+    state::State,
 };
 
 #[derive(Debug)]
@@ -20,13 +20,13 @@ impl WlCallback {
     }
 }
 
-impl Object for WlCallback {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WlCallback {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        _this: Resolved<Self::Id>,
         _: &mut Client,
         _: &mut State,
         _: RawRequest,
@@ -35,3 +35,5 @@ impl Object for WlCallback {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WlCallback);

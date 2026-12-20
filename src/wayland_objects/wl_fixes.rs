@@ -1,11 +1,11 @@
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::{Global, GlobalName, GlobalRemoveAckError},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_display, wl_fixes, Constants, NewId, WaylandId, WlDisplayId, WlFixesId, WlRegistryId,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -47,22 +47,22 @@ impl WlFixes {
     }
 
     fn delete_self(
-        &self,
+        id: Resolved<WlFixesId>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+        client.delete_id(&WlDisplay::default(), state, dispatcher, id.wayland_id().into());
     }
 }
 
-impl Object for WlFixes {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WlFixes {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -71,7 +71,7 @@ impl Object for WlFixes {
         use wl_fixes::Request::*;
 
         match client.parse::<Self>(req, dispatcher)? {
-            Destroy => self.delete_self(client, state, dispatcher),
+            Destroy => Self::delete_self(this, client, state, dispatcher),
             DestroyRegistry { registry } => {
                 let registry = client.resolve_or_disconnect(registry, state, dispatcher)?;
                 state.globals.release_registry(registry);
@@ -83,10 +83,10 @@ impl Object for WlFixes {
                 );
             }
             AckGlobalRemove { registry, name } => {
-                if self.version < wl_fixes::ACK_GLOBAL_REMOVE_SINCE {
+                if this.rref(state).version < wl_fixes::ACK_GLOBAL_REMOVE_SINCE {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidMethod as u32,
                         "wl_fixes.ack_global_remove requires wl_fixes version >= 2",
                     );
@@ -108,7 +108,7 @@ impl Object for WlFixes {
                     };
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_fixes::Error::InvalidAckRemove as u32,
                         message,
                     );
@@ -118,6 +118,8 @@ impl Object for WlFixes {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WlFixes);
 
 #[cfg(test)]
 mod tests {
@@ -166,12 +168,14 @@ mod tests {
     {
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(object.into());
-        client.grab_object(object, state).on(
-            client,
-            state,
-            (&*event.into_bytes()).try_into().unwrap(),
-            &mut client_dispatcher,
-        );
+        client
+            .dispatch_request_for_tests(
+                object,
+                state,
+                (&*event.into_bytes()).try_into().unwrap(),
+                &mut client_dispatcher,
+            )
+            .unwrap();
     }
 
     fn registry(

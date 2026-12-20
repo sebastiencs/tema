@@ -1,9 +1,9 @@
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{wl_display, wl_registry, WaylandId, WlRegistryId},
-    state::{GrabbedObject, State},
+    state::State,
 };
 
 #[derive(Debug)]
@@ -56,13 +56,13 @@ impl WlRegistry {
     }
 }
 
-impl Object for WlRegistry {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WlRegistry {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -73,7 +73,7 @@ impl Object for WlRegistry {
                 let Some(global) = state.globals.get(name) else {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidObject as u32,
                         "invalid global name",
                     );
@@ -82,7 +82,7 @@ impl Object for WlRegistry {
                 if !client.global_class().may_see(&*global) {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidObject as u32,
                         "invalid global name",
                     );
@@ -98,16 +98,16 @@ impl Object for WlRegistry {
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        id: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        if let Some(registry) = client.resolve(self.id, state) {
-            state.globals.release_registry(registry);
-        }
+        state.globals.release_registry(id);
     }
 }
+
+crate::object::impl_object_for_wayland!(WlRegistry);
 
 #[cfg(test)]
 mod tests {
@@ -161,12 +161,14 @@ mod tests {
     {
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(object.into());
-        client.grab_object(object, state).on(
-            client,
-            state,
-            (&*event.into_bytes()).try_into().unwrap(),
-            &mut client_dispatcher,
-        );
+        client
+            .dispatch_request_for_tests(
+                object,
+                state,
+                (&*event.into_bytes()).try_into().unwrap(),
+                &mut client_dispatcher,
+            )
+            .unwrap();
     }
 
     fn registry(
