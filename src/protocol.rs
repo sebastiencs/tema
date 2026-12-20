@@ -141,6 +141,22 @@ fn type_to_method_name(typ: protocol::Type, interface_name: Option<&String>) -> 
     }
 }
 
+fn request_type_to_method_name(
+    typ: protocol::Type,
+    interface_name: Option<&String>,
+) -> &'static str {
+    match typ {
+        protocol::Type::NewId => {
+            if interface_name.is_some() {
+                "new_id"
+            } else {
+                "new_id_with_interface"
+            }
+        }
+        _ => type_to_method_name(typ, interface_name),
+    }
+}
+
 fn is_untyped_new_id(arg: &protocol::Arg) -> bool {
     arg.typ == protocol::Type::NewId && arg.interface.is_none()
 }
@@ -208,7 +224,7 @@ fn write_parser(f: &mut impl Write, this_interface: &str, msgs: &[Message]) -> s
     writeln!(f, "    type Request = Request;")?;
     writeln!(
         f,
-        "    fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {{"
+        "    fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {{"
     )?;
     writeln!(f, "      use Request::*;")?;
     writeln!(f, "      let request = match req.request_id {{")?;
@@ -251,7 +267,7 @@ fn write_parser(f: &mut impl Write, this_interface: &str, msgs: &[Message]) -> s
                             arg.name
                         )?;
                     } else {
-                        let method = type_to_method_name(arg.typ, arg.interface.as_ref());
+                        let method = request_type_to_method_name(arg.typ, arg.interface.as_ref());
                         writeln!(f, "          let {} = req.{}()?;", &arg.name, method)?;
                     }
                 }
@@ -266,7 +282,7 @@ fn write_parser(f: &mut impl Write, this_interface: &str, msgs: &[Message]) -> s
             } else {
                 writeln!(f, "        {} => {} {{", index, name)?;
                 for arg in &msg.args {
-                    let method = type_to_method_name(arg.typ, arg.interface.as_ref());
+                    let method = request_type_to_method_name(arg.typ, arg.interface.as_ref());
                     writeln!(f, "          {}: req.{}()?,", &arg.name, method)?;
                 }
                 writeln!(f, "        }},")?;
@@ -528,7 +544,7 @@ pub fn gen() -> std::io::Result<()> {
     writeln!(f, "use std::rc::Rc;")?;
     writeln!(
         f,
-        "use crate::{{clients::{{RawRequest, RawEvent, EventWriter}}, object::{{Parser, ParserError}}}};\n"
+        "use crate::{{clients::{{RequestDecoder, RawEvent, EventWriter}}, object::{{Parser, ParserError}}}};\n"
     )?;
     writeln!(f, "{}", derive_str)?;
     writeln!(f, "pub struct WaylandId(u32);")?;

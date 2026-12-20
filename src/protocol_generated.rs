@@ -3,7 +3,7 @@
 
 use {
     crate::{
-        clients::{EventWriter, RawEvent, RawRequest},
+        clients::{EventWriter, RawEvent, RequestDecoder},
         object::{Parser, ParserError},
     },
     std::{
@@ -331,11 +331,11 @@ pub mod wl_display {
     }
     impl Parser for crate::wayland_objects::wl_display::WlDisplay {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
-                0 => Sync { callback: req.id()? },
-                1 => GetRegistry { registry: req.id()? },
+                0 => Sync { callback: req.new_id()? },
+                1 => GetRegistry { registry: req.new_id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -468,7 +468,7 @@ pub mod wl_registry {
     }
     impl Parser for crate::wayland_objects::wl_registry::WlRegistry {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => {
@@ -631,11 +631,11 @@ pub mod wl_compositor {
     }
     impl Parser for crate::wayland_objects::wl_compositor::WlCompositor {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
-                0 => CreateSurface { id: req.id()? },
-                1 => CreateRegion { id: req.id()? },
+                0 => CreateSurface { id: req.new_id()? },
+                1 => CreateRegion { id: req.new_id()? },
                 2 => Release,
                 _ => return Err(ParserError::InvalidRequest),
             };
@@ -721,11 +721,11 @@ pub mod wl_shm_pool {
     }
     impl Parser for crate::wayland_objects::wl_shm_pool::WlShmPool {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => CreateBuffer {
-                    id: req.id()?,
+                    id: req.new_id()?,
                     offset: req.int()?,
                     width: req.int()?,
                     height: req.int()?,
@@ -803,10 +803,10 @@ pub mod wl_shm {
     }
     impl Parser for crate::wayland_objects::wl_shm::WlShm {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
-                0 => CreatePool { id: req.id()?, fd: req.fd()?, size: req.int()? },
+                0 => CreatePool { id: req.new_id()?, fd: req.fd()?, size: req.int()? },
                 1 => Release,
                 _ => return Err(ParserError::InvalidRequest),
             };
@@ -1202,7 +1202,7 @@ pub mod wl_buffer {
     }
     impl Parser for crate::wayland_objects::wl_buffer::WlBuffer {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -1383,7 +1383,7 @@ pub mod wl_data_offer {
     }
     impl Parser for crate::wayland_objects::wl_data_offer::WlDataOffer {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Accept { serial: req.uint()?, mime_type: req.string()? },
@@ -1559,7 +1559,7 @@ pub mod wl_data_source {
     }
     impl Parser for crate::wayland_objects::wl_data_source::WlDataSource {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Offer { mime_type: req.string()? },
@@ -1811,7 +1811,7 @@ pub mod wl_data_device {
     }
     impl Parser for crate::wayland_objects::wl_data_device::WlDataDevice {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => StartDrag {
@@ -2024,11 +2024,11 @@ pub mod wl_data_device_manager {
     }
     impl Parser for crate::wayland_objects::wl_data_device_manager::WlDataDeviceManager {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
-                0 => CreateDataSource { id: req.id()? },
-                1 => GetDataDevice { id: req.id()?, seat: req.id()? },
+                0 => CreateDataSource { id: req.new_id()? },
+                1 => GetDataDevice { id: req.new_id()?, seat: req.id()? },
                 2 => Release,
                 _ => return Err(ParserError::InvalidRequest),
             };
@@ -2114,10 +2114,10 @@ pub mod wl_shell {
     }
     impl Parser for crate::wayland_objects::wl_shell::WlShell {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
-                0 => GetShellSurface { id: req.id()?, surface: req.id()? },
+                0 => GetShellSurface { id: req.new_id()?, surface: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -2348,7 +2348,7 @@ pub mod wl_shell_surface {
     }
     impl Parser for crate::wayland_objects::wl_shell_surface::WlShellSurface {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Pong { serial: req.uint()? },
@@ -2995,7 +2995,7 @@ pub mod wl_surface {
     }
     impl Parser for crate::wayland_objects::wl_surface::WlSurface {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -3006,7 +3006,7 @@ pub mod wl_surface {
                     width: req.int()?,
                     height: req.int()?,
                 },
-                3 => Frame { callback: req.id()? },
+                3 => Frame { callback: req.new_id()? },
                 4 => SetOpaqueRegion { region: req.id()? },
                 5 => SetInputRegion { region: req.id()? },
                 6 => Commit,
@@ -3019,7 +3019,7 @@ pub mod wl_surface {
                     height: req.int()?,
                 },
                 10 => Offset { x: req.int()?, y: req.int()? },
-                11 => GetRelease { callback: req.id()? },
+                11 => GetRelease { callback: req.new_id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -3215,12 +3215,12 @@ pub mod wl_seat {
     }
     impl Parser for crate::wayland_objects::wl_seat::WlSeat {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
-                0 => GetPointer { id: req.id()? },
-                1 => GetKeyboard { id: req.id()? },
-                2 => GetTouch { id: req.id()? },
+                0 => GetPointer { id: req.new_id()? },
+                1 => GetKeyboard { id: req.new_id()? },
+                2 => GetTouch { id: req.new_id()? },
                 3 => Release,
                 _ => return Err(ParserError::InvalidRequest),
             };
@@ -3412,7 +3412,7 @@ pub mod wl_pointer {
     }
     impl Parser for crate::wayland_objects::wl_pointer::WlPointer {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => SetCursor {
@@ -3953,7 +3953,7 @@ pub mod wl_keyboard {
     }
     impl Parser for crate::wayland_objects::wl_keyboard::WlKeyboard {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Release,
@@ -4227,7 +4227,7 @@ pub mod wl_touch {
     }
     impl Parser for crate::wayland_objects::wl_touch::WlTouch {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Release,
@@ -4469,7 +4469,7 @@ pub mod wl_output {
     }
     impl Parser for crate::wayland_objects::wl_output::WlOutput {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Release,
@@ -4836,7 +4836,7 @@ pub mod wl_region {
     }
     impl Parser for crate::wayland_objects::wl_region::WlRegion {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -4932,11 +4932,11 @@ pub mod wl_subcompositor {
     }
     impl Parser for crate::wayland_objects::wl_subcompositor::WlSubcompositor {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetSubsurface { id: req.id()?, surface: req.id()?, parent: req.id()? },
+                1 => GetSubsurface { id: req.new_id()?, surface: req.id()?, parent: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -5084,7 +5084,7 @@ pub mod wl_subsurface {
     }
     impl Parser for crate::wayland_objects::wl_subsurface::WlSubsurface {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -5177,7 +5177,7 @@ pub mod wl_fixes {
     }
     impl Parser for crate::wayland_objects::wl_fixes::WlFixes {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -5314,13 +5314,13 @@ pub mod zwp_linux_dmabuf_v1 {
     }
     impl Parser for crate::wayland_objects::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => CreateParams { params_id: req.id()? },
-                2 => GetDefaultFeedback { id: req.id()? },
-                3 => GetSurfaceFeedback { id: req.id()?, surface: req.id()? },
+                1 => CreateParams { params_id: req.new_id()? },
+                2 => GetDefaultFeedback { id: req.new_id()? },
+                3 => GetSurfaceFeedback { id: req.new_id()?, surface: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -5615,7 +5615,7 @@ pub mod zwp_linux_buffer_params_v1 {
     }
     impl Parser for crate::wayland_objects::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -5634,7 +5634,7 @@ pub mod zwp_linux_buffer_params_v1 {
                     flags: req.uint()?,
                 },
                 3 => CreateImmed {
-                    buffer_id: req.id()?,
+                    buffer_id: req.new_id()?,
                     width: req.int()?,
                     height: req.int()?,
                     format: req.uint()?,
@@ -5782,7 +5782,7 @@ pub mod zwp_linux_dmabuf_feedback_v1 {
     }
     impl Parser for crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -6040,10 +6040,10 @@ pub mod zwp_tablet_manager_v2 {
     }
     impl Parser for crate::wayland_objects::zwp_tablet_manager_v2::ZwpTabletManagerV2 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
-                0 => GetTabletSeat { tablet_seat: req.id()?, seat: req.id()? },
+                0 => GetTabletSeat { tablet_seat: req.new_id()?, seat: req.id()? },
                 1 => Destroy,
                 _ => return Err(ParserError::InvalidRequest),
             };
@@ -6079,7 +6079,7 @@ pub mod zwp_tablet_seat_v2 {
     }
     impl Parser for crate::wayland_objects::zwp_tablet_seat_v2::ZwpTabletSeatV2 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -6240,7 +6240,7 @@ pub mod zwp_tablet_tool_v2 {
     }
     impl Parser for crate::wayland_objects::zwp_tablet_tool_v2::ZwpTabletToolV2 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => SetCursor {
@@ -6732,7 +6732,7 @@ pub mod zwp_tablet_v2 {
     }
     impl Parser for crate::wayland_objects::zwp_tablet_v2::ZwpTabletV2 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -6943,7 +6943,7 @@ pub mod zwp_tablet_pad_ring_v2 {
     }
     impl Parser for crate::wayland_objects::zwp_tablet_pad_ring_v2::ZwpTabletPadRingV2 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => SetFeedback { description: req.string()?, serial: req.uint()? },
@@ -7117,7 +7117,7 @@ pub mod zwp_tablet_pad_strip_v2 {
     }
     impl Parser for crate::wayland_objects::zwp_tablet_pad_strip_v2::ZwpTabletPadStripV2 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => SetFeedback { description: req.string()?, serial: req.uint()? },
@@ -7283,7 +7283,7 @@ pub mod zwp_tablet_pad_group_v2 {
     }
     impl Parser for crate::wayland_objects::zwp_tablet_pad_group_v2::ZwpTabletPadGroupV2 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -7530,7 +7530,7 @@ pub mod zwp_tablet_pad_v2 {
     }
     impl Parser for crate::wayland_objects::zwp_tablet_pad_v2::ZwpTabletPadV2 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => SetFeedback {
@@ -7753,7 +7753,7 @@ pub mod zwp_tablet_pad_dial_v2 {
     }
     impl Parser for crate::wayland_objects::zwp_tablet_pad_dial_v2::ZwpTabletPadDialV2 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => SetFeedback { description: req.string()?, serial: req.uint()? },
@@ -7881,11 +7881,11 @@ pub mod wp_presentation {
     }
     impl Parser for crate::wayland_objects::wp_presentation::WpPresentation {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => Feedback { surface: req.id()?, callback: req.id()? },
+                1 => Feedback { surface: req.id()?, callback: req.new_id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -8219,11 +8219,11 @@ pub mod wp_viewporter {
     }
     impl Parser for crate::wayland_objects::wp_viewporter::WpViewporter {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetViewport { id: req.id()?, surface: req.id()? },
+                1 => GetViewport { id: req.new_id()?, surface: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -8354,7 +8354,7 @@ pub mod wp_viewport {
     }
     impl Parser for crate::wayland_objects::wp_viewport::WpViewport {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -8445,12 +8445,12 @@ pub mod xdg_wm_base {
     }
     impl Parser for crate::wayland_objects::xdg_wm_base::XdgWmBase {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => CreatePositioner { id: req.id()? },
-                2 => GetXdgSurface { id: req.id()?, surface: req.id()? },
+                1 => CreatePositioner { id: req.new_id()? },
+                2 => GetXdgSurface { id: req.new_id()?, surface: req.id()? },
                 3 => Pong { serial: req.uint()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
@@ -8695,7 +8695,7 @@ pub mod xdg_positioner {
     }
     impl Parser for crate::wayland_objects::xdg_positioner::XdgPositioner {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -9021,12 +9021,12 @@ pub mod xdg_surface {
     }
     impl Parser for crate::wayland_objects::xdg_surface::XdgSurface {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetToplevel { id: req.id()? },
-                2 => GetPopup { id: req.id()?, parent: req.id()?, positioner: req.id()? },
+                1 => GetToplevel { id: req.new_id()? },
+                2 => GetPopup { id: req.new_id()?, parent: req.id()?, positioner: req.id()? },
                 3 => SetWindowGeometry {
                     x: req.int()?,
                     y: req.int()?,
@@ -9488,7 +9488,7 @@ pub mod xdg_toplevel {
     }
     impl Parser for crate::wayland_objects::xdg_toplevel::XdgToplevel {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -9925,7 +9925,7 @@ pub mod xdg_popup {
     }
     impl Parser for crate::wayland_objects::xdg_popup::XdgPopup {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -10068,11 +10068,11 @@ pub mod wp_alpha_modifier_v1 {
     }
     impl Parser for crate::wayland_objects::wp_alpha_modifier_v1::WpAlphaModifierV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetSurface { id: req.id()?, surface: req.id()? },
+                1 => GetSurface { id: req.new_id()?, surface: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -10136,7 +10136,7 @@ pub mod wp_alpha_modifier_surface_v1 {
     }
     impl Parser for crate::wayland_objects::wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -10325,18 +10325,18 @@ pub mod wp_color_manager_v1 {
     }
     impl Parser for crate::wayland_objects::wp_color_manager_v1::WpColorManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetOutput { id: req.id()?, output: req.id()? },
-                2 => GetSurface { id: req.id()?, surface: req.id()? },
-                3 => GetSurfaceFeedback { id: req.id()?, surface: req.id()? },
-                4 => CreateIccCreator { obj: req.id()? },
-                5 => CreateParametricCreator { obj: req.id()? },
-                6 => CreateWindowsScrgb { image_description: req.id()? },
-                7 => GetImageDescription { image_description: req.id()?, reference: req.id()? },
-                8 => CreateWindowsBt2100 { image_description: req.id()? },
+                1 => GetOutput { id: req.new_id()?, output: req.id()? },
+                2 => GetSurface { id: req.new_id()?, surface: req.id()? },
+                3 => GetSurfaceFeedback { id: req.new_id()?, surface: req.id()? },
+                4 => CreateIccCreator { obj: req.new_id()? },
+                5 => CreateParametricCreator { obj: req.new_id()? },
+                6 => CreateWindowsScrgb { image_description: req.new_id()? },
+                7 => GetImageDescription { image_description: req.new_id()?, reference: req.id()? },
+                8 => CreateWindowsBt2100 { image_description: req.new_id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -10776,11 +10776,11 @@ pub mod wp_color_management_output_v1 {
     }
     impl Parser for crate::wayland_objects::wp_color_management_output_v1::WpColorManagementOutputV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetImageDescription { image_description: req.id()? },
+                1 => GetImageDescription { image_description: req.new_id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -10908,7 +10908,7 @@ pub mod wp_color_management_surface_v1 {
     }
     impl Parser for crate::wayland_objects::wp_color_management_surface_v1::WpColorManagementSurfaceV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -11008,15 +11008,15 @@ pub mod wp_color_management_surface_feedback_v1 {
     }
     impl Parser for crate::wayland_objects::wp_color_management_surface_feedback_v1::WpColorManagementSurfaceFeedbackV1 {
     type Request = Request;
-    fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+    fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
       use Request::*;
       let request = match req.request_id {
         0 => Destroy,
         1 => GetPreferred {
-          image_description: req.id()?,
+          image_description: req.new_id()?,
         },
         2 => GetPreferredParametric {
-          image_description: req.id()?,
+          image_description: req.new_id()?,
         },
         _ => return Err(ParserError::InvalidRequest),
       };
@@ -11204,11 +11204,11 @@ pub mod wp_image_description_creator_icc_v1 {
     }
     impl Parser for crate::wayland_objects::wp_image_description_creator_icc_v1::WpImageDescriptionCreatorIccV1 {
     type Request = Request;
-    fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+    fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
       use Request::*;
       let request = match req.request_id {
         0 => Create {
-          image_description: req.id()?,
+          image_description: req.new_id()?,
         },
         1 => SetIccFile {
           icc_profile: req.fd()?,
@@ -11607,11 +11607,11 @@ pub mod wp_image_description_creator_params_v1 {
     }
     impl Parser for crate::wayland_objects::wp_image_description_creator_params_v1::WpImageDescriptionCreatorParamsV1 {
     type Request = Request;
-    fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+    fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
       use Request::*;
       let request = match req.request_id {
         0 => Create {
-          image_description: req.id()?,
+          image_description: req.new_id()?,
         },
         1 => SetTfNamed {
           tf: req.uint()?,
@@ -11742,11 +11742,11 @@ pub mod wp_image_description_v1 {
     }
     impl Parser for crate::wayland_objects::wp_image_description_v1::WpImageDescriptionV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetInformation { information: req.id()? },
+                1 => GetInformation { information: req.new_id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -12207,7 +12207,7 @@ pub mod wp_image_description_reference_v1 {
         for crate::wayland_objects::wp_image_description_reference_v1::WpImageDescriptionReferenceV1
     {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -12257,12 +12257,12 @@ pub mod wp_color_representation_manager_v1 {
     }
     impl Parser for crate::wayland_objects::wp_color_representation_manager_v1::WpColorRepresentationManagerV1 {
     type Request = Request;
-    fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+    fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
       use Request::*;
       let request = match req.request_id {
         0 => Destroy,
         1 => GetSurface {
-          id: req.id()?,
+          id: req.new_id()?,
           surface: req.id()?,
         },
         _ => return Err(ParserError::InvalidRequest),
@@ -12454,7 +12454,7 @@ pub mod wp_color_representation_surface_v1 {
     }
     impl Parser for crate::wayland_objects::wp_color_representation_surface_v1::WpColorRepresentationSurfaceV1 {
     type Request = Request;
-    fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+    fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
       use Request::*;
       let request = match req.request_id {
         0 => Destroy,
@@ -12723,11 +12723,11 @@ pub mod wp_commit_timing_manager_v1 {
     }
     impl Parser for crate::wayland_objects::wp_commit_timing_manager_v1::WpCommitTimingManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetTimer { id: req.id()?, surface: req.id()? },
+                1 => GetTimer { id: req.new_id()?, surface: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -12791,7 +12791,7 @@ pub mod wp_commit_timer_v1 {
     }
     impl Parser for crate::wayland_objects::wp_commit_timer_v1::WpCommitTimerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => SetTimestamp {
@@ -12856,11 +12856,11 @@ pub mod wp_content_type_manager_v1 {
     }
     impl Parser for crate::wayland_objects::wp_content_type_manager_v1::WpContentTypeManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetSurfaceContentType { id: req.id()?, surface: req.id()? },
+                1 => GetSurfaceContentType { id: req.new_id()?, surface: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -12919,7 +12919,7 @@ pub mod wp_content_type_v1 {
     }
     impl Parser for crate::wayland_objects::wp_content_type_v1::WpContentTypeV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -13025,10 +13025,10 @@ pub mod wp_drm_lease_device_v1 {
     }
     impl Parser for crate::wayland_objects::wp_drm_lease_device_v1::WpDrmLeaseDeviceV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
-                0 => CreateLeaseRequest { id: req.id()? },
+                0 => CreateLeaseRequest { id: req.new_id()? },
                 1 => Release,
                 _ => return Err(ParserError::InvalidRequest),
             };
@@ -13150,7 +13150,7 @@ pub mod wp_drm_lease_connector_v1 {
     }
     impl Parser for crate::wayland_objects::wp_drm_lease_connector_v1::WpDrmLeaseConnectorV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -13301,11 +13301,11 @@ pub mod wp_drm_lease_request_v1 {
     }
     impl Parser for crate::wayland_objects::wp_drm_lease_request_v1::WpDrmLeaseRequestV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => RequestConnector { connector: req.id()? },
-                1 => Submit { id: req.id()? },
+                1 => Submit { id: req.new_id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -13359,7 +13359,7 @@ pub mod wp_drm_lease_v1 {
     }
     impl Parser for crate::wayland_objects::wp_drm_lease_v1::WpDrmLeaseV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -13480,11 +13480,11 @@ pub mod ext_background_effect_manager_v1 {
         for crate::wayland_objects::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1
     {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetBackgroundEffect { id: req.id()?, surface: req.id()? },
+                1 => GetBackgroundEffect { id: req.new_id()?, surface: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -13587,7 +13587,7 @@ pub mod ext_background_effect_surface_v1 {
         for crate::wayland_objects::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1
     {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -13643,11 +13643,11 @@ pub mod ext_data_control_manager_v1 {
     }
     impl Parser for crate::wayland_objects::ext_data_control_manager_v1::ExtDataControlManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
-                0 => CreateDataSource { id: req.id()? },
-                1 => GetDataDevice { id: req.id()?, seat: req.id()? },
+                0 => CreateDataSource { id: req.new_id()? },
+                1 => GetDataDevice { id: req.new_id()?, seat: req.id()? },
                 2 => Destroy,
                 _ => return Err(ParserError::InvalidRequest),
             };
@@ -13709,7 +13709,7 @@ pub mod ext_data_control_device_v1 {
     }
     impl Parser for crate::wayland_objects::ext_data_control_device_v1::ExtDataControlDeviceV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => SetSelection { source: req.id()? },
@@ -13851,7 +13851,7 @@ pub mod ext_data_control_source_v1 {
     }
     impl Parser for crate::wayland_objects::ext_data_control_source_v1::ExtDataControlSourceV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Offer { mime_type: req.string()? },
@@ -13957,7 +13957,7 @@ pub mod ext_data_control_offer_v1 {
     }
     impl Parser for crate::wayland_objects::ext_data_control_offer_v1::ExtDataControlOfferV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Receive { mime_type: req.string()?, fd: req.fd()? },
@@ -14055,7 +14055,7 @@ pub mod ext_foreign_toplevel_list_v1 {
     }
     impl Parser for crate::wayland_objects::ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Stop,
@@ -14154,7 +14154,7 @@ pub mod ext_foreign_toplevel_handle_v1 {
     }
     impl Parser for crate::wayland_objects::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -14330,13 +14330,15 @@ pub mod ext_idle_notifier_v1 {
     }
     impl Parser for crate::wayland_objects::ext_idle_notifier_v1::ExtIdleNotifierV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetIdleNotification { id: req.id()?, timeout: req.uint()?, seat: req.id()? },
+                1 => {
+                    GetIdleNotification { id: req.new_id()?, timeout: req.uint()?, seat: req.id()? }
+                }
                 2 => GetInputIdleNotification {
-                    id: req.id()?,
+                    id: req.new_id()?,
                     timeout: req.uint()?,
                     seat: req.id()?,
                 },
@@ -14394,7 +14396,7 @@ pub mod ext_idle_notification_v1 {
     }
     impl Parser for crate::wayland_objects::ext_idle_notification_v1::ExtIdleNotificationV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -14476,7 +14478,7 @@ pub mod ext_image_capture_source_v1 {
     }
     impl Parser for crate::wayland_objects::ext_image_capture_source_v1::ExtImageCaptureSourceV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -14520,11 +14522,11 @@ pub mod ext_output_image_capture_source_manager_v1 {
     }
     impl Parser for crate::wayland_objects::ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1 {
     type Request = Request;
-    fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+    fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
       use Request::*;
       let request = match req.request_id {
         0 => CreateSource {
-          source: req.id()?,
+          source: req.new_id()?,
           output: req.id()?,
         },
         1 => Destroy,
@@ -14570,11 +14572,11 @@ pub mod ext_foreign_toplevel_image_capture_source_manager_v1 {
     }
     impl Parser for crate::wayland_objects::ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1 {
     type Request = Request;
-    fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+    fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
       use Request::*;
       let request = match req.request_id {
         0 => CreateSource {
-          source: req.id()?,
+          source: req.new_id()?,
           toplevel_handle: req.id()?,
         },
         1 => Destroy,
@@ -14643,12 +14645,16 @@ pub mod ext_image_copy_capture_manager_v1 {
         for crate::wayland_objects::ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1
     {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
-                0 => CreateSession { session: req.id()?, source: req.id()?, options: req.uint()? },
+                0 => CreateSession {
+                    session: req.new_id()?,
+                    source: req.id()?,
+                    options: req.uint()?,
+                },
                 1 => CreatePointerCursorSession {
-                    session: req.id()?,
+                    session: req.new_id()?,
                     source: req.id()?,
                     pointer: req.id()?,
                 },
@@ -14728,10 +14734,10 @@ pub mod ext_image_copy_capture_session_v1 {
         for crate::wayland_objects::ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1
     {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
-                0 => CreateFrame { frame: req.id()? },
+                0 => CreateFrame { frame: req.new_id()? },
                 1 => Destroy,
                 _ => return Err(ParserError::InvalidRequest),
             };
@@ -14956,7 +14962,7 @@ pub mod ext_image_copy_capture_frame_v1 {
         for crate::wayland_objects::ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1
     {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -15144,12 +15150,12 @@ pub mod ext_image_copy_capture_cursor_session_v1 {
     }
     impl Parser for crate::wayland_objects::ext_image_copy_capture_cursor_session_v1::ExtImageCopyCaptureCursorSessionV1 {
     type Request = Request;
-    fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+    fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
       use Request::*;
       let request = match req.request_id {
         0 => Destroy,
         1 => GetCaptureSession {
-          session: req.id()?,
+          session: req.new_id()?,
         },
         _ => return Err(ParserError::InvalidRequest),
       };
@@ -15283,11 +15289,11 @@ pub mod ext_session_lock_manager_v1 {
     }
     impl Parser for crate::wayland_objects::ext_session_lock_manager_v1::ExtSessionLockManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => Lock { id: req.id()? },
+                1 => Lock { id: req.new_id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -15414,11 +15420,11 @@ pub mod ext_session_lock_v1 {
     }
     impl Parser for crate::wayland_objects::ext_session_lock_v1::ExtSessionLockV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetLockSurface { id: req.id()?, surface: req.id()?, output: req.id()? },
+                1 => GetLockSurface { id: req.new_id()?, surface: req.id()?, output: req.id()? },
                 2 => UnlockAndDestroy,
                 _ => return Err(ParserError::InvalidRequest),
             };
@@ -15578,7 +15584,7 @@ pub mod ext_session_lock_surface_v1 {
     }
     impl Parser for crate::wayland_objects::ext_session_lock_surface_v1::ExtSessionLockSurfaceV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -15677,10 +15683,10 @@ pub mod ext_transient_seat_manager_v1 {
     }
     impl Parser for crate::wayland_objects::ext_transient_seat_manager_v1::ExtTransientSeatManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
-                0 => Create { seat: req.id()? },
+                0 => Create { seat: req.new_id()? },
                 1 => Destroy,
                 _ => return Err(ParserError::InvalidRequest),
             };
@@ -15717,7 +15723,7 @@ pub mod ext_transient_seat_v1 {
     }
     impl Parser for crate::wayland_objects::ext_transient_seat_v1::ExtTransientSeatV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -15818,11 +15824,11 @@ pub mod wp_fifo_manager_v1 {
     }
     impl Parser for crate::wayland_objects::wp_fifo_manager_v1::WpFifoManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetFifo { id: req.id()?, surface: req.id()? },
+                1 => GetFifo { id: req.new_id()?, surface: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -15908,7 +15914,7 @@ pub mod wp_fifo_v1 {
     }
     impl Parser for crate::wayland_objects::wp_fifo_v1::WpFifoV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => SetBarrier,
@@ -15973,11 +15979,11 @@ pub mod wp_fractional_scale_manager_v1 {
     }
     impl Parser for crate::wayland_objects::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetFractionalScale { id: req.id()?, surface: req.id()? },
+                1 => GetFractionalScale { id: req.new_id()?, surface: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -16018,7 +16024,7 @@ pub mod wp_fractional_scale_v1 {
     }
     impl Parser for crate::wayland_objects::wp_fractional_scale_v1::WpFractionalScaleV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -16116,7 +16122,7 @@ pub mod wp_pointer_warp_v1 {
     }
     impl Parser for crate::wayland_objects::wp_pointer_warp_v1::WpPointerWarpV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -16205,11 +16211,13 @@ pub mod wp_security_context_manager_v1 {
     }
     impl Parser for crate::wayland_objects::wp_security_context_manager_v1::WpSecurityContextManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => CreateListener { id: req.id()?, listen_fd: req.fd()?, close_fd: req.fd()? },
+                1 => {
+                    CreateListener { id: req.new_id()?, listen_fd: req.fd()?, close_fd: req.fd()? }
+                }
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -16322,7 +16330,7 @@ pub mod wp_security_context_v1 {
     }
     impl Parser for crate::wayland_objects::wp_security_context_v1::WpSecurityContextV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -16406,12 +16414,12 @@ pub mod wp_single_pixel_buffer_manager_v1 {
         for crate::wayland_objects::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1
     {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
                 1 => CreateU32RgbaBuffer {
-                    id: req.id()?,
+                    id: req.new_id()?,
                     r: req.uint()?,
                     g: req.uint()?,
                     b: req.uint()?,
@@ -16477,11 +16485,11 @@ pub mod wp_tearing_control_manager_v1 {
     }
     impl Parser for crate::wayland_objects::wp_tearing_control_manager_v1::WpTearingControlManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetTearingControl { id: req.id()?, surface: req.id()? },
+                1 => GetTearingControl { id: req.new_id()?, surface: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -16537,7 +16545,7 @@ pub mod wp_tearing_control_v1 {
     }
     impl Parser for crate::wayland_objects::wp_tearing_control_v1::WpTearingControlV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => SetPresentationHint { hint: req.uint()? },
@@ -16621,11 +16629,11 @@ pub mod xdg_activation_v1 {
     }
     impl Parser for crate::wayland_objects::xdg_activation_v1::XdgActivationV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetActivationToken { id: req.id()? },
+                1 => GetActivationToken { id: req.new_id()? },
                 2 => Activate { token: req.string()?, surface: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
@@ -16716,7 +16724,7 @@ pub mod xdg_activation_token_v1 {
     }
     impl Parser for crate::wayland_objects::xdg_activation_token_v1::XdgActivationTokenV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => SetSerial { serial: req.uint()?, seat: req.id()? },
@@ -16807,11 +16815,11 @@ pub mod xdg_wm_dialog_v1 {
     }
     impl Parser for crate::wayland_objects::xdg_wm_dialog_v1::XdgWmDialogV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetXdgDialog { id: req.id()?, toplevel: req.id()? },
+                1 => GetXdgDialog { id: req.new_id()?, toplevel: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -16877,7 +16885,7 @@ pub mod xdg_dialog_v1 {
     }
     impl Parser for crate::wayland_objects::xdg_dialog_v1::XdgDialogV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -16958,12 +16966,12 @@ pub mod xdg_session_manager_v1 {
     }
     impl Parser for crate::wayland_objects::xdg_session_manager_v1::XdgSessionManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
                 1 => GetSession {
-                    id: req.id()?,
+                    id: req.new_id()?,
                     reason: req.uint()?,
                     session_id: req.string()?,
                 },
@@ -17122,13 +17130,15 @@ pub mod xdg_session_v1 {
     }
     impl Parser for crate::wayland_objects::xdg_session_v1::XdgSessionV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
                 1 => Remove,
-                2 => AddToplevel { id: req.id()?, toplevel: req.id()?, name: req.string()? },
-                3 => RestoreToplevel { id: req.id()?, toplevel: req.id()?, name: req.string()? },
+                2 => AddToplevel { id: req.new_id()?, toplevel: req.id()?, name: req.string()? },
+                3 => {
+                    RestoreToplevel { id: req.new_id()?, toplevel: req.id()?, name: req.string()? }
+                }
                 4 => RemoveToplevel { name: req.string()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
@@ -17236,7 +17246,7 @@ pub mod xdg_toplevel_session_v1 {
     }
     impl Parser for crate::wayland_objects::xdg_toplevel_session_v1::XdgToplevelSessionV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -17319,7 +17329,7 @@ pub mod xdg_system_bell_v1 {
     }
     impl Parser for crate::wayland_objects::xdg_system_bell_v1::XdgSystemBellV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -17392,11 +17402,11 @@ pub mod xdg_toplevel_icon_manager_v1 {
     }
     impl Parser for crate::wayland_objects::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => CreateIcon { id: req.id()? },
+                1 => CreateIcon { id: req.new_id()? },
                 2 => SetIcon { toplevel: req.id()?, icon: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
@@ -17537,7 +17547,7 @@ pub mod xdg_toplevel_icon_v1 {
     }
     impl Parser for crate::wayland_objects::xdg_toplevel_icon_v1::XdgToplevelIconV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -17632,7 +17642,7 @@ pub mod xdg_toplevel_tag_manager_v1 {
     }
     impl Parser for crate::wayland_objects::xdg_toplevel_tag_manager_v1::XdgToplevelTagManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -17697,11 +17707,11 @@ pub mod xwayland_shell_v1 {
     }
     impl Parser for crate::wayland_objects::xwayland_shell_v1::XwaylandShellV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetXwaylandSurface { id: req.id()?, surface: req.id()? },
+                1 => GetXwaylandSurface { id: req.new_id()?, surface: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -17778,7 +17788,7 @@ pub mod xwayland_surface_v1 {
     }
     impl Parser for crate::wayland_objects::xwayland_surface_v1::XwaylandSurfaceV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => SetSerial { serial_lo: req.uint()?, serial_hi: req.uint()? },
@@ -17847,12 +17857,12 @@ pub mod wp_cursor_shape_manager_v1 {
     }
     impl Parser for crate::wayland_objects::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetPointer { cursor_shape_device: req.id()?, pointer: req.id()? },
-                2 => GetTabletToolV2 { cursor_shape_device: req.id()?, tablet_tool: req.id()? },
+                1 => GetPointer { cursor_shape_device: req.new_id()?, pointer: req.id()? },
+                2 => GetTabletToolV2 { cursor_shape_device: req.new_id()?, tablet_tool: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -17913,7 +17923,7 @@ pub mod wp_cursor_shape_device_v1 {
     }
     impl Parser for crate::wayland_objects::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -18083,12 +18093,12 @@ pub mod wp_linux_drm_syncobj_manager_v1 {
         for crate::wayland_objects::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1
     {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetSurface { id: req.id()?, surface: req.id()? },
-                2 => ImportTimeline { id: req.id()?, fd: req.fd()? },
+                1 => GetSurface { id: req.new_id()?, surface: req.id()? },
+                2 => ImportTimeline { id: req.new_id()?, fd: req.fd()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -18137,7 +18147,7 @@ pub mod wp_linux_drm_syncobj_timeline_v1 {
         for crate::wayland_objects::wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1
     {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -18291,7 +18301,7 @@ pub mod wp_linux_drm_syncobj_surface_v1 {
         for crate::wayland_objects::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1
     {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -18372,11 +18382,11 @@ pub mod zwp_idle_inhibit_manager_v1 {
     }
     impl Parser for crate::wayland_objects::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => CreateInhibitor { id: req.id()?, surface: req.id()? },
+                1 => CreateInhibitor { id: req.new_id()?, surface: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -18421,7 +18431,7 @@ pub mod zwp_idle_inhibitor_v1 {
     }
     impl Parser for crate::wayland_objects::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -18511,13 +18521,13 @@ pub mod zwp_input_timestamps_manager_v1 {
         for crate::wayland_objects::zwp_input_timestamps_manager_v1::ZwpInputTimestampsManagerV1
     {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetKeyboardTimestamps { id: req.id()?, keyboard: req.id()? },
-                2 => GetPointerTimestamps { id: req.id()?, pointer: req.id()? },
-                3 => GetTouchTimestamps { id: req.id()?, touch: req.id()? },
+                1 => GetKeyboardTimestamps { id: req.new_id()?, keyboard: req.id()? },
+                2 => GetPointerTimestamps { id: req.new_id()?, pointer: req.id()? },
+                3 => GetTouchTimestamps { id: req.new_id()?, touch: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -18555,7 +18565,7 @@ pub mod zwp_input_timestamps_v1 {
     }
     impl Parser for crate::wayland_objects::zwp_input_timestamps_v1::ZwpInputTimestampsV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -18650,12 +18660,12 @@ pub mod zwp_keyboard_shortcuts_inhibit_manager_v1 {
     }
     impl Parser for crate::wayland_objects::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1 {
     type Request = Request;
-    fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+    fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
       use Request::*;
       let request = match req.request_id {
         0 => Destroy,
         1 => InhibitShortcuts {
-          id: req.id()?,
+          id: req.new_id()?,
           surface: req.id()?,
           seat: req.id()?,
         },
@@ -18727,7 +18737,7 @@ pub mod zwp_keyboard_shortcuts_inhibitor_v1 {
     }
     impl Parser for crate::wayland_objects::zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1 {
     type Request = Request;
-    fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+    fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
       use Request::*;
       let request = match req.request_id {
         0 => Destroy,
@@ -18843,12 +18853,12 @@ pub mod zwp_linux_explicit_synchronization_v1 {
     }
     impl Parser for crate::wayland_objects::zwp_linux_explicit_synchronization_v1::ZwpLinuxExplicitSynchronizationV1 {
     type Request = Request;
-    fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+    fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
       use Request::*;
       let request = match req.request_id {
         0 => Destroy,
         1 => GetSynchronization {
-          id: req.id()?,
+          id: req.new_id()?,
           surface: req.id()?,
         },
         _ => return Err(ParserError::InvalidRequest),
@@ -18975,7 +18985,7 @@ pub mod zwp_linux_surface_synchronization_v1 {
     }
     impl Parser for crate::wayland_objects::zwp_linux_surface_synchronization_v1::ZwpLinuxSurfaceSynchronizationV1 {
     type Request = Request;
-    fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+    fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
       use Request::*;
       let request = match req.request_id {
         0 => Destroy,
@@ -18983,7 +18993,7 @@ pub mod zwp_linux_surface_synchronization_v1 {
           fd: req.fd()?,
         },
         2 => GetRelease {
-          release: req.id()?,
+          release: req.new_id()?,
         },
         _ => return Err(ParserError::InvalidRequest),
       };
@@ -19213,19 +19223,19 @@ pub mod zwp_pointer_constraints_v1 {
     }
     impl Parser for crate::wayland_objects::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
                 1 => LockPointer {
-                    id: req.id()?,
+                    id: req.new_id()?,
                     surface: req.id()?,
                     pointer: req.id()?,
                     region: req.id()?,
                     lifetime: req.uint()?,
                 },
                 2 => ConfinePointer {
-                    id: req.id()?,
+                    id: req.new_id()?,
                     surface: req.id()?,
                     pointer: req.id()?,
                     region: req.id()?,
@@ -19347,7 +19357,7 @@ pub mod zwp_locked_pointer_v1 {
     }
     impl Parser for crate::wayland_objects::zwp_locked_pointer_v1::ZwpLockedPointerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -19458,7 +19468,7 @@ pub mod zwp_confined_pointer_v1 {
     }
     impl Parser for crate::wayland_objects::zwp_confined_pointer_v1::ZwpConfinedPointerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -19568,13 +19578,13 @@ pub mod zwp_pointer_gestures_v1 {
     }
     impl Parser for crate::wayland_objects::zwp_pointer_gestures_v1::ZwpPointerGesturesV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
-                0 => GetSwipeGesture { id: req.id()?, pointer: req.id()? },
-                1 => GetPinchGesture { id: req.id()?, pointer: req.id()? },
+                0 => GetSwipeGesture { id: req.new_id()?, pointer: req.id()? },
+                1 => GetPinchGesture { id: req.new_id()?, pointer: req.id()? },
                 2 => Release,
-                3 => GetHoldGesture { id: req.id()?, pointer: req.id()? },
+                3 => GetHoldGesture { id: req.new_id()?, pointer: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -19623,7 +19633,7 @@ pub mod zwp_pointer_gesture_swipe_v1 {
     }
     impl Parser for crate::wayland_objects::zwp_pointer_gesture_swipe_v1::ZwpPointerGestureSwipeV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -19757,7 +19767,7 @@ pub mod zwp_pointer_gesture_pinch_v1 {
     }
     impl Parser for crate::wayland_objects::zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -19907,7 +19917,7 @@ pub mod zwp_pointer_gesture_hold_v1 {
     }
     impl Parser for crate::wayland_objects::zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -20016,14 +20026,14 @@ pub mod zwp_primary_selection_device_manager_v1 {
     }
     impl Parser for crate::wayland_objects::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1 {
     type Request = Request;
-    fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+    fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
       use Request::*;
       let request = match req.request_id {
         0 => CreateSource {
-          id: req.id()?,
+          id: req.new_id()?,
         },
         1 => GetDevice {
-          id: req.id()?,
+          id: req.new_id()?,
           seat: req.id()?,
         },
         2 => Destroy,
@@ -20073,7 +20083,7 @@ pub mod zwp_primary_selection_device_v1 {
         for crate::wayland_objects::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1
     {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => SetSelection { source: req.id()?, serial: req.uint()? },
@@ -20177,7 +20187,7 @@ pub mod zwp_primary_selection_offer_v1 {
     }
     impl Parser for crate::wayland_objects::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Receive { mime_type: req.string()?, fd: req.fd()? },
@@ -20256,7 +20266,7 @@ pub mod zwp_primary_selection_source_v1 {
         for crate::wayland_objects::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1
     {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Offer { mime_type: req.string()? },
@@ -20344,11 +20354,11 @@ pub mod zwp_relative_pointer_manager_v1 {
         for crate::wayland_objects::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1
     {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetRelativePointer { id: req.id()?, pointer: req.id()? },
+                1 => GetRelativePointer { id: req.new_id()?, pointer: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -20385,7 +20395,7 @@ pub mod zwp_relative_pointer_v1 {
     }
     impl Parser for crate::wayland_objects::zwp_relative_pointer_v1::ZwpRelativePointerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -20718,7 +20728,7 @@ pub mod zwp_text_input_v3 {
     }
     impl Parser for crate::wayland_objects::zwp_text_input_v3::ZwpTextInputV3 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -21140,11 +21150,11 @@ pub mod zwp_text_input_manager_v3 {
     }
     impl Parser for crate::wayland_objects::zwp_text_input_manager_v3::ZwpTextInputManagerV3 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetTextInput { id: req.id()?, seat: req.id()? },
+                1 => GetTextInput { id: req.new_id()?, seat: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -21225,11 +21235,11 @@ pub mod zxdg_decoration_manager_v1 {
     }
     impl Parser for crate::wayland_objects::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetToplevelDecoration { id: req.id()?, toplevel: req.id()? },
+                1 => GetToplevelDecoration { id: req.new_id()?, toplevel: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -21304,7 +21314,7 @@ pub mod zxdg_toplevel_decoration_v1 {
     }
     impl Parser for crate::wayland_objects::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -21413,11 +21423,11 @@ pub mod zxdg_exporter_v1 {
     }
     impl Parser for crate::wayland_objects::zxdg_exporter_v1::ZxdgExporterV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => Export { id: req.id()?, surface: req.id()? },
+                1 => Export { id: req.new_id()?, surface: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -21465,11 +21475,11 @@ pub mod zxdg_importer_v1 {
     }
     impl Parser for crate::wayland_objects::zxdg_importer_v1::ZxdgImporterV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => Import { id: req.id()?, handle: req.string()? },
+                1 => Import { id: req.new_id()?, handle: req.string()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -21506,7 +21516,7 @@ pub mod zxdg_exported_v1 {
     }
     impl Parser for crate::wayland_objects::zxdg_exported_v1::ZxdgExportedV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -21585,7 +21595,7 @@ pub mod zxdg_imported_v1 {
     }
     impl Parser for crate::wayland_objects::zxdg_imported_v1::ZxdgImportedV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -21666,11 +21676,11 @@ pub mod zxdg_exporter_v2 {
     }
     impl Parser for crate::wayland_objects::zxdg_exporter_v2::ZxdgExporterV2 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => ExportToplevel { id: req.id()?, surface: req.id()? },
+                1 => ExportToplevel { id: req.new_id()?, surface: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -21727,11 +21737,11 @@ pub mod zxdg_importer_v2 {
     }
     impl Parser for crate::wayland_objects::zxdg_importer_v2::ZxdgImporterV2 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => ImportToplevel { id: req.id()?, handle: req.string()? },
+                1 => ImportToplevel { id: req.new_id()?, handle: req.string()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -21768,7 +21778,7 @@ pub mod zxdg_exported_v2 {
     }
     impl Parser for crate::wayland_objects::zxdg_exported_v2::ZxdgExportedV2 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -21848,7 +21858,7 @@ pub mod zxdg_imported_v2 {
     }
     impl Parser for crate::wayland_objects::zxdg_imported_v2::ZxdgImportedV2 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -21928,11 +21938,11 @@ pub mod zxdg_output_manager_v1 {
     }
     impl Parser for crate::wayland_objects::zxdg_output_manager_v1::ZxdgOutputManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetXdgOutput { id: req.id()?, output: req.id()? },
+                1 => GetXdgOutput { id: req.new_id()?, output: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -21973,7 +21983,7 @@ pub mod zxdg_output_v1 {
     }
     impl Parser for crate::wayland_objects::zxdg_output_v1::ZxdgOutputV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -22218,11 +22228,11 @@ pub mod xdg_toplevel_drag_manager_v1 {
     }
     impl Parser for crate::wayland_objects::xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetXdgToplevelDrag { id: req.id()?, data_source: req.id()? },
+                1 => GetXdgToplevelDrag { id: req.new_id()?, data_source: req.id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -22288,7 +22298,7 @@ pub mod xdg_toplevel_drag_v1 {
     }
     impl Parser for crate::wayland_objects::xdg_toplevel_drag_v1::XdgToplevelDragV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -22372,7 +22382,7 @@ pub mod ext_workspace_manager_v1 {
     }
     impl Parser for crate::wayland_objects::ext_workspace_manager_v1::ExtWorkspaceManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Commit,
@@ -22506,7 +22516,7 @@ pub mod ext_workspace_group_handle_v1 {
     }
     impl Parser for crate::wayland_objects::ext_workspace_group_handle_v1::ExtWorkspaceGroupHandleV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => CreateWorkspace { workspace: req.string()? },
@@ -22692,7 +22702,7 @@ pub mod ext_workspace_handle_v1 {
     }
     impl Parser for crate::wayland_objects::ext_workspace_handle_v1::ExtWorkspaceHandleV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -22903,11 +22913,11 @@ pub mod zwlr_data_control_manager_v1 {
     }
     impl Parser for crate::wayland_objects::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
-                0 => CreateDataSource { id: req.id()? },
-                1 => GetDataDevice { id: req.id()?, seat: req.id()? },
+                0 => CreateDataSource { id: req.new_id()? },
+                1 => GetDataDevice { id: req.new_id()?, seat: req.id()? },
                 2 => Destroy,
                 _ => return Err(ParserError::InvalidRequest),
             };
@@ -22971,7 +22981,7 @@ pub mod zwlr_data_control_device_v1 {
     }
     impl Parser for crate::wayland_objects::zwlr_data_control_device_v1::ZwlrDataControlDeviceV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => SetSelection { source: req.id()? },
@@ -23112,7 +23122,7 @@ pub mod zwlr_data_control_source_v1 {
     }
     impl Parser for crate::wayland_objects::zwlr_data_control_source_v1::ZwlrDataControlSourceV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Offer { mime_type: req.string()? },
@@ -23218,7 +23228,7 @@ pub mod zwlr_data_control_offer_v1 {
     }
     impl Parser for crate::wayland_objects::zwlr_data_control_offer_v1::ZwlrDataControlOfferV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Receive { mime_type: req.string()?, fd: req.fd()? },
@@ -23298,7 +23308,7 @@ pub mod zwlr_foreign_toplevel_manager_v1 {
         for crate::wayland_objects::zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1
     {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Stop,
@@ -23459,7 +23469,7 @@ pub mod zwlr_foreign_toplevel_handle_v1 {
         for crate::wayland_objects::zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1
     {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => SetMaximized,
@@ -23669,10 +23679,10 @@ pub mod zwlr_output_manager_v1 {
     }
     impl Parser for crate::wayland_objects::zwlr_output_manager_v1::ZwlrOutputManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
-                0 => CreateConfiguration { id: req.id()?, serial: req.uint()? },
+                0 => CreateConfiguration { id: req.new_id()?, serial: req.uint()? },
                 1 => Stop,
                 _ => return Err(ParserError::InvalidRequest),
             };
@@ -23779,7 +23789,7 @@ pub mod zwlr_output_head_v1 {
     }
     impl Parser for crate::wayland_objects::zwlr_output_head_v1::ZwlrOutputHeadV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Release,
@@ -24098,7 +24108,7 @@ pub mod zwlr_output_mode_v1 {
     }
     impl Parser for crate::wayland_objects::zwlr_output_mode_v1::ZwlrOutputModeV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Release,
@@ -24256,10 +24266,10 @@ pub mod zwlr_output_configuration_v1 {
     }
     impl Parser for crate::wayland_objects::zwlr_output_configuration_v1::ZwlrOutputConfigurationV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
-                0 => EnableHead { id: req.id()?, head: req.id()? },
+                0 => EnableHead { id: req.new_id()?, head: req.id()? },
                 1 => DisableHead { head: req.id()? },
                 2 => Apply,
                 3 => Test,
@@ -24409,7 +24419,7 @@ pub mod zwlr_output_configuration_head_v1 {
         for crate::wayland_objects::zwlr_output_configuration_head_v1::ZwlrOutputConfigurationHeadV1
     {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => SetMode { mode: req.id()? },
@@ -24494,16 +24504,16 @@ pub mod zwlr_screencopy_manager_v1 {
     }
     impl Parser for crate::wayland_objects::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => CaptureOutput {
-                    frame: req.id()?,
+                    frame: req.new_id()?,
                     overlay_cursor: req.int()?,
                     output: req.id()?,
                 },
                 1 => CaptureOutputRegion {
-                    frame: req.id()?,
+                    frame: req.new_id()?,
                     overlay_cursor: req.int()?,
                     output: req.id()?,
                     x: req.int()?,
@@ -24576,7 +24586,7 @@ pub mod zwlr_screencopy_frame_v1 {
     }
     impl Parser for crate::wayland_objects::zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Copy { buffer: req.id()? },
@@ -24793,10 +24803,10 @@ pub mod zwlr_gamma_control_manager_v1 {
     }
     impl Parser for crate::wayland_objects::zwlr_gamma_control_manager_v1::ZwlrGammaControlManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
-                0 => GetGammaControl { id: req.id()?, output: req.id()? },
+                0 => GetGammaControl { id: req.new_id()?, output: req.id()? },
                 1 => Destroy,
                 _ => return Err(ParserError::InvalidRequest),
             };
@@ -24854,7 +24864,7 @@ pub mod zwlr_gamma_control_v1 {
     }
     impl Parser for crate::wayland_objects::zwlr_gamma_control_v1::ZwlrGammaControlV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => SetGamma { fd: req.fd()? },
@@ -24981,11 +24991,11 @@ pub mod zwlr_layer_shell_v1 {
     }
     impl Parser for crate::wayland_objects::zwlr_layer_shell_v1::ZwlrLayerShellV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => GetLayerSurface {
-                    id: req.id()?,
+                    id: req.new_id()?,
                     surface: req.id()?,
                     output: req.id()?,
                     layer: req.uint()?,
@@ -25201,7 +25211,7 @@ pub mod zwlr_layer_surface_v1 {
     }
     impl Parser for crate::wayland_objects::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => SetSize { width: req.uint()?, height: req.uint()? },
@@ -25400,10 +25410,10 @@ pub mod zwlr_output_power_manager_v1 {
     }
     impl Parser for crate::wayland_objects::zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
-                0 => GetOutputPower { id: req.id()?, output: req.id()? },
+                0 => GetOutputPower { id: req.new_id()?, output: req.id()? },
                 1 => Destroy,
                 _ => return Err(ParserError::InvalidRequest),
             };
@@ -25448,7 +25458,7 @@ pub mod zwlr_output_power_v1 {
     }
     impl Parser for crate::wayland_objects::zwlr_output_power_v1::ZwlrOutputPowerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => SetMode { mode: req.uint()? },
@@ -25637,7 +25647,7 @@ pub mod zwlr_virtual_pointer_v1 {
     }
     impl Parser for crate::wayland_objects::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Motion { time: req.uint()?, dx: req.fixed()?, dy: req.fixed()? },
@@ -25723,15 +25733,15 @@ pub mod zwlr_virtual_pointer_manager_v1 {
         for crate::wayland_objects::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1
     {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
-                0 => CreateVirtualPointer { seat: req.id()?, id: req.id()? },
+                0 => CreateVirtualPointer { seat: req.id()?, id: req.new_id()? },
                 1 => Destroy,
                 2 => CreateVirtualPointerWithOutput {
                     seat: req.id()?,
                     output: req.id()?,
-                    id: req.id()?,
+                    id: req.new_id()?,
                 },
                 _ => return Err(ParserError::InvalidRequest),
             };
@@ -25777,11 +25787,11 @@ pub mod org_kde_kwin_server_decoration_manager {
     }
     impl Parser for crate::wayland_objects::org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager {
     type Request = Request;
-    fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+    fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
       use Request::*;
       let request = match req.request_id {
         0 => Create {
-          id: req.id()?,
+          id: req.new_id()?,
           surface: req.id()?,
         },
         _ => return Err(ParserError::InvalidRequest),
@@ -25869,7 +25879,7 @@ pub mod org_kde_kwin_server_decoration {
     }
     impl Parser for crate::wayland_objects::org_kde_kwin_server_decoration::OrgKdeKwinServerDecoration {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Release,
@@ -26086,7 +26096,7 @@ pub mod zwp_input_method_v2 {
     }
     impl Parser for crate::wayland_objects::zwp_input_method_v2::ZwpInputMethodV2 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => CommitString { text: req.string()? },
@@ -26099,8 +26109,8 @@ pub mod zwp_input_method_v2 {
                     DeleteSurroundingText { before_length: req.uint()?, after_length: req.uint()? }
                 }
                 3 => Commit { serial: req.uint()? },
-                4 => GetInputPopupSurface { id: req.id()?, surface: req.id()? },
-                5 => GrabKeyboard { keyboard: req.id()? },
+                4 => GetInputPopupSurface { id: req.new_id()?, surface: req.id()? },
+                5 => GrabKeyboard { keyboard: req.new_id()? },
                 6 => Destroy,
                 _ => return Err(ParserError::InvalidRequest),
             };
@@ -26323,7 +26333,7 @@ pub mod zwp_input_popup_surface_v2 {
     }
     impl Parser for crate::wayland_objects::zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -26397,7 +26407,7 @@ pub mod zwp_input_method_keyboard_grab_v2 {
         for crate::wayland_objects::zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2
     {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Release,
@@ -26555,10 +26565,10 @@ pub mod zwp_input_method_manager_v2 {
     }
     impl Parser for crate::wayland_objects::zwp_input_method_manager_v2::ZwpInputMethodManagerV2 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
-                0 => GetInputMethod { seat: req.id()?, input_method: req.id()? },
+                0 => GetInputMethod { seat: req.id()?, input_method: req.new_id()? },
                 1 => Destroy,
                 _ => return Err(ParserError::InvalidRequest),
             };
@@ -26648,7 +26658,7 @@ pub mod zwp_virtual_keyboard_v1 {
     }
     impl Parser for crate::wayland_objects::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Keymap { format: req.uint()?, fd: req.fd()?, size: req.uint()? },
@@ -26708,10 +26718,10 @@ pub mod zwp_virtual_keyboard_manager_v1 {
         for crate::wayland_objects::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1
     {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
-                0 => CreateVirtualKeyboard { seat: req.id()?, id: req.id()? },
+                0 => CreateVirtualKeyboard { seat: req.id()?, id: req.new_id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -26792,7 +26802,7 @@ pub mod hyprland_ctm_control_manager_v1 {
         for crate::wayland_objects::hyprland_ctm_control_manager_v1::HyprlandCtmControlManagerV1
     {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => SetCtmForOutput {
@@ -26898,11 +26908,11 @@ pub mod hyprland_global_shortcuts_manager_v1 {
     }
     impl Parser for crate::wayland_objects::hyprland_global_shortcuts_manager_v1::HyprlandGlobalShortcutsManagerV1 {
     type Request = Request;
-    fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+    fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
       use Request::*;
       let request = match req.request_id {
         0 => RegisterShortcut {
-          shortcut: req.id()?,
+          shortcut: req.new_id()?,
           id: req.string()?,
           app_id: req.string()?,
           description: req.string()?,
@@ -26947,7 +26957,7 @@ pub mod hyprland_global_shortcut_v1 {
     }
     impl Parser for crate::wayland_objects::hyprland_global_shortcut_v1::HyprlandGlobalShortcutV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -27048,11 +27058,11 @@ pub mod hyprland_lock_notifier_v1 {
     }
     impl Parser for crate::wayland_objects::hyprland_lock_notifier_v1::HyprlandLockNotifierV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
-                1 => GetLockNotification { id: req.id()? },
+                1 => GetLockNotification { id: req.new_id()? },
                 _ => return Err(ParserError::InvalidRequest),
             };
             Ok(request)
@@ -27101,7 +27111,7 @@ pub mod hyprland_lock_notification_v1 {
     }
     impl Parser for crate::wayland_objects::hyprland_lock_notification_v1::HyprlandLockNotificationV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Destroy,
@@ -27209,17 +27219,17 @@ pub mod hyprland_toplevel_export_manager_v1 {
     }
     impl Parser for crate::wayland_objects::hyprland_toplevel_export_manager_v1::HyprlandToplevelExportManagerV1 {
     type Request = Request;
-    fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+    fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
       use Request::*;
       let request = match req.request_id {
         0 => CaptureToplevel {
-          frame: req.id()?,
+          frame: req.new_id()?,
           overlay_cursor: req.int()?,
           handle: req.uint()?,
         },
         1 => Destroy,
         2 => CaptureToplevelWithWlrToplevelHandle {
-          frame: req.id()?,
+          frame: req.new_id()?,
           overlay_cursor: req.int()?,
           handle: req.id()?,
         },
@@ -27287,7 +27297,7 @@ pub mod hyprland_toplevel_export_frame_v1 {
         for crate::wayland_objects::hyprland_toplevel_export_frame_v1::HyprlandToplevelExportFrameV1
     {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => Copy { buffer: req.id()?, ignore_damage: req.int()? },
@@ -27498,10 +27508,10 @@ pub mod hyprland_focus_grab_manager_v1 {
     }
     impl Parser for crate::wayland_objects::hyprland_focus_grab_manager_v1::HyprlandFocusGrabManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
-                0 => CreateGrab { grab: req.id()? },
+                0 => CreateGrab { grab: req.new_id()? },
                 1 => Destroy,
                 _ => return Err(ParserError::InvalidRequest),
             };
@@ -27576,7 +27586,7 @@ pub mod hyprland_focus_grab_v1 {
     }
     impl Parser for crate::wayland_objects::hyprland_focus_grab_v1::HyprlandFocusGrabV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => AddSurface { surface: req.id()? },
@@ -27648,10 +27658,10 @@ pub mod hyprland_surface_manager_v1 {
     }
     impl Parser for crate::wayland_objects::hyprland_surface_manager_v1::HyprlandSurfaceManagerV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
-                0 => GetHyprlandSurface { id: req.id()?, surface: req.id()? },
+                0 => GetHyprlandSurface { id: req.new_id()?, surface: req.id()? },
                 1 => Destroy,
                 _ => return Err(ParserError::InvalidRequest),
             };
@@ -27729,7 +27739,7 @@ pub mod hyprland_surface_v1 {
     }
     impl Parser for crate::wayland_objects::hyprland_surface_v1::HyprlandSurfaceV1 {
         type Request = Request;
-        fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+        fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
             use Request::*;
             let request = match req.request_id {
                 0 => SetOpacity { opacity: req.fixed()? },
@@ -27791,15 +27801,15 @@ pub mod hyprland_toplevel_mapping_manager_v1 {
     }
     impl Parser for crate::wayland_objects::hyprland_toplevel_mapping_manager_v1::HyprlandToplevelMappingManagerV1 {
     type Request = Request;
-    fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+    fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
       use Request::*;
       let request = match req.request_id {
         0 => GetWindowForToplevel {
-          handle: req.id()?,
+          handle: req.new_id()?,
           toplevel: req.id()?,
         },
         1 => GetWindowForToplevelWlr {
-          handle: req.id()?,
+          handle: req.new_id()?,
           toplevel: req.id()?,
         },
         2 => Destroy,
@@ -27838,7 +27848,7 @@ pub mod hyprland_toplevel_window_mapping_handle_v1 {
     }
     impl Parser for crate::wayland_objects::hyprland_toplevel_window_mapping_handle_v1::HyprlandToplevelWindowMappingHandleV1 {
     type Request = Request;
-    fn parse_request(mut req: RawRequest) -> Result<Self::Request, ParserError> {
+    fn parse_request(mut req: RequestDecoder) -> Result<Self::Request, ParserError> {
       use Request::*;
       let request = match req.request_id {
         0 => Destroy,

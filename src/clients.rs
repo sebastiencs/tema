@@ -1584,7 +1584,13 @@ impl Client {
     /// The only way to add to `objects`: keeps `objects_by_type` in sync.
     fn add_object_entry(&mut self, wayland_id: WaylandId, entry: ClientObjectEntry) {
         let type_id = entry.type_id;
-        if let Some(old) = self.objects.insert(wayland_id, entry) {
+        let old = self.objects.insert(wayland_id, entry);
+        debug_assert!(
+            old.is_none(),
+            "duplicate wayland id {wayland_id:?} inserted for client {:?}",
+            self.id
+        );
+        if let Some(old) = old {
             self.unindex_object(wayland_id, old.type_id);
         }
         self.objects_by_type
@@ -2916,14 +2922,16 @@ impl Client {
         R::Request: std::fmt::Debug,
     {
         let object_id = req.object_id;
-        let result = R::parse_request(req);
+        let decoder = RequestDecoder::for_client(req, &self.objects);
+        let result = R::parse_request(decoder);
         if log::Level::Trace <= log::max_level() {
             self.log_request::<R>(object_id, result.as_ref());
         }
         result
     }
 
-    /// Decode a request. On failure, post `wl_display.invalid_method` and disconnect this client.
+    /// Decode a request. On failure, post `wl_display.invalid_object` (for invalid `new_id`s) or
+    /// `wl_display.invalid_method` and disconnect this client.
     pub fn parse<R: Parser>(
         &mut self,
         req: RawRequest,
@@ -2935,6 +2943,20 @@ impl Client {
         let object_id = req.object_id();
         match self.parse_and_log::<R>(req) {
             Ok(request) => Ok(request),
+            Err(ParserError::InvalidNewId(id)) => {
+                log::warn!(
+                    "invalid new_id {id} in {} request on object {object_id:?} for client {:?}",
+                    R::INTERFACE_NAME,
+                    self.id
+                );
+                self.protocol_violation_disconnect(
+                    dispatcher,
+                    WaylandId::from(1u32),
+                    wl_display::Error::InvalidObject as u32,
+                    format!("invalid new id {id}"),
+                );
+                Err(AbortRequest::InvalidObject)
+            }
             Err(error) => {
                 log::warn!(
                     "malformed {} request on object {object_id:?}: {error:?}",
@@ -5028,6 +5050,80 @@ impl RawRequest<'_> {
     }
 }
 
+/// Wire request paired with optional validation of `new_id` arguments against a client's
+/// live object table.
+#[derive(derive_more::Deref, derive_more::DerefMut)]
+pub struct RequestDecoder<'a> {
+    #[deref]
+    #[deref_mut]
+    req: RawRequest<'a>,
+    live_objects: Option<&'a BTreeMap<WaylandId, ClientObjectEntry>>,
+    seen_inline: [u32; 4],
+    seen_len: usize,
+    seen_overflow: Vec<u32>,
+}
+
+impl<'a> RequestDecoder<'a> {
+    fn for_client(
+        req: RawRequest<'a>,
+        live_objects: &'a BTreeMap<WaylandId, ClientObjectEntry>,
+    ) -> Self {
+        Self {
+            req,
+            live_objects: Some(live_objects),
+            seen_inline: [0; 4],
+            seen_len: 0,
+            seen_overflow: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn without_client(req: RawRequest<'a>) -> Self {
+        Self {
+            req,
+            live_objects: None,
+            seen_inline: [0; 4],
+            seen_len: 0,
+            seen_overflow: Vec::new(),
+        }
+    }
+
+    fn validate_new_id(&mut self, id: u32) -> Result<(), ParserError> {
+        let Some(live_objects) = self.live_objects else {
+            return Ok(());
+        };
+        if id == 0
+            || id >= MIN_SERVER_ID
+            || live_objects.contains_key(&WaylandId::from(id))
+            || self.seen_inline[..self.seen_len].contains(&id)
+            || self.seen_overflow.contains(&id)
+        {
+            return Err(ParserError::InvalidNewId(id));
+        }
+        if self.seen_len < self.seen_inline.len() {
+            self.seen_inline[self.seen_len] = id;
+            self.seen_len += 1;
+        } else {
+            self.seen_overflow.push(id);
+        }
+        Ok(())
+    }
+
+    /// Pop and validate a typed `new_id` argument.
+    pub fn new_id<I: From<u32>>(&mut self) -> Result<I, ParserError> {
+        let id = self.req.arguments.uint()?;
+        self.validate_new_id(id)?;
+        Ok(id.into())
+    }
+
+    /// Pop and validate an untyped `new_id` argument (interface string, version, id).
+    pub fn new_id_with_interface<I: From<u32>>(&mut self) -> Result<(I, u32), ParserError> {
+        let (id, version) = self.req.arguments.new_id_with_interface::<u32>()?;
+        self.validate_new_id(id)?;
+        Ok((id.into(), version))
+    }
+}
+
 impl TryFrom<&[u8]> for RawRequest<'static> {
     type Error = ();
 
@@ -5154,7 +5250,7 @@ mod clients_wire_tests {
     };
 
     use {
-        super::{Arguments, Buffer, ParserError, RawEvent, RawRequest},
+        super::{Arguments, Buffer, ParserError, RawEvent, RawRequest, RequestDecoder},
         crate::protocol_generated::{Array, WaylandId},
     };
 
@@ -5424,10 +5520,10 @@ mod clients_wire_tests {
             arguments: Arguments { args: VecDeque::new() },
             fds: None,
         };
-        assert!(WlRegistry::parse_request(request(50)).is_err());
-        assert!(XdgSurface::parse_request(request(50)).is_err());
-        assert!(WlBuffer::parse_request(request(50)).is_err());
-        assert!(WpViewporter::parse_request(request(50)).is_err());
+        assert!(WlRegistry::parse_request(RequestDecoder::without_client(request(50))).is_err());
+        assert!(XdgSurface::parse_request(RequestDecoder::without_client(request(50))).is_err());
+        assert!(WlBuffer::parse_request(RequestDecoder::without_client(request(50))).is_err());
+        assert!(WpViewporter::parse_request(RequestDecoder::without_client(request(50))).is_err());
     }
 
     #[test]
@@ -7814,6 +7910,158 @@ mod type_index_tests {
         assert_eq!(client.count_objects_of::<WlRegionId>(&state), 0);
         assert_eq!(client.iter_resolved_of::<WlRegionId>(&state).count(), 0);
         assert_eq!(client.objects_by_type.len(), 1);
+    }
+
+    fn has_wl_display_invalid_object_error(dispatcher: &crate::runner::Dispatcher) -> bool {
+        use crate::{io_uring::model::IoUringAction, protocol_generated::wl_display};
+        let expected_code = wl_display::Error::InvalidObject as u32;
+        let mut found = false;
+        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
+            if let IoUringAction::Sendmsg { buffer, .. } = action {
+                let words: Vec<u32> = buffer
+                    .chunks_exact(4)
+                    .map(|chunk| u32::from_ne_bytes(chunk.try_into().unwrap()))
+                    .collect();
+                if words.len() >= 4
+                    && words[0] == 1
+                    && (words[1] & 0xffff) == 0
+                    && words[2] == 1
+                    && words[3] == expected_code
+                {
+                    found = true;
+                }
+            }
+        });
+        found
+    }
+
+    #[test]
+    fn a_new_id_that_is_null_in_use_or_in_the_server_range_is_fatal() {
+        use crate::{object::AbortRequest, protocol_generated::wl_display};
+
+        for bad in [0, 1, 3, super::MIN_SERVER_ID, u32::MAX] {
+            let mut state = state_for_tests();
+            let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+            client.insert_object(&mut state, WlDisplay::default());
+            client.insert_object(&mut state, WlRegion::new(WlRegionId::from(3)));
+
+            let result = {
+                let mut cd = client.test_dispatcher(&mut dispatcher);
+                client.parse::<WlDisplay>(sync_request(bad), &mut cd)
+            };
+            assert_eq!(
+                result.unwrap_err(),
+                AbortRequest::InvalidObject,
+                "bad new_id {bad} should abort as InvalidObject"
+            );
+            assert!(was_disconnected(&dispatcher), "bad new_id {bad} should disconnect client");
+            assert!(
+                has_wl_display_invalid_object_error(&dispatcher),
+                "bad new_id {bad} should queue wl_display.error(1, InvalidObject={})",
+                wl_display::Error::InvalidObject as u32
+            );
+            assert!(client.objects.contains_key(&WaylandId::from(3u32)));
+            assert!(client.resolve(WlRegionId::from(3), &state).is_some());
+            client.assert_type_index_consistent();
+        }
+    }
+
+    #[test]
+    fn a_free_new_id_is_accepted_again_after_delete_id() {
+        use crate::protocol_generated::wl_display;
+
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        client.insert_object(&mut state, WlDisplay::default());
+        client.insert_object(&mut state, WlRegion::new(WlRegionId::from(3)));
+
+        for valid in [2, super::MIN_SERVER_ID - 1] {
+            let parsed = {
+                let mut cd = client.test_dispatcher(&mut dispatcher);
+                client.parse::<WlDisplay>(sync_request(valid), &mut cd)
+            };
+            assert!(matches!(
+                parsed,
+                Ok(wl_display::Request::Sync { callback })
+                    if u32::from(WaylandId::from(callback)) == valid
+            ));
+        }
+
+        delete(&mut client, &mut state, &mut dispatcher, 3);
+        let reused = {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            client.parse::<WlDisplay>(sync_request(3), &mut cd)
+        };
+        assert!(matches!(
+            reused,
+            Ok(wl_display::Request::Sync { callback })
+                if u32::from(WaylandId::from(callback)) == 3
+        ));
+        assert!(!was_disconnected(&dispatcher));
+    }
+
+    #[test]
+    fn a_registry_bind_to_an_id_in_use_is_fatal() {
+        use crate::{
+            object::AbortRequest, protocol_generated::WlRegistryId,
+            wayland_objects::wl_registry::WlRegistry,
+        };
+
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        client.insert_object(&mut state, WlDisplay::default());
+        client.insert_object(&mut state, WlRegistry::new(WlRegistryId::from(2)));
+
+        let mut raw = super::RawEvent::new(WaylandId::from(2u32), 0, 5);
+        raw.uint(1);
+        raw.string("wl_compositor");
+        raw.uint(4);
+        raw.uint(1); // id 1 is already in use by WlDisplay
+        let bytes = raw.into_bytes();
+        let req = super::RawRequest::try_from(&*bytes).unwrap();
+
+        let result = {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            client.parse::<WlRegistry>(req, &mut cd)
+        };
+        assert_eq!(result.unwrap_err(), AbortRequest::InvalidObject);
+        assert!(was_disconnected(&dispatcher));
+        assert!(has_wl_display_invalid_object_error(&dispatcher));
+    }
+
+    #[test]
+    fn duplicate_new_ids_within_one_decoder_are_rejected() {
+        use std::collections::BTreeMap;
+
+        use crate::object::ParserError;
+
+        let live = BTreeMap::new();
+
+        // Duplicate matching an id stored in `seen_inline`.
+        let req_inline = super::RawRequest {
+            object_id: 1,
+            request_id: 0,
+            arguments: super::Arguments::from_words([4, 5, 6, 7, 8, 4].into()),
+            fds: None,
+        };
+        let mut decoder = super::RequestDecoder::for_client(req_inline, &live);
+        for expected in [4u32, 5, 6, 7, 8] {
+            assert_eq!(decoder.new_id::<WaylandId>(), Ok(WaylandId::from(expected)));
+        }
+        assert_eq!(decoder.new_id::<WaylandId>(), Err(ParserError::InvalidNewId(4)));
+
+        // Duplicate matching an id stored in `seen_overflow`.
+        let req_overflow = super::RawRequest {
+            object_id: 1,
+            request_id: 0,
+            arguments: super::Arguments::from_words([4, 5, 6, 7, 8, 8].into()),
+            fds: None,
+        };
+        let mut decoder = super::RequestDecoder::for_client(req_overflow, &live);
+        for expected in [4u32, 5, 6, 7, 8] {
+            assert_eq!(decoder.new_id::<WaylandId>(), Ok(WaylandId::from(expected)));
+        }
+        assert_eq!(decoder.new_id::<WaylandId>(), Err(ParserError::InvalidNewId(8)));
     }
 }
 

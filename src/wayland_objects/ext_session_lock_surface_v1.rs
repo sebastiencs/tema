@@ -510,7 +510,7 @@ mod tests {
             .client
             .insert_object(
                 &mut fixture.state,
-                WlSurface::new(WlSurfaceId::from(21), fixture.client.client_id(), 6),
+                WlSurface::new(WlSurfaceId::from(22), fixture.client.client_id(), 6),
             )
             .0;
         let desktop_focus = SurfaceFocus::new(desktop);

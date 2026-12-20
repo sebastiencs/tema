@@ -1,7 +1,7 @@
 use std::any::Any;
 
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, RequestDecoder},
     protocol_generated::{Constants, WaylandId},
     state::{Grab, GrabbedObject, ObjectId, State},
     window::Toplevel,
@@ -130,9 +130,10 @@ pub trait PostAction: 'static {
 pub trait Parser: Constants {
     type Request: 'static;
 
-    /// Decode the wire request only. Client-scoped object resolution happens in
-    /// request handlers after parsing, once `Client` and `State` are available.
-    fn parse_request(req: RawRequest) -> Result<Self::Request, ParserError>;
+    /// Decode the wire request and validate any `new_id` arguments against the client's
+    /// live object table. Client-scoped object resolution for existing `object` arguments
+    /// happens in request handlers after parsing.
+    fn parse_request(req: RequestDecoder) -> Result<Self::Request, ParserError>;
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -142,6 +143,9 @@ pub enum ParserError {
     MissingFileDescriptor,
     /// String argument was not valid UTF-8
     InvalidString,
+    /// A `new_id` argument was null (0), in the server range, already live, or duplicated
+    /// within the same request.
+    InvalidNewId(u32),
 }
 
 /// Compositor object type paired with a protocol id (see [`IdToObject`]).
