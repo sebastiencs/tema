@@ -156,7 +156,9 @@ impl WaylandObject for ExtSessionLockSurfaceV1 {
                 );
                 if repaint {
                     crate::drm::request_output(state, output_id, dispatcher);
-                    dispatcher.dispatch_post_action(crate::input::focus::RefreshLockFocus);
+                    for seat in state.seats.ids() {
+                        crate::input::focus::refresh_scene_focus(state, dispatcher, seat);
+                    }
                 }
             }
             AckConfigure { serial } => {
@@ -211,7 +213,6 @@ impl WaylandObject for ExtSessionLockSurfaceV1 {
         };
         if !inert && state.session_lock.clear_surface(output_id) {
             crate::drm::request_output(state, output_id, dispatcher);
-            dispatcher.dispatch_post_action(crate::input::focus::RefreshLockFocus);
         }
     }
 }

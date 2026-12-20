@@ -264,7 +264,7 @@ impl WaylandObject for ZwpInputMethodV2 {
                 if live {
                     let seat = this.rref(state).seat;
                     state.seats[seat].ime.add_popup(popup, surface);
-                    dispatcher.dispatch_post_action(ime::RepositionInputPopups);
+                    ime::reposition_popups(state, dispatcher);
                 }
             }
             GrabKeyboard { keyboard } => {

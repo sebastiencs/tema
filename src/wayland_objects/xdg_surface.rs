@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Parser, PostAction, RequestResult, WaylandObject},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         xdg_surface, xdg_wm_base, WaylandId, WlSurfaceId, XdgPopupId, XdgSurfaceId, XdgToplevelId,
         XdgWmBaseId,
@@ -381,7 +381,7 @@ impl XdgSurface {
         }
         client.delete_id(&WlDisplay::default(), state, dispatcher, this.wayland_id().into());
         if !popups.is_empty() {
-            dispatcher.dispatch_post_action(DismissOrphanedPopups { popups });
+            client.dismiss_popup_ids(state, dispatcher, popups, None);
         }
     }
 
@@ -1012,23 +1012,6 @@ impl XdgSurface {
     }
 }
 
-/// Dismisses the popups of an `xdg_surface` that was destroyed under them.
-/// Runs after the request, when the parent is no longer grabbed.
-struct DismissOrphanedPopups {
-    popups: Vec<Resolved<XdgPopupId>>,
-}
-
-impl PostAction for DismissOrphanedPopups {
-    fn execute(
-        self: Box<Self>,
-        client: &mut Client,
-        state: &mut State,
-        dispatcher: &mut ClientDispatcher,
-    ) {
-        client.dismiss_popup_ids(state, dispatcher, self.popups, None);
-    }
-}
-
 impl WaylandObject for XdgSurface {
     fn wayland_id(&self) -> WaylandId {
         self.id.into()
@@ -1269,10 +1252,10 @@ pub mod xdg_toplevel {
             RawRequest, Resolved,
         },
         drm::{begin_managed_toplevel_close_id, request_outputs},
-        object::{Parser, PostAction, RequestResult, WaylandObject},
+        object::{Parser, RequestResult, WaylandObject},
         protocol_generated::{
             xdg_toplevel as proto_xdg_toplevel, zxdg_toplevel_decoration_v1, Array, WaylandId,
-            WlSurfaceId, XdgDialogV1Id, XdgToplevelDragV1Id, XdgToplevelId, XdgToplevelSessionV1Id,
+            XdgDialogV1Id, XdgToplevelDragV1Id, XdgToplevelId, XdgToplevelSessionV1Id,
             ZxdgToplevelDecorationV1Id,
         },
         region::RectI,
@@ -1343,26 +1326,6 @@ pub mod xdg_toplevel {
         /// `configure_bounds` passed with the last configure, sent or not (old
         /// clients do not get the event).
         last_configure_bounds: Option<(i32, i32)>,
-    }
-
-    struct SyncPublishedShellState {
-        toplevel: Resolved<XdgToplevelId>,
-    }
-
-    impl PostAction for SyncPublishedShellState {
-        fn execute(
-            self: Box<Self>,
-            _client: &mut Client,
-            state: &mut State,
-            dispatcher: &mut ClientDispatcher,
-        ) {
-            let Some(toplevel) = self.toplevel.try_ref(state) else {
-                return;
-            };
-            let window = toplevel.window();
-            let (maximized, fullscreen) = toplevel.published_shell_state();
-            crate::capture::note_window_state(state, dispatcher, window, maximized, fullscreen);
-        }
     }
 
     impl XdgToplevel {
@@ -1529,10 +1492,10 @@ pub mod xdg_toplevel {
             xdg_surface: Resolved<super::XdgSurfaceId>,
             dispatcher: &mut ClientDispatcher,
         ) {
-            let (width, height, states, decoration_mode, decoration_object) = {
+            let (width, height, states, decoration_mode, decoration_object, published_shell_state) = {
                 let toplevel_ref = toplevel.ref_mut(state);
                 let states = toplevel_ref.effective_states();
-                toplevel_ref.note_published_shell_state(toplevel, dispatcher, &states);
+                let published_shell_state = toplevel_ref.note_published_shell_state(&states);
                 toplevel_ref.send_configure_bounds(configure_bounds, dispatcher);
                 toplevel_ref.send_configure(dispatcher);
                 (
@@ -1541,6 +1504,7 @@ pub mod xdg_toplevel {
                     states,
                     toplevel_ref.decoration_mode_for_configure(),
                     toplevel_ref.decoration_object,
+                    published_shell_state,
                 )
             };
             if let Some(decoration) = decoration_object.and_then(|d| d.try_ref(state)) {
@@ -1553,6 +1517,9 @@ pub mod xdg_toplevel {
                 decoration_mode,
                 dispatcher,
             );
+            if let Some((window, maximized, fullscreen)) = published_shell_state {
+                crate::capture::note_window_state(state, dispatcher, window, maximized, fullscreen);
+            }
         }
 
         /// Compositor-driven reconfigure: skips the configure when it would
@@ -1741,10 +1708,10 @@ pub mod xdg_toplevel {
             resizing: bool,
             dispatcher: &mut ClientDispatcher,
         ) {
-            let (states, decoration_mode, decoration_object) = {
+            let (states, decoration_mode, decoration_object, published_shell_state) = {
                 let toplevel_ref = toplevel.ref_mut(state);
                 let states = toplevel_ref.layout_states(fullscreen, resizing);
-                toplevel_ref.note_published_shell_state(toplevel, dispatcher, &states);
+                let published_shell_state = toplevel_ref.note_published_shell_state(&states);
                 toplevel_ref.send_configure_bounds(configure_bounds, dispatcher);
                 toplevel_ref.send_event(
                     proto_xdg_toplevel::Event::Configure {
@@ -1758,6 +1725,7 @@ pub mod xdg_toplevel {
                     states,
                     toplevel_ref.decoration_mode_for_configure(),
                     toplevel_ref.decoration_object,
+                    published_shell_state,
                 )
             };
             if let Some(decoration) = decoration_object.and_then(|d| d.try_ref(state)) {
@@ -1770,6 +1738,9 @@ pub mod xdg_toplevel {
                 decoration_mode,
                 dispatcher,
             );
+            if let Some((window, maximized, fullscreen)) = published_shell_state {
+                crate::capture::note_window_state(state, dispatcher, window, maximized, fullscreen);
+            }
         }
 
         pub fn apply_acked_configure(
@@ -2054,23 +2025,18 @@ pub mod xdg_toplevel {
         }
 
         /// Remember the shell bits just sent to the client. A mapped toplevel copies them onto
-        /// the shared capture record after this handler releases its grabbed objects.
-        fn note_published_shell_state(
-            &mut self,
-            toplevel: Resolved<XdgToplevelId>,
-            dispatcher: &mut ClientDispatcher,
-            states: &[u32],
-        ) {
+        /// the shared capture record once the configure is queued.
+        fn note_published_shell_state(&mut self, states: &[u32]) -> Option<(WindowId, bool, bool)> {
             // The protocol `Maximized` bit is forced after map. Foreign toplevel and
             // capture follow the client's request, as Hyprland's fullscreen controller does.
             let maximized = self.requested_maximized;
             let fullscreen = states.contains(&(proto_xdg_toplevel::State::Fullscreen as u32));
             if self.published_maximized == maximized && self.published_fullscreen == fullscreen {
-                return;
+                return None;
             }
             self.published_maximized = maximized;
             self.published_fullscreen = fullscreen;
-            dispatcher.dispatch_post_action(SyncPublishedShellState { toplevel });
+            Some((self.window, maximized, fullscreen))
         }
 
         pub fn set_decoration_mode(&mut self, mode: ToplevelDecorationMode) -> bool {
@@ -2193,7 +2159,7 @@ pub mod xdg_toplevel {
             resizing: bool,
             dispatcher: &mut ClientDispatcher,
         ) {
-            let (width, height, states, decoration_mode, decoration_object) = {
+            let (width, height, states, decoration_mode, decoration_object, published_shell_state) = {
                 let toplevel_ref = toplevel.ref_mut(state);
                 let (width, height) = toplevel_ref.clamp_interactive_size(width, height);
                 let mut states = toplevel_ref.effective_states();
@@ -2205,7 +2171,7 @@ pub mod xdg_toplevel {
                 } else {
                     states.retain(|state| *state != proto_xdg_toplevel::State::Resizing as u32);
                 }
-                toplevel_ref.note_published_shell_state(toplevel, dispatcher, &states);
+                let published_shell_state = toplevel_ref.note_published_shell_state(&states);
                 toplevel_ref.send_configure_bounds(configure_bounds, dispatcher);
                 toplevel_ref.send_event(
                     proto_xdg_toplevel::Event::Configure {
@@ -2221,6 +2187,7 @@ pub mod xdg_toplevel {
                     states,
                     toplevel_ref.decoration_mode_for_configure(),
                     toplevel_ref.decoration_object,
+                    published_shell_state,
                 )
             };
             if let Some(decoration) = decoration_object.and_then(|d| d.try_ref(state)) {
@@ -2233,6 +2200,9 @@ pub mod xdg_toplevel {
                 decoration_mode,
                 dispatcher,
             );
+            if let Some((window, maximized, fullscreen)) = published_shell_state {
+                crate::capture::note_window_state(state, dispatcher, window, maximized, fullscreen);
+            }
         }
 
         /// Floating configure during an interactive resize: held back while the
@@ -2830,19 +2800,27 @@ pub mod xdg_toplevel {
                     }
                     let root_surface = state.root_surface_for_surface(surface).unwrap_or(surface);
 
-                    dispatcher.dispatch_post_action(PostXdgToplevel::RequestResize {
-                        client_id: client.client_id(),
+                    let is_fullscreen = state.window_is_fullscreen(window);
+                    if !crate::input::request_toplevel_resize(
+                        state,
+                        dispatcher,
                         seat,
+                        client.client_id(),
                         surface,
                         serial,
                         root_surface,
-                        xdg_toplevel: this,
+                        this,
                         configure_decoration_mode,
                         size_constraints,
                         is_maximized,
-                        is_fullscreen: state.window_is_fullscreen(window),
+                        is_fullscreen,
                         edges,
-                    });
+                    ) {
+                        log::debug!(
+                            "xdg_toplevel.resize ignored due to invalid pointer grab serial {}",
+                            serial
+                        );
+                    }
                 }
                 SetMaxSize { width, height } => {
                     if !this
@@ -2918,9 +2896,11 @@ pub mod xdg_toplevel {
                             );
                         }
                         dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
-                        dispatcher.dispatch_post_action(
-                            crate::input::focus::FocusFullscreenWindow { window },
-                        );
+                        for seat in state.seats.ids() {
+                            crate::input::focus::focus_fullscreen_window(
+                                state, dispatcher, seat, window,
+                            );
+                        }
                     }
                 }
                 UnsetFullscreen => {
@@ -2984,68 +2964,6 @@ pub mod xdg_toplevel {
     }
 
     crate::object::impl_object_for_wayland!(toplevel XdgToplevel);
-
-    enum PostXdgToplevel {
-        RequestResize {
-            client_id: ClientId,
-            seat: crate::seats::SeatId,
-            surface: Resolved<WlSurfaceId>,
-            serial: u32,
-            root_surface: Resolved<WlSurfaceId>,
-            xdg_toplevel: Resolved<XdgToplevelId>,
-            configure_decoration_mode: ToplevelDecorationMode,
-            size_constraints: InteractiveSizeConstraints,
-            is_maximized: bool,
-            is_fullscreen: bool,
-            edges: u32,
-        },
-    }
-
-    impl PostAction for PostXdgToplevel {
-        fn execute(
-            self: Box<Self>,
-            _client: &mut Client,
-            state: &mut State,
-            dispatcher: &mut ClientDispatcher,
-        ) {
-            match *self {
-                PostXdgToplevel::RequestResize {
-                    client_id,
-                    seat,
-                    surface,
-                    serial,
-                    root_surface,
-                    xdg_toplevel,
-                    configure_decoration_mode,
-                    size_constraints,
-                    is_maximized,
-                    is_fullscreen,
-                    edges,
-                } => {
-                    if !crate::input::request_toplevel_resize(
-                        state,
-                        dispatcher,
-                        seat,
-                        client_id,
-                        surface,
-                        serial,
-                        root_surface,
-                        xdg_toplevel,
-                        configure_decoration_mode,
-                        size_constraints,
-                        is_maximized,
-                        is_fullscreen,
-                        edges,
-                    ) {
-                        log::debug!(
-                            "xdg_toplevel.resize ignored due to invalid pointer grab serial {}",
-                            serial
-                        );
-                    }
-                }
-            }
-        }
-    }
 
     #[cfg(test)]
     mod tests {

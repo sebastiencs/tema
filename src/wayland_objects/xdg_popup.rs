@@ -1,10 +1,9 @@
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     input::SurfaceFocus,
-    object::{Parser, PostAction, RequestResult, WaylandObject},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
-        xdg_popup, xdg_wm_base, WaylandId, WlSurfaceId, XdgPopupId, XdgSurfaceId,
-        ZwlrLayerSurfaceV1Id,
+        xdg_popup, xdg_wm_base, WaylandId, XdgPopupId, XdgSurfaceId, ZwlrLayerSurfaceV1Id,
     },
     region::RectI,
     state::State,
@@ -349,11 +348,16 @@ impl WaylandObject for XdgPopup {
                     }
                     PopupParent::None | PopupParent::Gone => {}
                 }
-                dispatcher.dispatch_post_action(PostXdgPopup::DestroyPopup {
-                    popup: this,
-                    xdg_surface,
-                    fallback_focus,
-                });
+                crate::seat::remove_popup_grab(state, dispatcher, this, fallback_focus);
+                if xdg_surface.exists(state) {
+                    XdgSurface::destroy_popup_role(xdg_surface, state, this);
+                }
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             Grab { seat, serial } => {
                 if this.rref(state).map_requested {
@@ -418,14 +422,34 @@ impl WaylandObject for XdgPopup {
                     popup.xdg_surface
                 };
                 let popup_surface = xdg_surface.rref(state).wl_surface();
-                dispatcher.dispatch_post_action(PostXdgPopup::RequestPopupGrab {
-                    popup: this,
-                    client_id: client.client_id(),
+                if !crate::seat::request_popup_grab(
+                    state,
+                    dispatcher,
                     seat,
+                    client.client_id(),
                     parent_wl_surface,
                     serial,
+                    this,
                     popup_surface,
-                });
+                ) {
+                    match parent {
+                        PopupParent::XdgSurface(parent_surface_id) => {
+                            if let Some(parent_surface) = parent_surface_id.try_ref_mut(state) {
+                                parent_surface.remove_popup_child(this);
+                            }
+                        }
+                        PopupParent::LayerSurface(parent_surface_id) => {
+                            if let Some(parent_surface) = parent_surface_id.try_ref_mut(state) {
+                                parent_surface.remove_popup_child(this);
+                            }
+                        }
+                        PopupParent::None | PopupParent::Gone => {}
+                    }
+                    if let Some(popup) = this.try_ref_mut(state) {
+                        popup.explicit_grab = false;
+                        popup.dismiss(dispatcher);
+                    }
+                }
             }
             Reposition { positioner, token } => {
                 let positioner = client.resolve_or_disconnect(positioner, state, dispatcher)?;
@@ -456,98 +480,6 @@ impl WaylandObject for XdgPopup {
 }
 
 crate::object::impl_object_for_wayland!(XdgPopup);
-
-enum PostXdgPopup {
-    DestroyPopup {
-        popup: Resolved<XdgPopupId>,
-        xdg_surface: Resolved<XdgSurfaceId>,
-        fallback_focus: Option<crate::input::SurfaceFocus>,
-    },
-    RequestPopupGrab {
-        popup: Resolved<XdgPopupId>,
-        client_id: crate::clients::ClientId,
-        seat: crate::seats::SeatId,
-        parent_wl_surface: Resolved<WlSurfaceId>,
-        serial: u32,
-        popup_surface: Resolved<WlSurfaceId>,
-    },
-}
-
-impl PostAction for PostXdgPopup {
-    fn execute(
-        self: Box<Self>,
-        client: &mut Client,
-        state: &mut State,
-        dispatcher: &mut ClientDispatcher,
-    ) {
-        match *self {
-            PostXdgPopup::DestroyPopup { popup, xdg_surface, fallback_focus } => {
-                if popup.exists(state) {
-                    crate::seat::remove_popup_grab(state, dispatcher, popup, fallback_focus);
-                }
-                if xdg_surface.exists(state) {
-                    XdgSurface::destroy_popup_role(xdg_surface, state, popup);
-                }
-                client.delete_id(
-                    &WlDisplay::default(),
-                    state,
-                    dispatcher,
-                    popup.wayland_id().into(),
-                );
-            }
-            PostXdgPopup::RequestPopupGrab {
-                popup,
-                client_id,
-                seat,
-                parent_wl_surface,
-                serial,
-                popup_surface,
-            } => {
-                if !popup.exists(state) {
-                    return;
-                }
-                let Some(popup_parent) = popup.try_ref(state).map(|p| p.parent) else {
-                    return;
-                };
-
-                if crate::seat::request_popup_grab(
-                    state,
-                    dispatcher,
-                    seat,
-                    client_id,
-                    parent_wl_surface,
-                    serial,
-                    popup,
-                    popup_surface,
-                ) {
-                    return;
-                }
-
-                match popup_parent {
-                    PopupParent::XdgSurface(parent_surface_id) => {
-                        if parent_surface_id.exists(state) {
-                            let mut parent_surface = parent_surface_id.ref_mut(state);
-                            parent_surface.remove_popup_child(popup);
-                        }
-                    }
-                    PopupParent::LayerSurface(parent_surface_id) => {
-                        if parent_surface_id.exists(state) {
-                            let mut parent_surface = parent_surface_id.ref_mut(state);
-                            parent_surface.remove_popup_child(popup);
-                        }
-                    }
-                    PopupParent::None | PopupParent::Gone => {}
-                }
-
-                if popup.exists(state) {
-                    let mut popup = popup.ref_mut(state);
-                    popup.explicit_grab = false;
-                    popup.dismiss(dispatcher);
-                }
-            }
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {

@@ -219,8 +219,9 @@ impl ZwlrForeignToplevelHandleV1 {
             }
             dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
             if fullscreen {
-                dispatcher
-                    .dispatch_post_action(crate::input::focus::FocusFullscreenWindow { window });
+                for seat in state.seats.ids() {
+                    crate::input::focus::focus_fullscreen_window(state, dispatcher, seat, window);
+                }
             }
         }
     }

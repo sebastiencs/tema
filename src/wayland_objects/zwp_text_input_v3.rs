@@ -375,7 +375,7 @@ impl ZwpTextInputV3 {
         ime::relay_text_input_commit(
             state, dispatcher, seat, id, kind, was_active, &relay, changes,
         );
-        dispatcher.dispatch_post_action(ime::RepositionInputPopups);
+        ime::reposition_popups(state, dispatcher);
     }
 }
 
