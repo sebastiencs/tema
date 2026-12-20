@@ -98,6 +98,12 @@ impl OwnedSemaphores {
     pub(super) fn into_handles(mut self) -> Vec<vk::Semaphore> {
         std::mem::take(&mut self.handles)
     }
+
+    pub(super) fn recycle_into(mut self, device: &VulkanDevice) {
+        for semaphore in self.handles.drain(..) {
+            device.recycle_wait_semaphore(semaphore);
+        }
+    }
 }
 
 impl Drop for OwnedSemaphores {
@@ -119,16 +125,9 @@ pub(super) fn import_sync_file(
     device: &Rc<VulkanDevice>,
     sync_file: OwnedFd,
 ) -> Result<StashedSemaphore, (String, OwnedFd)> {
-    let semaphore = match unsafe {
-        device
-            .device
-            .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-    } {
+    let semaphore = match device.checkout_wait_semaphore() {
         Ok(semaphore) => semaphore,
-        Err(error) => {
-            device.note_vk_error(error);
-            return Err((format!("vulkan semaphore creation failed: {error}"), sync_file));
-        }
+        Err(error) => return Err((error, sync_file)),
     };
     // `vkImportSemaphoreFdKHR` takes ownership of the fd only on `VK_SUCCESS`.
     let info = vk::ImportSemaphoreFdInfoKHR::default()

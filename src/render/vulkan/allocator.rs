@@ -73,6 +73,7 @@ impl Drop for GpuAllocation {
 pub(super) struct AllocatedBuffer {
     device: Rc<VulkanDevice>,
     buffer: vk::Buffer,
+    size: u64,
     allocation: GpuAllocation,
 }
 
@@ -105,11 +106,15 @@ impl AllocatedBuffer {
             unsafe { device.device.destroy_buffer(buffer, None) };
             return Err(format!("vulkan buffer bind failed: {error}"));
         }
-        Ok(Self { device: device.clone(), buffer, allocation })
+        Ok(Self { device: device.clone(), buffer, size, allocation })
     }
 
     pub(super) fn buffer(&self) -> vk::Buffer {
         self.buffer
+    }
+
+    pub(super) fn size(&self) -> u64 {
+        self.size
     }
 
     pub(super) fn write(&self, bytes: &[u8]) -> Result<(), String> {

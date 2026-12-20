@@ -4,7 +4,7 @@
 //! sync file and leaves the command buffer, descriptors, and blur images alive
 //! until that fence signals.
 
-use {ash::vk, gpu_alloc::UsageFlags};
+use ash::vk;
 
 use std::{collections::HashMap, os::fd::AsRawFd, rc::Rc};
 
@@ -22,11 +22,10 @@ use crate::{
 };
 
 use super::{
-    allocator::AllocatedBuffer,
     command,
     device::{PendingFrame, RenderedSubmit, VulkanDevice},
-    effects::BlurJob,
-    pipeline::DrawState,
+    effects::{BlurJob, BlurScratch},
+    pipeline::{DrawState, FrameRecycle, UniformArena},
     resources::PaintedTarget,
     sync::OwnedSemaphores,
     texture,
@@ -92,7 +91,6 @@ struct QuadDraw {
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
     set: vk::DescriptorSet,
-    _uniform: AllocatedBuffer,
     scissors: Vec<vk::Rect2D>,
 }
 
@@ -157,6 +155,7 @@ struct BlendPass {
 fn prepare_linear_pass(
     device: &Rc<VulkanDevice>,
     draw: &mut DrawState,
+    arena: &mut UniformArena,
     target: &dyn PaintedTarget,
     frame: &RenderFrame<'_>,
     ops: &mut Vec<FrameOp>,
@@ -217,6 +216,7 @@ fn prepare_linear_pass(
     append_elements(
         device,
         draw,
+        arena,
         target,
         &blend_frame,
         &mut blend_ops,
@@ -244,6 +244,7 @@ fn prepare_linear_pass(
         append_elements(
             device,
             draw,
+            arena,
             target,
             &direct_frame,
             ops,
@@ -263,6 +264,7 @@ fn prepare_linear_pass(
     if let Some(copy) = prepare_blend_copy(
         device,
         draw,
+        arena,
         target,
         &pass,
         &blend_damage,
@@ -276,6 +278,7 @@ fn prepare_linear_pass(
 fn prepare_blend_copy(
     device: &Rc<VulkanDevice>,
     draw: &mut DrawState,
+    arena: &mut UniformArena,
     target: &dyn PaintedTarget,
     pass: &BlendPass,
     damage: &DamageRegion,
@@ -301,6 +304,7 @@ fn prepare_blend_copy(
     prepare_sampled(
         device,
         draw,
+        arena,
         target,
         &frame,
         pipeline,
@@ -349,6 +353,7 @@ pub(super) fn record_foreign_texture_sync(
 fn append_elements(
     device: &Rc<VulkanDevice>,
     draw: &mut DrawState,
+    arena: &mut UniformArena,
     target: &dyn PaintedTarget,
     frame: &RenderFrame<'_>,
     ops: &mut Vec<FrameOp>,
@@ -360,7 +365,7 @@ fn append_elements(
     for element in &frame.recipe.elements {
         match element {
             FrameElement::Texture { element, .. } => {
-                if let Some(quad) = prepare_texture(device, draw, target, element, frame)? {
+                if let Some(quad) = prepare_texture(device, draw, arena, target, element, frame)? {
                     record_foreign_texture_sync(
                         device.device_id(),
                         &element.texture,
@@ -374,7 +379,7 @@ fn append_elements(
             }
             FrameElement::Effect { .. } if !include_effects => {}
             FrameElement::Effect { element, .. } => {
-                if let Some(op) = prepare_effect(device, draw, target, element, frame) {
+                if let Some(op) = prepare_effect(device, draw, arena, target, element, frame) {
                     ops.push(op);
                 }
             }
@@ -501,13 +506,15 @@ pub(super) fn paint(
             log::error!("{error}");
             device.map_error(RendererError::RenderFailed)
         })?;
+    let mut ubo_arena = UniformArena::new(device.min_uniform_buffer_offset_alignment);
     let mut ops = Vec::new();
     let mut kept_textures = Vec::new();
     let mut foreign_images: Vec<vk::Image> = Vec::new();
     let mut foreign_textures = Vec::new();
-    let blend_pass = prepare_linear_pass(
+    let mut blend_pass = prepare_linear_pass(
         device,
         draw,
+        &mut ubo_arena,
         target,
         &effective_frame,
         &mut ops,
@@ -519,6 +526,7 @@ pub(super) fn paint(
         append_elements(
             device,
             draw,
+            &mut ubo_arena,
             target,
             &effective_frame,
             &mut ops,
@@ -528,6 +536,10 @@ pub(super) fn paint(
             true,
         )?;
     }
+    ubo_arena.flush().map_err(|error| {
+        log::error!("{error}");
+        device.map_error(RendererError::RenderFailed)
+    })?;
     let clear_rects = clear_rects(
         target,
         &effective_damage,
@@ -768,8 +780,18 @@ pub(super) fn paint(
             .layout
             .set(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
     }
+    let mut blur_scratches = Vec::new();
+    collect_blur_scratches(&mut ops, &mut blend_pass, &mut blur_scratches);
+    let ubo_buffers = ubo_arena.into_buffers();
+    let recycle = FrameRecycle { ubo_buffers, blur_scratches };
     match submitted {
-        RenderedSubmit::Blocked => Ok(RenderCompletion::blocking_fallback()),
+        RenderedSubmit::Blocked => {
+            if !device.is_lost() {
+                waits.recycle_into(device);
+                draw.recycle_frame(recycle);
+            }
+            Ok(RenderCompletion::blocking_fallback())
+        }
         RenderedSubmit::Explicit(detached) => {
             super::sync::attach_implicit_read_fence(device, &foreign_planes, detached.sync_fd());
             let pools = draw.park_pools();
@@ -779,12 +801,36 @@ pub(super) fn paint(
                 waits.into_handles(),
                 pools,
                 Box::new((ops, blend_pass, kept_textures, target_keep_alive, flushed)),
+                Some(Box::new(recycle)),
             );
             if crate::logger::ENABLE_NOISY_LOG {
                 log::debug!("vulkan exported explicit render fence fd={}", sync_fd.as_raw_fd());
             }
             pending.push(parked);
             Ok(RenderCompletion::explicit(sync_fd))
+        }
+    }
+}
+
+fn collect_blur_scratches(
+    ops: &mut [FrameOp],
+    blend_pass: &mut Option<BlendPass>,
+    out: &mut Vec<BlurScratch>,
+) {
+    for op in ops {
+        if let FrameOp::Blur { job, .. } = op {
+            if let Some(scratch) = job.take_scratch() {
+                out.push(scratch);
+            }
+        }
+    }
+    if let Some(pass) = blend_pass {
+        for op in &mut pass.ops {
+            if let FrameOp::Blur { job, .. } = op {
+                if let Some(scratch) = job.take_scratch() {
+                    out.push(scratch);
+                }
+            }
         }
     }
 }
@@ -811,6 +857,7 @@ fn yuv_draw(element: &TextureElement, yuv_mode: u32) -> crate::color::YuvConvers
 fn prepare_texture(
     device: &Rc<VulkanDevice>,
     draw: &mut DrawState,
+    arena: &mut UniformArena,
     target: &dyn PaintedTarget,
     element: &TextureElement,
     frame: &RenderFrame<'_>,
@@ -834,6 +881,7 @@ fn prepare_texture(
     prepare_sampled(
         device,
         draw,
+        arena,
         target,
         frame,
         pipeline,
@@ -856,6 +904,7 @@ fn prepare_texture(
 fn prepare_sampled(
     device: &Rc<VulkanDevice>,
     draw: &mut DrawState,
+    arena: &mut UniformArena,
     target: &dyn PaintedTarget,
     frame: &RenderFrame<'_>,
     pipeline: vk::Pipeline,
@@ -953,30 +1002,13 @@ fn prepare_sampled(
         tonemap_dst_peak: color.tonemap_dst_peak,
         _pad_tonemap: [0.0; 3],
     };
-    let uniform = uniform_buffer(device, &uniforms).map_err(|error| {
-        log::error!("{error}");
-        device.map_error(RendererError::RenderFailed)
-    })?;
+    let (buffer, offset, range) = arena.alloc_uniform(draw, &uniforms)?;
     let set = draw.allocate_set().map_err(|error| {
         log::error!("{error}");
         device.map_error(RendererError::RenderFailed)
     })?;
-    write_set(
-        &device.device,
-        set,
-        draw.sampler(),
-        view,
-        chroma,
-        uniform.buffer(),
-        std::mem::size_of::<DrawUniforms>() as u64,
-    );
-    Ok(Some(QuadDraw {
-        pipeline,
-        layout: draw.pipeline_layout(),
-        set,
-        _uniform: uniform,
-        scissors,
-    }))
+    write_set(&device.device, set, draw.sampler(), view, chroma, buffer, offset, range);
+    Ok(Some(QuadDraw { pipeline, layout: draw.pipeline_layout(), set, scissors }))
 }
 
 fn write_set(
@@ -986,6 +1018,7 @@ fn write_set(
     view: vk::ImageView,
     chroma: vk::ImageView,
     buffer: vk::Buffer,
+    offset: u64,
     range: u64,
 ) {
     let image = vk::DescriptorImageInfo {
@@ -998,7 +1031,7 @@ fn write_set(
         image_view: chroma,
         image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
     };
-    let uniform = vk::DescriptorBufferInfo { buffer, offset: 0, range };
+    let uniform = vk::DescriptorBufferInfo { buffer, offset, range };
     let writes = [
         vk::WriteDescriptorSet::default()
             .dst_set(set)
@@ -1144,42 +1177,31 @@ fn vulkan_scissor(rect: RectI) -> Option<vk::Rect2D> {
     })
 }
 
-fn uniform_buffer<T>(device: &Rc<VulkanDevice>, value: &T) -> Result<AllocatedBuffer, String> {
-    let bytes = unsafe {
-        std::slice::from_raw_parts((value as *const T).cast::<u8>(), std::mem::size_of::<T>())
-    };
-    let buffer = AllocatedBuffer::create(
-        device,
-        bytes.len() as u64,
-        vk::BufferUsageFlags::UNIFORM_BUFFER,
-        UsageFlags::UPLOAD | UsageFlags::TRANSIENT,
-    )?;
-    buffer.write(bytes)?;
-    Ok(buffer)
-}
-
 fn prepare_effect(
     device: &Rc<VulkanDevice>,
     draw: &mut DrawState,
+    arena: &mut UniformArena,
     target: &dyn PaintedTarget,
     element: &EffectElement,
     frame: &RenderFrame<'_>,
 ) -> Option<FrameOp> {
     match element {
         EffectElement::WindowBorder { ring, gradient, alpha } => {
-            prepare_border(device, draw, target, frame, *ring, *gradient, *alpha).map(FrameOp::Quad)
+            prepare_border(device, draw, arena, target, frame, *ring, *gradient, *alpha)
+                .map(FrameOp::Quad)
         }
         EffectElement::WindowShadow { clip, style, alpha } => {
-            prepare_shadow(device, draw, target, frame, *clip, *style, *alpha).map(FrameOp::Quad)
+            prepare_shadow(device, draw, arena, target, frame, *clip, *style, *alpha)
+                .map(FrameOp::Quad)
         }
         EffectElement::DimOverlay { clip, alpha } => {
-            prepare_dim(device, draw, target, frame, *clip, *alpha)
+            prepare_dim(device, draw, arena, target, frame, *clip, *alpha)
         }
         EffectElement::WindowBlurBackdrop { ring, style, alpha } => {
-            prepare_blur(device, draw, target, frame, *ring, *style, *alpha)
+            prepare_blur(device, draw, arena, target, frame, *ring, *style, *alpha)
         }
         EffectElement::SurfaceBlurBackdrop { region, style, alpha } => {
-            prepare_surface_blur(device, draw, target, frame, region, *style, *alpha)
+            prepare_surface_blur(device, draw, arena, target, frame, region, *style, *alpha)
         }
     }
 }
@@ -1187,6 +1209,7 @@ fn prepare_effect(
 fn prepare_border(
     device: &Rc<VulkanDevice>,
     draw: &mut DrawState,
+    arena: &mut UniformArena,
     target: &dyn PaintedTarget,
     frame: &RenderFrame<'_>,
     ring: RoundedRing,
@@ -1234,6 +1257,7 @@ fn prepare_border(
     solid_quad(
         device,
         draw,
+        arena,
         draw.border_pipeline(),
         draw.border_layout(),
         draw.border_set_layout(),
@@ -1246,6 +1270,7 @@ fn prepare_border(
 fn prepare_shadow(
     device: &Rc<VulkanDevice>,
     draw: &mut DrawState,
+    arena: &mut UniformArena,
     target: &dyn PaintedTarget,
     frame: &RenderFrame<'_>,
     clip: RootSurfaceClip,
@@ -1288,6 +1313,7 @@ fn prepare_shadow(
     solid_quad(
         device,
         draw,
+        arena,
         draw.shadow_pipeline(),
         draw.shadow_layout(),
         draw.shadow_set_layout(),
@@ -1300,6 +1326,7 @@ fn prepare_shadow(
 fn prepare_dim(
     device: &Rc<VulkanDevice>,
     draw: &mut DrawState,
+    arena: &mut UniformArena,
     target: &dyn PaintedTarget,
     frame: &RenderFrame<'_>,
     clip: RootSurfaceClip,
@@ -1329,7 +1356,7 @@ fn prepare_dim(
         },
         explicit_sync: false,
     };
-    match prepare_texture(device, draw, target, &element, frame) {
+    match prepare_texture(device, draw, arena, target, &element, frame) {
         Ok(Some(quad)) => Some(FrameOp::Quad(quad)),
         Ok(None) => None,
         Err(_) => {
@@ -1342,6 +1369,7 @@ fn prepare_dim(
 fn prepare_blur(
     device: &Rc<VulkanDevice>,
     draw: &mut DrawState,
+    arena: &mut UniformArena,
     target: &dyn PaintedTarget,
     frame: &RenderFrame<'_>,
     ring: RoundedRing,
@@ -1369,10 +1397,11 @@ fn prepare_blur(
             ),
         },
     };
-    let job = blur_framebuffer_rect(device, draw, target, frame, bounds, style)?;
+    let job = blur_framebuffer_rect(device, draw, arena, target, frame, bounds, style)?;
     let result = blur_quad(
         device,
         draw,
+        arena,
         target,
         frame,
         job.result_view(),
@@ -1415,6 +1444,7 @@ fn surviving_surface_blur_rects(
 fn prepare_surface_blur(
     device: &Rc<VulkanDevice>,
     draw: &mut DrawState,
+    arena: &mut UniformArena,
     target: &dyn PaintedTarget,
     frame: &RenderFrame<'_>,
     region: &crate::render::BlurRegion,
@@ -1422,13 +1452,14 @@ fn prepare_surface_blur(
     alpha: u8,
 ) -> Option<FrameOp> {
     let (bounds, surviving) = surviving_surface_blur_rects(target, frame, region, style)?;
-    let job = blur_framebuffer_rect(device, draw, target, frame, bounds, style)?;
+    let job = blur_framebuffer_rect(device, draw, arena, target, frame, bounds, style)?;
     let view = job.result_view();
     let mut results = Vec::new();
     for (rect, scissors) in surviving {
         let Some(mut quad) = blur_quad(
             device,
             draw,
+            arena,
             target,
             frame,
             view,
@@ -1454,6 +1485,7 @@ fn prepare_surface_blur(
 fn blur_framebuffer_rect(
     device: &Rc<VulkanDevice>,
     draw: &mut DrawState,
+    arena: &mut UniformArena,
     target: &dyn PaintedTarget,
     frame: &RenderFrame<'_>,
     bounds: RectI,
@@ -1467,6 +1499,7 @@ fn blur_framebuffer_rect(
     BlurJob::new(
         device,
         draw,
+        arena,
         bounds.width,
         bounds.height,
         style.radius.max(1) as f32,
@@ -1479,6 +1512,7 @@ fn blur_framebuffer_rect(
 fn blur_quad(
     device: &Rc<VulkanDevice>,
     draw: &mut DrawState,
+    arena: &mut UniformArena,
     target: &dyn PaintedTarget,
     frame: &RenderFrame<'_>,
     view: vk::ImageView,
@@ -1491,6 +1525,7 @@ fn blur_quad(
     match prepare_sampled(
         device,
         draw,
+        arena,
         target,
         frame,
         draw.pipeline(),
@@ -1568,6 +1603,7 @@ fn effect_scissors(
 fn solid_quad<T>(
     device: &Rc<VulkanDevice>,
     draw: &mut DrawState,
+    arena: &mut UniformArena,
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
     set_layout: vk::DescriptorSetLayout,
@@ -1575,10 +1611,10 @@ fn solid_quad<T>(
     scissors: Vec<vk::Rect2D>,
     label: &str,
 ) -> Option<QuadDraw> {
-    let uniform = match uniform_buffer(device, uniforms) {
-        Ok(uniform) => uniform,
+    let (buffer, offset, range) = match arena.alloc_uniform(draw, uniforms) {
+        Ok(alloc) => alloc,
         Err(error) => {
-            log::error!("vulkan skipped {label}: {error}");
+            log::error!("vulkan skipped {label}: {error:?}");
             return None;
         }
     };
@@ -1589,11 +1625,7 @@ fn solid_quad<T>(
             return None;
         }
     };
-    let info = vk::DescriptorBufferInfo {
-        buffer: uniform.buffer(),
-        offset: 0,
-        range: std::mem::size_of::<T>() as u64,
-    };
+    let info = vk::DescriptorBufferInfo { buffer, offset, range };
     let write = vk::WriteDescriptorSet::default()
         .dst_set(set)
         .dst_binding(0)
@@ -1604,7 +1636,7 @@ fn solid_quad<T>(
             .device
             .update_descriptor_sets(std::slice::from_ref(&write), &[])
     };
-    Some(QuadDraw { pipeline, layout, set, _uniform: uniform, scissors })
+    Some(QuadDraw { pipeline, layout, set, scissors })
 }
 
 fn begin_output_pass(
