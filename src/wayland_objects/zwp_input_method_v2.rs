@@ -12,10 +12,10 @@
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
     input::ime,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{wl_display, zwp_input_method_v2, WaylandId, ZwpInputMethodV2Id},
     seats::SeatId,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         wl_display::WlDisplay, zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2,
         zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2,
@@ -99,21 +99,16 @@ impl ZwpInputMethodV2 {
         self.done_count.wrapping_sub(serial) <= self.done_count.wrapping_sub(self.activation_serial)
     }
 
-    fn resolved(&self, client: &Client, state: &State) -> Option<Resolved<ZwpInputMethodV2Id>> {
-        client.resolve(self.id, state)
-    }
-
-    fn is_live(&self, client: &Client, state: &State) -> bool {
-        if self.inert || !state.seats.contains(self.seat) {
-            return false;
-        }
-        self.resolved(client, state).is_some_and(|input_method| {
-            state.seats[self.seat].ime.input_method() == Some(input_method)
-        })
+    fn is_live(id: Resolved<ZwpInputMethodV2Id>, state: &State) -> bool {
+        let (inert, seat) = {
+            let this = id.rref(state);
+            (this.inert, this.seat)
+        };
+        !inert && state.seats.contains(seat) && state.seats[seat].ime.input_method() == Some(id)
     }
 
     fn reject_text(
-        &self,
+        id: Resolved<ZwpInputMethodV2Id>,
         client: &mut Client,
         dispatcher: &mut ClientDispatcher,
         text: &str,
@@ -123,7 +118,7 @@ impl ZwpInputMethodV2 {
         }
         client.protocol_violation_disconnect(
             dispatcher,
-            self.id.into(),
+            id.wayland_id().into(),
             wl_display::Error::InvalidMethod as u32,
             format!(
                 "zwp_input_method_v2 text is {} bytes; the maximum is {MAX_TEXT_BYTES}",
@@ -134,36 +129,34 @@ impl ZwpInputMethodV2 {
     }
 
     fn clear_seat(
-        &self,
+        id: Resolved<ZwpInputMethodV2Id>,
         client: &Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         disconnecting: bool,
     ) {
-        let Some(input_method) = self.resolved(client, state) else {
-            return;
-        };
-        if !state.seats.contains(self.seat) {
+        let seat = id.rref(state).seat;
+        if !state.seats.contains(seat) {
             return;
         }
-        if state.seats[self.seat].ime.input_method() != Some(input_method) {
+        if state.seats[seat].ime.input_method() != Some(id) {
             return;
         }
-        state.seats[self.seat].ime.clear_input_method();
+        state.seats[seat].ime.clear_input_method();
         let skip = disconnecting.then_some(client.client_id());
-        ime::release_keyboard_grab(state, dispatcher, self.seat, skip);
-        ime::retire_input_method_popups(state, dispatcher, self.seat, skip);
-        ime::clear_active_preedit(state, dispatcher, self.seat, skip);
+        ime::release_keyboard_grab(state, dispatcher, seat, skip);
+        ime::retire_input_method_popups(state, dispatcher, seat, skip);
+        ime::clear_active_preedit(state, dispatcher, seat, skip);
     }
 }
 
-impl Object for ZwpInputMethodV2 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpInputMethodV2 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -171,58 +164,66 @@ impl Object for ZwpInputMethodV2 {
     ) -> RequestResult {
         use zwp_input_method_v2::Request::*;
 
-        let live = self.is_live(client, state);
+        let live = Self::is_live(this, state);
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                self.clear_seat(client, state, dispatcher, false);
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                Self::clear_seat(this, client, state, dispatcher, false);
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             CommitString { text } => {
                 if !live {
                     return Ok(());
                 }
-                if self.reject_text(client, dispatcher, &text) {
+                if Self::reject_text(this, client, dispatcher, &text) {
                     return Ok(());
                 }
-                self.pending.commit_string = Some(text);
+                this.ref_mut(state).pending.commit_string = Some(text);
             }
             SetPreeditString { text, cursor_begin, cursor_end } => {
                 if !live {
                     return Ok(());
                 }
-                if self.reject_text(client, dispatcher, &text) {
+                if Self::reject_text(this, client, dispatcher, &text) {
                     return Ok(());
                 }
-                self.pending.preedit = Some((text, cursor_begin, cursor_end));
+                this.ref_mut(state).pending.preedit = Some((text, cursor_begin, cursor_end));
             }
             DeleteSurroundingText { before_length, after_length } => {
                 if live {
-                    self.pending.delete = Some((before_length, after_length));
+                    this.ref_mut(state).pending.delete = Some((before_length, after_length));
                 }
             }
             Commit { serial } => {
                 if !live {
                     return Ok(());
                 }
-                if !self.commit_serial_current(serial) {
-                    log::debug!(
-                        "input-method dropped commit serial={} activation_serial={} done_count={}",
-                        serial,
-                        self.activation_serial,
-                        self.done_count
-                    );
-                    self.pending = PendingText::default();
-                    return Ok(());
-                }
-                if serial != self.done_count {
-                    log::debug!(
-                        "input-method forwarded commit behind on state serial={} done_count={}",
-                        serial,
-                        self.done_count
-                    );
-                }
-                let pending = std::mem::take(&mut self.pending);
-                let Some(text_input) = state.seats[self.seat].ime.active_text_input() else {
+                let (seat, pending) = {
+                    let mut obj = this.ref_mut(state);
+                    if !obj.commit_serial_current(serial) {
+                        log::debug!(
+                            "input-method dropped commit serial={} activation_serial={} done_count={}",
+                            serial,
+                            obj.activation_serial,
+                            obj.done_count
+                        );
+                        obj.pending = PendingText::default();
+                        return Ok(());
+                    }
+                    if serial != obj.done_count {
+                        log::debug!(
+                            "input-method forwarded commit behind on state serial={} done_count={}",
+                            serial,
+                            obj.done_count
+                        );
+                    }
+                    (obj.seat, std::mem::take(&mut obj.pending))
+                };
+                let Some(text_input) = state.seats[seat].ime.active_text_input() else {
                     return Ok(());
                 };
                 dispatcher.dispatch_to(
@@ -245,7 +246,7 @@ impl Object for ZwpInputMethodV2 {
                 if !accepted {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         zwp_input_method_v2::Error::Role as u32,
                         "zwp_input_method_v2.get_input_popup_surface surface has a role or a buffer",
                     );
@@ -261,7 +262,8 @@ impl Object for ZwpInputMethodV2 {
                     state.register_root_surface(surface);
                 }
                 if live {
-                    state.seats[self.seat].ime.add_popup(popup, surface);
+                    let seat = this.rref(state).seat;
+                    state.seats[seat].ime.add_popup(popup, surface);
                     dispatcher.dispatch_post_action(ime::RepositionInputPopups);
                 }
             }
@@ -274,10 +276,11 @@ impl Object for ZwpInputMethodV2 {
                     log::debug!("input-method ignored grab_keyboard on an inert input method");
                     return Ok(());
                 }
-                if state.seats[self.seat].ime.keyboard_grab().is_some() {
+                let seat = this.rref(state).seat;
+                if state.seats[seat].ime.keyboard_grab().is_some() {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidMethod as u32,
                         "zwp_input_method_v2.grab_keyboard already has a grab",
                     );
@@ -285,22 +288,24 @@ impl Object for ZwpInputMethodV2 {
                 }
                 let (grab, _) =
                     client.insert_object(state, ZwpInputMethodKeyboardGrabV2::new(keyboard));
-                state.seats[self.seat].ime.set_keyboard_grab(grab);
-                ime::announce_keyboard_grab(state, dispatcher, self.seat, grab);
+                state.seats[seat].ime.set_keyboard_grab(grab);
+                ime::announce_keyboard_grab(state, dispatcher, seat, grab);
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        self.clear_seat(client, state, dispatcher, true);
+        Self::clear_seat(this, client, state, dispatcher, true);
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwpInputMethodV2);
 
 #[cfg(test)]
 mod tests {
@@ -309,13 +314,13 @@ mod tests {
     use crate::{
         clients::{Arguments, Client, ClientAction, ClientId, RawRequest, Resolved},
         input::SurfaceFocus,
-        object::{Object, RequestResult},
+        object::RequestResult,
         protocol_generated::{
             WlSeatId, WlSurfaceId, ZwpInputMethodManagerV2Id, ZwpInputMethodV2Id,
             ZwpTextInputManagerV3Id, ZwpTextInputV3Id,
         },
         runner::{Dispatcher, Model},
-        state::{ObjectId, State},
+        state::State,
         test_support::state_for_tests,
         wayland_objects::{
             wl_seat::WlSeat, wl_surface::WlSurface,
@@ -412,20 +417,10 @@ mod tests {
         request_id: u16,
         words: &[u32],
     ) -> RequestResult {
-        let object = client_object(client, state, wire_id);
         let request = request(wire_id, request_id, words);
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(wire_id.into());
-        state
-            .objects
-            .grab(object)
-            .on(client, state, request, &mut client_dispatcher)
-    }
-
-    fn client_object(client: &Client, _state: &State, wire_id: u32) -> ObjectId {
-        client
-            .object_id_for_wayland(wire_id)
-            .unwrap_or_else(|| panic!("missing object {wire_id}"))
+        client.dispatch_request_for_tests(wire_id, state, request, &mut client_dispatcher)
     }
 
     fn drain(client: &mut Client, state: &mut State, dispatcher: &mut Dispatcher) {

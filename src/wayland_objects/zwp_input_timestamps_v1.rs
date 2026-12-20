@@ -7,12 +7,12 @@
 
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         zwp_input_timestamps_v1, WaylandId, WlKeyboardId, WlPointerId, ZwpInputTimestampsV1Id,
     },
     seat::InputTime,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -47,25 +47,29 @@ impl ZwpInputTimestampsV1 {
         );
     }
 
-    fn unregister(&self, state: &mut State) {
+    fn unregister(id: Resolved<ZwpInputTimestampsV1Id>, state: &mut State) {
+        let (wid, target) = {
+            let this = id.rref(state);
+            (this.id, this.target)
+        };
         for seat in state.seats.ids() {
             let registry = &mut state.seats[seat].input_timestamps;
-            match self.target {
-                TimestampsTarget::Keyboard(keyboard) => registry.remove_keyboard(keyboard, self.id),
-                TimestampsTarget::Pointer(pointer) => registry.remove_pointer(pointer, self.id),
+            match target {
+                TimestampsTarget::Keyboard(keyboard) => registry.remove_keyboard(keyboard, wid),
+                TimestampsTarget::Pointer(pointer) => registry.remove_pointer(pointer, wid),
                 TimestampsTarget::Touch => {}
             }
         }
     }
 }
 
-impl Object for ZwpInputTimestampsV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpInputTimestampsV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -73,22 +77,29 @@ impl Object for ZwpInputTimestampsV1 {
     ) -> RequestResult {
         match client.parse::<Self>(req, dispatcher)? {
             zwp_input_timestamps_v1::Request::Destroy => {
-                self.unregister(state);
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                Self::unregister(this, state);
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
+        this: Resolved<Self::Id>,
         _client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        self.unregister(state);
+        Self::unregister(this, state);
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwpInputTimestampsV1);
 
 #[cfg(test)]
 mod tests {
