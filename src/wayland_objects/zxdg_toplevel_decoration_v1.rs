@@ -1,6 +1,6 @@
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Parser, PostAction, RequestResult, WaylandObject},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         zxdg_toplevel_decoration_v1, Constants, WaylandId, XdgSurfaceId, XdgToplevelId,
         ZxdgToplevelDecorationV1Id,
@@ -139,82 +139,64 @@ impl ZxdgToplevelDecorationV1 {
     }
 }
 
-pub(crate) fn queue_deferred_decoration_revert(
+pub(crate) fn take_deferred_decoration_revert(
     xdg_surface: Option<Resolved<XdgSurfaceId>>,
     state: &mut State,
-    dispatcher: &mut ClientDispatcher,
-) {
-    let Some(xdg_surface) = xdg_surface else {
-        return;
-    };
-    let Some(toplevel_id) = xdg_surface
+) -> Option<Resolved<XdgToplevelId>> {
+    let xdg_surface = xdg_surface?;
+    let toplevel_id = xdg_surface
         .try_ref(state)
-        .and_then(|xdg| xdg.toplevel_role())
-    else {
-        return;
-    };
+        .and_then(|xdg| xdg.toplevel_role())?;
     let pending = toplevel_id.try_ref(state).is_some_and(|toplevel| {
         toplevel.decoration_revert_on_commit() && !toplevel.has_decoration_object()
     });
     if !pending {
-        return;
+        return None;
     }
     if let Some(mut toplevel) = toplevel_id.try_ref_mut(state) {
         toplevel.clear_decoration_revert_on_commit();
     }
-    dispatcher.dispatch_post_action(RevertUnnegotiatedDecoration { toplevel: toplevel_id });
+    Some(toplevel_id)
 }
 
-struct RevertUnnegotiatedDecoration {
-    toplevel: Resolved<XdgToplevelId>,
-}
-
-impl PostAction for RevertUnnegotiatedDecoration {
-    fn execute(
-        self: Box<Self>,
-        client: &mut Client,
-        state: &mut State,
-        dispatcher: &mut ClientDispatcher,
-    ) {
-        {
-            let Some(toplevel) = self.toplevel.try_ref(state) else {
-                return;
-            };
-            if toplevel.has_decoration_object() {
-                return;
-            }
-        }
-        let target_mode = state.xdg_decoration_mode_for_surface(false);
-        let Some((changed, xdg_surface)) = self.toplevel.try_ref_mut(state).map(|toplevel| {
-            if toplevel.has_decoration_object() {
-                return (false, toplevel.xdg_surface());
-            }
-            let changed = toplevel.schedule_decoration_mode(target_mode);
-            (changed, toplevel.xdg_surface())
-        }) else {
+pub(crate) fn revert_unnegotiated_decoration(
+    toplevel_id: Resolved<XdgToplevelId>,
+    client: &mut Client,
+    state: &mut State,
+    dispatcher: &mut ClientDispatcher,
+) {
+    {
+        let Some(toplevel) = toplevel_id.try_ref(state) else {
             return;
         };
-        if !changed {
+        if toplevel.has_decoration_object() {
             return;
         }
-        let (configure_bounds, initial_commit_complete) = {
-            let xdg_surface_ref = xdg_surface.rref(state);
-            (
-                XdgToplevel::configure_bounds_for_xdg_surface(client, state, xdg_surface_ref),
-                xdg_surface_ref.initial_commit_complete(),
-            )
-        };
-        if !initial_commit_complete {
-            return;
-        }
-        XdgToplevel::schedule_configure(
-            self.toplevel,
-            state,
-            configure_bounds,
-            xdg_surface,
-            dispatcher,
-        );
     }
+    let target_mode = state.xdg_decoration_mode_for_surface(false);
+    let Some((changed, xdg_surface)) = toplevel_id.try_ref_mut(state).map(|toplevel| {
+        if toplevel.has_decoration_object() {
+            return (false, toplevel.xdg_surface());
+        }
+        let changed = toplevel.schedule_decoration_mode(target_mode);
+        (changed, toplevel.xdg_surface())
+    }) else {
+        return;
+    };
+    if !changed {
+        return;
+    }
+    let (configure_bounds, initial_commit_complete) = {
+        let xdg_surface_ref = xdg_surface.rref(state);
+        (
+            XdgToplevel::configure_bounds_for_xdg_surface(client, state, xdg_surface_ref),
+            xdg_surface_ref.initial_commit_complete(),
+        )
+    };
+    if !initial_commit_complete {
+        return;
+    }
+    XdgToplevel::schedule_configure(toplevel_id, state, configure_bounds, xdg_surface, dispatcher);
 }
 
 fn decode_mode(raw_mode: u32) -> Option<ToplevelDecorationMode> {
