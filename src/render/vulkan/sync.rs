@@ -113,24 +113,28 @@ impl Drop for OwnedSemaphores {
 pub(super) fn import_sync_file(
     device: &Rc<VulkanDevice>,
     sync_file: OwnedFd,
-) -> Result<StashedSemaphore, String> {
-    let semaphore = unsafe {
+) -> Result<StashedSemaphore, (String, OwnedFd)> {
+    let semaphore = match unsafe {
         device
             .device
             .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-    }
-    .map_err(|error| format!("vulkan semaphore creation failed: {error}"))?;
-    // `vkImportSemaphoreFdKHR` closes the fd on both success and failure.
-    let raw = sync_file.into_raw_fd();
+    } {
+        Ok(semaphore) => semaphore,
+        Err(error) => {
+            return Err((format!("vulkan semaphore creation failed: {error}"), sync_file));
+        }
+    };
+    // `vkImportSemaphoreFdKHR` takes ownership of the fd only on `VK_SUCCESS`.
     let info = vk::ImportSemaphoreFdInfoKHR::default()
         .semaphore(semaphore)
         .flags(vk::SemaphoreImportFlags::TEMPORARY)
         .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
-        .fd(raw);
+        .fd(sync_file.as_raw_fd());
     if let Err(error) = unsafe { device.external_semaphore.import_semaphore_fd(&info) } {
         unsafe { device.device.destroy_semaphore(semaphore, None) };
-        return Err(format!("vulkan sync-file import failed: {error}"));
+        return Err((format!("vulkan sync-file import failed: {error}"), sync_file));
     }
+    let _ = sync_file.into_raw_fd();
     Ok(StashedSemaphore { device: device.clone(), semaphore })
 }
 
@@ -153,10 +157,12 @@ pub(super) fn implicit_read_waits(
     let mut waits = Vec::new();
     for plane in planes {
         match crate::dmabuf::export_sync_file(*plane, crate::dmabuf::DMA_BUF_SYNC_READ) {
-            Ok(sync_file) => waits.push(import_sync_file(device, sync_file).map_err(|error| {
-                log::error!("{error}");
-                crate::render::RendererError::RenderFailed
-            })?),
+            Ok(sync_file) => {
+                waits.push(import_sync_file(device, sync_file).map_err(|(error, _fd)| {
+                    log::error!("{error}");
+                    crate::render::RendererError::RenderFailed
+                })?)
+            }
             Err(error) if implicit_sync_unsupported(&error) => {
                 device.note_implicit_sync_unsupported();
                 drop(waits);

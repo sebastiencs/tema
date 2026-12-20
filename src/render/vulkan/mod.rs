@@ -20,7 +20,10 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use drm::control::Device;
+use {
+    ash::vk,
+    drm::{buffer::DrmFourcc, control::Device},
+};
 
 use crate::{
     dmabuf::{DmaBuf, DmaBufId},
@@ -107,6 +110,22 @@ impl Renderer for VulkanRenderer {
 
     fn capabilities(&self) -> &RendererCapabilities {
         &self.device.formats.capabilities
+    }
+
+    fn accepts_shm_format(&self, fourcc: DrmFourcc) -> bool {
+        let Some(format) = crate::drm::client_format(fourcc) else {
+            return false;
+        };
+        if !matches!(
+            format.kind,
+            crate::drm::FormatKind::Rgb8
+                | crate::drm::FormatKind::Rgb10
+                | crate::drm::FormatKind::Fp16
+        ) {
+            return false;
+        }
+        let vk_fmt = format::vk_format(fourcc);
+        vk_fmt != vk::Format::UNDEFINED && self.device.formats.shm_max.contains_key(&vk_fmt)
     }
 
     fn import_dmabuf(&mut self, source: &DmaBuf) -> Result<Rc<dyn Texture>, RendererError> {
@@ -262,21 +281,12 @@ impl Renderer for VulkanRenderer {
                 self.pending_acquires.push(semaphore);
                 Ok(())
             }
-            Err(error) => {
+            Err((error, sync_file)) => {
                 log::warn!("vulkan acquire sync-file import failed: {error}");
-                // Import closes the sync file. Export another and wait on the CPU.
-                match acquire.prepare_wait_fd() {
-                    Ok(Some(sync_file)) => crate::sync::wait_sync_file_cpu(sync_file.as_fd())
-                        .map_err(|error| {
-                            log::warn!("vulkan acquire CPU wait failed: {error}");
-                            RendererError::FenceWaitFailed
-                        }),
-                    Ok(None) => Ok(()),
-                    Err(error) => {
-                        log::warn!("vulkan acquire sync-file export failed: {error}");
-                        wait_acquire_on_cpu(acquire)
-                    }
-                }
+                crate::sync::wait_sync_file_cpu(sync_file.as_fd()).map_err(|error| {
+                    log::warn!("vulkan acquire CPU wait failed: {error}");
+                    RendererError::FenceWaitFailed
+                })
             }
         }
     }

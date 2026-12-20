@@ -33,18 +33,22 @@ pub(super) fn import_memory(
         return Err(RendererError::ImportFailed);
     };
     let duplicated = duplicate_fd(plane)?;
-    let raw_fd = duplicated.into_raw_fd();
     let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
     let mut imported = vk::ImportMemoryFdInfoKHR::default()
         .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
-        .fd(raw_fd);
-    let allocate = vk::MemoryAllocateInfo::default()
+        .fd(duplicated.as_raw_fd());
+    let mut allocate = vk::MemoryAllocateInfo::default()
         .allocation_size(requirements.size)
         .memory_type_index(memory_type_index)
-        .push_next(&mut imported)
-        .push_next(&mut dedicated);
+        .push_next(&mut imported);
+    if plane_aspect.is_none() {
+        allocate = allocate.push_next(&mut dedicated);
+    }
     match unsafe { device.device.allocate_memory(&allocate, None) } {
-        Ok(memory) => Ok(memory),
+        Ok(memory) => {
+            let _ = duplicated.into_raw_fd();
+            Ok(memory)
+        }
         Err(error) => {
             log::error!("vulkan dma-buf memory import failed: {error}");
             Err(RendererError::ImportFailed)

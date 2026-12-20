@@ -301,8 +301,22 @@ impl VulkanTexture {
             log::warn!("vulkan shared-memory import does not support {:?}", image.fourcc);
             return Err(RendererError::UnsupportedFormat);
         }
+        let Some(max) = device.formats.shm_max.get(&format) else {
+            log::warn!("vulkan SHM format {format:?} is not supported");
+            return Err(RendererError::UnsupportedFormat);
+        };
         let bpp = described.bpp as usize;
         checked_rows(image.bytes, image.width, image.height, image.stride, bpp)?;
+        if (image.width as u32) > max.width || (image.height as u32) > max.height {
+            log::warn!(
+                "vulkan SHM image {}x{} exceeds max {}x{}",
+                image.width,
+                image.height,
+                max.width,
+                max.height
+            );
+            return Err(RendererError::UploadFailed);
+        }
         upload_sampled(
             device,
             image.bytes,
@@ -322,6 +336,10 @@ impl VulkanTexture {
         width: i32,
         height: i32,
     ) -> Result<Self, RendererError> {
+        let Some(max) = device.formats.shm_max.get(&vk::Format::R8G8B8A8_UNORM) else {
+            log::warn!("vulkan RGBA upload format is not supported");
+            return Err(RendererError::UploadFailed);
+        };
         let row_bytes = usize::try_from(width)
             .ok()
             .and_then(|width| width.checked_mul(4))
@@ -330,6 +348,16 @@ impl VulkanTexture {
                 RendererError::UploadFailed
             })?;
         checked_rows(pixels, width, height, row_bytes, 4)?;
+        if (width as u32) > max.width || (height as u32) > max.height {
+            log::warn!(
+                "vulkan RGBA upload {}x{} exceeds max {}x{}",
+                width,
+                height,
+                max.width,
+                max.height
+            );
+            return Err(RendererError::UploadFailed);
+        }
         upload_sampled(
             device,
             pixels,
@@ -376,7 +404,7 @@ fn checked_rows(
     let Some(row_bytes) = row_bytes else {
         return Err(RendererError::UploadFailed);
     };
-    if stride < row_bytes || stride % bytes_per_pixel != 0 {
+    if stride < row_bytes {
         log::warn!("vulkan texture stride {stride} does not cover {width} pixels");
         return Err(RendererError::UploadFailed);
     }
@@ -404,6 +432,36 @@ fn upload_sampled(
     components: vk::ComponentMapping,
     failed: RendererError,
 ) -> Result<VulkanTexture, RendererError> {
+    let row_bytes = (width as usize)
+        .checked_mul(bytes_per_pixel)
+        .ok_or_else(|| failed.clone())?;
+    let height_usize = height as usize;
+    let direct_row_texels = if stride % bytes_per_pixel == 0 {
+        u32::try_from(stride / bytes_per_pixel).ok()
+    } else {
+        None
+    };
+    let (copy_bytes, row_texels, packed_storage): (usize, u32, Option<Vec<u8>>) =
+        if let Some(row_texels) = direct_row_texels {
+            let copy_bytes = stride
+                .checked_mul(height_usize)
+                .ok_or_else(|| failed.clone())?;
+            (copy_bytes, row_texels, None)
+        } else {
+            let copy_bytes = row_bytes
+                .checked_mul(height_usize)
+                .ok_or_else(|| failed.clone())?;
+            let mut packed = Vec::with_capacity(copy_bytes);
+            for row in 0..height_usize {
+                let start = row * stride;
+                packed.extend_from_slice(&bytes[start..start + row_bytes]);
+            }
+            (copy_bytes, 0, Some(packed))
+        };
+    let upload_slice: &[u8] = match &packed_storage {
+        Some(packed) => packed.as_slice(),
+        None => &bytes[..copy_bytes],
+    };
     let info = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
         .format(format)
@@ -444,7 +502,6 @@ fn upload_sampled(
             return Err(error);
         }
     };
-    let copy_bytes = stride * height as usize;
     let staging = match super::allocator::AllocatedBuffer::create(
         device,
         copy_bytes as u64,
@@ -461,7 +518,7 @@ fn upload_sampled(
             return Err(failed);
         }
     };
-    if let Err(error) = staging.write(&bytes[..copy_bytes]) {
+    if let Err(error) = staging.write(upload_slice) {
         log::error!("{error}");
         unsafe {
             device.device.destroy_image_view(view, None);
@@ -469,7 +526,6 @@ fn upload_sampled(
         }
         return Err(failed);
     }
-    let row_texels = (stride / bytes_per_pixel) as u32;
     let copied = device.submit(failed, |device, command| {
         command::image_barrier(
             device,
@@ -751,5 +807,21 @@ fn color_layers() -> vk::ImageSubresourceLayers {
         mip_level: 0,
         base_array_layer: 0,
         layer_count: 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::checked_rows;
+
+    #[test]
+    fn checked_rows_accepts_non_bpp_aligned_stride_and_rejects_short_buffer() {
+        let full = vec![0u8; 28];
+        assert!(checked_rows(&full, 3, 2, 14, 4).is_ok());
+
+        let short = vec![0u8; 27];
+        assert!(checked_rows(&short, 3, 2, 14, 4).is_err());
+
+        assert!(checked_rows(&full, 3, 2, 10, 4).is_err());
     }
 }

@@ -28,6 +28,7 @@ pub(super) struct ModifierSupport {
 #[derive(Clone, Debug)]
 pub(super) struct FormatSet {
     pub by_fourcc: HashMap<DrmFourcc, HashMap<u64, ModifierSupport>>,
+    pub shm_max: HashMap<vk::Format, MaxExtent>,
     pub capabilities: RendererCapabilities,
 }
 
@@ -49,8 +50,65 @@ pub(super) fn query_formats(
             by_fourcc.insert(fourcc, modifiers);
         }
     }
+    let shm_max = query_shm_formats(instance, physical_device)?;
     let capabilities = capabilities_from(&by_fourcc);
-    Ok(FormatSet { by_fourcc, capabilities })
+    Ok(FormatSet { by_fourcc, shm_max, capabilities })
+}
+
+fn query_shm_formats(
+    instance: &VulkanInstance,
+    physical_device: vk::PhysicalDevice,
+) -> Result<HashMap<vk::Format, MaxExtent>, String> {
+    const SHM_FORMATS: [vk::Format; 5] = [
+        vk::Format::B8G8R8A8_UNORM,
+        vk::Format::A2R10G10B10_UNORM_PACK32,
+        vk::Format::A2B10G10R10_UNORM_PACK32,
+        vk::Format::R16G16B16A16_SFLOAT,
+        vk::Format::R8G8B8A8_UNORM,
+    ];
+    let required = vk::FormatFeatureFlags::TRANSFER_DST
+        | vk::FormatFeatureFlags::SAMPLED_IMAGE
+        | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+    let mut shm_max = HashMap::new();
+    for vk_format in SHM_FORMATS {
+        let props = unsafe {
+            instance
+                .instance
+                .get_physical_device_format_properties(physical_device, vk_format)
+        };
+        if !props.optimal_tiling_features.contains(required) {
+            continue;
+        }
+        let result = unsafe {
+            instance
+                .instance
+                .get_physical_device_image_format_properties(
+                    physical_device,
+                    vk_format,
+                    vk::ImageType::TYPE_2D,
+                    vk::ImageTiling::OPTIMAL,
+                    vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+                    vk::ImageCreateFlags::empty(),
+                )
+        };
+        match result {
+            Ok(img) => {
+                if img.max_extent.width > 0 && img.max_extent.height > 0 {
+                    shm_max.insert(
+                        vk_format,
+                        MaxExtent { width: img.max_extent.width, height: img.max_extent.height },
+                    );
+                }
+            }
+            Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => continue,
+            Err(error) => {
+                return Err(format!(
+                    "failed to query vulkan SHM image format properties for {vk_format:?}: {error}"
+                ));
+            }
+        }
+    }
+    Ok(shm_max)
 }
 
 fn query_fourcc(
@@ -76,7 +134,8 @@ fn query_fourcc(
             physical_device,
             vk_format,
             &modifier,
-            vk::FormatFeatureFlags::SAMPLED_IMAGE,
+            vk::FormatFeatureFlags::SAMPLED_IMAGE
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
             vk::ImageUsageFlags::SAMPLED,
         )?;
         // Jay advertises a modifier as a framebuffer only when it can also be copied.
