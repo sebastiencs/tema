@@ -1013,6 +1013,8 @@ fn same_drm_mode(a: &control::Mode, b: &control::Mode) -> bool {
         && a.clock() == b.clock()
         && a.hsync() == b.hsync()
         && a.vsync() == b.vsync()
+        && a.hskew() == b.hskew()
+        && a.vscan() == b.vscan()
         && a.flags() == b.flags()
 }
 
@@ -2923,18 +2925,26 @@ fn unplugged_outputs(
     outputs
         .filter(|(_, handle, mode)| {
             let connector = connectors.get(handle);
-            let connected = connector
-                .is_some_and(|connector| matches!(connector.state, connector::State::Connected));
+            let connected = connector.is_some_and(|connector| {
+                matches!(connector.state, connector::State::Connected) && !connector.non_desktop
+            });
             let advertised = connector.is_some_and(|connector| {
                 connector
                     .modes
                     .iter()
-                    .any(|candidate| candidate.size() == mode.size())
+                    .any(|candidate| same_drm_mode(candidate, mode))
             });
             Drm::retained_assignment_failure(connected, true, advertised).is_some()
         })
         .map(|(crtc_id, _, _)| crtc_id)
         .collect()
+}
+
+fn resources_support_display(
+    crtcs: &BTreeMap<crtc::Handle, Crtc>,
+    connectors: &BTreeMap<connector::Handle, Connector>,
+) -> bool {
+    !crtcs.is_empty() && !connectors.is_empty()
 }
 
 fn apply_output_disables(crtc_ids: &[u32], mut disable: impl FnMut(u32) -> Result<(), String>) {
@@ -4179,6 +4189,9 @@ impl Drm {
             driver.desc
         );
         let resources = Self::list_resources(&drm)?;
+        if !resources_support_display(&resources.crtcs, &resources.connectors) {
+            return Err("DRM device has no display CRTCs or connectors".into());
+        }
         log::info!(
             "Discovered DRM resources: connectors={} crtcs={} planes={}",
             resources.connectors.len(),
@@ -4197,7 +4210,7 @@ impl Drm {
             &color,
         );
         if outputs.is_empty() {
-            return Err("no usable connector".into());
+            log::info!("DRM backend initialized with no connected monitor; waiting for hotplug");
         }
 
         let allocator = gbm.allocator_fd();
@@ -21046,6 +21059,94 @@ mod crtc_assignment_tests {
                 prop(917),
             ]
         );
+    }
+
+    #[test]
+    fn same_drm_mode_distinguishes_timings_hskew_vscan_and_flags() {
+        let mode_with = |edit: fn(&mut drm_ffi::drm_sys::drm_mode_modeinfo)| -> drm::control::Mode {
+            let mut raw: drm_ffi::drm_sys::drm_mode_modeinfo = unsafe { std::mem::zeroed() };
+            raw.clock = 148_500;
+            raw.hdisplay = 1920;
+            raw.hsync_start = 2008;
+            raw.hsync_end = 2052;
+            raw.htotal = 2200;
+            raw.vdisplay = 1080;
+            raw.vsync_start = 1084;
+            raw.vsync_end = 1089;
+            raw.vtotal = 1125;
+            raw.hskew = 0;
+            raw.vscan = 0;
+            raw.flags = drm::control::ModeFlags::PHSYNC.bits();
+            edit(&mut raw);
+            unsafe { std::mem::transmute::<_, drm::control::Mode>(raw) }
+        };
+
+        let base = mode_with(|_| {});
+        let same = mode_with(|_| {});
+        assert!(super::same_drm_mode(&base, &same));
+
+        let diff_clock = mode_with(|raw| raw.clock = 148_350);
+        let diff_hsync = mode_with(|raw| raw.hsync_end = 2056);
+        let diff_vsync = mode_with(|raw| raw.vtotal = 1126);
+        let diff_hskew = mode_with(|raw| raw.hskew = 1);
+        let diff_vscan = mode_with(|raw| raw.vscan = 2);
+        let diff_flags = mode_with(|raw| raw.flags = drm::control::ModeFlags::NHSYNC.bits());
+
+        for variant in [diff_clock, diff_hsync, diff_vsync, diff_hskew, diff_vscan, diff_flags] {
+            assert_eq!(variant.size(), base.size());
+            assert!(!super::same_drm_mode(&base, &variant));
+        }
+    }
+
+    #[test]
+    fn unplugged_outputs_rejects_same_size_different_timing_and_non_desktop_swap() {
+        use connector::State::Connected;
+
+        let make_mode = |clock: u32, flags: u32| -> drm::control::Mode {
+            let mut raw: drm_ffi::drm_sys::drm_mode_modeinfo = unsafe { std::mem::zeroed() };
+            raw.clock = clock;
+            raw.hdisplay = 1920;
+            raw.hsync_start = 2008;
+            raw.hsync_end = 2052;
+            raw.htotal = 2200;
+            raw.vdisplay = 1080;
+            raw.vsync_start = 1084;
+            raw.vsync_end = 1089;
+            raw.vtotal = 1125;
+            raw.flags = flags;
+            unsafe { std::mem::transmute::<_, drm::control::Mode>(raw) }
+        };
+
+        let old_mode = make_mode(148_500, drm::control::ModeFlags::PHSYNC.bits());
+        let diff_timing = make_mode(297_000, drm::control::ModeFlags::NHSYNC.bits());
+
+        let (h7, mut c7) = test_connector(7, Connected, &[40], Some(40));
+        c7.modes = vec![diff_timing];
+
+        let (h8, mut c8) = test_connector(8, Connected, &[41], Some(41));
+        c8.modes = vec![old_mode];
+        c8.non_desktop = true;
+
+        let (h9, mut c9) = test_connector(9, Connected, &[42], Some(42));
+        c9.modes = vec![old_mode];
+
+        let connectors: BTreeMap<_, _> = [(h7, c7), (h8, c8), (h9, c9)].into_iter().collect();
+        let outputs = [(40, h7, old_mode), (41, h8, old_mode), (42, h9, old_mode)];
+        assert_eq!(super::unplugged_outputs(outputs.into_iter(), &connectors), [40, 41]);
+    }
+
+    #[test]
+    fn resources_support_display_requires_both_crtcs_and_connectors() {
+        let crtcs: BTreeMap<_, _> = [test_crtc(40, 0, false, 140)].into_iter().collect();
+        let connectors: BTreeMap<_, _> =
+            [test_connector(7, connector::State::Disconnected, &[40], None)]
+                .into_iter()
+                .collect();
+
+        assert!(!super::resources_support_display(&BTreeMap::new(), &BTreeMap::new()));
+        assert!(!super::resources_support_display(&crtcs, &BTreeMap::new()));
+        assert!(!super::resources_support_display(&BTreeMap::new(), &connectors));
+        assert!(super::resources_support_display(&crtcs, &connectors));
     }
 }
 

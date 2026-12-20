@@ -1008,7 +1008,12 @@ impl Udev {
             .collect::<Vec<_>>();
         let fd = state.drm.get(drm_id).fd();
         dispatcher.start_model(drm_id, DrmReader::new(drm_id, fd));
-        self.add_output_nodes(drm_id, drm_output_ids, state, dispatcher);
+        self.record_drm_startup_outputs(devnum, !drm_output_ids.is_empty());
+        if drm_output_ids.is_empty() {
+            log::info!("DRM device {devnum} started with no connected monitor; waiting for one");
+        } else {
+            self.add_output_nodes(drm_id, drm_output_ids, state, dispatcher);
+        }
         let _ = state.take_output_color_redraws();
         if state.drm.get(drm_id).supports_linux_drm_syncobj() {
             let global = WpLinuxDrmSyncobjManagerV1Global::new(drm_id);
@@ -1045,6 +1050,14 @@ impl Udev {
 
     fn shutdown_if_no_output(&self) -> std::result::Result<(), ModelFailure> {
         Self::fatal_when(Self::bringup_decision(0, self.initial_drm.len()))
+    }
+
+    fn record_drm_startup_outputs(&mut self, devnum: libc::dev_t, has_outputs: bool) {
+        if has_outputs {
+            self.awaiting_monitor.remove(&devnum);
+        } else {
+            self.awaiting_monitor.insert(devnum);
+        }
     }
 
     fn settle_initial_drm(
@@ -1952,6 +1965,31 @@ mod tests {
             .expect_err("losing the last output is fatal");
 
         assert!(state.outputs.try_get(out_id).is_none());
+        assert!(matches!(
+            error,
+            ModelFailure::Shutdown(ShutdownReason::Fatal { source: "drm", ref message })
+                if message == "no usable output"
+        ));
+    }
+
+    #[test]
+    fn zero_output_startup_gpu_enters_awaiting_monitor_and_keeps_session_alive() {
+        use crate::runner::{ModelFailure, ShutdownReason};
+
+        let mut udev = Udev::new().expect("udev monitor");
+        let state = crate::test_support::state_for_tests();
+        let devnum = 7;
+        udev.initial_drm.insert(devnum);
+
+        udev.record_drm_startup_outputs(devnum, false);
+        udev.settle_initial_drm(devnum, &state)
+            .expect("0-connector GPU keeps session alive waiting for hotplug");
+        assert!(udev.awaiting_monitor.contains(&devnum));
+
+        udev.awaiting_monitor.remove(&devnum);
+        let error = udev
+            .fatal_if_no_output(&state)
+            .expect_err("no outputs and no awaiting device should trigger NoUsableOutput");
         assert!(matches!(
             error,
             ModelFailure::Shutdown(ShutdownReason::Fatal { source: "drm", ref message })
