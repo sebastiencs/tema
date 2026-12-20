@@ -460,6 +460,14 @@ impl BufferContent {
         Ok((u32::try_from(*width).map_err(|_| IconBufferError::Overflow)?, out))
     }
 
+    /// `true` when this is an SHM buffer whose pool raised `SIGBUS` during CPU access.
+    pub(crate) fn shm_faulted(&self) -> bool {
+        match &self.backing {
+            BufferBacking::Shm { mem, .. } => mem.faulted(),
+            BufferBacking::Dmabuf { .. } | BufferBacking::SinglePixel { .. } => false,
+        }
+    }
+
     pub fn shm_cursor_argb8888(&self) -> Option<CursorShmBuffer> {
         let BufferBacking::Shm { offset, width, height, stride, format, mem, .. } = &self.backing
         else {

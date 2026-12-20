@@ -2433,6 +2433,47 @@ impl WlSurface {
         self.pending = Pending::default();
     }
 
+    fn reject_faulted_shm_buffer(
+        &self,
+        client: &mut Client,
+        state: &State,
+        dispatcher: &mut ClientDispatcher,
+    ) -> bool {
+        let faulted_buffer = self
+            .pending
+            .buffer
+            .as_ref()
+            .and_then(|attached| attached.as_ref())
+            .filter(|buffer| buffer.content.shm_faulted())
+            .or_else(|| {
+                self.latest
+                    .buffer
+                    .as_ref()
+                    .filter(|buffer| buffer.content.shm_faulted())
+            })
+            .or_else(|| {
+                self.on_screen
+                    .buffer
+                    .as_ref()
+                    .filter(|buffer| buffer.content.shm_faulted())
+            });
+        let Some(buffer) = faulted_buffer else {
+            return false;
+        };
+        let error_object = if buffer.object.exists(state) {
+            buffer.object.wayland_id().into()
+        } else {
+            self.id.into()
+        };
+        client.protocol_violation_disconnect(
+            dispatcher,
+            error_object,
+            crate::protocol_generated::wl_shm::Error::InvalidFd as u32,
+            "error accessing SHM buffer",
+        );
+        true
+    }
+
     fn reject_release_callbacks_without_buffer(
         &mut self,
         client: &mut Client,
@@ -3202,6 +3243,10 @@ impl WlSurface {
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
+        if self.reject_faulted_shm_buffer(client, state, dispatcher) {
+            self.clear_failed_surface_commit();
+            return;
+        }
         if self.reject_release_callbacks_without_buffer(client, state, dispatcher) {
             return;
         }
@@ -11954,6 +11999,112 @@ mod tests {
         assert!(buffer_release_was_sent(&dispatcher, 20));
         assert!(delete_id_was_sent(&dispatcher, 40));
         assert!(!feedback.exists(&state));
+    }
+
+    #[test]
+    fn committing_on_a_buffer_whose_pool_raised_sigbus_disconnects_the_client() {
+        use std::os::fd::AsRawFd;
+
+        crate::shm_sigbus::install().unwrap();
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        let surface = insert_plain_root(&mut client, &mut state, 1);
+
+        let fd = crate::test_support::memfd_with_bytes(&[]);
+        let mem = crate::wayland_objects::wl_shm_pool::SharedMemory::try_mmap(fd.as_raw_fd(), 4096)
+            .unwrap();
+        client.insert_object(
+            &mut state,
+            WlBuffer::new(crate::wayland_objects::wl_buffer::NewWlBufferParams {
+                id: WlBufferId::from(20),
+                offset: 0,
+                width: 2,
+                height: 2,
+                stride: 8,
+                format: &crate::drm::ARGB8888,
+                mem: mem.clone(),
+            })
+            .unwrap(),
+        );
+
+        surface_request(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            WlSurfaceId::from(1),
+            1,
+            &[20, 0, 0],
+        );
+        assert_eq!(mem.bytes_at(0, 4), &[0u8; 4]);
+        assert!(mem.faulted());
+
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(1), 6, &[]);
+        assert!(surface.rref(&state).pending.buffer.is_none());
+        assert!(surface.rref(&state).latest.buffer.is_none());
+        assert_eq!(
+            sent_events(&dispatcher),
+            vec![(1, 0, 20, crate::protocol_generated::wl_shm::Error::InvalidFd as u32)]
+        );
+        assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
+            matches!(action, ClientManagerAction::Close { id } if *id == client.client_id())
+        }));
+    }
+
+    #[test]
+    fn committing_on_a_destroyed_faulted_buffer_reports_error_on_the_surface() {
+        use std::os::fd::AsRawFd;
+
+        crate::shm_sigbus::install().unwrap();
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        let surface = insert_plain_root(&mut client, &mut state, 1);
+
+        let fd = crate::test_support::memfd_with_bytes(&[]);
+        let mem = crate::wayland_objects::wl_shm_pool::SharedMemory::try_mmap(fd.as_raw_fd(), 4096)
+            .unwrap();
+        client.insert_object(
+            &mut state,
+            WlBuffer::new(crate::wayland_objects::wl_buffer::NewWlBufferParams {
+                id: WlBufferId::from(20),
+                offset: 0,
+                width: 2,
+                height: 2,
+                stride: 8,
+                format: &crate::drm::ARGB8888,
+                mem: mem.clone(),
+            })
+            .unwrap(),
+        );
+
+        surface_request(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            WlSurfaceId::from(1),
+            1,
+            &[20, 0, 0],
+        );
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            let display = crate::wayland_objects::wl_display::WlDisplay::default();
+            client.delete_id(&display, &mut state, &mut client_dispatcher, WaylandId::from(20));
+        }
+        assert_eq!(mem.bytes_at(0, 4), &[0u8; 4]);
+        assert!(mem.faulted());
+
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(1), 6, &[]);
+        assert!(surface.rref(&state).pending.buffer.is_none());
+        let errors: Vec<_> = sent_events(&dispatcher)
+            .into_iter()
+            .filter(|(obj, op, _, _)| *obj == 1 && *op == 0)
+            .collect();
+        assert_eq!(
+            errors,
+            vec![(1, 0, 1, crate::protocol_generated::wl_shm::Error::InvalidFd as u32)]
+        );
+        assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
+            matches!(action, ClientManagerAction::Close { id } if *id == client.client_id())
+        }));
     }
 
     mod fifo_and_timing {

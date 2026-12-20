@@ -3,7 +3,8 @@
 //! `SIGINT`, `SIGTERM`, and `SIGHUP` request shutdown. `SIGHUP` is included
 //! because the reaper forwards a terminal hangup, and the default disposition
 //! would kill the process before cleanup. `SIGPIPE` is blocked so a client
-//! disconnect cannot kill the process. Cleanup stays on the runner thread;
+//! disconnect cannot kill the process. `SIGBUS` stays unblocked and is
+//! handled in [`crate::shm_sigbus`]. Cleanup stays on the runner thread;
 //! nothing runs in a signal handler.
 
 use std::{fmt, os::fd::AsRawFd};

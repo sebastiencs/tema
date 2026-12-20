@@ -85,6 +85,11 @@ impl WlShmPool {
 
         Ok(())
     }
+
+    #[cfg(test)]
+    pub(crate) fn memory_for_tests(&self) -> Rc<SharedMemory> {
+        self.mem.clone()
+    }
 }
 
 impl Object for WlShmPool {
@@ -100,6 +105,16 @@ impl Object for WlShmPool {
         dispatcher: &mut ClientDispatcher,
     ) -> RequestResult {
         use wl_shm_pool::Request::*;
+
+        if self.mem.faulted() {
+            client.protocol_violation_disconnect(
+                dispatcher,
+                self.id(),
+                wl_shm::Error::InvalidFd as u32,
+                "error accessing SHM pool",
+            );
+            return Ok(());
+        }
 
         match client.parse::<Self>(req, dispatcher)? {
             CreateBuffer { id, offset, width, height, stride, format } => {
@@ -202,14 +217,38 @@ impl Object for WlShmPool {
     }
 }
 
+/// Returns true when `fd` carries `F_SEAL_SHRINK` and is already at least `size` bytes,
+/// so accesses within `0..size` can never fault past EOF.
+fn is_shrink_sealed_at_least(fd: RawFd, size: usize) -> bool {
+    let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+    if seals < 0 || (seals & libc::F_SEAL_SHRINK) == 0 {
+        return false;
+    }
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut stat) } < 0 {
+        return false;
+    }
+    usize::try_from(stat.st_size).is_ok_and(|file_size| file_size >= size)
+}
+
 #[derive(Debug)]
 pub struct SharedMemory {
     ptr: NonNull<u8>,
     length: usize,
+    /// Entry in the `SIGBUS` handler's registry, from `mmap` to `munmap`. `None` for
+    /// `F_SEAL_SHRINK` memfds already at least `length` bytes.
+    ///
+    /// SAFETY invariant: `SharedMemory` is `Rc` (`!Send`) and must remain confined to the
+    /// runner thread so `unregister` + `munmap` cannot race with a concurrent fault on the
+    /// same pool.
+    registration: Option<&'static crate::shm_sigbus::Mapping>,
 }
 
 impl Drop for SharedMemory {
     fn drop(&mut self) {
+        if let Some(reg) = self.registration {
+            crate::shm_sigbus::unregister(reg);
+        }
         if let Err(e) = sys::munmap(self.ptr, self.length) {
             log::error!("Failed to unmap SharedMemory: {:?}", e);
         }
@@ -217,9 +256,24 @@ impl Drop for SharedMemory {
 }
 
 impl SharedMemory {
-    fn try_mmap(fd: RawFd, size: usize) -> std::io::Result<Rc<Self>> {
+    pub(crate) fn try_mmap(fd: RawFd, size: usize) -> std::io::Result<Rc<Self>> {
         let ptr = sys::mmap(fd, size)?;
-        Ok(Rc::new(Self { ptr, length: size }))
+        let registration = if is_shrink_sealed_at_least(fd, size) {
+            None
+        } else {
+            Some(crate::shm_sigbus::register(ptr.as_ptr() as usize, size))
+        };
+        Ok(Rc::new(Self { ptr, length: size, registration }))
+    }
+
+    pub(crate) fn faulted(&self) -> bool {
+        self.registration
+            .is_some_and(crate::shm_sigbus::Mapping::faulted)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_registered_for_sigbus(&self) -> bool {
+        self.registration.is_some()
     }
 
     pub fn slice(self: Rc<Self>) -> SliceSharedMemory {

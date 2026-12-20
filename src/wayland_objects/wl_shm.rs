@@ -141,10 +141,10 @@ mod tests {
     };
 
     use crate::{
-        clients::{Arguments, Client, RawRequest},
+        clients::{Arguments, Client, ClientManagerAction, RawRequest},
         io_uring::model::IoUringAction,
         object::Object,
-        protocol_generated::{wl_shm, WlShmId, WlShmPoolId},
+        protocol_generated::{wl_shm, WlBufferId, WlShmId, WlShmPoolId},
         runner::Dispatcher,
         state::State,
         test_support::{memfd_with_bytes, state_for_tests, test_client_and_dispatcher},
@@ -251,5 +251,48 @@ mod tests {
         create_pool(&mut fixture, OwnedFd::from(read_end), 4096);
         assert_eq!(errors(&fixture), [(5, wl_shm::Error::InvalidFd as u32)]);
         assert!(!has_pool(&fixture));
+    }
+
+    #[test]
+    fn a_request_on_a_pool_that_raised_sigbus_disconnects_the_client() {
+        crate::shm_sigbus::install().unwrap();
+        let mut fixture = new_fixture();
+        create_pool(&mut fixture, memfd_with_bytes(&[]), 4096);
+        assert!(has_pool(&fixture));
+
+        let mem = {
+            let pool = fixture
+                .client
+                .grab_object(WlShmPoolId::from(9), &mut fixture.state);
+            pool.memory_for_tests()
+        };
+        assert_eq!(mem.bytes_at(0, 4), &[0u8; 4]);
+        assert!(mem.faulted());
+
+        let request = RawRequest {
+            object_id: 9,
+            request_id: 0,
+            arguments: Arguments::from_words(VecDeque::from([10, 0, 2, 2, 8, 0])),
+            fds: None,
+        };
+        let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
+        client_dispatcher.set_requester_object_id_for_tests(9.into());
+        let object = fixture
+            .client
+            .grab_object(WlShmPoolId::from(9), &mut fixture.state);
+        object
+            .on(&mut fixture.client, &mut fixture.state, request, &mut client_dispatcher)
+            .unwrap();
+
+        assert_eq!(errors(&fixture), [(9, wl_shm::Error::InvalidFd as u32)]);
+        assert!(fixture
+            .dispatcher
+            .test_has_queued_action::<ClientManagerAction>(|action| {
+                matches!(action, ClientManagerAction::Close { id } if *id == fixture.client.client_id())
+            }));
+        assert!(fixture
+            .client
+            .resolve(WlBufferId::from(10), &fixture.state)
+            .is_none());
     }
 }

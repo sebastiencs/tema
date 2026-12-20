@@ -210,6 +210,7 @@ mod security_context;
 mod session;
 mod session_lock;
 mod session_store;
+mod shm_sigbus;
 mod signals;
 mod state;
 mod sync;
@@ -402,6 +403,7 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
     }
     runner.add_model(config_watcher);
     runner.add_model(Box::new(drm::VisualAnimationPump::new()));
+    shm_sigbus::install().map_err(StartupError::ShmSigbus)?;
     let signals = Box::new(signals::SignalHandler::install().map_err(StartupError::Signals)?);
     runner.add_model(signals);
     runner.add_model(Box::new(process::ProcessManager::new(forker, !utils::is_x11())));
@@ -476,6 +478,7 @@ enum StartupError {
     Ring(std::io::Error),
     Socket(clients::SocketBindError),
     Config(std::io::Error),
+    ShmSigbus(std::io::Error),
     Signals(signals::SignalInstallError),
     SessionStore(std::io::Error),
 }
@@ -490,6 +493,7 @@ impl std::fmt::Display for StartupError {
             Self::Ring(error) => write!(formatter, "io_uring: {error}"),
             Self::Socket(error) => write!(formatter, "wayland socket: {error}"),
             Self::Config(error) => write!(formatter, "config watcher: {error}"),
+            Self::ShmSigbus(error) => write!(formatter, "SIGBUS handler: {error}"),
             Self::Signals(error) => write!(formatter, "signals: {error}"),
             Self::SessionStore(error) => write!(formatter, "session store: {error}"),
         }
