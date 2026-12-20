@@ -2674,6 +2674,13 @@ impl ConnectorInUse {
         (plane, &format.modifiers)
     }
 
+    pub fn primary_plane_modifiers(&self, fourcc: DrmFourcc) -> Option<&BTreeSet<Modifier>> {
+        self.planes[self.primary_plane_index]
+            .formats
+            .get(&fourcc)
+            .map(|format| &format.modifiers)
+    }
+
     pub fn cursor_plane(&self) -> Option<&Plane> {
         self.planes.iter().find(|plane| {
             matches!(plane.kind, PlaneType::Cursor)
@@ -5762,12 +5769,44 @@ struct ProgrammedScanout {
     hdr_blob: Option<u64>,
 }
 
-fn renderer_can_render(renderer: &dyn Renderer, fourcc: DrmFourcc) -> bool {
+fn renderer_render_modifiers(renderer: &dyn Renderer, fourcc: DrmFourcc) -> Option<&[u64]> {
     renderer
         .capabilities()
         .render_formats
         .iter()
-        .any(|format| format.fourcc == fourcc)
+        .find(|format| format.fourcc == fourcc)
+        .map(|format| format.modifiers.as_slice())
+}
+
+fn intersect_scanout_modifiers(
+    renderer_modifiers: &[u64],
+    plane_modifiers: &BTreeSet<Modifier>,
+) -> Vec<Modifier> {
+    if renderer_modifiers.is_empty() {
+        return Vec::new();
+    }
+    if plane_modifiers.contains(&Modifier::INVALID) {
+        // Match `src/gbm/gbm.rs:288`: `[Modifier::INVALID]` triggers plain `gbm_bo_create`
+        // without `FbCmd2Flags::MODIFIERS` on drivers lacking `IN_FORMATS`.
+        if renderer_modifiers.contains(&Modifier::INVALID.0) {
+            return vec![Modifier::INVALID];
+        }
+        if renderer_modifiers.contains(&Modifier::LINEAR.0) {
+            return vec![Modifier::LINEAR];
+        }
+        return renderer_modifiers
+            .iter()
+            .copied()
+            .map(Modifier)
+            .filter(|modifier| *modifier != Modifier::INVALID)
+            .collect();
+    }
+    renderer_modifiers
+        .iter()
+        .copied()
+        .map(Modifier)
+        .filter(|modifier| plane_modifiers.contains(modifier))
+        .collect()
 }
 
 fn scanout_max_bpc(in_use: &ConnectorInUse, fourcc: DrmFourcc) -> Option<ScanoutMaxBpc> {
@@ -5851,7 +5890,7 @@ impl Drm {
             ));
         };
         let (hdisplay, vdisplay) = mode.size();
-        let (primary_plane, plane_modifiers) = in_use.primary_plane();
+        let (primary_plane, _) = in_use.primary_plane();
         let explicit_sync = renderer.capabilities().explicit_sync;
         let render_sync_mode = if explicit_sync && primary_plane.supports_explicit_sync() {
             log::info!(
@@ -5871,15 +5910,6 @@ impl Drm {
             );
             RenderSyncMode::BlockingFinishFallback
         };
-        log::info!(
-            "Selected output: connector={} crtc={:?} plane={:?} mode={}x{} modifiers={:?}",
-            in_use.connector.interface_name,
-            in_use.crtc.handle,
-            primary_plane.handle,
-            hdisplay,
-            vdisplay,
-            plane_modifiers
-        );
 
         let color = color_for(&in_use.connector.interface_name);
         let hdr = (color.mode == crate::config::OutputColorMode::Hdr)
@@ -5902,8 +5932,19 @@ impl Drm {
                 .max_bpc
                 .is_none_or(|range| range.includes(10));
         let fourcc = preferred_scanout_fourcc(ten_bit_allowed, |fourcc| {
-            renderer_can_render(renderer, fourcc) && primary_plane.formats.contains_key(&fourcc)
+            renderer_render_modifiers(renderer, fourcc)
+                .zip(in_use.primary_plane_modifiers(fourcc))
+                .is_some_and(|(rm, pm)| !intersect_scanout_modifiers(rm, pm).is_empty())
         });
+        log::info!(
+            "Selected output: connector={} crtc={:?} plane={:?} mode={}x{} modifiers={:?}",
+            in_use.connector.interface_name,
+            in_use.crtc.handle,
+            primary_plane.handle,
+            hdisplay,
+            vdisplay,
+            in_use.primary_plane_modifiers(fourcc)
+        );
         // A CRTC that is off, or lit for another connector, has no mode and no
         // connector routing to inherit: the first frame programs both.
         let mode_blob_id = if in_use.inherits_live_crtc() {
@@ -6120,27 +6161,13 @@ impl Drm {
         fourcc: DrmFourcc,
         is_cursor: bool,
     ) -> std::io::Result<RenderBuffer> {
-        let (_, plane_modifiers) = in_use.primary_plane();
-
-        let modifiers: Vec<_> = {
-            let Some(format) = renderer
-                .capabilities()
-                .render_formats
-                .iter()
-                .find(|format| format.fourcc == fourcc)
-            else {
-                return Err(std::io::Error::other(format!(
-                    "renderer has no {fourcc:?} render format"
-                )));
-            };
-            format
-                .modifiers
-                .iter()
-                .copied()
-                .map(Modifier)
-                .filter(|modifier| plane_modifiers.contains(modifier))
-                .collect()
+        let Some(plane_modifiers) = in_use.primary_plane_modifiers(fourcc) else {
+            return Err(std::io::Error::other(format!("primary plane has no {fourcc:?} format")));
         };
+        let Some(renderer_modifiers) = renderer_render_modifiers(renderer, fourcc) else {
+            return Err(std::io::Error::other(format!("renderer has no {fourcc:?} render format")));
+        };
+        let modifiers = intersect_scanout_modifiers(renderer_modifiers, plane_modifiers);
         if modifiers.is_empty() {
             return Err(std::io::Error::other("no modifiers shared by the renderer and the plane"));
         }
@@ -17975,9 +18002,9 @@ mod crtc_assignment_tests {
     use drm::control::{connector, crtc, plane, property};
 
     use super::{
-        assign_crtcs, crtcs_to_reset, known_format, Connector, Crtc, CrtcChoice,
-        CrtcColorProperties, Drm, DrmFourcc, Geometry, Modifier, Plane, PlaneFormat, PlaneType,
-        Property,
+        assign_crtcs, crtcs_to_reset, intersect_scanout_modifiers, known_format, Connector,
+        ConnectorInUse, Crtc, CrtcChoice, CrtcColorProperties, Drm, DrmFourcc, Geometry, Modifier,
+        Plane, PlaneFormat, PlaneType, Property,
     };
 
     fn raw(id: u32) -> NonZeroU32 {
@@ -18236,6 +18263,69 @@ mod crtc_assignment_tests {
         assert_eq!(assign_crtcs(&[choice(None, &[1]), choice(Some(1), &[1])]), [None, Some(1)]);
         // A current CRTC outside the candidates is not kept.
         assert_eq!(assign_crtcs(&[choice(Some(9), &[1])]), [Some(1)]);
+    }
+
+    #[test]
+    fn primary_plane_modifiers_selects_per_format_modifiers_not_xrgb8888() {
+        let (_, mut plane) = test_primary_plane(140);
+        plane.formats.insert(
+            DrmFourcc::Xrgb8888,
+            PlaneFormat {
+                format: known_format(DrmFourcc::Xrgb8888).unwrap().clone(),
+                modifiers: BTreeSet::from([Modifier::LINEAR]),
+            },
+        );
+        let ten_bit_modifier = Modifier(0x1234);
+        plane.formats.insert(
+            DrmFourcc::Xrgb2101010,
+            PlaneFormat {
+                format: known_format(DrmFourcc::Xrgb2101010).unwrap().clone(),
+                modifiers: BTreeSet::from([ten_bit_modifier]),
+            },
+        );
+        let (_, crtc) = test_crtc(40, 0, false, 140);
+        let (_, connector) = test_connector(7, connector::State::Connected, &[40], None);
+        let in_use =
+            ConnectorInUse { crtc, connector, planes: vec![plane], primary_plane_index: 0 };
+
+        assert_eq!(
+            in_use.primary_plane_modifiers(DrmFourcc::Xrgb8888),
+            Some(&BTreeSet::from([Modifier::LINEAR]))
+        );
+        let ten_bit_modifiers = in_use
+            .primary_plane_modifiers(DrmFourcc::Xrgb2101010)
+            .expect("Xrgb2101010 modifiers present");
+        assert_eq!(ten_bit_modifiers, &BTreeSet::from([ten_bit_modifier]));
+        assert_eq!(in_use.primary_plane_modifiers(DrmFourcc::Xbgr2101010), None);
+
+        assert_eq!(
+            intersect_scanout_modifiers(
+                &[Modifier::LINEAR.0, ten_bit_modifier.0],
+                ten_bit_modifiers
+            ),
+            vec![ten_bit_modifier]
+        );
+        assert!(intersect_scanout_modifiers(&[Modifier::LINEAR.0], ten_bit_modifiers).is_empty());
+    }
+
+    #[test]
+    fn intersect_scanout_modifiers_handles_invalid_wildcard_without_mixing_invalid_and_explicit() {
+        let wildcard = BTreeSet::from([Modifier::INVALID]);
+        let custom = Modifier(0x1234);
+
+        assert_eq!(
+            intersect_scanout_modifiers(
+                &[Modifier::INVALID.0, Modifier::LINEAR.0, custom.0],
+                &wildcard,
+            ),
+            vec![Modifier::INVALID]
+        );
+        assert_eq!(
+            intersect_scanout_modifiers(&[Modifier::LINEAR.0, custom.0], &wildcard),
+            vec![Modifier::LINEAR]
+        );
+        assert_eq!(intersect_scanout_modifiers(&[custom.0], &wildcard), vec![custom]);
+        assert!(intersect_scanout_modifiers(&[], &wildcard).is_empty());
     }
 }
 
