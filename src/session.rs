@@ -390,7 +390,6 @@ mod tests {
         crate::{
             clients::{Client, RawEvent, RawRequest, Resolved},
             input::ActiveGrabState,
-            object::Object,
             protocol_generated::{
                 xdg_toplevel, Constants, WaylandId, WlSurfaceId, XdgSessionV1Id, XdgSurfaceId,
                 XdgToplevelId, XdgToplevelSessionV1Id, XdgWmBaseId,
@@ -562,11 +561,9 @@ mod tests {
             .objects
             .grab_object::<WlSurface>(root.object_id())
             .set_xdg_surface_impl(xdg_surface);
-        state
-            .objects
-            .grab_object::<XdgSurface>(xdg_surface.object_id())
-            .on(
-                client,
+        client
+            .dispatch_request_for_tests(
+                xdg_id,
                 state,
                 get_toplevel_request(xdg_id, XdgToplevelId::from(toplevel)),
                 &mut client_dispatcher,
@@ -575,14 +572,17 @@ mod tests {
         (root, xdg_surface)
     }
 
-    fn request(shell: &mut Shell, object: ObjectId, wire: u32, request: RawRequest<'static>) {
+    fn request(shell: &mut Shell, _object: ObjectId, wire: u32, request: RawRequest<'static>) {
         let mut client_dispatcher = shell.client.test_dispatcher(&mut shell.dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(WaylandId::from(wire));
         shell
-            .state
-            .objects
-            .grab(object)
-            .on(&mut shell.client, &mut shell.state, request, &mut client_dispatcher)
+            .client
+            .dispatch_request_for_tests(
+                WaylandId::from(wire),
+                &mut shell.state,
+                request,
+                &mut client_dispatcher,
+            )
             .unwrap();
     }
 

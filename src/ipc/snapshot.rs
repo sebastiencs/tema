@@ -293,7 +293,6 @@ mod tests {
         capture::{self, toplevel_info},
         clients::{Client, Resolved},
         input::SurfaceFocus,
-        object::Object,
         protocol_generated::{WlSurfaceId, XdgSurfaceId, XdgToplevelId, XdgWmBaseId},
         runner::Dispatcher,
         state::{BackendOutputRef, DrmId, ManagedWindowMode, ObjectId, State},
@@ -585,11 +584,9 @@ mod tests {
                 .objects
                 .grab_object::<WlSurface>(root.object_id())
                 .set_xdg_surface_impl(xdg_surface);
-            state
-                .objects
-                .grab_object::<XdgSurface>(xdg_surface.object_id())
-                .on(
-                    &mut client,
+            client
+                .dispatch_request_for_tests(
+                    xdg_surface_id,
                     &mut state,
                     get_toplevel_request(xdg_surface_id, XdgToplevelId::from(22)),
                     &mut client_dispatcher,

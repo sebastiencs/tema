@@ -3461,7 +3461,11 @@ mod tests {
             .and_then(|window| state.window_role_object(window))
             .unwrap();
         {
-            let mut toplevel = state.objects.grab_object::<XdgToplevel>(toplevel_id);
+            let toplevel = state
+                .objects
+                .get_mut(toplevel_id)
+                .downcast_mut::<XdgToplevel>()
+                .unwrap();
             toplevel.set_decoration_mode(ToplevelDecorationMode::ServerSide);
         }
         state.config.decorations.border.size = 4;
@@ -4140,7 +4144,7 @@ mod tests {
         state.note_floating_resize_anchor(window, EDGE_LEFT);
         {
             let xdg_surface = surface.try_ref(&state).unwrap().xdg_surface().unwrap();
-            xdg_surface.grab(&mut state).test_arm_deferred_resize(7);
+            xdg_surface.ref_mut(&mut state).test_arm_deferred_resize(7);
         }
         state.clear_resize_anchor_if_idle(surface);
         assert!(state

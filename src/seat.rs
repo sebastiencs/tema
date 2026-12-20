@@ -3510,7 +3510,7 @@ mod xdg_seat_tests {
             input::SurfaceFocus,
             object::Object,
             protocol_generated::{
-                xdg_toplevel, zwlr_layer_surface_v1, Constants, WlPointerId, WlSeatId,
+                xdg_toplevel, zwlr_layer_surface_v1, Constants, WaylandId, WlPointerId, WlSeatId,
                 WlSubsurfaceId, WlSurfaceId, XdgPopupId, XdgPositionerId, XdgSurfaceId,
                 XdgToplevelId, XdgWmBaseId, ZwlrLayerShellV1Id, ZwlrLayerSurfaceV1Id,
                 ZwpKeyboardShortcutsInhibitorV1Id, ZwpRelativePointerV1Id,
@@ -3696,15 +3696,12 @@ mod xdg_seat_tests {
         state: &mut State,
         client: &mut Client,
         dispatcher: &mut crate::clients::ClientDispatcher<'_>,
-        xdg_surface_object_id: ObjectId,
+        _xdg_surface_object_id: ObjectId,
         xdg_surface_id: XdgSurfaceId,
         toplevel_id: XdgToplevelId,
     ) -> ObjectId {
-        let xdg_surface = state
-            .objects
-            .grab_object::<XdgSurface>(xdg_surface_object_id);
-        let _ = xdg_surface.on(
-            client,
+        let _ = client.dispatch_request_for_tests(
+            xdg_surface_id,
             state,
             get_toplevel_request(xdg_surface_id, toplevel_id),
             dispatcher,
@@ -3832,15 +3829,12 @@ mod xdg_seat_tests {
         );
         let popup_object_id = popup_resolved.object_id();
 
-        {
-            let popup = state.objects.grab_object::<XdgPopup>(popup_object_id);
-            let _ = popup.on(
-                &mut client,
-                &mut state,
-                popup_grab_request(XdgPopupId::from(40), WlSeatId::from(2), 999),
-                &mut client_dispatcher,
-            );
-        }
+        let _ = client.dispatch_request_for_tests(
+            XdgPopupId::from(40),
+            &mut state,
+            popup_grab_request(XdgPopupId::from(40), WlSeatId::from(2), 999),
+            &mut client_dispatcher,
+        );
         client_dispatcher.drain_post_actions(&mut client, &mut state);
 
         let popup = state
@@ -4054,15 +4048,12 @@ mod xdg_seat_tests {
         );
         let serial = state.seats.seat0.test_arm_popup_grab_serial(parent_focus);
 
-        {
-            let popup = state.objects.grab_object::<XdgPopup>(popup_object_id);
-            let _ = popup.on(
-                &mut client,
-                &mut state,
-                popup_grab_request(XdgPopupId::from(40), WlSeatId::from(2), serial),
-                &mut client_dispatcher,
-            );
-        }
+        let _ = client.dispatch_request_for_tests(
+            XdgPopupId::from(40),
+            &mut state,
+            popup_grab_request(XdgPopupId::from(40), WlSeatId::from(2), serial),
+            &mut client_dispatcher,
+        );
         client_dispatcher.drain_post_actions(&mut client, &mut state);
 
         let popup = state
@@ -4138,49 +4129,32 @@ mod xdg_seat_tests {
             XdgToplevelId::from(30),
         );
 
-        let (positioner_resolved, _) =
-            client.insert_object(&mut state, XdgPositioner::new(XdgPositionerId::from(50)));
-        let positioner_object_id = positioner_resolved.object_id();
-        {
-            let positioner = state
-                .objects
-                .grab_object::<XdgPositioner>(positioner_object_id);
-            let _ = positioner.on(
-                &mut client,
-                &mut state,
-                positioner_set_size_request(XdgPositionerId::from(50), 40, 30),
-                &mut client_dispatcher,
-            );
-        }
-        {
-            let positioner = state
-                .objects
-                .grab_object::<XdgPositioner>(positioner_object_id);
-            let _ = positioner.on(
-                &mut client,
-                &mut state,
-                positioner_set_anchor_rect_request(XdgPositionerId::from(50), 0, 0, 10, 10),
-                &mut client_dispatcher,
-            );
-        }
+        client.insert_object(&mut state, XdgPositioner::new(XdgPositionerId::from(50)));
+        let _ = client.dispatch_request_for_tests(
+            XdgPositionerId::from(50),
+            &mut state,
+            positioner_set_size_request(XdgPositionerId::from(50), 40, 30),
+            &mut client_dispatcher,
+        );
+        let _ = client.dispatch_request_for_tests(
+            XdgPositionerId::from(50),
+            &mut state,
+            positioner_set_anchor_rect_request(XdgPositionerId::from(50), 0, 0, 10, 10),
+            &mut client_dispatcher,
+        );
         client_dispatcher.drain_post_actions(&mut client, &mut state);
 
-        {
-            let xdg_surface = state
-                .objects
-                .grab_object::<XdgSurface>(popup_xdg_surface_object_id);
-            let _ = xdg_surface.on(
-                &mut client,
-                &mut state,
-                get_popup_request(
-                    XdgSurfaceId::from(21),
-                    XdgPopupId::from(40),
-                    XdgSurfaceId::from(20),
-                    XdgPositionerId::from(50),
-                ),
-                &mut client_dispatcher,
-            );
-        }
+        let _ = client.dispatch_request_for_tests(
+            XdgSurfaceId::from(21),
+            &mut state,
+            get_popup_request(
+                XdgSurfaceId::from(21),
+                XdgPopupId::from(40),
+                XdgSurfaceId::from(20),
+                XdgPositionerId::from(50),
+            ),
+            &mut client_dispatcher,
+        );
         client_dispatcher.drain_post_actions(&mut client, &mut state);
 
         client.dismiss_popup_ids(
@@ -4207,16 +4181,12 @@ mod xdg_seat_tests {
             Some(XdgPopupId::from(40))
         );
 
-        {
-            let popup_object_id = client.object_id(XdgPopupId::from(40));
-            let popup = state.objects.grab_object::<XdgPopup>(popup_object_id);
-            let _ = popup.on(
-                &mut client,
-                &mut state,
-                popup_destroy_request(XdgPopupId::from(40)),
-                &mut client_dispatcher,
-            );
-        }
+        let _ = client.dispatch_request_for_tests(
+            XdgPopupId::from(40),
+            &mut state,
+            popup_destroy_request(XdgPopupId::from(40)),
+            &mut client_dispatcher,
+        );
         client_dispatcher.drain_post_actions(&mut client, &mut state);
 
         assert!(!client.contains_object(XdgPopupId::from(40), &state));
@@ -4233,11 +4203,15 @@ mod xdg_seat_tests {
         state: &mut State,
         client: &mut Client,
         dispatcher: &mut crate::clients::ClientDispatcher<'_>,
-        object_id: ObjectId,
+        _object_id: ObjectId,
         request: crate::clients::RawRequest<'static>,
     ) {
-        let object = state.objects.grab_object::<T>(object_id);
-        let _ = object.on(client, state, request, dispatcher);
+        let _ = client.dispatch_request_for_tests(
+            WaylandId::from(request.object_id),
+            state,
+            request,
+            dispatcher,
+        );
         dispatcher.drain_post_actions(client, state);
     }
 
@@ -6823,7 +6797,11 @@ mod xdg_seat_tests {
         }
         ensure_test_root_geometry(&mut state, wl_surface_object_id);
         {
-            let mut toplevel = state.objects.grab_object::<XdgToplevel>(toplevel_object_id);
+            let toplevel = state
+                .objects
+                .get_mut(toplevel_object_id)
+                .downcast_mut::<XdgToplevel>()
+                .unwrap();
             toplevel.apply_acked_configure(
                 100,
                 80,
@@ -7170,7 +7148,11 @@ mod xdg_seat_tests {
             .window_for_root(root(state, object_id))
             .and_then(|window| state.window_role_object(window))
             .unwrap();
-        let mut toplevel = state.objects.grab_object::<XdgToplevel>(toplevel_object_id);
+        let toplevel = state
+            .objects
+            .get_mut(toplevel_object_id)
+            .downcast_mut::<XdgToplevel>()
+            .unwrap();
         toplevel.test_set_decoration_mode(ToplevelDecorationMode::ServerSide);
     }
 
@@ -8116,7 +8098,11 @@ mod xdg_seat_tests {
             .and_then(|window| state.window_role_object(window))
             .unwrap();
         {
-            let mut toplevel = state.objects.grab_object::<XdgToplevel>(dragged_toplevel);
+            let toplevel = state
+                .objects
+                .get_mut(dragged_toplevel)
+                .downcast_mut::<XdgToplevel>()
+                .unwrap();
             toplevel.test_set_interactive_size_constraints(None, Some((80, 60)));
         }
         enable_move_window_binding(&mut state);
@@ -8171,7 +8157,11 @@ mod xdg_seat_tests {
             .and_then(|window| state.window_role_object(window))
             .unwrap();
         {
-            let mut toplevel = state.objects.grab_object::<XdgToplevel>(dragged_toplevel);
+            let toplevel = state
+                .objects
+                .get_mut(dragged_toplevel)
+                .downcast_mut::<XdgToplevel>()
+                .unwrap();
             toplevel.test_set_interactive_size_constraints(Some((900, 1)), None);
         }
         enable_move_window_binding(&mut state);
@@ -8413,7 +8403,6 @@ mod xdg_seat_tests {
             90,
             70,
         );
-        let toplevel_object_id = client.object_id(XdgToplevelId::from(288));
         let focus =
             focus_for_surface(client.client_id(), WlSurfaceId::from(268), wl_surface_object_id);
         let serial = state.seats.seat0.next_serial();
@@ -8421,15 +8410,12 @@ mod xdg_seat_tests {
             .seats
             .seat0
             .record_pointer_button(1, serial, Some(focus));
-        {
-            let toplevel = state.objects.grab_object::<XdgToplevel>(toplevel_object_id);
-            let _ = toplevel.on(
-                &mut client,
-                &mut state,
-                toplevel_move_request(XdgToplevelId::from(288), WlSeatId::from(8), serial),
-                &mut client_dispatcher,
-            );
-        }
+        let _ = client.dispatch_request_for_tests(
+            XdgToplevelId::from(288),
+            &mut state,
+            toplevel_move_request(XdgToplevelId::from(288), WlSeatId::from(8), serial),
+            &mut client_dispatcher,
+        );
         client_dispatcher.drain_post_actions(&mut client, &mut state);
 
         assert!(matches!(
@@ -9463,7 +9449,7 @@ mod xdg_seat_tests {
             WlSurfaceId::from(70),
             XdgSurfaceId::from(80),
         );
-        let toplevel_object_id = assign_toplevel_role(
+        let _toplevel_object_id = assign_toplevel_role(
             &mut state,
             &mut client,
             &mut client_dispatcher,
@@ -9489,38 +9475,32 @@ mod xdg_seat_tests {
             .seat0
             .record_pointer_button(1, serial, Some(focus));
 
-        {
-            let toplevel = state.objects.grab_object::<XdgToplevel>(toplevel_object_id);
-            let _ = toplevel.on(
-                &mut client,
-                &mut state,
-                toplevel_resize_request(
-                    XdgToplevelId::from(90),
-                    WlSeatId::from(3),
-                    serial,
-                    xdg_toplevel::ResizeEdge::None as u32,
-                ),
-                &mut client_dispatcher,
-            );
-        }
+        let _ = client.dispatch_request_for_tests(
+            XdgToplevelId::from(90),
+            &mut state,
+            toplevel_resize_request(
+                XdgToplevelId::from(90),
+                WlSeatId::from(3),
+                serial,
+                xdg_toplevel::ResizeEdge::None as u32,
+            ),
+            &mut client_dispatcher,
+        );
         client_dispatcher.drain_post_actions(&mut client, &mut state);
 
         assert!(state.seats.seat0.pointer_interactive_grab.is_none());
 
-        {
-            let toplevel = state.objects.grab_object::<XdgToplevel>(toplevel_object_id);
-            let _ = toplevel.on(
-                &mut client,
-                &mut state,
-                toplevel_resize_request(
-                    XdgToplevelId::from(90),
-                    WlSeatId::from(3),
-                    serial,
-                    xdg_toplevel::ResizeEdge::Right as u32,
-                ),
-                &mut client_dispatcher,
-            );
-        }
+        let _ = client.dispatch_request_for_tests(
+            XdgToplevelId::from(90),
+            &mut state,
+            toplevel_resize_request(
+                XdgToplevelId::from(90),
+                WlSeatId::from(3),
+                serial,
+                xdg_toplevel::ResizeEdge::Right as u32,
+            ),
+            &mut client_dispatcher,
+        );
         client_dispatcher.drain_post_actions(&mut client, &mut state);
 
         assert!(matches!(
@@ -9545,7 +9525,7 @@ mod xdg_seat_tests {
             WlSurfaceId::from(100),
             XdgSurfaceId::from(110),
         );
-        let toplevel_object_id = assign_toplevel_role(
+        let _toplevel_object_id = assign_toplevel_role(
             &mut state,
             &mut client,
             &mut client_dispatcher,
@@ -9568,20 +9548,17 @@ mod xdg_seat_tests {
         let serial = state.seats.seat0.next_serial();
         state.seats.seat0.record_keyboard_trigger(serial, focus);
 
-        {
-            let toplevel = state.objects.grab_object::<XdgToplevel>(toplevel_object_id);
-            let _ = toplevel.on(
-                &mut client,
-                &mut state,
-                toplevel_resize_request(
-                    XdgToplevelId::from(120),
-                    WlSeatId::from(4),
-                    serial,
-                    xdg_toplevel::ResizeEdge::BottomRight as u32,
-                ),
-                &mut client_dispatcher,
-            );
-        }
+        let _ = client.dispatch_request_for_tests(
+            XdgToplevelId::from(120),
+            &mut state,
+            toplevel_resize_request(
+                XdgToplevelId::from(120),
+                WlSeatId::from(4),
+                serial,
+                xdg_toplevel::ResizeEdge::BottomRight as u32,
+            ),
+            &mut client_dispatcher,
+        );
         client_dispatcher.drain_post_actions(&mut client, &mut state);
 
         assert!(matches!(
@@ -9606,7 +9583,7 @@ mod xdg_seat_tests {
             WlSurfaceId::from(101),
             XdgSurfaceId::from(111),
         );
-        let toplevel_object_id = assign_toplevel_role(
+        let _toplevel_object_id = assign_toplevel_role(
             &mut state,
             &mut client,
             &mut client_dispatcher,
@@ -9632,15 +9609,12 @@ mod xdg_seat_tests {
             .seat0
             .record_pointer_button(1, serial, Some(focus));
 
-        {
-            let toplevel = state.objects.grab_object::<XdgToplevel>(toplevel_object_id);
-            let _ = toplevel.on(
-                &mut client,
-                &mut state,
-                toplevel_move_request(XdgToplevelId::from(121), WlSeatId::from(6), serial),
-                &mut client_dispatcher,
-            );
-        }
+        let _ = client.dispatch_request_for_tests(
+            XdgToplevelId::from(121),
+            &mut state,
+            toplevel_move_request(XdgToplevelId::from(121), WlSeatId::from(6), serial),
+            &mut client_dispatcher,
+        );
         client_dispatcher.drain_post_actions(&mut client, &mut state);
 
         assert!(matches!(
@@ -9683,7 +9657,11 @@ mod xdg_seat_tests {
         }
 
         {
-            let mut toplevel = state.objects.grab_object::<XdgToplevel>(toplevel_object_id);
+            let toplevel = state
+                .objects
+                .get_mut(toplevel_object_id)
+                .downcast_mut::<XdgToplevel>()
+                .unwrap();
             toplevel.test_set_interactive_size_constraints(Some((90, 0)), Some((110, 0)));
         }
 
@@ -9696,20 +9674,17 @@ mod xdg_seat_tests {
             .record_pointer_button(1, serial, Some(focus));
         state.seats.seat0.pointer_pos = (40.0, 90.0);
 
-        {
-            let toplevel = state.objects.grab_object::<XdgToplevel>(toplevel_object_id);
-            let _ = toplevel.on(
-                &mut client,
-                &mut state,
-                toplevel_resize_request(
-                    XdgToplevelId::from(150),
-                    WlSeatId::from(5),
-                    serial,
-                    xdg_toplevel::ResizeEdge::Left as u32,
-                ),
-                &mut client_dispatcher,
-            );
-        }
+        let _ = client.dispatch_request_for_tests(
+            XdgToplevelId::from(150),
+            &mut state,
+            toplevel_resize_request(
+                XdgToplevelId::from(150),
+                WlSeatId::from(5),
+                serial,
+                xdg_toplevel::ResizeEdge::Left as u32,
+            ),
+            &mut client_dispatcher,
+        );
         client_dispatcher.drain_post_actions(&mut client, &mut state);
 
         handle_pointer_motion(
@@ -9755,72 +9730,50 @@ mod xdg_seat_tests {
         let (mut client, mut dispatcher) = test_client_and_dispatcher(7);
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
 
-        let (_wl_surface_object_id, xdg_surface_object_id) = insert_xdg_surface(
+        let (_wl_surface_object_id, _xdg_surface_object_id) = insert_xdg_surface(
             &mut state,
             &mut client,
             &mut client_dispatcher,
             WlSurfaceId::from(130),
             XdgSurfaceId::from(140),
         );
-        let (positioner_resolved, _) =
-            client.insert_object(&mut state, XdgPositioner::new(XdgPositionerId::from(150)));
-        let positioner_object_id = positioner_resolved.object_id();
+        client.insert_object(&mut state, XdgPositioner::new(XdgPositionerId::from(150)));
 
-        {
-            let positioner = state
-                .objects
-                .grab_object::<XdgPositioner>(positioner_object_id);
-            let _ = positioner.on(
-                &mut client,
-                &mut state,
-                positioner_set_size_request(XdgPositionerId::from(150), 40, 30),
-                &mut client_dispatcher,
-            );
-        }
-        {
-            let positioner = state
-                .objects
-                .grab_object::<XdgPositioner>(positioner_object_id);
-            let _ = positioner.on(
-                &mut client,
-                &mut state,
-                positioner_set_anchor_rect_request(XdgPositionerId::from(150), 0, 0, 10, 10),
-                &mut client_dispatcher,
-            );
-        }
+        let _ = client.dispatch_request_for_tests(
+            XdgPositionerId::from(150),
+            &mut state,
+            positioner_set_size_request(XdgPositionerId::from(150), 40, 30),
+            &mut client_dispatcher,
+        );
+        let _ = client.dispatch_request_for_tests(
+            XdgPositionerId::from(150),
+            &mut state,
+            positioner_set_anchor_rect_request(XdgPositionerId::from(150), 0, 0, 10, 10),
+            &mut client_dispatcher,
+        );
         client_dispatcher.drain_post_actions(&mut client, &mut state);
 
-        {
-            let xdg_surface = state
-                .objects
-                .grab_object::<XdgSurface>(xdg_surface_object_id);
-            let _ = xdg_surface.on(
-                &mut client,
-                &mut state,
-                get_popup_request(
-                    XdgSurfaceId::from(140),
-                    XdgPopupId::from(160),
-                    XdgSurfaceId::from(0),
-                    XdgPositionerId::from(150),
-                ),
-                &mut client_dispatcher,
-            );
-        }
+        let _ = client.dispatch_request_for_tests(
+            XdgSurfaceId::from(140),
+            &mut state,
+            get_popup_request(
+                XdgSurfaceId::from(140),
+                XdgPopupId::from(160),
+                XdgSurfaceId::from(0),
+                XdgPositionerId::from(150),
+            ),
+            &mut client_dispatcher,
+        );
         client_dispatcher.drain_post_actions(&mut client, &mut state);
 
         assert!(client.contains_object(XdgPopupId::from(160), &state));
 
-        {
-            let xdg_surface = state
-                .objects
-                .grab_object::<XdgSurface>(xdg_surface_object_id);
-            let _ = xdg_surface.on(
-                &mut client,
-                &mut state,
-                get_toplevel_request(XdgSurfaceId::from(140), XdgToplevelId::from(170)),
-                &mut client_dispatcher,
-            );
-        }
+        let _ = client.dispatch_request_for_tests(
+            XdgSurfaceId::from(140),
+            &mut state,
+            get_toplevel_request(XdgSurfaceId::from(140), XdgToplevelId::from(170)),
+            &mut client_dispatcher,
+        );
         client_dispatcher.drain_post_actions(&mut client, &mut state);
 
         assert!(!client.contains_object(XdgToplevelId::from(170), &state));

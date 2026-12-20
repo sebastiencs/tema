@@ -2,12 +2,12 @@
 
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
-    object::{Object, RequestResult},
+    object::{RequestResult, WaylandObject},
     protocol_generated::{
         xdg_session_v1, xdg_toplevel_session_v1, WaylandId, XdgSessionV1Id, XdgToplevelId,
         XdgToplevelSessionV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -52,28 +52,25 @@ impl XdgToplevelSessionV1 {
     }
 
     fn protocol_error(
-        &self,
+        this: Resolved<XdgToplevelSessionV1Id>,
+        state: &State,
         client: &mut Client,
         dispatcher: &mut ClientDispatcher,
         code: xdg_session_v1::Error,
         message: &str,
     ) {
-        client.protocol_violation_disconnect(
-            dispatcher,
-            self.parent.wayland_id().into(),
-            code as u32,
-            message,
-        );
+        let parent_wid = this.rref(state).parent.wayland_id().into();
+        client.protocol_violation_disconnect(dispatcher, parent_wid, code as u32, message);
     }
 }
 
-impl Object for XdgToplevelSessionV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for XdgToplevelSessionV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -83,11 +80,17 @@ impl Object for XdgToplevelSessionV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                if !self.inert {
-                    let session_id = self.session_id.clone();
-                    let name = self.name.clone();
-                    if let Some(window) = self
-                        .toplevel
+                let info = {
+                    let ts = this.ref_mut(state);
+                    if ts.inert {
+                        None
+                    } else {
+                        ts.inert = true;
+                        Some((ts.session_id.clone(), ts.name.clone(), ts.toplevel.take()))
+                    }
+                };
+                if let Some((session_id, name, toplevel)) = info {
+                    if let Some(window) = toplevel
                         .as_ref()
                         .map(|toplevel| toplevel.rref(state).window())
                     {
@@ -96,21 +99,31 @@ impl Object for XdgToplevelSessionV1 {
                     if let Some(live) = state.live_sessions.get_mut(&session_id) {
                         live.toplevels.remove(&name);
                     }
-                    if let Some(toplevel) = self.toplevel.take() {
+                    if let Some(toplevel) = toplevel {
                         if let Some(toplevel) = toplevel.try_ref_mut(state) {
                             toplevel.set_session(None);
                         }
                     }
-                    self.inert = true;
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             Rename { name } => {
-                if self.inert {
+                let (inert, session_id, current_name) = {
+                    let ts = this.rref(state);
+                    (ts.inert, ts.session_id.clone(), ts.name.clone())
+                };
+                if inert {
                     return Ok(());
                 }
                 if name.is_empty() {
-                    self.protocol_error(
+                    Self::protocol_error(
+                        this,
+                        state,
                         client,
                         dispatcher,
                         xdg_session_v1::Error::InvalidName,
@@ -118,15 +131,17 @@ impl Object for XdgToplevelSessionV1 {
                     );
                     return Ok(());
                 }
-                if name == self.name {
+                if name == current_name {
                     return Ok(());
                 }
                 if state
                     .live_sessions
-                    .get(&self.session_id)
+                    .get(&session_id)
                     .is_some_and(|live| live.toplevels.contains_key(&name))
                 {
-                    self.protocol_error(
+                    Self::protocol_error(
+                        this,
+                        state,
                         client,
                         dispatcher,
                         xdg_session_v1::Error::NameInUse,
@@ -135,17 +150,19 @@ impl Object for XdgToplevelSessionV1 {
                     return Ok(());
                 }
                 if let Some(store) = state.session_store.as_mut() {
-                    store.rename_toplevel(&self.session_id, &self.name, &name);
+                    store.rename_toplevel(&session_id, &current_name, &name);
                 }
-                if let Some(live) = state.live_sessions.get_mut(&self.session_id) {
-                    if let Some(toplevel) = live.toplevels.remove(&self.name) {
+                if let Some(live) = state.live_sessions.get_mut(&session_id) {
+                    if let Some(toplevel) = live.toplevels.remove(&current_name) {
                         live.toplevels.insert(name.clone(), toplevel);
                     }
                 }
-                self.name = name;
+                this.ref_mut(state).name = name;
                 crate::session_store::model::note_dirty(state, dispatcher);
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(XdgToplevelSessionV1);
