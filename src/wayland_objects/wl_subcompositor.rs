@@ -1,9 +1,9 @@
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{wl_subcompositor, Constants, NewId, WaylandId, WlSubcompositorId},
-    state::{GrabbedObject, State},
+    state::{DisjointObjectKeys, State},
     wayland_objects::{wl_subsurface::WlSubsurface, wl_surface::WlSurface},
 };
 
@@ -42,25 +42,15 @@ impl WlSubcompositor {
     pub fn new(id: WlSubcompositorId) -> Self {
         Self { id }
     }
-
-    fn delete_self(
-        &self,
-        client: &mut Client,
-        state: &mut State,
-        dispatcher: &mut ClientDispatcher,
-    ) {
-        use crate::wayland_objects::wl_display::WlDisplay;
-        client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
-    }
 }
 
-impl Object for WlSubcompositor {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WlSubcompositor {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -69,7 +59,15 @@ impl Object for WlSubcompositor {
         use wl_subcompositor::Request::*;
 
         match client.parse::<Self>(req, dispatcher)? {
-            Destroy => self.delete_self(client, state, dispatcher),
+            Destroy => {
+                use crate::wayland_objects::wl_display::WlDisplay;
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
+            }
             GetSubsurface { id, surface, parent } => {
                 let surface = client.resolve_or_disconnect(surface, state, dispatcher)?;
                 let parent = client.resolve_or_disconnect(parent, state, dispatcher)?;
@@ -77,7 +75,7 @@ impl Object for WlSubcompositor {
                 if surface.object_id() == parent.object_id() {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_subcompositor::Error::BadParent as u32,
                         "get_subsurface parent must be different from the child surface",
                     );
@@ -89,7 +87,7 @@ impl Object for WlSubcompositor {
                     if surface_ref.has_role() || surface_ref.subsurface_object().is_some() {
                         client.send_protocol_error(
                             dispatcher,
-                            self.id.into(),
+                            this.wayland_id().into(),
                             wl_subcompositor::Error::BadSurface as u32,
                             "get_subsurface surface already has a role or subsurface object",
                         );
@@ -98,7 +96,7 @@ impl Object for WlSubcompositor {
                     if surface_ref.is_ancestor_of(surface, state, parent) {
                         client.send_protocol_error(
                             dispatcher,
-                            self.id.into(),
+                            this.wayland_id().into(),
                             wl_subcompositor::Error::BadParent as u32,
                             "get_subsurface parent must not be a descendant of the child surface",
                         );
@@ -117,7 +115,7 @@ impl Object for WlSubcompositor {
                 {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_subcompositor::Error::BadParent as u32,
                         "get_subsurface exceeds maximum surface tree nesting depth",
                     );
@@ -128,12 +126,8 @@ impl Object for WlSubcompositor {
                     client.insert_object(state, WlSubsurface::new(id, surface, parent));
                 state.unregister_root_surface(surface);
 
-                {
-                    let surface_ref = surface.ref_mut(state);
+                if let Some((surface_ref, parent_ref)) = (surface, parent).try_refs_mut(state) {
                     surface_ref.assign_subsurface(subsurface, parent);
-                }
-                {
-                    let parent_ref = parent.ref_mut(state);
                     parent_ref.add_pending_child(surface);
                 }
             }
@@ -142,13 +136,15 @@ impl Object for WlSubcompositor {
     }
 }
 
+crate::object::impl_object_for_wayland!(WlSubcompositor);
+
 #[cfg(test)]
 mod tests {
     use {
         super::WlSubcompositor,
         crate::{
             clients::{Client, ClientId, RawEvent},
-            object::{Object, RequestResult},
+            object::RequestResult,
             protocol_generated::{WlSubcompositorId, WlSubsurfaceId, WlSurfaceId},
             runner::Dispatcher,
             state::State,
@@ -191,9 +187,8 @@ mod tests {
 
         client.insert_object(&mut state, WlSubcompositor::new(WlSubcompositorId::from(1)));
         client
-            .grab_object(WlSubcompositorId::from(1), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                WlSubcompositorId::from(1),
                 &mut state,
                 get_subsurface_request(
                     WlSubcompositorId::from(1),
@@ -202,11 +197,11 @@ mod tests {
                     WlSurfaceId::from(10),
                 ),
                 &mut client_dispatcher,
-            );
+            )
+            .unwrap();
         client
-            .grab_object(WlSubcompositorId::from(1), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                WlSubcompositorId::from(1),
                 &mut state,
                 get_subsurface_request(
                     WlSubcompositorId::from(1),
@@ -215,7 +210,8 @@ mod tests {
                     WlSurfaceId::from(11),
                 ),
                 &mut client_dispatcher,
-            );
+            )
+            .unwrap();
 
         let parent = state
             .objects
@@ -256,9 +252,8 @@ mod tests {
             let sub_id = WlSubsurfaceId::from(next_subsurface_id);
             next_subsurface_id += 1;
             client
-                .grab_object(WlSubcompositorId::from(1), &mut state)
-                .on(
-                    &mut client,
+                .dispatch_request_for_tests(
+                    WlSubcompositorId::from(1),
                     &mut state,
                     get_subsurface_request(
                         WlSubcompositorId::from(1),
@@ -282,9 +277,8 @@ mod tests {
         let rejected_sub_id = WlSubsurfaceId::from(next_subsurface_id);
         next_subsurface_id += 1;
         client
-            .grab_object(WlSubcompositorId::from(1), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                WlSubcompositorId::from(1),
                 &mut state,
                 get_subsurface_request(
                     WlSubcompositorId::from(1),
@@ -317,9 +311,8 @@ mod tests {
         let sub1 = WlSubsurfaceId::from(next_subsurface_id);
         next_subsurface_id += 1;
         client
-            .grab_object(WlSubcompositorId::from(1), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                WlSubcompositorId::from(1),
                 &mut state,
                 get_subsurface_request(
                     WlSubcompositorId::from(1),
@@ -333,9 +326,8 @@ mod tests {
         let sub2 = WlSubsurfaceId::from(next_subsurface_id);
         next_subsurface_id += 1;
         client
-            .grab_object(WlSubcompositorId::from(1), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                WlSubcompositorId::from(1),
                 &mut state,
                 get_subsurface_request(
                     WlSubcompositorId::from(1),
@@ -351,9 +343,8 @@ mod tests {
         let deep_parent_id = WlSurfaceId::from(10 + (max_depth as u32 - 1));
         let rejected_subtree_sub = WlSubsurfaceId::from(next_subsurface_id);
         client
-            .grab_object(WlSubcompositorId::from(1), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                WlSubcompositorId::from(1),
                 &mut state,
                 get_subsurface_request(
                     WlSubcompositorId::from(1),

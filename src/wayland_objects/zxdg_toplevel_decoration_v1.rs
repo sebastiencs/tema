@@ -347,7 +347,7 @@ mod tests {
             client.insert_object(&mut state, WlSurface::new(wl_surface_id, client.client_id(), 6));
         let surface_object_id = surface_resolved.object_id();
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
+            let surface = surface_resolved.ref_mut(&mut state);
             assert!(surface
                 .set_role(Role::XdgSurface, &mut client_dispatcher)
                 .is_ok());
@@ -467,7 +467,7 @@ mod tests {
             client.insert_object(&mut state, WlSurface::new(wl_surface_id, client.client_id(), 6));
         let surface_object_id = surface_resolved.object_id();
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
+            let surface = surface_resolved.ref_mut(&mut state);
             assert!(surface
                 .set_role(Role::XdgSurface, &mut client_dispatcher)
                 .is_ok());

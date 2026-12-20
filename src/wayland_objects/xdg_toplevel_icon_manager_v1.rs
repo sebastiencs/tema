@@ -157,7 +157,7 @@ mod tests {
                 ),
             );
             {
-                let mut surface = state.objects.grab_object::<WlSurface>(root.object_id());
+                let surface = root.ref_mut(&mut state);
                 assert!(surface
                     .set_role(Role::XdgSurface, &mut client_dispatcher)
                     .is_ok());
@@ -177,10 +177,7 @@ mod tests {
                     7,
                 ),
             );
-            state
-                .objects
-                .grab_object::<WlSurface>(root.object_id())
-                .set_xdg_surface_impl(xdg_surface);
+            root.ref_mut(&mut state).set_xdg_surface_impl(xdg_surface);
             client
                 .dispatch_request_for_tests(
                     xdg_surface_id,

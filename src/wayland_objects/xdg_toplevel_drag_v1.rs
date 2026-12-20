@@ -241,7 +241,7 @@ mod tests {
             Client, ClientAction, ClientId, ClientManagerAction, DataSourceClientEvent, RawEvent,
             RawRequest, Resolved,
         },
-        object::{Object, RequestResult},
+        object::RequestResult,
         protocol_generated::{
             WaylandId, WlDataDeviceId, WlDataSourceId, WlSeatId, WlSurfaceId, XdgSurfaceId,
             XdgToplevelDragManagerV1Id, XdgToplevelDragV1Id, XdgToplevelId, XdgWmBaseId,
@@ -1190,11 +1190,9 @@ mod tests {
             .is_some());
 
         let mut client_dispatcher = fix.client.test_dispatcher(&mut fix.dispatcher);
-        fix.state
-            .objects
-            .grab(fix.surface.object_id())
-            .on(
-                &mut fix.client,
+        fix.client
+            .dispatch_request_for_tests(
+                fix.surface.wayland_id(),
                 &mut fix.state,
                 {
                     let mut event = RawEvent::new(WaylandId::from(12), 1, 3);
@@ -1206,10 +1204,13 @@ mod tests {
                 &mut client_dispatcher,
             )
             .unwrap();
-        fix.state
-            .objects
-            .grab(fix.surface.object_id())
-            .on(&mut fix.client, &mut fix.state, empty_request(12, 6), &mut client_dispatcher)
+        fix.client
+            .dispatch_request_for_tests(
+                fix.surface.wayland_id(),
+                &mut fix.state,
+                empty_request(12, 6),
+                &mut client_dispatcher,
+            )
             .unwrap();
         client_dispatcher.drain_post_actions(&mut fix.client, &mut fix.state);
 
@@ -1656,11 +1657,9 @@ mod tests {
         assert!(grown > before);
 
         let mut client_dispatcher = fix.client.test_dispatcher(&mut fix.dispatcher);
-        fix.state
-            .objects
-            .grab(fix.surface.object_id())
-            .on(
-                &mut fix.client,
+        fix.client
+            .dispatch_request_for_tests(
+                fix.surface.wayland_id(),
                 &mut fix.state,
                 {
                     let mut event = RawEvent::new(WaylandId::from(12), 1, 3);
@@ -1672,10 +1671,13 @@ mod tests {
                 &mut client_dispatcher,
             )
             .unwrap();
-        fix.state
-            .objects
-            .grab(fix.surface.object_id())
-            .on(&mut fix.client, &mut fix.state, empty_request(12, 6), &mut client_dispatcher)
+        fix.client
+            .dispatch_request_for_tests(
+                fix.surface.wayland_id(),
+                &mut fix.state,
+                empty_request(12, 6),
+                &mut client_dispatcher,
+            )
             .unwrap();
         client_dispatcher.drain_post_actions(&mut fix.client, &mut fix.state);
 

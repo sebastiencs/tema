@@ -135,13 +135,13 @@ mod tests {
         let surface = client
             .insert_object(&mut state, WlSurface::new(WlSurfaceId::from(4), client.client_id(), 6))
             .0;
-        assert!(surface.grab(&mut state).assign_xwayland_role());
+        assert!(surface.ref_mut(&mut state).assign_xwayland_role());
         let (xsurface, _) = client.insert_object(
             &mut state,
             XwaylandSurfaceV1::new(XwaylandSurfaceV1Id::from(5), surface),
         );
         surface
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .set_xwayland_surface_object(xsurface);
         Fixture { client, state, dispatcher: Dispatcher::default(), surface }
     }

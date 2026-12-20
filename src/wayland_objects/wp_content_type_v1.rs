@@ -222,7 +222,7 @@ mod tests {
 
     fn set_committed(state: &mut State, surface: Resolved<WlSurfaceId>, content_type: ContentType) {
         surface
-            .grab(state)
+            .ref_mut(state)
             .test_set_committed_content_type(content_type);
     }
 
@@ -322,9 +322,10 @@ mod tests {
         make_fullscreen_root(&mut state, surface);
         let content = WpContentTypeV1Id::from(5);
         client.insert_object(&mut state, WpContentTypeV1::new(content, surface));
+        let content_resolved = client.resolve(content, &state).unwrap();
         surface
-            .grab(&mut state)
-            .set_content_type_object(client.resolve(content, &state).unwrap());
+            .ref_mut(&mut state)
+            .set_content_type_object(content_resolved);
 
         // Wire value 2 is `video`.
         dispatch(&mut client, &mut state, &mut dispatcher, content, 1, &[2]).unwrap();

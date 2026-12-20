@@ -335,9 +335,10 @@ mod tests {
             &mut state,
             WpColorRepresentationSurfaceV1::new(representation, resolved),
         );
+        let obj_resolved = client.resolve(representation, &state).unwrap();
         resolved
-            .grab(&mut state)
-            .set_color_representation_object(client.resolve(representation, &state).unwrap())
+            .ref_mut(&mut state)
+            .set_color_representation_object(obj_resolved)
             .unwrap();
 
         dispatch(&mut client, &mut state, &mut dispatcher, representation, 1, &[9]).unwrap();
@@ -397,9 +398,10 @@ mod tests {
             &mut state,
             WpColorRepresentationSurfaceV1::new(representation, resolved),
         );
+        let obj_resolved = client.resolve(representation, &state).unwrap();
         resolved
-            .grab(&mut state)
-            .set_color_representation_object(client.resolve(representation, &state).unwrap())
+            .ref_mut(&mut state)
+            .set_color_representation_object(obj_resolved)
             .unwrap();
         attach(&mut client, &mut state, &mut dispatcher, surface, crate::drm::ARGB8888, 20);
         commit(&mut client, &mut state, &mut dispatcher, surface);
@@ -438,9 +440,10 @@ mod tests {
             &mut state,
             WpColorRepresentationSurfaceV1::new(representation, resolved),
         );
+        let obj_resolved = client.resolve(representation, &state).unwrap();
         resolved
-            .grab(&mut state)
-            .set_color_representation_object(client.resolve(representation, &state).unwrap())
+            .ref_mut(&mut state)
+            .set_color_representation_object(obj_resolved)
             .unwrap();
         attach(&mut client, &mut state, &mut dispatcher, surface, crate::drm::ARGB8888, 20);
         commit(&mut client, &mut state, &mut dispatcher, surface);
@@ -478,9 +481,10 @@ mod tests {
             &mut state,
             WpColorRepresentationSurfaceV1::new(representation, resolved),
         );
+        let obj_resolved = client.resolve(representation, &state).unwrap();
         resolved
-            .grab(&mut state)
-            .set_color_representation_object(client.resolve(representation, &state).unwrap())
+            .ref_mut(&mut state)
+            .set_color_representation_object(obj_resolved)
             .unwrap();
         dispatch(&mut client, &mut state, &mut dispatcher, representation, 1, &[2]).unwrap();
         commit(&mut client, &mut state, &mut dispatcher, surface);
@@ -531,10 +535,10 @@ mod tests {
             WlSubsurface::new(WlSubsurfaceId::from(12), child_resolved, parent_resolved),
         );
         child_resolved
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .assign_subsurface(subsurface, parent_resolved);
         parent_resolved
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .add_pending_child(child_resolved);
 
         let representation = WpColorRepresentationSurfaceV1Id::from(13);
@@ -542,9 +546,10 @@ mod tests {
             &mut state,
             WpColorRepresentationSurfaceV1::new(representation, child_resolved),
         );
+        let obj_resolved = client.resolve(representation, &state).unwrap();
         child_resolved
-            .grab(&mut state)
-            .set_color_representation_object(client.resolve(representation, &state).unwrap())
+            .ref_mut(&mut state)
+            .set_color_representation_object(obj_resolved)
             .unwrap();
         dispatch(&mut client, &mut state, &mut dispatcher, representation, 1, &[2]).unwrap();
         commit(&mut client, &mut state, &mut dispatcher, child);
