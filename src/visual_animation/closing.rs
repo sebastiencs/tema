@@ -180,6 +180,7 @@ pub struct RetainedClosingSnapshot {
     animation: ClosingSnapshotAnimation,
     drm_id: DrmId,
     texture: Rc<dyn Texture>,
+    color_description: Rc<crate::color::ImageDescription>,
     #[cfg(test)]
     release_probe: Option<Rc<Cell<u32>>>,
 }
@@ -203,6 +204,7 @@ impl RetainedClosingSnapshot {
         blur: Option<FrozenClosingBlur>,
         drm_id: DrmId,
         texture: Rc<dyn Texture>,
+        color_description: Rc<crate::color::ImageDescription>,
     ) -> Self {
         Self {
             animation: ClosingSnapshotAnimation::start(
@@ -215,6 +217,7 @@ impl RetainedClosingSnapshot {
             ),
             drm_id,
             texture,
+            color_description,
             #[cfg(test)]
             release_probe: None,
         }
@@ -284,6 +287,10 @@ impl RetainedClosingSnapshot {
 
     pub(crate) fn texture(&self) -> Rc<dyn Texture> {
         Rc::clone(&self.texture)
+    }
+
+    pub(crate) fn color_description(&self) -> &Rc<crate::color::ImageDescription> {
+        &self.color_description
     }
 
     pub(crate) fn requires_device_context_on_drop(&self) -> bool {
@@ -377,6 +384,7 @@ impl RetainedClosingSnapshot {
             ),
             drm_id,
             texture: crate::render::inert_texture(),
+            color_description: crate::color::ColorManager::untagged_srgb_gamma22(),
             release_probe: Some(Rc::clone(&probe)),
         };
         (snapshot, probe)

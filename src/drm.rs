@@ -1759,9 +1759,9 @@ fn cursor_fences_for_attempts(completion: &RenderCompletion, attempts: usize) ->
 ///
 /// A surface whose `wp_alpha_modifier` factor is below `u32::MAX`, or whose image
 /// description is not the output description, does not use this path.
-/// `build_surface_cursor_plane_request` declines the plane, and the cursor is drawn
-/// as a software scene item so the texture shader applies the factor or the color
-/// transform. Named cursors have no client image description.
+/// `build_surface_cursor_plane_request` and `build_cursor_plane_request` decline the plane,
+/// and the cursor is drawn as a software scene item so the texture shader applies the factor
+/// or the color transform (named cursors are sRGB gamma 2.2).
 fn cursor_plane_recipe(texture: Rc<dyn Texture>, width: i32, height: i32) -> OutputFrameRecipe {
     let damage = RectI::new(0, 0, width.max(0), height.max(0))
         .map(DamageRegion::from_rect)
@@ -4262,6 +4262,7 @@ impl Drm {
         recipe: &OutputFrameRecipe,
         damage: &DamageRegion,
         preserve_contents: bool,
+        clear_color: Option<[f32; 4]>,
         linear_blend: Option<crate::color::TransferFunction>,
     ) -> Result<crate::render::RenderCompletion, crate::render::RendererError> {
         let Drm { renderer, outputs, .. } = self;
@@ -4280,7 +4281,7 @@ impl Drm {
                 presentation_transform,
                 sync_mode,
                 blur_reference: None,
-                clear_color: None,
+                clear_color,
                 linear_blend,
             },
         ) {
@@ -8617,6 +8618,7 @@ impl DrmOutputModel {
                     &recipe,
                     &damage,
                     preserve_contents,
+                    Some(output_clear_color(effect_color)),
                     linear_blend,
                 ) {
                     Ok(completion) => completion,
@@ -8795,6 +8797,7 @@ impl DrmOutputModel {
                                 &fallback_recipe,
                                 &fallback_plan.damage,
                                 fallback_plan.preserve_contents,
+                                Some(output_clear_color(effect_color)),
                                 linear_blend,
                             ) {
                                 Ok(completion) => completion,
@@ -9779,9 +9782,14 @@ fn collect_protected_scene(
     global_bounds: RectI,
 ) -> (Vec<SceneItem>, Vec<RecordedFrameElement>) {
     let red = matches!(state.session_lock.blank(), Some(crate::session_lock::LockBlank::Red));
+    let output_color = output_color_description(state, output_id);
+    let srgb_id = state.color_manager.srgb_gamma22().id();
+    let blank_color = srgb_output_color(state, &output_color)
+        .transform()
+        .map(Rc::new);
     let blank = {
         let drm = state.drm.get_mut(drm_id);
-        lock_blank_item(drm, global_bounds, red)
+        lock_blank_item(drm.renderer.as_mut(), global_bounds, red, srgb_id, blank_color)
     };
     let mut snapshots = Vec::new();
     if state.session_lock.shows_lock_surface(output_id) {
@@ -9810,7 +9818,6 @@ fn collect_protected_scene(
     }
     let surface_start = items.len();
     let output_scale = output_fractional_scale(state, output_id);
-    let output_color = output_color_description(state, output_id);
     {
         let (objects, drm_map) = (&mut state.objects, &mut state.drm);
         let drm = drm_map.get_mut(drm_id);
@@ -9836,9 +9843,15 @@ fn collect_protected_scene(
     (items, frame_elements)
 }
 
-fn lock_blank_item(drm: &mut Drm, bounds: RectI, red: bool) -> Option<SceneItem> {
+fn lock_blank_item(
+    renderer: &mut dyn Renderer,
+    bounds: RectI,
+    red: bool,
+    color_description_id: u64,
+    color: Option<Rc<ColorTransform>>,
+) -> Option<SceneItem> {
     let pixels: [u8; 4] = if red { [255, 0, 0, 255] } else { [0, 0, 0, 255] };
-    let texture = drm.renderer.upload_rgba(&pixels, 1, 1).ok()?;
+    let texture = renderer.upload_rgba(&pixels, 1, 1).ok()?;
     Some(SceneItem {
         state: SceneItemState {
             key: SceneItemKey::LockBlank,
@@ -9849,7 +9862,7 @@ fn lock_blank_item(drm: &mut Drm, bounds: RectI, red: bool) -> Option<SceneItem>
             alpha: u8::MAX,
             alpha_multiplier: u32::MAX,
             mask: SceneItemMask::None,
-            color_description_id: 0,
+            color_description_id,
             render_intent: crate::color::RenderIntent::Perceptual,
             representation: crate::color::ColorRepresentation::default(),
         },
@@ -9864,7 +9877,7 @@ fn lock_blank_item(drm: &mut Drm, bounds: RectI, red: bool) -> Option<SceneItem>
         opaque: true,
         sync: crate::sync::SurfaceSyncState::default(),
         direct_scanout: None,
-        color: None,
+        color,
         scanout_candidate: false,
         presentation_feedbacks: Vec::new(),
         release_token: None,
@@ -10188,6 +10201,45 @@ fn effect_transition_requires_full_redraw(has_effects: bool, had_effects_last_fr
     has_effects || had_effects_last_frame
 }
 
+fn named_cursor_scene_item(
+    texture: Rc<dyn Texture>,
+    content_key: crate::cursor::CursorImageContentKey,
+    bounds: RectI,
+    color_description_id: u64,
+    color: Option<Rc<ColorTransform>>,
+) -> SceneItem {
+    SceneItem {
+        state: SceneItemState {
+            key: SceneItemKey::Cursor,
+            surface_key: None,
+            content_key: SceneItemContentKey::NamedCursor(content_key),
+            bounds,
+            tex_transform: transform::Mat3::identity(),
+            alpha: u8::MAX,
+            alpha_multiplier: u32::MAX,
+            mask: SceneItemMask::None,
+            color_description_id,
+            render_intent: crate::color::RenderIntent::Perceptual,
+            representation: crate::color::ColorRepresentation::default(),
+        },
+        mask: SceneItemMask::None,
+        texture,
+        damage: DamageRegion::from_rect(bounds),
+        sample_damage_padding: 0,
+        state_has_alpha: true,
+        alpha: u8::MAX,
+        alpha_multiplier: u32::MAX,
+        opaque_region: DamageRegion::new(),
+        opaque: false,
+        sync: crate::sync::SurfaceSyncState::default(),
+        direct_scanout: None,
+        color,
+        scanout_candidate: false,
+        presentation_feedbacks: Vec::new(),
+        release_token: None,
+    }
+}
+
 fn collect_named_cursor_render_item(
     state: &mut crate::state::State,
     seat: crate::seats::SeatId,
@@ -10195,6 +10247,7 @@ fn collect_named_cursor_render_item(
     output_bounds: RectI,
     output_scale: crate::state::FractionalScale,
     now_msec: u32,
+    output_color: &ImageDescription,
 ) -> Option<(SceneItem, Option<u32>)> {
     let (pointer_x, pointer_y) = state.seats[seat].pointer_position();
     let pixels = cursor_theme_pixels(state.seats[seat].theme_cursor_size(), output_scale);
@@ -10216,6 +10269,10 @@ fn collect_named_cursor_render_item(
                 return None;
             }
 
+            let srgb_id = state.color_manager.srgb_gamma22().id();
+            let color = srgb_output_color(state, output_color)
+                .transform()
+                .map(Rc::new);
             let content_key = image.content_key();
             let drm = state.drm.get_mut(drm_id);
             let cache_key = seat_cursor_cache_key(seat, output_scale);
@@ -10238,36 +10295,7 @@ fn collect_named_cursor_render_item(
                 }
             };
             Some((
-                SceneItem {
-                    state: SceneItemState {
-                        key: SceneItemKey::Cursor,
-                        surface_key: None,
-                        content_key: SceneItemContentKey::NamedCursor(image.content_key()),
-                        bounds,
-                        tex_transform: transform::Mat3::identity(),
-                        alpha: u8::MAX,
-                        alpha_multiplier: u32::MAX,
-                        mask: SceneItemMask::None,
-                        color_description_id: 0,
-                        render_intent: crate::color::RenderIntent::Perceptual,
-                        representation: crate::color::ColorRepresentation::default(),
-                    },
-                    mask: SceneItemMask::None,
-                    texture,
-                    damage: DamageRegion::from_rect(bounds),
-                    sample_damage_padding: 0,
-                    state_has_alpha: true,
-                    alpha: u8::MAX,
-                    alpha_multiplier: u32::MAX,
-                    opaque_region: DamageRegion::new(),
-                    opaque: false,
-                    sync: crate::sync::SurfaceSyncState::default(),
-                    direct_scanout: None,
-                    color: None,
-                    scanout_candidate: false,
-                    presentation_feedbacks: Vec::new(),
-                    release_token: None,
-                },
+                named_cursor_scene_item(texture, content_key, bounds, srgb_id, color),
                 next_frame_in_msec,
             ))
         }
@@ -11035,6 +11063,7 @@ fn collect_software_cursor_items(
         output_bounds,
         output_scale,
         frame_time_msec,
+        output_color,
     ) {
         return (vec![item], next_frame_in_msec);
     }
@@ -11195,6 +11224,9 @@ fn build_cursor_plane_request(
         Some(CursorSourceRef::Named { .. })
     );
     if named {
+        if !srgb_output_color(state, &output_color).is_identity() {
+            return None;
+        }
         let pixels = cursor_theme_pixels(state.seats[seat].theme_cursor_size(), scale);
         let (image, next_frame_in_msec) =
             state.seats[seat].named_cursor_frame_at(pixels, frame_time_msec)?;
@@ -11273,6 +11305,9 @@ pub(crate) struct PlannedClosingSurface {
     pub sync: crate::sync::SurfaceSyncState,
     pub inherit_root_clip: bool,
     pub alpha_multiplier: u32,
+    pub color_description: Rc<ImageDescription>,
+    pub render_intent: RenderIntent,
+    pub representation: crate::color::ColorRepresentation,
 }
 
 pub(crate) struct PlannedClosingEffect {
@@ -11484,6 +11519,9 @@ fn plan_closing_from_peek(
             sync: render.sync,
             inherit_root_clip: render.inherit_root_clip,
             alpha_multiplier: render.alpha_multiplier,
+            color_description: render.color_description,
+            render_intent: render.render_intent,
+            representation: render.representation,
         })
         .collect();
     Some(ClosingCapturePlan {
@@ -11686,6 +11724,7 @@ fn realize_closing_capture(
     window: crate::window::WindowId,
     plan: ClosingCapturePlan,
 ) -> Option<RetainedClosingSnapshot> {
+    let color_description = state.color_manager.srgb_gamma22();
     let texture = realize_closing_texture(state, &plan).or_else(|| {
         #[cfg(test)]
         if state.realize_closing_snapshots_in_tests {
@@ -11712,6 +11751,7 @@ fn realize_closing_capture(
         plan.blur,
         plan.drm_id,
         texture,
+        color_description,
     ))
 }
 
@@ -11719,6 +11759,7 @@ fn realize_closing_texture(
     state: &mut State,
     plan: &ClosingCapturePlan,
 ) -> Option<Rc<dyn Texture>> {
+    let srgb_gamma22 = state.color_manager.srgb_gamma22();
     let scale = state
         .outputs
         .try_get(plan.output_id)
@@ -11735,7 +11776,7 @@ fn realize_closing_texture(
         let tex_transform = buffer.base_tex_transform().mul(surface.tex_transform);
         uploaded.push((texture, tex_transform));
     }
-    let elements = closing_capture_elements(plan, &uploaded, scale);
+    let elements = closing_capture_elements(plan, &uploaded, scale, &srgb_gamma22);
     let (reference_width, reference_height) = {
         let buffer = drm.output(plan.crtc_id)?.render_buffer();
         (buffer.width, buffer.height)
@@ -11755,6 +11796,7 @@ fn closing_capture_elements(
     plan: &ClosingCapturePlan,
     uploaded: &[(Rc<dyn Texture>, transform::Mat3)],
     scale: crate::state::FractionalScale,
+    srgb_gamma22: &ImageDescription,
 ) -> Vec<FrameElement> {
     let mut elements = Vec::new();
     let push_effect = |elements: &mut Vec<FrameElement>, effect: &PlannedClosingEffect| {
@@ -11804,6 +11846,23 @@ fn closing_capture_elements(
         } else {
             TextureMask::None
         };
+        let color = surface_output_color(
+            &surface.color_description,
+            Some(srgb_gamma22),
+            surface.render_intent,
+        )
+        .transform()
+        .map(Rc::new);
+        let alpha_mode = if texture.samples_as_opaque() {
+            0
+        } else {
+            surface.representation.shader_alpha_mode()
+        };
+        let yuv = (texture.yuv_mode() != 0).then(|| {
+            surface
+                .representation
+                .yuv_conversion(texture.yuv_mode() == 2)
+        });
         elements.push(FrameElement::Texture {
             phase: FramePhase::Content,
             element: TextureElement {
@@ -11818,9 +11877,9 @@ fn closing_capture_elements(
                 blend: true,
                 alpha: plan.content_alpha,
                 alpha_multiplier: surface.alpha_multiplier,
-                color: None,
-                alpha_mode: 0,
-                yuv: None,
+                color,
+                alpha_mode,
+                yuv,
                 mask,
             },
         });
@@ -11845,6 +11904,7 @@ fn append_closing_snapshots(
     state: &State,
     drm_id: DrmId,
     output_bounds: RectI,
+    output_color: &ImageDescription,
     workspace_id: Option<WorkspaceId>,
     motion: WorkspaceMotion,
     items: &mut Vec<SceneItem>,
@@ -11875,6 +11935,13 @@ fn append_closing_snapshots(
                 },
             });
         }
+        let color = surface_output_color(
+            snapshot.color_description(),
+            Some(output_color),
+            RenderIntent::Perceptual,
+        )
+        .transform()
+        .map(Rc::new);
         let item_index = items.len();
         items.push(SceneItem {
             state: SceneItemState {
@@ -11886,7 +11953,7 @@ fn append_closing_snapshots(
                 alpha,
                 alpha_multiplier: u32::MAX,
                 mask: SceneItemMask::None,
-                color_description_id: 0,
+                color_description_id: snapshot.color_description().id(),
                 render_intent: crate::color::RenderIntent::Perceptual,
                 representation: crate::color::ColorRepresentation::default(),
             },
@@ -11901,7 +11968,7 @@ fn append_closing_snapshots(
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
             direct_scanout: None,
-            color: None,
+            color,
             scanout_candidate: false,
             presentation_feedbacks: Vec::new(),
             release_token: None,
@@ -12298,6 +12365,28 @@ fn surface_output_color(
     ColorTransform::between(source, output, intent)
 }
 
+fn srgb_output_color(state: &State, output_color: &ImageDescription) -> ColorTransformResult {
+    surface_output_color(
+        &state.color_manager.srgb_gamma22(),
+        Some(output_color),
+        RenderIntent::Perceptual,
+    )
+}
+
+fn output_clear_color(effect_color: Option<ColorTransform>) -> [f32; 4] {
+    let bg = crate::render::OUTPUT_BACKGROUND;
+    let Some(transform) = effect_color else {
+        return bg;
+    };
+    let mapped = transform.map_rgb([f64::from(bg[0]), f64::from(bg[1]), f64::from(bg[2])]);
+    [
+        mapped[0].clamp(0.0, 1.0) as f32,
+        mapped[1].clamp(0.0, 1.0) as f32,
+        mapped[2].clamp(0.0, 1.0) as f32,
+        1.0,
+    ]
+}
+
 fn effect_color_transform(state: &State, output_id: OutputId) -> Option<ColorTransform> {
     let output = state.outputs.try_get(output_id)?;
     ColorTransform::between(
@@ -12568,6 +12657,7 @@ fn render_workspace_content(
             state,
             drm_id,
             output_bounds,
+            output_color,
             Some(workspace_id),
             motion,
             items,
@@ -12603,6 +12693,7 @@ fn render_workspace_content(
         state,
         drm_id,
         output_bounds,
+        output_color,
         None,
         WorkspaceMotion::IDENTITY,
         items,
@@ -14386,14 +14477,17 @@ mod closing_capture_tests {
             }),
             DrmId::from(0usize),
             crate::render::inert_texture(),
+            state.color_manager.srgb_gamma22(),
         );
         state.closing_snapshots.push(snapshot);
         let mut items = Vec::new();
         let mut elements = Vec::new();
+        let srgb_output = state.color_manager.srgb_gamma22();
         append_closing_snapshots(
             &state,
             DrmId::from(0usize),
             RectI::new(0, 0, 200, 200).unwrap(),
+            &srgb_output,
             None,
             crate::visual_animation::WorkspaceMotion::IDENTITY,
             &mut items,
@@ -14441,6 +14535,7 @@ mod closing_capture_tests {
                     None,
                     DrmId::from(0usize),
                     crate::render::inert_texture(),
+                    state.color_manager.srgb_gamma22(),
                 ));
         }
         let mut items = Vec::new();
@@ -14512,6 +14607,7 @@ mod closing_capture_tests {
                 None,
                 DrmId::from(0usize),
                 crate::render::inert_texture(),
+                state.color_manager.srgb_gamma22(),
             ));
         state.advance_visual_animations(now + std::time::Duration::from_millis(50));
         assert_eq!(state.closing_snapshots[0].visual_bounds(), captured);
@@ -14584,15 +14680,18 @@ mod closing_capture_tests {
                     None,
                     DrmId::from(drm_raw),
                     crate::render::inert_texture(),
+                    state.color_manager.srgb_gamma22(),
                 ));
         }
 
         let mut items = Vec::new();
         let mut elements = Vec::new();
+        let output_color = super::output_color_description(&state, output_id);
         append_closing_snapshots(
             &state,
             DrmId::from(0usize),
             RectI::new(0, 0, 800, 600).unwrap(),
+            &output_color,
             Some(workspace_id),
             crate::visual_animation::WorkspaceMotion::IDENTITY,
             &mut items,
@@ -14601,6 +14700,140 @@ mod closing_capture_tests {
 
         assert_eq!(items.len(), 1);
         assert!(matches!(items[0].state.key, SceneItemKey::ClosingSnapshot(31)));
+    }
+
+    #[test]
+    fn closing_capture_elements_preserve_surface_color_alpha_mode_and_yuv() {
+        use {
+            crate::{
+                buffer_content::AttachedBuffer,
+                clients::Resolved,
+                color::{
+                    hdr::{prepare, DisplayHdr, HdrRequest, REFERENCE_WHITE},
+                    AlphaMode, ColorRepresentation, RenderIntent,
+                },
+                config::{OutputColorConfig, OutputColorMode},
+                protocol_generated::WlBufferId,
+                render::{FrameElement, Texture},
+                state::{output_image_description, FractionalScale, ObjectId},
+                transform::{self, OutputPresentationTransform},
+                visual_animation::RetainedClosingSnapshot,
+            },
+            std::rc::Rc,
+        };
+
+        #[derive(Debug)]
+        struct YuvTestTexture;
+
+        impl Texture for YuvTestTexture {
+            fn samples_as_opaque(&self) -> bool {
+                false
+            }
+
+            fn yuv_mode(&self) -> u32 {
+                1
+            }
+        }
+
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output_drm0_wh(800, 600));
+        let srgb_gamma22 = state.color_manager.srgb_gamma22();
+        let bt2100 = state.color_manager.windows_bt2100();
+        let buffer = AttachedBuffer::placeholder(
+            Resolved::new(ClientId::from_raw(1), WlBufferId::from(99), ObjectId::from(99usize)),
+            80,
+            60,
+        );
+        let plan = super::ClosingCapturePlan {
+            source: test_resolved_wl_surface_client1(90),
+            drm_id: DrmId::from(0usize),
+            output_id,
+            crtc_id: 1,
+            bounds: RectI::new(10, 20, 80, 60).unwrap(),
+            presentation_transform: OutputPresentationTransform::Normal,
+            surfaces: vec![super::PlannedClosingSurface {
+                buffer,
+                x: 0,
+                y: 0,
+                width: 80,
+                height: 60,
+                tex_transform: transform::Mat3::identity(),
+                sync: crate::sync::SurfaceSyncState::default(),
+                inherit_root_clip: false,
+                alpha_multiplier: u32::MAX,
+                color_description: Rc::clone(&bt2100),
+                render_intent: RenderIntent::Perceptual,
+                representation: ColorRepresentation {
+                    alpha_mode: Some(AlphaMode::Straight),
+                    ..ColorRepresentation::default()
+                },
+            }],
+            effects: Vec::new(),
+            blur: None,
+            content_alpha: u8::MAX,
+            root_clip: None,
+            root_clip_under_border: false,
+        };
+        let uploaded: Vec<(Rc<dyn Texture>, transform::Mat3)> =
+            vec![(Rc::new(YuvTestTexture), transform::Mat3::identity())];
+        let elements =
+            super::closing_capture_elements(&plan, &uploaded, FractionalScale::ONE, &srgb_gamma22);
+        assert_eq!(elements.len(), 1);
+        let FrameElement::Texture { element, .. } = &elements[0] else {
+            panic!("expected texture element");
+        };
+        assert!(element.color.is_some());
+        assert_eq!(element.alpha_mode, AlphaMode::Straight.shader());
+        assert_ne!(element.alpha_mode, 0);
+        assert!(element.yuv.is_some());
+
+        let mut display = DisplayHdr::unsupported();
+        display.pq = true;
+        display.bt2020_rgb = true;
+        display.has_kms_properties = true;
+        display.max_luminance = Some(800.0);
+        let volume = prepare(
+            HdrRequest {
+                white: REFERENCE_WHITE,
+                min_luminance: None,
+                max_luminance: None,
+                max_fall: None,
+            },
+            display,
+        )
+        .unwrap();
+        let hdr_config =
+            OutputColorConfig { mode: OutputColorMode::Hdr, ..OutputColorConfig::DEFAULT };
+        let (hdr_output, hdr_fell_back) =
+            output_image_description(&state.color_manager, hdr_config, None, Some(&volume));
+        assert!(!hdr_fell_back);
+
+        state.closing_snapshots.push(RetainedClosingSnapshot::new(
+            41,
+            test_resolved_wl_surface_client1(41),
+            crate::window::WindowId::for_tests(41),
+            None,
+            RectI::new(10, 20, 80, 60).unwrap(),
+            None,
+            DrmId::from(0usize),
+            crate::render::inert_texture(),
+            Rc::clone(&srgb_gamma22),
+        ));
+        let mut items = Vec::new();
+        let mut recorded = Vec::new();
+        append_closing_snapshots(
+            &state,
+            DrmId::from(0usize),
+            RectI::new(0, 0, 800, 600).unwrap(),
+            &hdr_output,
+            None,
+            crate::visual_animation::WorkspaceMotion::IDENTITY,
+            &mut items,
+            &mut recorded,
+        );
+        assert_eq!(items.len(), 1);
+        assert!(items[0].color.is_some());
+        assert_eq!(items[0].state.color_description_id, srgb_gamma22.id());
     }
 }
 
@@ -15332,6 +15565,137 @@ mod render_recipe_tests {
             "PQ border color should preserve sub-8-bit precision, got {:?}",
             gradient.start_color
         );
+    }
+
+    #[test]
+    fn named_cursor_plane_declined_and_software_cursor_gets_color_transform_on_hdr_output() {
+        use crate::{
+            clients::ClientId,
+            color::hdr::{prepare, DisplayHdr, HdrRequest, REFERENCE_WHITE},
+            config::{OutputColorConfig, OutputColorMode},
+            cursor::CursorImage,
+            seats::SeatId,
+            state::output_image_description,
+            test_support::{state_for_tests, test_output_drm0_wh},
+        };
+
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output_drm0_wh(800, 600));
+        let cursor_size = state.seats[SeatId::SEAT0].theme_cursor_size() as i32;
+        let image = CursorImage::new(
+            "default".to_string(),
+            cursor_size,
+            cursor_size,
+            1,
+            1,
+            16,
+            vec![0xff; (cursor_size * cursor_size * 4) as usize],
+        );
+        let content_key = image.content_key();
+        state.seats[SeatId::SEAT0].test_cache_cursor_icon("default", image);
+        assert!(state.seats[SeatId::SEAT0].set_named_cursor(ClientId::from_raw(1), &["default"]));
+
+        assert!(
+            super::build_cursor_plane_request(&mut state, SeatId::SEAT0, output_id, 0).is_some()
+        );
+
+        let mut display = DisplayHdr::unsupported();
+        display.pq = true;
+        display.bt2020_rgb = true;
+        display.has_kms_properties = true;
+        display.max_luminance = Some(800.0);
+        let volume = prepare(
+            HdrRequest {
+                white: REFERENCE_WHITE,
+                min_luminance: None,
+                max_luminance: None,
+                max_fall: None,
+            },
+            display,
+        )
+        .unwrap();
+        let hdr_config =
+            OutputColorConfig { mode: OutputColorMode::Hdr, ..OutputColorConfig::DEFAULT };
+        let (hdr_output, hdr_fell_back) =
+            output_image_description(&state.color_manager, hdr_config, None, Some(&volume));
+        assert!(!hdr_fell_back);
+        state.outputs.get_mut(output_id).color_description = std::rc::Rc::clone(&hdr_output);
+
+        assert!(
+            super::build_cursor_plane_request(&mut state, SeatId::SEAT0, output_id, 0).is_none()
+        );
+
+        let srgb_id = state.color_manager.srgb_gamma22().id();
+        let color = super::srgb_output_color(&state, &hdr_output)
+            .transform()
+            .map(std::rc::Rc::new);
+        assert!(color.is_some());
+        let item = super::named_cursor_scene_item(
+            crate::render::inert_texture(),
+            content_key,
+            RectI::new(10, 20, cursor_size, cursor_size).unwrap(),
+            srgb_id,
+            color,
+        );
+        assert!(item.color.is_some());
+        assert_eq!(item.state.color_description_id, srgb_id);
+    }
+
+    #[test]
+    fn lock_blank_and_output_clear_color_convert_from_srgb_on_hdr_output() {
+        use crate::{
+            color::hdr::{prepare, DisplayHdr, HdrRequest, REFERENCE_WHITE},
+            config::{OutputColorConfig, OutputColorMode},
+            render::{mock::MockRenderer, OUTPUT_BACKGROUND},
+            state::output_image_description,
+            test_support::state_for_tests,
+        };
+
+        let state = state_for_tests();
+        let mut display = DisplayHdr::unsupported();
+        display.pq = true;
+        display.bt2020_rgb = true;
+        display.has_kms_properties = true;
+        display.max_luminance = Some(800.0);
+        let volume = prepare(
+            HdrRequest {
+                white: REFERENCE_WHITE,
+                min_luminance: None,
+                max_luminance: None,
+                max_fall: None,
+            },
+            display,
+        )
+        .unwrap();
+        let hdr_config =
+            OutputColorConfig { mode: OutputColorMode::Hdr, ..OutputColorConfig::DEFAULT };
+        let (hdr_output, hdr_fell_back) =
+            output_image_description(&state.color_manager, hdr_config, None, Some(&volume));
+        assert!(!hdr_fell_back);
+
+        let srgb_id = state.color_manager.srgb_gamma22().id();
+        let transform = super::srgb_output_color(&state, &hdr_output)
+            .transform()
+            .unwrap();
+        let mut renderer = MockRenderer::default();
+        let item = super::lock_blank_item(
+            &mut renderer,
+            RectI::new(0, 0, 800, 600).unwrap(),
+            false,
+            srgb_id,
+            Some(std::rc::Rc::new(transform)),
+        )
+        .expect("lock blank item");
+        assert!(item.color.is_some());
+        assert_eq!(item.state.color_description_id, srgb_id);
+
+        assert_eq!(super::output_clear_color(None), OUTPUT_BACKGROUND);
+        let pq_clear = super::output_clear_color(Some(transform));
+        assert_eq!(pq_clear[3], 1.0);
+        assert!(pq_clear[0] > 0.0 && pq_clear[0] <= 1.0);
+        assert!((pq_clear[0] - OUTPUT_BACKGROUND[0]).abs() > 1e-2);
+        assert!((pq_clear[1] - OUTPUT_BACKGROUND[1]).abs() > 1e-2);
+        assert!((pq_clear[2] - OUTPUT_BACKGROUND[2]).abs() > 1e-2);
     }
 
     #[test]

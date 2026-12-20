@@ -1867,6 +1867,7 @@ mod tests {
                 None,
                 DrmId::from(drm_raw),
                 crate::render::inert_texture(),
+                crate::color::ColorManager::untagged_srgb_gamma22(),
             )
         };
         state.closing_snapshots.push(make_snapshot(10, 0));
