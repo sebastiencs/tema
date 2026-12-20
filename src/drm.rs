@@ -625,6 +625,8 @@ pub struct Drm {
     event_generation: u64,
     /// A modeset may have changed the primary plane's scanout formats.
     scanout_feedback_dirty: bool,
+    /// The GPU renderer reported unrecoverable device loss.
+    device_lost: bool,
 }
 
 impl Drop for Drm {
@@ -3233,6 +3235,7 @@ impl Drm {
             supports_async_flip,
             event_generation: 0,
             scanout_feedback_dirty: false,
+            device_lost: false,
         };
         let drm_output_ids = drm_backend.outputs.keys().copied().collect::<Vec<_>>();
         for drm_output_id in drm_output_ids {
@@ -4059,7 +4062,7 @@ impl Drm {
         damage: &DamageRegion,
         preserve_contents: bool,
         linear_blend: Option<crate::color::TransferFunction>,
-    ) -> crate::render::RenderCompletion {
+    ) -> Result<crate::render::RenderCompletion, crate::render::RendererError> {
         let Drm { renderer, outputs, .. } = self;
         let output = outputs
             .get_mut(&drm_crtc_id)
@@ -4080,10 +4083,10 @@ impl Drm {
                 linear_blend,
             },
         ) {
-            Ok(completion) => completion,
+            Ok(completion) => Ok(completion),
             Err(error) => {
                 log::error!("output render failed: {error}");
-                crate::render::RenderCompletion::blocking_fallback()
+                Err(error)
             }
         }
     }
@@ -7911,9 +7914,64 @@ fn render_prepared_toplevels(
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RenderFailureAction {
+    DiscardAndRetry,
+    DeviceLostRemoveBackend,
+}
+
+fn render_output_failure_decision(error: &crate::render::RendererError) -> RenderFailureAction {
+    if matches!(error, crate::render::RendererError::DeviceLost) {
+        RenderFailureAction::DeviceLostRemoveBackend
+    } else {
+        RenderFailureAction::DiscardAndRetry
+    }
+}
+
 impl DrmOutputModel {
     fn model_id(&self) -> OutputId {
         self.output_id
+    }
+
+    fn handle_device_lost(&self, state: &mut State, dispatcher: &mut Dispatcher) {
+        let output_ids = state.output_ids_for_backend(BackendOutputRef::new(self.drm_id));
+        for out_id in &output_ids {
+            dispatcher.dispatch_to(output_scheduler_id(*out_id), OutputSchedulerAction::Disarm);
+        }
+        let (already_lost, releases, damage_blobs, drm_fd) =
+            if let Some(drm) = state.drm.try_get_mut(self.drm_id) {
+                let already_lost = std::mem::replace(&mut drm.device_lost, true);
+                let mut releases = Vec::new();
+                let mut damage_blobs = Vec::with_capacity(drm.outputs.len());
+                for output in drm.outputs.values_mut() {
+                    let (r, _, b) = output.pipeline.quiesce();
+                    releases.extend(r);
+                    if let Some(blob) = b {
+                        damage_blobs.push(blob);
+                    }
+                }
+                (already_lost, releases, damage_blobs, Some(drm.fd.clone()))
+            } else {
+                (true, Vec::new(), Vec::new(), None)
+            };
+        for release in releases {
+            release.resolve(state, dispatcher);
+        }
+        if let Some(drm_fd) = drm_fd {
+            for blob in damage_blobs {
+                let _ = drm_fd.destroy_property_blob(blob);
+            }
+        }
+        let mut discarded_feedbacks = Vec::new();
+        for out_id in &output_ids {
+            discarded_feedbacks.extend(state.presentation.discard_timeline(*out_id));
+        }
+        if !discarded_feedbacks.is_empty() {
+            PresentationSubsystem::dispatch_discarded(dispatcher, &discarded_feedbacks);
+        }
+        if !already_lost {
+            dispatcher.dispatch(crate::udev::UdevAction::DrmDeviceLost { drm_id: self.drm_id });
+        }
     }
 
     fn render_frame(
@@ -7922,6 +7980,13 @@ impl DrmOutputModel {
         dispatcher: &mut Dispatcher,
         decision: ClockDecision,
     ) {
+        if state
+            .drm
+            .try_get(self.drm_id)
+            .is_none_or(|drm| drm.device_lost)
+        {
+            return;
+        }
         if !state.session_active {
             dispatcher.dispatch_to(
                 output_scheduler_id(self.output_id),
@@ -8245,13 +8310,51 @@ impl DrmOutputModel {
                     let tf = output.color_description.transfer_function();
                     (tf == crate::color::TransferFunction::St2084Pq).then_some(tf)
                 });
-                let render_completion = drm.render_output(
+                let render_completion = match drm.render_output(
                     drm_crtc_id,
                     &recipe,
                     &damage,
                     preserve_contents,
                     linear_blend,
-                );
+                ) {
+                    Ok(completion) => completion,
+                    Err(error) => {
+                        drm.output_mut(drm_crtc_id).unwrap().mark_render_failed();
+                        match render_output_failure_decision(&error) {
+                            RenderFailureAction::DeviceLostRemoveBackend => {
+                                drop(cursor_plane);
+                                if !presentation_feedbacks.is_empty() {
+                                    PresentationSubsystem::dispatch_discarded(
+                                        dispatcher,
+                                        &[crate::scheduler::presentation::DiscardedFeedback {
+                                            feedbacks: presentation_feedbacks,
+                                        }],
+                                    );
+                                }
+                                self.handle_device_lost(state, dispatcher);
+                                return;
+                            }
+                            RenderFailureAction::DiscardAndRetry => {
+                                drm.wait_cursor_render_from(cursor_plane.take());
+                                discard_frame_for_timeline(
+                                    dispatcher,
+                                    &[crate::scheduler::presentation::DiscardedFeedback {
+                                        feedbacks: presentation_feedbacks,
+                                    }],
+                                    None,
+                                    |_| {},
+                                    |dispatcher, completion| {
+                                        dispatcher.dispatch_to(
+                                            output_scheduler_id(self.output_id),
+                                            OutputSchedulerAction::FrameCompleted(completion),
+                                        );
+                                    },
+                                );
+                                return;
+                            }
+                        }
+                    }
+                };
                 if crate::capture::output_sample_pending(&state.capture, self.output_id) {
                     let (mode_width, mode_height, scale, transform) = state
                         .outputs
@@ -8374,13 +8477,55 @@ impl DrmOutputModel {
                                 &fallback_plan.frame_elements,
                                 effect_color,
                             );
-                            let fallback_render_completion = drm.render_output(
+                            let fallback_render_completion = match drm.render_output(
                                 drm_crtc_id,
                                 &fallback_recipe,
                                 &fallback_plan.damage,
                                 fallback_plan.preserve_contents,
                                 linear_blend,
-                            );
+                            ) {
+                                Ok(completion) => completion,
+                                Err(error) => {
+                                    drm.output_mut(drm_crtc_id).unwrap().mark_render_failed();
+                                    drm.output_mut(drm_crtc_id)
+                                        .unwrap()
+                                        .note_cursor_plane_failure();
+                                    match render_output_failure_decision(&error) {
+                                        RenderFailureAction::DeviceLostRemoveBackend => {
+                                            if !fallback_plan.presentation_feedbacks.is_empty() {
+                                                PresentationSubsystem::dispatch_discarded(
+                                                    dispatcher,
+                                                    &[crate::scheduler::presentation::DiscardedFeedback {
+                                                        feedbacks: fallback_plan
+                                                            .presentation_feedbacks,
+                                                    }],
+                                                );
+                                            }
+                                            self.handle_device_lost(state, dispatcher);
+                                            return;
+                                        }
+                                        RenderFailureAction::DiscardAndRetry => {
+                                            discard_frame_for_timeline(
+                                                dispatcher,
+                                                &[crate::scheduler::presentation::DiscardedFeedback {
+                                                    feedbacks: fallback_plan.presentation_feedbacks,
+                                                }],
+                                                None,
+                                                |_| {},
+                                                |dispatcher, completion| {
+                                                    dispatcher.dispatch_to(
+                                                        output_scheduler_id(self.output_id),
+                                                        OutputSchedulerAction::FrameCompleted(
+                                                            completion,
+                                                        ),
+                                                    );
+                                                },
+                                            );
+                                            return;
+                                        }
+                                    }
+                                }
+                            };
                             let fallback_geometry = drm.requested_render_geometry(drm_crtc_id);
                             let fallback_block = drm.async_flip_block(
                                 drm_crtc_id,
@@ -8465,6 +8610,39 @@ impl DrmOutputModel {
                                     );
                                     drm.clear_cursor_plane_slots(drm_crtc_id);
                                     drm.output_mut(drm_crtc_id).unwrap().mark_render_failed();
+                                    if !fallback_render_completion.used_blocking_fallback {
+                                        if let Some(in_fence_fd) =
+                                            fallback_render_completion.in_fence_fd
+                                        {
+                                            if let Err(wait_error) =
+                                                drm.renderer.wait_fence(in_fence_fd)
+                                            {
+                                                log::warn!(
+                                                    "failed to wait on compositor render fence after fallback submit failure: {:?}",
+                                                    wait_error
+                                                );
+                                                if matches!(
+                                                    wait_error,
+                                                    crate::render::RendererError::DeviceLost
+                                                ) {
+                                                    if !fallback_plan
+                                                        .presentation_feedbacks
+                                                        .is_empty()
+                                                    {
+                                                        PresentationSubsystem::dispatch_discarded(
+                                                            dispatcher,
+                                                            &[crate::scheduler::presentation::DiscardedFeedback {
+                                                                feedbacks: fallback_plan
+                                                                    .presentation_feedbacks,
+                                                            }],
+                                                        );
+                                                    }
+                                                    self.handle_device_lost(state, dispatcher);
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                    }
                                     discard_frame_for_timeline(
                                         dispatcher,
                                         &[crate::scheduler::presentation::DiscardedFeedback {
@@ -8479,20 +8657,6 @@ impl DrmOutputModel {
                                             );
                                         },
                                     );
-                                    if !fallback_render_completion.used_blocking_fallback {
-                                        if let Some(in_fence_fd) =
-                                            fallback_render_completion.in_fence_fd
-                                        {
-                                            if let Err(wait_error) =
-                                                drm.renderer.wait_fence(in_fence_fd)
-                                            {
-                                                log::warn!(
-                                                    "failed to wait on compositor render fence after fallback submit failure: {:?}",
-                                                    wait_error
-                                                );
-                                            }
-                                        }
-                                    }
                                     log::error!(
                                         "Could not submit DRM frame after software cursor fallback: {:?}",
                                         fallback_error
@@ -8515,6 +8679,31 @@ impl DrmOutputModel {
                                 .unwrap()
                                 .note_cursor_plane_failure();
                             drm.output_mut(drm_crtc_id).unwrap().mark_render_failed();
+                            if !render_completion.used_blocking_fallback {
+                                if let Some(in_fence_fd) = render_completion.in_fence_fd {
+                                    if let Err(wait_error) = drm.renderer.wait_fence(in_fence_fd) {
+                                        log::warn!(
+                                            "failed to wait on compositor render fence after submit failure: {:?}",
+                                            wait_error
+                                        );
+                                        if matches!(
+                                            wait_error,
+                                            crate::render::RendererError::DeviceLost
+                                        ) {
+                                            if !presentation_feedbacks.is_empty() {
+                                                PresentationSubsystem::dispatch_discarded(
+                                                    dispatcher,
+                                                    &[crate::scheduler::presentation::DiscardedFeedback {
+                                                        feedbacks: presentation_feedbacks,
+                                                    }],
+                                                );
+                                            }
+                                            self.handle_device_lost(state, dispatcher);
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
                             discard_frame_for_timeline(
                                 dispatcher,
                                 &[crate::scheduler::presentation::DiscardedFeedback {
@@ -8529,16 +8718,6 @@ impl DrmOutputModel {
                                     );
                                 },
                             );
-                            if !render_completion.used_blocking_fallback {
-                                if let Some(in_fence_fd) = render_completion.in_fence_fd {
-                                    if let Err(wait_error) = drm.renderer.wait_fence(in_fence_fd) {
-                                        log::warn!(
-                                            "failed to wait on compositor render fence after submit failure: {:?}",
-                                            wait_error
-                                        );
-                                    }
-                                }
-                            }
                             log::error!("Could not submit DRM frame: {:?}", error);
                             None
                         }
@@ -8550,6 +8729,31 @@ impl DrmOutputModel {
                             dispatcher,
                         );
                         drm.output_mut(drm_crtc_id).unwrap().mark_render_failed();
+                        if !render_completion.used_blocking_fallback {
+                            if let Some(in_fence_fd) = render_completion.in_fence_fd {
+                                if let Err(wait_error) = drm.renderer.wait_fence(in_fence_fd) {
+                                    log::warn!(
+                                    "failed to wait on compositor render fence after submit failure: {:?}",
+                                    wait_error
+                                );
+                                    if matches!(
+                                        wait_error,
+                                        crate::render::RendererError::DeviceLost
+                                    ) {
+                                        if !presentation_feedbacks.is_empty() {
+                                            PresentationSubsystem::dispatch_discarded(
+                                                dispatcher,
+                                                &[crate::scheduler::presentation::DiscardedFeedback {
+                                                    feedbacks: presentation_feedbacks,
+                                                }],
+                                            );
+                                        }
+                                        self.handle_device_lost(state, dispatcher);
+                                        return;
+                                    }
+                                }
+                            }
+                        }
                         discard_frame_for_timeline(
                             dispatcher,
                             &[crate::scheduler::presentation::DiscardedFeedback {
@@ -8564,16 +8768,6 @@ impl DrmOutputModel {
                                 );
                             },
                         );
-                        if !render_completion.used_blocking_fallback {
-                            if let Some(in_fence_fd) = render_completion.in_fence_fd {
-                                if let Err(wait_error) = drm.renderer.wait_fence(in_fence_fd) {
-                                    log::warn!(
-                                    "failed to wait on compositor render fence after submit failure: {:?}",
-                                    wait_error
-                                );
-                                }
-                            }
-                        }
                         log::error!("Could not submit DRM frame: {:?}", error);
                         None
                     }
@@ -14961,16 +15155,17 @@ mod presentation_timing_tests {
             log_async_flip_rejection, mode_blob_replaced, multiplier_hides_opaque_region,
             optional_plane_attempts, pending_modeset_scope, primary_plane_geometry,
             rejected_explicit_kms_sync, render_buffer_commit_flags, render_commit_attempts,
-            render_planner::select_presentation_output_for_scene, request_active_output_for_seat,
-            request_output, request_outputs_for_rects, retired_mode_blob, rgba_to_drm_argb8888,
-            scene_item_requires_compositor_compositing, select_cursor_upload_slot,
-            surface_allows_direct_scanout, AsyncFencePlan, AsyncFlipBlock, AsyncFlipGate,
-            AsyncFlipStep, CommittedCursor, ContentTypeWrite, CursorBufferAllocation,
-            CursorPlaneContentKey, CursorSurfaceContentKey, Duration, Instant, Modifier,
-            PendingModesetScope, ProgrammedHdr, RecordedCursor, RenderSyncMode, SceneItem,
-            SceneItemContentKey, SceneItemKey, SceneItemMask, SceneItemState,
-            SubmissionPresentationFeedback, ARGB8888, CONTENT_TYPE_WRITE_INTERVAL, CURSOR_CLEAR,
-            DRM_CONTENT_TYPE_NO_DATA, MODESET_FLIP_WATCHDOG_FLOOR,
+            render_output_failure_decision, render_planner::select_presentation_output_for_scene,
+            request_active_output_for_seat, request_output, request_outputs_for_rects,
+            retired_mode_blob, rgba_to_drm_argb8888, scene_item_requires_compositor_compositing,
+            select_cursor_upload_slot, surface_allows_direct_scanout, AsyncFencePlan,
+            AsyncFlipBlock, AsyncFlipGate, AsyncFlipStep, CommittedCursor, ContentTypeWrite,
+            CursorBufferAllocation, CursorPlaneContentKey, CursorSurfaceContentKey, Duration,
+            Instant, Modifier, PendingModesetScope, ProgrammedHdr, RecordedCursor,
+            RenderFailureAction, RenderSyncMode, SceneItem, SceneItemContentKey, SceneItemKey,
+            SceneItemMask, SceneItemState, SubmissionPresentationFeedback, ARGB8888,
+            CONTENT_TYPE_WRITE_INTERVAL, CURSOR_CLEAR, DRM_CONTENT_TYPE_NO_DATA,
+            MODESET_FLIP_WATCHDOG_FLOOR,
         },
         crate::{
             clients::{ClientId, Resolved},
@@ -15077,6 +15272,18 @@ mod presentation_timing_tests {
         let modeset_60hz = flip_watchdog_duration(60_000, true);
         assert!(modeset_60hz >= MODESET_FLIP_WATCHDOG_FLOOR);
         assert_eq!(modeset_60hz, Duration::from_millis(2_000));
+    }
+
+    #[test]
+    fn render_output_failure_decision_maps_device_lost_vs_recoverable() {
+        assert_eq!(
+            render_output_failure_decision(&crate::render::RendererError::DeviceLost),
+            RenderFailureAction::DeviceLostRemoveBackend
+        );
+        assert_eq!(
+            render_output_failure_decision(&crate::render::RendererError::RenderFailed),
+            RenderFailureAction::DiscardAndRetry
+        );
     }
 
     #[test]

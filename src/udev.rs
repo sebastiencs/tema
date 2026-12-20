@@ -125,6 +125,10 @@ pub enum UdevAction {
     PollFailed {
         message: String,
     },
+    /// A DRM backend's GPU renderer reported unrecoverable device loss.
+    DrmDeviceLost {
+        drm_id: DrmId,
+    },
     FinalizeBackendRemoval {
         drm_id: DrmId,
     },
@@ -202,6 +206,14 @@ impl Model for Udev {
                     source: "udev",
                     message: format!("monitor poll failed: {message}"),
                 }));
+            }
+            UdevAction::DrmDeviceLost { drm_id } => {
+                log::error!(
+                    "DRM backend {:?} reported unrecoverable device loss; removing backend",
+                    drm_id
+                );
+                self.remove_drm_backend(drm_id, state, dispatcher);
+                self.fatal_if_no_output(state)?;
             }
             UdevAction::FinalizeBackendRemoval { drm_id } => {
                 state.release_closing_snapshots_for_drm(drm_id);
@@ -641,7 +653,9 @@ impl Udev {
         state: &mut State,
         dispatcher: &mut Dispatcher,
     ) {
-        if state.drm.try_get(drm_id).is_none() {
+        let backend = BackendOutputRef::new(drm_id);
+        let has_outputs = !state.output_ids_for_backend(backend).is_empty();
+        if state.drm.try_get(drm_id).is_none() && !has_outputs {
             return;
         }
         let devnum = state.drm.try_get(drm_id).and_then(|drm| drm.devnum());
@@ -652,7 +666,6 @@ impl Udev {
             drm.disable_outputs();
         }
 
-        let backend = BackendOutputRef::new(drm_id);
         for output_id in state.output_ids_for_backend(backend) {
             self.remove_output_node(output_id, state, dispatcher);
         }
@@ -669,7 +682,9 @@ impl Udev {
         dispatcher.dispatch(ClientManagerAction::DiscardSurfacePresentationFeedbacksForBackend {
             drm_id,
         });
-        discard_backend_presentation_feedbacks(state, drm_id, dispatcher);
+        if state.drm.try_get(drm_id).is_some() {
+            discard_backend_presentation_feedbacks(state, drm_id, dispatcher);
+        }
         dispatcher.stop_model(drm_id);
         if let Some(devnum) = devnum {
             log::info!(
@@ -1869,6 +1884,78 @@ mod tests {
         assert_eq!(state.closing_snapshots.len(), 1);
         assert_eq!(state.closing_snapshots[0].id(), 11);
         assert_eq!(state.closing_snapshots[0].drm_id(), DrmId::from(1usize));
+    }
+
+    #[test]
+    fn drm_device_lost_removes_lost_backend_and_keeps_surviving_gpu() {
+        use crate::runner::Model;
+
+        let mut udev = Udev::new().expect("udev monitor");
+        let mut state = state_for_tests();
+        let lost = DrmId::from(0usize);
+        let surviving = DrmId::from(1usize);
+        let lost_out = state.insert_output(test_output(
+            BackendOutputRef::new(lost),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "DP-1",
+        ));
+        let surviving_out = state.insert_output(test_output(
+            BackendOutputRef::new(surviving),
+            2,
+            1920,
+            0,
+            1920,
+            1080,
+            "DP-2",
+        ));
+
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        udev.process(
+            &mut state,
+            super::UdevAction::DrmDeviceLost { drm_id: lost },
+            &mut dispatcher,
+        )
+        .expect("surviving GPU keeps session alive");
+
+        assert!(state.outputs.try_get(lost_out).is_none());
+        assert!(state.outputs.try_get(surviving_out).is_some());
+        assert!(dispatcher.test_has_queued_action(|action: &super::UdevAction| {
+            matches!(action, super::UdevAction::FinalizeBackendRemoval { drm_id } if *drm_id == lost)
+        }));
+    }
+
+    #[test]
+    fn drm_device_lost_shuts_down_gracefully_when_last_output_lost() {
+        use crate::runner::{Model, ModelFailure, ShutdownReason};
+
+        let mut udev = Udev::new().expect("udev monitor");
+        let mut state = state_for_tests();
+        let drm_id = DrmId::from(0usize);
+        let out_id = state.insert_output(test_output(
+            BackendOutputRef::new(drm_id),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "DP-1",
+        ));
+
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        let error = udev
+            .process(&mut state, super::UdevAction::DrmDeviceLost { drm_id }, &mut dispatcher)
+            .expect_err("losing the last output is fatal");
+
+        assert!(state.outputs.try_get(out_id).is_none());
+        assert!(matches!(
+            error,
+            ModelFailure::Shutdown(ShutdownReason::Fatal { source: "drm", ref message })
+                if message == "no usable output"
+        ));
     }
 
     fn first_device(subsystem: &str) -> udev::Device {
