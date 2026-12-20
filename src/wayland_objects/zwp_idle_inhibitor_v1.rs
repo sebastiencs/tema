@@ -2,9 +2,9 @@ use std::time::Instant;
 
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{zwp_idle_inhibitor_v1, WaylandId, WlSurfaceId, ZwpIdleInhibitorV1Id},
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -30,15 +30,12 @@ impl ZwpIdleInhibitorV1 {
         self.surface
     }
 
-    fn detach(&mut self, client: &Client, state: &mut State) {
-        let Some(surface) = self.surface.take() else {
+    fn detach(id: Resolved<ZwpIdleInhibitorV1Id>, state: &mut State) {
+        let Some(surface) = id.ref_mut(state).surface.take() else {
             return;
         };
-        let Some(inhibitor) = client.resolve(self.id, state) else {
-            return;
-        };
-        if let Some(mut surface) = surface.try_ref_mut(state) {
-            surface.remove_idle_inhibitor(inhibitor);
+        if let Some(surface) = surface.try_ref_mut(state) {
+            surface.remove_idle_inhibitor(id);
         }
     }
 }
@@ -50,19 +47,19 @@ pub(crate) fn detach_destroyed_surface(
     state: &mut State,
 ) {
     for inhibitor in inhibitors {
-        if let Some(mut inhibitor) = inhibitor.try_ref_mut(state) {
+        if let Some(inhibitor) = inhibitor.try_ref_mut(state) {
             inhibitor.surface = None;
         }
     }
 }
 
-impl Object for ZwpIdleInhibitorV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpIdleInhibitorV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        id: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -70,27 +67,25 @@ impl Object for ZwpIdleInhibitorV1 {
     ) -> RequestResult {
         match client.parse::<Self>(req, dispatcher)? {
             zwp_idle_inhibitor_v1::Request::Destroy => {
-                self.detach(client, state);
-                if let Some(inhibitor) = client.resolve(self.id, state) {
-                    crate::idle_inhibit::unregister_inhibitor(state, inhibitor);
-                }
+                Self::detach(id, state);
+                crate::idle_inhibit::unregister_inhibitor(state, id);
                 crate::idle_inhibit::refresh(state, dispatcher, Instant::now());
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(&WlDisplay::default(), state, dispatcher, id.wayland_id().into());
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        id: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        self.detach(client, state);
-        if let Some(inhibitor) = client.resolve(self.id, state) {
-            crate::idle_inhibit::unregister_inhibitor(state, inhibitor);
-        }
+        Self::detach(id, state);
+        crate::idle_inhibit::unregister_inhibitor(state, id);
         crate::idle_inhibit::refresh(state, dispatcher, Instant::now());
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwpIdleInhibitorV1);

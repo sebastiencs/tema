@@ -90,14 +90,14 @@ mod tests {
     use crate::{
         clients::{Arguments, Client, ClientAction, ClientId, ClientManagerAction, RawRequest},
         globals::{Global, Globals},
-        object::{Object, RequestResult},
+        object::RequestResult,
         protocol_generated::{
-            Constants, NewId, WlSurfaceId, ZwpIdleInhibitManagerV1Id, ZwpIdleInhibitorV1Id,
+            Constants, NewId, WaylandId, WlSurfaceId, ZwpIdleInhibitManagerV1Id,
+            ZwpIdleInhibitorV1Id,
         },
         runner::Model,
-        state::ObjectId,
         test_support::{state_for_tests, test_client_and_dispatcher},
-        wayland_objects::{wl_surface::WlSurface, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1},
+        wayland_objects::wl_surface::WlSurface,
     };
 
     use super::{ZwpIdleInhibitManagerV1, ZwpIdleInhibitManagerV1Global};
@@ -107,6 +107,7 @@ mod tests {
         client: Client,
         dispatcher: crate::runner::Dispatcher,
         surface: crate::clients::Resolved<WlSurfaceId>,
+        #[allow(dead_code)]
         manager: crate::clients::Resolved<ZwpIdleInhibitManagerV1Id>,
     }
 
@@ -133,7 +134,6 @@ mod tests {
 
     fn dispatch(
         fixture: &mut Fixture,
-        object: ObjectId,
         wire_id: u32,
         request_id: u16,
         words: &[u32],
@@ -141,8 +141,8 @@ mod tests {
         let request = request(wire_id, request_id, words);
         let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(wire_id.into());
-        fixture.state.objects.grab(object).on(
-            &mut fixture.client,
+        fixture.client.dispatch_request_for_tests(
+            WaylandId::from(wire_id),
             &mut fixture.state,
             request,
             &mut client_dispatcher,
@@ -150,8 +150,7 @@ mod tests {
     }
 
     fn create(fixture: &mut Fixture, id: u32) -> RequestResult {
-        let manager = fixture.manager.object_id();
-        dispatch(fixture, manager, 6, 1, &[id, 5])
+        dispatch(fixture, 6, 1, &[id, 5])
     }
 
     fn closed(fixture: &Fixture) -> bool {
@@ -191,12 +190,13 @@ mod tests {
         assert!(fixture.state.idle_notifications.is_empty());
         assert!(!closed(&fixture));
 
-        let first = fixture
+        let first_oid = fixture
             .client
             .resolve(ZwpIdleInhibitorV1Id::from(7), &fixture.state)
             .unwrap()
             .object_id();
-        dispatch(&mut fixture, first, 7, 0, &[]).unwrap();
+        dispatch(&mut fixture, 7, 0, &[]).unwrap();
+        assert!(!fixture.state.objects.contains(first_oid));
         let inhibitors = fixture.surface.rref(&fixture.state).idle_inhibitors();
         assert_eq!(inhibitors.len(), 1);
         assert_eq!(
@@ -214,8 +214,7 @@ mod tests {
     #[test]
     fn an_unknown_surface_disconnects_without_an_inhibitor() {
         let mut fixture = new_fixture();
-        let manager = fixture.manager.object_id();
-        let result = dispatch(&mut fixture, manager, 6, 1, &[7, 99]);
+        let result = dispatch(&mut fixture, 6, 1, &[7, 99]);
         assert!(result.is_err());
         assert!(!fixture
             .client
@@ -232,8 +231,7 @@ mod tests {
     fn destroying_the_manager_leaves_inhibitors() {
         let mut fixture = new_fixture();
         create(&mut fixture, 7).unwrap();
-        let manager = fixture.manager.object_id();
-        dispatch(&mut fixture, manager, 6, 0, &[]).unwrap();
+        dispatch(&mut fixture, 6, 0, &[]).unwrap();
         assert!(!fixture
             .client
             .contains_object(ZwpIdleInhibitManagerV1Id::from(6), &fixture.state));
@@ -265,12 +263,7 @@ mod tests {
         assert!(inhibitor.rref(&fixture.state).surface().is_none());
         assert_eq!(fixture.state.idle_inhibitors.len(), 1);
         assert!(!fixture.state.idle_inhibitors_honored);
-        let inhibitor = fixture
-            .client
-            .resolve(ZwpIdleInhibitorV1Id::from(7), &fixture.state)
-            .unwrap()
-            .object_id();
-        dispatch(&mut fixture, inhibitor, 7, 0, &[]).unwrap();
+        dispatch(&mut fixture, 7, 0, &[]).unwrap();
         assert!(!fixture
             .client
             .contains_object(ZwpIdleInhibitorV1Id::from(7), &fixture.state));
@@ -287,14 +280,9 @@ mod tests {
             .resolve(ZwpIdleInhibitorV1Id::from(7), &fixture.state)
             .unwrap();
         {
-            let mut inhibitor = fixture
-                .state
-                .objects
-                .try_grab_object::<ZwpIdleInhibitorV1>(inhibitor.object_id())
-                .unwrap();
             let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
-            inhibitor.on_client_disconnect(
-                &mut fixture.client,
+            fixture.client.dispatch_disconnect_for_tests(
+                inhibitor.wayland_id(),
                 &mut fixture.state,
                 &mut client_dispatcher,
             );
@@ -316,5 +304,27 @@ mod tests {
         assert!(!fixture
             .client
             .contains_object(WlSurfaceId::from(5), &fixture.state));
+    }
+
+    #[test]
+    fn close_cleans_up_wayland_object_inhibitor_via_id_dispatch() {
+        let mut fixture = new_fixture();
+        create(&mut fixture, 7).unwrap();
+        assert_eq!(fixture.surface.rref(&fixture.state).idle_inhibitors().len(), 1);
+        assert_eq!(fixture.state.idle_inhibitors.len(), 1);
+
+        fixture
+            .client
+            .process(&mut fixture.state, ClientAction::Close, &mut fixture.dispatcher)
+            .unwrap();
+        assert!(!fixture
+            .client
+            .contains_object(ZwpIdleInhibitorV1Id::from(7), &fixture.state));
+        assert!(!fixture
+            .client
+            .contains_object(WlSurfaceId::from(5), &fixture.state));
+        assert!(fixture.surface.try_ref(&fixture.state).is_none());
+        assert!(fixture.state.idle_inhibitors.is_empty());
+        assert!(!fixture.state.idle_inhibitors_honored);
     }
 }
