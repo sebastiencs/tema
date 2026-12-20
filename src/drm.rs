@@ -15706,7 +15706,10 @@ mod window_animation_tests {
         let (_, object_id) =
             state.insert_object(WlSurface::new(WlSurfaceId::from(55u32), ClientId::from_raw(2), 6));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             surface.test_map(ObjectId::from(0usize), 50, 60, 320, 200);
         }
         state.config.effects.opacity.active_alpha = 255;
@@ -16689,7 +16692,10 @@ mod window_animation_tests {
         let attached =
             crate::buffer_content::AttachedBuffer::resolve(&state, buf_resolved).unwrap();
         {
-            let mut wl = state.objects.grab_object::<WlSurface>(object_id);
+            let wl = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             wl.test_map(buf_object_id, -30, 10, 40, 30);
             wl.test_show_buffer(attached);
         }
@@ -16756,7 +16762,10 @@ mod window_animation_tests {
                     6,
                 ));
                 {
-                    let mut wl = state.objects.grab_object::<WlSurface>(object_id);
+                    let wl = state
+                        .objects
+                        .try_ref_object_mut::<WlSurface>(object_id)
+                        .unwrap();
                     wl.test_map(ObjectId::from(0usize), x, 60, 320, 200);
                 }
                 let surface = root(state, object_id);
@@ -16825,7 +16834,10 @@ mod window_animation_tests {
         let (_, off_obj) =
             state.insert_object(WlSurface::new(WlSurfaceId::from(90u32), ClientId::from_raw(3), 6));
         {
-            let mut wl = state.objects.grab_object::<WlSurface>(off_obj);
+            let wl = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(off_obj)
+                .unwrap();
             wl.test_map(ObjectId::from(0usize), 5000, 5000, 160, 120);
         }
         let off_surface = root(&state, off_obj);
@@ -17651,7 +17663,7 @@ mod closing_capture_tests {
                 let mut dispatcher = crate::runner::Dispatcher::default();
                 let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
                 {
-                    let mut wl = state.objects.grab_object::<WlSurface>(oid);
+                    let wl = state.objects.try_ref_object_mut::<WlSurface>(oid).unwrap();
                     wl.set_role(
                         crate::wayland_objects::wl_surface::Role::XdgSurface,
                         &mut client_dispatcher,
@@ -17823,7 +17835,7 @@ mod closing_capture_tests {
         let mut dispatcher = crate::runner::Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         {
-            let mut wl = state.objects.grab_object::<WlSurface>(oid);
+            let wl = state.objects.try_ref_object_mut::<WlSurface>(oid).unwrap();
             wl.set_role(
                 crate::wayland_objects::wl_surface::Role::XdgSurface,
                 &mut client_dispatcher,
@@ -18472,7 +18484,10 @@ mod render_recipe_tests {
         let object_id = crate::test_support::insert_root_surface(&mut state, 80);
         let surface = resolved_wl_surface(&state, object_id);
         let snapshot = {
-            let mut wl = state.objects.grab_object::<WlSurface>(object_id);
+            let wl = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             wl.test_map(crate::state::ObjectId::from(1usize), 8, 9, 20, 10);
             wl.set_layer_surface_impl(crate::clients::Resolved::new(
                 crate::clients::ClientId::from_raw(1),
@@ -18988,7 +19003,6 @@ mod render_recipe_tests {
             crate::{
                 clients::RawEvent,
                 dmabuf::DmaBufId,
-                object::Object,
                 protocol_generated::{WlBufferId, WlSurfaceId},
                 render::{mock::MockRenderer, single_pixel::SinglePixelTextures, Renderer},
                 test_support::{
@@ -19045,8 +19059,12 @@ mod render_recipe_tests {
                 attach.int(0);
                 attach.int(0);
                 client
-                    .grab_object(surface_id, state)
-                    .on(client, state, raw_request_from_event(attach), &mut client_dispatcher)
+                    .dispatch_request_for_tests(
+                        surface_id,
+                        state,
+                        raw_request_from_event(attach),
+                        &mut client_dispatcher,
+                    )
                     .unwrap();
 
                 if let Some(rect) = damage_rect {
@@ -19056,15 +19074,23 @@ mod render_recipe_tests {
                     dmg.int(rect.width);
                     dmg.int(rect.height);
                     client
-                        .grab_object(surface_id, state)
-                        .on(client, state, raw_request_from_event(dmg), &mut client_dispatcher)
+                        .dispatch_request_for_tests(
+                            surface_id,
+                            state,
+                            raw_request_from_event(dmg),
+                            &mut client_dispatcher,
+                        )
                         .unwrap();
                 }
 
                 let commit = RawEvent::new(surface_id.into(), 6, 0);
                 client
-                    .grab_object(surface_id, state)
-                    .on(client, state, raw_request_from_event(commit), &mut client_dispatcher)
+                    .dispatch_request_for_tests(
+                        surface_id,
+                        state,
+                        raw_request_from_event(commit),
+                        &mut client_dispatcher,
+                    )
                     .unwrap();
             };
 
@@ -21113,7 +21139,10 @@ mod presentation_timing_tests {
         let object_id = crate::test_support::insert_root_surface(&mut state, 10);
         let surface_key = crate::test_support::resolved_wl_surface(&state, object_id);
         let surface_rev = {
-            let mut wl = state.objects.grab_object::<WlSurface>(object_id);
+            let wl = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             wl.test_map(ObjectId::from(100usize), 10, 20, 30, 40);
             wl.test_push_frame_callback_and_feedback();
             wl.content_revision()
@@ -21289,7 +21318,10 @@ mod presentation_timing_tests {
         let attached =
             crate::buffer_content::AttachedBuffer::resolve(&state, buf_resolved).unwrap();
         {
-            let mut wl = state.objects.grab_object::<WlSurface>(object_id);
+            let wl = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             wl.test_map(buf_object_id, 10, 20, 30, 40);
             wl.test_show_buffer(attached);
         }

@@ -10071,10 +10071,13 @@ mod xdg_seat_tests {
         let mut client = Client::new_for_tests(client_id);
         let wayland_id = WlSurfaceId::from(surface_id);
         let (surface, _) = client.insert_object(state, WlSurface::new(wayland_id, client_id, 6));
-        state
-            .objects
-            .grab_object::<WlSurface>(surface.object_id())
-            .test_map(ObjectId::from(surface_id as usize + 500), 0, 0, width, height);
+        surface.ref_mut(state).test_map(
+            ObjectId::from(surface_id as usize + 500),
+            0,
+            0,
+            width,
+            height,
+        );
         surface
     }
 

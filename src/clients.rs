@@ -5940,7 +5940,10 @@ mod surface_output_refresh_tests {
             ))
             .1;
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(surface_object_id)
+                .unwrap();
             surface
                 .set_fractional_scale_object(Resolved::new(
                     client.client_id(),
@@ -5984,9 +5987,8 @@ mod surface_output_refresh_tests {
         let (surface, _) =
             client.insert_object(state, WlSurface::new(surface_id, client.client_id(), 6));
         state.register_root_surface(surface);
-        state
-            .objects
-            .grab_object::<WlSurface>(surface.object_id())
+        surface
+            .ref_mut(state)
             .test_map(ObjectId::from(buffer_id), 0, 0, 20, 20);
         surface
     }

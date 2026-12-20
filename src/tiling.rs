@@ -2757,7 +2757,10 @@ mod tests {
             client.insert_object(state, WlSurface::new(wl_surface_id, client.client_id(), 6));
         let surface_object_id = surface_resolved.object_id();
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(surface_object_id)
+                .unwrap();
             assert!(surface.set_role(Role::XdgSurface, dispatcher).is_ok());
         }
         state.register_root_surface(surface_resolved);
@@ -2773,7 +2776,10 @@ mod tests {
         );
         let xdg_surface_object_id = xdg_surface_resolved.object_id();
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(surface_object_id)
+                .unwrap();
             surface.set_xdg_surface_impl(crate::clients::Resolved::new(
                 client.client_id(),
                 xdg_surface_id,
@@ -2846,7 +2852,7 @@ mod tests {
 
         assert!(state.set_root_surface_floating(surface, true));
         {
-            let mut wl_surface = surface.try_grab(&mut state).unwrap();
+            let wl_surface = surface.try_ref_mut(&mut state).unwrap();
             wl_surface.set_root_position(initial.x + 80, initial.y + 40);
         }
         state.mark_root_geometry_dirty(surface);
@@ -2917,7 +2923,7 @@ mod tests {
 
         assert!(state.set_root_surface_floating(surface, true));
         {
-            let mut wl_surface = surface.try_grab(&mut state).unwrap();
+            let wl_surface = surface.try_ref_mut(&mut state).unwrap();
             wl_surface.set_root_position(initial.x + 80, initial.y + 40);
         }
         state.mark_root_geometry_dirty(surface);
@@ -3028,7 +3034,7 @@ mod tests {
         assert_eq!(pointer.1.round() as i32, client.y2());
 
         {
-            let mut wl_surface = surface.try_grab(&mut state).unwrap();
+            let wl_surface = surface.try_ref_mut(&mut state).unwrap();
             wl_surface.test_map(ObjectId::from(901usize), 0, 0, grown.width, grown.height);
         }
         answer_size_configure(&mut state, surface);
@@ -3051,7 +3057,7 @@ mod tests {
         place_tiled(&mut state, surface, grown);
         queue_toplevel_size(&mut state, surface, grown.width, grown.height);
         {
-            let mut wl_surface = surface.try_grab(&mut state).unwrap();
+            let wl_surface = surface.try_ref_mut(&mut state).unwrap();
             wl_surface.test_map(ObjectId::from(902usize), 0, 0, 80, 40);
         }
         answer_size_configure(&mut state, surface);
@@ -3088,7 +3094,7 @@ mod tests {
         let window = state.window_for_root(surface).unwrap();
         assert!(state.set_window_fullscreen(window, true));
         {
-            let mut wl_surface = surface.try_grab(&mut state).unwrap();
+            let wl_surface = surface.try_ref_mut(&mut state).unwrap();
             wl_surface.test_map(ObjectId::from(903usize), 0, 0, 40, 30);
         }
         state.mark_root_geometry_dirty(surface);
@@ -3110,10 +3116,14 @@ mod tests {
         let xsurface = root(&xstate, object_id);
         assert!(xstate
             .objects
-            .grab_object::<WlSurface>(object_id)
+            .try_ref_object_mut::<WlSurface>(object_id)
+            .unwrap()
             .assign_xwayland_role());
         {
-            let mut wl_surface = xstate.objects.grab_object::<WlSurface>(object_id);
+            let wl_surface = xstate
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             wl_surface.test_map(ObjectId::from(904usize), 0, 0, 80, 60);
         }
         let xwindow = crate::test_support::insert_window(&mut xstate, xsurface);
@@ -3401,7 +3411,7 @@ mod tests {
             .set_duration_msec(crate::animation_config::AnimationNode::Windows, 0);
         assert!(state.set_root_surface_floating(surface, true));
         {
-            let mut wl_surface = surface.try_grab(&mut state).unwrap();
+            let wl_surface = surface.try_ref_mut(&mut state).unwrap();
             wl_surface.set_root_position(origin.x + 120, origin.y + 40);
         }
         state.mark_root_geometry_dirty(surface);
@@ -3589,7 +3599,7 @@ mod tests {
         assert_eq!(state.relayout_dirty_workspaces(), vec![surface]);
 
         {
-            let mut wl_surface = state.objects.grab_object::<WlSurface>(surface.object_id());
+            let wl_surface = surface.ref_mut(&mut state);
             wl_surface.test_clear_committed_buffer();
         }
         state.relayout_dirty_workspaces();
@@ -3604,7 +3614,7 @@ mod tests {
         );
 
         {
-            let mut wl_surface = state.objects.grab_object::<WlSurface>(surface.object_id());
+            let wl_surface = surface.ref_mut(&mut state);
             wl_surface.test_map(ObjectId::from(901usize), 0, 0, 80, 60);
         }
         assert_eq!(state.relayout_dirty_workspaces(), vec![surface]);
@@ -4072,7 +4082,7 @@ mod tests {
         state.advance_visual_animations(Instant::now());
         assert!(state.set_root_surface_floating(surface, true));
         {
-            let mut wl_surface = surface.try_grab(&mut state).unwrap();
+            let wl_surface = surface.try_ref_mut(&mut state).unwrap();
             wl_surface.test_map(ObjectId::from(901usize), 40, 50, 100, 80);
         }
         state.set_root_surface_position(surface, (40, 50));
@@ -4109,7 +4119,7 @@ mod tests {
         assert_eq!(surface.try_ref(&state).unwrap().root_position(), (40, 50));
 
         {
-            let mut wl_surface = surface.try_grab(&mut state).unwrap();
+            let wl_surface = surface.try_ref_mut(&mut state).unwrap();
             wl_surface.test_map(
                 ObjectId::from(902usize),
                 40,
@@ -4717,7 +4727,10 @@ mod tests {
             Client::new_for_tests(ClientId::from_raw(32)).insert_object(&mut state, surface);
         let surface_object_id = surface_resolved.object_id();
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(surface_object_id)
+                .unwrap();
             surface.test_map(ObjectId::from(901usize), 0, 0, 80, 60);
             let insets = root_geometry::decoration_insets_from_window_geometry(
                 &surface,
@@ -5016,7 +5029,7 @@ mod tests {
 
         place(&mut state, grown_top);
         {
-            let mut wl_surface = surface.try_grab(&mut state).unwrap();
+            let wl_surface = surface.try_ref_mut(&mut state).unwrap();
             wl_surface.test_map(ObjectId::from(900usize), 0, 0, 80, 100);
         }
         state.mark_root_geometry_dirty(surface);

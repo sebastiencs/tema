@@ -785,7 +785,10 @@ mod tests {
             6,
         ));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             surface.test_map(ObjectId::from(1usize), 0, 0, 120, 100);
         }
         let root_surface = resolved_wl_surface(&state, object_id);

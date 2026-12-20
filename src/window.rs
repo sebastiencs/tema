@@ -285,7 +285,7 @@ mod tests {
         let (root, _) =
             client.insert_object(state, WlSurface::new(wl_surface_id, client.client_id(), 6));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(root.object_id());
+            let surface = root.ref_mut(state);
             assert!(surface.set_role(Role::XdgSurface, dispatcher).is_ok());
         }
         state.register_root_surface(root);
@@ -303,7 +303,7 @@ mod tests {
             ),
         );
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(root.object_id());
+            let surface = root.ref_mut(state);
             surface.set_xdg_surface_impl(xdg_surface);
         }
         client
@@ -432,9 +432,7 @@ mod tests {
             ),
         );
         {
-            let mut surface = state
-                .objects
-                .grab_object::<WlSurface>(opened.root.object_id());
+            let surface = opened.root.ref_mut(&mut state);
             assert!(surface
                 .set_role(Role::XdgSurface, &mut client_dispatcher)
                 .is_ok());
@@ -507,7 +505,10 @@ mod tests {
 
         let layer = insert_root_surface(&mut state, 21);
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(layer);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(layer)
+                .unwrap();
             assert!(surface
                 .set_role(Role::LayerSurface, &mut client_dispatcher)
                 .is_ok());
@@ -708,7 +709,7 @@ mod tests {
             WlSurface::new(WlSurfaceId::from(30), client.client_id(), 6),
         );
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(root.object_id());
+            let surface = root.ref_mut(&mut state);
             assert!(surface
                 .set_role(Role::LayerSurface, &mut client_dispatcher)
                 .is_ok());
@@ -749,7 +750,10 @@ mod tests {
 
         let layer = insert_root_surface(&mut state, 41);
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(layer);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(layer)
+                .unwrap();
             assert!(surface
                 .set_role(Role::LayerSurface, &mut client_dispatcher)
                 .is_ok());
@@ -812,9 +816,7 @@ mod tests {
             ),
         );
         {
-            let mut surface = state
-                .objects
-                .grab_object::<WlSurface>(opened.root.object_id());
+            let surface = opened.root.ref_mut(&mut state);
             assert!(surface
                 .set_role(Role::XdgSurface, &mut client_dispatcher)
                 .is_ok());

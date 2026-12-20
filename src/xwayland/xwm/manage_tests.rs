@@ -771,7 +771,7 @@ fn a_downscaled_floating_window_is_configured_in_x_pixels() {
     let dialog = floating_dialog(&mut wm, &mut state, &mut dispatcher, &mut surfaces);
     dialog
         .surface
-        .try_grab(&mut state)
+        .try_ref_mut(&mut state)
         .expect("surface")
         .set_root_position(100, 100);
     wm.windows
@@ -809,7 +809,7 @@ fn a_downscaled_interactive_resize_is_configured_in_x_pixels() {
     let dialog = floating_dialog(&mut wm, &mut state, &mut dispatcher, &mut surfaces);
     dialog
         .surface
-        .try_grab(&mut state)
+        .try_ref_mut(&mut state)
         .expect("surface")
         .set_root_position(100, 100);
 
