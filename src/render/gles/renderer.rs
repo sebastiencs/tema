@@ -21,7 +21,10 @@ use crate::{
 };
 
 use super::{
-    context::EglContext, import::GlTexture, offscreen::OffscreenColorTarget, pipeline::GlesDraw,
+    context::EglContext,
+    import::GlTexture,
+    offscreen::{OffscreenColorTarget, TextureBufferFormat},
+    pipeline::GlesDraw,
     resources::EglFrameBuffer,
 };
 
@@ -56,6 +59,8 @@ impl GlesRenderer {
             width,
             height,
             linear_blend: None,
+            blur_format: TextureBufferFormat::Rgba8,
+            skip_effects: false,
         }
     }
 }
@@ -361,6 +366,8 @@ impl Renderer for GlesRenderer {
                 frame.damage,
                 frame.presentation_transform,
                 output_tf,
+                frame.blur_reference,
+                TextureBufferFormat::Rgba8,
             ) {
                 return Ok(RenderCompletion::blocking_fallback());
             }

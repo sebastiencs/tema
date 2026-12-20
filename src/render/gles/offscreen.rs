@@ -13,6 +13,13 @@ use {
     },
 };
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TextureBufferFormat {
+    Rgba8,
+    Rgb10A2,
+    Rgba16f,
+}
+
 #[derive(Debug)]
 pub(super) struct TextureFrameBuffer {
     pub(super) width: i32,
@@ -23,9 +30,30 @@ pub(super) struct TextureFrameBuffer {
 
 impl TextureFrameBuffer {
     pub(super) fn new(width: i32, height: i32) -> Option<Self> {
+        Self::new_with_format(width, height, TextureBufferFormat::Rgba8)
+    }
+
+    pub(super) fn new_with_format(
+        width: i32,
+        height: i32,
+        format: TextureBufferFormat,
+    ) -> Option<Self> {
         if width <= 0 || height <= 0 {
             return None;
         }
+        let (internal_format, pixel_format, pixel_type) = match format {
+            TextureBufferFormat::Rgba8 => {
+                (gl::RGBA as gl::GLint, gl::RGBA as gl::GLenum, gl::UNSIGNED_BYTE as gl::GLenum)
+            }
+            TextureBufferFormat::Rgb10A2 => (
+                gl::RGB10_A2 as gl::GLint,
+                gl::RGBA as gl::GLenum,
+                gl::UNSIGNED_INT_2_10_10_10_REV as gl::GLenum,
+            ),
+            TextureBufferFormat::Rgba16f => {
+                (gl::RGBA16F as gl::GLint, gl::RGBA as gl::GLenum, gl::HALF_FLOAT as gl::GLenum)
+            }
+        };
         let mut texture = 0;
         let mut framebuffer_object = 0;
         unsafe {
@@ -35,18 +63,25 @@ impl TextureFrameBuffer {
             gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_WRAP_T as _, gl::CLAMP_TO_EDGE);
             gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_MIN_FILTER as _, gl::LINEAR as _);
             gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_MAG_FILTER as _, gl::LINEAR as _);
+            super::drain_gl_errors();
             gl::TexImage2D(
                 gl::TEXTURE_2D as _,
                 0,
-                gl::RGBA as _,
+                internal_format,
                 width,
                 height,
                 0,
-                gl::RGBA as _,
-                gl::UNSIGNED_BYTE as _,
+                pixel_format,
+                pixel_type,
                 ptr::null(),
             );
+            let tex_error = gl::GetError();
             gl::BindTexture(gl::TEXTURE_2D as _, 0);
+            if tex_error != gl::NO_ERROR as gl::Enum {
+                gl::DeleteTextures(1, &texture);
+                super::drain_gl_errors();
+                return None;
+            }
             gl::GenFramebuffers(1, &mut framebuffer_object);
             gl::BindFramebuffer(gl::FRAMEBUFFER as _, framebuffer_object);
             gl::FramebufferTexture2D(
@@ -61,6 +96,7 @@ impl TextureFrameBuffer {
             if status != gl::FRAMEBUFFER_COMPLETE as gl::Enum {
                 gl::DeleteFramebuffers(1, &framebuffer_object);
                 gl::DeleteTextures(1, &texture);
+                super::drain_gl_errors();
                 return None;
             }
         }
@@ -98,22 +134,22 @@ impl TextureFrameBuffer {
 pub(crate) struct OffscreenColorTarget {
     framebuffer: TextureFrameBuffer,
     /// FP16 intermediate for translucent HDR pixels. Reused while the size matches.
-    linear_blend: std::cell::RefCell<Option<super::resources::LinearBlendTarget>>,
+    linear_blend: std::cell::RefCell<super::resources::LinearBlendSlot>,
 }
 
 impl OffscreenColorTarget {
     pub(crate) fn new(width: i32, height: i32) -> Option<Self> {
-        TextureFrameBuffer::new(width, height)
-            .map(|framebuffer| Self { framebuffer, linear_blend: std::cell::RefCell::new(None) })
+        TextureFrameBuffer::new(width, height).map(|framebuffer| Self {
+            framebuffer,
+            linear_blend: std::cell::RefCell::new(super::resources::LinearBlendSlot::Empty),
+        })
     }
 
     pub(super) fn framebuffer_object(&self) -> gl::GLuint {
         self.framebuffer.framebuffer_object
     }
 
-    pub(super) fn linear_blend(
-        &self,
-    ) -> &std::cell::RefCell<Option<super::resources::LinearBlendTarget>> {
+    pub(super) fn linear_blend(&self) -> &std::cell::RefCell<super::resources::LinearBlendSlot> {
         &self.linear_blend
     }
 

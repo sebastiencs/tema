@@ -8,17 +8,17 @@ use khronos_types::{egl, gl};
 use {
     super::{
         import::{gl_chroma_name, gl_texture_binding, GlTexture},
-        offscreen::TextureFrameBuffer,
+        offscreen::{TextureBufferFormat, TextureFrameBuffer},
         readback::read_flip_y_framebuffer,
         resources::{
             BlurProgram, BorderProgram, EglFrameBuffer, GlesPrograms, GlesTextureProgramKey,
-            ShadowProgram, TextureProgram,
+            LinearBlendSlot, LinearBlendTarget, ShadowProgram, TextureProgram,
         },
         sync::EGL_SYNC_NATIVE_FENCE_ANDROID,
         RenderItem, RenderItemMask,
     },
     crate::{
-        drm::RenderSyncMode,
+        drm::{FormatKind, RenderSyncMode},
         region::{DamageRegion, RectI},
         render::{
             shadow_geometry, BlurVisualStyle, EffectElement, FrameElement, OutputFrameRecipe,
@@ -39,9 +39,19 @@ pub(super) struct GlesDraw<'a> {
     pub(super) height: i32,
     /// Decodes effect colors out of this output transfer while drawing into the linear buffer.
     pub(super) linear_blend: Option<crate::color::TransferFunction>,
+    pub(super) blur_format: TextureBufferFormat,
+    pub(super) skip_effects: bool,
 }
 
 impl EglFrameBuffer {
+    fn blur_format(&self) -> TextureBufferFormat {
+        if self.render_buffer.format.kind == FormatKind::Rgb10 {
+            TextureBufferFormat::Rgb10A2
+        } else {
+            TextureBufferFormat::Rgba8
+        }
+    }
+
     fn draw(&self) -> GlesDraw<'_> {
         GlesDraw {
             programs: &self.programs,
@@ -49,6 +59,8 @@ impl EglFrameBuffer {
             width: self.width,
             height: self.height,
             linear_blend: None,
+            blur_format: self.blur_format(),
+            skip_effects: false,
         }
     }
 
@@ -198,6 +210,8 @@ impl EglFrameBuffer {
                 &effective_damage,
                 output_transform,
                 output_tf,
+                blur_reference,
+                self.blur_format(),
             ) {
                 return self.finish_render(render_sync_mode);
             }
@@ -228,7 +242,7 @@ impl EglFrameBuffer {
 pub(super) fn render_linear_blend(
     programs: &GlesPrograms,
     device_id: RenderDeviceId,
-    blend_slot: &std::cell::RefCell<Option<super::resources::LinearBlendTarget>>,
+    blend_slot: &std::cell::RefCell<LinearBlendSlot>,
     framebuffer: gl::GLuint,
     width: i32,
     height: i32,
@@ -237,6 +251,8 @@ pub(super) fn render_linear_blend(
     damage: &DamageRegion,
     output_transform: OutputPresentationTransform,
     output_tf: crate::color::TransferFunction,
+    blur_reference: Option<(i32, i32)>,
+    target_blur_format: TextureBufferFormat,
 ) -> bool {
     let Some(bounds) = RectI::new(0, 0, width, height) else {
         return false;
@@ -247,10 +263,18 @@ pub(super) fn render_linear_blend(
         return false;
     }
     let Some((blend_fbo, blend_texture)) = linear_blend_target(blend_slot, width, height) else {
-        log::warn!("FP16 blend buffer is unavailable; blending in the output encoding");
         return false;
     };
-    let draw = |linear_blend| GlesDraw { programs, device_id, width, height, linear_blend };
+    let (ref_width, ref_height) = blur_reference.unwrap_or((width, height));
+    let draw = |linear_blend, blur_format, skip_effects| GlesDraw {
+        programs,
+        device_id,
+        width: ref_width,
+        height: ref_height,
+        linear_blend,
+        blur_format,
+        skip_effects,
+    };
     unsafe {
         gl::BindFramebuffer(gl::FRAMEBUFFER as _, blend_fbo);
         gl::Viewport(0, 0, width, height);
@@ -268,7 +292,7 @@ pub(super) fn render_linear_blend(
         gl::Disable(gl::SCISSOR_TEST as _);
     }
     let elements = crate::render::blend::retarget_elements(&recipe.elements, output_tf);
-    draw(Some(output_tf)).render_frame_elements_to_target(
+    draw(Some(output_tf), TextureBufferFormat::Rgba16f, false).render_frame_elements_to_target(
         blend_fbo,
         width,
         height,
@@ -278,16 +302,18 @@ pub(super) fn render_linear_blend(
         output_transform,
     );
     let direct = crate::render::blend::intersect_damage(&regions.direct, damage);
-    draw(None).render_frame_elements_to_target(
-        framebuffer,
-        width,
-        height,
-        &recipe.elements,
-        projection,
-        &direct,
-        output_transform,
-    );
-    let copy_texture = draw(None).borrowed_texture(blend_texture);
+    if !direct.is_empty() {
+        draw(None, target_blur_format, true).render_frame_elements_to_target(
+            framebuffer,
+            width,
+            height,
+            &recipe.elements,
+            projection,
+            &direct,
+            output_transform,
+        );
+    }
+    let copy_texture = draw(None, target_blur_format, false).borrowed_texture(blend_texture);
     let copy = RenderItem {
         source: crate::render::TextureSource::Texture,
         texture: copy_texture,
@@ -305,7 +331,7 @@ pub(super) fn render_linear_blend(
         yuv: None,
         mask: crate::render::TextureMask::None,
     };
-    draw(None).render_texture_elements_to_target(
+    draw(None, target_blur_format, false).render_texture_elements_to_target(
         framebuffer,
         width,
         height,
@@ -318,20 +344,32 @@ pub(super) fn render_linear_blend(
 }
 
 fn linear_blend_target(
-    blend_slot: &std::cell::RefCell<Option<super::resources::LinearBlendTarget>>,
+    blend_slot: &std::cell::RefCell<LinearBlendSlot>,
     width: i32,
     height: i32,
 ) -> Option<(gl::GLuint, gl::GLuint)> {
     let mut slot = blend_slot.borrow_mut();
-    let fresh = match slot.as_ref() {
-        Some(target) if target.width == width && target.height == height => false,
-        _ => true,
-    };
-    if fresh {
-        *slot = crate::render::gles::resources::LinearBlendTarget::new(width, height);
+    match &*slot {
+        LinearBlendSlot::Ready(target) if target.width == width && target.height == height => {
+            return Some((target.framebuffer_object, target.texture));
+        }
+        LinearBlendSlot::Unavailable { width: w, height: h } if *w == width && *h == height => {
+            return None;
+        }
+        _ => {}
     }
-    slot.as_ref()
-        .map(|target| (target.framebuffer_object, target.texture))
+    match LinearBlendTarget::new(width, height) {
+        Some(target) => {
+            let ids = (target.framebuffer_object, target.texture);
+            *slot = LinearBlendSlot::Ready(target);
+            Some(ids)
+        }
+        None => {
+            log::warn!("FP16 blend buffer is unavailable; blending in the output encoding");
+            *slot = LinearBlendSlot::Unavailable { width, height };
+            None
+        }
+    }
 }
 
 impl GlesDraw<'_> {
@@ -746,24 +784,38 @@ impl GlesDraw<'_> {
         }
     }
 
+    fn blur_snapshot_bounds_for_rect(
+        &self,
+        target_width: i32,
+        target_height: i32,
+        rect: RectI,
+        blur_style: BlurVisualStyle,
+    ) -> Option<RectI> {
+        let reference_bounds = RectI::new(0, 0, self.width, self.height)?;
+        let target_bounds = RectI::new(0, 0, target_width, target_height)?;
+        crate::render::padded_blur_rect(rect, blur_style)?
+            .intersection(reference_bounds)?
+            .intersection(target_bounds)
+    }
+
     fn blur_snapshot_bounds(
         &self,
+        target_width: i32,
+        target_height: i32,
         clip: crate::state::RootSurfaceClip,
         blur_style: BlurVisualStyle,
     ) -> Option<RectI> {
-        let output_bounds = RectI::new(0, 0, self.width, self.height)?;
-        let padding = blur_style
-            .radius
-            .max(1)
-            .saturating_mul(i32::from(blur_style.passes.max(1)))
-            .saturating_mul(4);
-        RectI::from_extents(
-            clip.outer_rect.x.saturating_sub(padding),
-            clip.outer_rect.y.saturating_sub(padding),
-            clip.outer_rect.x2().saturating_add(padding),
-            clip.outer_rect.y2().saturating_add(padding),
-        )
-        .and_then(|bounds| bounds.intersection(output_bounds))
+        self.blur_snapshot_bounds_for_rect(target_width, target_height, clip.outer_rect, blur_style)
+    }
+
+    fn allocate_blur_buffer(&self, width: i32, height: i32) -> Option<TextureFrameBuffer> {
+        TextureFrameBuffer::new_with_format(width, height, self.blur_format).or_else(|| {
+            if self.blur_format == TextureBufferFormat::Rgb10A2 {
+                TextureFrameBuffer::new_with_format(width, height, TextureBufferFormat::Rgba8)
+            } else {
+                None
+            }
+        })
     }
 
     /// Copy `blur_bounds` out of the framebuffer and blur it. The caller masks
@@ -781,8 +833,9 @@ impl GlesDraw<'_> {
             return None;
         }
         let copy_rect = framebuffer_rect_for_target(target_height, blur_bounds, output_transform)?;
-        let blur_input = TextureFrameBuffer::new(blur_bounds.width, blur_bounds.height)?;
-        unsafe {
+        let blur_input = self.allocate_blur_buffer(blur_bounds.width, blur_bounds.height)?;
+        let copy_error = unsafe {
+            super::drain_gl_errors();
             gl::BindFramebuffer(gl::FRAMEBUFFER as _, framebuffer_object);
             gl::BindTexture(gl::TEXTURE_2D as _, blur_input.texture);
             gl::CopyTexSubImage2D(
@@ -795,10 +848,16 @@ impl GlesDraw<'_> {
                 copy_rect.width,
                 copy_rect.height,
             );
+            let error = gl::GetError();
             gl::BindTexture(gl::TEXTURE_2D as _, 0);
+            error
+        };
+        if copy_error != gl::NO_ERROR as gl::Enum {
+            super::drain_gl_errors();
+            return None;
         }
-        let mut scratch_a = TextureFrameBuffer::new(blur_bounds.width, blur_bounds.height)?;
-        let mut scratch_b = TextureFrameBuffer::new(blur_bounds.width, blur_bounds.height)?;
+        let mut scratch_a = self.allocate_blur_buffer(blur_bounds.width, blur_bounds.height)?;
+        let mut scratch_b = self.allocate_blur_buffer(blur_bounds.width, blur_bounds.height)?;
         self.blur_texture(
             blur_input.texture,
             &mut scratch_a,
@@ -807,11 +866,7 @@ impl GlesDraw<'_> {
             blur_bounds.height,
             blur_style.radius.max(1) as f32,
             blur_style.passes.max(1),
-            crate::transform::output_projection(
-                blur_bounds.width as f32,
-                blur_bounds.height as f32,
-                output_transform,
-            ),
+            output_transform,
         );
         Some((scratch_a, blur_bounds))
     }
@@ -825,7 +880,7 @@ impl GlesDraw<'_> {
         height: i32,
         radius: f32,
         passes: u8,
-        projection: Mat3,
+        output_transform: OutputPresentationTransform,
     ) {
         let program = match self.blur_program() {
             Ok(program) => program,
@@ -837,10 +892,21 @@ impl GlesDraw<'_> {
         let vertices: [f32; 16] =
             [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
         let stride = (4 * std::mem::size_of::<f32>()) as i32;
+        let projection = crate::transform::output_projection(
+            width as f32,
+            height as f32,
+            OutputPresentationTransform::FlipY,
+        );
         let transform =
             crate::transform::project_box(0.0, 0.0, width as f32, height as f32, projection)
                 .to_gl_array();
-        let tex_transform = Mat3::identity().to_gl_array();
+        let first_tex_transform = match output_transform {
+            OutputPresentationTransform::FlipY => Mat3::identity().to_gl_array(),
+            OutputPresentationTransform::Normal => {
+                crate::transform::normalized_texcoord_flip_y().to_gl_array()
+            }
+        };
+        let identity_tex_transform = Mat3::identity().to_gl_array();
         let sanitized_radius = radius.max(1.0);
         let pass_draws =
             blur_pass_draws(input_texture, scratch_a.texture, scratch_b.texture, passes);
@@ -850,7 +916,6 @@ impl GlesDraw<'_> {
             gl::Uniform2f(program.texel_size_location, 1.0 / width as f32, 1.0 / height as f32);
             gl::Uniform1f(program.radius_location, sanitized_radius);
             gl::UniformMatrix3fv(program.transform_location, 1, 0, transform.as_ptr());
-            gl::UniformMatrix3fv(program.tex_transform_location, 1, 0, tex_transform.as_ptr());
             gl::Uniform2f(program.item_size_location, width as f32, height as f32);
             gl::EnableVertexAttribArray(program.position_location);
             gl::EnableVertexAttribArray(program.texcoord_location);
@@ -872,15 +937,18 @@ impl GlesDraw<'_> {
             );
             gl::ActiveTexture(gl::TEXTURE0 as _);
         }
-        for (source_texture, target_texture, direction) in &pass_draws {
+        for (index, (source_texture, target_texture, direction)) in pass_draws.iter().enumerate() {
             let target = if *target_texture == scratch_a.texture {
                 scratch_a.framebuffer_object
             } else {
                 scratch_b.framebuffer_object
             };
+            let tex_transform =
+                if index == 0 { &first_tex_transform } else { &identity_tex_transform };
             unsafe {
                 gl::BindFramebuffer(gl::FRAMEBUFFER as _, target);
                 gl::Viewport(0, 0, width, height);
+                gl::UniformMatrix3fv(program.tex_transform_location, 1, 0, tex_transform.as_ptr());
                 gl::Uniform2f(program.direction_location, direction[0], direction[1]);
                 gl::BindTexture(gl::TEXTURE_2D as _, *source_texture);
                 gl::DrawArrays(gl::TRIANGLE_STRIP as _, 0, 4);
@@ -1076,12 +1144,38 @@ impl GlesDraw<'_> {
                 }
                 FrameElement::Effect { element: effect, .. } => {
                     next_index += 1;
+                    if self.skip_effects {
+                        continue;
+                    }
                     match effect {
                         EffectElement::WindowBlurBackdrop { ring, style, alpha } => {
-                            let Some(blur_bounds) = self.blur_snapshot_bounds(ring.outer, *style)
+                            let Some(target_bounds) = RectI::new(0, 0, target_width, target_height)
                             else {
                                 continue;
                             };
+                            let Some(blur_bounds) = self.blur_snapshot_bounds(
+                                target_width,
+                                target_height,
+                                ring.outer,
+                                *style,
+                            ) else {
+                                continue;
+                            };
+                            let Some(visible_outer) =
+                                ring.outer.outer_rect.intersection(blur_bounds)
+                            else {
+                                continue;
+                            };
+                            if crate::render::clipped_element_damage(
+                                damage,
+                                Some(target_bounds),
+                                visible_outer,
+                                &DamageRegion::from_rect(visible_outer),
+                            )
+                            .is_empty()
+                            {
+                                continue;
+                            }
                             let Some((texture, blur_bounds)) = self.build_blurred_backdrop(
                                 framebuffer_object,
                                 target_height,
@@ -1164,14 +1258,43 @@ impl GlesDraw<'_> {
                             );
                         }
                         EffectElement::SurfaceBlurBackdrop { region, style, alpha } => {
-                            let Some(output_bounds) = RectI::new(0, 0, target_width, target_height)
+                            let Some(target_bounds) = RectI::new(0, 0, target_width, target_height)
                             else {
                                 continue;
                             };
-                            let Some(blur_bounds) = region.bounds.intersection(output_bounds)
-                            else {
+                            let Some(blur_bounds) = self.blur_snapshot_bounds_for_rect(
+                                target_width,
+                                target_height,
+                                region.bounds,
+                                *style,
+                            ) else {
                                 continue;
                             };
+                            let surviving: Vec<_> = region
+                                .rects
+                                .iter()
+                                .copied()
+                                .filter_map(|rect| {
+                                    let r = rect
+                                        .intersection(region.bounds)
+                                        .and_then(|r| r.intersection(blur_bounds))?;
+                                    if crate::render::clipped_element_damage(
+                                        damage,
+                                        Some(target_bounds),
+                                        r,
+                                        &DamageRegion::from_rect(r),
+                                    )
+                                    .is_empty()
+                                    {
+                                        None
+                                    } else {
+                                        Some(r)
+                                    }
+                                })
+                                .collect();
+                            if surviving.is_empty() {
+                                continue;
+                            }
                             let Some((blurred, blur_bounds)) = self.build_blurred_backdrop(
                                 framebuffer_object,
                                 target_height,
@@ -1182,12 +1305,9 @@ impl GlesDraw<'_> {
                                 continue;
                             };
                             let texture = self.borrowed_texture(blurred.texture);
-                            let mut items = Vec::new();
-                            for rect in region.rects.iter().copied() {
-                                let Some(rect) = rect.intersection(blur_bounds) else {
-                                    continue;
-                                };
-                                items.push(RenderItem {
+                            let items: Vec<_> = surviving
+                                .into_iter()
+                                .map(|rect| RenderItem {
                                     source: TextureSource::Texture,
                                     texture: Rc::clone(&texture),
                                     x: rect.x,
@@ -1206,8 +1326,8 @@ impl GlesDraw<'_> {
                                     alpha_mode: 0,
                                     yuv: None,
                                     mask: RenderItemMask::None,
-                                });
-                            }
+                                })
+                                .collect();
                             self.render_texture_elements_to_target(
                                 framebuffer_object,
                                 target_width,

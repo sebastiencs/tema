@@ -69,7 +69,7 @@ impl EglRenderBuffer {
             render_buffer: self,
             framebuffer_object,
             programs,
-            linear_blend: RefCell::new(None),
+            linear_blend: RefCell::new(LinearBlendSlot::Empty),
             imported_image: None,
         })
     }
@@ -87,7 +87,7 @@ pub struct EglFrameBuffer {
     /// Shader programs and the dim texture shared with every framebuffer on this device.
     pub(super) programs: Rc<GlesPrograms>,
     /// FP16 intermediate for translucent HDR pixels. Reused while the size matches.
-    pub(super) linear_blend: RefCell<Option<LinearBlendTarget>>,
+    pub(super) linear_blend: RefCell<LinearBlendSlot>,
     /// Keeps the imported output image alive for the renderbuffer created from it.
     /// Jay and Smithay store the EGL image the same way. It is not also bound as a texture.
     pub(super) imported_image: Option<EglImage>,
@@ -99,6 +99,17 @@ impl Drop for EglFrameBuffer {
             gl::DeleteFramebuffers(1, &self.framebuffer_object);
         }
     }
+}
+
+#[derive(Debug, Default)]
+pub(super) enum LinearBlendSlot {
+    #[default]
+    Empty,
+    Ready(LinearBlendTarget),
+    Unavailable {
+        width: i32,
+        height: i32,
+    },
 }
 
 /// RGBA16F color buffer. Sampling is nearest: ES 3.0 does not filter this format.
@@ -124,6 +135,7 @@ impl LinearBlendTarget {
             gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_WRAP_T as _, gl::CLAMP_TO_EDGE);
             gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_MIN_FILTER as _, gl::NEAREST as _);
             gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_MAG_FILTER as _, gl::NEAREST as _);
+            super::drain_gl_errors();
             gl::TexImage2D(
                 gl::TEXTURE_2D as _,
                 0,
@@ -135,7 +147,13 @@ impl LinearBlendTarget {
                 gl::HALF_FLOAT as _,
                 std::ptr::null(),
             );
+            let tex_error = gl::GetError();
             gl::BindTexture(gl::TEXTURE_2D as _, 0);
+            if tex_error != gl::NO_ERROR as gl::Enum {
+                gl::DeleteTextures(1, &texture);
+                super::drain_gl_errors();
+                return None;
+            }
             gl::GenFramebuffers(1, &mut framebuffer_object);
             gl::BindFramebuffer(gl::FRAMEBUFFER as _, framebuffer_object);
             gl::FramebufferTexture2D(
@@ -150,6 +168,7 @@ impl LinearBlendTarget {
             if status != gl::FRAMEBUFFER_COMPLETE as gl::GLenum {
                 gl::DeleteFramebuffers(1, &framebuffer_object);
                 gl::DeleteTextures(1, &texture);
+                super::drain_gl_errors();
                 return None;
             }
         }
