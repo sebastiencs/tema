@@ -8,9 +8,10 @@ use crate::{
     gbm::{GbmDevice, UseFlags},
     region::{DamageRegion, RectI},
     render::{
-        create_renderer, gles::GlesRenderer, EffectElement, FrameElement, FramePhase, GraphicsApi,
-        OutputFrameRecipe, RenderFrame, RenderSyncMode, Renderer, ShmImage, Texture,
-        TextureElement, TextureMask, TextureSource,
+        color_pipeline::ALPHA_STRAIGHT, create_renderer, gles::GlesRenderer, BlurVisualStyle,
+        EffectElement, FrameElement, FramePhase, GraphicsApi, OutputFrameRecipe, RenderFrame,
+        RenderSyncMode, Renderer, RoundedRing, ShmImage, Texture, TextureElement, TextureMask,
+        TextureSource,
     },
     state::RootSurfaceClip,
     transform::{Mat3, OutputPresentationTransform},
@@ -772,4 +773,253 @@ fn an_unrenderable_import_is_an_error_not_a_panic() {
         return;
     };
     assert!(device.renderer.import_output_target(dmabuf).is_err());
+}
+
+#[test]
+fn identity_texture_renders_after_variant_shader_in_same_batch() {
+    let Some(mut device) = device() else {
+        eprintln!("skipping GLES smoke: no DRM render node");
+        return;
+    };
+    let variant_bytes = solid([255, 0, 0, 255], 2, 2);
+    let identity_bytes = solid([0, 255, 0, 255], 2, 2);
+    let variant_texture = device
+        .renderer
+        .import_shm(ShmImage {
+            bytes: &variant_bytes,
+            width: 2,
+            height: 2,
+            stride: 8,
+            fourcc: DrmFourcc::Argb8888,
+        })
+        .expect("variant shm import");
+    let identity_texture = device
+        .renderer
+        .import_shm(ShmImage {
+            bytes: &identity_bytes,
+            width: 2,
+            height: 2,
+            stride: 8,
+            fourcc: DrmFourcc::Argb8888,
+        })
+        .expect("identity shm import");
+    let left_rect = RectI::new(0, 0, 2, 2).unwrap();
+    let right_rect = RectI::new(2, 0, 2, 2).unwrap();
+    let full_rect = RectI::new(0, 0, 4, 2).unwrap();
+    let recipe = OutputFrameRecipe {
+        elements: vec![
+            FrameElement::Texture {
+                phase: FramePhase::Content,
+                element: TextureElement {
+                    source: TextureSource::Texture,
+                    texture: variant_texture,
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                    tex_transform: Mat3::identity(),
+                    damage: DamageRegion::from_rect(left_rect),
+                    blend: false,
+                    alpha: u8::MAX,
+                    alpha_multiplier: u32::MAX,
+                    color: None,
+                    alpha_mode: ALPHA_STRAIGHT,
+                    yuv: None,
+                    mask: TextureMask::None,
+                },
+            },
+            FrameElement::Texture {
+                phase: FramePhase::Content,
+                element: TextureElement {
+                    source: TextureSource::Texture,
+                    texture: identity_texture,
+                    x: 2,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                    tex_transform: Mat3::identity(),
+                    damage: DamageRegion::from_rect(right_rect),
+                    blend: false,
+                    alpha: u8::MAX,
+                    alpha_multiplier: u32::MAX,
+                    color: None,
+                    alpha_mode: 0,
+                    yuv: None,
+                    mask: TextureMask::None,
+                },
+            },
+        ],
+    };
+    let mut target = device
+        .renderer
+        .create_offscreen_target(4, 2)
+        .expect("offscreen");
+    let damage = DamageRegion::from_rect(full_rect);
+    device
+        .renderer
+        .render(
+            &mut *target,
+            RenderFrame {
+                recipe: &recipe,
+                damage: &damage,
+                preserve_contents: false,
+                presentation_transform: OutputPresentationTransform::FlipY,
+                sync_mode: RenderSyncMode::BlockingFinishFallback,
+                blur_reference: None,
+                clear_color: None,
+                linear_blend: None,
+            },
+        )
+        .expect("render");
+    let stride = 16;
+    let mut read = vec![0u8; stride * 2];
+    device
+        .renderer
+        .readback(&*target, full_rect, stride, &mut read)
+        .expect("readback");
+    assert_eq!(pixel(&read, stride, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(pixel(&read, stride, 2, 0), [0, 255, 0, 255]);
+    assert_eq!(pixel(&read, stride, 3, 1), [0, 255, 0, 255]);
+}
+
+#[test]
+fn non_bpp_aligned_shm_stride_uploads_and_renders() {
+    let Some(mut device) = device() else {
+        eprintln!("skipping GLES smoke: no DRM render node");
+        return;
+    };
+    let bytes: [u8; 28] = [
+        10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 0xaa, 0xbb, 15, 25, 35, 255, 45, 55, 65,
+        255, 75, 85, 95, 255, 0xcc, 0xdd,
+    ];
+    let texture = device
+        .renderer
+        .import_shm(ShmImage {
+            bytes: &bytes,
+            width: 3,
+            height: 2,
+            stride: 14,
+            fourcc: DrmFourcc::Argb8888,
+        })
+        .expect("non-bpp-aligned SHM import");
+    let rect = RectI::new(0, 0, 3, 2).unwrap();
+    let mut target = device
+        .renderer
+        .create_offscreen_target(3, 2)
+        .expect("offscreen");
+    render_solid(
+        &mut device.renderer,
+        &mut *target,
+        texture_element(texture, 3, 2),
+        rect,
+        false,
+        RenderSyncMode::BlockingFinishFallback,
+        None,
+    );
+    let mut pixels = [0_u8; 24];
+    device
+        .renderer
+        .readback(&*target, rect, 12, &mut pixels)
+        .expect("readback");
+    assert_eq!(&pixels[0..12], &bytes[0..12]);
+    assert_eq!(&pixels[12..24], &bytes[14..26]);
+}
+
+#[test]
+fn normal_transform_blur_matches_flipped_flip_y_blur() {
+    let Some(mut device) = device() else {
+        eprintln!("skipping GLES smoke: no DRM render node");
+        return;
+    };
+    let size = 12;
+    let mut bytes = Vec::with_capacity((size * size * 4) as usize);
+    for y in 0..size {
+        for x in 0..size {
+            let color = match (x < 6, y < 6) {
+                (true, true) => [255, 0, 0, 255],
+                (false, true) => [0, 255, 0, 255],
+                (true, false) => [0, 0, 255, 255],
+                (false, false) => [255, 255, 0, 255],
+            };
+            bytes.extend_from_slice(&color);
+        }
+    }
+    let texture = device
+        .renderer
+        .import_shm(ShmImage {
+            bytes: &bytes,
+            width: size,
+            height: size,
+            stride: (size * 4) as usize,
+            fourcc: DrmFourcc::Argb8888,
+        })
+        .expect("quadrant shm import");
+    let rect = RectI::new(0, 0, size, size).unwrap();
+    let ring = RoundedRing {
+        outer: RootSurfaceClip::new(rect, 0, RoundingPower::default()),
+        inner: RootSurfaceClip::new(RectI::new(5, 5, 2, 2).unwrap(), 0, RoundingPower::default()),
+    };
+    let recipe = OutputFrameRecipe {
+        elements: vec![
+            texture_element(texture, size, size),
+            FrameElement::Effect {
+                phase: FramePhase::UnderWindow,
+                element: EffectElement::WindowBlurBackdrop {
+                    ring,
+                    style: BlurVisualStyle { radius: 2, passes: 1 },
+                    alpha: u8::MAX,
+                },
+            },
+        ],
+    };
+    let damage = DamageRegion::from_rect(rect);
+    let stride = (size * 4) as usize;
+    let mut render_with_transform = |transform: OutputPresentationTransform| {
+        let mut target = device
+            .renderer
+            .create_offscreen_target(size, size)
+            .expect("offscreen");
+        device
+            .renderer
+            .render(
+                &mut *target,
+                RenderFrame {
+                    recipe: &recipe,
+                    damage: &damage,
+                    preserve_contents: false,
+                    presentation_transform: transform,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    blur_reference: None,
+                    clear_color: None,
+                    linear_blend: None,
+                },
+            )
+            .expect("render");
+        let mut out = vec![0u8; stride * size as usize];
+        device
+            .renderer
+            .readback(&*target, rect, stride, &mut out)
+            .expect("readback");
+        out
+    };
+    let flip_y = render_with_transform(OutputPresentationTransform::FlipY);
+    let normal = render_with_transform(OutputPresentationTransform::Normal);
+
+    // Sanity check: the boundary inside the blur ring is actually blurred.
+    assert_ne!(pixel(&flip_y, stride, 4, 4), [255, 0, 0, 255]);
+    assert_ne!(pixel(&flip_y, stride, 4, 7), [0, 0, 255, 255]);
+
+    for y in 0..size {
+        let flipped_y = size - 1 - y;
+        for x in 0..size {
+            let a = pixel(&normal, stride, x, y);
+            let b = pixel(&flip_y, stride, x, flipped_y);
+            for c in 0..4 {
+                assert!(
+                    a[c].abs_diff(b[c]) <= 2,
+                    "Normal ({x}, {y})={a:?} != FlipY ({x}, {flipped_y})={b:?} at channel {c}"
+                );
+            }
+        }
+    }
 }

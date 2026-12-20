@@ -2125,4 +2125,25 @@ mod tests {
         )
         .is_empty());
     }
+
+    #[test]
+    fn blur_snapshot_bounds_clamps_to_target_when_target_smaller_than_reference() {
+        let programs = super::GlesPrograms::new();
+        let draw = super::GlesDraw {
+            programs: &programs,
+            device_id: crate::render::RenderDeviceId::next(),
+            width: 200,
+            height: 200,
+            linear_blend: None,
+            blur_format: super::TextureBufferFormat::Rgba8,
+            skip_effects: false,
+        };
+        let style = crate::render::BlurVisualStyle { radius: 4, passes: 2 };
+        let rect = RectI::new(10, 10, 40, 30).unwrap();
+        let clip =
+            crate::state::RootSurfaceClip::new(rect, 0, crate::config::RoundingPower::default());
+        let expected = RectI::new(0, 0, 45, 35);
+        assert_eq!(draw.blur_snapshot_bounds(45, 35, clip, style), expected);
+        assert_eq!(draw.blur_snapshot_bounds_for_rect(45, 35, rect, style), expected);
+    }
 }
