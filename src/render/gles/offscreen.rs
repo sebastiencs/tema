@@ -81,6 +81,7 @@ impl TextureFrameBuffer {
         GlTexture {
             image: None,
             texture,
+            target: gl::TEXTURE_2D as _,
             delete_on_drop: true,
             device_id,
             samples_as_opaque: false,

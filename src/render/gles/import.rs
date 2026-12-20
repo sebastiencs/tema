@@ -78,6 +78,7 @@ pub(super) struct GlChromaPlane {
 pub struct GlTexture {
     pub(super) image: Option<EglImage>,
     pub(super) texture: gl::Uint,
+    pub(super) target: gl::Enum,
     pub(super) delete_on_drop: bool,
     pub(super) device_id: RenderDeviceId,
     /// `XRGB8888` has no alpha. The GLES shader samples it as 1.
@@ -176,11 +177,12 @@ fn shm_upload(format: &Format, allow_es3: bool) -> Option<GlPixelUpload> {
     gl_upload_format(format.drm)
 }
 
-/// GL name for a texture created by `device_id`. A foreign backend or device returns `None`.
-pub(super) fn gl_texture_name(
+/// GL binding target and name for a texture created by `device_id`.
+/// A foreign backend or device returns `None`.
+pub(super) fn gl_texture_binding(
     texture: &dyn Texture,
     device_id: RenderDeviceId,
-) -> Option<gl::Uint> {
+) -> Option<(gl::Enum, gl::Uint)> {
     let Some(texture) = (texture as &dyn Any).downcast_ref::<GlTexture>() else {
         log::error!("renderer received a texture from a different backend");
         return None;
@@ -193,7 +195,15 @@ pub(super) fn gl_texture_name(
         );
         return None;
     }
-    Some(texture.texture)
+    Some((texture.target, texture.texture))
+}
+
+/// GL name for a texture created by `device_id`. A foreign backend or device returns `None`.
+pub(super) fn gl_texture_name(
+    texture: &dyn Texture,
+    device_id: RenderDeviceId,
+) -> Option<gl::Uint> {
+    gl_texture_binding(texture, device_id).map(|(_, name)| name)
 }
 
 pub(super) fn gl_chroma_name(texture: &dyn Texture, device_id: RenderDeviceId) -> Option<gl::Uint> {
@@ -263,6 +273,7 @@ impl GlTexture {
         Ok(GlTexture {
             image: Some(image),
             texture,
+            target,
             delete_on_drop: true,
             device_id,
             samples_as_opaque: opaque_alpha,
@@ -295,6 +306,7 @@ impl GlTexture {
         Ok(GlTexture {
             image: Some(luma),
             texture,
+            target: gl::TEXTURE_2D as _,
             delete_on_drop: true,
             device_id,
             samples_as_opaque: true,
@@ -453,6 +465,7 @@ impl GlTexture {
         Ok(Self {
             image: None,
             texture,
+            target,
             delete_on_drop: true,
             device_id,
             samples_as_opaque: opaque_alpha,
@@ -511,6 +524,7 @@ impl GlTexture {
         Ok(Self {
             image: None,
             texture,
+            target,
             delete_on_drop: true,
             device_id,
             samples_as_opaque: false,

@@ -155,10 +155,25 @@ pub fn shader_tf(tf: TransferFunction) -> u32 {
 /// Identity is `texture_clip.frag` with nothing prepended. Any other key is
 /// defines, then `color.glsl`, then the clip shader without a second precision line.
 pub fn gles_fragment_source(key: TexturePipelineKey) -> String {
+    gles_fragment_source_for(key, false)
+}
+
+pub fn gles_fragment_source_for(key: TexturePipelineKey, external: bool) -> String {
+    let ext_header = if external {
+        "#extension GL_OES_EGL_image_external : require\n#define EXTERNAL_TEXTURE 1\n"
+    } else {
+        ""
+    };
     if key.selects_current_shader() {
-        return crate::render::shader_source::expand_gles_includes(TEXTURE_CLIP_FRAG);
+        if !external {
+            return crate::render::shader_source::expand_gles_includes(TEXTURE_CLIP_FRAG);
+        }
+        let mut source = String::from(ext_header);
+        source.push_str(TEXTURE_CLIP_FRAG);
+        return crate::render::shader_source::expand_gles_includes(&source);
     }
-    let mut source = String::from("precision highp float;\n");
+    let mut source = String::from(ext_header);
+    source.push_str("precision highp float;\n");
     source.push_str(&format!("#define SRC_TF {}\n", key.src_tf));
     source.push_str(&format!("#define DST_TF {}\n", key.dst_tf));
     source.push_str(&format!("#define HAS_MATRIX {}\n", u32::from(key.has_matrix)));
@@ -260,8 +275,9 @@ fn matrix_is_identity(matrix: [[f64; 4]; 3]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        gles_fragment_source, TexturePipelineKey, ALPHA_PREMUL_ELECTRICAL, SPEC_DST_TF,
-        SPEC_HAS_MATRIX, SPEC_SRC_TF, TF_GAMMA22, TF_ST2084_PQ,
+        gles_fragment_source, gles_fragment_source_for, TexturePipelineKey,
+        ALPHA_PREMUL_ELECTRICAL, SPEC_DST_TF, SPEC_HAS_MATRIX, SPEC_SRC_TF, TF_GAMMA22,
+        TF_ST2084_PQ,
     };
 
     #[test]
@@ -432,5 +448,25 @@ mod tests {
                 "../shaders/texture_clip.frag"
             ))
         );
+    }
+
+    #[test]
+    fn gles_external_fragment_source_places_extension_first() {
+        let ext_prefix =
+            "#extension GL_OES_EGL_image_external : require\n#define EXTERNAL_TEXTURE 1\nprecision highp float;\n";
+        let identity_ext = gles_fragment_source_for(TexturePipelineKey::identity(), true);
+        assert!(identity_ext.starts_with(ext_prefix));
+        assert!(identity_ext.contains("uniform samplerExternalOES u_texture;"));
+        assert_eq!(identity_ext.matches("precision highp float;").count(), 1);
+
+        let mut color_key = TexturePipelineKey::identity();
+        color_key.src_tf = TF_ST2084_PQ;
+        color_key.dst_tf = TF_GAMMA22;
+        color_key.has_matrix = true;
+        let color_ext = gles_fragment_source_for(color_key, true);
+        assert!(color_ext.starts_with(ext_prefix));
+        assert!(color_ext.contains("#define SRC_TF 11\n"));
+        assert!(color_ext.contains("uniform samplerExternalOES u_texture;"));
+        assert_eq!(color_ext.matches("precision highp float;").count(), 1);
     }
 }

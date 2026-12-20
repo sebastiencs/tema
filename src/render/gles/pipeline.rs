@@ -7,11 +7,12 @@ use khronos_types::{egl, gl};
 
 use {
     super::{
-        import::{gl_chroma_name, gl_texture_name, GlTexture},
+        import::{gl_chroma_name, gl_texture_binding, GlTexture},
         offscreen::TextureFrameBuffer,
         readback::read_flip_y_framebuffer,
         resources::{
-            BlurProgram, BorderProgram, EglFrameBuffer, GlesPrograms, ShadowProgram, TextureProgram,
+            BlurProgram, BorderProgram, EglFrameBuffer, GlesPrograms, GlesTextureProgramKey,
+            ShadowProgram, TextureProgram,
         },
         sync::EGL_SYNC_NATIVE_FENCE_ANDROID,
         RenderItem, RenderItemMask,
@@ -27,6 +28,9 @@ use {
         transform::{Mat3, OutputPresentationTransform},
     },
 };
+
+const TEXTURE_ATTR_POSITION: gl::Uint = 0;
+const TEXTURE_ATTR_TEXCOORD: gl::Uint = 1;
 
 pub(super) struct GlesDraw<'a> {
     pub(super) programs: &'a GlesPrograms,
@@ -332,25 +336,34 @@ fn linear_blend_target(
 
 impl GlesDraw<'_> {
     fn texture_program(&self) -> Result<TextureProgram, String> {
-        self.texture_program_for(crate::render::color_pipeline::TexturePipelineKey::identity())
+        self.texture_program_for(
+            crate::render::color_pipeline::TexturePipelineKey::identity(),
+            false,
+        )
     }
 
     fn texture_program_for(
         &self,
         key: crate::render::color_pipeline::TexturePipelineKey,
+        external: bool,
     ) -> Result<TextureProgram, String> {
         if !key.is_admitted() {
             return Err("texture pipeline key is outside the finite color space".to_string());
         }
-        if let Some(cached) = self.programs.texture.borrow().get(&key) {
+        if external && key.yuv_mode != crate::render::color_pipeline::YUV_NONE {
+            return Err("external textures cannot use multi-plane YUV sampling".to_string());
+        }
+        let cache_key = GlesTextureProgramKey { pipeline: key, external };
+        if let Some(cached) = self.programs.texture.borrow().get(&cache_key) {
             return cached.clone();
         }
-        let compiled =
-            create_texture_program_from(&crate::render::color_pipeline::gles_fragment_source(key));
+        let compiled = create_texture_program_from(
+            &crate::render::color_pipeline::gles_fragment_source_for(key, external),
+        );
         self.programs
             .texture
             .borrow_mut()
-            .insert(key, compiled.clone());
+            .insert(cache_key, compiled.clone());
         compiled
     }
 
@@ -393,6 +406,7 @@ impl GlesDraw<'_> {
         Rc::new(GlTexture {
             image: None,
             texture: name,
+            target: gl::TEXTURE_2D as _,
             delete_on_drop: false,
             device_id: self.device_id,
             samples_as_opaque: false,
@@ -433,30 +447,12 @@ impl GlesDraw<'_> {
             gl::BlendFunc(gl::ONE as _, gl::ONE_MINUS_SRC_ALPHA as _);
             gl::Uniform1i(identity.sampler_location, 0);
             gl::ActiveTexture(gl::TEXTURE0 as _);
-            gl::EnableVertexAttribArray(identity.position_location);
-            gl::EnableVertexAttribArray(identity.texcoord_location);
+            gl::EnableVertexAttribArray(TEXTURE_ATTR_POSITION);
+            gl::EnableVertexAttribArray(TEXTURE_ATTR_TEXCOORD);
         }
+        let mut bound_external = false;
 
         for item in items {
-            let mut key = crate::render::color_pipeline::TexturePipelineKey::from_color(
-                item.color.as_deref(),
-                true,
-            );
-            key.yuv_mode = item.texture.yuv_mode();
-            if !item.texture.samples_as_opaque() {
-                key.alpha_mode = item.alpha_mode;
-            }
-            let program = if key.selects_current_shader() {
-                identity
-            } else {
-                match self.texture_program_for(key) {
-                    Ok(program) => program,
-                    Err(error) => {
-                        log::error!("color texture shader is unavailable: {error}");
-                        continue;
-                    }
-                }
-            };
             let Some(item_bounds) = RectI::new(item.x, item.y, item.width, item.height) else {
                 continue;
             };
@@ -469,6 +465,31 @@ impl GlesDraw<'_> {
             if clipped_damage.is_empty() {
                 continue;
             }
+            let Some((texture_target, texture_name)) =
+                gl_texture_binding(item.texture.as_ref(), self.device_id)
+            else {
+                continue;
+            };
+            let is_external = texture_target == gl::TEXTURE_EXTERNAL_OES as gl::Enum;
+            let mut key = crate::render::color_pipeline::TexturePipelineKey::from_color(
+                item.color.as_deref(),
+                true,
+            );
+            key.yuv_mode = item.texture.yuv_mode();
+            if !item.texture.samples_as_opaque() {
+                key.alpha_mode = item.alpha_mode;
+            }
+            let program = if !is_external && key.selects_current_shader() {
+                identity
+            } else {
+                match self.texture_program_for(key, is_external) {
+                    Ok(program) => program,
+                    Err(error) => {
+                        log::error!("color texture shader is unavailable: {error}");
+                        continue;
+                    }
+                }
+            };
             let transform = crate::transform::project_box(
                 item.x as f32,
                 item.y as f32,
@@ -489,11 +510,8 @@ impl GlesDraw<'_> {
                 } else {
                     gl::Disable(gl::BLEND as _);
                 }
-                let Some(texture_name) = gl_texture_name(item.texture.as_ref(), self.device_id)
-                else {
-                    continue;
-                };
-                gl::BindTexture(gl::TEXTURE_2D as _, texture_name);
+                gl::BindTexture(texture_target, texture_name);
+                bound_external |= is_external;
                 if key.yuv_mode != 0 {
                     let Some(chroma) = gl_chroma_name(item.texture.as_ref(), self.device_id) else {
                         log::error!("yuv texture is missing its chroma plane");
@@ -506,55 +524,68 @@ impl GlesDraw<'_> {
                 if program.program != identity.program {
                     gl::UseProgram(program.program);
                     gl::Uniform1i(program.sampler_location, 0);
-                    gl::EnableVertexAttribArray(program.position_location);
-                    gl::EnableVertexAttribArray(program.texcoord_location);
-                    let color =
-                        crate::render::color_pipeline::color_uniforms(item.color.as_deref());
-                    gl::Uniform4fv(program.color_matrix_0, 1, color.matrix[0].as_ptr());
-                    gl::Uniform4fv(program.color_matrix_1, 1, color.matrix[1].as_ptr());
-                    gl::Uniform4fv(program.color_matrix_2, 1, color.matrix[2].as_ptr());
-                    gl::Uniform1f(program.src_bt1886_lb_over_lw, color.src_bt1886_lb_over_lw);
-                    gl::Uniform1f(program.dst_bt1886_lb_over_lw, color.dst_bt1886_lb_over_lw);
-                    gl::Uniform1f(program.src_power_exponent, color.src_power_exponent);
-                    gl::Uniform1f(program.dst_power_exponent, color.dst_power_exponent);
-                    if key.yuv_mode != 0 {
-                        let size = item.texture.yuv_size();
-                        let yuv = if let Some(yuv) = item.yuv {
-                            yuv
-                        } else {
-                            crate::color::ColorRepresentation::default().yuv_conversion(
-                                key.yuv_mode == crate::render::color_pipeline::YUV_BT709_LIMITED_10,
-                            )
-                        };
-                        gl::Uniform1i(program.uv_sampler_location, 1);
-                        gl::Uniform2f(program.yuv_size_location, size[0], size[1]);
-                        gl::Uniform2f(program.yuv_site_location, yuv.site[0], yuv.site[1]);
-                        gl::Uniform4fv(program.yuv_row0, 1, yuv.rows[0].as_ptr());
-                        gl::Uniform4fv(program.yuv_row1, 1, yuv.rows[1].as_ptr());
-                        gl::Uniform4fv(program.yuv_row2, 1, yuv.rows[2].as_ptr());
+                    if !key.selects_current_shader() {
+                        let color =
+                            crate::render::color_pipeline::color_uniforms(item.color.as_deref());
+                        gl::Uniform4fv(program.color_matrix_0, 1, color.matrix[0].as_ptr());
+                        gl::Uniform4fv(program.color_matrix_1, 1, color.matrix[1].as_ptr());
+                        gl::Uniform4fv(program.color_matrix_2, 1, color.matrix[2].as_ptr());
+                        gl::Uniform1f(program.src_bt1886_lb_over_lw, color.src_bt1886_lb_over_lw);
+                        gl::Uniform1f(program.dst_bt1886_lb_over_lw, color.dst_bt1886_lb_over_lw);
+                        gl::Uniform1f(program.src_power_exponent, color.src_power_exponent);
+                        gl::Uniform1f(program.dst_power_exponent, color.dst_power_exponent);
+                        if key.yuv_mode != 0 {
+                            let size = item.texture.yuv_size();
+                            let yuv = if let Some(yuv) = item.yuv {
+                                yuv
+                            } else {
+                                crate::color::ColorRepresentation::default().yuv_conversion(
+                                    key.yuv_mode
+                                        == crate::render::color_pipeline::YUV_BT709_LIMITED_10,
+                                )
+                            };
+                            gl::Uniform1i(program.uv_sampler_location, 1);
+                            gl::Uniform2f(program.yuv_size_location, size[0], size[1]);
+                            gl::Uniform2f(program.yuv_site_location, yuv.site[0], yuv.site[1]);
+                            gl::Uniform4fv(program.yuv_row0, 1, yuv.rows[0].as_ptr());
+                            gl::Uniform4fv(program.yuv_row1, 1, yuv.rows[1].as_ptr());
+                            gl::Uniform4fv(program.yuv_row2, 1, yuv.rows[2].as_ptr());
+                        }
+                        gl::Uniform1f(program.tonemap_max, color.tonemap_max);
+                        gl::Uniform1f(program.tonemap_dst_max, color.tonemap_dst_max);
+                        gl::Uniform1f(program.tonemap_dst_min, color.tonemap_dst_min);
+                        gl::Uniform1f(program.tonemap_dst_ref, color.tonemap_dst_ref);
+                        gl::Uniform4fv(
+                            program.tonemap_to_lms_0,
+                            1,
+                            color.tonemap_to_lms[0].as_ptr(),
+                        );
+                        gl::Uniform4fv(
+                            program.tonemap_to_lms_1,
+                            1,
+                            color.tonemap_to_lms[1].as_ptr(),
+                        );
+                        gl::Uniform4fv(
+                            program.tonemap_to_lms_2,
+                            1,
+                            color.tonemap_to_lms[2].as_ptr(),
+                        );
+                        gl::Uniform4fv(
+                            program.tonemap_from_lms_0,
+                            1,
+                            color.tonemap_from_lms[0].as_ptr(),
+                        );
+                        gl::Uniform4fv(
+                            program.tonemap_from_lms_1,
+                            1,
+                            color.tonemap_from_lms[1].as_ptr(),
+                        );
+                        gl::Uniform4fv(
+                            program.tonemap_from_lms_2,
+                            1,
+                            color.tonemap_from_lms[2].as_ptr(),
+                        );
                     }
-                    gl::Uniform1f(program.tonemap_max, color.tonemap_max);
-                    gl::Uniform1f(program.tonemap_dst_max, color.tonemap_dst_max);
-                    gl::Uniform1f(program.tonemap_dst_min, color.tonemap_dst_min);
-                    gl::Uniform1f(program.tonemap_dst_ref, color.tonemap_dst_ref);
-                    gl::Uniform4fv(program.tonemap_to_lms_0, 1, color.tonemap_to_lms[0].as_ptr());
-                    gl::Uniform4fv(program.tonemap_to_lms_1, 1, color.tonemap_to_lms[1].as_ptr());
-                    gl::Uniform4fv(program.tonemap_to_lms_2, 1, color.tonemap_to_lms[2].as_ptr());
-                    gl::Uniform4fv(
-                        program.tonemap_from_lms_0,
-                        1,
-                        color.tonemap_from_lms[0].as_ptr(),
-                    );
-                    gl::Uniform4fv(
-                        program.tonemap_from_lms_1,
-                        1,
-                        color.tonemap_from_lms[1].as_ptr(),
-                    );
-                    gl::Uniform4fv(
-                        program.tonemap_from_lms_2,
-                        1,
-                        color.tonemap_from_lms[2].as_ptr(),
-                    );
                 }
                 gl::UniformMatrix3fv(program.transform_location, 1, 0, transform.as_ptr());
                 gl::UniformMatrix3fv(program.tex_transform_location, 1, 0, tex_transform.as_ptr());
@@ -671,7 +702,7 @@ impl GlesDraw<'_> {
                     }
                 }
                 gl::VertexAttribPointer(
-                    program.position_location,
+                    TEXTURE_ATTR_POSITION,
                     2,
                     gl::FLOAT as _,
                     0,
@@ -679,7 +710,7 @@ impl GlesDraw<'_> {
                     vertices.as_ptr().cast(),
                 );
                 gl::VertexAttribPointer(
-                    program.texcoord_location,
+                    TEXTURE_ATTR_TEXCOORD,
                     2,
                     gl::FLOAT as _,
                     0,
@@ -698,8 +729,6 @@ impl GlesDraw<'_> {
                 }
                 gl::Disable(gl::SCISSOR_TEST as _);
                 if program.program != identity.program {
-                    gl::DisableVertexAttribArray(program.position_location);
-                    gl::DisableVertexAttribArray(program.texcoord_location);
                     gl::UseProgram(identity.program);
                 }
             }
@@ -707,9 +736,12 @@ impl GlesDraw<'_> {
 
         unsafe {
             gl::BindTexture(gl::TEXTURE_2D as _, 0);
+            if bound_external {
+                gl::BindTexture(gl::TEXTURE_EXTERNAL_OES as _, 0);
+            }
             gl::Disable(gl::BLEND as _);
-            gl::DisableVertexAttribArray(identity.position_location);
-            gl::DisableVertexAttribArray(identity.texcoord_location);
+            gl::DisableVertexAttribArray(TEXTURE_ATTR_POSITION);
+            gl::DisableVertexAttribArray(TEXTURE_ATTR_TEXCOORD);
             gl::UseProgram(0);
         }
     }
@@ -1443,15 +1475,16 @@ fn create_texture_program_from(fragment_source: &str) -> Result<TextureProgram, 
     let vertex_source = include_str!("../../shaders/texture_clip.vert");
     let vertex_shader = compile_shader(gl::VERTEX_SHADER as _, vertex_source)?;
     let fragment_shader = compile_shader(gl::FRAGMENT_SHADER as _, fragment_source)?;
-    let program = link_program(vertex_shader, fragment_shader, "texture program")?;
+    let program = link_program_with_attribs(
+        vertex_shader,
+        fragment_shader,
+        "texture program",
+        &[(TEXTURE_ATTR_POSITION, c"a_position"), (TEXTURE_ATTR_TEXCOORD, c"a_texcoord")],
+    )?;
     Ok(TextureProgram {
         program,
-        position_location: unsafe {
-            gl::GetAttribLocation(program, b"a_position\0".as_ptr().cast()) as gl::Uint
-        },
-        texcoord_location: unsafe {
-            gl::GetAttribLocation(program, b"a_texcoord\0".as_ptr().cast()) as gl::Uint
-        },
+        position_location: TEXTURE_ATTR_POSITION,
+        texcoord_location: TEXTURE_ATTR_TEXCOORD,
         sampler_location: unsafe {
             gl::GetUniformLocation(program, b"u_texture\0".as_ptr().cast())
         },
@@ -1726,10 +1759,22 @@ fn link_program(
     fragment_shader: gl::Uint,
     label: &str,
 ) -> Result<gl::Uint, String> {
+    link_program_with_attribs(vertex_shader, fragment_shader, label, &[])
+}
+
+fn link_program_with_attribs(
+    vertex_shader: gl::Uint,
+    fragment_shader: gl::Uint,
+    label: &str,
+    attribs: &[(gl::Uint, &std::ffi::CStr)],
+) -> Result<gl::Uint, String> {
     let program = unsafe { gl::CreateProgram() };
     unsafe {
         gl::AttachShader(program, vertex_shader);
         gl::AttachShader(program, fragment_shader);
+        for &(location, name) in attribs {
+            gl::BindAttribLocation(program, location, name.as_ptr());
+        }
         gl::LinkProgram(program);
         gl::DeleteShader(vertex_shader);
         gl::DeleteShader(fragment_shader);
@@ -1911,6 +1956,7 @@ mod tests {
         let texture = super::super::import::GlTexture {
             image: None,
             texture: 7,
+            target: khronos_types::gl::TEXTURE_2D as _,
             delete_on_drop: false,
             device_id,
             samples_as_opaque: false,

@@ -7,7 +7,11 @@ precision highp float;
 #endif
 varying vec2 v_texcoord;
 varying vec2 v_local_position;
+#ifdef EXTERNAL_TEXTURE
+uniform samplerExternalOES u_texture;
+#else
 uniform highp sampler2D u_texture;
+#endif
 uniform int u_clip_mode;
 uniform vec4 u_clip_outer_rect;
 uniform vec4 u_clip_inner_rect;

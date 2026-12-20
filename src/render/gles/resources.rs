@@ -259,10 +259,16 @@ pub(super) struct ShadowProgram {
     pub(super) shadow_power_location: gl::Int,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(super) struct GlesTextureProgramKey {
+    pub(super) pipeline: TexturePipelineKey,
+    pub(super) external: bool,
+}
+
 /// Programs compiled once per GLES device and shared by that device's swapchain buffers.
 #[derive(Debug)]
 pub(super) struct GlesPrograms {
-    pub(super) texture: RefCell<HashMap<TexturePipelineKey, Result<TextureProgram, String>>>,
+    pub(super) texture: RefCell<HashMap<GlesTextureProgramKey, Result<TextureProgram, String>>>,
     pub(super) blur: OnceCell<Result<BlurProgram, String>>,
     pub(super) border: OnceCell<Result<BorderProgram, String>>,
     pub(super) shadow: OnceCell<Result<ShadowProgram, String>>,
