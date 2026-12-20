@@ -2660,6 +2660,7 @@ pub struct ConnectorInUse {
     pub connector: Connector,
     planes: Vec<Plane>,
     primary_plane_index: usize,
+    cursor_plane_index: Option<usize>,
 }
 
 impl ConnectorInUse {
@@ -2682,10 +2683,7 @@ impl ConnectorInUse {
     }
 
     pub fn cursor_plane(&self) -> Option<&Plane> {
-        self.planes.iter().find(|plane| {
-            matches!(plane.kind, PlaneType::Cursor)
-                && plane.formats.contains_key(&DrmFourcc::Argb8888)
-        })
+        self.cursor_plane_index.map(|index| &self.planes[index])
     }
 
     /// The connector was already lit on this CRTC when it was probed, so the first
@@ -5856,8 +5854,20 @@ impl Drm {
             })
             .map(|(handle, crtc)| (*handle, crtc.clone()))
             .collect();
+        let mut claimed_planes: HashSet<plane::Handle> = HashSet::new();
+        for output in existing.values() {
+            claimed_planes.insert(output.in_use.planes[output.in_use.primary_plane_index].handle);
+            if let Some(cursor) = output.in_use.cursor_plane() {
+                claimed_planes.insert(cursor.handle);
+            }
+        }
         let mut outputs = BTreeMap::new();
-        let selected = Self::find_valid_connectors(&connectors, &crtcs, &drm_resources.planes);
+        let selected = Self::find_valid_connectors(
+            &connectors,
+            &crtcs,
+            &drm_resources.planes,
+            &claimed_planes,
+        );
         Self::reset_stale_pipelines(drm, drm_resources, &crtcs, &selected);
         for in_use in selected {
             let drm_crtc_id = in_use.crtc_id();
@@ -6286,26 +6296,56 @@ impl Drm {
         connectors: &BTreeMap<connector::Handle, Connector>,
         crtcs: &BTreeMap<crtc::Handle, Crtc>,
         planes: &BTreeMap<plane::Handle, Plane>,
+        claimed_planes: &HashSet<plane::Handle>,
     ) -> Vec<ConnectorInUse> {
-        let primary_plane_index = |planes: &[Plane]| {
-            planes.iter().position(|plane| {
-                let PlaneType::Primary = plane.kind else { return false };
-                plane.formats.contains_key(&DrmFourcc::Xrgb8888)
+        let plane_id = |handle: plane::Handle| -> u32 {
+            let raw: control::RawResourceHandle = handle.into();
+            raw.into()
+        };
+        let has_unclaimed_primary = |crtc: &Crtc| {
+            crtc.possible_planes.iter().any(|handle| {
+                !claimed_planes.contains(handle)
+                    && planes.get(handle).is_some_and(|plane| {
+                        let PlaneType::Primary = plane.kind else { return false };
+                        plane.formats.contains_key(&DrmFourcc::Xrgb8888)
+                    })
             })
         };
-        let crtc_planes = |crtc: &Crtc| {
-            crtc.possible_planes
-                .iter()
-                .filter_map(|handle| planes.get(handle).cloned())
-                .collect::<Vec<_>>()
-        };
+        let plane_choice =
+            |crtc: &Crtc, kind: PlaneType, fourcc: DrmFourcc, claimed: &HashSet<plane::Handle>| {
+                let mut candidates: Vec<plane::Handle> = crtc
+                    .possible_planes
+                    .iter()
+                    .copied()
+                    .filter(|handle| {
+                        !claimed.contains(handle)
+                            && planes.get(handle).is_some_and(|plane| {
+                                plane.kind == kind && plane.formats.contains_key(&fourcc)
+                            })
+                    })
+                    .collect();
+                candidates.sort_by_key(|handle| {
+                    let plane = &planes[handle];
+                    (
+                        plane.crtc_handle != Some(crtc.handle),
+                        plane.crtc_handle.is_some(),
+                        plane_id(*handle),
+                    )
+                });
+                let current = candidates.iter().copied().find(|handle| {
+                    planes
+                        .get(handle)
+                        .is_some_and(|p| p.crtc_handle == Some(crtc.handle))
+                });
+                CrtcChoice { current, candidates }
+            };
 
         let connected: Vec<&Connector> = connectors
             .values()
             .filter(|connector| matches!(connector.state, connector::State::Connected))
             .collect();
         // A CRTC that is off is as good as a lit one: the first commit is then a full
-        // modeset. Only a CRTC without a usable primary plane is left out.
+        // modeset. Only a CRTC without an unclaimed usable primary plane is left out.
         let choices: Vec<CrtcChoice<crtc::Handle>> = connected
             .iter()
             .map(|connector| CrtcChoice {
@@ -6314,29 +6354,86 @@ impl Drm {
                     .crtcs
                     .iter()
                     .copied()
-                    .filter(|handle| {
-                        crtcs
-                            .get(handle)
-                            .is_some_and(|crtc| primary_plane_index(&crtc_planes(crtc)).is_some())
-                    })
+                    .filter(|handle| crtcs.get(handle).is_some_and(has_unclaimed_primary))
                     .collect(),
             })
             .collect();
 
-        let mut outputs = Vec::new();
-        for (connector, crtc) in connected.into_iter().zip(assign_crtcs(&choices)) {
-            let Some(crtc) = crtc.and_then(|handle| crtcs.get(&handle)) else {
-                continue;
-            };
-            let planes = crtc_planes(crtc);
-            let Some(primary_plane_index) = primary_plane_index(&planes) else {
-                continue;
-            };
+        let matched: Vec<(&Connector, &Crtc)> = connected
+            .into_iter()
+            .zip(assign_crtcs(&choices))
+            .filter_map(|(connector, crtc)| {
+                crtc.and_then(|handle| crtcs.get(&handle))
+                    .map(|crtc| (connector, crtc))
+            })
+            .collect();
+
+        // Pass 1: Bipartite primary-plane matching so constrained CRTCs are not starved.
+        let primary_choices: Vec<CrtcChoice<plane::Handle>> = matched
+            .iter()
+            .map(|(_, crtc)| {
+                plane_choice(crtc, PlaneType::Primary, DrmFourcc::Xrgb8888, claimed_planes)
+            })
+            .collect();
+        let mut claimed = claimed_planes.clone();
+        let with_primary: Vec<(&Connector, &Crtc, plane::Handle)> = matched
+            .into_iter()
+            .zip(assign_crtcs(&primary_choices))
+            .filter_map(|((connector, crtc), primary)| {
+                primary.map(|primary_handle| {
+                    claimed.insert(primary_handle);
+                    (connector, crtc, primary_handle)
+                })
+            })
+            .collect();
+
+        // Pass 2: Bipartite cursor-plane matching across surviving CRTCs.
+        let cursor_choices: Vec<CrtcChoice<plane::Handle>> = with_primary
+            .iter()
+            .map(|(_, crtc, _)| {
+                plane_choice(crtc, PlaneType::Cursor, DrmFourcc::Argb8888, &claimed)
+            })
+            .collect();
+        let cursor_assignments = assign_crtcs(&cursor_choices);
+        for handle in cursor_assignments.iter().flatten() {
+            claimed.insert(*handle);
+        }
+
+        // Pass 3: Assemble CRTC-scoped owned + stale attached planes sorted by handle ID.
+        let mut outputs = Vec::with_capacity(with_primary.len());
+        for ((connector, crtc, primary_handle), cursor_handle) in
+            with_primary.into_iter().zip(cursor_assignments)
+        {
+            let mut plane_handles = vec![primary_handle];
+            if let Some(cursor) = cursor_handle {
+                plane_handles.push(cursor);
+            }
+            plane_handles.extend(crtc.possible_planes.iter().copied().filter(|handle| {
+                !claimed.contains(handle)
+                    && planes
+                        .get(handle)
+                        .is_some_and(|plane| plane.crtc_handle == Some(crtc.handle))
+            }));
+            let mut output_planes: Vec<Plane> = plane_handles
+                .into_iter()
+                .filter_map(|handle| planes.get(&handle).cloned())
+                .collect();
+            output_planes.sort_by_key(|plane| plane_id(plane.handle));
+            let primary_plane_index = output_planes
+                .iter()
+                .position(|plane| plane.handle == primary_handle)
+                .expect("claimed primary plane must be in output planes");
+            let cursor_plane_index = cursor_handle.and_then(|handle| {
+                output_planes
+                    .iter()
+                    .position(|plane| plane.handle == handle)
+            });
             outputs.push(ConnectorInUse {
                 crtc: crtc.clone(),
                 connector: connector.clone(),
-                planes,
+                planes: output_planes,
                 primary_plane_index,
+                cursor_plane_index,
             });
         }
 
@@ -18111,7 +18208,7 @@ mod crtc_assignment_tests {
             .map(|(index, (id, active))| test_crtc(*id, index, *active, id + 100))
             .collect();
         let connectors: BTreeMap<_, _> = connectors.into_iter().collect();
-        Drm::find_valid_connectors(&connectors, &crtcs, &planes)
+        Drm::find_valid_connectors(&connectors, &crtcs, &planes, &HashSet::new())
             .iter()
             .map(|in_use| (u32::from(raw_handle(in_use.connector.handler)), in_use.crtc_id()))
             .collect()
@@ -18130,7 +18227,7 @@ mod crtc_assignment_tests {
         let connectors: BTreeMap<_, _> = [test_connector(7, Connected, &[40], Some(40))]
             .into_iter()
             .collect();
-        let selected = Drm::find_valid_connectors(&connectors, &crtcs, &planes);
+        let selected = Drm::find_valid_connectors(&connectors, &crtcs, &planes, &HashSet::new());
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].crtc_id(), 40);
         assert!(!selected[0].inherits_live_crtc());
@@ -18140,7 +18237,10 @@ mod crtc_assignment_tests {
         let connectors: BTreeMap<_, _> = [test_connector(7, Connected, &[40], None)]
             .into_iter()
             .collect();
-        assert_eq!(Drm::find_valid_connectors(&connectors, &crtcs, &planes).len(), 1);
+        assert_eq!(
+            Drm::find_valid_connectors(&connectors, &crtcs, &planes, &HashSet::new()).len(),
+            1
+        );
     }
 
     #[test]
@@ -18157,7 +18257,7 @@ mod crtc_assignment_tests {
         let connectors: BTreeMap<_, _> = [test_connector(7, Connected, &[40, 41], Some(41))]
             .into_iter()
             .collect();
-        let selected = Drm::find_valid_connectors(&connectors, &crtcs, &planes);
+        let selected = Drm::find_valid_connectors(&connectors, &crtcs, &planes, &HashSet::new());
         assert_eq!(selected[0].crtc_id(), 41);
         assert!(selected[0].inherits_live_crtc());
         assert!(crtcs_to_reset(&selected).is_empty());
@@ -18204,7 +18304,7 @@ mod crtc_assignment_tests {
         ]
         .into_iter()
         .collect();
-        let selected = Drm::find_valid_connectors(&connectors, &crtcs, &planes);
+        let selected = Drm::find_valid_connectors(&connectors, &crtcs, &planes, &HashSet::new());
         assert_eq!(crtcs_to_reset(&selected), BTreeSet::from([crtc_handle(40), crtc_handle(41)]));
     }
 
@@ -18285,8 +18385,13 @@ mod crtc_assignment_tests {
         );
         let (_, crtc) = test_crtc(40, 0, false, 140);
         let (_, connector) = test_connector(7, connector::State::Connected, &[40], None);
-        let in_use =
-            ConnectorInUse { crtc, connector, planes: vec![plane], primary_plane_index: 0 };
+        let in_use = ConnectorInUse {
+            crtc,
+            connector,
+            planes: vec![plane],
+            primary_plane_index: 0,
+            cursor_plane_index: None,
+        };
 
         assert_eq!(
             in_use.primary_plane_modifiers(DrmFourcc::Xrgb8888),
@@ -18326,6 +18431,127 @@ mod crtc_assignment_tests {
         );
         assert_eq!(intersect_scanout_modifiers(&[custom.0], &wildcard), vec![custom]);
         assert!(intersect_scanout_modifiers(&[], &wildcard).is_empty());
+    }
+
+    fn test_typed_plane(
+        id: u32,
+        kind: PlaneType,
+        fourcc: DrmFourcc,
+        crtc_handle: Option<crtc::Handle>,
+    ) -> (plane::Handle, Plane) {
+        let (handle, mut plane) = test_primary_plane(id);
+        plane.kind = kind;
+        plane.crtc_handle = crtc_handle;
+        plane.formats = HashMap::from([(
+            fourcc,
+            PlaneFormat {
+                format: known_format(fourcc).unwrap().clone(),
+                modifiers: BTreeSet::from([Modifier::INVALID]),
+            },
+        )]);
+        (handle, plane)
+    }
+
+    #[test]
+    fn shared_primary_and_cursor_planes_are_claimed_disjointly_across_crtcs() {
+        use connector::State::Connected;
+
+        let p0 = plane::Handle::from(raw(100));
+        let p1 = plane::Handle::from(raw(101));
+        let c0 = plane::Handle::from(raw(200));
+        let o0 = plane::Handle::from(raw(300));
+        let planes: BTreeMap<_, _> = [
+            test_primary_plane(100),
+            test_primary_plane(101),
+            test_typed_plane(200, PlaneType::Cursor, DrmFourcc::Argb8888, None),
+            test_typed_plane(300, PlaneType::Overlay, DrmFourcc::Xrgb8888, Some(crtc_handle(40))),
+        ]
+        .into_iter()
+        .collect();
+
+        let (_, mut crtc0) = test_crtc(40, 0, false, 100);
+        crtc0.possible_planes = HashSet::from([p0, p1, c0, o0]);
+        let (_, mut crtc1) = test_crtc(41, 1, false, 100);
+        crtc1.possible_planes = HashSet::from([p0, c0, o0]);
+        let crtcs: BTreeMap<_, _> = [(crtc0.handle, crtc0), (crtc1.handle, crtc1)]
+            .into_iter()
+            .collect();
+
+        let connectors: BTreeMap<_, _> =
+            [test_connector(7, Connected, &[40], None), test_connector(8, Connected, &[41], None)]
+                .into_iter()
+                .collect();
+
+        let selected = Drm::find_valid_connectors(&connectors, &crtcs, &planes, &HashSet::new());
+        assert_eq!(selected.len(), 2);
+
+        let out0 = selected
+            .iter()
+            .find(|o| o.crtc_id() == 40)
+            .expect("CRTC 40 selected");
+        let out1 = selected
+            .iter()
+            .find(|o| o.crtc_id() == 41)
+            .expect("CRTC 41 selected");
+
+        // CRTC 0 accepts {P0, P1} while CRTC 1 accepts only {P0}, so bipartite matching assigns
+        // CRTC 0 -> P1 and CRTC 1 -> P0 with zero starvation.
+        assert_eq!(out0.primary_plane().0.handle, p1);
+        assert_eq!(out1.primary_plane().0.handle, p0);
+
+        // Only one output can claim the single shared cursor plane.
+        let cursor_claims: Vec<plane::Handle> = selected
+            .iter()
+            .filter_map(|o| o.cursor_plane().map(|p| p.handle))
+            .collect();
+        assert_eq!(cursor_claims, vec![c0]);
+
+        // CRTC 1's planes must NOT include CRTC 0's primary, CRTC 0's attached overlay, or an
+        // unclaimed cursor plane if CRTC 0 owns it (and vice versa).
+        let handles0: HashSet<plane::Handle> = out0.planes.iter().map(|p| p.handle).collect();
+        let handles1: HashSet<plane::Handle> = out1.planes.iter().map(|p| p.handle).collect();
+        assert!(handles0.is_disjoint(&handles1));
+        assert!(handles0.contains(&o0));
+        assert!(!handles1.contains(&p1));
+        assert!(!handles1.contains(&o0));
+    }
+
+    #[test]
+    fn hotplug_excludes_planes_already_claimed_by_existing_outputs() {
+        use connector::State::Connected;
+
+        let p0 = plane::Handle::from(raw(100));
+        let p2 = plane::Handle::from(raw(102));
+        let c0 = plane::Handle::from(raw(200));
+        let c2 = plane::Handle::from(raw(202));
+        let planes: BTreeMap<_, _> = [
+            test_primary_plane(100),
+            test_primary_plane(102),
+            test_typed_plane(200, PlaneType::Cursor, DrmFourcc::Argb8888, None),
+            test_typed_plane(202, PlaneType::Cursor, DrmFourcc::Argb8888, None),
+        ]
+        .into_iter()
+        .collect();
+
+        // CRTC 41 shares P0 and C0 with an already-live CRTC 40; CRTC 42 has free P2 and C2.
+        let (_, mut crtc1) = test_crtc(41, 1, false, 100);
+        crtc1.possible_planes = HashSet::from([p0, c0]);
+        let (_, mut crtc2) = test_crtc(42, 2, false, 102);
+        crtc2.possible_planes = HashSet::from([p2, c2]);
+        let crtcs: BTreeMap<_, _> = [(crtc1.handle, crtc1), (crtc2.handle, crtc2)]
+            .into_iter()
+            .collect();
+
+        let connectors: BTreeMap<_, _> = [test_connector(8, Connected, &[41, 42], None)]
+            .into_iter()
+            .collect();
+        let claimed = HashSet::from([p0, c0]);
+
+        let selected = Drm::find_valid_connectors(&connectors, &crtcs, &planes, &claimed);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].crtc_id(), 42);
+        assert_eq!(selected[0].primary_plane().0.handle, p2);
+        assert_eq!(selected[0].cursor_plane().map(|p| p.handle), Some(c2));
     }
 }
 
