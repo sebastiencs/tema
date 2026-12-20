@@ -1,7 +1,7 @@
 use crate::{
     config::RendererSelection,
     gbm::GbmDevice,
-    render::{gles::GlesRenderer, vulkan::VulkanRenderer, Renderer},
+    render::{amdgpu::AmdGpuRenderer, gles::GlesRenderer, vulkan::VulkanRenderer, Renderer},
 };
 
 /// Build the renderer for one allocator.
@@ -19,6 +19,7 @@ pub fn create_renderer(
     match selection {
         RendererSelection::OpenGl => open_gl(selection, gbm),
         RendererSelection::Vulkan => vulkan(selection, gbm),
+        RendererSelection::AmdGpu => amdgpu(selection, gbm),
         RendererSelection::Auto => match open_gl(selection, gbm) {
             Ok(renderer) => Ok(renderer),
             Err(opengl_error) => {
@@ -40,4 +41,35 @@ fn vulkan(selection: RendererSelection, gbm: &GbmDevice) -> Result<Box<dyn Rende
     let renderer = VulkanRenderer::from_drm(gbm)?;
     log::info!("using vulkan renderer for selection {selection} on {}", gbm.describe_node());
     Ok(Box::new(renderer))
+}
+
+fn amdgpu(selection: RendererSelection, gbm: &GbmDevice) -> Result<Box<dyn Renderer>, String> {
+    let renderer = AmdGpuRenderer::from_drm(gbm)?;
+    log::info!("using amdgpu renderer for selection {selection} on {}", gbm.describe_node());
+    Ok(Box::new(renderer))
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::{
+            drm::{node::open_matching_render_node, DrmFd},
+            render::{amdgpu::open_test_navi31, GraphicsApi},
+        },
+    };
+
+    #[test]
+    fn create_renderer_amdgpu_selection_opens_gfx1100() {
+        let Some(dev) = open_test_navi31() else {
+            return;
+        };
+        let render_fd =
+            open_matching_render_node(dev.raw_fd()).expect("open matching render node for GBM");
+        let drm = DrmFd::from_owned(render_fd);
+        let gbm = GbmDevice::new(&drm).expect("create GbmDevice");
+        let renderer =
+            create_renderer(RendererSelection::AmdGpu, &gbm).expect("create AmdGpuRenderer");
+        assert_eq!(renderer.api(), GraphicsApi::AmdGpu);
+    }
 }
