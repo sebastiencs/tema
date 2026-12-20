@@ -21,12 +21,9 @@ use crate::{
     runner::Dispatcher,
     seat::{dispatch_client_event, SeatClientEvent},
     state::State,
-    wayland_objects::{
-        pointer_constraint::{
-            point_in_effective_region, sample_effective_point, ConstraintLifetime,
-            ConstraintStatus, SurfacePointerConstraint,
-        },
-        zwp_locked_pointer_v1::ZwpLockedPointerV1,
+    wayland_objects::pointer_constraint::{
+        point_in_effective_region, sample_effective_point, ConstraintLifetime, ConstraintStatus,
+        SurfacePointerConstraint,
     },
 };
 
@@ -225,8 +222,7 @@ pub(crate) fn release_pointer_lock_for_surface(
     }
 }
 
-pub(crate) fn release_grabbed_pointer_lock(
-    lock: &ZwpLockedPointerV1,
+pub(crate) fn release_pointer_lock(
     id: Resolved<ZwpLockedPointerV1Id>,
     state: &mut State,
     dispatcher: &mut Dispatcher,
@@ -240,12 +236,8 @@ pub(crate) fn release_grabbed_pointer_lock(
     else {
         return;
     };
-    let fields = LockFields {
-        id,
-        surface: lock.surface(),
-        lifetime: lock.lifetime(),
-        region: lock.region().cloned(),
-        hint: lock.committed_hint(),
+    let Some(fields) = active_lock_fields(state, seat) else {
+        return;
     };
     end_lock(state, dispatcher, seat, fields, release, None);
 }
@@ -397,7 +389,6 @@ mod tests {
     use crate::{
         clients::{Arguments, Client, ClientAction, ClientId, RawRequest, Resolved},
         input::{set_keyboard_focus, SurfaceFocus, SurfaceFocusPick, SurfaceRect},
-        object::Object,
         protocol_generated::{WlPointerId, WlSurfaceId, ZwpLockedPointerV1Id},
         region::{RectI, RegionSpec, RegionValue},
         runner::Dispatcher,
@@ -1056,11 +1047,11 @@ mod tests {
         focus_keyboard(&mut setup);
         {
             let mut client_dispatcher = setup.client.test_dispatcher(&mut setup.dispatcher);
-            let mut lock = setup
-                .state
-                .objects
-                .grab_object::<ZwpLockedPointerV1>(setup.lock.object_id());
-            lock.on_client_disconnect(&mut setup.client, &mut setup.state, &mut client_dispatcher);
+            setup.client.dispatch_disconnect_for_tests(
+                setup.lock.wayland_id(),
+                &mut setup.state,
+                &mut client_dispatcher,
+            );
         }
         assert!(setup.state.seats.seat0.active_pointer_lock.is_none());
         assert_eq!(lock_events(&setup.dispatcher, false), 0);
@@ -1099,10 +1090,13 @@ mod tests {
             let mut client_dispatcher = setup.client.test_dispatcher(&mut setup.dispatcher);
             client_dispatcher.set_requester_object_id_for_tests(setup.lock.wayland_id().into());
             setup
-                .state
-                .objects
-                .grab(setup.lock.object_id())
-                .on(&mut setup.client, &mut setup.state, request, &mut client_dispatcher)
+                .client
+                .dispatch_request_for_tests(
+                    setup.lock.wayland_id(),
+                    &mut setup.state,
+                    request,
+                    &mut client_dispatcher,
+                )
                 .unwrap();
         }
         assert!(setup.state.seats.seat0.active_pointer_lock.is_none());

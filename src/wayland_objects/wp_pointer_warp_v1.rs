@@ -1,9 +1,9 @@
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, RequestResult},
+    object::{RequestResult, WaylandObject},
     protocol_generated::{wp_pointer_warp_v1, Constants, NewId, WaylandId, WpPointerWarpV1Id},
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -39,13 +39,13 @@ pub struct WpPointerWarpV1 {
     id: WpPointerWarpV1Id,
 }
 
-impl Object for WpPointerWarpV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpPointerWarpV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -55,7 +55,12 @@ impl Object for WpPointerWarpV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             WarpPointer { surface, pointer, x, y, serial } => {
                 let surface = client.resolve_or_disconnect(surface, state, dispatcher)?;
@@ -85,6 +90,8 @@ impl Object for WpPointerWarpV1 {
     }
 }
 
+crate::object::impl_object_for_wayland!(WpPointerWarpV1);
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -93,7 +100,7 @@ mod tests {
         clients::{Arguments, Client, ClientId, ClientManagerAction, RawRequest},
         globals::{Global, Globals},
         input::SurfaceRect,
-        object::{Object, RequestResult},
+        object::RequestResult,
         protocol_generated::{Constants, NewId, WlPointerId, WlSurfaceId, WpPointerWarpV1Id},
         runner::Model,
         state::ObjectId,
@@ -154,7 +161,7 @@ mod tests {
 
     fn dispatch(
         fixture: &mut Fixture,
-        object: ObjectId,
+        _object: ObjectId,
         wire_id: u32,
         request_id: u16,
         words: &[u32],
@@ -162,8 +169,8 @@ mod tests {
         let request = request(wire_id, request_id, words);
         let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(wire_id.into());
-        fixture.state.objects.grab(object).on(
-            &mut fixture.client,
+        fixture.client.dispatch_request_for_tests(
+            wire_id,
             &mut fixture.state,
             request,
             &mut client_dispatcher,

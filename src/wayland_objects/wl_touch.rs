@@ -1,8 +1,8 @@
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
-    object::{Object, Parser, RequestResult},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{wl_touch, WaylandId, WlTouchId},
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -21,13 +21,13 @@ impl WlTouch {
     }
 }
 
-impl Object for WlTouch {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WlTouch {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -37,11 +37,18 @@ impl Object for WlTouch {
 
         match client.parse::<Self>(req, dispatcher)? {
             Release => {
-                if self.version >= wl_touch::RELEASE_SINCE {
-                    client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                if this.rref(state).version >= wl_touch::RELEASE_SINCE {
+                    client.delete_id(
+                        &WlDisplay::default(),
+                        state,
+                        dispatcher,
+                        this.wayland_id().into(),
+                    );
                 }
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WlTouch);

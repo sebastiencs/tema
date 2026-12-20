@@ -3,11 +3,11 @@ pub const KEY_REPEAT_DELAY: i32 = 250;
 
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{wl_keyboard, Array, WaylandId, WlKeyboardId, WlSurfaceId},
     seat::empty_keys,
     seats::SeatId,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
     xkb::{KeymapBlob, Xkb},
 };
@@ -34,13 +34,13 @@ impl WlKeyboard {
     }
 }
 
-impl Object for WlKeyboard {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WlKeyboard {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -50,17 +50,23 @@ impl Object for WlKeyboard {
 
         match client.parse::<Self>(req, dispatcher)? {
             Release => {
-                if let Some(keyboard) = client.resolve(self.id, state) {
-                    if state.seats.contains(self.seat) {
-                        state.seats[self.seat].unregister_keyboard(keyboard);
-                    }
+                let seat = this.rref(state).seat;
+                if state.seats.contains(seat) {
+                    state.seats[seat].unregister_keyboard(this);
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WlKeyboard);
 
 impl WlKeyboard {
     pub fn send_keymap(&self, xkb: &Xkb, dispatcher: &mut ClientDispatcher) {

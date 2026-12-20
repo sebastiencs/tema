@@ -15,9 +15,8 @@ use crate::{
     runner::Dispatcher,
     seat::{dispatch_client_event, SeatClientEvent},
     state::State,
-    wayland_objects::{
-        pointer_constraint::{ConstraintLifetime, ConstraintStatus, SurfacePointerConstraint},
-        zwp_confined_pointer_v1::ZwpConfinedPointerV1,
+    wayland_objects::pointer_constraint::{
+        ConstraintLifetime, ConstraintStatus, SurfacePointerConstraint,
     },
 };
 
@@ -182,8 +181,7 @@ pub(crate) fn release_pointer_confine_for_surface(
     }
 }
 
-pub(crate) fn release_grabbed_pointer_confine(
-    confine: &mut ZwpConfinedPointerV1,
+pub(crate) fn release_pointer_confine(
     id: Resolved<ZwpConfinedPointerV1Id>,
     state: &mut State,
     dispatcher: &mut Dispatcher,
@@ -197,21 +195,11 @@ pub(crate) fn release_grabbed_pointer_confine(
     else {
         return;
     };
-    let fields = ConfineFields {
-        id,
-        surface: confine.surface(),
-        lifetime: confine.lifetime(),
-        region: confine.region().cloned(),
+    let Some(fields) = confine_fields(state, id) else {
+        state.seats[seat].active_pointer_confine = None;
+        return;
     };
-    // The confine object is already grabbed by its request or disconnect handler.
-    // Updating it through the object map would trip the grab invariant, so the
-    // lifetime is applied on this reference. A later `mark_terminal` still wins
-    // when the client is going away.
-    confine.set_status(match fields.lifetime {
-        ConstraintLifetime::Oneshot => ConstraintStatus::Terminal,
-        ConstraintLifetime::Persistent => ConstraintStatus::Inactive,
-    });
-    end_confine(state, dispatcher, seat, fields, send_unconfined, false);
+    end_confine(state, dispatcher, seat, fields, send_unconfined, true);
 }
 
 /// `true` when no confinement is active, or when the surface-local `local` of
@@ -394,7 +382,6 @@ mod tests {
     use crate::{
         clients::{Client, ClientAction, ClientId, Resolved},
         input::{set_keyboard_focus, SurfaceFocus, SurfaceFocusPick, SurfaceRect},
-        object::Object,
         protocol_generated::{WlPointerId, WlSurfaceId, ZwpConfinedPointerV1Id},
         region::{RectI, RegionSpec, RegionValue},
         runner::Dispatcher,
@@ -822,12 +809,8 @@ mod tests {
         focus_keyboard(&mut setup);
         {
             let mut client_dispatcher = setup.client.test_dispatcher(&mut setup.dispatcher);
-            let mut confine = setup
-                .state
-                .objects
-                .grab_object::<ZwpConfinedPointerV1>(setup.confine.object_id());
-            confine.on_client_disconnect(
-                &mut setup.client,
+            setup.client.dispatch_disconnect_for_tests(
+                setup.confine.wayland_id(),
                 &mut setup.state,
                 &mut client_dispatcher,
             );

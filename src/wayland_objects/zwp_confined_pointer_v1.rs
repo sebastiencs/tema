@@ -1,12 +1,12 @@
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         zwp_confined_pointer_v1, WaylandId, WlPointerId, WlRegionId, WlSurfaceId,
         ZwpConfinedPointerV1Id,
     },
     region::RegionValue,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         pointer_constraint::{
             ConstraintLifetime, ConstraintStatus, PointerConstraintCore, SurfacePointerConstraint,
@@ -78,7 +78,6 @@ impl ZwpConfinedPointerV1 {
     }
 
     fn snapshot_region(
-        &self,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
@@ -93,13 +92,13 @@ impl ZwpConfinedPointerV1 {
     }
 }
 
-impl Object for ZwpConfinedPointerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpConfinedPointerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -109,24 +108,30 @@ impl Object for ZwpConfinedPointerV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                if let Some(resolved) = client.resolve(self.id, state) {
-                    crate::input::pointer_confine::release_grabbed_pointer_confine(
-                        &mut self, resolved, state, dispatcher, false,
-                    );
-                    if let Some(mut surface) = self.core.surface.try_ref_mut(state) {
-                        surface
-                            .clear_pointer_constraint(SurfacePointerConstraint::Confine(resolved));
-                    }
+                crate::input::pointer_confine::release_pointer_confine(
+                    this, state, dispatcher, false,
+                );
+                let surface = this.rref(state).core.surface;
+                if let Some(mut surface) = surface.try_ref_mut(state) {
+                    surface.clear_pointer_constraint(SurfacePointerConstraint::Confine(this));
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             SetRegion { region } => {
-                if self.core.status == ConstraintStatus::Terminal {
+                let (status, seat, surface) = {
+                    let confine = this.rref(state);
+                    (confine.core.status, confine.core.seat, confine.core.surface)
+                };
+                if status == ConstraintStatus::Terminal {
                     return Ok(());
                 }
-                let region = self.snapshot_region(client, state, dispatcher, region)?;
-                let seat = self.core.seat;
-                if let Some(mut surface) = self.core.surface.try_ref_mut(state) {
+                let region = Self::snapshot_region(client, state, dispatcher, region)?;
+                if let Some(mut surface) = surface.try_ref_mut(state) {
                     surface.set_pending_pointer_constraint_region(seat, region);
                 }
             }
@@ -135,23 +140,18 @@ impl Object for ZwpConfinedPointerV1 {
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        this: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
-        _dispatcher: &mut ClientDispatcher,
+        dispatcher: &mut ClientDispatcher,
     ) {
-        if let Some(resolved) = client.resolve(self.id, state) {
-            crate::input::pointer_confine::release_grabbed_pointer_confine(
-                self,
-                resolved,
-                state,
-                _dispatcher,
-                false,
-            );
-            if let Some(mut surface) = self.core.surface.try_ref_mut(state) {
-                surface.clear_pointer_constraint(SurfacePointerConstraint::Confine(resolved));
-            }
+        crate::input::pointer_confine::release_pointer_confine(this, state, dispatcher, false);
+        let surface = this.rref(state).core.surface;
+        if let Some(mut surface) = surface.try_ref_mut(state) {
+            surface.clear_pointer_constraint(SurfacePointerConstraint::Confine(this));
         }
-        self.core.mark_terminal();
+        this.ref_mut(state).core.mark_terminal();
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwpConfinedPointerV1);

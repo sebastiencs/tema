@@ -1,13 +1,13 @@
 use crate::{
-    clients::{Client, ClientDispatcher, EventWriter, RawRequest},
+    clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_keyboard, wl_seat, Constants as ProtocolConstants, NewId, WaylandId, WlPointerId,
         WlSeatId, WlTouchId,
     },
     seats::SeatId,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         wl_display::WlDisplay, wl_keyboard::WlKeyboard, wl_pointer::WlPointer, wl_touch::WlTouch,
     },
@@ -97,13 +97,13 @@ impl WlSeat {
     }
 }
 
-impl Object for WlSeat {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WlSeat {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -111,20 +111,25 @@ impl Object for WlSeat {
     ) -> RequestResult {
         use wl_seat::Request::*;
 
-        match client.parse::<Self>(req, dispatcher)? {
+        let request = client.parse::<Self>(req, dispatcher)?;
+        let (version, seat) = {
+            let seat_obj = this.rref(state);
+            (seat_obj.version, seat_obj.seat)
+        };
+        match request {
             GetPointer { id } => {
                 let id = WlPointerId::from(id);
-                let wl_pointer = WlPointer::new(id, self.version).on_seat(self.seat);
+                let wl_pointer = WlPointer::new(id, version).on_seat(seat);
                 let (pointer, _) = client.insert_object(state, wl_pointer);
-                if state.seats.contains(self.seat) {
-                    state.seats[self.seat].register_pointer(pointer);
+                if state.seats.contains(seat) {
+                    state.seats[seat].register_pointer(pointer);
                 }
             }
             GetKeyboard { id } => {
-                let wl_keyboard = WlKeyboard::new(id).on_seat(self.seat);
-                let live = state.seats.contains(self.seat);
+                let wl_keyboard = WlKeyboard::new(id).on_seat(seat);
+                let live = state.seats.contains(seat);
                 let keymap = if live {
-                    state.seats[self.seat]
+                    state.seats[seat]
                         .client_keymap(client.client_id())
                         .unwrap_or_else(|| state.xkb.keymap_blob())
                 } else {
@@ -132,36 +137,41 @@ impl Object for WlSeat {
                 };
                 wl_keyboard.send_keymap_blob(&keymap, dispatcher);
                 if live {
-                    state.seats[self.seat].remember_client_keymap(client.client_id(), keymap);
+                    state.seats[seat].remember_client_keymap(client.client_id(), keymap);
                 }
                 // `repeat_info` exists since wl_keyboard version 4; v1–v3 clients (e.g. weston
                 // simple-egl with wl_seat v1) have no listener slot and libwayland aborts.
-                if self.version >= wl_keyboard::REPEAT_INFO_SINCE {
+                if version >= wl_keyboard::REPEAT_INFO_SINCE {
                     wl_keyboard.send_repeat_info(dispatcher);
                 }
 
                 let (keyboard, _) = client.insert_object(state, wl_keyboard);
                 if live {
-                    state.seats[self.seat].register_keyboard(keyboard);
+                    state.seats[seat].register_keyboard(keyboard);
                 }
             }
             GetTouch { id } => {
                 // Touch is not advertised. The object stays inert so a client
                 // that asks anyway still has a valid id to release.
-                let version = self
-                    .version
-                    .min(<WlTouch as ProtocolConstants>::INTERFACE_VERSION);
+                let version = version.min(<WlTouch as ProtocolConstants>::INTERFACE_VERSION);
                 client.insert_object(state, WlTouch::new(id, version));
             }
             Release => {
-                finish_data_control_devices(client, state, dispatcher, self.id, self.seat);
-                finish_ext_data_control_devices(client, state, dispatcher, self.id, self.seat);
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                finish_data_control_devices(client, state, dispatcher, this.wayland_id(), seat);
+                finish_ext_data_control_devices(client, state, dispatcher, this.wayland_id(), seat);
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WlSeat);
 
 fn finish_data_control_devices(
     client: &mut Client,
@@ -267,7 +277,6 @@ mod tests {
         runner::Dispatcher,
         seats::SeatId,
         test_support::{state_for_tests, test_client_and_dispatcher},
-        wayland_objects::wl_touch::WlTouch,
     };
 
     use super::{WlSeat, WlSeatGlobal};
@@ -333,10 +342,13 @@ mod tests {
             arguments: Arguments::from_words(VecDeque::from([8])),
             fds: None,
         };
-        state
-            .objects
-            .grab(seat.object_id())
-            .on(&mut client, &mut state, request, &mut client_dispatcher)
+        client
+            .dispatch_request_for_tests(
+                seat.wayland_id(),
+                &mut state,
+                request,
+                &mut client_dispatcher,
+            )
             .unwrap();
         let pointer = client
             .resolve(WlPointerId::from(8), &state)
@@ -370,28 +382,32 @@ mod tests {
             arguments: Arguments::from_words(VecDeque::from([8])),
             fds: None,
         };
-        state
-            .objects
-            .grab(seat.object_id())
-            .on(&mut client, &mut state, request, &mut client_dispatcher)
+        client
+            .dispatch_request_for_tests(
+                seat.wayland_id(),
+                &mut state,
+                request,
+                &mut client_dispatcher,
+            )
             .unwrap();
         assert!(client.contains_object(WlTouchId::from(8), &state));
 
-        let touch = state
-            .objects
-            .iter()
-            .find_map(|(id, object)| object.downcast_ref::<WlTouch>().map(|_| id));
-        let touch = touch.expect("inert touch object");
+        let touch = client
+            .resolve(WlTouchId::from(8), &state)
+            .expect("inert touch object");
         let release = RawRequest {
             object_id: 8,
             request_id: 0,
             arguments: Arguments::from_words(VecDeque::new()),
             fds: None,
         };
-        state
-            .objects
-            .grab(touch)
-            .on(&mut client, &mut state, release, &mut client_dispatcher)
+        client
+            .dispatch_request_for_tests(
+                touch.wayland_id(),
+                &mut state,
+                release,
+                &mut client_dispatcher,
+            )
             .unwrap();
         assert!(!client.contains_object(WlTouchId::from(8), &state));
     }

@@ -1,10 +1,10 @@
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wp_cursor_shape_device_v1, WaylandId, WlPointerId, WpCursorShapeDeviceV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -38,13 +38,13 @@ impl WpCursorShapeDeviceV1 {
     }
 }
 
-impl Object for WpCursorShapeDeviceV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpCursorShapeDeviceV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -54,10 +54,19 @@ impl Object for WpCursorShapeDeviceV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             SetShape { serial, shape } => {
-                let DeviceKind::Pointer { pointer } = self.kind else {
+                let (kind, version) = {
+                    let device = this.rref(state);
+                    (device.kind, device.version)
+                };
+                let DeviceKind::Pointer { pointer } = kind else {
                     return Ok(());
                 };
                 if pointer.try_ref(state).is_none() {
@@ -69,10 +78,10 @@ impl Object for WpCursorShapeDeviceV1 {
                 if !state.seats[seat].pointer_cursor_request_allowed(client.client_id(), serial) {
                     return Ok(());
                 }
-                let Some(icon_names) = cursor_icon_names(shape, self.version) else {
+                let Some(icon_names) = cursor_icon_names(shape, version) else {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wp_cursor_shape_device_v1::Error::InvalidShape as u32,
                         "the specified cursor shape is invalid",
                     );
@@ -91,6 +100,8 @@ impl Object for WpCursorShapeDeviceV1 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WpCursorShapeDeviceV1);
 
 pub fn cursor_icon_names(shape: u32, version: u32) -> Option<&'static [&'static str]> {
     use wp_cursor_shape_device_v1::Shape;
@@ -182,7 +193,6 @@ mod tests {
             super::WpCursorShapeDeviceV1,
             crate::{
                 clients::{Arguments, Client, ClientId, RawRequest},
-                object::Object,
                 protocol_generated::{WlPointerId, WpCursorShapeDeviceV1Id},
                 runner::Dispatcher,
                 seats::SeatId,
@@ -209,10 +219,13 @@ mod tests {
             arguments: Arguments::from_words(VecDeque::from([1, 1])),
             fds: None,
         };
-        state
-            .objects
-            .grab(device.object_id())
-            .on(&mut client, &mut state, request, &mut client_dispatcher)
+        client
+            .dispatch_request_for_tests(
+                device.wayland_id(),
+                &mut state,
+                request,
+                &mut client_dispatcher,
+            )
             .unwrap();
         assert!(state.seats.tombstone_is_pristine());
     }

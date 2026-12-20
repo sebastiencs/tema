@@ -1,12 +1,12 @@
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         zwp_relative_pointer_manager_v1, Constants, NewId, WaylandId, WlPointerId,
         ZwpRelativePointerManagerV1Id, ZwpRelativePointerV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{wl_display::WlDisplay, zwp_relative_pointer_v1::ZwpRelativePointerV1},
 };
 
@@ -47,13 +47,13 @@ pub struct ZwpRelativePointerManagerV1 {
     id: ZwpRelativePointerManagerV1Id,
 }
 
-impl Object for ZwpRelativePointerManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpRelativePointerManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -63,7 +63,12 @@ impl Object for ZwpRelativePointerManagerV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetRelativePointer { id, pointer } => {
                 let id = ZwpRelativePointerV1Id::from(id);
@@ -79,6 +84,8 @@ impl Object for ZwpRelativePointerManagerV1 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwpRelativePointerManagerV1);
 
 #[cfg(test)]
 mod tests {
@@ -113,10 +120,13 @@ mod tests {
             arguments: Arguments::from_words(VecDeque::from([7, 5])),
             fds: None,
         };
-        state
-            .objects
-            .grab(manager.object_id())
-            .on(&mut client, &mut state, request, &mut client_dispatcher)
+        client
+            .dispatch_request_for_tests(
+                manager.wayland_id(),
+                &mut state,
+                request,
+                &mut client_dispatcher,
+            )
             .unwrap();
         let relative = client
             .resolve(ZwpRelativePointerV1Id::from(7), &state)
@@ -129,10 +139,13 @@ mod tests {
             arguments: Arguments::from_words(VecDeque::new()),
             fds: None,
         };
-        state
-            .objects
-            .grab(relative.object_id())
-            .on(&mut client, &mut state, destroy, &mut client_dispatcher)
+        client
+            .dispatch_request_for_tests(
+                relative.wayland_id(),
+                &mut state,
+                destroy,
+                &mut client_dispatcher,
+            )
             .unwrap();
         assert!(state.seats.seat0.relative_pointers(pointer).is_empty());
     }
@@ -158,10 +171,13 @@ mod tests {
             arguments: Arguments::from_words(VecDeque::from([7, 5])),
             fds: None,
         };
-        state
-            .objects
-            .grab(manager.object_id())
-            .on(&mut client, &mut state, request, &mut client_dispatcher)
+        client
+            .dispatch_request_for_tests(
+                manager.wayland_id(),
+                &mut state,
+                request,
+                &mut client_dispatcher,
+            )
             .unwrap();
         assert!(state.seats.seat0.relative_pointers(pointer).is_empty());
         assert!(state.seats.tombstone_is_pristine());
