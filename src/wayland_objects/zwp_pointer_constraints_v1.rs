@@ -281,15 +281,14 @@ mod tests {
         state: &mut crate::state::State,
         client: &mut Client,
         dispatcher: &mut Dispatcher,
-        object: crate::state::ObjectId,
+        _object: crate::state::ObjectId,
         request: RawRequest,
     ) {
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(request.object_id.into());
-        state
-            .objects
-            .grab(object)
-            .on(client, state, request, &mut client_dispatcher)
+        let wire = crate::protocol_generated::WaylandId::from(request.object_id);
+        client
+            .dispatch_request_for_tests(wire, state, request, &mut client_dispatcher)
             .unwrap();
     }
 

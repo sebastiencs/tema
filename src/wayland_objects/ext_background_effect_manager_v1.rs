@@ -150,13 +150,16 @@ mod tests {
     ) -> RequestResult
     where
         K: IdToObject + Copy + Into<WaylandId>,
-        K::Object: Object,
     {
         let wire: WaylandId = id.into();
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(wire);
-        let mut object = client.grab_object(id, state);
-        object.on(client, state, request(wire, opcode, args), &mut client_dispatcher)
+        client.dispatch_request_for_tests(
+            id,
+            state,
+            request(wire, opcode, args),
+            &mut client_dispatcher,
+        )
     }
 
     fn display_errors(dispatcher: &crate::runner::Dispatcher) -> Vec<(u32, u32)> {
