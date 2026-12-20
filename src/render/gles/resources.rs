@@ -202,8 +202,6 @@ impl Drop for LinearBlendTarget {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct TextureProgram {
     pub(super) program: gl::Uint,
-    pub(super) position_location: gl::Uint,
-    pub(super) texcoord_location: gl::Uint,
     pub(super) sampler_location: gl::Int,
     pub(super) transform_location: gl::Int,
     pub(super) tex_transform_location: gl::Int,

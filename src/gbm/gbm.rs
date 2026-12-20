@@ -10,7 +10,7 @@ use crate::{
     utils,
 };
 
-use super::sys::{gbm_bo, gbm_surface, UseFlags};
+use super::sys::{gbm_bo, UseFlags};
 
 use {
     crate::{drm::DrmFd, gbm::sys},
@@ -156,26 +156,6 @@ impl GbmDevice {
             gbm_device,
             inner: Rc::new(GbmDeviceInner { drm, raw: gbm_device, origin }),
         })
-    }
-
-    pub fn create_surface(
-        &self,
-        mode: &drm::control::Mode,
-        format: drm::buffer::DrmFourcc,
-    ) -> GbmSurface {
-        let (width, height) = mode.size();
-        let (width, height) = (width as u32, height as u32);
-
-        let format = format as u32;
-        let flags = UseFlags::SCANOUT.bits() | UseFlags::RENDERING.bits();
-        // let flags = UseFlags::SCANOUT.bits() | UseFlags::RENDERING.bits() | UseFlags::WRITE.bits();
-        // let flags = UseFlags::WRITE.bits();
-
-        let surface =
-            unsafe { sys::gbm_surface_create(self.gbm_device, width, height, format, flags) };
-        assert!(!surface.is_null());
-
-        GbmSurface { surface, _device: Rc::clone(&self.inner) }
     }
 
     pub fn create_bo(
@@ -436,38 +416,6 @@ fn try_export_dmabuf(bo: *mut libc::c_void) -> Option<DmaBuf> {
             planes: planes.into_boxed_slice(),
             sampling_device: None,
         })
-    }
-}
-
-#[derive(Debug)]
-pub struct GbmSurface {
-    surface: *mut gbm_surface,
-    _device: Rc<GbmDeviceInner>,
-}
-
-impl GbmSurface {
-    pub fn raw(&self) -> *mut gbm_surface {
-        self.surface
-    }
-
-    pub fn lock_front_buffer(&self) -> BufferObject {
-        todo!()
-        // let bo = unsafe { sys::gbm_surface_lock_front_buffer(self.surface) };
-        // assert!(!bo.is_null());
-        // BufferObject { bo }
-    }
-
-    pub fn release_buffer(&self, bo: BufferObject) {
-        unsafe { sys::gbm_surface_release_buffer(self.surface, bo.raw()) }
-    }
-}
-
-impl Drop for GbmSurface {
-    fn drop(&mut self) {
-        if !self.surface.is_null() {
-            unsafe { sys::gbm_surface_destroy(self.surface) };
-            self.surface = std::ptr::null_mut();
-        }
     }
 }
 

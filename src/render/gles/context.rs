@@ -1,17 +1,14 @@
 use std::{
     cell::Cell,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     os::fd::{AsRawFd, IntoRawFd, OwnedFd},
     rc::Rc,
-    time::Duration,
 };
 
 use {
     drm::buffer::DrmFourcc,
     khronos_types::{egl, gl},
 };
-
-use drm::control::Device;
 
 use {
     super::{
@@ -22,7 +19,7 @@ use {
     },
     crate::{
         dmabuf::DmaBuf,
-        drm::{known_format, DrmFd, Format, Modifier},
+        drm::{known_format, Format, Modifier},
         gbm::GbmDevice,
         render::{RenderDeviceId, RendererError},
     },
@@ -580,8 +577,6 @@ impl EglContext {
         gl_format: egl::Int,
         format: &Format,
     ) -> Result<(BTreeMap<Modifier, EglModifier>, bool), String> {
-        const INVALID_MODIFIER: u64 = 0x00ff_ffff_ffff_ffff;
-
         let (modifiers, external_only) = egl
             .query_dma_buf_modifiers_ext(*display, gl_format)
             .map_err(|error| format!("eglQueryDmaBufModifiersEXT: {error:?}"))?;
@@ -700,142 +695,6 @@ impl Drop for EglContext {
     }
 }
 
-#[allow(unused)]
-pub fn make_display(
-    drm_fd: &DrmFd,
-    egl: &EGL,
-    gbm: &GbmDevice,
-    connector: &crate::drm::Connector,
-    crtc: drm::control::crtc::Handle,
-) {
-    let display = egl
-        .get_platform_display(EGL_PLATFORM_GBM_KHR, gbm.gbm_device, &[egl::NONE as _])
-        .unwrap();
-
-    let (major, minor) = egl.initialize(display).unwrap();
-
-    // let mut configs = Vec::with_capacity(egl.get_config_count(display).unwrap());
-    let configs = egl.get_configs(display).unwrap();
-
-    dbg!(configs.len());
-
-    let mut conf = None;
-
-    for config in &configs {
-        let a = egl
-            .get_config_attrib(display, *config, egl::NATIVE_VISUAL_ID)
-            .unwrap();
-        let drm = DrmFourcc::try_from(a as u32).unwrap();
-
-        if drm == drm::buffer::DrmFourcc::Xrgb8888 {
-            conf = Some(*config);
-            break;
-        }
-    }
-
-    let config = conf.unwrap();
-
-    let exts = egl.query_string(Some(display), egl::EXTENSIONS).unwrap();
-    let exts: HashSet<String> = exts
-        .to_string_lossy()
-        .trim()
-        .split(' ')
-        .map(|s| s.trim().to_string())
-        .collect();
-
-    dbg!(exts);
-
-    dbg!(display);
-    dbg!(major, minor);
-
-    let format = drm::buffer::DrmFourcc::Xrgb8888 as i32;
-
-    let attrib_list = [
-        // egl::NATIVE_VISUAL_ID, format,
-        egl::SURFACE_TYPE,
-        egl::EGLSurfaceTypeMask::WINDOW_BIT as _,
-        // egl::RED_SIZE, 8,
-        // egl::GREEN_SIZE, 8,
-        // egl::BLUE_SIZE, 8,
-        egl::RENDERABLE_TYPE,
-        egl::EGLRenderableTypeMask::OPENGL_ES2_BIT as _,
-        egl::NONE,
-    ];
-
-    // Get the number of matching configurations.
-    // let count = egl.matching_config_count(display, &attrib_list).unwrap();
-    // let mut configs = Vec::with_capacity(count);
-    // egl.choose_config(display, &attrib_list, &mut configs).unwrap();
-    // let config = egl.choose_first_config(display, &attrib_list).unwrap().unwrap();
-
-    let egl_context = egl
-        .create_context(display, config, None, &[egl::CONTEXT_CLIENT_VERSION, 2, egl::NONE])
-        .unwrap();
-
-    // let egl_context = egl.create_context(display, configs[0], None, &[egl::NONE]).unwrap();
-    let gbm_surface = gbm.create_surface(
-        connector.preferred_mode.as_ref().unwrap(),
-        drm::buffer::DrmFourcc::Xrgb8888,
-    );
-
-    let egl_surface = egl
-        .create_platform_window_surface(display, config, gbm_surface.raw(), &[egl::NONE as _])
-        .unwrap();
-
-    egl.make_current(display, Some(egl_surface), Some(egl_surface), Some(egl_context))
-        .unwrap();
-
-    let mut previous = None;
-
-    for i in 0..100 {
-        println!("I={:?}", i);
-
-        let i = i as f32;
-        unsafe {
-            gl::ClearColor(0.5, i / 100.0, 0.0, 1.0);
-            gl::Clear(gl::COLOR_BUFFER_BIT as _);
-        }
-
-        egl.swap_buffers(display, egl_surface).unwrap();
-
-        dbg!(egl);
-        dbg!(display);
-        dbg!(egl_surface);
-        dbg!(egl_context);
-
-        let bo = gbm_surface.lock_front_buffer();
-
-        // let mut buffer = Vec::new();
-        // for i in 0..1280 {
-        //     for _ in 0..720 {
-        //         buffer.push(if i % 2 == 0 { 100 } else { 255 });
-        //     }
-        // }
-        // eprintln!("A2");
-        // bo.write(&buffer);
-        // eprintln!("A3");
-
-        // let handle = drm::buffer::Buffer::handle(&bo);
-        // dbg!(handle);
-
-        let fb = drm_fd.add_framebuffer(&bo, 24, 32).unwrap();
-        let mode = connector.preferred_mode.unwrap();
-
-        dbg!(&connector.crtcs);
-
-        drm_fd
-            .set_crtc(crtc, Some(fb), (0, 0), &[connector.handler], Some(mode))
-            .unwrap();
-
-        if let Some((fb, bo)) = previous.replace((fb, bo)) {
-            drm_fd.destroy_framebuffer(fb).unwrap();
-            gbm_surface.release_buffer(bo);
-        }
-
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
 fn yuv_chroma_dimensions(width: i32, height: i32) -> Option<(i32, i32)> {
     if width <= 0 || height <= 0 {
         return None;
@@ -857,29 +716,6 @@ fn get_opengl_extensions() -> Result<BTreeSet<String>, String> {
         .map(|s| s.trim().to_string())
         .collect())
 }
-
-// static void swap_buffers () {
-// 	eglSwapBuffers (display, egl_surface);
-// 	struct gbm_bo *bo = gbm_surface_lock_front_buffer (gbm_surface);
-// 	uint32_t handle = gbm_bo_get_handle (bo).u32;
-// 	uint32_t pitch = gbm_bo_get_stride (bo);
-// 	uint32_t fb;
-// 	drmModeAddFB (device, mode_info.hdisplay, mode_info.vdisplay, 24, 32, pitch, handle, &fb);
-// 	drmModeSetCrtc (device, crtc->crtc_id, fb, 0, 0, &connector_id, 1, &mode_info);
-
-// 	if (previous_bo) {
-// 		drmModeRmFB (device, previous_fb);
-// 		gbm_surface_release_buffer (gbm_surface, previous_bo);
-// 	}
-// 	previous_bo = bo;
-// 	previous_fb = fb;
-// }
-
-// static void draw (float progress) {
-// 	glClearColor (1.0f-progress, progress, 0.0, 1.0);
-// 	glClear (GL_COLOR_BUFFER_BIT);
-// 	swap_buffers ();
-// }
 
 #[cfg(test)]
 mod tests {

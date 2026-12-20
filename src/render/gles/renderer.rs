@@ -51,6 +51,7 @@ impl GlesRenderer {
         Ok(Self::new(EglContext::make(&egl, gbm)?))
     }
 
+    #[cfg(test)]
     pub(super) fn context(&self) -> &EglContext {
         &self.context
     }

@@ -14,7 +14,6 @@ use {
     crate::{
         drm::{client_format, Format, FormatKind, Modifier},
         render::{RenderDeviceId, Texture},
-        wayland_objects::wl_shm_pool::SliceSharedMemory,
     },
 };
 
@@ -334,35 +333,6 @@ impl GlTexture {
             yuv_mode,
             yuv_size: [width as f32, height as f32],
         })
-    }
-
-    pub(super) fn import_shm(
-        mem: SliceSharedMemory,
-        width: usize,
-        height: usize,
-        stride: usize,
-        format: &Format,
-        allow_es3: bool,
-        device_id: RenderDeviceId,
-        context: Rc<EglContextHandle>,
-    ) -> Result<GlTexture, ()> {
-        let Some(upload) = shm_upload(format, allow_es3) else {
-            return Err(());
-        };
-        let bpp = format.bpp as usize;
-        if bpp == 0 || stride % bpp != 0 {
-            return Err(());
-        }
-        Self::upload_pixels(
-            mem.as_ptr(),
-            width as i32,
-            height as i32,
-            stride / bpp,
-            upload,
-            !format.has_alpha,
-            device_id,
-            context,
-        )
     }
 
     #[allow(clippy::too_many_arguments)]

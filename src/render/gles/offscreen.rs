@@ -3,14 +3,8 @@ use std::{ptr, rc::Rc};
 use khronos_types::gl;
 
 use {
-    super::{
-        context::EglContextHandle, import::GlTexture, pipeline::GlesDraw,
-        readback::read_flip_y_framebuffer, resources::EglFrameBuffer,
-    },
-    crate::{
-        render::{FrameElement, OutputFrameRecipe, RenderDeviceId},
-        transform::OutputPresentationTransform,
-    },
+    super::{context::EglContextHandle, import::GlTexture, readback::read_flip_y_framebuffer},
+    crate::render::RenderDeviceId,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -163,48 +157,12 @@ impl OffscreenColorTarget {
         &self.linear_blend
     }
 
-    pub(super) fn render_elements(
-        &self,
-        draw: &GlesDraw,
-        elements: &[FrameElement],
-        presentation_transform: OutputPresentationTransform,
-    ) {
-        draw.paint_transparent_target(
-            self.framebuffer.framebuffer_object,
-            self.framebuffer.width,
-            self.framebuffer.height,
-            elements,
-            presentation_transform,
-        );
-    }
-
-    pub(crate) fn render_recipe(&self, renderer: &EglFrameBuffer, recipe: &OutputFrameRecipe) {
-        renderer.render_into_transparent(
-            self.framebuffer.framebuffer_object,
-            self.framebuffer.width,
-            self.framebuffer.height,
-            recipe,
-        );
-    }
-
     pub(super) fn width(&self) -> i32 {
         self.framebuffer.width
     }
 
     pub(super) fn height(&self) -> i32 {
         self.framebuffer.height
-    }
-
-    pub(crate) fn read_top_left(&self, dst_stride: usize, dst: &mut [u8]) -> bool {
-        self.read_rect(
-            0,
-            0,
-            self.framebuffer.width,
-            self.framebuffer.height,
-            dst_stride,
-            dst,
-            false,
-        )
     }
 
     pub(super) fn read_rect(

@@ -1,4 +1,9 @@
-use std::{fs::OpenOptions, os::fd::OwnedFd, path::PathBuf, rc::Rc};
+use std::{
+    fs::OpenOptions,
+    os::fd::{AsFd, OwnedFd},
+    path::PathBuf,
+    rc::Rc,
+};
 
 use drm::buffer::DrmFourcc;
 
@@ -10,10 +15,11 @@ use crate::{
     render::{
         color_pipeline::ALPHA_STRAIGHT, create_renderer, gles::GlesRenderer, BlurVisualStyle,
         EffectElement, FrameElement, FramePhase, GraphicsApi, OutputFrameRecipe, RenderFrame,
-        RenderSyncMode, Renderer, RoundedRing, ShmImage, Texture, TextureElement, TextureMask,
-        TextureSource,
+        RenderSyncMode, Renderer, RendererError, RoundedRing, ShmImage, Texture, TextureElement,
+        TextureMask, TextureSource,
     },
     state::RootSurfaceClip,
+    sync::AcquireSync,
     transform::{Mat3, OutputPresentationTransform},
 };
 
@@ -1022,4 +1028,220 @@ fn normal_transform_blur_matches_flipped_flip_y_blur() {
             }
         }
     }
+}
+
+#[test]
+fn last_error_or_default_does_not_panic_on_success() {
+    let Some(_device) = device() else {
+        eprintln!("skipping GLES smoke: no DRM render node");
+        return;
+    };
+    let _ = super::loader::EGL::last_error();
+    assert!(matches!(
+        super::loader::EGL::last_error_or_default(),
+        khronos_types::egl::Error::BadParameter
+    ));
+}
+
+#[test]
+fn offscreen_target_respects_damage_preserve_contents_clear_color_and_sync() {
+    let Some(mut device) = device() else {
+        eprintln!("skipping GLES smoke: no DRM render node");
+        return;
+    };
+    let mut target = device
+        .renderer
+        .create_offscreen_target(4, 4)
+        .expect("offscreen");
+    let full = RectI::new(0, 0, 4, 4).unwrap();
+    let empty = OutputFrameRecipe { elements: Vec::new() };
+    device
+        .renderer
+        .render(
+            &mut *target,
+            RenderFrame {
+                recipe: &empty,
+                damage: &DamageRegion::from_rect(full),
+                preserve_contents: false,
+                presentation_transform: OutputPresentationTransform::FlipY,
+                sync_mode: RenderSyncMode::BlockingFinishFallback,
+                clear_color: Some([1.0, 0.0, 0.0, 1.0]),
+                blur_reference: None,
+                linear_blend: None,
+            },
+        )
+        .expect("red clear render");
+
+    let partial = RectI::new(0, 0, 2, 2).unwrap();
+    let completion = device
+        .renderer
+        .render(
+            &mut *target,
+            RenderFrame {
+                recipe: &empty,
+                damage: &DamageRegion::from_rect(partial),
+                preserve_contents: true,
+                presentation_transform: OutputPresentationTransform::FlipY,
+                sync_mode: RenderSyncMode::ExplicitInFence,
+                clear_color: Some([0.0, 1.0, 0.0, 1.0]),
+                blur_reference: None,
+                linear_blend: None,
+            },
+        )
+        .expect("partial green clear render");
+    assert_eq!(completion.in_fence_fd.is_some(), !completion.used_blocking_fallback);
+    if device.renderer.capabilities().explicit_sync {
+        assert!(completion.in_fence_fd.is_some());
+    }
+
+    let stride = 16;
+    let mut pixels = vec![0u8; stride * 4];
+    device
+        .renderer
+        .readback(&*target, full, stride, &mut pixels)
+        .expect("readback");
+    assert_eq!(pixel(&pixels, stride, 0, 0), [0, 255, 0, 255]);
+    assert_eq!(pixel(&pixels, stride, 3, 3), [0, 0, 255, 255]);
+}
+
+#[test]
+fn target_device_id_mismatch_is_rejected() {
+    let (Some(mut device_a), Some(mut device_b)) = (device(), device()) else {
+        eprintln!("skipping GLES smoke: no DRM render node");
+        return;
+    };
+    let mut target_a = device_a
+        .renderer
+        .create_offscreen_target(2, 2)
+        .expect("offscreen");
+    let rect = RectI::new(0, 0, 2, 2).unwrap();
+    let empty = OutputFrameRecipe { elements: Vec::new() };
+    let damage = DamageRegion::from_rect(rect);
+    let render_err = device_b
+        .renderer
+        .render(
+            &mut *target_a,
+            RenderFrame {
+                recipe: &empty,
+                damage: &damage,
+                preserve_contents: false,
+                presentation_transform: OutputPresentationTransform::FlipY,
+                sync_mode: RenderSyncMode::BlockingFinishFallback,
+                clear_color: None,
+                blur_reference: None,
+                linear_blend: None,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(render_err, RendererError::RenderFailed);
+
+    let mut pixels = vec![0u8; 16];
+    let readback_err = device_b
+        .renderer
+        .readback(&*target_a, rect, 8, &mut pixels)
+        .unwrap_err();
+    assert_eq!(readback_err, RendererError::ReadbackFailed);
+}
+
+#[test]
+fn gles_device_lost_latch_rejects_subsequent_calls() {
+    let Some(mut device) = device() else {
+        eprintln!("skipping GLES smoke: no DRM render node");
+        return;
+    };
+    device.renderer.context().handle().mark_lost("test loss");
+
+    assert_eq!(
+        device
+            .renderer
+            .upload_rgba(&[255, 0, 0, 255], 1, 1)
+            .unwrap_err(),
+        RendererError::DeviceLost
+    );
+    assert_eq!(
+        device.renderer.create_offscreen_target(2, 2).unwrap_err(),
+        RendererError::DeviceLost
+    );
+    let (read_fd, _write_fd) = nix::unistd::pipe().expect("pipe");
+    assert_eq!(device.renderer.wait_fence(read_fd).unwrap_err(), RendererError::DeviceLost);
+    assert_eq!(
+        device
+            .renderer
+            .wait_acquire(&AcquireSync::None)
+            .unwrap_err(),
+        RendererError::DeviceLost
+    );
+}
+
+#[test]
+fn gl_texture_drop_after_context_drop_and_across_contexts_is_safe() {
+    let (Some(mut device_a), Some(mut device_b)) = (device(), device()) else {
+        eprintln!("skipping GLES smoke: no DRM render node");
+        return;
+    };
+    let tex_a = device_a
+        .renderer
+        .upload_rgba(&[255, 0, 0, 255], 1, 1)
+        .expect("upload_a");
+    device_b.renderer.context().bind().expect("bind_b");
+    drop(tex_a);
+
+    let green = solid([0, 255, 0, 255], 2, 2);
+    let tex_b = device_b
+        .renderer
+        .upload_rgba(&green, 2, 2)
+        .expect("upload_b");
+    let mut target_b = device_b
+        .renderer
+        .create_offscreen_target(2, 2)
+        .expect("offscreen_b");
+    let rect = RectI::new(0, 0, 2, 2).unwrap();
+    render_solid(
+        &mut device_b.renderer,
+        &mut *target_b,
+        texture_element(tex_b, 2, 2),
+        rect,
+        false,
+        RenderSyncMode::BlockingFinishFallback,
+        None,
+    );
+    let mut pixels = vec![0u8; 16];
+    device_b
+        .renderer
+        .readback(&*target_b, rect, 8, &mut pixels)
+        .expect("readback_b");
+    assert_eq!(pixel(&pixels, 8, 0, 0), [0, 255, 0, 255]);
+
+    drop(target_b);
+    drop(device_b);
+    drop(device_a);
+
+    let Some(mut single) = device() else {
+        return;
+    };
+    let tex = single
+        .renderer
+        .upload_rgba(&[255, 0, 0, 255], 1, 1)
+        .expect("upload_single");
+    drop(single);
+    drop(tex);
+}
+
+#[test]
+fn wait_on_native_fence_error_does_not_leak_fd() {
+    let Some(device) = device() else {
+        eprintln!("skipping GLES smoke: no DRM render node");
+        return;
+    };
+    if !device.renderer.context().supports_native_wait_sync() {
+        eprintln!("skipping wait_on_native_fence fd test: EGL_KHR_wait_sync unsupported");
+        return;
+    }
+    device.renderer.context().bind().expect("bind");
+    let (read_fd, _write_fd) = nix::unistd::pipe().expect("pipe");
+    let Err((_, Some(returned_fd))) = device.renderer.context().wait_on_native_fence(read_fd)
+    else {
+        panic!("expected wait_on_native_fence to fail and return OwnedFd");
+    };
+    assert!(nix::fcntl::fcntl(returned_fd.as_fd(), nix::fcntl::FcntlArg::F_GETFD).is_ok());
 }

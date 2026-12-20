@@ -18,8 +18,7 @@ fn load_methods() -> Result<(), String> {
     };
 
     for loader in [
-        load_egl::CreatePlatformWindowSurfaceEXT as unsafe fn(_) -> Option<_>,
-        load_egl::CreateImageKHR as _,
+        load_egl::CreateImageKHR as unsafe fn(_) -> Option<_>,
         load_egl::DestroyImageKHR as _,
         load_egl::QueryDmaBufFormatsEXT as _,
         load_egl::QueryDmaBufModifiersEXT as _,
@@ -221,35 +220,6 @@ impl EGL {
     }
     pub(super) fn assert_ends_with_none(list: &[egl::Int]) {
         assert_eq!(*list.last().unwrap(), egl::NONE);
-    }
-
-    pub(super) fn create_platform_window_surface(
-        &self,
-        display: egl::Display,
-        config: egl::Config,
-        native_window: egl::NativeWindowType,
-        attrib_list: &[egl::Int],
-    ) -> Result<egl::Surface, egl::Error> {
-        Self::assert_ends_with_none(attrib_list);
-        let result = unsafe {
-            egl::CreatePlatformWindowSurfaceEXT(
-                display,
-                config,
-                native_window,
-                attrib_list.as_ptr(),
-            )
-        };
-        Self::error_on(result, egl::NO_SURFACE)
-    }
-
-    pub(super) fn swap_buffers(
-        &self,
-        display: egl::Display,
-        surface: egl::Surface,
-    ) -> Result<(), egl::Error> {
-        let result = unsafe { egl::SwapBuffers(display, surface) };
-        Self::ok_on(result, egl::TRUE as _)?;
-        Ok(())
     }
 
     pub(super) fn create_image_khr(

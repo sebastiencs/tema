@@ -10,8 +10,6 @@ pub(super) const EGL_NO_NATIVE_FENCE_FD_ANDROID: egl::Int = -1;
 pub(super) struct EglSyncKhr(*mut std::ffi::c_void);
 
 impl EglSyncKhr {
-    const NO_SYNC: Self = Self(std::ptr::null_mut());
-
     pub(super) fn is_null(self) -> bool {
         self.0.is_null()
     }

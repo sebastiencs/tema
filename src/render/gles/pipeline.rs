@@ -55,19 +55,6 @@ impl EglFrameBuffer {
         }
     }
 
-    fn draw(&self) -> GlesDraw<'_> {
-        GlesDraw {
-            context: Rc::clone(&self.context),
-            programs: &self.programs,
-            device_id: self.device_id,
-            width: self.width,
-            height: self.height,
-            linear_blend: None,
-            blur_format: self.blur_format(),
-            skip_effects: false,
-        }
-    }
-
     pub fn clear(&self) {
         unsafe {
             gl::BindFramebuffer(gl::FRAMEBUFFER as _, self.framebuffer_object);
@@ -79,11 +66,6 @@ impl EglFrameBuffer {
         unsafe {
             gl::Flush();
         }
-    }
-
-    pub fn clear_with(&self, _r: f32, _g: f32, _b: f32, _a: f32) {
-        // let ops = self.take_render_ops();
-        // self.render(ops, Some(&Color { r, g, b, a }));
     }
 }
 
@@ -1050,37 +1032,6 @@ fn blur_pass_draws(
 }
 
 impl EglFrameBuffer {
-    /// Draws `elements` into a new transparent texture. Coordinates are local to that texture.
-    pub(crate) fn capture_transparent(
-        &self,
-        elements: &[FrameElement],
-        width: i32,
-        height: i32,
-        presentation_transform: OutputPresentationTransform,
-    ) -> Option<GlTexture> {
-        self.draw()
-            .capture_transparent(elements, width, height, presentation_transform)
-    }
-
-    /// Draw a window into another framebuffer and clear that target to transparent first.
-    ///
-    /// The output framebuffer keeps its own pixels. FlipY matches [`EglFrameBuffer::read_top_left`].
-    pub(crate) fn render_into_transparent(
-        &self,
-        framebuffer: gl::GLuint,
-        width: i32,
-        height: i32,
-        recipe: &OutputFrameRecipe,
-    ) {
-        self.draw().paint_transparent_target(
-            framebuffer,
-            width,
-            height,
-            &recipe.elements,
-            OutputPresentationTransform::FlipY,
-        );
-    }
-
     pub(crate) fn read_top_left(
         &self,
         x: i32,
@@ -1105,43 +1056,6 @@ impl EglFrameBuffer {
 }
 
 impl GlesDraw<'_> {
-    pub(super) fn paint_transparent_target(
-        &self,
-        framebuffer: gl::GLuint,
-        width: i32,
-        height: i32,
-        elements: &[FrameElement],
-        presentation_transform: OutputPresentationTransform,
-    ) {
-        if width <= 0 || height <= 0 {
-            return;
-        }
-        unsafe {
-            gl::BindFramebuffer(gl::FRAMEBUFFER as _, framebuffer);
-            gl::Viewport(0, 0, width, height);
-            gl::Disable(gl::SCISSOR_TEST as _);
-            gl::ClearColor(0.0, 0.0, 0.0, 0.0);
-            gl::Clear(gl::COLOR_BUFFER_BIT as _);
-        }
-        let Some(damage) = RectI::new(0, 0, width, height).map(DamageRegion::from_rect) else {
-            return;
-        };
-        let projection = crate::transform::output_projection(
-            width as f32,
-            height as f32,
-            presentation_transform,
-        );
-        self.render_frame_elements_to_target(
-            framebuffer,
-            width,
-            height,
-            elements,
-            projection,
-            &damage,
-            presentation_transform,
-        );
-    }
-
     pub(super) fn capture_transparent(
         &self,
         elements: &[FrameElement],
@@ -1665,7 +1579,13 @@ impl GlesDraw<'_> {
 fn create_texture_program_from(fragment_source: &str) -> Result<TextureProgram, String> {
     let vertex_source = include_str!("../../shaders/texture_clip.vert");
     let vertex_shader = compile_shader(gl::VERTEX_SHADER as _, vertex_source)?;
-    let fragment_shader = compile_shader(gl::FRAGMENT_SHADER as _, fragment_source)?;
+    let fragment_shader = match compile_shader(gl::FRAGMENT_SHADER as _, fragment_source) {
+        Ok(shader) => shader,
+        Err(error) => {
+            unsafe { gl::DeleteShader(vertex_shader) };
+            return Err(error);
+        }
+    };
     let program = link_program_with_attribs(
         vertex_shader,
         fragment_shader,
@@ -1674,8 +1594,6 @@ fn create_texture_program_from(fragment_source: &str) -> Result<TextureProgram, 
     )?;
     Ok(TextureProgram {
         program,
-        position_location: TEXTURE_ATTR_POSITION,
-        texcoord_location: TEXTURE_ATTR_TEXCOORD,
         sampler_location: unsafe {
             gl::GetUniformLocation(program, b"u_texture\0".as_ptr().cast())
         },
@@ -1873,17 +1791,6 @@ fn set_output_clear_color() {
     let [red, green, blue, alpha] = crate::render::OUTPUT_BACKGROUND;
     unsafe {
         gl::ClearColor(red, green, blue, alpha);
-    }
-}
-
-fn clear_framebuffer(framebuffer_object: gl::GLuint, width: i32, height: i32) {
-    unsafe {
-        gl::BindFramebuffer(gl::FRAMEBUFFER as _, framebuffer_object);
-        gl::Viewport(0, 0, width, height);
-        gl::Disable(gl::SCISSOR_TEST as _);
-        gl::ClearColor(0.0, 0.0, 0.0, 0.0);
-        gl::Clear(gl::COLOR_BUFFER_BIT as _);
-        gl::BlendFunc(gl::ONE as _, gl::ONE_MINUS_SRC_ALPHA as _);
     }
 }
 
