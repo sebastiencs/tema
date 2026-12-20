@@ -6,12 +6,12 @@
 
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         zwp_input_popup_surface_v2, WaylandId, WlSurfaceId, ZwpInputPopupSurfaceV2Id,
     },
     region::RectI,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -41,18 +41,16 @@ impl ZwpInputPopupSurfaceV2 {
     }
 
     fn dismiss(
-        &self,
+        id: Resolved<ZwpInputPopupSurfaceV2Id>,
         client: &Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         disconnecting: bool,
     ) {
-        let Some(popup) = client.resolve(self.id, state) else {
-            return;
-        };
-        let record = crate::seats::seat_with_input_popup(state, popup)
-            .and_then(|seat| state.seats[seat].ime.take_popup(popup));
-        if let Some(mut surface) = self.surface.try_ref_mut(state) {
+        let surface = id.rref(state).surface;
+        let record = crate::seats::seat_with_input_popup(state, id)
+            .and_then(|seat| state.seats[seat].ime.take_popup(id));
+        if let Some(mut surface) = surface.try_ref_mut(state) {
             surface.clear_input_popup_role();
         }
         if let Some(global) = record.and_then(|record| record.global) {
@@ -67,13 +65,13 @@ impl ZwpInputPopupSurfaceV2 {
     }
 }
 
-impl Object for ZwpInputPopupSurfaceV2 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpInputPopupSurfaceV2 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -81,22 +79,29 @@ impl Object for ZwpInputPopupSurfaceV2 {
     ) -> RequestResult {
         match client.parse::<Self>(req, dispatcher)? {
             zwp_input_popup_surface_v2::Request::Destroy => {
-                self.dismiss(client, state, dispatcher, false);
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                Self::dismiss(this, client, state, dispatcher, false);
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        self.dismiss(client, state, dispatcher, true);
+        Self::dismiss(this, client, state, dispatcher, true);
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwpInputPopupSurfaceV2);
 
 pub(crate) fn deliver_input_popup_event(
     state: &mut State,
@@ -128,7 +133,7 @@ mod tests {
     use crate::{
         clients::{Arguments, Client, ClientAction, ClientId, RawRequest, Resolved},
         input::{ime, SurfaceFocus},
-        object::{Object, RequestResult},
+        object::RequestResult,
         protocol_generated::{
             zwp_input_method_v2, WlSeatId, WlSurfaceId, ZwpInputMethodManagerV2Id,
             ZwpInputMethodV2Id, ZwpInputPopupSurfaceV2Id, ZwpTextInputManagerV3Id,
@@ -412,16 +417,11 @@ mod tests {
         request_id: u16,
         words: &[u32],
     ) -> RequestResult {
-        let object = client
-            .object_id_for_wayland(wire_id)
-            .unwrap_or_else(|| panic!("missing object {wire_id}"));
         let request = request(wire_id, request_id, words);
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(wire_id.into());
-        let result = state
-            .objects
-            .grab(object)
-            .on(client, state, request, &mut client_dispatcher);
+        let result =
+            client.dispatch_request_for_tests(wire_id, state, request, &mut client_dispatcher);
         client_dispatcher.drain_post_actions(client, state);
         result
     }

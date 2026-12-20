@@ -8,11 +8,11 @@
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawEvent, RawRequest, Resolved},
     input::ime::{self, TextInputCommitKind, TextInputRelayChanges, TextInputRelayState},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{wl_display, zwp_text_input_v3, WaylandId, WlSurfaceId, ZwpTextInputV3Id},
     region::RectI,
     seats::SeatId,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -183,7 +183,7 @@ impl ZwpTextInputV3 {
         dispatcher: &mut ClientDispatcher,
     ) {
         let nargs = 1 + usize::from(cursors.is_some()) * 2;
-        let mut raw = RawEvent::new(self.id(), opcode, nargs);
+        let mut raw = RawEvent::new(self.wayland_id(), opcode, nargs);
         match text {
             Some(text) => raw.string(text),
             None => raw.null_string(),
@@ -196,21 +196,19 @@ impl ZwpTextInputV3 {
     }
 
     fn unregister(
-        &self,
+        id: Resolved<ZwpTextInputV3Id>,
         client: &Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         disconnecting: bool,
     ) {
-        let Some(text_input) = client.resolve(self.id, state) else {
-            return;
-        };
-        if !state.seats.contains(self.seat) {
+        let seat = id.rref(state).seat;
+        if !state.seats.contains(seat) {
             return;
         }
-        if state.seats[self.seat].ime.unregister_text_input(text_input) {
+        if state.seats[seat].ime.unregister_text_input(id) {
             let skip = disconnecting.then_some(client.client_id());
-            ime::deactivate_input_method(state, dispatcher, self.seat, skip);
+            ime::deactivate_input_method(state, dispatcher, seat, skip);
             // No active text input any more: hide the popups and damage where
             // they were drawn.
             ime::reposition_popups(state, dispatcher);
@@ -218,13 +216,13 @@ impl ZwpTextInputV3 {
     }
 }
 
-impl Object for ZwpTextInputV3 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpTextInputV3 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -234,64 +232,74 @@ impl Object for ZwpTextInputV3 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                self.unregister(client, state, dispatcher, false);
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                Self::unregister(this, client, state, dispatcher, false);
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             Enable => {
-                self.pending = TextInputState::default();
-                self.pending.enabled = true;
-                self.enable_requested = true;
-                self.surrounding_set = false;
-                self.cause_set = false;
-                self.content_type_set = false;
+                let mut obj = this.ref_mut(state);
+                obj.pending = TextInputState::default();
+                obj.pending.enabled = true;
+                obj.enable_requested = true;
+                obj.surrounding_set = false;
+                obj.cause_set = false;
+                obj.content_type_set = false;
             }
             Disable => {
-                self.pending.enabled = false;
+                this.ref_mut(state).pending.enabled = false;
             }
             SetSurroundingText { text, cursor, anchor } => {
                 if let Err(message) = check_surrounding(&text, cursor, anchor) {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidMethod as u32,
                         message,
                     );
                     return Ok(());
                 }
-                self.pending.surrounding = Some((text, cursor as u32, anchor as u32));
-                self.surrounding_set = true;
+                let mut obj = this.ref_mut(state);
+                obj.pending.surrounding = Some((text, cursor as u32, anchor as u32));
+                obj.surrounding_set = true;
             }
             SetTextChangeCause { cause } => {
-                self.pending.change_cause = cause;
-                self.cause_set = true;
+                let mut obj = this.ref_mut(state);
+                obj.pending.change_cause = cause;
+                obj.cause_set = true;
             }
             SetContentType { hint, purpose } => {
-                self.pending.content_type = Some((hint, purpose));
-                self.content_type_set = true;
+                let mut obj = this.ref_mut(state);
+                obj.pending.content_type = Some((hint, purpose));
+                obj.content_type_set = true;
             }
             SetCursorRectangle { x, y, width, height } => {
                 let Some(rect) = RectI::new(x, y, width, height) else {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidMethod as u32,
                         "zwp_text_input_v3.set_cursor_rectangle width and height must be non-negative",
                     );
                     return Ok(());
                 };
-                self.pending.cursor_rect = Some(rect);
+                this.ref_mut(state).pending.cursor_rect = Some(rect);
             }
-            Commit => self.commit(client, state, dispatcher),
+            Commit => Self::commit(this, state, dispatcher),
             SetAvailableActions { .. } | ShowInputPanel | HideInputPanel => {
                 // Version 2 requests. The manager is advertised at version 1, so
                 // no text input reaches version 2.
+                let version = this.rref(state).version;
                 client.protocol_violation_disconnect(
                     dispatcher,
-                    self.id.into(),
+                    this.wayland_id().into(),
                     wl_display::Error::InvalidMethod as u32,
                     format!(
                         "zwp_text_input_v3 request needs version 2; this object is version {}",
-                        self.version
+                        version
                     ),
                 );
                 return Ok(());
@@ -301,70 +309,71 @@ impl Object for ZwpTextInputV3 {
     }
 
     fn on_client_disconnect(
-        &mut self,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        self.unregister(client, state, dispatcher, true);
+        Self::unregister(this, client, state, dispatcher, true);
     }
 }
 
+crate::object::impl_object_for_wayland!(ZwpTextInputV3);
+
 impl ZwpTextInputV3 {
     fn commit(
-        self: &mut GrabbedObject<Self>,
-        client: &Client,
+        id: Resolved<ZwpTextInputV3Id>,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        let was_enabled = self.current.enabled;
-        self.commit_count = self.commit_count.wrapping_add(1);
-        if self.entered.is_none() {
-            log::debug!(
-                "text-input ignored commit without enter id={} count={}",
-                u32::from(WaylandId::from(self.id)),
-                self.commit_count
-            );
-            self.discard_pending();
-            return;
-        }
-        self.current = self.pending.clone();
-        let enable_requested = self.enable_requested;
-        let changes = TextInputRelayChanges {
-            surrounding: self.surrounding_set,
-            change_cause: self.cause_set,
-            content_type: self.content_type_set,
-        };
-        self.enable_requested = false;
-        self.surrounding_set = false;
-        self.cause_set = false;
-        self.content_type_set = false;
-        self.pending.change_cause = zwp_text_input_v3::ChangeCause::InputMethod as u32;
+        let (seat, entered, relay, kind, changes) = {
+            let mut this = id.ref_mut(state);
+            let was_enabled = this.current.enabled;
+            this.commit_count = this.commit_count.wrapping_add(1);
+            if this.entered.is_none() {
+                log::debug!(
+                    "text-input ignored commit without enter id={} count={}",
+                    u32::from(WaylandId::from(this.id)),
+                    this.commit_count
+                );
+                this.discard_pending();
+                return;
+            }
+            this.current = this.pending.clone();
+            let enable_requested = this.enable_requested;
+            let changes = TextInputRelayChanges {
+                surrounding: this.surrounding_set,
+                change_cause: this.cause_set,
+                content_type: this.content_type_set,
+            };
+            this.enable_requested = false;
+            this.surrounding_set = false;
+            this.cause_set = false;
+            this.content_type_set = false;
+            this.pending.change_cause = zwp_text_input_v3::ChangeCause::InputMethod as u32;
 
-        let kind = ime::commit_kind(was_enabled, self.current.enabled, enable_requested);
-        log::debug!(
-            "text-input commit id={} count={} kind={:?} enabled={}",
-            u32::from(WaylandId::from(self.id)),
-            self.commit_count,
-            kind,
-            self.current.enabled
-        );
-        let Some(text_input) = client.resolve(self.id, state) else {
-            return;
+            let kind = ime::commit_kind(was_enabled, this.current.enabled, enable_requested);
+            log::debug!(
+                "text-input commit id={} count={} kind={:?} enabled={}",
+                u32::from(WaylandId::from(this.id)),
+                this.commit_count,
+                kind,
+                this.current.enabled
+            );
+            (this.seat, this.entered, this.relay_state(), kind, changes)
         };
-        if !state.seats.contains(self.seat) {
+        if !state.seats.contains(seat) {
             return;
         }
-        let was_active = state.seats[self.seat].ime.active_text_input() == Some(text_input);
-        let focused = state.seats[self.seat]
+        let was_active = state.seats[seat].ime.active_text_input() == Some(id);
+        let focused = state.seats[seat]
             .keyboard_focus()
             .map(|focus| focus.surface);
-        let relay = self.relay_state();
-        state.seats[self.seat]
+        state.seats[seat]
             .ime
-            .note_commit(text_input, kind, self.entered, focused);
+            .note_commit(id, kind, entered, focused);
         ime::relay_text_input_commit(
-            state, dispatcher, self.seat, text_input, kind, was_active, &relay, changes,
+            state, dispatcher, seat, id, kind, was_active, &relay, changes,
         );
         dispatcher.dispatch_post_action(ime::RepositionInputPopups);
     }
@@ -395,18 +404,15 @@ mod tests {
         capture::test_sent_opcodes,
         clients::{Arguments, Client, ClientAction, ClientId, RawRequest, Resolved},
         input::{ime::TextInputCommitKind, SurfaceFocus},
-        object::{Object, RequestResult},
+        object::RequestResult,
         protocol_generated::{WlSeatId, WlSurfaceId, ZwpTextInputManagerV3Id, ZwpTextInputV3Id},
         runner::{Dispatcher, Model},
-        state::ObjectId,
         test_support::state_for_tests,
         wayland_objects::{
             wl_seat::WlSeat, wl_surface::WlSurface,
             zwp_text_input_manager_v3::ZwpTextInputManagerV3,
         },
     };
-
-    use super::ZwpTextInputV3;
 
     struct Fixture {
         state: crate::state::State,
@@ -456,7 +462,6 @@ mod tests {
 
     fn dispatch(
         fixture: &mut Fixture,
-        object: ObjectId,
         wire_id: u32,
         request_id: u16,
         words: &[u32],
@@ -464,8 +469,8 @@ mod tests {
         let request = request(wire_id, request_id, words);
         let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(wire_id.into());
-        fixture.state.objects.grab(object).on(
-            &mut fixture.client,
+        fixture.client.dispatch_request_for_tests(
+            wire_id,
             &mut fixture.state,
             request,
             &mut client_dispatcher,
@@ -487,8 +492,8 @@ mod tests {
     }
 
     fn get_text_input(fixture: &mut Fixture, id: u32) -> RequestResult {
-        let manager = fixture.manager.object_id();
-        dispatch(fixture, manager, 6, 1, &[id, 4])
+        let manager = u32::from(fixture.manager.wayland_id());
+        dispatch(fixture, manager, 1, &[id, 4])
     }
 
     fn text_input(fixture: &Fixture, id: u32) -> Resolved<ZwpTextInputV3Id> {
@@ -499,26 +504,26 @@ mod tests {
     }
 
     fn enable(fixture: &mut Fixture, id: u32) {
-        let object = text_input(fixture, id).object_id();
-        dispatch(fixture, object, id, 1, &[]).unwrap();
+        let _ = text_input(fixture, id);
+        dispatch(fixture, id, 1, &[]).unwrap();
     }
 
     fn disable(fixture: &mut Fixture, id: u32) {
-        let object = text_input(fixture, id).object_id();
-        dispatch(fixture, object, id, 2, &[]).unwrap();
+        let _ = text_input(fixture, id);
+        dispatch(fixture, id, 2, &[]).unwrap();
     }
 
     fn set_surrounding(fixture: &mut Fixture, id: u32, text: &str, cursor: i32, anchor: i32) {
-        let object = text_input(fixture, id).object_id();
+        let _ = text_input(fixture, id);
         let mut words = string_words(text);
         words.push(cursor as u32);
         words.push(anchor as u32);
-        dispatch(fixture, object, id, 3, &words).unwrap();
+        dispatch(fixture, id, 3, &words).unwrap();
     }
 
     fn commit(fixture: &mut Fixture, id: u32) {
-        let object = text_input(fixture, id).object_id();
-        dispatch(fixture, object, id, 7, &[]).unwrap();
+        let _ = text_input(fixture, id);
+        dispatch(fixture, id, 7, &[]).unwrap();
     }
 
     fn focus_surface(fixture: &mut Fixture, surface: Resolved<WlSurfaceId>) {
@@ -718,18 +723,11 @@ mod tests {
                 ZwpTextInputManagerV3::new(ZwpTextInputManagerV3Id::from(6), 1),
             )
             .0;
-        let manager = other_client
-            .resolve(ZwpTextInputManagerV3Id::from(6), &fixture.state)
-            .unwrap()
-            .object_id();
         let request = request(6, 1, &[30, 4]);
         let mut client_dispatcher = other_client.test_dispatcher(&mut fixture.dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(6.into());
-        fixture
-            .state
-            .objects
-            .grab(manager)
-            .on(&mut other_client, &mut fixture.state, request, &mut client_dispatcher)
+        other_client
+            .dispatch_request_for_tests(6u32, &mut fixture.state, request, &mut client_dispatcher)
             .unwrap();
         crate::input::set_keyboard_focus(
             &mut fixture.state,
@@ -776,8 +774,8 @@ mod tests {
         get_text_input(&mut fixture, 7).unwrap();
         enable(&mut fixture, 7);
         commit(&mut fixture, 7);
-        let object = text_input(&fixture, 7).object_id();
-        dispatch(&mut fixture, object, 7, 0, &[]).unwrap();
+        let _ = text_input(&fixture, 7);
+        dispatch(&mut fixture, 7, 0, &[]).unwrap();
         assert!(fixture.state.seats.seat0.ime.active_text_input().is_none());
         assert!(fixture
             .client
@@ -834,11 +832,11 @@ mod tests {
     fn a_cursor_inside_a_code_point_disconnects() {
         let mut fixture = new_fixture();
         get_text_input(&mut fixture, 7).unwrap();
-        let object = text_input(&fixture, 7).object_id();
+        let _ = text_input(&fixture, 7);
         let mut words = string_words("é");
         words.push(1);
         words.push(1);
-        dispatch(&mut fixture, object, 7, 3, &words).unwrap();
+        dispatch(&mut fixture, 7, 3, &words).unwrap();
         assert!(fixture.dispatcher.test_has_queued_action(|action: &crate::clients::ClientManagerAction| {
             matches!(action, crate::clients::ClientManagerAction::Close { id } if *id == ClientId::from_raw(1))
         }));
@@ -848,8 +846,8 @@ mod tests {
     fn a_version_two_request_on_a_version_one_object_disconnects() {
         let mut fixture = new_fixture();
         get_text_input(&mut fixture, 7).unwrap();
-        let object = text_input(&fixture, 7).object_id();
-        dispatch(&mut fixture, object, 7, 9, &[]).unwrap();
+        let _ = text_input(&fixture, 7);
+        dispatch(&mut fixture, 7, 9, &[]).unwrap();
         assert!(fixture.dispatcher.test_has_queued_action(|action: &crate::clients::ClientManagerAction| {
             matches!(action, crate::clients::ClientManagerAction::Close { id } if *id == ClientId::from_raw(1))
         }));
@@ -876,8 +874,8 @@ mod tests {
                 WlSeat::new_on(WlSeatId::from(9), crate::seats::SeatId::TOMBSTONE),
             )
             .0;
-        let manager = fixture.manager.object_id();
-        dispatch(&mut fixture, manager, 6, 1, &[10, 9]).unwrap();
+        let manager = u32::from(fixture.manager.wayland_id());
+        dispatch(&mut fixture, manager, 1, &[10, 9]).unwrap();
         enable(&mut fixture, 10);
         // Entered, so `commit` gets past its early return and meets the seat guard.
         let surface = fixture.surface;
@@ -885,8 +883,8 @@ mod tests {
             .ref_mut(&mut fixture.state)
             .set_entered(Some(surface));
         commit(&mut fixture, 10);
-        let object = text_input(&fixture, 10).object_id();
-        dispatch(&mut fixture, object, 10, 0, &[]).unwrap(); // destroy
+        let _ = text_input(&fixture, 10);
+        dispatch(&mut fixture, 10, 0, &[]).unwrap(); // destroy
         assert!(fixture.state.seats.seat0.ime.active_text_input().is_none());
         assert!(fixture.state.seats.tombstone_is_pristine());
     }

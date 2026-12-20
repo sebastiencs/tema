@@ -1,12 +1,12 @@
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         zwp_input_timestamps_manager_v1, Constants, NewId, WaylandId, WlKeyboardId, WlPointerId,
         WlTouchId, ZwpInputTimestampsManagerV1Id, ZwpInputTimestampsV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         wl_display::WlDisplay,
         zwp_input_timestamps_v1::{TimestampsTarget, ZwpInputTimestampsV1},
@@ -50,13 +50,13 @@ pub struct ZwpInputTimestampsManagerV1 {
     id: ZwpInputTimestampsManagerV1Id,
 }
 
-impl Object for ZwpInputTimestampsManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpInputTimestampsManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -66,7 +66,12 @@ impl Object for ZwpInputTimestampsManagerV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetKeyboardTimestamps { id, keyboard } => {
                 let keyboard = client.resolve_or_disconnect(
@@ -120,6 +125,8 @@ impl Object for ZwpInputTimestampsManagerV1 {
     }
 }
 
+crate::object::impl_object_for_wayland!(ZwpInputTimestampsManagerV1);
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -127,19 +134,17 @@ mod tests {
     use crate::{
         clients::{Arguments, Client, ClientId, ClientManagerAction, RawRequest, Resolved},
         globals::{Global, Globals},
-        object::{Object, RequestResult},
+        object::RequestResult,
         protocol_generated::{
             Constants, NewId, WlKeyboardId, WlPointerId, WlTouchId, ZwpInputTimestampsManagerV1Id,
             ZwpInputTimestampsV1Id,
         },
         runner::Dispatcher,
-        state::{ObjectId, State},
+        state::State,
         test_support::{state_for_tests, test_client_and_dispatcher},
         wayland_objects::{
-            wl_keyboard::WlKeyboard,
-            wl_pointer::WlPointer,
-            wl_touch::WlTouch,
-            zwp_input_timestamps_v1::{TimestampsTarget, ZwpInputTimestampsV1},
+            wl_keyboard::WlKeyboard, wl_pointer::WlPointer, wl_touch::WlTouch,
+            zwp_input_timestamps_v1::TimestampsTarget,
         },
     };
 
@@ -174,7 +179,6 @@ mod tests {
 
     fn dispatch(
         fixture: &mut Fixture,
-        object: ObjectId,
         wire_id: u32,
         request_id: u16,
         words: &[u32],
@@ -187,8 +191,8 @@ mod tests {
         };
         let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(wire_id.into());
-        fixture.state.objects.grab(object).on(
-            &mut fixture.client,
+        fixture.client.dispatch_request_for_tests(
+            wire_id,
             &mut fixture.state,
             request,
             &mut client_dispatcher,
@@ -197,8 +201,8 @@ mod tests {
 
     /// opcode 1 keyboard, 2 pointer, 3 touch; `target` is the wire id.
     fn subscribe(fixture: &mut Fixture, opcode: u16, id: u32, target: u32) -> RequestResult {
-        let manager = fixture.manager.object_id();
-        dispatch(fixture, manager, 8, opcode, &[id, target])
+        let manager = u32::from(fixture.manager.wayland_id());
+        dispatch(fixture, manager, opcode, &[id, target])
     }
 
     fn stamps(fixture: &Fixture, id: u32) -> Resolved<ZwpInputTimestampsV1Id> {
@@ -263,8 +267,8 @@ mod tests {
         subscribe(&mut f, 3, 22, 7).unwrap();
         assert_eq!(stamps(&f, 22).rref(&f.state).target(), TimestampsTarget::Touch);
         assert!(f.state.seats.seat0.input_timestamps.is_empty());
-        let object = stamps(&f, 22).object_id();
-        dispatch(&mut f, object, 22, 0, &[]).unwrap();
+        let _ = stamps(&f, 22);
+        dispatch(&mut f, 22, 0, &[]).unwrap();
         assert!(!f
             .client
             .contains_object(ZwpInputTimestampsV1Id::from(22), &f.state));
@@ -288,8 +292,8 @@ mod tests {
     fn destroy_unregisters_the_subscription() {
         let mut f = new_fixture();
         subscribe(&mut f, 2, 21, 6).unwrap();
-        let object = stamps(&f, 21).object_id();
-        dispatch(&mut f, object, 21, 0, &[]).unwrap();
+        let _ = stamps(&f, 21);
+        dispatch(&mut f, 21, 0, &[]).unwrap();
         assert!(!f
             .client
             .contains_object(ZwpInputTimestampsV1Id::from(21), &f.state));
@@ -302,10 +306,10 @@ mod tests {
         let mut f = new_fixture();
         subscribe(&mut f, 1, 20, 5).unwrap();
         subscribe(&mut f, 2, 21, 6).unwrap();
-        let pointer = f.pointer.object_id();
-        dispatch(&mut f, pointer, 6, 1, &[]).unwrap(); // wl_pointer.release
-        let keyboard = f.keyboard.object_id();
-        dispatch(&mut f, keyboard, 5, 0, &[]).unwrap(); // wl_keyboard.release
+        let pointer = u32::from(f.pointer.wayland_id());
+        dispatch(&mut f, pointer, 1, &[]).unwrap(); // wl_pointer.release
+        let keyboard = u32::from(f.keyboard.wayland_id());
+        dispatch(&mut f, keyboard, 0, &[]).unwrap(); // wl_keyboard.release
         assert!(f.state.seats.seat0.input_timestamps.is_empty());
         assert!(f
             .client
@@ -314,8 +318,8 @@ mod tests {
             .client
             .contains_object(ZwpInputTimestampsV1Id::from(21), &f.state));
         for id in [20, 21] {
-            let object = stamps(&f, id).object_id();
-            dispatch(&mut f, object, id, 0, &[]).unwrap();
+            let _ = stamps(&f, id);
+            dispatch(&mut f, id, 0, &[]).unwrap();
             assert!(!f
                 .client
                 .contains_object(ZwpInputTimestampsV1Id::from(id), &f.state));
@@ -327,8 +331,8 @@ mod tests {
     fn destroying_the_manager_keeps_the_subscriptions() {
         let mut f = new_fixture();
         subscribe(&mut f, 2, 21, 6).unwrap();
-        let manager = f.manager.object_id();
-        dispatch(&mut f, manager, 8, 0, &[]).unwrap();
+        let manager = u32::from(f.manager.wayland_id());
+        dispatch(&mut f, manager, 0, &[]).unwrap();
         assert!(!f
             .client
             .contains_object(ZwpInputTimestampsManagerV1Id::from(8), &f.state));
@@ -350,14 +354,13 @@ mod tests {
         subscribe(&mut f, 1, 20, 5).unwrap();
         subscribe(&mut f, 2, 21, 6).unwrap();
         {
-            let object = stamps(&f, 21).object_id();
-            let mut stamps = f
-                .state
-                .objects
-                .try_grab_object::<ZwpInputTimestampsV1>(object)
-                .unwrap();
+            let stamps = stamps(&f, 21);
             let mut client_dispatcher = f.client.test_dispatcher(&mut f.dispatcher);
-            stamps.on_client_disconnect(&mut f.client, &mut f.state, &mut client_dispatcher);
+            f.client.dispatch_disconnect_for_tests(
+                stamps.wayland_id(),
+                &mut f.state,
+                &mut client_dispatcher,
+            );
         }
         assert!(f
             .state

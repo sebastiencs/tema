@@ -6,11 +6,11 @@
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     input::ime::{self, KeyboardGrabClientEvent},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_keyboard, zwp_input_method_keyboard_grab_v2, WaylandId, ZwpInputMethodKeyboardGrabV2Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         wl_display::WlDisplay,
         wl_keyboard::{KEY_REPEAT_DELAY, KEY_REPEAT_RATE},
@@ -82,13 +82,13 @@ impl ZwpInputMethodKeyboardGrabV2 {
     }
 }
 
-impl Object for ZwpInputMethodKeyboardGrabV2 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpInputMethodKeyboardGrabV2 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -96,30 +96,33 @@ impl Object for ZwpInputMethodKeyboardGrabV2 {
     ) -> RequestResult {
         match client.parse::<Self>(req, dispatcher)? {
             zwp_input_method_keyboard_grab_v2::Request::Release => {
-                if let Some(grab) = client.resolve(self.id, state) {
-                    if let Some(seat) = crate::seats::seat_with_keyboard_grab(state, grab) {
-                        ime::release_keyboard_grab(state, dispatcher, seat, None);
-                    }
+                if let Some(seat) = crate::seats::seat_with_keyboard_grab(state, this) {
+                    ime::release_keyboard_grab(state, dispatcher, seat, None);
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        if let Some(grab) = client.resolve(self.id, state) {
-            if let Some(seat) = crate::seats::seat_with_keyboard_grab(state, grab) {
-                ime::release_keyboard_grab(state, dispatcher, seat, Some(client.client_id()));
-            }
+        if let Some(seat) = crate::seats::seat_with_keyboard_grab(state, this) {
+            ime::release_keyboard_grab(state, dispatcher, seat, Some(client.client_id()));
         }
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwpInputMethodKeyboardGrabV2);
 
 pub(crate) fn deliver_keyboard_grab_event(
     state: &mut State,
@@ -172,7 +175,7 @@ mod tests {
         clients::{Arguments, Client, ClientAction, ClientId, RawRequest},
         config::{Binding, CompositorAction, KeyBinding},
         input::SurfaceFocus,
-        object::{Object, RequestResult},
+        object::RequestResult,
         protocol_generated::{wl_display, WlSeatId, WlSurfaceId, ZwpInputMethodManagerV2Id},
         runner::{Dispatcher, Model},
         session_lock::SessionLockPhase,
@@ -247,16 +250,10 @@ mod tests {
         request_id: u16,
         words: &[u32],
     ) -> RequestResult {
-        let object = client
-            .object_id_for_wayland(wire_id)
-            .unwrap_or_else(|| panic!("missing object {wire_id}"));
         let request = request(wire_id, request_id, words);
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(wire_id.into());
-        state
-            .objects
-            .grab(object)
-            .on(client, state, request, &mut client_dispatcher)
+        client.dispatch_request_for_tests(wire_id, state, request, &mut client_dispatcher)
     }
 
     fn drain(client: &mut Client, state: &mut State, dispatcher: &mut Dispatcher) {

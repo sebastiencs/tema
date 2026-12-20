@@ -5,16 +5,16 @@
 //! promote it.
 
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
     input::ime,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_display, zwp_input_method_manager_v2, Constants, NewId, WaylandId,
         ZwpInputMethodManagerV2Id, ZwpInputMethodV2Id,
     },
     seats::SeatId,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{wl_display::WlDisplay, zwp_input_method_v2::ZwpInputMethodV2},
 };
 
@@ -68,13 +68,13 @@ impl ZwpInputMethodManagerV2 {
     }
 }
 
-impl Object for ZwpInputMethodManagerV2 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpInputMethodManagerV2 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -84,7 +84,12 @@ impl Object for ZwpInputMethodManagerV2 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetInputMethod { seat, input_method } => {
                 let seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
@@ -94,9 +99,10 @@ impl Object for ZwpInputMethodManagerV2 {
                     .unwrap_or(SeatId::TOMBSTONE);
                 let live =
                     state.seats.contains(seat) && state.seats[seat].ime.input_method().is_none();
+                let version = this.rref(state).version;
                 let (resolved, _) = client.insert_object(
                     state,
-                    ZwpInputMethodV2::new(input_method, self.version, !live).on_seat(seat),
+                    ZwpInputMethodV2::new(input_method, version, !live).on_seat(seat),
                 );
                 if !live {
                     resolved.rref(state).send_unavailable(dispatcher);
@@ -111,3 +117,5 @@ impl Object for ZwpInputMethodManagerV2 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwpInputMethodManagerV2);

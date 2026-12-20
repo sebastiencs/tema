@@ -4,15 +4,15 @@
 //! text-input object answers them with `wl_display.invalid_method`.
 
 use crate::{
-    clients::{Client, ClientDispatcher, EventWriter, RawRequest},
+    clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         zwp_text_input_manager_v3, zwp_text_input_v3, Constants, NewId, WaylandId, WlSurfaceId,
         ZwpTextInputManagerV3Id, ZwpTextInputV3Id,
     },
     seats::SeatId,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{wl_display::WlDisplay, zwp_text_input_v3::ZwpTextInputV3},
 };
 
@@ -61,13 +61,13 @@ impl ZwpTextInputManagerV3 {
     }
 }
 
-impl Object for ZwpTextInputManagerV3 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpTextInputManagerV3 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -77,7 +77,12 @@ impl Object for ZwpTextInputManagerV3 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetTextInput { id, seat } => {
                 let seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
@@ -85,8 +90,9 @@ impl Object for ZwpTextInputManagerV3 {
                     .try_ref(state)
                     .map(|seat| seat.seat())
                     .unwrap_or(SeatId::TOMBSTONE);
+                let version = this.rref(state).version;
                 let text_input = client
-                    .insert_object(state, ZwpTextInputV3::new(id, self.version).on_seat(seat))
+                    .insert_object(state, ZwpTextInputV3::new(id, version).on_seat(seat))
                     .0;
                 if !state.seats.contains(seat) {
                     return Ok(());
@@ -109,6 +115,8 @@ impl Object for ZwpTextInputManagerV3 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwpTextInputManagerV3);
 
 impl ZwpTextInputV3 {
     pub(crate) fn send_enter(&self, surface: WlSurfaceId, dispatcher: &mut ClientDispatcher) {
