@@ -2575,6 +2575,44 @@ fn apply_output_disables(crtc_ids: &[u32], mut disable: impl FnMut(u32) -> Resul
     }
 }
 
+fn append_crtc_color_clear_properties(
+    changes: &mut TaggedAtomicModeReq,
+    crtc: crtc::Handle,
+    color: &CrtcColorProperties,
+) -> bool {
+    let mut added = false;
+    if let Some(gamma_lut) = color.gamma_lut {
+        changes.add_property(crtc, gamma_lut, control::property::Value::Blob(0));
+        added = true;
+    }
+    if let Some(degamma_lut) = color.degamma_lut {
+        changes.add_property(crtc, degamma_lut, control::property::Value::Blob(0));
+        added = true;
+    }
+    if let Some(ctm) = color.ctm {
+        changes.add_property(crtc, ctm, control::property::Value::Blob(0));
+        added = true;
+    }
+    added
+}
+
+fn append_connector_hdr_off_properties(
+    changes: &mut TaggedAtomicModeReq,
+    connector: connector::Handle,
+    hdr: Option<ConnectorHdrProperties>,
+) -> bool {
+    let Some(hdr) = hdr else {
+        return false;
+    };
+    changes.add_property(
+        connector,
+        hdr.colorspace,
+        control::property::Value::Unknown(hdr.default_colorspace),
+    );
+    changes.add_property(connector, hdr.metadata, control::property::Value::Blob(0));
+    true
+}
+
 fn output_disable_request(in_use: &ConnectorInUse) -> TaggedAtomicModeReq {
     let mut changes = TaggedAtomicModeReq::new();
     if let Some(active_prop) = in_use.crtc.active_prop {
@@ -2596,6 +2634,7 @@ fn output_disable_request(in_use: &ConnectorInUse) -> TaggedAtomicModeReq {
             control::property::Value::Boolean(false),
         );
     }
+    append_crtc_color_clear_properties(&mut changes, in_use.crtc.handle, &in_use.crtc.color);
     if let Some(crtc_id_prop) = in_use.connector.crtc_id_prop {
         changes.add_property(
             in_use.connector.handler,
@@ -2603,6 +2642,11 @@ fn output_disable_request(in_use: &ConnectorInUse) -> TaggedAtomicModeReq {
             control::property::Value::CRTC(None),
         );
     }
+    append_connector_hdr_off_properties(
+        &mut changes,
+        in_use.connector.handler,
+        in_use.connector.hdr,
+    );
     if let Some(max_bpc) = in_use.connector.max_bpc {
         if max_bpc.min <= max_bpc.max {
             changes.add_property(
@@ -2619,11 +2663,60 @@ fn output_disable_request(in_use: &ConnectorInUse) -> TaggedAtomicModeReq {
     changes
 }
 
-fn output_pause_vrr_reset_request(in_use: &ConnectorInUse) -> Option<TaggedAtomicModeReq> {
-    let prop = in_use.crtc.vrr_enabled_prop?;
-    let mut changes = TaggedAtomicModeReq::new();
-    changes.add_property(in_use.crtc.handle, prop, control::property::Value::Boolean(false));
-    Some(changes)
+#[derive(Debug)]
+struct PauseResetPlan {
+    /// Full reset including modeset-capable props (`Colorspace`, `HDR_OUTPUT_METADATA`, `max bpc`).
+    full: TaggedAtomicModeReq,
+    full_flags: control::AtomicCommitFlags,
+    /// Optional non-modeset fallback (`VRR_ENABLED`, `GAMMA_LUT`, `DEGAMMA_LUT`, `CTM`) used only
+    /// if `full` needed `ALLOW_MODESET` and failed with a non-permission error.
+    nonmodeset_fallback: Option<TaggedAtomicModeReq>,
+}
+
+fn output_pause_reset_plan(in_use: &ConnectorInUse) -> Option<PauseResetPlan> {
+    let mut nonmodeset = TaggedAtomicModeReq::new();
+    let mut has_nonmodeset = false;
+    if let Some(vrr_prop) = in_use.crtc.vrr_enabled_prop {
+        nonmodeset.add_property(
+            in_use.crtc.handle,
+            vrr_prop,
+            control::property::Value::Boolean(false),
+        );
+        has_nonmodeset = true;
+    }
+    if append_crtc_color_clear_properties(&mut nonmodeset, in_use.crtc.handle, &in_use.crtc.color) {
+        has_nonmodeset = true;
+    }
+
+    let mut full = nonmodeset.clone();
+    let mut has_modeset = append_connector_hdr_off_properties(
+        &mut full,
+        in_use.connector.handler,
+        in_use.connector.hdr,
+    );
+    if let Some(max_bpc) = in_use.connector.max_bpc {
+        if max_bpc.min <= max_bpc.max {
+            full.add_property(
+                in_use.connector.handler,
+                max_bpc.handle,
+                control::property::Value::UnsignedRange(8u64.clamp(max_bpc.min, max_bpc.max)),
+            );
+            has_modeset = true;
+        }
+    }
+
+    if !has_nonmodeset && !has_modeset {
+        return None;
+    }
+
+    let full_flags = if has_modeset {
+        control::AtomicCommitFlags::NONBLOCK | control::AtomicCommitFlags::ALLOW_MODESET
+    } else {
+        control::AtomicCommitFlags::NONBLOCK
+    };
+    let nonmodeset_fallback = (has_modeset && has_nonmodeset).then_some(nonmodeset);
+
+    Some(PauseResetPlan { full, full_flags, nonmodeset_fallback })
 }
 
 fn color_matrix_fixed_point(value: f32) -> u64 {
@@ -3749,18 +3842,35 @@ impl Drm {
     fn best_effort_reset_outputs_for_pause(&mut self) {
         for output in self.outputs.values_mut() {
             output.committed_vrr_enabled = None;
+            output.programmed_hdr = None;
+            output
+                .color_state
+                .arm_for_crtc_properties(&output.in_use.crtc.color);
             if output.unplugged || output.layout_disabled || !output.crtc_powered {
                 continue;
             }
-            if let Some(req) = output_pause_vrr_reset_request(&output.in_use) {
-                if let Err(err) =
-                    self.fd
-                        .atomic_commit_tagged(control::AtomicCommitFlags::NONBLOCK, req, 0)
-                {
+            if let Some(plan) = output_pause_reset_plan(&output.in_use) {
+                if let Err(err) = self.fd.atomic_commit_tagged(plan.full_flags, plan.full, 0) {
                     log::debug!(
-                        "best-effort pause VRR reset failed for {}: {err:?}",
+                        "best-effort pause reset failed for {}: {err:?}",
                         output.in_use.connector.interface_name
                     );
+                    let permission_denied =
+                        matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM));
+                    if !permission_denied {
+                        if let Some(fallback) = plan.nonmodeset_fallback {
+                            if let Err(fallback_err) = self.fd.atomic_commit_tagged(
+                                control::AtomicCommitFlags::NONBLOCK,
+                                fallback,
+                                0,
+                            ) {
+                                log::debug!(
+                                    "best-effort non-modeset pause fallback failed for {}: {fallback_err:?}",
+                                    output.in_use.connector.interface_name
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3820,6 +3930,10 @@ impl Drm {
             output.crtc_powered = false;
             output.in_use.crtc.active = false;
             output.committed_vrr_enabled = None;
+            output.programmed_hdr = None;
+            output
+                .color_state
+                .arm_for_crtc_properties(&output.in_use.crtc.color);
             output.pipeline.clear_external_scanout_fbs();
             let pending = output
                 .pending_modeset
@@ -6034,6 +6148,7 @@ struct ProgrammedScanout {
     geometry: PrimaryPlaneGeometry,
     max_bpc: Option<ScanoutMaxBpc>,
     hdr_blob: Option<u64>,
+    hdr_off_rejected: bool,
 }
 
 fn renderer_render_modifiers(renderer: &dyn Renderer, fourcc: DrmFourcc) -> Option<&[u64]> {
@@ -6273,7 +6388,8 @@ impl Drm {
             }
             return Err(last_error);
         };
-        let ProgrammedScanout { buffers, geometry, max_bpc, hdr_blob } = programmed;
+        let ProgrammedScanout { buffers, geometry, max_bpc, hdr_blob, hdr_off_rejected } =
+            programmed;
         log::info!(
             "deferred initial modeset until the first rendered frame: connector={} crtc={:?} mode={}x{} format={:?}",
             in_use.connector.interface_name,
@@ -6317,11 +6433,12 @@ impl Drm {
             async_flip_rejections: 0,
             scanout_max_bpc: max_bpc,
             desired_hdr: programmed_metadata,
-            programmed_hdr: None,
+            programmed_hdr: if hdr_off_rejected { Some(ProgrammedHdr::Off) } else { None },
             held_hdr_blob: hdr_blob
                 .zip(programmed_metadata)
                 .map(|(id, bytes)| HeldHdrBlob { id, bytes }),
-            hdr_kms_rejected: metadata.is_some() && programmed_metadata.is_none(),
+            hdr_kms_rejected: (metadata.is_some() && programmed_metadata.is_none())
+                || hdr_off_rejected,
             desired_content_type: DRM_CONTENT_TYPE_NO_DATA,
             programmed_content_type: None,
             content_type_rejected: false,
@@ -6351,64 +6468,81 @@ impl Drm {
             Self::make_render_buffer(drm, renderer, gbm, in_use, mode, fourcc, false)
                 .map_err(|error| format!("render buffer #1: {error}"))?,
         ];
-        let mut changes = TaggedAtomicModeReq::new();
-        changes.add_property(
-            primary_plane.handle,
-            primary_plane.fb_id,
-            control::property::Value::Object(Some(buffers[0].drm_fb.id().into())),
-        );
-        changes.add_property(
-            primary_plane.handle,
-            primary_plane.crtc_id,
-            control::property::Value::CRTC(Some(in_use.crtc.handle)),
-        );
         let geometry = primary_plane_geometry(u64::from(hdisplay), u64::from(vdisplay));
-        append_primary_plane_geometry(&mut changes, primary_plane, geometry);
-        if let Some(mode_blob_id) = mode_blob_id {
-            // The same CRTC, connector and plane writes the first frame commits.
-            append_pending_crtc_properties(
-                &mut changes,
-                PendingCrtcCommit {
-                    crtc: in_use.crtc.handle,
-                    active_prop: in_use.crtc.active_prop,
-                    mode_id_prop: in_use.crtc.mode_id_prop,
-                    connector: in_use.connector.handler,
-                    connector_crtc_prop: in_use.connector.crtc_id_prop,
-                    mode_blob_id,
-                },
-            );
-            for extra in &in_use.planes {
-                if extra.handle != primary_plane.handle {
-                    detach_plane(&mut changes, extra.handle, extra.fb_id, extra.crtc_id);
-                }
-            }
-        }
         let max_bpc = scanout_max_bpc(in_use, fourcc);
-        if let Some(setting) = max_bpc {
-            changes.add_property(
-                setting.connector,
-                setting.property,
-                control::property::Value::UnsignedRange(setting.bits),
-            );
-        }
-        if let Some(vrr_prop) = in_use.crtc.vrr_enabled_prop {
-            changes.add_property(
-                in_use.crtc.handle,
-                vrr_prop,
-                control::property::Value::Boolean(false),
-            );
-        }
         let hdr_blob = match hdr_metadata {
             Some(bytes) => {
-                let properties = in_use.connector.hdr.as_ref().ok_or_else(|| {
-                    "connector is missing Colorspace or HDR_OUTPUT_METADATA".to_string()
-                })?;
+                if in_use.connector.hdr.is_none() {
+                    return Err(
+                        "connector is missing Colorspace or HDR_OUTPUT_METADATA".to_string()
+                    );
+                }
                 let blob = drm
                     .create_property_blob(bytes)
                     .map_err(|error| format!("HDR metadata blob: {error}"))?;
                 let blob_id = blob
                     .as_blob()
                     .ok_or_else(|| "HDR metadata blob has no id".to_string())?;
+                Some(blob_id)
+            }
+            None => None,
+        };
+        let build_request = |include_hdr_off: bool| -> TaggedAtomicModeReq {
+            let mut changes = TaggedAtomicModeReq::new();
+            changes.add_property(
+                primary_plane.handle,
+                primary_plane.fb_id,
+                control::property::Value::Object(Some(buffers[0].drm_fb.id().into())),
+            );
+            changes.add_property(
+                primary_plane.handle,
+                primary_plane.crtc_id,
+                control::property::Value::CRTC(Some(in_use.crtc.handle)),
+            );
+            append_primary_plane_geometry(&mut changes, primary_plane, geometry);
+            if let Some(mode_blob_id) = mode_blob_id {
+                // The same CRTC, connector and plane writes the first frame commits.
+                append_pending_crtc_properties(
+                    &mut changes,
+                    PendingCrtcCommit {
+                        crtc: in_use.crtc.handle,
+                        active_prop: in_use.crtc.active_prop,
+                        mode_id_prop: in_use.crtc.mode_id_prop,
+                        connector: in_use.connector.handler,
+                        connector_crtc_prop: in_use.connector.crtc_id_prop,
+                        mode_blob_id,
+                    },
+                );
+                for extra in &in_use.planes {
+                    if extra.handle != primary_plane.handle {
+                        detach_plane(&mut changes, extra.handle, extra.fb_id, extra.crtc_id);
+                    }
+                }
+            }
+            if let Some(setting) = max_bpc {
+                changes.add_property(
+                    setting.connector,
+                    setting.property,
+                    control::property::Value::UnsignedRange(setting.bits),
+                );
+            }
+            if let Some(vrr_prop) = in_use.crtc.vrr_enabled_prop {
+                changes.add_property(
+                    in_use.crtc.handle,
+                    vrr_prop,
+                    control::property::Value::Boolean(false),
+                );
+            }
+            append_crtc_color_clear_properties(
+                &mut changes,
+                in_use.crtc.handle,
+                &in_use.crtc.color,
+            );
+            if let Some(blob_id) = hdr_blob {
+                let properties = in_use
+                    .connector
+                    .hdr
+                    .expect("connector HDR properties checked when creating hdr_blob");
                 changes.add_property(
                     in_use.connector.handler,
                     properties.colorspace,
@@ -6419,26 +6553,62 @@ impl Drm {
                     properties.metadata,
                     control::property::Value::Blob(blob_id),
                 );
-                Some(blob_id)
+            } else if include_hdr_off {
+                append_connector_hdr_off_properties(
+                    &mut changes,
+                    in_use.connector.handler,
+                    in_use.connector.hdr,
+                );
             }
-            None => None,
+            changes
         };
         // Test the plane state without replacing the framebuffer already on screen.
         // The first rendered frame commits the same geometry with ALLOW_MODESET.
-        if let Err(error) = drm.atomic_commit_tagged(
-            control::AtomicCommitFlags::ALLOW_MODESET | control::AtomicCommitFlags::TEST_ONLY,
-            changes,
-            0,
-        ) {
-            if let Some(blob_id) = hdr_blob {
-                let _ = drm.destroy_property_blob(blob_id);
+        let test_flags =
+            control::AtomicCommitFlags::ALLOW_MODESET | control::AtomicCommitFlags::TEST_ONLY;
+        match drm.atomic_commit_tagged(test_flags, build_request(true), 0) {
+            Ok(()) => Ok(ProgrammedScanout {
+                buffers,
+                geometry,
+                max_bpc,
+                hdr_blob,
+                hdr_off_rejected: false,
+            }),
+            Err(error)
+                if hdr_metadata.is_none()
+                    && in_use.connector.hdr.is_some()
+                    && error.raw_os_error() == Some(libc::EINVAL) =>
+            {
+                match drm.atomic_commit_tagged(test_flags, build_request(false), 0) {
+                    Ok(()) => {
+                        log::warn!(
+                            "initial modeset for {} rejected SDR HDR-off normalization (EINVAL); leaving HDR properties untouched",
+                            in_use.connector.interface_name
+                        );
+                        Ok(ProgrammedScanout {
+                            buffers,
+                            geometry,
+                            max_bpc,
+                            hdr_blob: None,
+                            hdr_off_rejected: true,
+                        })
+                    }
+                    Err(retry_error) => Err(format!(
+                        "initial modeset connector={} crtc={:?} mode={}x{} format={fourcc:?}: {retry_error}",
+                        in_use.connector.interface_name, in_use.crtc.handle, hdisplay, vdisplay
+                    )),
+                }
             }
-            return Err(format!(
-                "initial modeset connector={} crtc={:?} mode={}x{} format={fourcc:?}: {error}",
-                in_use.connector.interface_name, in_use.crtc.handle, hdisplay, vdisplay
-            ));
+            Err(error) => {
+                if let Some(blob_id) = hdr_blob {
+                    let _ = drm.destroy_property_blob(blob_id);
+                }
+                Err(format!(
+                    "initial modeset connector={} crtc={:?} mode={}x{} format={fourcc:?}: {error}",
+                    in_use.connector.interface_name, in_use.crtc.handle, hdisplay, vdisplay
+                ))
+            }
         }
-        Ok(ProgrammedScanout { buffers, geometry, max_bpc, hdr_blob })
     }
 
     fn make_render_buffer(
@@ -18899,14 +19069,15 @@ mod crtc_assignment_tests {
         num::NonZeroU32,
     };
 
-    use drm::control::{connector, crtc, plane, property, ModeTypeFlags};
+    use drm::control::{connector, crtc, plane, property, AtomicCommitFlags, ModeTypeFlags};
 
     use super::{
         append_cursor_hotspot_properties, assign_crtcs, crtcs_to_reset,
         filter_supported_connector_modes, intersect_scanout_modifiers, known_format,
-        output_disable_request, output_pause_vrr_reset_request, scanout_max_bpc, Connector,
-        ConnectorInUse, ConnectorMaxBpc, Crtc, CrtcChoice, CrtcColorProperties, Drm, DrmFourcc,
-        Geometry, Modifier, Plane, PlaneFormat, PlaneType, Property, TaggedAtomicModeReq,
+        output_disable_request, output_pause_reset_plan, scanout_max_bpc, Connector,
+        ConnectorHdrProperties, ConnectorInUse, ConnectorMaxBpc, Crtc, CrtcChoice,
+        CrtcColorProperties, Drm, DrmFourcc, Geometry, Modifier, Plane, PlaneFormat, PlaneType,
+        Property, TaggedAtomicModeReq,
     };
 
     fn raw(id: u32) -> NonZeroU32 {
@@ -19475,13 +19646,41 @@ mod crtc_assignment_tests {
     }
 
     #[test]
-    fn output_disable_request_resets_vrr_and_max_bpc() {
+    fn output_disable_request_resets_vrr_max_bpc_hdr_and_crtc_color_props() {
         let (_, plane) = test_primary_plane(140);
         let (_, mut crtc) = test_crtc(40, 0, true, 140);
+        let (_, mut connector) = test_connector(7, connector::State::Connected, &[40], Some(40));
+        let base_in_use = ConnectorInUse {
+            crtc: crtc.clone(),
+            connector: connector.clone(),
+            planes: vec![plane.clone()],
+            primary_plane_index: 0,
+            cursor_plane_index: None,
+        };
+        let without_optional = output_disable_request(&base_in_use);
+        assert_eq!(req_prop_value(&without_optional, 40, 961), None);
+        assert_eq!(req_prop_value(&without_optional, 40, 964), None);
+        assert_eq!(req_prop_value(&without_optional, 40, 965), None);
+        assert_eq!(req_prop_value(&without_optional, 40, 966), None);
+        assert_eq!(req_prop_value(&without_optional, 7, 962), None);
+        assert_eq!(req_prop_value(&without_optional, 7, 967), None);
+        assert_eq!(req_prop_value(&without_optional, 7, 968), None);
+
         crtc.vrr_enabled_prop = Some(prop(961));
         crtc.vrr_enabled = true;
-        let (_, mut connector) = test_connector(7, connector::State::Connected, &[40], Some(40));
+        crtc.color = CrtcColorProperties {
+            gamma_lut: Some(prop(964)),
+            gamma_lut_size: 256,
+            degamma_lut: Some(prop(965)),
+            ctm: Some(prop(966)),
+        };
         connector.max_bpc = Some(ConnectorMaxBpc { handle: prop(962), min: 6, max: 12 });
+        connector.hdr = Some(ConnectorHdrProperties {
+            colorspace: prop(967),
+            default_colorspace: 3,
+            bt2020_rgb: 9,
+            metadata: prop(968),
+        });
         let mut in_use = ConnectorInUse {
             crtc,
             connector,
@@ -19492,7 +19691,12 @@ mod crtc_assignment_tests {
 
         let req = output_disable_request(&in_use);
         assert_eq!(req_prop_value(&req, 40, 961), Some(0));
+        assert_eq!(req_prop_value(&req, 40, 964), Some(0));
+        assert_eq!(req_prop_value(&req, 40, 965), Some(0));
+        assert_eq!(req_prop_value(&req, 40, 966), Some(0));
         assert_eq!(req_prop_value(&req, 7, 962), Some(8));
+        assert_eq!(req_prop_value(&req, 7, 967), Some(3));
+        assert_eq!(req_prop_value(&req, 7, 968), Some(0));
 
         in_use.connector.max_bpc = Some(ConnectorMaxBpc { handle: prop(962), min: 10, max: 12 });
         let clamped = output_disable_request(&in_use);
@@ -19500,24 +19704,86 @@ mod crtc_assignment_tests {
     }
 
     #[test]
-    fn output_pause_vrr_reset_request_emits_vrr_false_only_when_prop_present() {
-        let (_, plane) = test_primary_plane(140);
-        let (_, crtc) = test_crtc(40, 0, true, 140);
-        let (_, connector) = test_connector(7, connector::State::Connected, &[40], Some(40));
-        let mut in_use = ConnectorInUse {
-            crtc,
-            connector,
-            planes: vec![plane],
-            primary_plane_index: 0,
-            cursor_plane_index: None,
+    fn output_pause_reset_plan_builds_nonmodeset_and_modeset_plans() {
+        let make_in_use = || {
+            let (_, plane) = test_primary_plane(140);
+            let (_, crtc) = test_crtc(40, 0, true, 140);
+            let (_, connector) = test_connector(7, connector::State::Connected, &[40], Some(40));
+            ConnectorInUse {
+                crtc,
+                connector,
+                planes: vec![plane],
+                primary_plane_index: 0,
+                cursor_plane_index: None,
+            }
         };
 
-        assert!(output_pause_vrr_reset_request(&in_use).is_none());
+        // 1. Returns None when no resettable properties exist.
+        assert!(output_pause_reset_plan(&make_in_use()).is_none());
 
-        in_use.crtc.vrr_enabled_prop = Some(prop(963));
-        in_use.crtc.vrr_enabled = true;
-        let req = output_pause_vrr_reset_request(&in_use).expect("VRR reset request expected");
-        assert_eq!(req_prop_value(&req, 40, 963), Some(0));
+        // 2. NONBLOCK only and no fallback when only non-modeset properties exist.
+        let mut nonmodeset_only = make_in_use();
+        nonmodeset_only.crtc.vrr_enabled_prop = Some(prop(963));
+        nonmodeset_only.crtc.color = CrtcColorProperties {
+            gamma_lut: Some(prop(964)),
+            gamma_lut_size: 256,
+            degamma_lut: Some(prop(965)),
+            ctm: Some(prop(966)),
+        };
+        let plan = output_pause_reset_plan(&nonmodeset_only).expect("non-modeset plan expected");
+        assert_eq!(plan.full_flags, AtomicCommitFlags::NONBLOCK);
+        assert!(plan.nonmodeset_fallback.is_none());
+        assert_eq!(req_prop_value(&plan.full, 40, 963), Some(0));
+        assert_eq!(req_prop_value(&plan.full, 40, 964), Some(0));
+        assert_eq!(req_prop_value(&plan.full, 40, 965), Some(0));
+        assert_eq!(req_prop_value(&plan.full, 40, 966), Some(0));
+
+        // 3. NONBLOCK | ALLOW_MODESET and nonmodeset_fallback == Some(...) when both exist.
+        let mut both = nonmodeset_only;
+        both.connector.max_bpc = Some(ConnectorMaxBpc { handle: prop(962), min: 6, max: 12 });
+        both.connector.hdr = Some(ConnectorHdrProperties {
+            colorspace: prop(967),
+            default_colorspace: 4,
+            bt2020_rgb: 9,
+            metadata: prop(968),
+        });
+        let plan = output_pause_reset_plan(&both).expect("combined plan expected");
+        assert_eq!(plan.full_flags, AtomicCommitFlags::NONBLOCK | AtomicCommitFlags::ALLOW_MODESET);
+        assert_eq!(req_prop_value(&plan.full, 40, 963), Some(0));
+        assert_eq!(req_prop_value(&plan.full, 40, 964), Some(0));
+        assert_eq!(req_prop_value(&plan.full, 40, 965), Some(0));
+        assert_eq!(req_prop_value(&plan.full, 40, 966), Some(0));
+        assert_eq!(req_prop_value(&plan.full, 7, 962), Some(8));
+        assert_eq!(req_prop_value(&plan.full, 7, 967), Some(4));
+        assert_eq!(req_prop_value(&plan.full, 7, 968), Some(0));
+        let fallback = plan
+            .nonmodeset_fallback
+            .as_ref()
+            .expect("non-modeset fallback expected");
+        assert_eq!(req_prop_value(fallback, 40, 963), Some(0));
+        assert_eq!(req_prop_value(fallback, 40, 964), Some(0));
+        assert_eq!(req_prop_value(fallback, 40, 965), Some(0));
+        assert_eq!(req_prop_value(fallback, 40, 966), Some(0));
+        assert_eq!(req_prop_value(fallback, 7, 962), None);
+        assert_eq!(req_prop_value(fallback, 7, 967), None);
+        assert_eq!(req_prop_value(fallback, 7, 968), None);
+
+        // 4. NONBLOCK | ALLOW_MODESET and nonmodeset_fallback == None when only modeset props exist.
+        let mut modeset_only = make_in_use();
+        modeset_only.connector.max_bpc =
+            Some(ConnectorMaxBpc { handle: prop(962), min: 10, max: 12 });
+        modeset_only.connector.hdr = Some(ConnectorHdrProperties {
+            colorspace: prop(967),
+            default_colorspace: 5,
+            bt2020_rgb: 9,
+            metadata: prop(968),
+        });
+        let plan = output_pause_reset_plan(&modeset_only).expect("modeset-only plan expected");
+        assert_eq!(plan.full_flags, AtomicCommitFlags::NONBLOCK | AtomicCommitFlags::ALLOW_MODESET);
+        assert!(plan.nonmodeset_fallback.is_none());
+        assert_eq!(req_prop_value(&plan.full, 7, 962), Some(10));
+        assert_eq!(req_prop_value(&plan.full, 7, 967), Some(5));
+        assert_eq!(req_prop_value(&plan.full, 7, 968), Some(0));
     }
 }
 
