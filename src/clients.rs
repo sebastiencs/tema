@@ -23,8 +23,8 @@ use crate::{
         ring::{AcceptCompleted, PollCompleted, RecvmsgCompleted, RingId},
     },
     object::{
-        AbortRequest, IdToObject, Object, ObjectWithId, Parser, ParserError, PostAction,
-        RequestResult,
+        dispatch_wayland_disconnect, dispatch_wayland_on, AbortRequest, IdDisconnectFn, IdOnFn,
+        IdToObject, Object, Parser, ParserError, PostAction, RequestResult, WaylandObject,
     },
     protocol_generated::{
         wl_data_device_manager::DndAction, wl_data_offer, wl_display, wl_pointer, Array, Constants,
@@ -40,7 +40,7 @@ use crate::{
     scene::visibility::root_has_protocol_visibility,
     seat::SeatClientEvent,
     security_context::SecurityContextMetadata,
-    state::{DataOfferRole, DrmId, GrabbedObject, ObjectId, OutputId, SelectionSourceState, State},
+    state::{DataOfferRole, DrmId, ObjectId, OutputId, SelectionSourceState, State},
     sync::AcquireReadyWaiterId,
     udev::Udev,
     wayland_objects::{
@@ -128,17 +128,6 @@ where
         state
             .objects
             .try_ref_object_mut::<K::Object>(self.object_id)
-            .unwrap()
-    }
-
-    pub fn try_grab(self, state: &mut State) -> Option<GrabbedObject<K::Object>> {
-        state.objects.try_grab_object::<K::Object>(self.object_id)
-    }
-
-    pub fn grab(self, state: &mut State) -> GrabbedObject<K::Object> {
-        state
-            .objects
-            .try_grab_object::<K::Object>(self.object_id)
             .unwrap()
     }
 
@@ -929,10 +918,12 @@ fn is_server_side_removal_of_server_id(id: WaylandId, requester: Option<WaylandI
     u32::from(id) >= MIN_SERVER_ID && requester != Some(id)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 struct ClientObjectEntry {
     type_id: TypeId,
     object_id: ObjectId,
+    on_fn: IdOnFn,
+    disconnect_fn: IdDisconnectFn,
 }
 
 /// Maximum queued outgoing bytes per client before disconnecting a peer that stopped reading.
@@ -1660,41 +1651,6 @@ impl Client {
         state.objects[obj_id].downcast_ref().unwrap()
     }
 
-    pub fn with_ungrabbed<O: ObjectWithId, R>(
-        &self,
-        object: GrabbedObject<O>,
-        state: &mut State,
-        fun: impl FnOnce(&mut State) -> R,
-    ) -> (GrabbedObject<O>, R) {
-        let object_id = self.resolve_this(&object, state);
-        drop(object);
-        let result = fun(state);
-        let object = object_id.grab(state);
-        (object, result)
-    }
-
-    pub fn with_ungrabbed_mut<O: ObjectWithId, R>(
-        &mut self,
-        object: GrabbedObject<O>,
-        state: &mut State,
-        fun: impl FnOnce(&mut State, &mut Client) -> R,
-    ) -> (GrabbedObject<O>, R) {
-        let object_id = self.resolve_this(&object, state);
-        drop(object);
-        let result = fun(state, self);
-        let object = object_id.grab(state);
-        (object, result)
-    }
-
-    pub fn resolve_this<O: ObjectWithId>(
-        &self,
-        this: &GrabbedObject<O>,
-        state: &State,
-    ) -> Resolved<O::Id> {
-        self.resolve::<O::Id>(O::Id::from(this.id()), state)
-            .unwrap()
-    }
-
     /// Resolve a client-visible Wayland id to a live compositor object of the
     /// expected interface type.
     pub fn resolve<K>(&self, id: K, state: &State) -> Option<Resolved<K>>
@@ -1869,15 +1825,6 @@ impl Client {
         self.resolve(id, state).is_some()
     }
 
-    pub fn grab_object<K>(&self, id: K, state: &mut State) -> GrabbedObject<K::Object>
-    where
-        K: IdToObject,
-    {
-        let id: WaylandId = id.into();
-        let obj_id = self.objects[&id].object_id;
-        state.objects.grab_object(obj_id)
-    }
-
     pub fn object_id<K>(&self, id: K) -> ObjectId
     where
         K: Into<WaylandId>,
@@ -1910,18 +1857,21 @@ impl Client {
         }
     }
 
-    pub fn insert_object<'a, O>(
+    pub fn insert_object<'a, O: WaylandObject>(
         &mut self,
         state: &'a mut State,
         object: O,
-    ) -> (Resolved<O::Id>, &'a mut O)
-    where
-        O: ObjectWithId,
-    {
-        let (wayland_id, object_id) = state.insert_object(object);
+    ) -> (Resolved<O::Id>, &'a mut O) {
+        let wayland_id = object.wayland_id();
+        let (_, object_id) = state.insert_object(object);
         self.add_object_entry(
             wayland_id,
-            ClientObjectEntry { type_id: TypeId::of::<O>(), object_id },
+            ClientObjectEntry {
+                type_id: TypeId::of::<O>(),
+                object_id,
+                on_fn: dispatch_wayland_on::<O>,
+                disconnect_fn: dispatch_wayland_disconnect::<O>,
+            },
         );
         let object: &mut O = state.objects[object_id].downcast_mut::<O>().unwrap();
         let id = O::Id::from(wayland_id);
@@ -4283,41 +4233,27 @@ impl Client {
         &mut self,
         state: &mut State,
         wid: WaylandId,
-        obj_id: ObjectId,
+        entry: ClientObjectEntry,
         request: RawRequest,
         dispatcher: &mut ClientDispatcher,
     ) -> RequestResult {
-        let id_on_fn = state
-            .objects
-            .try_get(obj_id)
-            .and_then(|object| object.id_on_fn());
-        if let Some(on_fn) = id_on_fn {
-            on_fn(self.client_id(), wid, obj_id, self, state, request, dispatcher)
-        } else {
-            let obj = state.objects.grab(obj_id);
-            obj.on(self, state, request, dispatcher)
+        if !state.objects.contains(entry.object_id) {
+            return Err(AbortRequest::InvalidObject);
         }
+        (entry.on_fn)(self.client_id(), wid, entry.object_id, self, state, request, dispatcher)
     }
 
     fn dispatch_object_disconnect(
         &mut self,
         state: &mut State,
         wid: WaylandId,
-        obj_id: ObjectId,
+        entry: ClientObjectEntry,
         dispatcher: &mut ClientDispatcher,
     ) {
-        let Some(id_disconnect_fn) = state
-            .objects
-            .try_get(obj_id)
-            .map(|object| object.id_disconnect_fn())
-        else {
+        if !state.objects.contains(entry.object_id) {
             return;
-        };
-        if let Some(disconnect_fn) = id_disconnect_fn {
-            disconnect_fn(self.client_id(), wid, obj_id, self, state, dispatcher);
-        } else if let Some(mut object) = state.objects.try_grab(obj_id) {
-            object.on_client_disconnect(self, state, dispatcher);
         }
+        (entry.disconnect_fn)(self.client_id(), wid, entry.object_id, self, state, dispatcher);
     }
 
     fn flush_outbox(&mut self, dispatcher: &mut ClientDispatcher) {
@@ -4366,8 +4302,8 @@ impl Client {
         K: Into<WaylandId>,
     {
         let wid: WaylandId = id.into();
-        let obj_id = self.objects[&wid].object_id;
-        self.dispatch_object_request(state, wid, obj_id, request, dispatcher)
+        let entry = self.objects[&wid];
+        self.dispatch_object_request(state, wid, entry, request, dispatcher)
     }
 
     pub(crate) fn dispatch_disconnect_for_tests<K>(
@@ -4379,8 +4315,8 @@ impl Client {
         K: Into<WaylandId>,
     {
         let wid: WaylandId = id.into();
-        let obj_id = self.objects[&wid].object_id;
-        self.dispatch_object_disconnect(state, wid, obj_id, dispatcher);
+        let entry = self.objects[&wid];
+        self.dispatch_object_disconnect(state, wid, entry, dispatcher);
     }
 }
 
@@ -4806,10 +4742,11 @@ impl Model for Client {
             }
             MsgReceived { mut request } => {
                 let requester_object_id = request.object_id();
-                let Some(obj_id) = self
+                let Some(entry) = self
                     .objects
-                    .get(&request.object_id())
-                    .map(|entry| entry.object_id)
+                    .get(&requester_object_id)
+                    .copied()
+                    .filter(|e| state.objects.contains(e.object_id))
                 else {
                     log::warn!(
                         "unknown Wayland object id {:?} from client {:?} (request opcode {})",
@@ -4834,7 +4771,7 @@ impl Model for Client {
                 let _ = self.dispatch_object_request(
                     state,
                     requester_object_id,
-                    obj_id,
+                    entry,
                     request,
                     &mut dispatcher,
                 );
@@ -4921,18 +4858,18 @@ impl Model for Client {
                 state.clear_client_process_info(self.id);
                 state.set_client_security_context(self.id, None);
                 state.activation_tokens.remove_client(self.id);
-                let client_objects: Vec<(WaylandId, ObjectId)> = self
+                let client_objects: Vec<(WaylandId, ClientObjectEntry)> = self
                     .objects
                     .iter()
-                    .map(|(wid, entry)| (*wid, entry.object_id))
+                    .map(|(wid, entry)| (*wid, *entry))
                     .collect();
                 let had_client_objects = !client_objects.is_empty();
-                for &(wid, object_id) in &client_objects {
-                    self.dispatch_object_disconnect(state, wid, object_id, &mut dispatcher);
+                for &(wid, entry) in &client_objects {
+                    self.dispatch_object_disconnect(state, wid, entry, &mut dispatcher);
                 }
-                for (wid, object_id) in client_objects {
+                for (wid, entry) in client_objects {
                     self.remove_object_entry(wid);
-                    let _ = state.remove_object(object_id);
+                    let _ = state.remove_object(entry.object_id);
                 }
                 let removals: Vec<(crate::seats::SeatId, crate::seat::SeatClientRemovalResult)> =
                     state
@@ -9083,25 +9020,75 @@ mod outbox_tests {
 }
 
 #[cfg(test)]
-mod dual_dispatch_tests {
+mod client_object_entry_dispatch_tests {
+    use std::collections::VecDeque;
+
     use {
-        super::{Client, ClientId},
+        super::{Arguments, Client, RawRequest, Resolved},
         crate::{
-            object::Object, runner::Dispatcher, test_support::state_for_tests,
-            wayland_objects::wl_shell::WlShell,
+            idle_inhibit::register_inhibitor,
+            protocol_generated::{WlSurfaceId, ZwpIdleInhibitorV1Id},
+            runner::Dispatcher,
+            state::State,
+            test_support::{state_for_tests, test_client_and_dispatcher},
+            wayland_objects::{wl_surface::WlSurface, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1},
         },
     };
 
-    #[test]
-    #[should_panic(
-        expected = "migrated WaylandObject dispatched through legacy Object::on_client_disconnect"
-    )]
-    fn legacy_disconnect_guard_panics_when_called_directly_on_wayland_object() {
+    fn setup_inhibitor(
+    ) -> (State, Client, Dispatcher, Resolved<WlSurfaceId>, Resolved<ZwpIdleInhibitorV1Id>) {
         let mut state = state_for_tests();
-        let mut client = Client::new_for_tests(ClientId::from_raw(9));
-        let mut dispatcher = Dispatcher::default();
-        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-        let mut shell = WlShell;
-        Object::on_client_disconnect(&mut shell, &mut client, &mut state, &mut client_dispatcher);
+        let (mut client, dispatcher) = test_client_and_dispatcher(9);
+        let (surface, _) = client
+            .insert_object(&mut state, WlSurface::new(WlSurfaceId::from(5), client.client_id(), 6));
+        let inhibitor_id = ZwpIdleInhibitorV1Id::from(7);
+        let (inhibitor, _) =
+            client.insert_object(&mut state, ZwpIdleInhibitorV1::new(inhibitor_id, surface));
+        surface.ref_mut(&mut state).add_idle_inhibitor(inhibitor);
+        register_inhibitor(&mut state, inhibitor);
+        (state, client, dispatcher, surface, inhibitor)
+    }
+
+    #[test]
+    fn request_dispatches_via_client_object_entry_without_grabbing() {
+        let (mut state, mut client, mut dispatcher, surface, inhibitor) = setup_inhibitor();
+        let request = RawRequest {
+            object_id: u32::from(inhibitor.wayland_id()),
+            request_id: 0,
+            arguments: Arguments::from_words(VecDeque::new()),
+            fds: None,
+        };
+        let mut cd = client.test_dispatcher(&mut dispatcher);
+        cd.set_requester_object_id_for_tests(inhibitor.wayland_id().into());
+        client
+            .dispatch_request_for_tests(inhibitor.wayland_id(), &mut state, request, &mut cd)
+            .unwrap();
+
+        assert!(!client.contains_object(inhibitor.wayland_id(), &state));
+        assert!(!inhibitor.exists(&state));
+        assert!(surface.rref(&state).idle_inhibitors().is_empty());
+        assert!(state.idle_inhibitors.is_empty());
+    }
+
+    #[test]
+    fn disconnect_dispatches_via_client_object_entry() {
+        let (mut state, mut client, mut dispatcher, surface, inhibitor) = setup_inhibitor();
+        let mut cd = client.test_dispatcher(&mut dispatcher);
+        client.dispatch_disconnect_for_tests(inhibitor.wayland_id(), &mut state, &mut cd);
+
+        assert!(surface.rref(&state).idle_inhibitors().is_empty());
+        assert!(state.idle_inhibitors.is_empty());
+    }
+
+    #[test]
+    fn disconnect_skips_object_already_removed_from_state() {
+        let (mut state, mut client, mut dispatcher, surface, inhibitor) = setup_inhibitor();
+        assert!(state.remove_object(inhibitor.object_id()).is_some());
+
+        let mut cd = client.test_dispatcher(&mut dispatcher);
+        client.dispatch_disconnect_for_tests(inhibitor.wayland_id(), &mut state, &mut cd);
+
+        assert_eq!(surface.rref(&state).idle_inhibitors(), &[inhibitor]);
+        assert_eq!(state.idle_inhibitors, vec![inhibitor]);
     }
 }
