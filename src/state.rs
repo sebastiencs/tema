@@ -53,9 +53,7 @@ use {
     },
 };
 
-#[allow(unused_imports)]
-pub use crate::indexmap::DisjointObjectKeys;
-pub use crate::indexmap::{Grab, GrabbedObject, IndexMap, IndexMapKey};
+pub use crate::indexmap::{DisjointObjectKeys, IndexMap, IndexMapKey};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RootSurfaceClip {
@@ -1204,7 +1202,7 @@ pub struct DragState {
 }
 
 pub struct State {
-    pub objects: Box<IndexMap<ObjectId, Box<dyn Object>>>,
+    pub objects: IndexMap<ObjectId, Box<dyn Object>>,
     pub root_surfaces: Vec<Resolved<WlSurfaceId>>,
     pub(crate) root_surface_process_info: BTreeMap<Resolved<WlSurfaceId>, Option<Rc<ProcessInfo>>>,
     pub layer_surface_objects: BTreeSet<Resolved<ZwlrLayerSurfaceV1Id>>,
@@ -2815,11 +2813,7 @@ impl State {
 
     /// Floating, non-fullscreen window with an xdg role: positioned by
     /// `floating_frame_origin`. X11 windows keep root-origin positioning.
-    /// False while the root is grabbed.
     pub(crate) fn is_frame_positioned_root(&self, root: Resolved<WlSurfaceId>) -> bool {
-        if self.objects.is_grabbed(root.object_id()) {
-            return false;
-        }
         let floating = self.managed_window(root).is_some_and(|managed| {
             managed.mode == ManagedWindowMode::Floating && !managed.fullscreen
         });
@@ -3401,7 +3395,7 @@ impl State {
         fallback_logical: Option<RectI>,
         animated: Option<RectI>,
     ) -> crate::render::WindowRenderMapping {
-        let geometry = self.geometry_for_mapping(root);
+        let geometry = self.committed_root_geometry(root);
         let Some(frame_logical) = geometry
             .map(|geometry| geometry.layout_rect_global)
             .or(fallback_logical)
@@ -3431,27 +3425,6 @@ impl State {
         crate::render::WindowRenderMapping { frame, content }
     }
 
-    /// Committed geometry for mapping and the size-answer check.
-    ///
-    /// A grabbed root or role object cannot be rebuilt: [`State::toplevel`]
-    /// panics while a request handler holds it.
-    fn geometry_for_mapping(
-        &self,
-        root: Resolved<WlSurfaceId>,
-    ) -> Option<crate::root_geometry::CommittedRootGeometry> {
-        let role_grabbed = self
-            .window_for_root(root)
-            .and_then(|window| self.window_role_object(window))
-            .is_some_and(|role| self.objects.is_grabbed(role));
-        if role_grabbed || self.objects.is_grabbed(root.object_id()) {
-            return self
-                .root_geometry_cache
-                .get(&root)
-                .and_then(|entry| entry.get().geometry);
-        }
-        self.committed_root_geometry(root)
-    }
-
     /// True while tema has asked this tiled window for a size it has not answered yet.
     pub(crate) fn tiled_size_answer_pending(&self, root: Resolved<WlSurfaceId>) -> bool {
         if !self.is_managed_window(root)
@@ -3461,41 +3434,20 @@ impl State {
         {
             return false;
         }
-        let xdg_id = if !self.objects.is_grabbed(root.object_id()) {
-            let Some(surface) = root.try_ref(self) else {
-                return false;
-            };
-            if surface.has_xwayland_role() {
-                return false;
-            }
-            surface.xdg_surface()
-        } else {
-            let Some(role) = self
-                .window_for_root(root)
-                .and_then(|window| self.window_role_object(window))
-            else {
-                return false;
-            };
-            if self.objects.is_grabbed(role) {
-                return false;
-            }
-            self.objects
-                .try_ref_object::<crate::wayland_objects::xdg_surface::xdg_toplevel::XdgToplevel>(
-                    role,
-                )
-                .map(|toplevel| toplevel.xdg_surface())
-        };
-        let Some(xdg_id) = xdg_id else {
+        let Some(surface) = root.try_ref(self) else {
             return false;
         };
-        if self.objects.is_grabbed(xdg_id.object_id()) {
+        if surface.has_xwayland_role() {
             return false;
         }
+        let Some(xdg_id) = surface.xdg_surface() else {
+            return false;
+        };
         let Some(xdg_surface) = xdg_id.try_ref(self) else {
             return false;
         };
         let committed = self
-            .geometry_for_mapping(root)
+            .committed_root_geometry(root)
             .and_then(|geometry| geometry.logical_window_local)
             .map(|rect| (rect.width, rect.height))
             .unwrap_or((0, 0));
@@ -3537,9 +3489,6 @@ impl State {
         surface: Resolved<WlSurfaceId>,
         pointer: (f64, f64),
     ) -> (f64, f64) {
-        if self.objects.is_grabbed(surface.object_id()) {
-            return pointer;
-        }
         let root = self.root_surface_for_surface(surface).unwrap_or(surface);
         let tx = self.workspace_translation_x_for_root(root, Some(pointer));
         let workspace_local = (pointer.0 - f64::from(tx), pointer.1);
@@ -3554,9 +3503,6 @@ impl State {
         surface: Resolved<WlSurfaceId>,
         logical_pointer: (f64, f64),
     ) -> (f64, f64) {
-        if self.objects.is_grabbed(surface.object_id()) {
-            return logical_pointer;
-        }
         let root = self.root_surface_for_surface(surface).unwrap_or(surface);
         let mapped = self
             .window_render_mapping(root)
@@ -5059,8 +5005,7 @@ impl State {
     pub fn insert_object<O: Object>(&mut self, object: O) -> ObjectId {
         self.objects.insert(Box::new(object))
     }
-    /// Removes the object now, or defers if the slot is currently grabbed.
-    /// Returns `None` if deferred or if the slot was already empty.
+    /// Removes the object if present, returning `None` if the slot was already empty.
     pub fn remove_object(&mut self, object_id: ObjectId) -> Option<Box<dyn Object>> {
         if let Some(surface) = self
             .root_surfaces
@@ -5070,7 +5015,7 @@ impl State {
         {
             self.unregister_root_surface(surface);
         }
-        self.objects.remove_or_defer(object_id)
+        self.objects.remove(object_id)
     }
 
     pub fn register_root_surface(&mut self, surface: Resolved<WlSurfaceId>) {
@@ -6122,9 +6067,8 @@ mod tests {
     use {
         super::*,
         crate::{
-            clients::{Client, ClientDispatcher, RawRequest},
             config::{RgbaColor, XwaylandScalingMode},
-            protocol_generated::{WaylandId, WlSurfaceId},
+            protocol_generated::WlSurfaceId,
             test_support::{
                 resolved_wl_surface as root, state_for_tests, state_for_tests_with_config,
                 test_output, test_output_with_crtc_name,
@@ -7282,68 +7226,9 @@ mod tests {
         assert!(!state.root_geometry_cache.contains_key(&surface));
     }
 
-    #[derive(Debug)]
-    struct TestObject {
-        id: WaylandId,
-    }
-
-    impl Object for TestObject {
-        fn id(&self) -> WaylandId {
-            self.id
-        }
-
-        fn on(
-            self: crate::state::GrabbedObject<Self>,
-            _client: &mut Client,
-            _state: &mut State,
-            _request: RawRequest,
-            _dispatcher: &mut ClientDispatcher,
-        ) -> crate::object::RequestResult {
-            Ok(())
-        }
-    }
-
-    #[derive(Debug)]
-    struct OtherTestObject {
-        id: WaylandId,
-    }
-
-    impl Object for OtherTestObject {
-        fn id(&self) -> WaylandId {
-            self.id
-        }
-
-        fn on(
-            self: crate::state::GrabbedObject<Self>,
-            _client: &mut Client,
-            _state: &mut State,
-            _request: RawRequest,
-            _dispatcher: &mut ClientDispatcher,
-        ) -> crate::object::RequestResult {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn indexmap_try_grab_empty_slot() {
-        let mut map = Box::new(IndexMap::<ObjectId, u32>::default());
-        assert!(map.try_grab(ObjectId::from(0usize)).is_none());
-    }
-
-    #[test]
-    fn indexmap_try_grab_roundtrip() {
-        let mut map = Box::new(IndexMap::<ObjectId, u32>::default());
-        let k = map.insert(99);
-        {
-            let g = map.try_grab(k).unwrap();
-            assert_eq!(*g, 99);
-        }
-        assert_eq!(*map.get(k), 99);
-    }
-
     #[test]
     fn indexmap_stale_key_after_reuse_is_invalid() {
-        let mut map = Box::new(IndexMap::<ObjectId, u32>::default());
+        let mut map = IndexMap::<ObjectId, u32>::default();
         let old_key = map.insert(10);
 
         assert_eq!(map.remove(old_key), Some(10));
@@ -7354,59 +7239,7 @@ mod tests {
         assert_eq!(map.try_get(old_key), None);
         assert!(!map.contains(old_key));
         assert_eq!(map.remove(old_key), None);
-        assert_eq!(map.remove_or_defer(old_key), None);
         assert_eq!(*map.get(new_key), 20);
-    }
-
-    #[test]
-    fn indexmap_deferred_remove_reuse_invalidates_previous_generation() {
-        let mut map = Box::new(IndexMap::<ObjectId, u32>::default());
-        let old_key = map.insert(42);
-
-        {
-            let grabbed = map.grab(old_key);
-            assert!(map.remove_or_defer(old_key).is_none());
-            drop(grabbed);
-        }
-
-        assert_eq!(map.try_get(old_key), None);
-        let new_key = map.insert(77);
-        assert_eq!(new_key.index(), old_key.index());
-        assert_ne!(new_key.generation(), old_key.generation());
-        assert_eq!(map.try_get(old_key), None);
-        assert_eq!(*map.get(new_key), 77);
-    }
-
-    #[test]
-    fn indexmap_try_grab_object_roundtrip() {
-        let mut map = Box::new(IndexMap::<ObjectId, Box<dyn Object>>::default());
-        let key = map.insert(Box::new(TestObject { id: WaylandId::from(1u32) }));
-        {
-            let object = map.try_grab_object::<TestObject>(key).unwrap();
-            assert_eq!(object.id(), WaylandId::from(1u32));
-        }
-        assert!(map.try_ref_object::<TestObject>(key).is_some());
-    }
-
-    #[test]
-    fn indexmap_try_grab_object_wrong_type_restores_slot() {
-        let mut map = Box::new(IndexMap::<ObjectId, Box<dyn Object>>::default());
-        let key = map.insert(Box::new(TestObject { id: WaylandId::from(1u32) }));
-        assert!(map.try_grab_object::<OtherTestObject>(key).is_none());
-        assert!(map.try_ref_object::<TestObject>(key).is_some());
-    }
-
-    #[test]
-    fn indexmap_remove_or_defer_while_grabbed() {
-        let mut map = Box::new(IndexMap::<ObjectId, u32>::default());
-        let k = map.insert(42);
-        assert!(map.contains(k));
-        let g = map.grab(k);
-        assert!(map.contains(k));
-        assert!(map.remove_or_defer(k).is_none());
-        assert!(!map.contains(k));
-        drop(g);
-        assert!(!map.contains(k));
     }
 
     #[test]

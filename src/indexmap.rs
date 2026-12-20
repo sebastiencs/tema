@@ -1,4 +1,4 @@
-use std::{marker::PhantomData, rc::Rc};
+use std::marker::PhantomData;
 
 use crate::{
     object::Object,
@@ -8,12 +8,7 @@ use crate::{
 #[derive(Debug)]
 enum ValueOrEmpty<V> {
     Value(V),
-    Grabbed,
-    /// `remove_or_defer` while grabbed: on [`Grab`] drop, drop value and free slot.
-    GrabbedToRemove,
-    Empty {
-        next_empty: Option<u32>,
-    },
+    Empty { next_empty: Option<u32> },
 }
 
 pub trait IndexMapKey: Copy {
@@ -28,63 +23,10 @@ struct Slot<V> {
     value: ValueOrEmpty<V>,
 }
 
-mod grab_anchor {
-    use std::{marker::PhantomData, ptr::NonNull, rc::Rc};
-
-    use super::{IndexMap, IndexMapKey};
-
-    #[derive(Debug)]
-    pub(super) struct MapAnchor<K, V> {
-        map: NonNull<IndexMap<K, V>>,
-        ngrabbed: Rc<()>,
-        _not_send_sync: PhantomData<*mut ()>,
-    }
-
-    impl<K, V> MapAnchor<K, V>
-    where
-        K: IndexMapKey,
-    {
-        pub(super) fn new(map: &mut Box<IndexMap<K, V>>, ngrabbed: Rc<()>) -> Self {
-            let map = NonNull::from(&mut **map);
-            Self { map, ngrabbed, _not_send_sync: PhantomData }
-        }
-
-        pub(super) fn grabbed_token(&self) -> &Rc<()> {
-            &self.ngrabbed
-        }
-
-        pub(super) fn restore(&mut self, key: K, value: V) {
-            // SAFETY:
-            // - `map` is captured from `&mut Box<IndexMap<..>>`, so its pointee address is stable.
-            // - `IndexMap::drop` aborts if a `Grab` is still alive, so `map` cannot dangle here.
-            // - `Grab` and `MapAnchor` are !Send/!Sync, so restore always happens on the same thread.
-            let map: &mut IndexMap<K, V> = unsafe { self.map.as_mut() };
-            map.release(key, value);
-        }
-    }
-}
-
 pub struct IndexMap<K, V> {
     map: Vec<Slot<V>>,
     next_empty: Option<u32>,
-    /// See `Grab` for why we use an indirection (`Rc`) here.
-    /// The number of grabs is the strong counter of that `Rc`.
-    ngrabbed: Rc<()>,
-    /// `*mut _` to make us !Sync and !Send.
-    _phantom: PhantomData<*mut K>,
-}
-
-impl<K, V> Drop for IndexMap<K, V> {
-    fn drop(&mut self) {
-        if Rc::strong_count(&self.ngrabbed) == 1 {
-            return;
-        }
-        // Ownership invariant: a grab must not outlive the map. This is not a
-        // device or protocol failure, so it stays an abort.
-        eprintln!("ABORT: Dropped `IndexMap` with remaining `Grab` alive");
-        eprintln!("ABORT: {}", std::any::type_name::<Self>());
-        std::process::abort();
-    }
+    _phantom: PhantomData<K>,
 }
 
 impl<K, V> std::ops::Index<K> for IndexMap<K, V>
@@ -104,51 +46,6 @@ where
 {
     fn index_mut(&mut self, index: K) -> &mut Self::Output {
         self.get_mut(index)
-    }
-}
-
-#[derive(Debug)]
-pub struct Grab<K, V>
-where
-    K: IndexMapKey,
-{
-    key: K,
-    /// Store the value in an `Option` so we can `take` it during drop.
-    pub(crate) value: Option<V>,
-    anchor: grab_anchor::MapAnchor<K, V>,
-}
-
-static_assertions::assert_not_impl_all!(IndexMap<usize, usize>: Send, Sync);
-
-impl<K, V> std::ops::Deref for Grab<K, V>
-where
-    K: IndexMapKey,
-{
-    type Target = V;
-
-    fn deref(&self) -> &Self::Target {
-        self.value.as_ref().unwrap()
-    }
-}
-
-impl<K, V> std::ops::DerefMut for Grab<K, V>
-where
-    K: IndexMapKey,
-{
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.value.as_mut().unwrap()
-    }
-}
-
-impl<K, V> Drop for Grab<K, V>
-where
-    K: IndexMapKey,
-{
-    fn drop(&mut self) {
-        let Self { key, value, anchor } = self;
-        assert!(Rc::strong_count(anchor.grabbed_token()) > 1);
-        let value = value.take().unwrap();
-        anchor.restore(*key, value);
     }
 }
 
@@ -172,7 +69,6 @@ impl<K, V> Default for IndexMap<K, V> {
         Self {
             map: Vec::with_capacity(128),
             next_empty: None,
-            ngrabbed: Rc::default(),
             _phantom: Default::default(),
         }
     }
@@ -226,8 +122,7 @@ where
             let key = Self::key_for_slot(index, slot.generation);
             let value = match &slot.value {
                 ValueOrEmpty::Value(value) => value,
-                ValueOrEmpty::Grabbed => panic!("iterating while grabbed"),
-                ValueOrEmpty::Empty { .. } | ValueOrEmpty::GrabbedToRemove => return None,
+                ValueOrEmpty::Empty { .. } => return None,
             };
             Some((key, value))
         })
@@ -238,106 +133,20 @@ impl<K, V> IndexMap<K, V>
 where
     K: IndexMapKey,
 {
-    pub fn grabbed_count(&self) -> usize {
-        Rc::strong_count(&self.ngrabbed).saturating_sub(1)
-    }
-
     pub fn remove(&mut self, key: K) -> Option<V> {
         let index = key.index() as usize;
         let next_empty = self.next_empty;
         let slot = self.slot_mut(key)?;
-
-        let empty = ValueOrEmpty::Empty { next_empty };
-        let value = match std::mem::replace(&mut slot.value, empty) {
-            ValueOrEmpty::Value(value) => value,
-            ValueOrEmpty::Empty { .. } => return None,
-            ValueOrEmpty::Grabbed | ValueOrEmpty::GrabbedToRemove => panic!("invalid state"),
+        if matches!(slot.value, ValueOrEmpty::Empty { .. }) {
+            return None;
+        }
+        let ValueOrEmpty::Value(value) =
+            std::mem::replace(&mut slot.value, ValueOrEmpty::Empty { next_empty })
+        else {
+            unreachable!()
         };
         self.next_empty = Some(index as u32);
-
         Some(value)
-    }
-
-    pub fn remove_or_defer(&mut self, key: K) -> Option<V> {
-        let index = key.index() as usize;
-        let next_empty = self.next_empty;
-        let slot = self.slot_mut(key)?;
-
-        match &mut slot.value {
-            ValueOrEmpty::Empty { .. } => None,
-            ValueOrEmpty::Grabbed => {
-                slot.value = ValueOrEmpty::GrabbedToRemove;
-                None
-            }
-            ValueOrEmpty::GrabbedToRemove => None,
-            ValueOrEmpty::Value(_) => {
-                let empty = ValueOrEmpty::Empty { next_empty };
-                let ValueOrEmpty::Value(value) = std::mem::replace(&mut slot.value, empty) else {
-                    unreachable!()
-                };
-                self.next_empty = Some(index as u32);
-                Some(value)
-            }
-        }
-    }
-
-    /// Allow grabbing only on `Box<Self>`, so the pointee address stays stable.
-    pub fn grab(self: &mut Box<Self>, key: K) -> Grab<K, V> {
-        let value = {
-            let slot = self.slot_mut(key).expect("invalid key");
-            match std::mem::replace(&mut slot.value, ValueOrEmpty::Grabbed) {
-                ValueOrEmpty::Value(value) => value,
-                _ => panic!("invalid state"),
-            }
-        };
-        let anchor = grab_anchor::MapAnchor::new(self, self.ngrabbed.clone());
-
-        Grab { key, value: Some(value), anchor }
-    }
-
-    pub fn try_grab(self: &mut Box<Self>, key: K) -> Option<Grab<K, V>> {
-        let value = {
-            let slot = self.slot_mut(key)?;
-            match &slot.value {
-                ValueOrEmpty::Empty { .. } | ValueOrEmpty::GrabbedToRemove => return None,
-                ValueOrEmpty::Grabbed => panic!("invalid state"),
-                ValueOrEmpty::Value(_) => {}
-            }
-            match std::mem::replace(&mut slot.value, ValueOrEmpty::Grabbed) {
-                ValueOrEmpty::Value(value) => value,
-                _ => unreachable!(),
-            }
-        };
-        let anchor = grab_anchor::MapAnchor::new(self, self.ngrabbed.clone());
-        Some(Grab { key, value: Some(value), anchor })
-    }
-
-    fn release(&mut self, key: K, value: V) {
-        let index = key.index() as usize;
-        let next_empty = self.next_empty;
-        let slot = self
-            .slot_mut(key)
-            .expect("invalid state in IndexMap::release");
-
-        match &mut slot.value {
-            ValueOrEmpty::Grabbed => {
-                slot.value = ValueOrEmpty::Value(value);
-            }
-            ValueOrEmpty::GrabbedToRemove => {
-                drop(value);
-                slot.value = ValueOrEmpty::Empty { next_empty };
-                self.next_empty = Some(index as u32);
-            }
-            _ => panic!("invalid state in IndexMap::release"),
-        }
-    }
-
-    pub fn with<F, R>(self: &mut Box<Self>, key: K, fun: F) -> R
-    where
-        F: FnOnce(&mut Grab<K, V>) -> R,
-    {
-        let mut grabbed = self.grab(key);
-        fun(&mut grabbed)
     }
 
     pub fn get(&self, key: K) -> &V {
@@ -347,8 +156,7 @@ where
     pub fn try_get(&self, key: K) -> Option<&V> {
         match &self.slot_ref(key)?.value {
             ValueOrEmpty::Value(value) => Some(value),
-            ValueOrEmpty::Empty { .. } | ValueOrEmpty::GrabbedToRemove => None,
-            ValueOrEmpty::Grabbed => panic!("invalid state"),
+            ValueOrEmpty::Empty { .. } => None,
         }
     }
 
@@ -359,16 +167,14 @@ where
     pub fn try_get_mut(&mut self, key: K) -> Option<&mut V> {
         match &mut self.slot_mut(key)?.value {
             ValueOrEmpty::Value(value) => Some(value),
-            ValueOrEmpty::Empty { .. } | ValueOrEmpty::GrabbedToRemove => None,
-            ValueOrEmpty::Grabbed => panic!("invalid state"),
+            ValueOrEmpty::Empty { .. } => None,
         }
     }
 
     /// Safely borrows `N` distinct live entries mutably at once.
     ///
     /// Returns `None` if any key is out of bounds, stale (generation mismatch),
-    /// empty, grabbed-to-remove, or duplicates another key's slot index.
-    /// Panics with `"invalid state"` on `ValueOrEmpty::Grabbed` to match `try_get_mut`.
+    /// empty, or duplicates another key's slot index.
     fn get_disjoint_mut<const N: usize>(&mut self, keys: [K; N]) -> Option<[&mut V; N]> {
         let mut indices = [0usize; N];
         for (i, &key) in keys.iter().enumerate() {
@@ -379,8 +185,7 @@ where
             }
             match &slot.value {
                 ValueOrEmpty::Value(_) => {}
-                ValueOrEmpty::Empty { .. } | ValueOrEmpty::GrabbedToRemove => return None,
-                ValueOrEmpty::Grabbed => panic!("invalid state"),
+                ValueOrEmpty::Empty { .. } => return None,
             }
             indices[i] = idx;
         }
@@ -391,62 +196,8 @@ where
         }))
     }
 
-    pub fn is_grabbed(&self, key: K) -> bool {
-        matches!(
-            self.slot_ref(key).map(|slot| &slot.value),
-            Some(ValueOrEmpty::Grabbed) | Some(ValueOrEmpty::GrabbedToRemove)
-        )
-    }
-
     pub fn contains(&self, key: K) -> bool {
-        match self.slot_ref(key).map(|slot| &slot.value) {
-            Some(ValueOrEmpty::Value(_)) | Some(ValueOrEmpty::Grabbed) => true,
-            Some(ValueOrEmpty::Empty { .. }) | Some(ValueOrEmpty::GrabbedToRemove) => false,
-            None => false,
-        }
-    }
-}
-
-static_assertions::assert_not_impl_all!(IndexMap<usize, usize>: Send, Sync);
-static_assertions::assert_not_impl_all!(Grab<ObjectId, usize>: Send, Sync);
-
-pub struct GrabbedObject<O: Object> {
-    value: Option<Box<O>>,
-    grab: Grab<ObjectId, Box<dyn Object>>,
-}
-impl<O: Object> Drop for GrabbedObject<O> {
-    fn drop(&mut self) {
-        self.grab.value = Some(self.value.take().unwrap());
-    }
-}
-impl<O: Object> GrabbedObject<O> {
-    pub fn new(value: Box<O>, grab: Grab<ObjectId, Box<dyn Object>>) -> Self {
-        Self { value: Some(value), grab }
-    }
-}
-impl<O: Object> std::ops::Deref for GrabbedObject<O> {
-    type Target = O;
-    fn deref(&self) -> &Self::Target {
-        self.value.as_ref().unwrap()
-    }
-}
-impl<O: Object> std::ops::DerefMut for GrabbedObject<O> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.value.as_mut().unwrap()
-    }
-}
-
-impl Grab<ObjectId, Box<dyn Object>> {
-    /// Helper to call `ObjectDynEtc::call_on` because `Object::on` isn't object safe
-    pub fn on(
-        mut self,
-        client: &mut crate::clients::Client,
-        state: &mut State,
-        request: crate::clients::RawRequest,
-        dispatcher: &mut crate::clients::ClientDispatcher,
-    ) -> crate::object::RequestResult {
-        let object = self.value.take().unwrap();
-        object.call_on(self, client, state, request, dispatcher)
+        matches!(self.slot_ref(key).map(|slot| &slot.value), Some(ValueOrEmpty::Value(_)))
     }
 }
 
@@ -486,25 +237,6 @@ impl IndexMap<ObjectId, Box<dyn Object>> {
         self.try_get_mut(key)
             .and_then(|object| object.downcast_mut::<T>())
     }
-
-    pub fn try_grab_object<T: Object>(
-        self: &mut Box<Self>,
-        key: ObjectId,
-    ) -> Option<GrabbedObject<T>> {
-        let mut grabbed = self.try_grab(key)?;
-        let erased = grabbed.value.take().unwrap();
-        match erased.downcast::<T>() {
-            Ok(value) => Some(GrabbedObject::<T>::new(value, grabbed)),
-            Err(erased) => {
-                grabbed.value = Some(erased);
-                None
-            }
-        }
-    }
-
-    pub fn grab_object<T: Object>(self: &mut Box<Self>, key: ObjectId) -> GrabbedObject<T> {
-        self.try_grab_object(key).expect("invalid object type")
-    }
 }
 
 #[cfg(test)]
@@ -512,8 +244,8 @@ mod tests {
     use {
         super::*,
         crate::{
-            clients::{Client, ClientDispatcher, ClientId, RawRequest, Resolved},
-            object::{IdToObject, ObjectWithId, RequestResult},
+            clients::{ClientId, Resolved},
+            object::{IdToObject, ObjectWithId},
             protocol_generated::WaylandId,
         },
     };
@@ -555,21 +287,7 @@ mod tests {
     }
 
     struct TestObjA(u32);
-    impl Object for TestObjA {
-        fn id(&self) -> WaylandId {
-            WaylandId::from(1u32)
-        }
-
-        fn on(
-            self: GrabbedObject<Self>,
-            _client: &mut Client,
-            _state: &mut State,
-            _request: RawRequest,
-            _dispatcher: &mut ClientDispatcher,
-        ) -> RequestResult {
-            Ok(())
-        }
-    }
+    impl Object for TestObjA {}
     impl ObjectWithId for TestObjA {
         type Id = TestObjAId;
     }
@@ -591,21 +309,7 @@ mod tests {
     }
 
     struct TestObjB(i32);
-    impl Object for TestObjB {
-        fn id(&self) -> WaylandId {
-            WaylandId::from(2u32)
-        }
-
-        fn on(
-            self: GrabbedObject<Self>,
-            _client: &mut Client,
-            _state: &mut State,
-            _request: RawRequest,
-            _dispatcher: &mut ClientDispatcher,
-        ) -> RequestResult {
-            Ok(())
-        }
-    }
+    impl Object for TestObjB {}
     impl ObjectWithId for TestObjB {
         type Id = TestObjBId;
     }
@@ -627,21 +331,7 @@ mod tests {
     }
 
     struct TestObjC(bool);
-    impl Object for TestObjC {
-        fn id(&self) -> WaylandId {
-            WaylandId::from(3u32)
-        }
-
-        fn on(
-            self: GrabbedObject<Self>,
-            _client: &mut Client,
-            _state: &mut State,
-            _request: RawRequest,
-            _dispatcher: &mut ClientDispatcher,
-        ) -> RequestResult {
-            Ok(())
-        }
-    }
+    impl Object for TestObjC {}
     impl ObjectWithId for TestObjC {
         type Id = TestObjCId;
     }
@@ -674,12 +364,11 @@ mod tests {
     }
 
     #[test]
-    fn get_disjoint_mut_rejects_missing_stale_and_grabbed_to_remove_keys() {
-        let mut map = Box::new(IndexMap::<TestKey, u32>::default());
+    fn get_disjoint_mut_rejects_missing_empty_and_stale_keys() {
+        let mut map = IndexMap::<TestKey, u32>::default();
         let k_live = map.insert(1);
         let k_empty = map.insert(2);
         let k_stale = map.insert(3);
-        let k_grabbed_to_remove = map.insert(4);
 
         assert_eq!(map.remove(k_empty), Some(2));
         assert_eq!(map.remove(k_stale), Some(3));
@@ -692,22 +381,49 @@ mod tests {
         assert!(map.get_disjoint_mut([k_live, missing]).is_none());
         assert!(map.get_disjoint_mut([k_live, k_empty]).is_none());
         assert!(map.get_disjoint_mut([k_live, k_stale]).is_none());
-
-        let _grab = map.grab(k_grabbed_to_remove);
-        assert!(map.remove_or_defer(k_grabbed_to_remove).is_none());
-        assert!(map
-            .get_disjoint_mut([k_live, k_grabbed_to_remove])
-            .is_none());
     }
 
     #[test]
-    #[should_panic(expected = "invalid state")]
-    fn get_disjoint_mut_panics_on_grabbed_slot() {
-        let mut map = Box::new(IndexMap::<TestKey, u32>::default());
-        let k1 = map.insert(1);
-        let k2 = map.insert(2);
-        let _grab = map.grab(k1);
-        let _ = map.get_disjoint_mut([k1, k2]);
+    fn remove_is_idempotent_and_preserves_freelist() {
+        let mut map = IndexMap::<TestKey, u32>::default();
+        let k1 = map.insert(10);
+        let k2 = map.insert(20);
+
+        assert_eq!(map.remove(k1), Some(10));
+        // Double-removing the same key must return None and leave the freelist intact.
+        assert_eq!(map.remove(k1), None);
+
+        let k_reused = map.insert(30);
+        assert_eq!(k_reused.index(), k1.index());
+        assert_ne!(k_reused.generation(), k1.generation());
+        assert_eq!(map.try_get(k1), None);
+        assert_eq!(map.get(k_reused), &30);
+        assert_eq!(map.get(k2), &20);
+
+        assert_eq!(map.remove(k2), Some(20));
+        assert_eq!(map.remove(k2), None);
+        let k_reused_2 = map.insert(40);
+        assert_eq!(k_reused_2.index(), k2.index());
+        assert_ne!(k_reused_2.generation(), k2.generation());
+        assert_eq!(map.get(k_reused_2), &40);
+        assert_eq!(map.get(k_reused), &30);
+    }
+
+    #[test]
+    fn try_ref_object_downcasts_and_rejects_wrong_type() {
+        let mut map = IndexMap::<ObjectId, Box<dyn Object>>::default();
+        let a_id = map.insert(Box::new(TestObjA(10)));
+        let b_id = map.insert(Box::new(TestObjB(-5)));
+        let missing_id = ObjectId::from_parts(999, 0);
+
+        assert_eq!(map.try_ref_object::<TestObjA>(a_id).unwrap().0, 10);
+        assert!(map.try_ref_object::<TestObjB>(a_id).is_none());
+        assert!(map.try_ref_object::<TestObjA>(missing_id).is_none());
+
+        map.try_ref_object_mut::<TestObjB>(b_id).unwrap().0 -= 3;
+        assert_eq!(map.try_ref_object::<TestObjB>(b_id).unwrap().0, -8);
+        assert!(map.try_ref_object_mut::<TestObjA>(b_id).is_none());
+        assert!(map.try_ref_object_mut::<TestObjB>(missing_id).is_none());
     }
 
     #[test]

@@ -1,14 +1,11 @@
 //! The compositor-side role object for one managed X window.
 //!
 //! It lives in `state.objects` and implements [`Toplevel`](crate::window::Toplevel).
-//! No client maps it, so its protocol id is unused.
+//! No client maps it, so it does not implement `WaylandObject`.
 
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
-    object::{Object, RequestResult},
-    protocol_generated::WaylandId,
+    object::Object,
     runner::Dispatcher,
-    state::{GrabbedObject, State},
     window::{InteractiveSizeConstraints, Toplevel, ToplevelDecorationMode, WindowId},
     wire_scale::WireScale,
     x11::{Atom, Atoms, Window},
@@ -195,20 +192,6 @@ impl Toplevel for XToplevel {
 }
 
 impl Object for XToplevel {
-    fn id(&self) -> WaylandId {
-        WaylandId::from(0)
-    }
-
-    fn on(
-        self: GrabbedObject<Self>,
-        _client: &mut Client,
-        _state: &mut State,
-        _request: RawRequest,
-        _dispatcher: &mut ClientDispatcher,
-    ) -> RequestResult {
-        Ok(())
-    }
-
     fn as_toplevel(&self) -> Option<&dyn Toplevel> {
         Some(self)
     }

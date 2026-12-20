@@ -3,69 +3,21 @@ use std::any::Any;
 use crate::{
     clients::{Client, ClientDispatcher, ClientId, RawRequest, RequestDecoder, Resolved},
     protocol_generated::{Constants, WaylandId},
-    state::{Grab, GrabbedObject, ObjectId, State},
+    state::{ObjectId, State},
     window::Toplevel,
 };
 
-/// Internal object-safe extension methods for `dyn Object`.
-/// Needed because `Object::on(self: GrabbedObject<Self>, ..)` is not object-safe,
-/// so the runtime needs a separate fixed-receiver bridge for dispatch and downcasting.
+/// Internal object-safe downcasting helpers for `dyn Object`.
 #[doc(hidden)]
 pub trait ObjectDynExt: 'static {
-    fn call_on(
-        self: Box<Self>,
-        grab: Grab<ObjectId, Box<dyn Object>>,
-        client: &mut Client,
-        state: &mut State,
-        request: RawRequest,
-        dispatcher: &mut ClientDispatcher,
-    ) -> RequestResult;
-
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
     fn into_any(self: Box<Self>) -> Box<dyn Any>;
 }
 
-/// Wayland object implementation. Kept object-safe so we can store `Box<dyn Object>`; protocol
-/// id pairing lives on [`ObjectWithId`] + [`IdToObject`].
+/// Arena-stored compositor object (Wayland protocol objects, XWayland toplevels, etc.).
+/// Protocol id pairing and request dispatch live on [`ObjectWithId`] + [`WaylandObject`].
 pub trait Object: ObjectDynExt {
-    fn id(&self) -> WaylandId;
-
-    fn id_on_fn(&self) -> Option<IdOnFn> {
-        None
-    }
-
-    fn id_disconnect_fn(&self) -> Option<IdDisconnectFn> {
-        None
-    }
-
-    fn on(
-        self: GrabbedObject<Self>,
-        _client: &mut Client,
-        _state: &mut State,
-        _request: RawRequest,
-        _dispatcher: &mut ClientDispatcher,
-    ) -> RequestResult
-    where
-        Self: Sized,
-    {
-        unreachable!("migrated WaylandObject dispatched through legacy Object::on")
-    }
-
-    /// Silent compositor-side cleanup before tearing down all objects owned by a disconnected
-    /// client. Unlike normal protocol destruction, this should not try to talk to the client.
-    fn on_client_disconnect(
-        &mut self,
-        _client: &mut Client,
-        _state: &mut State,
-        _dispatcher: &mut ClientDispatcher,
-    ) {
-        assert!(
-            self.id_disconnect_fn().is_none(),
-            "migrated WaylandObject dispatched through legacy Object::on_client_disconnect"
-        );
-    }
-
     /// This object as a managed toplevel. Surfaces and other roles return `None`.
     fn as_toplevel(&self) -> Option<&dyn Toplevel> {
         None
@@ -81,18 +33,6 @@ impl<T> ObjectDynExt for T
 where
     T: Object,
 {
-    fn call_on(
-        self: Box<Self>,
-        grab: Grab<ObjectId, Box<dyn Object>>,
-        client: &mut Client,
-        state: &mut State,
-        request: RawRequest,
-        dispatcher: &mut ClientDispatcher,
-    ) -> RequestResult {
-        let grabbed = GrabbedObject::<Self>::new(self, grab);
-        <Self as Object>::on(grabbed, client, state, request, dispatcher)
-    }
-
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -247,34 +187,10 @@ pub fn dispatch_wayland_disconnect<O: WaylandObject>(
 
 macro_rules! impl_object_for_wayland {
     ($ty:ty) => {
-        impl $crate::object::Object for $ty {
-            fn id(&self) -> $crate::protocol_generated::WaylandId {
-                <$ty as $crate::object::WaylandObject>::wayland_id(self)
-            }
-
-            fn id_on_fn(&self) -> Option<$crate::object::IdOnFn> {
-                Some($crate::object::dispatch_wayland_on::<$ty>)
-            }
-
-            fn id_disconnect_fn(&self) -> Option<$crate::object::IdDisconnectFn> {
-                Some($crate::object::dispatch_wayland_disconnect::<$ty>)
-            }
-        }
+        impl $crate::object::Object for $ty {}
     };
     (toplevel $ty:ty) => {
         impl $crate::object::Object for $ty {
-            fn id(&self) -> $crate::protocol_generated::WaylandId {
-                <$ty as $crate::object::WaylandObject>::wayland_id(self)
-            }
-
-            fn id_on_fn(&self) -> Option<$crate::object::IdOnFn> {
-                Some($crate::object::dispatch_wayland_on::<$ty>)
-            }
-
-            fn id_disconnect_fn(&self) -> Option<$crate::object::IdDisconnectFn> {
-                Some($crate::object::dispatch_wayland_disconnect::<$ty>)
-            }
-
             fn as_toplevel(&self) -> Option<&dyn $crate::window::Toplevel> {
                 Some(self)
             }

@@ -15,8 +15,7 @@ type Result<T> = std::result::Result<T, ModelFailure>;
 /// exits from [`Model::process`].
 ///
 /// Panics and aborts that remain are ownership or post-validation invariants,
-/// not device or protocol failures. Dropping an [`crate::indexmap::IndexMap`]
-/// while a grab is live aborts. A dispatcher aimed at the wrong model type,
+/// not device or protocol failures. A dispatcher aimed at the wrong model type,
 /// a missing `Model::STOP`, and a value that was checked and then found
 /// absent (a live output id, a KMS property required by an object the kernel
 /// just returned) still panic. Expected startup, poll, modeset, buffer, and

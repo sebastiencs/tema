@@ -10031,7 +10031,7 @@ fn toplevel_snapshot_damage(
 }
 
 fn render_prepared_toplevels(
-    objects: &mut Box<crate::state::IndexMap<ObjectId, Box<dyn Object>>>,
+    objects: &mut crate::state::IndexMap<ObjectId, Box<dyn Object>>,
     drm: &mut Drm,
     drm_crtc_id: u32,
     prepared: &[PreparedToplevelCapture],
@@ -12882,7 +12882,7 @@ fn sample_damage_padding_for(
 
 fn push_scene_items_from_snapshots(
     items: &mut Vec<SceneItem>,
-    objects: &mut Box<crate::state::IndexMap<ObjectId, Box<dyn Object>>>,
+    objects: &mut crate::state::IndexMap<ObjectId, Box<dyn Object>>,
     drm: &mut Drm,
     drm_crtc_id: u32,
     output_bounds: RectI,
@@ -12929,7 +12929,7 @@ fn push_scene_items_from_snapshots(
 
 fn push_scene_items_from_snapshots_with(
     items: &mut Vec<SceneItem>,
-    objects: &mut Box<crate::state::IndexMap<ObjectId, Box<dyn Object>>>,
+    objects: &mut crate::state::IndexMap<ObjectId, Box<dyn Object>>,
     output_bounds: RectI,
     snapshots: Vec<crate::wayland_objects::wl_surface::SurfaceRenderState>,
     allow_direct_scanout: bool,

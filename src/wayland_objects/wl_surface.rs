@@ -74,27 +74,17 @@ fn safe_popup_parent_surface(
     state: &State,
 ) -> Option<Resolved<WlSurfaceId>> {
     let xdg_id = wl_surface.xdg_surface()?;
-    if state.objects.is_grabbed(xdg_id.object_id()) {
-        return None;
-    }
     let xdg_surface = xdg_id.try_ref(state)?;
     let popup_id = xdg_surface.popup_role()?;
-    if state.objects.is_grabbed(popup_id.object_id()) {
-        return None;
-    }
     let popup = popup_id.try_ref(state)?;
     if let Some(parent_xdg_id) = popup.parent_surface() {
-        if !state.objects.is_grabbed(parent_xdg_id.object_id()) {
-            if let Some(parent_xdg) = parent_xdg_id.try_ref(state) {
-                return Some(parent_xdg.wl_surface());
-            }
+        if let Some(parent_xdg) = parent_xdg_id.try_ref(state) {
+            return Some(parent_xdg.wl_surface());
         }
     }
     if let Some(parent_layer_id) = popup.parent_layer_surface() {
-        if !state.objects.is_grabbed(parent_layer_id.object_id()) {
-            if let Some(parent_layer) = parent_layer_id.try_ref(state) {
-                return Some(parent_layer.surface());
-            }
+        if let Some(parent_layer) = parent_layer_id.try_ref(state) {
+            return Some(parent_layer.surface());
         }
     }
     None
@@ -102,23 +92,15 @@ fn safe_popup_parent_surface(
 
 fn safe_popup_child_surfaces(wl_surface: &WlSurface, state: &State) -> Vec<Resolved<WlSurfaceId>> {
     let popup_ids = if let Some(xdg_id) = wl_surface.xdg_surface() {
-        if state.objects.is_grabbed(xdg_id.object_id()) {
-            Vec::new()
-        } else {
-            xdg_id
-                .try_ref(state)
-                .map(|xdg| xdg.popup_children().to_vec())
-                .unwrap_or_default()
-        }
+        xdg_id
+            .try_ref(state)
+            .map(|xdg| xdg.popup_children().to_vec())
+            .unwrap_or_default()
     } else if let Some(layer_id) = wl_surface.layer_surface() {
-        if state.objects.is_grabbed(layer_id.object_id()) {
-            Vec::new()
-        } else {
-            layer_id
-                .try_ref(state)
-                .map(|layer| layer.popup_children().to_vec())
-                .unwrap_or_default()
-        }
+        layer_id
+            .try_ref(state)
+            .map(|layer| layer.popup_children().to_vec())
+            .unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -126,14 +108,8 @@ fn safe_popup_child_surfaces(wl_surface: &WlSurface, state: &State) -> Vec<Resol
     popup_ids
         .into_iter()
         .filter_map(|popup_id| {
-            if state.objects.is_grabbed(popup_id.object_id()) {
-                return None;
-            }
             let popup = popup_id.try_ref(state)?;
             let xdg_id = popup.xdg_surface();
-            if state.objects.is_grabbed(xdg_id.object_id()) {
-                return None;
-            }
             let xdg_surface = xdg_id.try_ref(state)?;
             Some(xdg_surface.wl_surface())
         })
@@ -148,10 +124,7 @@ pub(crate) fn surface_tree_ancestor_depth(surface: Resolved<WlSurfaceId>, state:
     visited.insert(surface.object_id());
     let mut current = surface;
     loop {
-        let Some(wl_surface) = (!state.objects.is_grabbed(current.object_id()))
-            .then(|| current.try_ref(state))
-            .flatten()
-        else {
+        let Some(wl_surface) = current.try_ref(state) else {
             break;
         };
         let next = wl_surface
@@ -181,10 +154,7 @@ pub(crate) fn surface_tree_descendant_depth(root: Resolved<WlSurfaceId>, state: 
         if depth > max_depth {
             max_depth = depth;
         }
-        if let Some(wl_surface) = (!state.objects.is_grabbed(surface.object_id()))
-            .then(|| surface.try_ref(state))
-            .flatten()
-        {
+        if let Some(wl_surface) = surface.try_ref(state) {
             for entry in wl_surface
                 .tree
                 .pending_stack

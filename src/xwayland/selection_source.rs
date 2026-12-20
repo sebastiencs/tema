@@ -1,15 +1,9 @@
 //! Compositor-owned Wayland source for one X selection.
 //!
-//! The object is not in any client's id map. Its protocol id is unused.
+//! The object is not in any client's id map; it lives only in `state.objects`.
 //! `receive` asks the window manager for the bytes.
 
-use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
-    object::{Object, RequestResult},
-    protocol_generated::WaylandId,
-    state::{GrabbedObject, State},
-    xwayland::SelectionKind,
-};
+use crate::{object::Object, xwayland::SelectionKind};
 
 /// MIME types of one X selection, keyed by [`crate::state::XSelectionSource`].
 #[derive(Debug)]
@@ -37,21 +31,7 @@ impl XSelectionSourceObject {
     }
 }
 
-impl Object for XSelectionSourceObject {
-    fn id(&self) -> WaylandId {
-        WaylandId::from(0)
-    }
-
-    fn on(
-        self: GrabbedObject<Self>,
-        _client: &mut Client,
-        _state: &mut State,
-        _request: RawRequest,
-        _dispatcher: &mut ClientDispatcher,
-    ) -> RequestResult {
-        Ok(())
-    }
-}
+impl Object for XSelectionSourceObject {}
 
 #[cfg(test)]
 mod tests {
