@@ -13,7 +13,8 @@ use {
     super::{context::EglContextHandle, loader::ImageKHR},
     crate::{
         drm::{client_format, Format, FormatKind, Modifier},
-        render::{RenderDeviceId, Texture},
+        region::RectI,
+        render::{RenderDeviceId, ShmImage, Texture},
     },
 };
 
@@ -192,6 +193,61 @@ fn shm_upload(format: &Format, allow_es3: bool) -> Option<GlPixelUpload> {
     gl_upload_format(format.drm)
 }
 
+struct ValidatedShm {
+    upload: GlPixelUpload,
+    opaque_alpha: bool,
+    bpp: usize,
+    row_bytes: usize,
+}
+
+fn validate_shm_layout(
+    bytes: &[u8],
+    width: i32,
+    height: i32,
+    stride: usize,
+    fourcc: DrmFourcc,
+    allow_es3: bool,
+) -> Result<ValidatedShm, ()> {
+    if width <= 0 || height <= 0 {
+        return Err(());
+    }
+    let Some(format) = client_format(fourcc) else {
+        return Err(());
+    };
+    let Some(upload) = shm_upload(format, allow_es3) else {
+        return Err(());
+    };
+    let bpp = format.bpp as usize;
+    if bpp == 0 {
+        return Err(());
+    }
+    let row_bytes = usize::try_from(width)
+        .ok()
+        .and_then(|width| width.checked_mul(bpp))
+        .ok_or(())?;
+    if stride < row_bytes {
+        return Err(());
+    }
+    let needed = usize::try_from(height)
+        .ok()
+        .and_then(|height| stride.checked_mul(height))
+        .ok_or(())?;
+    if bytes.len() < needed {
+        return Err(());
+    }
+    Ok(ValidatedShm { upload, opaque_alpha: !format.has_alpha, bpp, row_bytes })
+}
+
+pub(super) fn clamp_shm_damage_rects(rects: &[RectI], width: i32, height: i32) -> Vec<RectI> {
+    let Some(bounds) = RectI::new(0, 0, width, height).filter(|bounds| !bounds.is_empty()) else {
+        return Vec::new();
+    };
+    rects
+        .iter()
+        .filter_map(|rect| rect.intersection(bounds))
+        .collect()
+}
+
 /// GL binding target and name for a texture created by `device_id`.
 /// A foreign backend or device returns `None`.
 pub(super) fn gl_texture_binding(
@@ -347,33 +403,8 @@ impl GlTexture {
         device_id: RenderDeviceId,
         context: Rc<EglContextHandle>,
     ) -> Result<GlTexture, ()> {
-        if width <= 0 || height <= 0 {
-            return Err(());
-        }
-        let Some(format) = client_format(fourcc) else {
-            return Err(());
-        };
-        let Some(upload) = shm_upload(format, allow_es3) else {
-            return Err(());
-        };
-        let bpp = format.bpp as usize;
-        if bpp == 0 {
-            return Err(());
-        }
-        let row_bytes = usize::try_from(width)
-            .ok()
-            .and_then(|width| width.checked_mul(bpp))
-            .ok_or(())?;
-        if stride < row_bytes {
-            return Err(());
-        }
-        let needed = usize::try_from(height)
-            .ok()
-            .and_then(|height| stride.checked_mul(height))
-            .ok_or(())?;
-        if bytes.len() < needed {
-            return Err(());
-        }
+        let ValidatedShm { upload, opaque_alpha, bpp, row_bytes } =
+            validate_shm_layout(bytes, width, height, stride, fourcc, allow_es3)?;
         if stride == row_bytes {
             Self::upload_pixels(
                 bytes.as_ptr(),
@@ -381,7 +412,7 @@ impl GlTexture {
                 height,
                 0,
                 upload,
-                !format.has_alpha,
+                opaque_alpha,
                 device_id,
                 context,
             )
@@ -394,7 +425,7 @@ impl GlTexture {
                 height,
                 row_pixels,
                 upload,
-                !format.has_alpha,
+                opaque_alpha,
                 device_id,
                 context,
             )
@@ -411,11 +442,91 @@ impl GlTexture {
                 height,
                 0,
                 upload,
-                !format.has_alpha,
+                opaque_alpha,
                 device_id,
                 context,
             )
         }
+    }
+
+    pub(super) fn update_shm_subrects(
+        &self,
+        image: ShmImage<'_>,
+        rects: &[RectI],
+        allow_es3: bool,
+        supports_unpack_row_length: bool,
+    ) -> Result<(), ()> {
+        let ValidatedShm { upload, bpp, .. } = validate_shm_layout(
+            image.bytes,
+            image.width,
+            image.height,
+            image.stride,
+            image.fourcc,
+            allow_es3,
+        )?;
+        let unpack_row_pixels = (supports_unpack_row_length && image.stride % bpp == 0)
+            .then(|| i32::try_from(image.stride / bpp).ok())
+            .flatten();
+        let clamped = clamp_shm_damage_rects(rects, image.width, image.height);
+        if clamped.is_empty() {
+            return Ok(());
+        }
+        let target = gl::TEXTURE_2D as gl::Enum;
+        unsafe {
+            gl::BindTexture(target, self.texture);
+            super::drain_gl_errors();
+            gl::PixelStorei(gl::UNPACK_ALIGNMENT as _, 1);
+            for rect in &clamped {
+                if let Some(row_pixels) = unpack_row_pixels {
+                    gl::PixelStorei(gl::UNPACK_ROW_LENGTH_EXT as _, row_pixels);
+                    let off = (rect.y as usize) * image.stride + (rect.x as usize) * bpp;
+                    gl::TexSubImage2D(
+                        target,
+                        0,
+                        rect.x,
+                        rect.y,
+                        rect.width,
+                        rect.height,
+                        upload.format,
+                        upload.ty,
+                        image.bytes[off..].as_ptr().cast(),
+                    );
+                } else {
+                    let rect_row_bytes = (rect.width as usize) * bpp;
+                    let height_usize = rect.height as usize;
+                    let mut packed = Vec::with_capacity(rect_row_bytes * height_usize);
+                    for row in 0..height_usize {
+                        let off = (rect.y as usize + row) * image.stride + (rect.x as usize) * bpp;
+                        packed.extend_from_slice(&image.bytes[off..off + rect_row_bytes]);
+                    }
+                    if supports_unpack_row_length {
+                        gl::PixelStorei(gl::UNPACK_ROW_LENGTH_EXT as _, 0);
+                    }
+                    gl::TexSubImage2D(
+                        target,
+                        0,
+                        rect.x,
+                        rect.y,
+                        rect.width,
+                        rect.height,
+                        upload.format,
+                        upload.ty,
+                        packed.as_ptr().cast(),
+                    );
+                }
+            }
+            let error = gl::GetError();
+            if supports_unpack_row_length {
+                gl::PixelStorei(gl::UNPACK_ROW_LENGTH_EXT as _, 0);
+            }
+            gl::PixelStorei(gl::UNPACK_ALIGNMENT as _, 4);
+            gl::BindTexture(target, 0);
+            if error != gl::NO_ERROR as gl::GLenum {
+                super::drain_gl_errors();
+                return Err(());
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -552,7 +663,31 @@ impl GlTexture {
 mod tests {
     use {drm::buffer::DrmFourcc, khronos_types::gl};
 
-    use super::gl_upload_format;
+    use {
+        super::{clamp_shm_damage_rects, gl_upload_format},
+        crate::region::RectI,
+    };
+
+    #[test]
+    fn clamp_shm_damage_rects_clips_to_bounds_and_drops_empty() {
+        let rects = [
+            RectI::new(-5, -2, 10, 6).unwrap(),
+            RectI::new(8, 8, 10, 10).unwrap(),
+            RectI::new(10, 0, 4, 4).unwrap(),
+            RectI::new(0, 0, 0, 4).unwrap(),
+            RectI::new(2, 3, 4, 5).unwrap(),
+        ];
+        assert_eq!(
+            clamp_shm_damage_rects(&rects, 10, 10),
+            vec![
+                RectI::new(0, 0, 5, 4).unwrap(),
+                RectI::new(8, 8, 2, 2).unwrap(),
+                RectI::new(2, 3, 4, 5).unwrap(),
+            ]
+        );
+        assert!(clamp_shm_damage_rects(&rects, 0, 10).is_empty());
+        assert!(clamp_shm_damage_rects(&rects, 10, -1).is_empty());
+    }
 
     #[test]
     fn argb_and_xrgb_shared_memory_uploads_as_bgra_bytes() {

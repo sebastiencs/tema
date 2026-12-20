@@ -1,12 +1,11 @@
 use std::{
     any::Any,
-    collections::HashMap,
     os::fd::{AsFd, OwnedFd},
-    rc::{Rc, Weak},
+    rc::Rc,
 };
 
 use {
-    drm::control::Device as _,
+    drm::{buffer::DrmFourcc, control::Device as _},
     khronos_types::{egl, gl},
 };
 
@@ -16,8 +15,10 @@ use crate::{
     gbm::GbmDevice,
     region::RectI,
     render::{
-        FormatSupport, FrameElement, GraphicsApi, OffscreenTarget, RenderCompletion, RenderFrame,
-        RenderTarget, Renderer, RendererCapabilities, RendererError, ShmImage, Texture,
+        BoundedLruCache, FormatSupport, FrameElement, GraphicsApi, OffscreenTarget,
+        RenderCompletion, RenderFrame, RenderTarget, Renderer, RendererCapabilities, RendererError,
+        ShmImage, ShmTextureKey, ShmUploadDamage, Texture, MAX_DMABUF_CACHE_ENTRIES,
+        MAX_SHM_CACHE_ENTRIES,
     },
     sync::AcquireSync,
     transform::OutputPresentationTransform,
@@ -31,19 +32,34 @@ use super::{
     resources::EglFrameBuffer,
 };
 
+#[derive(Debug)]
+struct CachedGlShm {
+    texture: Rc<GlTexture>,
+    revision: u64,
+    width: i32,
+    height: i32,
+    fourcc: DrmFourcc,
+}
+
 /// GLES renderer for one DRM device. The context is ES 3 when the driver allows it.
 #[derive(Debug)]
 pub struct GlesRenderer {
+    // Declared BEFORE `context` so strong cached GlTextures drop while `context.is_alive()`!
+    dmabuf_textures: BoundedLruCache<DmaBufId, Rc<dyn Texture>>,
+    shm_textures: BoundedLruCache<ShmTextureKey, CachedGlShm>,
     context: EglContext,
     capabilities: RendererCapabilities,
-    /// Live imports of client dma-bufs. Weak entries die with the last scene item or snapshot.
-    dmabuf_textures: HashMap<DmaBufId, Weak<dyn Texture>>,
 }
 
 impl GlesRenderer {
     pub fn new(context: EglContext) -> Self {
         let capabilities = capabilities_from(&context);
-        Self { context, capabilities, dmabuf_textures: HashMap::new() }
+        Self {
+            dmabuf_textures: BoundedLruCache::new(MAX_DMABUF_CACHE_ENTRIES),
+            shm_textures: BoundedLruCache::new(MAX_SHM_CACHE_ENTRIES),
+            context,
+            capabilities,
+        }
     }
 
     pub fn from_gbm(gbm: &GbmDevice) -> Result<Self, String> {
@@ -69,14 +85,19 @@ impl GlesRenderer {
         }
     }
 
+    fn clear_caches(&mut self) {
+        self.dmabuf_textures.clear();
+        self.shm_textures.clear();
+    }
+
     fn check_and_bind(&mut self, fallback: RendererError) -> Result<(), RendererError> {
         if self.context.handle().is_lost() {
-            self.dmabuf_textures.clear();
+            self.clear_caches();
             return Err(RendererError::DeviceLost);
         }
         if let Err(error) = self.context.bind() {
             if self.context.handle().is_lost() || matches!(error, egl::Error::ContextLost) {
-                self.dmabuf_textures.clear();
+                self.clear_caches();
                 return Err(RendererError::DeviceLost);
             }
             log::warn!("gles context bind failed: {error:?}");
@@ -90,7 +111,7 @@ impl GlesRenderer {
         result: Result<T, RendererError>,
     ) -> Result<T, RendererError> {
         if matches!(result, Err(RendererError::DeviceLost)) {
-            self.dmabuf_textures.clear();
+            self.clear_caches();
         }
         result
     }
@@ -217,10 +238,8 @@ impl Renderer for GlesRenderer {
 
     fn import_dmabuf(&mut self, source: &DmaBuf) -> Result<Rc<dyn Texture>, RendererError> {
         self.check_and_bind(RendererError::ImportFailed)?;
-        self.dmabuf_textures
-            .retain(|_, texture| texture.strong_count() > 0);
-        if let Some(texture) = self.dmabuf_textures.get(&source.id).and_then(Weak::upgrade) {
-            return Ok(texture);
+        if let Some(texture) = self.dmabuf_textures.get(&source.id) {
+            return Ok(Rc::clone(texture));
         }
         let texture = if matches!(source.format.kind, FormatKind::Yuv { .. }) {
             let planes = self.context.import_yuv_dmabuf(source);
@@ -247,8 +266,7 @@ impl Renderer for GlesRenderer {
                 .map(|texture| Rc::new(texture) as Rc<dyn Texture>)
                 .map_err(|_| RendererError::ImportFailed)?
         };
-        self.dmabuf_textures
-            .insert(source.id, Rc::downgrade(&texture));
+        self.dmabuf_textures.insert(source.id, Rc::clone(&texture));
         Ok(texture)
     }
 
@@ -280,6 +298,92 @@ impl Renderer for GlesRenderer {
         )
         .map(|texture| Rc::new(texture) as Rc<dyn Texture>)
         .map_err(|_| RendererError::ImportFailed)
+    }
+
+    fn cached_shm_revision(&self, key: ShmTextureKey) -> Option<u64> {
+        self.shm_textures.peek(&key).map(|entry| entry.revision)
+    }
+
+    fn import_shm_cached(
+        &mut self,
+        key: ShmTextureKey,
+        revision: u64,
+        image: ShmImage<'_>,
+        damage: ShmUploadDamage<'_>,
+    ) -> Result<Rc<dyn Texture>, RendererError> {
+        self.check_and_bind(RendererError::UploadFailed)?;
+        let allow_es3 = self.context.client_version >= 3;
+        let supports_unpack_row_length = self.context.supports_unpack_row_length();
+        if let Some(entry) = self.shm_textures.get_mut(&key) {
+            if entry.width == image.width
+                && entry.height == image.height
+                && entry.fourcc == image.fourcc
+            {
+                match damage {
+                    ShmUploadDamage::None => {
+                        entry.revision = revision;
+                        return Ok(Rc::clone(&entry.texture) as Rc<dyn Texture>);
+                    }
+                    ShmUploadDamage::Partial(rects) => {
+                        if let Err(()) = entry.texture.update_shm_subrects(
+                            image,
+                            rects,
+                            allow_es3,
+                            supports_unpack_row_length,
+                        ) {
+                            if self.context.handle().is_lost() {
+                                self.clear_caches();
+                                return Err(RendererError::DeviceLost);
+                            }
+                            return Err(RendererError::UploadFailed);
+                        }
+                        entry.revision = revision;
+                        return Ok(Rc::clone(&entry.texture) as Rc<dyn Texture>);
+                    }
+                    ShmUploadDamage::Full => {}
+                }
+            }
+        }
+        let texture = Rc::new(
+            GlTexture::import_shm_bytes(
+                image.bytes,
+                image.width,
+                image.height,
+                image.stride,
+                image.fourcc,
+                allow_es3,
+                supports_unpack_row_length,
+                self.context.device_id(),
+                self.context.handle(),
+            )
+            .map_err(|()| {
+                if self.context.handle().is_lost() {
+                    self.clear_caches();
+                    RendererError::DeviceLost
+                } else {
+                    RendererError::UploadFailed
+                }
+            })?,
+        );
+        self.shm_textures.insert(
+            key,
+            CachedGlShm {
+                texture: Rc::clone(&texture),
+                revision,
+                width: image.width,
+                height: image.height,
+                fourcc: image.fourcc,
+            },
+        );
+        Ok(texture as Rc<dyn Texture>)
+    }
+
+    fn invalidate_shm(&mut self, key: ShmTextureKey) {
+        self.shm_textures.remove(&key);
+    }
+
+    fn invalidate_dmabuf(&mut self, id: DmaBufId) {
+        self.dmabuf_textures.remove(&id);
     }
 
     fn upload_rgba(
@@ -464,7 +568,7 @@ impl Renderer for GlesRenderer {
 
     fn wait_fence(&mut self, fence: OwnedFd) -> Result<(), RendererError> {
         if self.context.handle().is_lost() {
-            self.dmabuf_textures.clear();
+            self.clear_caches();
             return Err(RendererError::DeviceLost);
         }
         crate::sync::wait_sync_file_cpu(fence.as_fd()).map_err(|error| {
@@ -475,7 +579,7 @@ impl Renderer for GlesRenderer {
 
     fn wait_acquire(&mut self, acquire: &AcquireSync) -> Result<(), RendererError> {
         if self.context.handle().is_lost() {
-            self.dmabuf_textures.clear();
+            self.clear_caches();
             return Err(RendererError::DeviceLost);
         }
         let sync_file = match acquire.prepare_wait_fd() {
@@ -496,7 +600,7 @@ impl Renderer for GlesRenderer {
         }
         if let Err(error) = self.context.bind() {
             if self.context.handle().is_lost() {
-                self.dmabuf_textures.clear();
+                self.clear_caches();
                 return Err(RendererError::DeviceLost);
             }
             log::warn!(
@@ -509,7 +613,7 @@ impl Renderer for GlesRenderer {
         }
         if let Err((error, leftover_fd)) = self.context.wait_on_native_fence(sync_file) {
             if self.context.handle().is_lost() {
-                self.dmabuf_textures.clear();
+                self.clear_caches();
                 return Err(RendererError::DeviceLost);
             }
             log::warn!(

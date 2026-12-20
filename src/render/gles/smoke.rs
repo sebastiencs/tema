@@ -15,8 +15,8 @@ use crate::{
     render::{
         color_pipeline::ALPHA_STRAIGHT, create_renderer, gles::GlesRenderer, BlurVisualStyle,
         EffectElement, FrameElement, FramePhase, GraphicsApi, OutputFrameRecipe, RenderFrame,
-        RenderSyncMode, Renderer, RendererError, RoundedRing, ShmImage, Texture, TextureElement,
-        TextureMask, TextureSource,
+        RenderSyncMode, Renderer, RendererError, RoundedRing, ShmImage, ShmTextureKey,
+        ShmUploadDamage, Texture, TextureElement, TextureMask, TextureSource,
     },
     state::RootSurfaceClip,
     sync::AcquireSync,
@@ -1248,4 +1248,143 @@ fn wait_on_native_fence_error_does_not_leak_fd() {
         panic!("expected wait_on_native_fence to fail and return OwnedFd");
     };
     assert!(nix::fcntl::fcntl(returned_fd.as_fd(), nix::fcntl::FcntlArg::F_GETFD).is_ok());
+}
+
+#[test]
+fn gles_shm_cached_partial_upload_updates_subrect_and_invalidates() {
+    let Some(mut device) = device() else {
+        eprintln!("skipping GLES smoke: no DRM render node");
+        return;
+    };
+    let key = ShmTextureKey::next();
+    let mut pixels = solid([0, 255, 0, 255], 4, 4);
+    let tex1 = device
+        .renderer
+        .import_shm_cached(
+            key,
+            1,
+            ShmImage {
+                bytes: &pixels,
+                width: 4,
+                height: 4,
+                stride: 16,
+                fourcc: DrmFourcc::Argb8888,
+            },
+            ShmUploadDamage::Full,
+        )
+        .expect("initial cached shm upload");
+    assert_eq!(device.renderer.cached_shm_revision(key), Some(1));
+
+    let tex_none = device
+        .renderer
+        .import_shm_cached(
+            key,
+            1,
+            ShmImage {
+                bytes: &pixels,
+                width: 4,
+                height: 4,
+                stride: 16,
+                fourcc: DrmFourcc::Argb8888,
+            },
+            ShmUploadDamage::None,
+        )
+        .expect("no-op cached shm upload");
+    assert!(Rc::ptr_eq(&tex1, &tex_none));
+
+    // Mutate both (0, 0) (outside damage) and (1, 1)..(3, 3) (inside damage) in CPU memory:
+    // partial upload must update (1, 1)..(3, 3) to red while keeping GPU (0, 0) green.
+    pixels[0..4].copy_from_slice(&[0, 0, 255, 255]);
+    for y in 1..3 {
+        for x in 1..3 {
+            let off = y * 16 + x * 4;
+            pixels[off..off + 4].copy_from_slice(&[255, 0, 0, 255]);
+        }
+    }
+    let damage_rects = [RectI::new(1, 1, 2, 2).unwrap()];
+    let tex2 = device
+        .renderer
+        .import_shm_cached(
+            key,
+            2,
+            ShmImage {
+                bytes: &pixels,
+                width: 4,
+                height: 4,
+                stride: 16,
+                fourcc: DrmFourcc::Argb8888,
+            },
+            ShmUploadDamage::Partial(&damage_rects),
+        )
+        .expect("partial cached shm upload");
+    assert!(Rc::ptr_eq(&tex1, &tex2));
+    assert_eq!(device.renderer.cached_shm_revision(key), Some(2));
+
+    let mut target = device
+        .renderer
+        .create_offscreen_target(4, 4)
+        .expect("offscreen");
+    let full = RectI::new(0, 0, 4, 4).unwrap();
+    render_solid(
+        &mut device.renderer,
+        &mut *target,
+        texture_element(Rc::clone(&tex2), 4, 4),
+        full,
+        false,
+        RenderSyncMode::BlockingFinishFallback,
+        None,
+    );
+    let mut read = vec![0u8; 64];
+    device
+        .renderer
+        .readback(&*target, full, 16, &mut read)
+        .expect("readback");
+    assert_eq!(pixel(&read, 16, 0, 0), [0, 255, 0, 255]);
+    assert_eq!(pixel(&read, 16, 1, 1), [255, 0, 0, 255]);
+    assert_eq!(pixel(&read, 16, 2, 2), [255, 0, 0, 255]);
+    assert_eq!(pixel(&read, 16, 3, 3), [0, 255, 0, 255]);
+
+    device.renderer.invalidate_shm(key);
+    assert_eq!(device.renderer.cached_shm_revision(key), None);
+    let tex3 = device
+        .renderer
+        .import_shm_cached(
+            key,
+            3,
+            ShmImage {
+                bytes: &pixels,
+                width: 4,
+                height: 4,
+                stride: 16,
+                fourcc: DrmFourcc::Argb8888,
+            },
+            ShmUploadDamage::Full,
+        )
+        .expect("re-upload after invalidate_shm");
+    assert!(!Rc::ptr_eq(&tex1, &tex3));
+    assert_eq!(device.renderer.cached_shm_revision(key), Some(3));
+
+    let bo = device.gbm.create_bo_with_size(
+        2,
+        2,
+        DrmFourcc::Argb8888,
+        UseFlags::RENDERING | UseFlags::SCANOUT,
+        &[],
+    );
+    let dmabuf = bo.dmabuf().expect("exported dmabuf");
+    let d1 = device
+        .renderer
+        .import_dmabuf(dmabuf)
+        .expect("first dmabuf import");
+    let d2 = device
+        .renderer
+        .import_dmabuf(dmabuf)
+        .expect("cached dmabuf import");
+    assert!(Rc::ptr_eq(&d1, &d2));
+    device.renderer.invalidate_dmabuf(dmabuf.id);
+    let d3 = device
+        .renderer
+        .import_dmabuf(dmabuf)
+        .expect("re-import after invalidate_dmabuf");
+    assert!(!Rc::ptr_eq(&d1, &d3));
 }
