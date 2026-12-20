@@ -537,7 +537,7 @@ mod tests {
         let wl_id = WlSurfaceId::from(surface);
         let (root, _) = client.insert_object(state, WlSurface::new(wl_id, client.client_id(), 6));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(root.object_id());
+            let surface = root.ref_mut(state);
             surface
                 .set_role(Role::XdgSurface, &mut client_dispatcher)
                 .unwrap();
@@ -557,10 +557,7 @@ mod tests {
                 7,
             ),
         );
-        state
-            .objects
-            .grab_object::<WlSurface>(root.object_id())
-            .set_xdg_surface_impl(xdg_surface);
+        root.ref_mut(state).set_xdg_surface_impl(xdg_surface);
         client
             .dispatch_request_for_tests(
                 xdg_id,
@@ -1072,10 +1069,7 @@ mod tests {
     fn finishing_a_floating_move_updates_the_store() {
         let mut shell = new_shell(SessionReason::Launch);
         {
-            let mut surface = shell
-                .state
-                .objects
-                .grab_object::<WlSurface>(shell.surface.object_id());
+            let surface = shell.surface.ref_mut(&mut shell.state);
             surface.test_map(ObjectId::from(70usize), 0, 0, 80, 60);
         }
         assert!(shell.state.set_window_floating(shell.window, true));
@@ -1134,10 +1128,7 @@ mod tests {
     fn fullscreen_and_destroy_keep_the_sampled_state() {
         let mut shell = new_shell(SessionReason::Launch);
         {
-            let mut surface = shell
-                .state
-                .objects
-                .grab_object::<WlSurface>(shell.surface.object_id());
+            let surface = shell.surface.ref_mut(&mut shell.state);
             surface.test_map(ObjectId::from(71usize), 0, 0, 80, 60);
         }
         assert!(shell.state.set_window_floating(shell.window, true));

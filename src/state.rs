@@ -6150,7 +6150,10 @@ mod tests {
             6,
         ));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             surface.test_map(ObjectId::from(1usize), 0, 0, 120, 100);
         }
         let root_surface = root(&state, object_id);
@@ -6190,7 +6193,10 @@ mod tests {
             6,
         ));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             surface.test_map(ObjectId::from(1usize), 0, 0, 120, 100);
         }
         let root_surface = root(&state, object_id);
@@ -6679,7 +6685,10 @@ mod tests {
         let (_, object_id) =
             state.insert_object(WlSurface::new(WlSurfaceId::from(90u32), ClientId::from_raw(5), 6));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             surface.test_map(ObjectId::from(0usize), 30, 40, 160, 120);
         }
         state.config.effects.opacity.active_alpha = 255;
@@ -6736,7 +6745,10 @@ mod tests {
         let (_, object_id) =
             state.insert_object(WlSurface::new(WlSurfaceId::from(94u32), ClientId::from_raw(9), 6));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             surface.test_map(ObjectId::from(0usize), 30, 40, 160, 120);
         }
         state.config.decorations.border.size = 4;
@@ -6827,7 +6839,10 @@ mod tests {
             6,
         ));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             surface.test_map(ObjectId::from(0usize), 12, 18, 80, 40);
         }
         state.config.effects.opacity.active_alpha = 255;
@@ -6861,7 +6876,10 @@ mod tests {
             6,
         ));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             surface.test_map(ObjectId::from(0usize), 30, 40, 160, 120);
         }
         state.config.effects.opacity.active_alpha = 200;
@@ -6950,7 +6968,10 @@ mod tests {
         let (_, object_id) =
             state.insert_object(WlSurface::new(WlSurfaceId::from(91u32), ClientId::from_raw(6), 6));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             surface.test_map(ObjectId::from(0usize), 30, 40, 160, 120);
         }
         state.config.decorations.border.size = 0;
@@ -6977,7 +6998,10 @@ mod tests {
             6,
         ));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             surface.test_map(ObjectId::from(0usize), 10, 20, 200, 140);
         }
         let surface = root(&state, object_id);
@@ -7067,7 +7091,10 @@ mod tests {
         let (_, object_id) =
             state.insert_object(WlSurface::new(WlSurfaceId::from(94u32), ClientId::from_raw(9), 6));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             surface.test_map(ObjectId::from(0usize), 30, 40, 160, 120);
         }
         state.config.decorations.rounding = 20;
@@ -7149,7 +7176,10 @@ mod tests {
         let (_, object_id) =
             state.insert_object(WlSurface::new(WlSurfaceId::from(92u32), ClientId::from_raw(7), 6));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             surface.test_map(ObjectId::from(0usize), 0, 0, 160, 120);
         }
         state.register_root_surface(root(&state, object_id));
@@ -7198,14 +7228,20 @@ mod tests {
         let (_, object_id) =
             state.insert_object(WlSurface::new(WlSurfaceId::from(93u32), ClientId::from_raw(8), 6));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             surface.test_map(ObjectId::from(0usize), 0, 0, 160, 120);
         }
         state.register_root_surface(root(&state, object_id));
         let surface = root(&state, object_id);
 
         {
-            let mut surface_ref = state.objects.grab_object::<WlSurface>(object_id);
+            let surface_ref = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             surface_ref.set_root_position(45, 55);
         }
         state.mark_root_geometry_dirty(surface);
@@ -7939,7 +7975,10 @@ mod tests {
         let (_, object_id) =
             state.insert_object(WlSurface::new(WlSurfaceId::from(15u32), ClientId::from_raw(6), 6));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             surface.test_map(ObjectId::from(0usize), 20, 30, 120, 90);
         }
         state.register_root_surface(root(&state, object_id));
@@ -7948,7 +7987,10 @@ mod tests {
 
         assert!(state.set_root_surface_floating(root(&state, object_id), true));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             surface.set_root_position(250, 180);
         }
         state.mark_root_geometry_dirty(root(&state, object_id));
@@ -8046,7 +8088,10 @@ mod tests {
         let (_, object_id) =
             state.insert_object(WlSurface::new(WlSurfaceId::from(18u32), ClientId::from_raw(9), 6));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             surface.test_map(ObjectId::from(0usize), 30, 40, 160, 120);
         }
         state.register_root_surface(root(&state, object_id));
@@ -8054,7 +8099,10 @@ mod tests {
         crate::test_support::insert_window(&mut state, managed_object_id);
         assert!(state.set_root_surface_floating(root(&state, object_id), true));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             surface.set_root_position(320, 240);
         }
         state.mark_root_geometry_dirty(root(&state, object_id));
@@ -8066,7 +8114,10 @@ mod tests {
             .layout_rect_global;
         assert!(state.set_root_surface_fullscreen(root(&state, object_id), true));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             surface.test_map(ObjectId::from(0usize), 0, 0, 1280, 720);
         }
         state.mark_root_geometry_dirty(root(&state, object_id));
@@ -8117,7 +8168,10 @@ mod tests {
             6,
         ));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             surface.test_map(ObjectId::from(1usize), 20, 30, 120, 90);
         }
         state.register_root_surface(root(&state, object_id));
@@ -8168,7 +8222,10 @@ mod tests {
             6,
         ));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             surface.test_map(ObjectId::from(1usize), 0, 0, 120, 100);
         }
         state.register_root_surface(root(&state, object_id));
@@ -8293,7 +8350,7 @@ mod tests {
     fn translating_a_root_without_a_frame_origin_moves_the_surface() {
         let (mut state, root_surface, _window) = floating_frame_fixture();
         {
-            let mut surface = root_surface.try_grab(&mut state).unwrap();
+            let surface = root_surface.try_ref_mut(&mut state).unwrap();
             surface.set_root_position(10, 20);
         }
 
@@ -8330,7 +8387,10 @@ mod tests {
         let (_, object_id) =
             state.insert_object(WlSurface::new(WlSurfaceId::from(11u32), ClientId::from_raw(2), 6));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             surface.test_map(ObjectId::from(0usize), 10, 20, 50, 50);
         }
         state.register_root_surface(root(&state, object_id));
@@ -8604,7 +8664,10 @@ mod tests {
         let object_id = crate::test_support::insert_root_surface(&mut state, 70);
         let surface = root(&state, object_id);
         {
-            let mut wl = state.objects.grab_object::<WlSurface>(object_id);
+            let wl = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             wl.test_map(ObjectId::from(1usize), 8, 9, 20, 10);
             wl.set_layer_surface_impl(Resolved::new(
                 ClientId::from_raw(1),
@@ -8644,7 +8707,10 @@ mod tests {
             parent_id,
         );
         {
-            let mut wl = state.objects.grab_object::<WlSurface>(child_object);
+            let wl = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(child_object)
+                .unwrap();
             wl.assign_subsurface(subsurface, parent);
             wl.test_map(ObjectId::from(1usize), 0, 0, 10, 10);
             wl.test_set_committed_blur_region(Some(crate::region::RegionValue::infinite()));
@@ -8728,7 +8794,10 @@ mod tests {
             6,
         ));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(object_id);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             surface.test_map(ObjectId::from(1usize), 0, 0, 160, 120);
             surface.set_root_position(10, 20);
         }
@@ -8821,7 +8890,10 @@ mod tests {
             6,
         ));
         {
-            let mut wl = state.objects.grab_object::<WlSurface>(parent_oid);
+            let wl = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(parent_oid)
+                .unwrap();
             wl.test_map(ObjectId::from(1usize), 0, 0, 160, 120);
             wl.set_root_position(100, 100);
         }
@@ -8836,7 +8908,8 @@ mod tests {
             Resolved::new(ClientId::from_raw(1), XdgSurfaceId::from(112u32), parent_xdg_oid);
         state
             .objects
-            .grab_object::<WlSurface>(parent_oid)
+            .try_ref_object_mut::<WlSurface>(parent_oid)
+            .unwrap()
             .set_xdg_surface_impl(parent_xdg);
 
         state.register_root_surface(parent_wl);
@@ -8851,7 +8924,10 @@ mod tests {
             6,
         ));
         {
-            let mut wl = state.objects.grab_object::<WlSurface>(popup_oid);
+            let wl = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(popup_oid)
+                .unwrap();
             wl.test_map(ObjectId::from(2usize), 0, 0, 80, 60);
         }
         let popup_wl = root(&state, popup_oid);
@@ -8865,7 +8941,8 @@ mod tests {
             Resolved::new(ClientId::from_raw(1), XdgSurfaceId::from(114u32), popup_xdg_oid);
         state
             .objects
-            .grab_object::<WlSurface>(popup_oid)
+            .try_ref_object_mut::<WlSurface>(popup_oid)
+            .unwrap()
             .set_xdg_surface_impl(popup_xdg);
 
         let (_, popup_role_oid) = state.insert_object(XdgPopup::new(
@@ -8974,7 +9051,10 @@ mod tests {
             6,
         ));
         {
-            let mut wl = state.objects.grab_object::<WlSurface>(object_id);
+            let wl = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
             wl.test_map(ObjectId::from(1usize), 0, 0, 160, 120);
         }
         let surface = root(&state, object_id);

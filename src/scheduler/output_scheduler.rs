@@ -789,7 +789,7 @@ mod tests {
             WlSurface::new(WlSurfaceId::from(41), ClientId::from_raw(1), 6),
         );
         make_fullscreen_root(&mut state, root);
-        root.grab(&mut state)
+        root.ref_mut(&mut state)
             .test_set_committed_content_type(ContentType::Game);
         assert_eq!(request_frame_mode(&mut state, output_id), FrameClockMode::Variable);
     }
