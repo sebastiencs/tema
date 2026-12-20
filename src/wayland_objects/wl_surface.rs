@@ -1732,6 +1732,41 @@ impl WlSurface {
         self.preferred_fractional_scale_sent = Some(scale);
     }
 
+    pub fn send_preferred_fractional_scale_for_resolved(
+        surface: Resolved<WlSurfaceId>,
+        state: &mut State,
+        preferred_output_id: Option<OutputId>,
+        dispatcher: &mut ClientDispatcher,
+    ) {
+        let Some(scale) = preferred_output_id
+            .and_then(|output_id| state.outputs.try_get(output_id).map(|o| o.scale))
+        else {
+            return;
+        };
+        let scale = if dispatcher.wire_scale().is_one() {
+            scale.as_v120()
+        } else {
+            FractionalScale::ONE.as_v120()
+        };
+        let Some((object_id, sent)) = surface
+            .try_ref(state)
+            .map(|s| (s.fractional_scale_object, s.preferred_fractional_scale_sent))
+        else {
+            return;
+        };
+        let Some(object_id) = object_id else {
+            return;
+        };
+        if sent == Some(scale) {
+            return;
+        }
+        let Some(object) = object_id.try_ref(state) else {
+            return;
+        };
+        object.send_preferred_scale(scale, dispatcher);
+        surface.ref_mut(state).preferred_fractional_scale_sent = Some(scale);
+    }
+
     pub fn send_preferred_buffer_state_for_output(
         &mut self,
         scale: i32,

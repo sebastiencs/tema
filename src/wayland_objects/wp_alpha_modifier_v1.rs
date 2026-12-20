@@ -1,9 +1,9 @@
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{wp_alpha_modifier_v1, Constants, NewId, WaylandId, WpAlphaModifierV1Id},
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         wl_display::WlDisplay, wl_surface::WlSurface,
         wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1,
@@ -41,13 +41,13 @@ pub struct WpAlphaModifierV1 {
     id: WpAlphaModifierV1Id,
 }
 
-impl Object for WpAlphaModifierV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpAlphaModifierV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -57,7 +57,12 @@ impl Object for WpAlphaModifierV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetSurface { id, surface } => {
                 let surface = client.resolve_or_disconnect(surface, state, dispatcher)?;
@@ -66,7 +71,7 @@ impl Object for WpAlphaModifierV1 {
                     if surface.has_alpha_modifier_object() {
                         client.send_protocol_error(
                             dispatcher,
-                            self.id.into(),
+                            this.wayland_id().into(),
                             wp_alpha_modifier_v1::Error::AlreadyConstructed as u32,
                             "wl_surface already has a wp_alpha_modifier_surface_v1 object",
                         );
@@ -85,13 +90,15 @@ impl Object for WpAlphaModifierV1 {
     }
 }
 
+crate::object::impl_object_for_wayland!(WpAlphaModifierV1);
+
 #[cfg(test)]
 mod tests {
     use crate::{
         clients::{Client, ClientId, RawEvent, Resolved},
         drm::ARGB8888,
         globals::Globals,
-        object::{IdToObject, Object, RequestResult},
+        object::{IdToObject, RequestResult},
         protocol_generated::{
             wp_alpha_modifier_surface_v1, NewId, WaylandId, WlBufferId, WlSubsurfaceId,
             WlSurfaceId, WpAlphaModifierSurfaceV1Id, WpAlphaModifierV1Id,
@@ -131,13 +138,16 @@ mod tests {
     ) -> RequestResult
     where
         K: IdToObject + Copy + Into<WaylandId>,
-        K::Object: Object,
     {
         let wire: WaylandId = id.into();
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(wire);
-        let mut object = client.grab_object(id, state);
-        object.on(client, state, request(wire, opcode, args), &mut client_dispatcher)
+        client.dispatch_request_for_tests(
+            id,
+            state,
+            request(wire, opcode, args),
+            &mut client_dispatcher,
+        )
     }
 
     fn display_error(dispatcher: &Dispatcher) -> Option<(u32, u32)> {
@@ -415,9 +425,8 @@ mod tests {
             .set_pending_alpha_multiplier(4);
 
         {
-            let mut modifier_object = client.grab_object(modifier, &mut state);
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            modifier_object.on_client_disconnect(&mut client, &mut state, &mut client_dispatcher);
+            client.dispatch_disconnect_for_tests(modifier, &mut state, &mut client_dispatcher);
         }
         assert!(!surface_resolved.rref(&state).has_alpha_modifier_object());
         dispatch(&mut client, &mut state, &mut dispatcher, surface, 6, &[]).unwrap();

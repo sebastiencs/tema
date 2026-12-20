@@ -1,10 +1,10 @@
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_display, wp_tearing_control_v1, WaylandId, WlSurfaceId, WpTearingControlV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         wl_display::WlDisplay,
         wl_surface::{PresentationHint, WlSurface},
@@ -23,13 +23,13 @@ impl WpTearingControlV1 {
     }
 }
 
-impl Object for WpTearingControlV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpTearingControlV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -42,43 +42,51 @@ impl Object for WpTearingControlV1 {
                 let Some(hint) = presentation_hint(hint) else {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::Implementation as u32,
                         "unknown wp_tearing_control_v1 presentation hint",
                     );
                     return Ok(());
                 };
                 // The surface may already be gone. The protocol makes this object inert then.
-                let Some(surface) = self.surface.try_ref_mut(state) else {
+                let surface_id = this.rref(state).surface;
+                let Some(surface) = surface_id.try_ref_mut(state) else {
                     return Ok(());
                 };
                 surface.set_pending_presentation_hint(hint);
             }
             Destroy => {
-                let this = client.resolve(self.id, state).unwrap();
-                if let Some(surface) = self.surface.try_ref_mut(state) {
+                let surface_id = this.rref(state).surface;
+                if let Some(surface) = surface_id.try_ref_mut(state) {
                     surface.clear_tearing_control_object(this);
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        id: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        let Some(object) = client.resolve(self.id, state) else {
+        let Some(surface) = id.try_ref(state).map(|obj| obj.surface) else {
             return;
         };
-        if let Some(surface) = self.surface.try_ref_mut(state) {
-            surface.clear_tearing_control_object(object);
+        if let Some(surface) = surface.try_ref_mut(state) {
+            surface.clear_tearing_control_object(id);
         }
     }
 }
+
+crate::object::impl_object_for_wayland!(WpTearingControlV1);
 
 fn presentation_hint(hint: u32) -> Option<PresentationHint> {
     if hint == wp_tearing_control_v1::PresentationHint::Vsync as u32 {

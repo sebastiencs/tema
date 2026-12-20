@@ -1,11 +1,11 @@
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wp_content_type_manager_v1, Constants, NewId, WaylandId, WpContentTypeManagerV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         wl_display::WlDisplay, wl_surface::WlSurface, wp_content_type_v1::WpContentTypeV1,
     },
@@ -42,13 +42,13 @@ pub struct WpContentTypeManagerV1 {
     id: WpContentTypeManagerV1Id,
 }
 
-impl Object for WpContentTypeManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpContentTypeManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -58,14 +58,19 @@ impl Object for WpContentTypeManagerV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetSurfaceContentType { id, surface } => {
                 let surface = client.resolve_or_disconnect(surface, state, dispatcher)?;
                 if surface.rref(state).has_content_type_object() {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wp_content_type_manager_v1::Error::AlreadyConstructed as u32,
                         "wl_surface already has a wp_content_type_v1 object",
                     );
@@ -80,12 +85,14 @@ impl Object for WpContentTypeManagerV1 {
     }
 }
 
+crate::object::impl_object_for_wayland!(WpContentTypeManagerV1);
+
 #[cfg(test)]
 mod tests {
     use crate::{
         clients::{Client, RawEvent, Resolved},
         globals::Globals,
-        object::{IdToObject, Object, RequestResult},
+        object::{IdToObject, RequestResult},
         protocol_generated::{
             wl_display, wp_content_type_v1, NewId, WaylandId, WlRegionId, WlSubsurfaceId,
             WlSurfaceId, WpContentTypeManagerV1Id, WpContentTypeV1Id,
@@ -124,13 +131,16 @@ mod tests {
     ) -> RequestResult
     where
         K: IdToObject + Copy + Into<WaylandId>,
-        K::Object: Object,
     {
         let wire: WaylandId = id.into();
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(wire);
-        let mut object = client.grab_object(id, state);
-        let result = object.on(client, state, request(wire, opcode, args), &mut client_dispatcher);
+        let result = client.dispatch_request_for_tests(
+            id,
+            state,
+            request(wire, opcode, args),
+            &mut client_dispatcher,
+        );
         client_dispatcher.drain_post_actions(client, state);
         result
     }
@@ -457,9 +467,8 @@ mod tests {
             .set_pending_content_type(ContentType::Game);
 
         {
-            let mut content_object = client.grab_object(content, &mut state);
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            content_object.on_client_disconnect(&mut client, &mut state, &mut client_dispatcher);
+            client.dispatch_disconnect_for_tests(content, &mut state, &mut client_dispatcher);
         }
         assert!(!surface_resolved.rref(&state).has_content_type_object());
         commit(&mut client, &mut state, &mut dispatcher, surface);
