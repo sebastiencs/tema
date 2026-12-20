@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::VecDeque,
     io::ErrorKind::UnexpectedEof,
     ops::Range,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
@@ -16,8 +16,8 @@ use crate::{
 
 use super::{
     ring::{
-        AcceptCompleted, Completed, IoUring, ReadOrWrite, ReadWriteCompleted, RecvmsgCompleted,
-        RecvmsgData, RingId, SendmsgCompleted, Submit,
+        AcceptCompleted, Completed, IoUring, PendingOps, ReadOrWrite, ReadWriteCompleted,
+        RecvmsgCompleted, RecvmsgData, RingId, SendmsgCompleted, Submit,
     },
     types::empty_msghdr,
 };
@@ -154,8 +154,7 @@ pub struct IoUringState {
     ring: IoUring,
     need_submit: bool,
     /// Pushed to the sq
-    pending: BTreeMap<RingId, Operation>,
-    ignored_completions: BTreeSet<RingId>,
+    pending: PendingOps,
     completed: VecDeque<Completed>,
     /// Operations that needs to be pushed to the sqe
     to_push: VecDeque<Operation>,
@@ -171,8 +170,7 @@ impl IoUringState {
         Ok(IoUringState {
             ring: IoUring::new(256)?,
             need_submit: false,
-            pending: BTreeMap::default(),
-            ignored_completions: BTreeSet::default(),
+            pending: PendingOps::new(),
             completed: VecDeque::with_capacity(128),
             to_push: VecDeque::with_capacity(32),
             closing: Vec::new(),
@@ -240,7 +238,11 @@ impl Model for IoUringState {
                 self.push_op(Operation::ReadSome { id, fd, offset, buffer, dispatch_to });
             }
             IoUringAction::Cancel { target } => {
-                self.ignored_completions.insert(target);
+                if self.pending.contains(target)
+                    || self.to_push.iter().any(|op| op.id() == Some(target))
+                {
+                    self.pending.mark_ignored(target);
+                }
                 let id = self.next_id();
                 self.push_op(Operation::Cancel { id, target });
             }
@@ -315,7 +317,11 @@ impl Model for IoUringState {
                 self.push_op(Operation::Poll { id, fd, dispatch_to });
             }
             IoUringAction::PollRemove { target } => {
-                self.ignored_completions.insert(target);
+                if self.pending.contains(target)
+                    || self.to_push.iter().any(|op| op.id() == Some(target))
+                {
+                    self.pending.mark_ignored(target);
+                }
                 let id = self.next_id();
                 self.push_op(Operation::PollRemove { id, target });
             }
@@ -389,20 +395,18 @@ impl IoUringState {
             return;
         }
         self.draining = true;
-        self.to_push.clear();
+        for op in self.to_push.drain(..) {
+            if let Some(id) = op.id() {
+                id.release();
+            }
+        }
         if let Err(error) = self.ring.submit(Submit::All) {
             log::warn!("io_uring submit before cancel failed: {error}");
         }
         self.harvest(dispatcher);
 
-        let targets: Vec<RingId> = self
-            .pending
-            .iter()
-            .filter(|(_, op)| !op.is_cancellation())
-            .map(|(id, _)| *id)
-            .collect();
-        for target in targets {
-            self.ignored_completions.insert(target);
+        for target in self.pending.cancellable_ids() {
+            self.pending.mark_ignored(target);
             let id = RingId::fresh();
             self.push_op(Operation::Cancel { id, target });
         }
@@ -444,6 +448,12 @@ impl IoUringState {
                 }
             }
         }
+        for op in self.to_push.drain(..) {
+            if let Some(id) = op.id() {
+                id.release();
+            }
+        }
+        self.pending.clear_and_release();
         self.drained = true;
     }
 
@@ -473,21 +483,22 @@ impl IoUringState {
     }
 
     fn process_completed(&mut self, completed: Completed, dispatcher: &mut Dispatcher) {
-        let Completed { user_data: _, id, result } = completed;
-        let Some(op) = self.pending.remove(&id) else {
-            self.ignored_completions.remove(&id);
+        let Completed { id, result } = completed;
+        let Some((op, was_ignored)) = self.pending.remove(id) else {
+            self.pending.clear_ignored_if_absent(id);
             return;
         };
 
         // A cancelled or late completion must not call back into a model that
         // shutdown has already stopped.
-        if self.draining || self.ignored_completions.remove(&id) {
+        if self.draining || was_ignored {
             if let Operation::Accept { .. } = op {
                 if result >= 0 {
                     // Nobody will adopt this connection; close it instead of leaking it.
                     drop(unsafe { OwnedFd::from_raw_fd(result) });
                 }
             }
+            id.release();
             return;
         }
 
@@ -495,40 +506,31 @@ impl IoUringState {
             let io_err = || std::io::Error::from_raw_os_error(-result);
             match op {
                 Operation::Cancel { target, .. } => {
-                    if !self.pending.contains_key(&target) {
-                        self.ignored_completions.remove(&target);
-                    }
+                    self.pending.clear_ignored_if_absent(target);
                     if result != -libc::ENOENT {
                         error!(
                             "io_uring async cancel failed target={:?} error_code={:?}",
                             target, result
                         );
                     }
-                    return;
                 }
                 Operation::PollRemove { target, .. } => {
-                    if !self.pending.contains_key(&target) {
-                        self.ignored_completions.remove(&target);
-                    }
+                    self.pending.clear_ignored_if_absent(target);
                     if result != -libc::ENOENT {
                         error!(
                             "io_uring poll remove failed target={:?} error_code={:?}",
                             target, result
                         );
                     }
-                    return;
                 }
                 Operation::ReadSome { dispatch_to, .. } => {
                     dispatcher.redispatch_to(dispatch_to, Err(io_err()));
-                    return;
                 }
                 Operation::ReadWrite { dispatch_to, .. } => {
                     dispatcher.redispatch_to(dispatch_to, Err(io_err()));
-                    return;
                 }
                 Operation::Recvmsg { dispatch_to, .. } => {
                     dispatcher.redispatch_to(dispatch_to, Err(io_err()));
-                    return;
                 }
                 Operation::Sendmsg { fd, dispatch_to, .. } => {
                     // Client event sends use `Redispatcher::None`, so the error
@@ -541,40 +543,35 @@ impl IoUringState {
                     }
                     dispatcher.redispatch_to(dispatch_to, Err(io_err()));
                     self.sendmsg_finished(fd);
-                    return;
                 }
                 Operation::Accept { dispatch_to, .. } => {
                     dispatcher.redispatch_to(dispatch_to, Err(io_err()));
-                    return;
                 }
                 Operation::Poll { dispatch_to, .. } => {
                     dispatcher.redispatch_to(dispatch_to, Err(io_err()));
-                    return;
                 }
                 Operation::NoOp => {
                     error!("io_uring NoOp failed error_code={result:?}");
-                    return;
                 }
             }
+            id.release();
+            return;
         }
         // log::trace!("result={} completed={:?}", result, op);
         match op {
             Operation::NoOp => {}
             Operation::Cancel { target, .. } => {
-                if !self.pending.contains_key(&target) {
-                    self.ignored_completions.remove(&target);
-                }
+                self.pending.clear_ignored_if_absent(target);
             }
             Operation::PollRemove { target, .. } => {
-                if !self.pending.contains_key(&target) {
-                    self.ignored_completions.remove(&target);
-                }
+                self.pending.clear_ignored_if_absent(target);
             }
             Operation::Poll { id, fd, dispatch_to: to } => {
                 let dispatch_to = to.clone();
                 self.pending
                     .insert(id, Operation::Poll { id, fd, dispatch_to });
-                dispatcher.redispatch_to(to, Ok(PollCompleted {}))
+                dispatcher.redispatch_to(to, Ok(PollCompleted {}));
+                return;
             }
             Operation::Recvmsg { id: _, fd, data, dispatch_to: to } => {
                 let nbytes = result as usize;
@@ -586,6 +583,7 @@ impl IoUringState {
             Operation::ReadSome { id: _, fd, offset, buffer, dispatch_to: to } => {
                 let nbytes = result as usize;
                 if nbytes == 0 {
+                    id.release();
                     dispatcher.redispatch_to(to, Err(UnexpectedEof.into()));
                     return;
                 }
@@ -623,12 +621,14 @@ impl IoUringState {
                 let nbytes = result as usize;
                 nbytes_processed += nbytes;
                 if nbytes_processed == buffer.len() {
+                    id.release();
                     dispatcher.redispatch_to(to, Ok(ReadWriteCompleted { fd, offset, buffer }));
                     return;
                 }
                 // Handle partial read/write
                 assert!(nbytes_processed < buffer.len());
                 if Self::is_eof(nbytes, &mut neof) {
+                    id.release();
                     dispatcher.redispatch_to(to, Err(UnexpectedEof.into()));
                     return;
                 }
@@ -642,8 +642,10 @@ impl IoUringState {
                     buffer,
                     dispatch_to: to,
                 });
+                return;
             }
         }
+        id.release();
     }
 }
 
@@ -1309,10 +1311,10 @@ mod write_fds_tests {
         let id = RingId::fresh();
         ring.pending
             .insert(id, Operation::Accept { id, fd: -1, dispatch_to: Redispatcher::None });
-        ring.ignored_completions.insert(id);
+        ring.pending.mark_ignored(id);
         let mut dispatcher = Dispatcher::default();
 
-        ring.process_completed(Completed { user_data: 0, id, result: raw }, &mut dispatcher);
+        ring.process_completed(Completed { id, result: raw }, &mut dispatcher);
 
         let mut poll_fd = libc::pollfd { fd: peer.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         assert_eq!(unsafe { libc::poll(&mut poll_fd, 1, 0) }, 1);

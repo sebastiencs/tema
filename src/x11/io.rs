@@ -359,7 +359,7 @@ mod tests {
             move |generation, read_id| {
                 seen.set(seen.get() + 1);
                 assert_eq!(generation, 0);
-                assert_ne!(read_id, RingId(0));
+                assert_ne!(read_id, RingId::INVALID);
                 Redispatcher::None
             },
             |_, _| Redispatcher::None,

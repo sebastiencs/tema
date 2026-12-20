@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     fmt::Debug,
     os::{fd::OwnedFd, unix::io::RawFd},
     ptr::NonNull,
@@ -37,17 +36,86 @@ fn display_io_uring_features(features: u32) {
 }
 
 #[derive(Debug, Copy, Clone, Hash, Eq, PartialEq, PartialOrd, Ord)]
-pub struct RingId(pub u32);
+pub struct RingId {
+    slot: u32,
+    generation: u32,
+}
 
 impl RingId {
+    /// Sentinel id that `fresh()` never returns (`slot == 0`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const INVALID: Self = Self { slot: 0, generation: 0 };
+
+    /// Allocate a slot that is guaranteed not to be in use by any live operation on this thread.
     pub fn fresh() -> Self {
-        static NEXT_RING_ID: AtomicU32 = AtomicU32::new(1);
-        Self(NEXT_RING_ID.fetch_add(1, Relaxed))
+        RING_SLOT_POOL.with(|pool| pool.borrow_mut().alloc())
+    }
+
+    /// Return a retired operation's slot to the free list and advance its generation.
+    /// Idempotent and safe to call on `INVALID` or already-released ids.
+    pub(super) fn release(self) {
+        RING_SLOT_POOL.with(|pool| pool.borrow_mut().release(self))
     }
 
     pub fn to_user_data(self) -> u64 {
-        self.0 as u64
+        ((self.generation as u64) << 32) | (self.slot as u64)
     }
+
+    pub fn from_user_data(user_data: u64) -> Self {
+        Self {
+            slot: (user_data & 0xFFFF_FFFF) as u32,
+            generation: (user_data >> 32) as u32,
+        }
+    }
+
+    pub(super) fn slot_index(self) -> usize {
+        self.slot as usize
+    }
+
+    pub(super) fn generation(self) -> u32 {
+        self.generation
+    }
+}
+
+struct RingSlotPool {
+    /// Generation of each slot. Index 0 is permanently reserved for `RingId::INVALID`.
+    generations: Vec<u32>,
+    /// Free slots available for O(1) reuse.
+    free: Vec<u32>,
+}
+
+impl RingSlotPool {
+    fn new() -> Self {
+        Self { generations: vec![0], free: Vec::new() }
+    }
+
+    fn alloc(&mut self) -> RingId {
+        if let Some(slot) = self.free.pop() {
+            let generation = self.generations[slot as usize];
+            return RingId { slot, generation };
+        }
+        let slot = u32::try_from(self.generations.len()).expect("io_uring slot table exhausted");
+        self.generations.push(1);
+        RingId { slot, generation: 1 }
+    }
+
+    fn release(&mut self, id: RingId) {
+        let index = id.slot as usize;
+        if index == 0 || index >= self.generations.len() {
+            return;
+        }
+        if self.generations[index] != id.generation {
+            return;
+        }
+        let next = self.generations[index].wrapping_add(1);
+        self.generations[index] = if next == 0 { 1 } else { next };
+        self.free.push(id.slot);
+    }
+}
+
+thread_local! {
+    static RING_SLOT_POOL: std::cell::RefCell<RingSlotPool> =
+        std::cell::RefCell::new(RingSlotPool::new());
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -304,7 +372,7 @@ impl Debug for Operation {
 }
 
 impl Operation {
-    fn id(&self) -> Option<RingId> {
+    pub(super) fn id(&self) -> Option<RingId> {
         match self {
             Operation::ReadWrite { id, .. } => Some(*id),
             Operation::ReadSome { id, .. } => Some(*id),
@@ -454,18 +522,131 @@ impl SubmissionQueueEntry {
 
 #[derive(Debug)]
 pub struct Completed {
-    pub user_data: u32,
     pub id: RingId,
     pub result: i32,
 }
 
 impl From<&CompletionQueueEntry> for Completed {
     fn from(e: &CompletionQueueEntry) -> Self {
-        Self {
-            user_data: (e.user_data >> 32) as u32,
-            id: RingId((e.user_data & 0xFFFF_FFFF) as u32),
-            result: e.res,
+        Self { id: RingId::from_user_data(e.user_data), result: e.res }
+    }
+}
+
+struct PendingSlot {
+    generation: u32,
+    op: Option<Operation>,
+    ignored: bool,
+}
+
+#[derive(Default)]
+pub(super) struct PendingOps {
+    slots: Vec<PendingSlot>,
+    len: usize,
+}
+
+impl PendingOps {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    fn ensure_slot(&mut self, index: usize) {
+        if self.slots.len() <= index {
+            self.slots.resize_with(index + 1, || PendingSlot {
+                generation: 0,
+                op: None,
+                ignored: false,
+            });
         }
+    }
+
+    pub(super) fn insert(&mut self, id: RingId, op: Operation) {
+        let index = id.slot_index();
+        self.ensure_slot(index);
+        let slot = &mut self.slots[index];
+        if slot.generation != id.generation() {
+            slot.generation = id.generation();
+            slot.ignored = false;
+        }
+        let prev = slot.op.replace(op);
+        debug_assert!(prev.is_none(), "duplicate pending op for {id:?}");
+        if prev.is_none() {
+            self.len += 1;
+        }
+    }
+
+    pub(super) fn remove(&mut self, id: RingId) -> Option<(Operation, bool)> {
+        let slot = self.slots.get_mut(id.slot_index())?;
+        if slot.generation != id.generation() {
+            return None;
+        }
+        let op = slot.op.take()?;
+        self.len -= 1;
+        let ignored = std::mem::take(&mut slot.ignored);
+        Some((op, ignored))
+    }
+
+    pub(super) fn contains(&self, id: RingId) -> bool {
+        self.slots
+            .get(id.slot_index())
+            .is_some_and(|slot| slot.generation == id.generation() && slot.op.is_some())
+    }
+
+    pub(super) fn mark_ignored(&mut self, id: RingId) {
+        let index = id.slot_index();
+        if index == 0 {
+            return;
+        }
+        self.ensure_slot(index);
+        let slot = &mut self.slots[index];
+        if slot.op.is_none() && slot.generation != id.generation() {
+            slot.generation = id.generation();
+        }
+        if slot.generation == id.generation() {
+            slot.ignored = true;
+        }
+    }
+
+    pub(super) fn clear_ignored_if_absent(&mut self, id: RingId) {
+        if let Some(slot) = self.slots.get_mut(id.slot_index()) {
+            if slot.generation == id.generation() && slot.op.is_none() {
+                slot.ignored = false;
+            }
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &Operation> {
+        self.slots.iter().filter_map(|s| s.op.as_ref())
+    }
+
+    pub(super) fn cancellable_ids(&self) -> Vec<RingId> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| {
+                slot.op
+                    .as_ref()
+                    .filter(|op| !op.is_cancellation())
+                    .map(|_| RingId { slot: index as u32, generation: slot.generation })
+            })
+            .collect()
+    }
+
+    pub(super) fn clear_and_release(&mut self) {
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            slot.ignored = false;
+            if slot.op.take().is_some() {
+                RingId { slot: index as u32, generation: slot.generation }.release();
+            }
+        }
+        self.len = 0;
     }
 }
 
@@ -715,11 +896,7 @@ impl IoUring {
         Ok(())
     }
 
-    pub(super) fn push_entries<F>(
-        &mut self,
-        mut fun: F,
-        pending: &mut BTreeMap<RingId, Operation>,
-    ) -> usize
+    pub(super) fn push_entries<F>(&mut self, mut fun: F, pending: &mut PendingOps) -> usize
     where
         F: FnMut() -> Option<Operation>,
     {
@@ -1011,4 +1188,109 @@ mod tests {
 
     //     println!("completed={:?}", completed);
     // }
+}
+
+#[cfg(test)]
+mod ring_id_tests {
+    use super::*;
+
+    #[test]
+    fn released_slot_is_reused_with_a_higher_generation_and_distinct_user_data() {
+        let mut pool = RingSlotPool::new();
+        let a = pool.alloc();
+        pool.release(a);
+        let b = pool.alloc();
+
+        assert_eq!(a.slot_index(), b.slot_index());
+        assert!(b.generation() > a.generation());
+        assert_ne!(a.to_user_data(), b.to_user_data());
+
+        let cqe_a = CompletionQueueEntry { user_data: a.to_user_data(), res: 42, flags: 0 };
+        let cqe_b = CompletionQueueEntry { user_data: b.to_user_data(), res: 7, flags: 0 };
+        let comp_a = Completed::from(&cqe_a);
+        let comp_b = Completed::from(&cqe_b);
+        assert_eq!(comp_a.id, a);
+        assert_eq!(comp_a.result, 42);
+        assert_eq!(comp_b.id, b);
+        assert_eq!(comp_b.result, 7);
+    }
+
+    #[test]
+    fn live_slot_is_never_reused_while_occupied() {
+        let mut pool = RingSlotPool::new();
+        let long_lived = pool.alloc();
+        for _ in 0..1_000 {
+            let transient = pool.alloc();
+            assert_ne!(transient, long_lived);
+            assert_ne!(transient.slot_index(), long_lived.slot_index());
+            pool.release(transient);
+        }
+        assert_eq!(pool.generations.len(), 3);
+    }
+
+    #[test]
+    fn stale_generation_does_not_remove_or_clear_reused_slot() {
+        let mut pending = PendingOps::new();
+        let stale = RingId { slot: 1, generation: 1 };
+        let live = RingId { slot: 1, generation: 2 };
+
+        pending
+            .insert(live, Operation::Accept { id: live, fd: -1, dispatch_to: Redispatcher::None });
+        pending.mark_ignored(live);
+        assert!(pending.contains(live));
+        assert!(!pending.contains(stale));
+
+        assert!(pending.remove(stale).is_none());
+        pending.clear_ignored_if_absent(stale);
+
+        let (op, ignored) = pending.remove(live).expect("live op must remain intact");
+        assert!(matches!(op, Operation::Accept { .. }));
+        assert!(ignored);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn mark_ignored_before_insert_is_preserved_for_same_generation_and_cleared_for_new() {
+        let mut pending = PendingOps::new();
+        let id = RingId { slot: 2, generation: 5 };
+        pending.mark_ignored(id);
+        pending.insert(id, Operation::Accept { id, fd: -1, dispatch_to: Redispatcher::None });
+
+        let (_, ignored) = pending.remove(id).expect("op inserted after mark_ignored");
+        assert!(ignored);
+
+        // Now mark_ignored for generation 5 when absent, then insert generation 6:
+        // ignored must be cleared for the newer generation.
+        pending.mark_ignored(id);
+        let newer = RingId { slot: 2, generation: 6 };
+        pending.insert(
+            newer,
+            Operation::Accept { id: newer, fd: -1, dispatch_to: Redispatcher::None },
+        );
+        let (_, ignored) = pending.remove(newer).expect("newer generation inserted");
+        assert!(!ignored);
+    }
+
+    #[test]
+    fn double_release_and_invalid_release_are_no_ops() {
+        let mut pool = RingSlotPool::new();
+        pool.release(RingId::INVALID);
+        assert!(pool.free.is_empty());
+        assert_eq!(pool.generations, vec![0]);
+
+        let id = pool.alloc();
+        let gen_before = id.generation();
+        pool.release(id);
+        assert_eq!(pool.free, vec![id.slot]);
+        assert_eq!(pool.generations[id.slot_index()], gen_before + 1);
+
+        // Second release of the same stale id must do nothing.
+        pool.release(id);
+        assert_eq!(pool.free, vec![id.slot]);
+        assert_eq!(pool.generations[id.slot_index()], gen_before + 1);
+
+        // Out-of-bounds slot is also a no-op.
+        pool.release(RingId { slot: 99, generation: 1 });
+        assert_eq!(pool.free, vec![id.slot]);
+    }
 }
