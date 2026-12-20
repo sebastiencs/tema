@@ -1,8 +1,8 @@
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{xwayland_surface_v1, WaylandId, WlSurfaceId, XwaylandSurfaceV1Id},
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -18,13 +18,13 @@ impl XwaylandSurfaceV1 {
     }
 }
 
-impl Object for XwaylandSurfaceV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for XwaylandSurfaceV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -35,13 +35,14 @@ impl Object for XwaylandSurfaceV1 {
         match client.parse::<Self>(req, dispatcher)? {
             SetSerial { serial_lo, serial_hi } => {
                 let serial = u64::from(serial_lo) | (u64::from(serial_hi) << 32);
-                let Some(mut surface) = self.surface.try_ref_mut(state) else {
+                let wl_surface = this.rref(state).surface;
+                let Some(mut surface) = wl_surface.try_ref_mut(state) else {
                     return Ok(());
                 };
                 if surface.latest_xwayland_serial().is_some() {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         xwayland_surface_v1::Error::AlreadyAssociated as u32,
                         "wl_surface is already associated with an X11 window",
                     );
@@ -50,7 +51,7 @@ impl Object for XwaylandSurfaceV1 {
                 if serial <= client.last_xwayland_serial() {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         xwayland_surface_v1::Error::InvalidSerial as u32,
                         "xwayland serial is zero or not strictly increasing",
                     );
@@ -60,16 +61,23 @@ impl Object for XwaylandSurfaceV1 {
                 surface.set_pending_xwayland_serial(serial);
             }
             Destroy => {
-                let this = client.resolve_this(&self, state);
-                if let Some(mut surface) = self.surface.try_ref_mut(state) {
+                let wl_surface = this.rref(state).surface;
+                if let Some(mut surface) = wl_surface.try_ref_mut(state) {
                     surface.clear_xwayland_surface_object(this);
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(XwaylandSurfaceV1);
 
 #[cfg(test)]
 mod tests {
@@ -100,8 +108,8 @@ mod tests {
     ) {
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(XwaylandSurfaceV1Id::from(5).into());
-        client.grab_object(XwaylandSurfaceV1Id::from(5), state).on(
-            client,
+        let _ = client.dispatch_request_for_tests(
+            XwaylandSurfaceV1Id::from(5),
             state,
             (&*event.into_bytes()).try_into().unwrap(),
             &mut client_dispatcher,

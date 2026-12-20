@@ -3,12 +3,12 @@
 
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         ext_session_lock_surface_v1, Constants, ExtSessionLockSurfaceV1Id, ExtSessionLockV1Id,
         WaylandId, WlSurfaceId,
     },
-    state::{GrabbedObject, OutputId, State},
+    state::{OutputId, State},
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -126,24 +126,15 @@ impl ExtSessionLockSurfaceV1 {
             dispatcher,
         );
     }
-
-    fn delete_self(
-        &self,
-        client: &mut Client,
-        state: &mut State,
-        dispatcher: &mut ClientDispatcher,
-    ) {
-        client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
-    }
 }
 
-impl Object for ExtSessionLockSurfaceV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ExtSessionLockSurfaceV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -152,58 +143,80 @@ impl Object for ExtSessionLockSurfaceV1 {
         use ext_session_lock_surface_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                let output_id = self.output_id;
-                let repaint = !self.inert && state.session_lock.clear_surface(output_id);
-                self.delete_self(client, state, dispatcher);
+                let (output_id, inert) = {
+                    let surface = this.rref(state);
+                    (surface.output_id, surface.inert)
+                };
+                let repaint = !inert && state.session_lock.clear_surface(output_id);
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
                 if repaint {
                     crate::drm::request_output(state, output_id, dispatcher);
                     dispatcher.dispatch_post_action(crate::input::focus::RefreshLockFocus);
                 }
             }
             AckConfigure { serial } => {
-                let Some(index) = self
-                    .configures
-                    .iter()
-                    .position(|(sent, _, _)| *sent == serial)
-                else {
-                    client.protocol_violation_disconnect(
-                        dispatcher,
-                        self.id.into(),
-                        ext_session_lock_surface_v1::Error::InvalidSerial as u32,
-                        "ext_session_lock_surface_v1.ack_configure serial was not sent",
-                    );
-                    return Ok(());
+                let err = {
+                    let mut lock_surface = this.ref_mut(state);
+                    if let Some(index) = lock_surface
+                        .configures
+                        .iter()
+                        .position(|(sent, _, _)| *sent == serial)
+                    {
+                        if lock_surface.acked_index.is_some_and(|acked| index <= acked) {
+                            Some((
+                                ext_session_lock_surface_v1::Error::InvalidSerial as u32,
+                                "ext_session_lock_surface_v1.ack_configure serial was already consumed",
+                            ))
+                        } else {
+                            let (_, width, height) = lock_surface.configures[index];
+                            lock_surface.acked_index = Some(index);
+                            lock_surface.acked_size = Some((width, height));
+                            None
+                        }
+                    } else {
+                        Some((
+                            ext_session_lock_surface_v1::Error::InvalidSerial as u32,
+                            "ext_session_lock_surface_v1.ack_configure serial was not sent",
+                        ))
+                    }
                 };
-                if self.acked_index.is_some_and(|acked| index <= acked) {
+                if let Some((code, message)) = err {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
-                        ext_session_lock_surface_v1::Error::InvalidSerial as u32,
-                        "ext_session_lock_surface_v1.ack_configure serial was already consumed",
+                        this.wayland_id().into(),
+                        code,
+                        message,
                     );
                     return Ok(());
                 }
-                let (_, width, height) = self.configures[index];
-                self.acked_index = Some(index);
-                self.acked_size = Some((width, height));
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
+        this: Resolved<Self::Id>,
         _client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        let output_id = self.output_id;
-        if !self.inert && state.session_lock.clear_surface(output_id) {
+        let (output_id, inert) = {
+            let surface = this.rref(state);
+            (surface.output_id, surface.inert)
+        };
+        if !inert && state.session_lock.clear_surface(output_id) {
             crate::drm::request_output(state, output_id, dispatcher);
             dispatcher.dispatch_post_action(crate::input::focus::RefreshLockFocus);
         }
     }
 }
+
+crate::object::impl_object_for_wayland!(ExtSessionLockSurfaceV1);
 
 #[cfg(test)]
 mod tests {
@@ -252,8 +265,8 @@ mod tests {
     {
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(object.into());
-        client.grab_object(object, state).on(
-            client,
+        let _ = client.dispatch_request_for_tests(
+            object,
             state,
             (&*event.into_bytes()).try_into().unwrap(),
             &mut client_dispatcher,

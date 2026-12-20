@@ -2778,7 +2778,12 @@ impl WlSurface {
         let Err((code, message)) = lock_surface.check_commit(size) else {
             return false;
         };
-        client.protocol_violation_disconnect(dispatcher, lock_surface.id().into(), code, message);
+        client.protocol_violation_disconnect(
+            dispatcher,
+            lock_surface_id.wayland_id().into(),
+            code,
+            message,
+        );
         true
     }
 
@@ -5509,9 +5514,8 @@ mod tests {
                 xdg_surface_object_id,
             ));
         {
-            let mut xdg_surface = client.grab_object(xdg_surface_id, state);
-            xdg_surface.on(
-                client,
+            let _ = client.dispatch_request_for_tests(
+                xdg_surface_id,
                 state,
                 get_toplevel_request(xdg_surface_id, toplevel_id),
                 &mut client_dispatcher,
@@ -5533,12 +5537,8 @@ mod tests {
             surface.on_commit(client, state, &mut client_dispatcher);
         }
         {
-            let xdg_surface_object_id = client.object_id(xdg_surface_id);
-            let mut xdg_surface = state
-                .objects
-                .grab_object::<XdgSurface>(xdg_surface_object_id);
-            xdg_surface.on(
-                client,
+            let _ = client.dispatch_request_for_tests(
+                xdg_surface_id,
                 state,
                 ack_configure_request(xdg_surface_id, 1),
                 &mut client_dispatcher,
@@ -5652,14 +5652,12 @@ mod tests {
             let mut client_dispatcher = self.client.test_dispatcher(&mut self.dispatcher);
             client_dispatcher
                 .set_requester_object_id_for_tests(XwaylandSurfaceV1Id::from(5).into());
-            self.client
-                .grab_object(XwaylandSurfaceV1Id::from(5), &mut self.state)
-                .on(
-                    &mut self.client,
-                    &mut self.state,
-                    (&*event.into_bytes()).try_into().unwrap(),
-                    &mut client_dispatcher,
-                );
+            let _ = self.client.dispatch_request_for_tests(
+                XwaylandSurfaceV1Id::from(5),
+                &mut self.state,
+                (&*event.into_bytes()).try_into().unwrap(),
+                &mut client_dispatcher,
+            );
         }
 
         fn commit(&mut self) {
@@ -5689,8 +5687,8 @@ mod tests {
             let event = RawEvent::new(object.into(), opcode, 0);
             let mut client_dispatcher = self.client.test_dispatcher(&mut self.dispatcher);
             client_dispatcher.set_requester_object_id_for_tests(object.into());
-            self.client.grab_object(object, &mut self.state).on(
-                &mut self.client,
+            let _ = self.client.dispatch_request_for_tests(
+                object,
                 &mut self.state,
                 (&*event.into_bytes()).try_into().unwrap(),
                 &mut client_dispatcher,
@@ -7188,10 +7186,9 @@ mod tests {
         let serial = arm_latest_pending_resize(&mut state, &client, xdg_surface_id);
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut xdg_surface = client.grab_object(xdg_surface_id, &mut state);
-            xdg_surface
-                .on(
-                    &mut client,
+            client
+                .dispatch_request_for_tests(
+                    xdg_surface_id,
                     &mut state,
                     ack_configure_request(xdg_surface_id, serial),
                     &mut client_dispatcher,
@@ -7979,8 +7976,12 @@ mod tests {
             .unwrap();
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut toplevel = client.grab_object(toplevel_id, &mut state);
-            toplevel.on(&mut client, &mut state, destroy_request, &mut client_dispatcher);
+            let _ = client.dispatch_request_for_tests(
+                toplevel_id,
+                &mut state,
+                destroy_request,
+                &mut client_dispatcher,
+            );
         }
         assert_eq!(state.closing_snapshots.len(), 1);
         {
@@ -12188,9 +12189,13 @@ mod tests {
         }
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(object.into());
-        let mut grabbed = client.grab_object(object, state);
-        grabbed
-            .on(client, state, raw_request_from_event(event), &mut client_dispatcher)
+        client
+            .dispatch_request_for_tests(
+                object,
+                state,
+                raw_request_from_event(event),
+                &mut client_dispatcher,
+            )
             .unwrap();
     }
 
@@ -12397,7 +12402,7 @@ mod tests {
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             lock_surface
-                .grab(&mut state)
+                .ref_mut(&mut state)
                 .configure(1, 2, 2, &mut client_dispatcher);
         }
         object_request(

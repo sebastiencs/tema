@@ -2,14 +2,14 @@
 
 use crate::{
     clients::{Client, ClientDispatcher, ClientId, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         ext_session_lock_v1, Constants, ExtSessionLockSurfaceV1Id, ExtSessionLockV1Id, WaylandId,
         WlOutputId, WlSurfaceId,
     },
     seats::SeatId,
     session_lock::{PreLockFocus, SessionLockPhase},
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         ext_session_lock_surface_v1::ExtSessionLockSurfaceV1, wl_display::WlDisplay,
         wl_output::WlOutput, wl_surface::WlSurface,
@@ -68,24 +68,15 @@ impl ExtSessionLockV1 {
         self.locked_notified = true;
         self.send_event(ext_session_lock_v1::Event::Locked, dispatcher);
     }
-
-    fn delete_self(
-        &self,
-        client: &mut Client,
-        state: &mut State,
-        dispatcher: &mut ClientDispatcher,
-    ) {
-        client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
-    }
 }
 
-impl Object for ExtSessionLockV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ExtSessionLockV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -94,59 +85,72 @@ impl Object for ExtSessionLockV1 {
         use ext_session_lock_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                if self.locked_notified {
+                if this.rref(state).locked_notified {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         ext_session_lock_v1::Error::InvalidDestroy as u32,
                         "ext_session_lock_v1.destroy after locked",
                     );
                     return Ok(());
                 }
-                release_lock(client, state, dispatcher, self.id, false);
-                self.delete_self(client, state, dispatcher);
+                release_lock(client, state, dispatcher, this.wayland_id(), false);
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetLockSurface { id, surface, output } => {
-                create_lock_surface(&mut self, client, state, dispatcher, id, surface, output);
+                create_lock_surface(this, client, state, dispatcher, id, surface, output);
             }
             UnlockAndDestroy => {
-                if !self.locked_notified {
+                if !this.rref(state).locked_notified {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         ext_session_lock_v1::Error::InvalidUnlock as u32,
                         "ext_session_lock_v1.unlock_and_destroy before locked",
                     );
                     return Ok(());
                 }
-                release_lock(client, state, dispatcher, self.id, true);
-                self.delete_self(client, state, dispatcher);
+                release_lock(client, state, dispatcher, this.wayland_id(), true);
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
+        this: Resolved<Self::Id>,
         _client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        if self.finished {
+        let (finished, client_id, locked_notified) = {
+            let lock = this.rref(state);
+            (lock.finished, lock.client_id, lock.locked_notified)
+        };
+        if finished {
             return;
         }
         let surfaces = state.session_lock.surfaces();
-        let owns_session = state
-            .session_lock
-            .lock()
-            .is_some_and(|lock| lock.wayland_id() == self.id && lock.client_id() == self.client_id);
-        if !owns_session && !self.locked_notified {
+        let owns_session = state.session_lock.lock().is_some_and(|lock| {
+            lock.wayland_id() == this.wayland_id() && lock.client_id() == client_id
+        });
+        if !owns_session && !locked_notified {
             return;
         }
         let saved_focus = state.session_lock.pre_lock_focus();
         let outputs = state.session_lock.covered_outputs();
         inert_surfaces(state, surfaces);
-        if self.locked_notified {
+        if locked_notified {
             state.session_lock.abandon();
         } else {
             state.session_lock.cancel_pending();
@@ -158,6 +162,8 @@ impl Object for ExtSessionLockV1 {
         crate::drm::request_outputs(state, outputs, dispatcher);
     }
 }
+
+crate::object::impl_object_for_wayland!(ExtSessionLockV1);
 
 /// Send `locked` once every output that was active at acceptance has presented.
 pub fn confirm_lock(state: &mut State, dispatcher: &mut ClientDispatcher) -> bool {
@@ -279,7 +285,7 @@ fn inert_surfaces(state: &mut State, surfaces: Vec<Resolved<ExtSessionLockSurfac
 }
 
 fn create_lock_surface(
-    lock: &mut ExtSessionLockV1,
+    lock: Resolved<ExtSessionLockV1Id>,
     client: &mut Client,
     state: &mut State,
     dispatcher: &mut ClientDispatcher,
@@ -287,10 +293,10 @@ fn create_lock_surface(
     surface: WlSurfaceId,
     output: WlOutputId,
 ) {
-    if lock.finished {
+    if lock.rref(state).finished {
         client.protocol_violation_disconnect(
             dispatcher,
-            lock.id.into(),
+            lock.wayland_id().into(),
             ext_session_lock_v1::Error::Role as u32,
             "ext_session_lock_v1.get_lock_surface on a finished lock",
         );
@@ -299,7 +305,7 @@ fn create_lock_surface(
     let Some(surface) = client.resolve(surface, state) else {
         client.protocol_violation_disconnect(
             dispatcher,
-            lock.id.into(),
+            lock.wayland_id().into(),
             crate::protocol_generated::wl_display::Error::InvalidObject as u32,
             "ext_session_lock_v1.get_lock_surface requires a live wl_surface",
         );
@@ -308,7 +314,7 @@ fn create_lock_surface(
     let Some(output) = client.resolve(output, state) else {
         client.protocol_violation_disconnect(
             dispatcher,
-            lock.id.into(),
+            lock.wayland_id().into(),
             crate::protocol_generated::wl_display::Error::InvalidObject as u32,
             "ext_session_lock_v1.get_lock_surface requires a live wl_output",
         );
@@ -317,7 +323,7 @@ fn create_lock_surface(
     let Some(output_id) = output.rref(state).output_id() else {
         client.protocol_violation_disconnect(
             dispatcher,
-            lock.id.into(),
+            lock.wayland_id().into(),
             crate::protocol_generated::wl_display::Error::InvalidObject as u32,
             "ext_session_lock_v1.get_lock_surface output is gone",
         );
@@ -326,7 +332,7 @@ fn create_lock_surface(
     if state.session_lock.surface_for_output(output_id).is_some() {
         client.protocol_violation_disconnect(
             dispatcher,
-            lock.id.into(),
+            lock.wayland_id().into(),
             ext_session_lock_v1::Error::DuplicateOutput as u32,
             "ext_session_lock_v1.get_lock_surface output already has a lock surface",
         );
@@ -342,7 +348,7 @@ fn create_lock_surface(
     if has_role {
         client.protocol_violation_disconnect(
             dispatcher,
-            lock.id.into(),
+            lock.wayland_id().into(),
             ext_session_lock_v1::Error::Role as u32,
             "ext_session_lock_v1.get_lock_surface surface already has a role",
         );
@@ -351,7 +357,7 @@ fn create_lock_surface(
     if has_buffer {
         client.protocol_violation_disconnect(
             dispatcher,
-            lock.id.into(),
+            lock.wayland_id().into(),
             ext_session_lock_v1::Error::AlreadyConstructed as u32,
             "ext_session_lock_v1.get_lock_surface surface already has a buffer",
         );
@@ -368,18 +374,15 @@ fn create_lock_surface(
     if !surface.ref_mut(state).assign_lock_surface_role() {
         client.protocol_violation_disconnect(
             dispatcher,
-            lock.id.into(),
+            lock.wayland_id().into(),
             ext_session_lock_v1::Error::Role as u32,
             "ext_session_lock_v1.get_lock_surface surface already has a role",
         );
         return;
     }
     state.unregister_root_surface(surface);
-    let lock_resolved = client
-        .resolve(lock.id, state)
-        .expect("ext_session_lock_v1 is live");
-    let (surface_resolved, _) = client
-        .insert_object(state, ExtSessionLockSurfaceV1::new(id, lock_resolved, surface, output_id));
+    let (surface_resolved, _) =
+        client.insert_object(state, ExtSessionLockSurfaceV1::new(id, lock, surface, output_id));
     surface.ref_mut(state).set_lock_surface(surface_resolved);
     if !state
         .session_lock
@@ -387,7 +390,7 @@ fn create_lock_surface(
     {
         client.protocol_violation_disconnect(
             dispatcher,
-            lock.id.into(),
+            lock.wayland_id().into(),
             ext_session_lock_v1::Error::DuplicateOutput as u32,
             "ext_session_lock_v1.get_lock_surface output already has a lock surface",
         );
@@ -520,8 +523,8 @@ mod tests {
     {
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(object.into());
-        client.grab_object(object, state).on(
-            client,
+        let _ = client.dispatch_request_for_tests(
+            object,
             state,
             (&*event.into_bytes()).try_into().unwrap(),
             &mut client_dispatcher,

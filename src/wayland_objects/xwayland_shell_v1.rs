@@ -1,9 +1,9 @@
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{xwayland_shell_v1, Constants, NewId, WaylandId, XwaylandShellV1Id},
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         wl_display::WlDisplay, wl_surface::WlSurface, xwayland_surface_v1::XwaylandSurfaceV1,
     },
@@ -45,13 +45,13 @@ pub struct XwaylandShellV1 {
     id: XwaylandShellV1Id,
 }
 
-impl Object for XwaylandShellV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for XwaylandShellV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -61,7 +61,12 @@ impl Object for XwaylandShellV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetXwaylandSurface { id, surface } => {
                 let surface = client.resolve_or_disconnect(surface, state, dispatcher)?;
@@ -70,7 +75,7 @@ impl Object for XwaylandShellV1 {
                     if wl_surface.xwayland_surface_object().is_some() {
                         client.protocol_violation_disconnect(
                             dispatcher,
-                            self.id.into(),
+                            this.wayland_id().into(),
                             xwayland_shell_v1::Error::Role as u32,
                             "wl_surface already has an xwayland_surface_v1",
                         );
@@ -79,7 +84,7 @@ impl Object for XwaylandShellV1 {
                     if !wl_surface.assign_xwayland_role() {
                         client.protocol_violation_disconnect(
                             dispatcher,
-                            self.id.into(),
+                            this.wayland_id().into(),
                             xwayland_shell_v1::Error::Role as u32,
                             "wl_surface already has another role",
                         );
@@ -94,6 +99,8 @@ impl Object for XwaylandShellV1 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(XwaylandShellV1);
 
 #[cfg(test)]
 mod tests {

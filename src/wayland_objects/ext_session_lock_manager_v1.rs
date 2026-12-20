@@ -1,14 +1,14 @@
 //! `ext_session_lock_manager_v1`. Advertised at version 1.
 
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         ext_session_lock_manager_v1, Constants, ExtSessionLockManagerV1Id, ExtSessionLockV1Id,
         NewId, WaylandId,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{ext_session_lock_v1::ExtSessionLockV1, wl_display::WlDisplay},
 };
 
@@ -17,13 +17,13 @@ pub struct ExtSessionLockManagerV1 {
     id: ExtSessionLockManagerV1Id,
 }
 
-impl Object for ExtSessionLockManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ExtSessionLockManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -32,7 +32,12 @@ impl Object for ExtSessionLockManagerV1 {
         use ext_session_lock_manager_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             Lock { id } => {
                 let id = ExtSessionLockV1Id::from(id);
@@ -58,6 +63,8 @@ impl Object for ExtSessionLockManagerV1 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ExtSessionLockManagerV1);
 
 /// Version 1 matches the published session-lock protocol. Sway, wlroots, and Jay
 /// advertise this same version; live lock cycles stay with the later validation.
@@ -140,8 +147,8 @@ mod tests {
     {
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(object.into());
-        client.grab_object(object, state).on(
-            client,
+        let _ = client.dispatch_request_for_tests(
+            object,
             state,
             (&*event.into_bytes()).try_into().unwrap(),
             &mut client_dispatcher,
