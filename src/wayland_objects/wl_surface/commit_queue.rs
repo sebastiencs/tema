@@ -108,7 +108,7 @@ pub(super) enum Readiness {
 
 /// Whether `update` of `surface` may be applied now. `applied_seq` is the
 /// surface's `applied_update_seq`; `forced` skips the waits that can be skipped.
-/// The children carried by `update` must not be grabbed (see `flush_client`).
+/// Reads the children carried by `update` via short ID-first borrows.
 pub(super) fn readiness(
     state: &State,
     surface: Resolved<WlSurfaceId>,
@@ -192,62 +192,59 @@ fn top_level(surface: &WlSurface, now: std::time::Instant) -> TopLevel {
     }
 }
 
-/// Applies `update` of `this` now when it is ready and nothing of the surface
-/// waits; otherwise queues it behind the surface's earlier updates.
+/// Applies `update` of `surface` now when it is ready and nothing of the
+/// surface waits; otherwise queues it behind the surface's earlier updates.
 pub(super) fn submit(
-    this: GrabbedObject<WlSurface>,
+    surface: Resolved<WlSurfaceId>,
     client: &mut Client,
     state: &mut State,
     dispatcher: &mut ClientDispatcher,
     update: ContentUpdate,
 ) {
-    let surface = client.resolve_this(&this, state);
-    let top = top_level(&this, state.commit_gate.now());
-    if this.queue.is_empty()
-        && matches!(
-            readiness(state, surface, this.applied_update_seq, &update, false, Some(top)),
-            Readiness::Ready
-        )
-    {
-        WlSurface::apply_update(this, client, state, dispatcher, update);
+    let is_ready = {
+        let Some(this) = surface.try_ref(state) else {
+            return;
+        };
+        let top = top_level(this, state.commit_gate.now());
+        this.queue.is_empty()
+            && matches!(
+                readiness(state, surface, this.applied_update_seq, &update, false, Some(top)),
+                Readiness::Ready
+            )
+    };
+    if is_ready {
+        WlSurface::apply_update(surface, client, state, dispatcher, update);
         if state.commit_queues.has_queued(client.client_id()) {
             flush_client(client, state, dispatcher);
         }
         return;
     }
     if state.commit_queues.depth(client.client_id()) >= MAX_QUEUED_UPDATES_PER_CLIENT {
-        let id = this.id;
-        let mut this = this;
-        content_update::discard_update(
-            client,
-            state,
-            dispatcher,
-            &mut this.applied_update_seq,
-            update,
-        );
-        drop(this);
+        let mut seq = surface.rref(state).applied_update_seq;
+        content_update::discard_update(client, state, dispatcher, &mut seq, update);
+        if let Some(s) = surface.try_ref_mut(state) {
+            s.applied_update_seq = s.applied_update_seq.max(seq);
+        }
         client.protocol_violation_disconnect(
             dispatcher,
-            id.into(),
+            surface.wayland_id().into(),
             wl_display::Error::NoMemory as u32,
             "too many wl_surface commits waiting",
         );
         return;
     }
-    let mut this = this;
-    this.queue.push_back(update);
+    surface.ref_mut(state).queue.push_back(update);
     state.commit_queues.note_enqueued(surface);
-    drop(this);
     flush_client(client, state, dispatcher);
 }
 
 /// Applies every queued update of `client` that is now ready, in order per
 /// surface, until no more can be applied.
 ///
-/// No `wl_surface` may be grabbed when this runs: it reads every queued
-/// surface and the children their updates carry, and reading a grabbed object
-/// panics. `submit` calls it only after releasing its own surface, and the
-/// client actions call it at the top of the event loop.
+/// Callers release any mutable `WlSurface` borrow before calling this: it reads
+/// every queued surface and the children their updates carry, and applies
+/// ready updates ID-first. `submit` calls it only after releasing its borrow on
+/// `surface`, and client actions call it at the top of the event loop.
 pub(crate) fn flush_client(
     client: &mut Client,
     state: &mut State,
@@ -293,14 +290,18 @@ fn try_apply_head(
     };
     match next {
         Readiness::Ready => {
-            let mut this = surface.grab(state);
-            let update = this.queue.pop_front().unwrap();
-            let now_empty = this.queue.is_empty();
-            if let Some(waiter) = this.acquire_waiter.take() {
+            let (update, now_empty, waiter) = {
+                let this = surface.ref_mut(state);
+                let update = this.queue.pop_front().unwrap();
+                let now_empty = this.queue.is_empty();
+                let waiter = this.acquire_waiter.take();
+                (update, now_empty, waiter)
+            };
+            if let Some(waiter) = waiter {
                 dispatcher.stop_model(waiter);
             }
             state.commit_queues.note_dequeued(surface, now_empty);
-            WlSurface::apply_update(this, client, state, dispatcher, update);
+            WlSurface::apply_update(surface, client, state, dispatcher, update);
             true
         }
         Readiness::WaitTime { at } => {

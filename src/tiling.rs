@@ -4799,10 +4799,7 @@ mod tests {
             child_surface.set_subsurface_position(-4, -12);
             child_surface.test_map(ObjectId::from(901usize), 0, 0, 90, 80);
         }
-        {
-            let mut root_surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            assert!(root_surface.apply_pending_tree_state(&mut state));
-        }
+        assert!(WlSurface::apply_pending_tree_state(parent_resolved, &mut state));
         {
             let toplevel = state
                 .objects
@@ -5124,10 +5121,7 @@ mod tests {
             child_surface.set_subsurface_position(-4, -12);
             child_surface.test_map(ObjectId::from(901usize), 0, 0, 90, 80);
         }
-        {
-            let mut root_surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            assert!(root_surface.apply_pending_tree_state(&mut state));
-        }
+        assert!(WlSurface::apply_pending_tree_state(parent_resolved, &mut state));
         {
             let toplevel = state
                 .objects
@@ -5192,10 +5186,7 @@ mod tests {
             child_surface.set_subsurface_position(-4, -12);
             child_surface.test_map(ObjectId::from(902usize), 0, 0, 90, 80);
         }
-        {
-            let mut root_surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            assert!(root_surface.apply_pending_tree_state(&mut state));
-        }
+        assert!(WlSurface::apply_pending_tree_state(parent_resolved, &mut state));
         {
             let toplevel = state
                 .objects

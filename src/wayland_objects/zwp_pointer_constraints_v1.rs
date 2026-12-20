@@ -12,7 +12,6 @@ use crate::{
     wayland_objects::{
         pointer_constraint::{constraint_lifetime, SurfacePointerConstraint},
         wl_display::WlDisplay,
-        wl_surface::WlSurface,
         zwp_confined_pointer_v1::ZwpConfinedPointerV1,
         zwp_locked_pointer_v1::ZwpLockedPointerV1,
     },
@@ -175,14 +174,18 @@ impl WaylandObject for ZwpPointerConstraintsV1 {
 crate::object::impl_object_for_wayland!(ZwpPointerConstraintsV1);
 
 pub(crate) fn apply_pointer_constraint_commit(
-    surface: &WlSurface,
+    surface: Resolved<WlSurfaceId>,
     seat: crate::seats::SeatId,
     expected: SurfacePointerConstraint,
     state: &mut State,
     region: Option<Option<RegionValue>>,
     hint: Option<(f32, f32)>,
 ) {
-    if surface.pointer_constraint(seat) != Some(expected) {
+    if surface
+        .try_ref(state)
+        .and_then(|s| s.pointer_constraint(seat))
+        != Some(expected)
+    {
         return;
     }
     let constraint = expected;

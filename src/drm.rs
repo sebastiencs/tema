@@ -13610,26 +13610,6 @@ impl ClosingCapturePlan {
     }
 }
 
-pub(crate) fn begin_managed_toplevel_close_surface(
-    state: &mut State,
-    window: crate::window::WindowId,
-    surface_id: Resolved<WlSurfaceId>,
-    surface: &WlSurface,
-    dispatcher: &mut Dispatcher,
-) {
-    let Some(peek) = ClosingRootPeek::from_surface(surface) else {
-        return;
-    };
-    if !closing_snapshot_eligible(state, window, surface_id, &peek) {
-        return;
-    }
-    state.refresh_root_geometry_for_closing(surface_id, surface, None);
-    let Some(peek) = ClosingRootPeek::from_surface(surface) else {
-        return;
-    };
-    begin_closing_from_peek(state, window, surface_id, peek, dispatcher);
-}
-
 pub(crate) fn begin_managed_toplevel_close_id(
     state: &mut State,
     window: crate::window::WindowId,
@@ -20636,24 +20616,18 @@ mod presentation_timing_tests {
                 ObjectId::from(999usize),
             ));
         }
-        {
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
-            assert!(surface.apply_pending_tree_state(&mut state));
-        }
+        let surface_resolved = crate::clients::Resolved::new(
+            ClientId::from_raw(1),
+            WlSurfaceId::from(10),
+            surface_object_id,
+        );
+        assert!(WlSurface::apply_pending_tree_state(surface_resolved, &mut state));
 
         let output_color = state.color_manager.srgb_gamma22();
         let request = build_surface_cursor_plane_request(
             &state,
             crate::seats::SeatId::SEAT0,
-            &CursorSurface {
-                surface: crate::clients::Resolved::new(
-                    ClientId::from_raw(1),
-                    WlSurfaceId::from(10),
-                    surface_object_id,
-                ),
-                hotspot_x: 0,
-                hotspot_y: 0,
-            },
+            &CursorSurface { surface: surface_resolved, hotspot_x: 0, hotspot_y: 0 },
             (0, 0),
             RectI::new(0, 0, 100, 100).unwrap(),
             FractionalScale::ONE,
@@ -21642,10 +21616,7 @@ mod surface_tree_render_tests {
             above_surface.set_subsurface_position(7, 8);
             above_surface.test_map(ObjectId::from(102usize), 0, 0, 10, 10);
         }
-        {
-            let mut root_surface = state.objects.grab_object::<WlSurface>(root_object_id);
-            assert!(root_surface.apply_pending_tree_state(&mut state));
-        }
+        assert!(WlSurface::apply_pending_tree_state(root_resolved, &mut state));
 
         let mut snapshots = Vec::new();
         let root_resolved = root(&state, root_object_id);
@@ -21695,10 +21666,7 @@ mod surface_tree_render_tests {
             child_surface.set_subsurface_position(3, 4);
             child_surface.test_map(ObjectId::from(121usize), 0, 0, 10, 10);
         }
-        {
-            let mut root_surface = state.objects.grab_object::<WlSurface>(root_object_id);
-            assert!(root_surface.apply_pending_tree_state(&mut state));
-        }
+        assert!(WlSurface::apply_pending_tree_state(root_resolved, &mut state));
 
         let mut snapshots = Vec::new();
         let root_resolved = root(&state, root_object_id);
@@ -21754,14 +21722,8 @@ mod surface_tree_render_tests {
             grandchild_surface.set_subsurface_position(11, 13);
             grandchild_surface.test_map(ObjectId::from(112usize), 3, 4, 8, 6);
         }
-        {
-            let mut root_surface = state.objects.grab_object::<WlSurface>(root_object_id);
-            assert!(root_surface.apply_pending_tree_state(&mut state));
-        }
-        {
-            let mut child_surface = state.objects.grab_object::<WlSurface>(child);
-            assert!(child_surface.apply_pending_tree_state(&mut state));
-        }
+        assert!(WlSurface::apply_pending_tree_state(root_resolved, &mut state));
+        assert!(WlSurface::apply_pending_tree_state(child_resolved, &mut state));
 
         let mut snapshots = Vec::new();
         let root_resolved = root(&state, root_object_id);
@@ -21804,10 +21766,7 @@ mod surface_tree_render_tests {
             child_surface.set_subsurface_position(4, 5);
             child_surface.test_map(ObjectId::from(131usize), 0, 0, 8, 9);
         }
-        {
-            let mut root_surface = state.objects.grab_object::<WlSurface>(root_object_id);
-            assert!(root_surface.apply_pending_tree_state(&mut state));
-        }
+        assert!(WlSurface::apply_pending_tree_state(root_resolved, &mut state));
 
         state.seats.seat0.set_cursor_surface(
             crate::clients::Resolved::new(
@@ -22013,8 +21972,7 @@ mod surface_tree_render_tests {
                 .downcast_mut::<WlSurface>()
                 .unwrap()
                 .add_pending_child(child_resolved);
-            let mut parent_surface = state.objects.grab_object::<WlSurface>(parent_id);
-            assert!(parent_surface.apply_pending_tree_state(&mut state));
+            assert!(WlSurface::apply_pending_tree_state(parent_resolved, &mut state));
         }
 
         let root_resolved = root(&state, object_ids[0]);

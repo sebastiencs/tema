@@ -52,6 +52,7 @@ use crate::{
         wl_data_offer::WlDataOffer,
         wl_display::WlDisplay,
         wl_output::WlOutput,
+        wl_surface::WlSurface,
         wp_presentation_feedback::WpPresentationFeedback,
         zwlr_data_control_offer_v1::{
             create_data_control_offer, create_data_control_primary_offer, inert_data_control_offer,
@@ -1998,13 +1999,13 @@ impl Client {
             }
 
             if xdg_surface_id.exists(state) {
-                let wl_surface_id = {
+                let wl_surface = {
                     let xdg_surface = xdg_surface_id.rref(state);
-                    xdg_surface.wl_surface().wayland_id()
+                    xdg_surface.wl_surface()
                 };
-                if self.contains_object(wl_surface_id, state) {
-                    let mut wl_surface = self.grab_object(wl_surface_id, state);
-                    wl_surface.force_unmap_for_role_dismissal(self, state, dispatcher);
+                if wl_surface.exists(state) && self.contains_object(wl_surface.wayland_id(), state)
+                {
+                    WlSurface::force_unmap_for_role_dismissal(wl_surface, self, state, dispatcher);
                 }
             }
 
@@ -3031,8 +3032,9 @@ impl Client {
             if !surface_id.exists(state) {
                 continue;
             }
-            let mut surface = surface_id.grab(state);
-            surface.discard_presentation_feedbacks_for_backend(self, state, dispatcher, backend);
+            WlSurface::discard_presentation_feedbacks_for_backend(
+                surface_id, self, state, dispatcher, backend,
+            );
         }
     }
 
@@ -3771,11 +3773,11 @@ impl Client {
             .iter_resolved_of::<WlSurfaceId>(state)
             .collect::<Vec<_>>();
         for surface in surfaces {
-            let Some(mut surface) = surface.try_grab(state) else {
-                continue;
-            };
-            if surface.active_output_id() == Some(output_id) {
-                surface.send_preferred_color_description(state, dispatcher);
+            if surface
+                .try_ref(state)
+                .is_some_and(|s| s.active_output_id() == Some(output_id))
+            {
+                WlSurface::send_preferred_color_description(surface, state, dispatcher);
             }
         }
     }
@@ -3951,17 +3953,24 @@ fn refresh_surface_tree_outputs(
             state
                 .outputs
                 .try_get(output_id)
-                .map(|output| (output.scale, output.legacy_scale().max(1), output.transform as u32))
+                .map(|output| (output_id, output.legacy_scale().max(1), output.transform as u32))
         });
-    if let Some((fractional_scale, scale, transform)) = preferred_output {
-        let Some(mut surface_obj) = surface.try_grab(state) else {
+    if let Some((output_id, scale, transform)) = preferred_output {
+        if !surface.exists(state) {
             return;
-        };
-        surface_obj.send_preferred_fractional_scale_for_output(fractional_scale, state, dispatcher);
-        surface_obj.send_preferred_buffer_state_for_output(scale, transform, dispatcher);
-        surface_obj.send_preferred_color_description(state, dispatcher);
-    } else if let Some(mut surface_obj) = surface.try_grab(state) {
-        surface_obj.send_preferred_color_description(state, dispatcher);
+        }
+        WlSurface::send_preferred_fractional_scale_for_resolved(
+            surface,
+            state,
+            Some(output_id),
+            dispatcher,
+        );
+        if let Some(surface_obj) = surface.try_ref_mut(state) {
+            surface_obj.send_preferred_buffer_state_for_output(scale, transform, dispatcher);
+        }
+        WlSurface::send_preferred_color_description(surface, state, dispatcher);
+    } else if surface.exists(state) {
+        WlSurface::send_preferred_color_description(surface, state, dispatcher);
     }
     crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::refresh_surface_feedback(
         state, dispatcher, surface,
@@ -4009,8 +4018,8 @@ fn clear_surface_tree_outputs(
             client.send_surface_output_membership_event(state, dispatcher, surface, output, false);
         }
     }
-    if let Some(mut surface_obj) = surface.try_grab(state) {
-        surface_obj.send_preferred_color_description(state, dispatcher);
+    if surface.exists(state) {
+        WlSurface::send_preferred_color_description(surface, state, dispatcher);
     }
 
     for entry in stack {

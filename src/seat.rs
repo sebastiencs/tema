@@ -3330,10 +3330,7 @@ mod surface_tree_hit_test_tests {
             above_surface.set_subsurface_position(0, 0);
             above_surface.test_map(ObjectId::from(202usize), 0, 0, 20, 20);
         }
-        {
-            let mut root_surface = state.objects.grab_object::<WlSurface>(root_object_id);
-            assert!(root_surface.apply_pending_tree_state(&mut state));
-        }
+        assert!(WlSurface::apply_pending_tree_state(root_resolved, &mut state));
 
         let hit = surface_focus_pick_at(&state, crate::seats::SeatId::SEAT0, (5.0, 5.0)).unwrap();
         assert_eq!(hit.target.surface_id(), WlSurfaceId::from(3));
@@ -3385,14 +3382,8 @@ mod surface_tree_hit_test_tests {
             grandchild_surface.test_map(ObjectId::from(212usize), 0, 0, 20, 20);
             grandchild_surface.test_set_input_region(crate::region::RegionValue::empty());
         }
-        {
-            let mut root_surface = state.objects.grab_object::<WlSurface>(root_object_id);
-            assert!(root_surface.apply_pending_tree_state(&mut state));
-        }
-        {
-            let mut child_surface = state.objects.grab_object::<WlSurface>(child);
-            assert!(child_surface.apply_pending_tree_state(&mut state));
-        }
+        assert!(WlSurface::apply_pending_tree_state(root_resolved, &mut state));
+        assert!(WlSurface::apply_pending_tree_state(child_resolved, &mut state));
 
         let fallback_hit =
             surface_focus_pick_at(&state, crate::seats::SeatId::SEAT0, (66.0, 77.0)).unwrap();
@@ -4943,12 +4934,7 @@ mod xdg_seat_tests {
             child.test_mark_subsurface_at(mapped.popup_surface, (0, 0));
             child.test_map(ObjectId::from(902usize), 0, 0, 80, 60);
         }
-        {
-            let mut popup = state
-                .objects
-                .grab_object::<WlSurface>(mapped.popup_object_id);
-            assert!(popup.apply_pending_tree_state(&mut state));
-        }
+        assert!(WlSurface::apply_pending_tree_state(mapped.popup_surface, &mut state));
 
         let parent_focus =
             focus_for_surface(client.client_id(), WlSurfaceId::from(170), mapped.parent_object_id);
@@ -5447,10 +5433,7 @@ mod xdg_seat_tests {
             child_surface.set_subsurface_position(-6, -12);
             child_surface.test_map(ObjectId::from(954usize), 0, 0, 126, 92);
         }
-        {
-            let mut root_surface = state.objects.grab_object::<WlSurface>(wl_surface_object_id);
-            assert!(root_surface.apply_pending_tree_state(&mut state));
-        }
+        assert!(WlSurface::apply_pending_tree_state(parent_resolved, &mut state));
         {
             let xdg_surface = state
                 .objects
