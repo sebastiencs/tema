@@ -1,12 +1,12 @@
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_display, zwlr_layer_shell_v1, Constants, NewId, WaylandId, WlOutputId,
         ZwlrLayerShellV1Id,
     },
-    state::{GrabbedObject, OutputId, State},
+    state::{OutputId, State},
     wayland_objects::{
         wl_display::WlDisplay,
         wl_output::WlOutput,
@@ -80,13 +80,13 @@ impl ZwlrLayerShellV1 {
     }
 }
 
-impl Object for ZwlrLayerShellV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwlrLayerShellV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -101,19 +101,22 @@ impl Object for ZwlrLayerShellV1 {
                 let Some(layer) = LayerShellLayer::from_raw(layer) else {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         zwlr_layer_shell_v1::Error::InvalidLayer as u32,
                         "zwlr_layer_shell_v1.get_layer_surface used an invalid layer",
                     );
                     return Ok(());
                 };
 
-                let requested_output_id = match self.resolve_output_id(client, state, output) {
+                let requested_output_id = match this
+                    .rref(state)
+                    .resolve_output_id(client, state, output)
+                {
                     Ok(output_id) => output_id,
                     Err(()) => {
                         client.protocol_violation_disconnect(
                             dispatcher,
-                            self.id.into(),
+                            this.wayland_id().into(),
                             wl_display::Error::InvalidObject as u32,
                             "zwlr_layer_shell_v1.get_layer_surface requires a live wl_output when output is non-null",
                         );
@@ -126,7 +129,7 @@ impl Object for ZwlrLayerShellV1 {
                     if wl_surface.has_attached_or_committed_buffer() {
                         client.send_protocol_error(
                             dispatcher,
-                            self.id.into(),
+                            this.wayland_id().into(),
                             zwlr_layer_shell_v1::Error::AlreadyConstructed as u32,
                             "wl_surface must not have an attached or committed buffer before get_layer_surface",
                         );
@@ -135,7 +138,7 @@ impl Object for ZwlrLayerShellV1 {
                     if wl_surface.role() != Role::None {
                         client.send_protocol_error(
                             dispatcher,
-                            self.id.into(),
+                            this.wayland_id().into(),
                             zwlr_layer_shell_v1::Error::Role as u32,
                             "wl_surface already has a role",
                         );
@@ -146,11 +149,11 @@ impl Object for ZwlrLayerShellV1 {
                     }
                 }
 
-                let this = client.resolve(self.id, state).unwrap();
+                let version = this.rref(state).version;
                 let layer_surface = ZwlrLayerSurfaceV1::new(
                     id,
                     this,
-                    self.version,
+                    version,
                     surface,
                     requested_output_id,
                     layer,
@@ -159,25 +162,32 @@ impl Object for ZwlrLayerShellV1 {
                 let (layer_surface, _) = client.insert_object(state, layer_surface);
                 surface.ref_mut(state).set_layer_surface_impl(layer_surface);
                 state.register_layer_surface_object(layer_surface);
-                self.surfaces.push(id);
+                this.ref_mut(state).surfaces.push(id);
                 relayout_client_layer_surfaces(client, state, dispatcher);
             }
             Destroy => {
-                if self.version < zwlr_layer_shell_v1::DESTROY_SINCE {
+                if this.rref(state).version < zwlr_layer_shell_v1::DESTROY_SINCE {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidMethod as u32,
                         "zwlr_layer_shell_v1.destroy requires zwlr_layer_shell_v1 version >= 3",
                     );
                     return Ok(());
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwlrLayerShellV1);
 
 #[cfg(test)]
 mod tests {
@@ -211,15 +221,12 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
 
-        {
-            let mut manager = client.grab_object(manager_id, &mut state);
-            manager.on(
-                &mut client,
-                &mut state,
-                destroy_request(manager_id),
-                &mut client_dispatcher,
-            );
-        }
+        let _ = client.dispatch_request_for_tests(
+            manager_id,
+            &mut state,
+            destroy_request(manager_id),
+            &mut client_dispatcher,
+        );
         drop(client_dispatcher);
 
         assert!(client.object_is(manager_id, &state));
@@ -241,15 +248,12 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
 
-        {
-            let mut manager = client.grab_object(manager_id, &mut state);
-            manager.on(
-                &mut client,
-                &mut state,
-                malformed_request(manager_id),
-                &mut client_dispatcher,
-            );
-        }
+        let _ = client.dispatch_request_for_tests(
+            manager_id,
+            &mut state,
+            malformed_request(manager_id),
+            &mut client_dispatcher,
+        );
         drop(client_dispatcher);
 
         assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {

@@ -3705,8 +3705,13 @@ impl WlSurface {
             if role_current {
                 let layer_surface = *layer_surface;
                 let (ungrabbed, ()) = client.with_ungrabbed_mut(this, state, |state, client| {
-                    let mut layer = layer_surface.grab(state);
-                    layer.apply_commit(client, state, dispatcher, capture);
+                    ZwlrLayerSurfaceV1::apply_commit(
+                        layer_surface,
+                        client,
+                        state,
+                        dispatcher,
+                        capture,
+                    );
                 });
                 this = ungrabbed;
             }

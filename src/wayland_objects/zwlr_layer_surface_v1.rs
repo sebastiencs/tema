@@ -2,14 +2,14 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::{
     clients::{Client, ClientDispatcher, ClientId, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_display, zwlr_layer_shell_v1, zwlr_layer_surface_v1, Constants, WaylandId, WlSurfaceId,
         XdgPopupId, ZwlrLayerShellV1Id, ZwlrLayerSurfaceV1Id,
     },
     region::RectI,
     seat::refresh_keyboard_focus_with_snapshot,
-    state::{GrabbedObject, ObjectId, OutputId, State},
+    state::{ObjectId, OutputId, State},
     wayland_objects::{
         wl_display::WlDisplay,
         wl_surface::WlSurface,
@@ -364,17 +364,19 @@ impl ZwlrLayerSurfaceV1 {
         self.requested_output_id
     }
 
-    fn ensure_output_assignment(&mut self, state: &State) {
-        if self.requested_output_id.is_some() {
+    fn ensure_output_assignment(this: Resolved<ZwlrLayerSurfaceV1Id>, state: &mut State) {
+        let (requested_output_id, assigned_output_id) = {
+            let layer = this.rref(state);
+            (layer.requested_output_id, layer.assigned_output_id)
+        };
+        if requested_output_id.is_some() {
             return;
         }
-        if self
-            .assigned_output_id
-            .is_some_and(|output_id| state.output_bounds(output_id).is_some())
-        {
+        if assigned_output_id.is_some_and(|output_id| state.output_bounds(output_id).is_some()) {
             return;
         }
-        self.assigned_output_id = state.active_output_id();
+        let active_output = state.active_output_id();
+        this.ref_mut(state).assigned_output_id = active_output;
     }
 
     pub fn resolved_output_id(&self, state: &State) -> Option<OutputId> {
@@ -433,12 +435,12 @@ impl ZwlrLayerSurfaceV1 {
     }
 
     fn dismiss_popup_children(
-        &mut self,
+        this: Resolved<ZwlrLayerSurfaceV1Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        let popups = std::mem::take(&mut self.popup_children);
+        let popups = std::mem::take(&mut this.ref_mut(state).popup_children);
         if popups.is_empty() {
             return;
         }
@@ -449,7 +451,7 @@ impl ZwlrLayerSurfaceV1 {
                 .into_iter()
                 .filter(|popup| popup.exists(state))
                 .collect(),
-            Some(self.id),
+            Some(this.wayland_id()),
         );
     }
 
@@ -506,11 +508,12 @@ impl ZwlrLayerSurfaceV1 {
         client.send_protocol_error(dispatcher, self.id.into(), code as u32, message);
     }
 
-    fn unregister_from_manager(&self, state: &mut State) {
-        let Some(manager) = self.manager.try_ref_mut(state) else {
+    fn unregister_from_manager(this: Resolved<ZwlrLayerSurfaceV1Id>, state: &mut State) {
+        let manager = this.rref(state).manager;
+        let Some(manager) = manager.try_ref_mut(state) else {
             return;
         };
-        manager.unregister_surface(self.id);
+        manager.unregister_surface(this.wayland_id());
     }
 
     /// The error checks of a layer state; sends the protocol error and returns
@@ -667,77 +670,68 @@ impl ZwlrLayerSurfaceV1 {
     /// Applies a captured commit: the layer state, then the map / unmap / initial
     /// effects. It sends no protocol error; the check already did.
     pub(crate) fn apply_commit(
-        &mut self,
+        this: Resolved<ZwlrLayerSurfaceV1Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         capture: &LayerCommitCapture,
     ) {
-        if self.closed {
-            return;
-        }
+        let (was_mapped, was_keyboard_interactivity, was_layer) = {
+            let Some(layer) = this.try_ref_mut(state) else {
+                return;
+            };
+            if layer.closed {
+                return;
+            }
+            let was_mapped = layer.mapped;
+            let was_keyboard_interactivity = layer.current.keyboard_interactivity;
+            let was_layer = layer.current.layer;
 
-        let was_mapped = self.mapped;
-        let was_keyboard_interactivity = self.current.keyboard_interactivity;
-        let was_layer = self.current.layer;
+            if merge_pending(&mut layer.current, &capture.pending) {
+                layer.needs_layout_refresh = true;
+            }
 
-        if merge_pending(&mut self.current, &capture.pending) {
-            self.needs_layout_refresh = true;
-        }
+            (was_mapped, was_keyboard_interactivity, was_layer)
+        };
 
         if capture.initial {
-            self.initial_commit_complete = true;
-            self.needs_layout_refresh = true;
-            if should_refresh_focus_after_commit(
-                was_mapped,
-                was_keyboard_interactivity,
-                was_layer,
-                self,
-            ) {
-                let layout_snapshot = LayerLayoutObjectSnapshot::for_surface(self.surface)
-                    .with_layer_surface(
-                        Resolved::new(self.client_id(), self.id, client.object_id(self.id)),
-                        self,
-                    );
+            let needs_refresh = {
+                let layer = this.ref_mut(state);
+                layer.initial_commit_complete = true;
+                layer.needs_layout_refresh = true;
+                should_refresh_focus_after_commit(
+                    was_mapped,
+                    was_keyboard_interactivity,
+                    was_layer,
+                    layer,
+                )
+            };
+            if needs_refresh {
                 for seat in state.seats.ids() {
-                    refresh_keyboard_focus_with_snapshot(
-                        state,
-                        dispatcher,
-                        seat,
-                        Some(layout_snapshot),
-                    );
+                    refresh_keyboard_focus_with_snapshot(state, dispatcher, seat, None);
                 }
             }
             return;
         }
 
         if capture.map {
-            self.mapped = true;
+            this.ref_mut(state).mapped = true;
         }
 
         if capture.unmap {
-            self.dismiss_popup_children(client, state, dispatcher);
-            self.reset_after_unmap();
+            Self::dismiss_popup_children(this, client, state, dispatcher);
+            this.ref_mut(state).reset_after_unmap();
         }
 
-        if should_refresh_focus_after_commit(
+        let needs_refresh = should_refresh_focus_after_commit(
             was_mapped,
             was_keyboard_interactivity,
             was_layer,
-            self,
-        ) {
-            let layout_snapshot = LayerLayoutObjectSnapshot::for_surface(self.surface)
-                .with_layer_surface(
-                    Resolved::new(self.client_id(), self.id, client.object_id(self.id)),
-                    self,
-                );
+            this.rref(state),
+        );
+        if needs_refresh {
             for seat in state.seats.ids() {
-                refresh_keyboard_focus_with_snapshot(
-                    state,
-                    dispatcher,
-                    seat,
-                    Some(layout_snapshot),
-                );
+                refresh_keyboard_focus_with_snapshot(state, dispatcher, seat, None);
             }
         }
     }
@@ -763,14 +757,16 @@ impl ZwlrLayerSurfaceV1 {
     }
 
     fn destroy_impl(
-        &mut self,
+        this: Resolved<ZwlrLayerSurfaceV1Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        let this = client.resolve(self.id, state).unwrap();
-        let popups = self.popup_children.clone();
-        self.dismiss_popup_children(client, state, dispatcher);
+        let (popups, surface_id) = {
+            let layer = this.rref(state);
+            (layer.popup_children.clone(), layer.surface)
+        };
+        Self::dismiss_popup_children(this, client, state, dispatcher);
         // The dismissed popups outlive this object: drop their link to it.
         for popup in popups {
             let Some(popup) = popup.try_ref_mut(state) else {
@@ -785,13 +781,13 @@ impl ZwlrLayerSurfaceV1 {
                 popup_surface.set_popup_parent_layer_surface(None);
             }
         }
-        if let Some(mut surface) = self.surface.try_grab(state) {
+        if let Some(mut surface) = surface_id.try_grab(state) {
             surface.force_unmap_for_role_dismissal(client, state, dispatcher);
             surface.clear_layer_surface_role(this);
         }
         state.unregister_layer_surface_object(this);
-        self.unregister_from_manager(state);
-        client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+        Self::unregister_from_manager(this, state);
+        client.delete_id(&WlDisplay::default(), state, dispatcher, this.wayland_id().into());
         dispatcher.dispatch(crate::clients::ClientManagerAction::LayerShellLayoutChanged);
         for seat in state.seats.ids() {
             crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher, seat);
@@ -799,22 +795,25 @@ impl ZwlrLayerSurfaceV1 {
     }
 
     fn apply_layout(
-        &mut self,
+        this: Resolved<ZwlrLayerSurfaceV1Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         placement: Option<LayerPlacement>,
     ) {
-        let requested_output_missing = self.requested_output_id.is_some()
-            && self
-                .requested_output_id
+        let (requested_output_id, surface_id) = {
+            let layer = this.rref(state);
+            (layer.requested_output_id, layer.surface)
+        };
+        let requested_output_missing = requested_output_id.is_some()
+            && requested_output_id
                 .is_some_and(|output_id| state.output_bounds(output_id).is_none());
         if requested_output_missing {
-            self.dismiss_popup_children(client, state, dispatcher);
-            if let Some(mut surface) = self.surface.try_grab(state) {
+            Self::dismiss_popup_children(this, client, state, dispatcher);
+            if let Some(mut surface) = surface_id.try_grab(state) {
                 surface.force_unmap_for_role_dismissal(client, state, dispatcher);
             }
-            self.send_closed(dispatcher);
+            this.ref_mut(state).send_closed(dispatcher);
             dispatcher.dispatch(crate::clients::ClientManagerAction::LayerShellLayoutChanged);
             for seat in state.seats.ids() {
                 crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher, seat);
@@ -826,19 +825,20 @@ impl ZwlrLayerSurfaceV1 {
             return;
         };
 
-        if let Some(surface) = self.surface.try_ref_mut(state) {
+        if let Some(surface) = surface_id.try_ref_mut(state) {
             surface.set_root_position(placement.rect.x, placement.rect.y);
-            state.mark_root_geometry_dirty(self.surface);
+            state.mark_root_geometry_dirty(surface_id);
         }
 
-        let should_send_configure = self.initial_commit_complete
-            && !self.closed
-            && (self.needs_layout_refresh
-                || self.last_sent_configure_size != Some(placement.configure_size)
-                || self.last_acked.is_none());
+        let layer = this.ref_mut(state);
+        let should_send_configure = layer.initial_commit_complete
+            && !layer.closed
+            && (layer.needs_layout_refresh
+                || layer.last_sent_configure_size != Some(placement.configure_size)
+                || layer.last_acked.is_none());
         if should_send_configure {
-            self.send_configure(placement.configure_size, dispatcher);
-            self.needs_layout_refresh = false;
+            layer.send_configure(placement.configure_size, dispatcher);
+            layer.needs_layout_refresh = false;
         }
     }
 
@@ -1297,27 +1297,35 @@ pub fn relayout_client_layer_surfaces(
         .collect::<Vec<_>>();
 
     for layer_surface in layer_surfaces.iter().copied() {
-        let mut layer_surface = layer_surface.grab(state);
-        layer_surface.ensure_output_assignment(state);
+        ZwlrLayerSurfaceV1::ensure_output_assignment(layer_surface, state);
     }
 
     let layout = compute_layer_layout(state, None);
 
     for layer_surface in layer_surfaces {
-        let mut layer_surface = layer_surface.grab(state);
-        let root_surface = layer_surface.surface();
-        let placement = layout.placements.get(&root_surface).copied();
-        layer_surface.apply_layout(client, state, dispatcher, placement);
+        let Some(root_surface) = layer_surface
+            .try_ref(state)
+            .map(ZwlrLayerSurfaceV1::surface)
+        else {
+            continue;
+        };
+        ZwlrLayerSurfaceV1::apply_layout(
+            layer_surface,
+            client,
+            state,
+            dispatcher,
+            layout.placements.get(&root_surface).copied(),
+        );
     }
 }
 
-impl Object for ZwlrLayerSurfaceV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwlrLayerSurfaceV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -1326,18 +1334,19 @@ impl Object for ZwlrLayerSurfaceV1 {
         use zwlr_layer_surface_v1::Request::*;
 
         match client.parse::<Self>(req, dispatcher)? {
-            request if self.closed => {
+            request if this.rref(state).closed => {
                 if matches!(request, Destroy) {
-                    self.destroy_impl(client, state, dispatcher);
+                    Self::destroy_impl(this, client, state, dispatcher);
                 }
             }
             SetSize { width, height } => {
-                self.pending.desired_width = Some(width.min(i32::MAX as u32) as i32);
-                self.pending.desired_height = Some(height.min(i32::MAX as u32) as i32);
+                let layer = this.ref_mut(state);
+                layer.pending.desired_width = Some(width.min(i32::MAX as u32) as i32);
+                layer.pending.desired_height = Some(height.min(i32::MAX as u32) as i32);
             }
             SetAnchor { anchor } => {
                 if anchor & !ANCHOR_MASK != 0 {
-                    self.send_error(
+                    this.rref(state).send_error(
                         client,
                         dispatcher,
                         zwlr_layer_surface_v1::Error::InvalidAnchor,
@@ -1345,17 +1354,19 @@ impl Object for ZwlrLayerSurfaceV1 {
                     );
                     return Ok(());
                 }
-                self.pending.anchor = Some(anchor);
+                this.ref_mut(state).pending.anchor = Some(anchor);
             }
             SetExclusiveZone { zone } => {
-                self.pending.exclusive_zone = Some(zone);
+                this.ref_mut(state).pending.exclusive_zone = Some(zone);
             }
             SetMargin { top, right, bottom, left } => {
-                self.pending.margin = Some(LayerMargins { top, right, bottom, left });
+                this.ref_mut(state).pending.margin =
+                    Some(LayerMargins { top, right, bottom, left });
             }
             SetKeyboardInteractivity { keyboard_interactivity } => {
-                if keyboard_interactivity > max_keyboard_interactivity_for_version(self.version) {
-                    self.send_error(
+                let layer = this.ref_mut(state);
+                if keyboard_interactivity > max_keyboard_interactivity_for_version(layer.version) {
+                    layer.send_error(
                         client,
                         dispatcher,
                         zwlr_layer_surface_v1::Error::InvalidKeyboardInteractivity,
@@ -1363,18 +1374,18 @@ impl Object for ZwlrLayerSurfaceV1 {
                     );
                     return Ok(());
                 }
-                self.pending.keyboard_interactivity = Some(keyboard_interactivity);
+                layer.pending.keyboard_interactivity = Some(keyboard_interactivity);
             }
             GetPopup { popup } => {
                 let popup = client.resolve_or_disconnect(popup, state, dispatcher)?;
-                let this = client.resolve(self.id, state).unwrap();
+                let self_surface = this.rref(state).surface;
                 let popup_surface_alive = popup.try_ref(state).is_some_and(|popup| {
                     popup
                         .xdg_surface()
                         .try_ref(state)
                         .is_some_and(|xdg_surface| !xdg_surface.surface_gone(state))
                 });
-                if !popup_surface_alive || self.surface.try_ref(state).is_none() {
+                if !popup_surface_alive || self_surface.try_ref(state).is_none() {
                     // The popup's wl_surface was destroyed: it is inert.
                     return Ok(());
                 }
@@ -1386,7 +1397,7 @@ impl Object for ZwlrLayerSurfaceV1 {
                     return Ok(());
                 };
                 let parent_depth = crate::wayland_objects::wl_surface::surface_tree_ancestor_depth(
-                    self.surface,
+                    self_surface,
                     state,
                 );
                 let child_height =
@@ -1396,7 +1407,7 @@ impl Object for ZwlrLayerSurfaceV1 {
                 if parent_depth.saturating_add(1).saturating_add(child_height)
                     > crate::wayland_objects::wl_surface::MAX_SURFACE_TREE_DEPTH
                 {
-                    self.send_error(
+                    this.rref(state).send_error(
                         client,
                         dispatcher,
                         zwlr_layer_surface_v1::Error::InvalidSurfaceState,
@@ -1416,7 +1427,7 @@ impl Object for ZwlrLayerSurfaceV1 {
                             "zwlr_layer_surface_v1.get_popup must happen before the popup is mapped"
                         }
                     };
-                    self.send_error(
+                    this.rref(state).send_error(
                         client,
                         dispatcher,
                         zwlr_layer_surface_v1::Error::InvalidSurfaceState,
@@ -1432,15 +1443,16 @@ impl Object for ZwlrLayerSurfaceV1 {
                 if let Some(mut popup_surface) = popup_surface_id.try_ref_mut(state) {
                     popup_surface.set_popup_parent_layer_surface(Some(this));
                 }
-                self.add_popup_child(popup);
+                this.ref_mut(state).add_popup_child(popup);
             }
             AckConfigure { serial } => {
-                let Some(position) = self
+                let layer = this.ref_mut(state);
+                let Some(position) = layer
                     .pending_configures
                     .iter()
                     .position(|configure| configure.serial == serial)
                 else {
-                    self.send_error(
+                    layer.send_error(
                         client,
                         dispatcher,
                         zwlr_layer_surface_v1::Error::InvalidSurfaceState,
@@ -1448,15 +1460,15 @@ impl Object for ZwlrLayerSurfaceV1 {
                     );
                     return Ok(());
                 };
-                let acked = self.pending_configures[position];
-                self.pending_configures.drain(..=position);
-                self.last_acked = Some(acked);
+                let acked = layer.pending_configures[position];
+                layer.pending_configures.drain(..=position);
+                layer.last_acked = Some(acked);
             }
             SetLayer { layer } => {
-                if self.version < zwlr_layer_surface_v1::SET_LAYER_SINCE {
+                if this.rref(state).version < zwlr_layer_surface_v1::SET_LAYER_SINCE {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidMethod as u32,
                         "zwlr_layer_surface_v1.set_layer requires version 2",
                     );
@@ -1465,30 +1477,31 @@ impl Object for ZwlrLayerSurfaceV1 {
                 let Some(layer) = LayerShellLayer::from_raw(layer) else {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         zwlr_layer_shell_v1::Error::InvalidLayer as u32,
                         "zwlr_layer_surface_v1.set_layer used an invalid layer value",
                     );
                     return Ok(());
                 };
-                self.pending.layer = Some(layer);
+                this.ref_mut(state).pending.layer = Some(layer);
             }
             SetExclusiveEdge { edge } => {
-                if self.version < zwlr_layer_surface_v1::SET_EXCLUSIVE_EDGE_SINCE {
+                let layer = this.ref_mut(state);
+                if layer.version < zwlr_layer_surface_v1::SET_EXCLUSIVE_EDGE_SINCE {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidMethod as u32,
                         "zwlr_layer_surface_v1.set_exclusive_edge requires version 5",
                     );
                     return Ok(());
                 }
                 if edge == 0 {
-                    self.pending.exclusive_edge = Some(None);
+                    layer.pending.exclusive_edge = Some(None);
                     return Ok(());
                 }
                 if edge & !ANCHOR_MASK != 0 || edge.count_ones() != 1 {
-                    self.send_error(
+                    layer.send_error(
                         client,
                         dispatcher,
                         zwlr_layer_surface_v1::Error::InvalidExclusiveEdge,
@@ -1496,34 +1509,36 @@ impl Object for ZwlrLayerSurfaceV1 {
                     );
                     return Ok(());
                 }
-                self.pending.exclusive_edge = Some(Some(edge));
+                layer.pending.exclusive_edge = Some(Some(edge));
             }
             Destroy => {
-                self.destroy_impl(client, state, dispatcher);
+                Self::destroy_impl(this, client, state, dispatcher);
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        let this = client.resolve(self.id, state).unwrap();
-        self.dismiss_popup_children(client, state, dispatcher);
-        if let Some(mut surface) = self.surface.try_ref_mut(state) {
+        Self::dismiss_popup_children(this, client, state, dispatcher);
+        let surface_id = this.rref(state).surface;
+        if let Some(surface) = surface_id.try_ref_mut(state) {
             surface.clear_layer_surface_role(this);
         }
         state.unregister_layer_surface_object(this);
-        self.unregister_from_manager(state);
+        Self::unregister_from_manager(this, state);
         dispatcher.dispatch(crate::clients::ClientManagerAction::LayerShellLayoutChanged);
         for seat in state.seats.ids() {
             crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher, seat);
         }
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwlrLayerSurfaceV1);
 
 #[cfg(test)]
 mod tests {
@@ -1533,7 +1548,7 @@ mod tests {
             clients::{Client, ClientId, ClientManagerAction, RawEvent},
             object::Object,
             runner::Dispatcher,
-            state::{GrabbedObject, State},
+            state::State,
             test_support::{
                 insert_root_surface, insert_window, resolved_wl_surface, state_for_tests,
                 test_output_drm1_crtc, test_resolved_wl_surface_client1,
@@ -2304,10 +2319,12 @@ mod tests {
 
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            {
-                let mut layer_surface = client.grab_object(layer_id, &mut state);
-                layer_surface.destroy_impl(&mut client, &mut state, &mut client_dispatcher);
-            }
+            ZwlrLayerSurfaceV1::destroy_impl(
+                layer_resolved,
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+            );
             drop(client_dispatcher);
         }
 
@@ -2345,7 +2362,7 @@ mod tests {
         let mut client = Client::new_for_tests(ClientId::from_raw(3));
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-        let mut layer_surface = ZwlrLayerSurfaceV1::new(
+        let layer_surface = ZwlrLayerSurfaceV1::new(
             ZwlrLayerSurfaceV1Id::from(10u32),
             fake_layer_manager(2),
             5,
@@ -2354,8 +2371,10 @@ mod tests {
             LayerShellLayer::Top,
             "panel".to_string(),
         );
+        let (layer_resolved, _) = client.insert_object(&mut state, layer_surface);
 
-        layer_surface.apply_layout(
+        ZwlrLayerSurfaceV1::apply_layout(
+            layer_resolved,
             &mut client,
             &mut state,
             &mut client_dispatcher,
@@ -2386,8 +2405,8 @@ mod tests {
             &mut state,
             make_test_layer_surface(layer_surface_id, 1, None, LayerShellLayer::Bottom, "panel"),
         );
-        client.grab_object(layer_surface_id, &mut state).on(
-            &mut client,
+        let _ = client.dispatch_request_for_tests(
+            layer_surface_id,
             &mut state,
             set_layer_request(layer_surface_id, zwlr_layer_shell_v1::Layer::Overlay),
             &mut client_dispatcher,
@@ -2419,8 +2438,8 @@ mod tests {
             &mut state,
             make_test_layer_surface(layer_surface_id, 5, None, LayerShellLayer::Bottom, "panel"),
         );
-        client.grab_object(layer_surface_id, &mut state).on(
-            &mut client,
+        let _ = client.dispatch_request_for_tests(
+            layer_surface_id,
             &mut state,
             set_anchor_request(layer_surface_id, ANCHOR_MASK | 0x10),
             &mut client_dispatcher,
@@ -2451,8 +2470,8 @@ mod tests {
             &mut state,
             make_test_layer_surface(layer_surface_id, 5, None, LayerShellLayer::Bottom, "panel"),
         );
-        client.grab_object(layer_surface_id, &mut state).on(
-            &mut client,
+        let _ = client.dispatch_request_for_tests(
+            layer_surface_id,
             &mut state,
             set_keyboard_interactivity_request(layer_surface_id, 99),
             &mut client_dispatcher,
@@ -2499,8 +2518,8 @@ mod tests {
             &mut state,
             make_test_layer_surface(layer_surface_id, 4, None, LayerShellLayer::Bottom, "panel"),
         );
-        client.grab_object(layer_surface_id, &mut state).on(
-            &mut client,
+        let _ = client.dispatch_request_for_tests(
+            layer_surface_id,
             &mut state,
             set_exclusive_edge_request(layer_surface_id, ANCHOR_TOP),
             &mut client_dispatcher,
@@ -2524,17 +2543,19 @@ mod tests {
         let mut state = state_for_tests();
         let mut client = Client::new_for_tests(ClientId::from_raw(3));
         let layer_surface_id = ZwlrLayerSurfaceV1Id::from(1u32);
-        client.insert_object(
+        let (layer_resolved, _) = client.insert_object(
             &mut state,
             make_test_layer_surface(layer_surface_id, 5, None, LayerShellLayer::Top, "panel"),
         );
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
 
-        {
-            let mut layer_surface = client.grab_object(layer_surface_id, &mut state);
-            layer_surface.destroy_impl(&mut client, &mut state, &mut client_dispatcher);
-        }
+        ZwlrLayerSurfaceV1::destroy_impl(
+            layer_resolved,
+            &mut client,
+            &mut state,
+            &mut client_dispatcher,
+        );
         drop(client_dispatcher);
 
         assert!(!client.contains_object(layer_surface_id, &state));
@@ -2555,15 +2576,12 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
 
-        {
-            let mut layer_surface = client.grab_object(layer_surface_id, &mut state);
-            layer_surface.on(
-                &mut client,
-                &mut state,
-                malformed_request(layer_surface_id),
-                &mut client_dispatcher,
-            );
-        }
+        let _ = client.dispatch_request_for_tests(
+            layer_surface_id,
+            &mut state,
+            malformed_request(layer_surface_id),
+            &mut client_dispatcher,
+        );
         drop(client_dispatcher);
 
         assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
@@ -2627,8 +2645,15 @@ mod tests {
 
         assert_eq!(layer_surface.current.desired_height, 0);
         assert_eq!(layer_surface.committed.desired_height, 42);
-        layer_surface.apply_commit(&mut client, &mut state, &mut client_dispatcher, &capture);
-        assert_eq!(layer_surface.current.desired_height, 42);
+        let (layer_resolved, _) = client.insert_object(&mut state, layer_surface);
+        ZwlrLayerSurfaceV1::apply_commit(
+            layer_resolved,
+            &mut client,
+            &mut state,
+            &mut client_dispatcher,
+            &capture,
+        );
+        assert_eq!(layer_resolved.rref(&state).current.desired_height, 42);
     }
 
     #[test]
@@ -2733,8 +2758,7 @@ mod tests {
             (&*event.into_bytes()).try_into().unwrap();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client
-            .grab_object(layer_id, &mut state)
-            .on(&mut client, &mut state, request, &mut client_dispatcher)
+            .dispatch_request_for_tests(layer_id, &mut state, request, &mut client_dispatcher)
             .unwrap();
         drop(client_dispatcher);
 
