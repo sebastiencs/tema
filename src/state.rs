@@ -3480,6 +3480,25 @@ impl State {
             })
     }
 
+    pub(crate) fn predicted_present_for_output(
+        &self,
+        output_id: OutputId,
+        now: Instant,
+    ) -> Instant {
+        self.frame_scheduler
+            .get(&output_id)
+            .map(|snap| {
+                crate::scheduler::frame_clock::predict_next_present_from_snapshot(&snap.clock, now)
+            })
+            .unwrap_or(now)
+    }
+
+    pub(crate) fn predicted_present_for_kick(&self, now: Instant) -> Instant {
+        self.active_output_id()
+            .map(|output_id| self.predicted_present_for_output(output_id, now))
+            .unwrap_or(now)
+    }
+
     pub fn advance_visual_animations(&mut self, now: Instant) -> VisualAnimationAdvance {
         self.advance_visual_animations_filtered(now, |_| true, |_| true, |_| true)
     }
@@ -3498,10 +3517,26 @@ impl State {
         let included_surfaces = self
             .managed_windows()
             .map(|(surface, _)| surface)
-            .filter(|surface| {
-                self.root_surface_motion_bounds(*surface)
-                    .is_some_and(|rect| rect.intersects(output_bounds))
+            .filter(|surface| match self.root_surface_motion_bounds(*surface) {
+                Some(rect) => {
+                    rect.intersects(output_bounds)
+                        || self.outputs_intersecting_rect(rect).is_empty()
+                }
+                None => true,
             })
+            .collect::<BTreeSet<_>>();
+        let included_snapshots = self
+            .closing_snapshots
+            .iter()
+            .filter(|snapshot| {
+                let bounds = snapshot.motion_bounds();
+                bounds.intersects(output_bounds)
+                    || self.outputs_intersecting_rect(bounds).is_empty()
+                    || snapshot.workspace_id().is_some_and(|ws| {
+                        !crate::scene::visibility::workspace_participates_in_render(self, ws)
+                    })
+            })
+            .map(|snapshot| snapshot.id())
             .collect::<BTreeSet<_>>();
         let included_groups = self
             .workspace_group_ids()
@@ -3509,13 +3544,19 @@ impl State {
             .filter(|group_id| {
                 self.workspace_groups
                     .try_get(*group_id)
-                    .is_some_and(|group| group.outputs.contains(&output_id))
+                    .is_some_and(|group| {
+                        group.outputs.contains(&output_id)
+                            || group
+                                .outputs
+                                .iter()
+                                .all(|id| self.output_bounds(*id).is_none())
+                    })
             })
             .collect::<BTreeSet<_>>();
         self.advance_visual_animations_filtered(
             now,
             |surface| included_surfaces.contains(&surface),
-            |bounds| bounds.intersects(output_bounds),
+            |snapshot_id| included_snapshots.contains(&snapshot_id),
             |group_id| included_groups.contains(&group_id),
         )
     }
@@ -3529,7 +3570,7 @@ impl State {
     ) -> VisualAnimationAdvance
     where
         F: FnMut(Resolved<WlSurfaceId>) -> bool,
-        G: FnMut(RectI) -> bool,
+        G: FnMut(u64) -> bool,
         H: FnMut(WorkspaceGroupId) -> bool,
     {
         let focus = self.config.animations.focus();
@@ -3674,12 +3715,30 @@ impl State {
                 (pose != snapshot.bounds()).then_some(pose)
             })
             .collect::<Vec<_>>();
+        let snapshot_render_eligible = self
+            .closing_snapshots
+            .iter()
+            .map(|snapshot| {
+                snapshot.workspace_id().is_none_or(|ws| {
+                    crate::scene::visibility::workspace_participates_in_render(self, ws)
+                })
+            })
+            .collect::<Vec<_>>();
         let mut finished_ids = Vec::new();
-        for (snapshot, pose) in self.closing_snapshots.iter_mut().zip(close_poses) {
+        for ((snapshot, pose), render_eligible) in self
+            .closing_snapshots
+            .iter_mut()
+            .zip(close_poses)
+            .zip(snapshot_render_eligible)
+        {
             if let Some(pose) = pose {
                 snapshot.arm_close_pose(pose);
             }
-            if !include_snapshot(snapshot.motion_bounds()) {
+            if !include_snapshot(snapshot.id()) {
+                continue;
+            }
+            if !render_eligible {
+                finished_ids.push(snapshot.id());
                 continue;
             }
             let before_alpha = snapshot.alpha();
@@ -3822,6 +3881,32 @@ impl State {
             if let Some(bounds) = self.output_bounds(*output_id) {
                 damaged_rects.push(bounds);
             }
+        }
+    }
+
+    pub(crate) fn prune_off_output_closing_snapshots(&mut self, detached_output: Option<OutputId>) {
+        if self.closing_snapshots.is_empty() {
+            return;
+        }
+        let mut remaining = Vec::with_capacity(self.closing_snapshots.len());
+        let mut removed = Vec::new();
+        for snapshot in std::mem::take(&mut self.closing_snapshots) {
+            let off_output = self
+                .outputs_intersecting_rect(snapshot.motion_bounds())
+                .into_iter()
+                .all(|id| Some(id) == detached_output);
+            let hidden_workspace = snapshot.workspace_id().is_some_and(|ws| {
+                !crate::scene::visibility::workspace_participates_in_render(self, ws)
+            });
+            if off_output || hidden_workspace {
+                removed.push(snapshot);
+            } else {
+                remaining.push(snapshot);
+            }
+        }
+        self.closing_snapshots = remaining;
+        for snapshot in removed {
+            release_closing_snapshot(self, snapshot);
         }
     }
 
@@ -5205,6 +5290,7 @@ impl State {
                 .find(|(other_id, other)| *other_id != output_id && other.enabled)
                 .map(|(other_id, _)| other_id);
         }
+        self.prune_off_output_closing_snapshots(Some(output_id));
     }
 
     pub fn remove_output(

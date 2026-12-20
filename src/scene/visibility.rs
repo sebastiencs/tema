@@ -404,17 +404,22 @@ pub(crate) fn layer_root_suppressed_by_fullscreen_with_snapshot(
         && output_has_mapped_fullscreen(state, placement.output_id)
 }
 
-pub(crate) fn workspace_root_visible_for_closing(
-    state: &State,
-    workspace_id: WorkspaceId,
-    root_surface: Resolved<WlSurfaceId>,
-) -> bool {
+pub(crate) fn workspace_participates_in_render(state: &State, workspace_id: WorkspaceId) -> bool {
     workspace_eligible_for_axis(
         state,
         workspace_id,
         WorkspaceParticipationPolicy::Steady,
         ParticipationAxis::Render,
-    ) && fullscreen_allows_root(state, workspace_id, root_surface)
+    )
+}
+
+pub(crate) fn workspace_root_visible_for_closing(
+    state: &State,
+    workspace_id: WorkspaceId,
+    root_surface: Resolved<WlSurfaceId>,
+) -> bool {
+    workspace_participates_in_render(state, workspace_id)
+        && fullscreen_allows_root(state, workspace_id, root_surface)
 }
 
 fn normalize_participation_policy(

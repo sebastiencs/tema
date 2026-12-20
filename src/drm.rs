@@ -8606,10 +8606,11 @@ pub enum DrmAction {
     Stop,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VisualAnimationPumpAction {
     Start,
     Kick,
-    KickOutput { output_id: OutputId },
+    KickOutput { output_id: OutputId, sample_at: Option<Instant> },
     Stop,
 }
 
@@ -8873,13 +8874,17 @@ impl Model for VisualAnimationPump {
                 if dispatcher.shutdown_requested() {
                     return Ok(());
                 }
-                self.advance_and_schedule(state, dispatcher, Instant::now());
+                let sample_at = state.predicted_present_for_kick(Instant::now());
+                self.advance_and_schedule(state, dispatcher, sample_at);
             }
-            VisualAnimationPumpAction::KickOutput { output_id } => {
+            VisualAnimationPumpAction::KickOutput { output_id, sample_at } => {
                 if dispatcher.shutdown_requested() {
                     return Ok(());
                 }
-                self.advance_and_schedule_output(state, dispatcher, Instant::now(), output_id);
+                let sample_at = sample_at.unwrap_or_else(|| {
+                    state.predicted_present_for_output(output_id, Instant::now())
+                });
+                self.advance_and_schedule_output(state, dispatcher, sample_at, output_id);
             }
             VisualAnimationPumpAction::Stop => {}
         }
@@ -8904,11 +8909,13 @@ impl VisualAnimationPump {
         now: Instant,
     ) {
         let result = state.advance_visual_animations(now);
-        let has_no_damage = result.damaged_rects.is_empty();
-        publish_animation_damage(state, dispatcher, &result.damaged_rects, None);
-        if result.has_active_animations && has_no_damage {
+        let damaged_outputs =
+            publish_animation_damage(state, dispatcher, &result.damaged_rects, None);
+        if result.has_active_animations {
             for output_id in active_animation_output_ids(state) {
-                schedule_animation_wakeup(state, dispatcher, output_id);
+                if !damaged_outputs.contains(&output_id) {
+                    schedule_animation_wakeup(state, dispatcher, output_id);
+                }
             }
         }
         publish_completed_workspace_transitions(
@@ -8927,9 +8934,9 @@ impl VisualAnimationPump {
     ) {
         let result = state.advance_visual_animations_for_output(output_id, now);
         let completed_outputs = result.completed_transition_outputs.clone();
-        let has_no_damage = result.damaged_rects.is_empty();
-        publish_animation_damage(state, dispatcher, &result.damaged_rects, Some(output_id));
-        if has_no_damage && result.has_active_animations {
+        let damaged_outputs =
+            publish_animation_damage(state, dispatcher, &result.damaged_rects, Some(output_id));
+        if result.has_active_animations && !damaged_outputs.contains(&output_id) {
             schedule_animation_wakeup(state, dispatcher, output_id);
         }
         publish_completed_workspace_transitions(state, dispatcher, &completed_outputs);
@@ -8941,34 +8948,31 @@ fn publish_animation_damage(
     dispatcher: &mut Dispatcher,
     rects: &[RectI],
     always_include: Option<OutputId>,
-) {
+) -> BTreeSet<OutputId> {
     queue_animation_damage(state, rects);
+    let mut outputs = BTreeSet::new();
     if rects.is_empty() {
-        return;
+        return outputs;
     }
     if let Some(output_id) = always_include {
-        let mut outputs = BTreeSet::new();
         outputs.insert(output_id);
-        for rect in rects {
-            outputs.extend(state.outputs_intersecting_rect(*rect));
-        }
-        for output_id in outputs {
-            request_output_frame(state, output_id, RequestFrameReason::Animation, dispatcher);
-        }
-        return;
     }
     for rect in rects {
         let output_ids = state.outputs_intersecting_rect(*rect);
         if output_ids.is_empty() {
-            if let Some(output_id) = state.primary_output_for_rect(*rect, None) {
-                request_output_frame(state, output_id, RequestFrameReason::Animation, dispatcher);
+            if always_include.is_none() {
+                if let Some(output_id) = state.primary_output_for_rect(*rect, None) {
+                    outputs.insert(output_id);
+                }
             }
             continue;
         }
-        for output_id in output_ids {
-            request_output_frame(state, output_id, RequestFrameReason::Animation, dispatcher);
-        }
+        outputs.extend(output_ids);
     }
+    for &output_id in &outputs {
+        request_output_frame(state, output_id, RequestFrameReason::Animation, dispatcher);
+    }
+    outputs
 }
 
 fn schedule_animation_wakeup(state: &State, dispatcher: &mut Dispatcher, output_id: OutputId) {
@@ -15806,6 +15810,187 @@ mod window_animation_tests {
         assert_eq!(items[0].damage.rects(), &[visual]);
         assert_eq!(items[0].sample_damage_padding, 0);
         assert!(items[0].scanout_buffer.is_none());
+    }
+
+    #[test]
+    fn global_kick_schedules_wakeup_on_undamaged_active_output_when_other_output_has_damage() {
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_a = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
+        let output_b =
+            state.insert_output(test_output_with_crtc_name(backend, 2, 1280, 0, 1280, 720));
+        let ws_a = state.active_workspace_for_output(output_a).unwrap();
+        let ws_b = state.active_workspace_for_output(output_b).unwrap();
+
+        let make_window =
+            |state: &mut crate::state::State, id: u32, ws: crate::state::WorkspaceId, x: i32| {
+                let (_, object_id) = state.insert_object(WlSurface::new(
+                    WlSurfaceId::from(id),
+                    ClientId::from_raw(2),
+                    6,
+                ));
+                {
+                    let mut wl = state.objects.grab_object::<WlSurface>(object_id);
+                    wl.test_map(ObjectId::from(0usize), x, 60, 320, 200);
+                }
+                let surface = root(state, object_id);
+                state.register_root_surface(surface);
+                crate::test_support::insert_window(state, surface);
+                state.assign_root_surface_to_workspace(surface, ws);
+                surface
+            };
+
+        let surface_a = make_window(&mut state, 80, ws_a, 50);
+        let surface_b = make_window(&mut state, 81, ws_b, 1330);
+        state.config.animations.set_open_duration_msec(120);
+        state
+            .managed_window_mut(surface_a)
+            .unwrap()
+            .lifecycle_animation
+            .start_opening();
+        state
+            .managed_window_mut(surface_b)
+            .unwrap()
+            .lifecycle_animation
+            .settle_idle();
+
+        let mut manager = VisualAnimationPump::new();
+        let now = Instant::now();
+        let mut dispatcher = Dispatcher::default();
+        manager.advance_and_schedule(&mut state, &mut dispatcher, now);
+        assert!(queues_animation_wakeup(&dispatcher, output_a));
+
+        // Output B starts a zero-progress animation on the same tick that output A produces damage.
+        state
+            .managed_window_mut(surface_b)
+            .unwrap()
+            .lifecycle_animation
+            .start_opening();
+        let mut dispatcher = Dispatcher::default();
+        manager.advance_and_schedule(&mut state, &mut dispatcher, now + Duration::from_millis(50));
+
+        assert!(queues_animation_frame(&dispatcher, output_a));
+        assert!(!queues_animation_wakeup(&dispatcher, output_a));
+        assert!(!queues_animation_frame(&dispatcher, output_b));
+        assert!(queues_animation_wakeup(&dispatcher, output_b));
+    }
+
+    #[test]
+    fn kick_output_prunes_orphaned_off_output_closing_snapshots_and_animations() {
+        use crate::runner::Model;
+
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let left = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 800, 600));
+        let right = state.insert_output(test_output_with_crtc_name(backend, 2, 800, 0, 800, 600));
+        state.config.animations.set_close_duration_msec(100);
+        state.config.animations.set_open_duration_msec(100);
+
+        // Off-output closing snapshot and off-output window animation advance and settle on KickOutput(left).
+        let (off_snapshot, off_probe) =
+            crate::visual_animation::RetainedClosingSnapshot::test_pending(
+                10,
+                crate::test_support::test_resolved_wl_surface_client1(10),
+                RectI::new(5000, 5000, 100, 80).unwrap(),
+                DrmId::from(0usize),
+            );
+        state.closing_snapshots.push(off_snapshot);
+
+        let (_, off_obj) =
+            state.insert_object(WlSurface::new(WlSurfaceId::from(90u32), ClientId::from_raw(3), 6));
+        {
+            let mut wl = state.objects.grab_object::<WlSurface>(off_obj);
+            wl.test_map(ObjectId::from(0usize), 5000, 5000, 160, 120);
+        }
+        let off_surface = root(&state, off_obj);
+        state.register_root_surface(off_surface);
+        crate::test_support::insert_window(&mut state, off_surface);
+        state
+            .managed_window_mut(off_surface)
+            .unwrap()
+            .lifecycle_animation
+            .start_opening();
+
+        // Switched-away workspace snapshot is immediately pruned on KickOutput(left).
+        let left_group = state.workspace_group_for_output(left).unwrap();
+        let ws1 = state.active_workspace_for_output(left).unwrap();
+        let ws2 = state.create_workspace(Some(left_group), Some("ws2".to_string()));
+        state.config.animations.set_workspace_duration_msec(0);
+        assert!(state.activate_workspace(ws2));
+        state
+            .closing_snapshots
+            .push(crate::visual_animation::RetainedClosingSnapshot::new(
+                11,
+                crate::test_support::test_resolved_wl_surface_client1(11),
+                crate::window::WindowId::for_tests(11),
+                Some(ws1),
+                RectI::new(20, 20, 80, 60).unwrap(),
+                None,
+                DrmId::from(0usize),
+                crate::render::inert_texture(),
+                crate::color::ColorManager::untagged_srgb_gamma22(),
+            ));
+
+        let mut pump = VisualAnimationPump::new();
+        let now = Instant::now();
+        let mut dispatcher = Dispatcher::default();
+        pump.process(
+            &mut state,
+            super::VisualAnimationPumpAction::KickOutput { output_id: left, sample_at: Some(now) },
+            &mut dispatcher,
+        )
+        .unwrap();
+        assert_eq!(state.closing_snapshots.len(), 1);
+        assert_eq!(state.closing_snapshots[0].id(), 10);
+        assert_eq!(off_probe.get(), 0);
+        assert!(state
+            .managed_window(off_surface)
+            .unwrap()
+            .lifecycle_animation
+            .is_active());
+
+        let mut dispatcher = Dispatcher::default();
+        pump.process(
+            &mut state,
+            super::VisualAnimationPumpAction::KickOutput {
+                output_id: left,
+                sample_at: Some(now + Duration::from_millis(100)),
+            },
+            &mut dispatcher,
+        )
+        .unwrap();
+        assert!(state.closing_snapshots.is_empty());
+        assert_eq!(off_probe.get(), 1);
+        assert!(!state
+            .managed_window(off_surface)
+            .unwrap()
+            .lifecycle_animation
+            .is_active());
+
+        // remove_output immediately prunes off-output closing snapshots on the removed output.
+        let (left_snap, left_probe) =
+            crate::visual_animation::RetainedClosingSnapshot::test_pending(
+                12,
+                crate::test_support::test_resolved_wl_surface_client1(12),
+                RectI::new(50, 50, 100, 80).unwrap(),
+                DrmId::from(0usize),
+            );
+        let (right_snap, right_probe) =
+            crate::visual_animation::RetainedClosingSnapshot::test_pending(
+                13,
+                crate::test_support::test_resolved_wl_surface_client1(13),
+                RectI::new(900, 50, 100, 80).unwrap(),
+                DrmId::from(0usize),
+            );
+        state.closing_snapshots.push(left_snap);
+        state.closing_snapshots.push(right_snap);
+
+        let mut dispatcher = Dispatcher::default();
+        assert!(state.remove_output(right, &mut dispatcher).is_some());
+        assert_eq!(right_probe.get(), 1);
+        assert_eq!(left_probe.get(), 0);
+        assert_eq!(state.closing_snapshots.len(), 1);
+        assert_eq!(state.closing_snapshots[0].id(), 12);
     }
 }
 
