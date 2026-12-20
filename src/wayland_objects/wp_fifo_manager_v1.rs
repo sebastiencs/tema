@@ -351,9 +351,7 @@ mod tests {
         dispatcher: &mut Dispatcher,
         surface: WlSurfaceId,
     ) {
-        let mut client_dispatcher = client.test_dispatcher(dispatcher);
-        let mut surface_object = client.grab_object(surface, state);
-        surface_object.delete_self(client, state, &mut client_dispatcher);
+        dispatch(client, state, dispatcher, surface, 0, &[]).unwrap();
     }
 
     #[test]
@@ -367,7 +365,7 @@ mod tests {
         client.insert_object(&mut state, WpFifoV1::new(fifo, surface_resolved));
         let fifo_resolved = client.resolve(fifo, &state).unwrap();
         surface_resolved
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .set_fifo_object(fifo_resolved);
 
         destroy_surface(&mut client, &mut state, &mut dispatcher, surface);
@@ -391,7 +389,7 @@ mod tests {
         client.insert_object(&mut state, WpFifoV1::new(fifo, surface_resolved));
         let fifo_resolved = client.resolve(fifo, &state).unwrap();
         surface_resolved
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .set_fifo_object(fifo_resolved);
 
         destroy_surface(&mut client, &mut state, &mut dispatcher, surface);
@@ -414,7 +412,7 @@ mod tests {
         client.insert_object(&mut state, WpFifoV1::new(fifo, surface_resolved));
         let fifo_resolved = client.resolve(fifo, &state).unwrap();
         surface_resolved
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .set_fifo_object(fifo_resolved);
 
         destroy_surface(&mut client, &mut state, &mut dispatcher, surface);

@@ -202,9 +202,7 @@ mod tests {
         dispatcher: &mut Dispatcher,
         surface: WlSurfaceId,
     ) {
-        let mut client_dispatcher = client.test_dispatcher(dispatcher);
-        let mut surface_object = client.grab_object(surface, state);
-        surface_object.delete_self(client, state, &mut client_dispatcher);
+        dispatch(client, state, dispatcher, surface, 0, &[]).unwrap();
     }
 
     /// A client with a timing manager (id 3), a surface (id 4) and a timer (id 5).

@@ -372,15 +372,16 @@ mod tests {
             WlSubsurface::new(WlSubsurfaceId::from(8), child_resolved, parent_resolved),
         );
         child_resolved
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .assign_subsurface(subsurface, parent_resolved);
         parent_resolved
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .add_pending_child(child_resolved);
         client.insert_object(&mut state, WpContentTypeV1::new(content, child_resolved));
+        let content_resolved = client.resolve(content, &state).unwrap();
         child_resolved
-            .grab(&mut state)
-            .set_content_type_object(client.resolve(content, &state).unwrap());
+            .ref_mut(&mut state)
+            .set_content_type_object(content_resolved);
 
         set(
             &mut client,
@@ -402,15 +403,7 @@ mod tests {
         let (mut client, mut dispatcher) = test_client_and_dispatcher(8);
         let (manager, surface) = fixture(&mut state, &mut client);
         get(&mut client, &mut state, &mut dispatcher, manager, 5, surface).unwrap();
-        let surface_resolved = client.resolve(surface, &state).unwrap();
-        {
-            let mut surface_object = state
-                .objects
-                .grab_object::<WlSurface>(surface_resolved.object_id());
-            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            surface_object.delete_self(&mut client, &mut state, &mut client_dispatcher);
-            client_dispatcher.drain_post_actions(&mut client, &mut state);
-        }
+        dispatch(&mut client, &mut state, &mut dispatcher, surface, 0, &[]).unwrap();
 
         let content = WpContentTypeV1Id::from(5);
         set(
@@ -460,10 +453,10 @@ mod tests {
         client.insert_object(&mut state, WpContentTypeV1::new(content, surface_resolved));
         let content_resolved = client.resolve(content, &state).unwrap();
         surface_resolved
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .set_content_type_object(content_resolved);
         surface_resolved
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .set_pending_content_type(ContentType::Game);
 
         {

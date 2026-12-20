@@ -424,12 +424,16 @@ mod tests {
         let mut fixture = new_fixture();
         inhibit(&mut fixture, 7).unwrap();
         {
-            let mut surface = fixture
-                .state
-                .objects
-                .grab_object::<WlSurface>(fixture.surface.object_id());
             let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
-            surface.delete_self(&mut fixture.client, &mut fixture.state, &mut client_dispatcher);
+            fixture
+                .client
+                .dispatch_request_for_tests(
+                    fixture.surface.wayland_id(),
+                    &mut fixture.state,
+                    request(u32::from(fixture.surface.wayland_id()), 0, &[]),
+                    &mut client_dispatcher,
+                )
+                .unwrap();
             client_dispatcher.drain_post_actions(&mut fixture.client, &mut fixture.state);
         }
         let inhibitor = fixture

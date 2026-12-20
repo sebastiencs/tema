@@ -1013,13 +1013,20 @@ mod tests {
         focus_keyboard(&mut setup);
         {
             let mut client_dispatcher = setup.client.test_dispatcher(&mut setup.dispatcher);
-            {
-                let mut surface = setup
-                    .state
-                    .objects
-                    .grab_object::<WlSurface>(setup.surface.object_id());
-                surface.delete_self(&mut setup.client, &mut setup.state, &mut client_dispatcher);
-            }
+            setup
+                .client
+                .dispatch_request_for_tests(
+                    setup.surface.wayland_id(),
+                    &mut setup.state,
+                    RawRequest {
+                        object_id: u32::from(setup.surface.wayland_id()),
+                        request_id: 0,
+                        arguments: Arguments::from_words(VecDeque::new()),
+                        fds: None,
+                    },
+                    &mut client_dispatcher,
+                )
+                .unwrap();
             client_dispatcher.drain_post_actions(&mut setup.client, &mut setup.state);
         }
         assert!(setup.state.seats.seat0.active_pointer_lock.is_none());

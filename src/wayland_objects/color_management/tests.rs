@@ -1314,7 +1314,7 @@ fn surface_color_is_double_buffered_and_damages_the_whole_surface() {
         .insert_object(&mut session.state, WlSurface::new(surface, session.client.client_id(), 6));
     map_surface(&mut session, surface, 11, 4);
     resolved
-        .grab(&mut session.state)
+        .ref_mut(&mut session.state)
         .take_render_state_at(resolved, 0, 0);
     let description = session.state.color_manager.windows_scrgb();
     publish_description(&mut session, 12, Rc::clone(&description));
@@ -1383,16 +1383,16 @@ fn a_synchronized_subsurface_applies_color_when_the_parent_commits() {
         WlSubsurface::new(WlSubsurfaceId::from(14), child_resolved, parent_resolved),
     );
     child_resolved
-        .grab(&mut session.state)
+        .ref_mut(&mut session.state)
         .assign_subsurface(subsurface, parent_resolved);
     parent_resolved
-        .grab(&mut session.state)
+        .ref_mut(&mut session.state)
         .add_pending_child(child_resolved);
 
     map_surface(&mut session, child, 15, 4);
     session.dispatch(parent, 6, &[]).unwrap();
     child_resolved
-        .grab(&mut session.state)
+        .ref_mut(&mut session.state)
         .take_render_state_at(child_resolved, 0, 0);
 
     let description = session.state.color_manager.windows_scrgb();
@@ -1481,11 +1481,7 @@ fn surface_protocol_errors_disconnect() {
     );
     assert_eq!(committed(&session, surface), None);
 
-    {
-        let mut surface_object = session.client.grab_object(surface, &mut session.state);
-        let mut dispatcher = session.client.test_dispatcher(&mut session.dispatcher);
-        surface_object.delete_self(&mut session.client, &mut session.state, &mut dispatcher);
-    }
+    session.dispatch(surface, 0, &[]).unwrap();
     assert!(!session.client.contains_object(surface, &session.state));
     session
         .dispatch(WpColorManagementSurfaceV1Id::from(13), 1, &[12, 0])
@@ -1589,7 +1585,7 @@ fn preferred_feedback_follows_the_primary_output_without_an_initial_event() {
     assert_eq!(again.last().copied(), Some(third.id() as u32));
 
     resolved
-        .grab(&mut session.state)
+        .ref_mut(&mut session.state)
         .update_output_membership(vec![first]);
     let mut dispatcher = session.client.test_dispatcher(&mut session.dispatcher);
     resolved
@@ -1636,7 +1632,7 @@ fn a_version_one_feedback_uses_preferred_changed() {
         .dispatch(WpColorManagerV1Id::from(8), 3, &[20, 10])
         .unwrap();
     resolved
-        .grab(&mut session.state)
+        .ref_mut(&mut session.state)
         .update_output_membership(vec![output_id]);
     let mut dispatcher = session.client.test_dispatcher(&mut session.dispatcher);
     resolved
@@ -1664,11 +1660,7 @@ fn feedback_is_inert_after_the_surface_is_destroyed() {
     session
         .dispatch(WpColorManagerV1Id::from(8), 3, &[20, 10])
         .unwrap();
-    {
-        let mut surface_object = session.client.grab_object(surface, &mut session.state);
-        let mut dispatcher = session.client.test_dispatcher(&mut session.dispatcher);
-        surface_object.delete_self(&mut session.client, &mut session.state, &mut dispatcher);
-    }
+    session.dispatch(surface, 0, &[]).unwrap();
     session
         .dispatch(WpColorManagementSurfaceFeedbackV1Id::from(20), 1, &[21])
         .unwrap();

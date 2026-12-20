@@ -246,9 +246,10 @@ mod tests {
         client.insert_object(&mut state, WlSurface::new(surface, client.client_id(), 6));
         let surface_resolved = client.resolve(surface, &state).unwrap();
         client.insert_object(&mut state, WpTearingControlV1::new(control, surface_resolved));
+        let control_resolved = client.resolve(control, &state).unwrap();
         surface_resolved
-            .grab(&mut state)
-            .set_tearing_control_object(client.resolve(control, &state).unwrap())
+            .ref_mut(&mut state)
+            .set_tearing_control_object(control_resolved)
             .unwrap();
 
         assert_eq!(
@@ -290,9 +291,10 @@ mod tests {
         client.insert_object(&mut state, WlSurface::new(surface, client.client_id(), 6));
         let surface_resolved = client.resolve(surface, &state).unwrap();
         client.insert_object(&mut state, WpTearingControlV1::new(control, surface_resolved));
+        let control_resolved = client.resolve(control, &state).unwrap();
         surface_resolved
-            .grab(&mut state)
-            .set_tearing_control_object(client.resolve(control, &state).unwrap())
+            .ref_mut(&mut state)
+            .set_tearing_control_object(control_resolved)
             .unwrap();
         dispatch(
             &mut client,
@@ -385,15 +387,16 @@ mod tests {
             WlSubsurface::new(WlSubsurfaceId::from(8), child_resolved, parent_resolved),
         );
         child_resolved
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .assign_subsurface(subsurface, parent_resolved);
         parent_resolved
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .add_pending_child(child_resolved);
         client.insert_object(&mut state, WpTearingControlV1::new(control, child_resolved));
+        let control_resolved = client.resolve(control, &state).unwrap();
         child_resolved
-            .grab(&mut state)
-            .set_tearing_control_object(client.resolve(control, &state).unwrap())
+            .ref_mut(&mut state)
+            .set_tearing_control_object(control_resolved)
             .unwrap();
 
         dispatch(
@@ -428,11 +431,11 @@ mod tests {
         client.insert_object(&mut state, WpTearingControlV1::new(control, surface_resolved));
         let control_resolved = client.resolve(control, &state).unwrap();
         surface_resolved
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .set_tearing_control_object(control_resolved)
             .unwrap();
         surface_resolved
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .set_pending_presentation_hint(PresentationHint::Async);
 
         {
@@ -456,16 +459,13 @@ mod tests {
         client.insert_object(&mut state, WlSurface::new(surface, ClientId::from_raw(9), 6));
         let surface_resolved = client.resolve(surface, &state).unwrap();
         client.insert_object(&mut state, WpTearingControlV1::new(control, surface_resolved));
+        let control_resolved = client.resolve(control, &state).unwrap();
         surface_resolved
-            .grab(&mut state)
-            .set_tearing_control_object(client.resolve(control, &state).unwrap())
+            .ref_mut(&mut state)
+            .set_tearing_control_object(control_resolved)
             .unwrap();
 
-        {
-            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface_object = client.grab_object(surface, &mut state);
-            surface_object.delete_self(&mut client, &mut state, &mut client_dispatcher);
-        }
+        dispatch(&mut client, &mut state, &mut dispatcher, surface, 0, &[]).unwrap();
         assert!(!client.contains_object(surface, &state));
         assert!(client.contains_object(control, &state));
         dispatch(

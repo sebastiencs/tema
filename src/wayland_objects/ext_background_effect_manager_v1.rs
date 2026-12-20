@@ -123,7 +123,7 @@ mod tests {
     use crate::{
         clients::{Client, RawEvent, Resolved},
         globals::Globals,
-        object::{IdToObject, Object, RequestResult},
+        object::{IdToObject, RequestResult},
         protocol_generated::{
             ext_background_effect_surface_v1, ExtBackgroundEffectManagerV1Id,
             ExtBackgroundEffectSurfaceV1Id, NewId, WaylandId, WlRegionId, WlSurfaceId,
@@ -325,9 +325,10 @@ mod tests {
             client.insert_object(&mut state, WlSurface::new(surface, client.client_id(), 6));
         client
             .insert_object(&mut state, ExtBackgroundEffectSurfaceV1::new(effect, surface_resolved));
+        let effect_resolved = client.resolve(effect, &state).unwrap();
         surface_resolved
-            .grab(&mut state)
-            .set_background_effect_object(client.resolve(effect, &state).unwrap())
+            .ref_mut(&mut state)
+            .set_background_effect_object(effect_resolved)
             .unwrap();
         client.insert_object(&mut state, WlRegion::new(region));
         dispatch(&mut client, &mut state, &mut dispatcher, region, 1, &[0, 0, 10, 20]).unwrap();
@@ -362,9 +363,10 @@ mod tests {
             client.insert_object(&mut state, WlSurface::new(surface, client.client_id(), 6));
         client
             .insert_object(&mut state, ExtBackgroundEffectSurfaceV1::new(effect, surface_resolved));
+        let effect_resolved = client.resolve(effect, &state).unwrap();
         surface_resolved
-            .grab(&mut state)
-            .set_background_effect_object(client.resolve(effect, &state).unwrap())
+            .ref_mut(&mut state)
+            .set_background_effect_object(effect_resolved)
             .unwrap();
         client.insert_object(&mut state, WlRegion::new(region));
         dispatch(&mut client, &mut state, &mut dispatcher, region, 1, &[1, 2, 3, 4]).unwrap();
@@ -395,9 +397,10 @@ mod tests {
             client.insert_object(&mut state, WlSurface::new(surface, client.client_id(), 6));
         client
             .insert_object(&mut state, ExtBackgroundEffectSurfaceV1::new(effect, surface_resolved));
+        let effect_resolved = client.resolve(effect, &state).unwrap();
         surface_resolved
-            .grab(&mut state)
-            .set_background_effect_object(client.resolve(effect, &state).unwrap())
+            .ref_mut(&mut state)
+            .set_background_effect_object(effect_resolved)
             .unwrap();
         client.insert_object(&mut state, WlRegion::new(region));
         dispatch(&mut client, &mut state, &mut dispatcher, region, 1, &[0, 0, 8, 8]).unwrap();
@@ -431,16 +434,13 @@ mod tests {
         let surface_resolved = client.resolve(surface, &state).unwrap();
         client
             .insert_object(&mut state, ExtBackgroundEffectSurfaceV1::new(effect, surface_resolved));
+        let effect_resolved = client.resolve(effect, &state).unwrap();
         surface_resolved
-            .grab(&mut state)
-            .set_background_effect_object(client.resolve(effect, &state).unwrap())
+            .ref_mut(&mut state)
+            .set_background_effect_object(effect_resolved)
             .unwrap();
 
-        {
-            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface_object = client.grab_object(surface, &mut state);
-            surface_object.delete_self(&mut client, &mut state, &mut client_dispatcher);
-        }
+        dispatch(&mut client, &mut state, &mut dispatcher, surface, 0, &[]).unwrap();
         assert!(!client.contains_object(surface, &state));
         assert!(client.contains_object(effect, &state));
 
@@ -471,9 +471,10 @@ mod tests {
             client.insert_object(&mut state, WlSurface::new(surface, client.client_id(), 6));
         client
             .insert_object(&mut state, ExtBackgroundEffectSurfaceV1::new(effect, surface_resolved));
+        let effect_resolved = client.resolve(effect, &state).unwrap();
         surface_resolved
-            .grab(&mut state)
-            .set_background_effect_object(client.resolve(effect, &state).unwrap())
+            .ref_mut(&mut state)
+            .set_background_effect_object(effect_resolved)
             .unwrap();
         client.insert_object(&mut state, WlRegion::new(region));
         dispatch(&mut client, &mut state, &mut dispatcher, region, 1, &[0, 0, 2, 2]).unwrap();

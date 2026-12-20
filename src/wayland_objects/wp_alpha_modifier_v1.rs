@@ -256,13 +256,14 @@ mod tests {
         client.insert_object(&mut state, WlSurface::new(surface, client.client_id(), 6));
         let surface_resolved = client.resolve(surface, &state).unwrap();
         client.insert_object(&mut state, WpAlphaModifierSurfaceV1::new(modifier, surface_resolved));
+        let modifier_resolved = client.resolve(modifier, &state).unwrap();
         surface_resolved
-            .grab(&mut state)
-            .set_alpha_modifier_object(client.resolve(modifier, &state).unwrap())
+            .ref_mut(&mut state)
+            .set_alpha_modifier_object(modifier_resolved)
             .unwrap();
         map_surface(&mut client, &mut state, &mut dispatcher, surface, 20, 8);
         surface_resolved
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .take_render_state_at(surface_resolved, 0, 0)
             .unwrap();
 
@@ -351,15 +352,16 @@ mod tests {
             WlSubsurface::new(WlSubsurfaceId::from(8), child_resolved, parent_resolved),
         );
         child_resolved
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .assign_subsurface(subsurface, parent_resolved);
         parent_resolved
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .add_pending_child(child_resolved);
         client.insert_object(&mut state, WpAlphaModifierSurfaceV1::new(modifier, child_resolved));
+        let modifier_resolved = client.resolve(modifier, &state).unwrap();
         child_resolved
-            .grab(&mut state)
-            .set_alpha_modifier_object(client.resolve(modifier, &state).unwrap())
+            .ref_mut(&mut state)
+            .set_alpha_modifier_object(modifier_resolved)
             .unwrap();
 
         dispatch(&mut client, &mut state, &mut dispatcher, modifier, 1, &[9]).unwrap();
@@ -378,16 +380,13 @@ mod tests {
         client.insert_object(&mut state, WlSurface::new(surface, ClientId::from_raw(9), 6));
         let surface_resolved = client.resolve(surface, &state).unwrap();
         client.insert_object(&mut state, WpAlphaModifierSurfaceV1::new(modifier, surface_resolved));
+        let modifier_resolved = client.resolve(modifier, &state).unwrap();
         surface_resolved
-            .grab(&mut state)
-            .set_alpha_modifier_object(client.resolve(modifier, &state).unwrap())
+            .ref_mut(&mut state)
+            .set_alpha_modifier_object(modifier_resolved)
             .unwrap();
 
-        {
-            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut surface_object = client.grab_object(surface, &mut state);
-            surface_object.delete_self(&mut client, &mut state, &mut client_dispatcher);
-        }
+        dispatch(&mut client, &mut state, &mut dispatcher, surface, 0, &[]).unwrap();
         assert!(!client.contains_object(surface, &state));
         assert!(client.contains_object(modifier, &state));
         dispatch(&mut client, &mut state, &mut dispatcher, modifier, 1, &[3]).unwrap();
@@ -417,11 +416,11 @@ mod tests {
         client.insert_object(&mut state, WpAlphaModifierSurfaceV1::new(modifier, surface_resolved));
         let modifier_resolved = client.resolve(modifier, &state).unwrap();
         surface_resolved
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .set_alpha_modifier_object(modifier_resolved)
             .unwrap();
         surface_resolved
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .set_pending_alpha_multiplier(4);
 
         {
