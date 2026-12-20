@@ -318,7 +318,7 @@ mod tests {
         let (root, _) =
             client.insert_object(state, WlSurface::new(wl_surface_id, client.client_id(), 6));
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(root.object_id());
+            let surface = root.ref_mut(state);
             assert!(surface.set_role(Role::XdgSurface, dispatcher).is_ok());
         }
         state.register_root_surface(root);
@@ -336,7 +336,7 @@ mod tests {
             ),
         );
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(root.object_id());
+            let surface = root.ref_mut(state);
             surface.set_xdg_surface_impl(xdg_surface);
         }
         client

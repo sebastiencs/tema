@@ -1546,7 +1546,6 @@ mod tests {
         super::*,
         crate::{
             clients::{Client, ClientId, ClientManagerAction, RawEvent},
-            object::Object,
             runner::Dispatcher,
             state::State,
             test_support::{
@@ -1729,9 +1728,7 @@ mod tests {
             layer_surface_object_id,
         );
         {
-            let mut surface = state
-                .objects
-                .grab_object::<crate::wayland_objects::wl_surface::WlSurface>(root_object_id);
+            let surface = root_surface.ref_mut(&mut state);
             assert!(surface
                 .set_role(
                     crate::wayland_objects::wl_surface::Role::LayerSurface,
@@ -2062,9 +2059,7 @@ mod tests {
         let mut client = crate::clients::Client::new_for_tests(ClientId::from_raw(1));
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         {
-            let mut surface = state
-                .objects
-                .grab_object::<crate::wayland_objects::wl_surface::WlSurface>(top_root_object_id);
+            let surface = top_root.ref_mut(&mut state);
             assert!(surface
                 .set_role(
                     crate::wayland_objects::wl_surface::Role::LayerSurface,
@@ -2074,11 +2069,7 @@ mod tests {
             surface.set_layer_surface_impl(top_layer_resolved);
         }
         {
-            let mut surface = state
-                .objects
-                .grab_object::<crate::wayland_objects::wl_surface::WlSurface>(
-                    overlay_root_object_id,
-                );
+            let surface = overlay_root.ref_mut(&mut state);
             assert!(surface
                 .set_role(
                     crate::wayland_objects::wl_surface::Role::LayerSurface,
@@ -2187,32 +2178,22 @@ mod tests {
         attach.id(buffer.wayland_id());
         attach.int(0);
         attach.int(0);
-        {
-            let mut surface = client.grab_object(surface_id, &mut state);
-            surface
-                .on(
-                    &mut client,
-                    &mut state,
-                    crate::test_support::raw_request_from_event(attach),
-                    &mut client_dispatcher,
-                )
-                .unwrap();
-        }
-        {
-            let mut surface = client.grab_object(surface_id, &mut state);
-            surface
-                .on(
-                    &mut client,
-                    &mut state,
-                    crate::test_support::raw_request_from_event(RawEvent::new(
-                        surface_id.into(),
-                        6,
-                        0,
-                    )),
-                    &mut client_dispatcher,
-                )
-                .unwrap();
-        }
+        client
+            .dispatch_request_for_tests(
+                surface_id,
+                &mut state,
+                crate::test_support::raw_request_from_event(attach),
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        client
+            .dispatch_request_for_tests(
+                surface_id,
+                &mut state,
+                crate::test_support::raw_request_from_event(RawEvent::new(surface_id.into(), 6, 0)),
+                &mut client_dispatcher,
+            )
+            .unwrap();
 
         assert!(!dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
             matches!(action, ClientManagerAction::Close { .. })
@@ -2730,7 +2711,7 @@ mod tests {
                 7,
             ),
         );
-        popup_wl.grab(&mut state).set_xdg_surface_impl(popup_xdg);
+        popup_wl.ref_mut(&mut state).set_xdg_surface_impl(popup_xdg);
         let popup_id = XdgPopupId::from(22);
         let (popup, _) = client.insert_object(
             &mut state,

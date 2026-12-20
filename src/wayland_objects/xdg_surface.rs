@@ -3474,7 +3474,6 @@ mod tests {
         super::*,
         crate::{
             clients::{Client, ClientId, ClientManagerAction, RawEvent},
-            object::Object,
             protocol_generated::{
                 WaylandId, WlSurfaceId, XdgPopupId, XdgToplevelId, ZwlrLayerShellV1Id,
                 ZwlrLayerSurfaceV1Id,
@@ -3615,7 +3614,7 @@ mod tests {
             client.insert_object(&mut state, WlSurface::new(wl_surface_id, client.client_id(), 6));
         let surface_object_id = surface_resolved.object_id();
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
+            let surface = surface_resolved.ref_mut(&mut state);
             assert!(surface
                 .set_role(Role::XdgSurface, &mut client_dispatcher)
                 .is_ok());
@@ -3648,7 +3647,7 @@ mod tests {
         let (xdg_surface_resolved, _) = client.insert_object(&mut state, xdg_surface);
         let xdg_surface_object_id = xdg_surface_resolved.object_id();
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
+            let surface = surface_resolved.ref_mut(&mut state);
             surface.set_xdg_surface_impl(Resolved::new(
                 client.client_id(),
                 xdg_surface_id,
@@ -3994,9 +3993,7 @@ mod tests {
         let client = Client::new_for_tests(client_id);
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         {
-            let mut surface = state
-                .objects
-                .grab_object::<WlSurface>(wl_surface.object_id());
+            let surface = wl_surface.ref_mut(&mut state);
             assert!(surface
                 .set_role(Role::XdgSurface, &mut client_dispatcher)
                 .is_ok());
@@ -4057,10 +4054,7 @@ mod tests {
         let workspace_id = state.active_workspace_for_output(output_id).unwrap();
         let object_id = crate::test_support::insert_root_surface(&mut state, 30);
         let wl_surface = root(&state, object_id);
-        assert!(state
-            .objects
-            .grab_object::<WlSurface>(object_id)
-            .assign_xwayland_role());
+        assert!(wl_surface.ref_mut(&mut state).assign_xwayland_role());
         let window = crate::test_support::insert_window(&mut state, wl_surface);
         state
             .workspaces
@@ -4295,7 +4289,7 @@ mod tests {
             client.insert_object(&mut state, WlSurface::new(wl_surface_id, client.client_id(), 6));
         let surface_object_id = surface_resolved.object_id();
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
+            let surface = surface_resolved.ref_mut(&mut state);
             assert!(surface
                 .set_role(Role::XdgSurface, &mut client_dispatcher)
                 .is_ok());
@@ -4387,7 +4381,7 @@ mod tests {
             client.insert_object(&mut state, WlSurface::new(wl_surface_id, client.client_id(), 6));
         let surface_object_id = surface_resolved.object_id();
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
+            let surface = surface_resolved.ref_mut(&mut state);
             assert!(surface
                 .set_role(Role::XdgSurface, &mut client_dispatcher)
                 .is_ok());
@@ -4422,7 +4416,7 @@ mod tests {
         );
         let xdg_surface_object_id = xdg_surface_resolved.object_id();
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
+            let surface = surface_resolved.ref_mut(&mut state);
             surface.set_xdg_surface_impl(Resolved::new(
                 client.client_id(),
                 xdg_surface_id,
@@ -4496,7 +4490,7 @@ mod tests {
             client.insert_object(&mut state, WlSurface::new(wl_surface_id, client.client_id(), 6));
         let surface_object_id = surface_resolved.object_id();
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
+            let surface = surface_resolved.ref_mut(&mut state);
             assert!(surface
                 .set_role(Role::XdgSurface, &mut client_dispatcher)
                 .is_ok());
@@ -4531,7 +4525,7 @@ mod tests {
         );
         let xdg_surface_object_id = xdg_surface_resolved.object_id();
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
+            let surface = surface_resolved.ref_mut(&mut state);
             surface.set_xdg_surface_impl(Resolved::new(
                 client.client_id(),
                 xdg_surface_id,
@@ -4598,7 +4592,7 @@ mod tests {
             client.insert_object(&mut state, WlSurface::new(sibling_wl, client.client_id(), 6));
         state.register_root_surface(sibling);
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(sibling.object_id());
+            let surface = sibling.ref_mut(&mut state);
             surface.test_map(ObjectId::from(900usize), 90, 40, 20, 20);
         }
         let sibling_window = state.allocate_window_id();
@@ -4645,7 +4639,7 @@ mod tests {
         );
         let xdg_surface_object_id = xdg_surface_resolved.object_id();
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
+            let surface = surface_resolved.ref_mut(&mut state);
             surface.set_xdg_surface_impl(Resolved::new(
                 client.client_id(),
                 xdg_surface_id,
@@ -4722,12 +4716,14 @@ mod tests {
             .into_bytes())
             .try_into()
             .unwrap();
-        {
-            let mut surface = client.grab_object(wl_surface_id, &mut state);
-            surface
-                .on(&mut client, &mut state, destroy_surface, &mut client_dispatcher)
-                .unwrap();
-        }
+        client
+            .dispatch_request_for_tests(
+                wl_surface_id,
+                &mut state,
+                destroy_surface,
+                &mut client_dispatcher,
+            )
+            .unwrap();
         client_dispatcher.drain_post_actions(&mut client, &mut state);
 
         assert_eq!(
@@ -5084,7 +5080,7 @@ mod tests {
         let (wl_surface, _) =
             client.insert_object(&mut state, WlSurface::new(WlSurfaceId::from(46), client_id, 6));
         wl_surface
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .set_role(Role::XdgSurface, &mut client_dispatcher)
             .unwrap();
         state.register_root_surface(wl_surface);
@@ -5098,7 +5094,7 @@ mod tests {
             ),
         );
         wl_surface
-            .grab(&mut state)
+            .ref_mut(&mut state)
             .set_xdg_surface_impl(xdg_surface);
         let geometry = RectI { x: 0, y: 0, width: 50, height: 40 };
         {
@@ -5115,7 +5111,7 @@ mod tests {
         }
         // A viewport source larger than the 80x60 buffer: rejected by the
         // wl_surface checks, after the xdg checks passed.
-        wl_surface.grab(&mut state).pending_viewport_mut().src =
+        wl_surface.ref_mut(&mut state).pending_viewport_mut().src =
             Some(crate::transform::RectF { x: 0.0, y: 0.0, width: 200.0, height: 200.0 });
         crate::wayland_objects::wl_surface::test_commit_new_buffer(
             &mut client,
@@ -5319,7 +5315,9 @@ mod tests {
                 7,
             ),
         );
-        parent_wl.grab(&mut state).set_xdg_surface_impl(parent_xdg);
+        parent_wl
+            .ref_mut(&mut state)
+            .set_xdg_surface_impl(parent_xdg);
         let (parent_toplevel, _) = client.insert_object(
             &mut state,
             XdgToplevel::new(
@@ -5347,7 +5345,7 @@ mod tests {
                 7,
             ),
         );
-        popup_wl.grab(&mut state).set_xdg_surface_impl(popup_xdg);
+        popup_wl.ref_mut(&mut state).set_xdg_surface_impl(popup_xdg);
 
         // Attach a subsurface chain of height MAX_SURFACE_TREE_DEPTH under popup_wl.
         let mut current_parent = popup_wl;

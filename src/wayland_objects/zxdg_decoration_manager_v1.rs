@@ -183,7 +183,7 @@ mod tests {
             client.insert_object(&mut state, WlSurface::new(wl_surface_id, client.client_id(), 6));
         let surface_object_id = surface_resolved.object_id();
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
+            let surface = surface_resolved.ref_mut(&mut state);
             assert!(surface
                 .set_role(Role::XdgSurface, &mut client_dispatcher)
                 .is_ok());
@@ -198,15 +198,15 @@ mod tests {
             ),
         );
         let xdg_surface_object_id = xdg_surface_resolved.object_id();
+        let buffer_object_id =
+            insert_test_shm_buffer(&mut state, client.client_id(), WlBufferId::from(40), 2, 2);
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
+            let surface = surface_resolved.ref_mut(&mut state);
             surface.set_xdg_surface_impl(Resolved::new(
                 client.client_id(),
                 xdg_surface_id,
                 xdg_surface_object_id,
             ));
-            let buffer_object_id =
-                insert_test_shm_buffer(&mut state, client.client_id(), WlBufferId::from(40), 2, 2);
             surface.test_map(buffer_object_id, 0, 0, 2, 2);
         }
         let window = state.allocate_window_id();
@@ -252,7 +252,7 @@ mod tests {
             client.insert_object(&mut state, WlSurface::new(wl_surface_id, client.client_id(), 6));
         let surface_object_id = surface_resolved.object_id();
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
+            let surface = surface_resolved.ref_mut(&mut state);
             assert!(surface
                 .set_role(Role::XdgSurface, &mut client_dispatcher)
                 .is_ok());
@@ -267,15 +267,15 @@ mod tests {
             ),
         );
         let xdg_surface_object_id = xdg_surface_resolved.object_id();
+        let buffer_object_id =
+            insert_test_shm_buffer(&mut state, client.client_id(), WlBufferId::from(40), 2, 2);
         {
-            let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
+            let surface = surface_resolved.ref_mut(&mut state);
             surface.set_xdg_surface_impl(Resolved::new(
                 client.client_id(),
                 xdg_surface_id,
                 xdg_surface_object_id,
             ));
-            let buffer_object_id =
-                insert_test_shm_buffer(&mut state, client.client_id(), WlBufferId::from(40), 2, 2);
             surface.test_map(buffer_object_id, 0, 0, 2, 2);
         }
         let window = state.allocate_window_id();

@@ -279,7 +279,7 @@ mod tests {
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             assert!(surface
-                .grab(&mut state)
+                .ref_mut(&mut state)
                 .set_role(Role::XdgSurface, &mut client_dispatcher)
                 .is_ok());
         }
