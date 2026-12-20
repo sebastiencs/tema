@@ -254,7 +254,6 @@ mod tests {
             request(wire, opcode, args),
             &mut client_dispatcher,
         );
-        client_dispatcher.drain_post_actions(client, state);
         result
     }
 

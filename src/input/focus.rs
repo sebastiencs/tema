@@ -2,7 +2,6 @@ use {
     crate::{
         clients::{Client, ClientAction, ClientDispatcher, ClientId, Resolved},
         drm::{kick_visual_animation_pump, request_outputs_for_rects},
-        object::PostAction,
         protocol_generated::{WlSeatId, WlSurfaceId},
         runner::Dispatcher,
         scene::{compose_output, CompositionTier},
@@ -289,40 +288,6 @@ pub(crate) fn focus_fullscreen_window(
         return;
     }
     set_keyboard_focus(state, dispatcher, seat, Some(SurfaceFocus::new(root)));
-}
-
-/// Runs `focus_fullscreen_window` after the request handler releases its object.
-pub(crate) struct FocusFullscreenWindow {
-    pub window: crate::window::WindowId,
-}
-
-impl PostAction for FocusFullscreenWindow {
-    fn execute(
-        self: Box<Self>,
-        _client: &mut Client,
-        state: &mut State,
-        dispatcher: &mut ClientDispatcher,
-    ) {
-        for seat in state.seats.ids() {
-            focus_fullscreen_window(state, dispatcher, seat, self.window);
-        }
-    }
-}
-
-/// Runs after the committing surface is released. Picking it while it is grabbed panics.
-pub(crate) struct RefreshLockFocus;
-
-impl PostAction for RefreshLockFocus {
-    fn execute(
-        self: Box<Self>,
-        _client: &mut Client,
-        state: &mut State,
-        dispatcher: &mut ClientDispatcher,
-    ) {
-        for seat in state.seats.ids() {
-            refresh_scene_focus(state, dispatcher, seat);
-        }
-    }
 }
 
 pub(crate) fn restore_keyboard_focus_after_unlock(

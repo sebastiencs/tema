@@ -15,7 +15,6 @@
 
 use crate::{
     clients::Resolved,
-    object::PostAction,
     protocol_generated::{WlSurfaceId, ZwpLockedPointerV1Id},
     region::RegionValue,
     runner::Dispatcher,
@@ -51,24 +50,6 @@ struct LockFields {
     lifetime: ConstraintLifetime,
     region: Option<RegionValue>,
     hint: Option<(f32, f32)>,
-}
-
-pub(crate) struct RecheckPointerLock;
-
-impl PostAction for RecheckPointerLock {
-    fn execute(
-        self: Box<Self>,
-        _client: &mut crate::clients::Client,
-        state: &mut State,
-        dispatcher: &mut crate::clients::ClientDispatcher,
-    ) {
-        for seat in state.seats.ids() {
-            maybe_activate_pointer_lock(state, dispatcher, seat);
-        }
-        for seat in state.seats.ids() {
-            crate::input::pointer_confine::recheck_pointer_confinement(state, dispatcher, seat);
-        }
-    }
 }
 
 pub(crate) fn maybe_activate_pointer_lock(
@@ -1027,7 +1008,6 @@ mod tests {
                     &mut client_dispatcher,
                 )
                 .unwrap();
-            client_dispatcher.drain_post_actions(&mut setup.client, &mut setup.state);
         }
         assert!(setup.state.seats.seat0.active_pointer_lock.is_none());
         assert!(setup.state.seats.seat0.pointer_focus.is_none());

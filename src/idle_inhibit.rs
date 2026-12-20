@@ -18,8 +18,7 @@
 use std::time::Instant;
 
 use crate::{
-    clients::{ClientDispatcher, Resolved},
-    object::PostAction,
+    clients::Resolved,
     protocol_generated::{WlSurfaceId, ZwpIdleInhibitorV1Id},
     runner::Dispatcher,
     scene::visibility::root_has_protocol_visibility,
@@ -98,23 +97,6 @@ pub(crate) fn refresh(state: &mut State, dispatcher: &mut Dispatcher, now: Insta
         } else {
             notification.resume_after_inhibition(dispatcher, now);
         }
-    }
-}
-
-pub(crate) fn queue_refresh(dispatcher: &mut ClientDispatcher) {
-    dispatcher.dispatch_post_action(RefreshIdleInhibition);
-}
-
-struct RefreshIdleInhibition;
-
-impl PostAction for RefreshIdleInhibition {
-    fn execute(
-        self: Box<Self>,
-        _client: &mut crate::clients::Client,
-        state: &mut State,
-        dispatcher: &mut ClientDispatcher,
-    ) {
-        refresh(state, dispatcher, Instant::now());
     }
 }
 

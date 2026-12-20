@@ -4641,7 +4641,6 @@ mod tests {
                 &mut client_dispatcher,
             )
             .unwrap();
-        client_dispatcher.drain_post_actions(&mut client, &mut state);
 
         assert_eq!(
             state

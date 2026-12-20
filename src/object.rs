@@ -74,15 +74,6 @@ pub enum AbortRequest {
 
 pub type RequestResult = Result<(), AbortRequest>;
 
-pub trait PostAction: 'static {
-    fn execute(
-        self: Box<Self>,
-        client: &mut Client,
-        state: &mut State,
-        dispatcher: &mut ClientDispatcher,
-    );
-}
-
 pub trait Parser: Constants {
     type Request: 'static;
 

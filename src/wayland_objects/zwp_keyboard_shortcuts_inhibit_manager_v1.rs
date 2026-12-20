@@ -434,7 +434,6 @@ mod tests {
                     &mut client_dispatcher,
                 )
                 .unwrap();
-            client_dispatcher.drain_post_actions(&mut fixture.client, &mut fixture.state);
         }
         let inhibitor = fixture
             .client

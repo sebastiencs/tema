@@ -24,7 +24,7 @@ use crate::{
     },
     object::{
         dispatch_wayland_disconnect, dispatch_wayland_on, AbortRequest, IdDisconnectFn, IdOnFn,
-        IdToObject, Object, Parser, ParserError, PostAction, RequestResult, WaylandObject,
+        IdToObject, Object, Parser, ParserError, RequestResult, WaylandObject,
     },
     protocol_generated::{
         wl_data_device_manager::DndAction, wl_data_offer, wl_display, wl_pointer, Array, Constants,
@@ -3563,11 +3563,6 @@ impl Client {
                 );
             }
         }
-        if let Some(toplevel) = toplevel.try_ref(state) {
-            let window = toplevel.window();
-            let (maximized, fullscreen) = toplevel.published_shell_state();
-            crate::capture::note_window_state(state, dispatcher, window, maximized, fullscreen);
-        }
     }
 
     /// The window committed the resize configure it was busy with. Send the
@@ -4079,9 +4074,6 @@ pub struct ClientDispatcher<'a> {
     command: Option<Rc<ProcessInfo>>,
     /// The client's wire scale, copied here so every send/request handler can read it.
     wire_scale: WireScale,
-    /// Deferred work to run after the current `Object::on` handler returns and its grabbed object
-    /// is released (see `MsgReceived` in `Client::process`).
-    post_actions: VecDeque<Box<dyn PostAction>>,
 }
 
 impl<'a> ClientDispatcher<'a> {
@@ -4098,7 +4090,6 @@ impl<'a> ClientDispatcher<'a> {
             requester_object_id: None,
             command,
             wire_scale: client.wire_scale(),
-            post_actions: VecDeque::new(),
         }
     }
 
@@ -4125,21 +4116,6 @@ impl<'a> ClientDispatcher<'a> {
     #[cfg(test)]
     pub fn set_requester_object_id_for_tests(&mut self, id: WaylandId) {
         self.requester_object_id = Some(id);
-    }
-
-    /// Enqueue work to run after the current `Object::on` handler returns and its grabbed object
-    /// is released.
-    pub fn dispatch_post_action<P: PostAction>(&mut self, action: P) {
-        self.post_actions.push_back(Box::new(action));
-    }
-
-    /// Run all queued post-actions until the queue is empty (later actions may enqueue more).
-    #[cfg(test)]
-    pub fn drain_post_actions(&mut self, client: &mut Client, state: &mut State) {
-        while let Some(action) = self.post_actions.pop_front() {
-            action.execute(client, state, self);
-        }
-        state.drain_pending_buffer_releases(self.dispatcher);
     }
 
     /// `wl_display` singleton id is always `1` in this compositor.
@@ -4639,9 +4615,6 @@ impl Model for Client {
             }
             FlushCommitQueues => {
                 crate::wayland_objects::wl_surface::flush_client(self, state, &mut dispatcher);
-                while let Some(action) = dispatcher.post_actions.pop_front() {
-                    action.execute(self, state, &mut dispatcher);
-                }
             }
             IccFileRead { image, op, result } => {
                 let outcome = match result {
@@ -4676,9 +4649,6 @@ impl Model for Client {
                     surface.acquire_wait_done(waiter_id, failed);
                 }
                 crate::wayland_objects::wl_surface::flush_client(self, state, &mut dispatcher);
-                while let Some(action) = dispatcher.post_actions.pop_front() {
-                    action.execute(self, state, &mut dispatcher);
-                }
             }
             DismissPopupGrab { popups } => {
                 self.dismiss_popup_ids(state, &mut dispatcher, popups, None);
@@ -4728,17 +4698,6 @@ impl Model for Client {
                         );
                     }
                 }
-                if let Some(toplevel) = xdg_toplevel.try_ref(state) {
-                    let window = toplevel.window();
-                    let (maximized, fullscreen) = toplevel.published_shell_state();
-                    crate::capture::note_window_state(
-                        state,
-                        &mut dispatcher,
-                        window,
-                        maximized,
-                        fullscreen,
-                    );
-                }
             }
             MsgReceived { mut request } => {
                 let requester_object_id = request.object_id();
@@ -4775,9 +4734,6 @@ impl Model for Client {
                     request,
                     &mut dispatcher,
                 );
-                while let Some(action) = dispatcher.post_actions.pop_front() {
-                    action.execute(self, state, &mut dispatcher);
-                }
 
                 dispatcher.requester_object_id = None;
                 self.pending_fds = pending_fds;

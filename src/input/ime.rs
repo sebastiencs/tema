@@ -8,8 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    clients::{Client, ClientDispatcher, ClientId, Resolved},
-    object::PostAction,
+    clients::{ClientDispatcher, ClientId, Resolved},
     protocol_generated::{
         WlSurfaceId, ZwpInputMethodKeyboardGrabV2Id, ZwpInputMethodV2Id, ZwpInputPopupSurfaceV2Id,
         ZwpTextInputV3Id,
@@ -811,20 +810,6 @@ impl ZwpInputMethodV2 {
     pub(crate) fn send_unavailable(&self, dispatcher: &mut ClientDispatcher) {
         use crate::{clients::EventWriter, protocol_generated::zwp_input_method_v2::Event};
         self.send_event(Event::Unavailable, dispatcher);
-    }
-}
-
-/// Runs after the request that changed cursor geometry or the popup buffer.
-pub(crate) struct RepositionInputPopups;
-
-impl PostAction for RepositionInputPopups {
-    fn execute(
-        self: Box<Self>,
-        _client: &mut Client,
-        state: &mut State,
-        dispatcher: &mut ClientDispatcher,
-    ) {
-        reposition_popups(state, dispatcher);
     }
 }
 

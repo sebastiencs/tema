@@ -5261,7 +5261,6 @@ pub(crate) fn test_commit_null_buffer(
     surface.ref_mut(state).pending.buffer = Some(None);
     let mut client_dispatcher = client.test_dispatcher(dispatcher);
     WlSurface::on_commit(surface, client, state, &mut client_dispatcher);
-    client_dispatcher.drain_post_actions(client, state);
 }
 
 /// Commit one new buffer on an X root and run the map-time focus action.
@@ -5290,7 +5289,6 @@ pub(crate) fn test_commit_new_buffer(
     surface.ref_mut(state).pending.buffer = Some(Some(buffer));
     let mut client_dispatcher = client.test_dispatcher(dispatcher);
     WlSurface::on_commit(surface, client, state, &mut client_dispatcher);
-    client_dispatcher.drain_post_actions(client, state);
 }
 
 #[cfg(test)]
@@ -7835,7 +7833,6 @@ mod tests {
                 &mut state,
                 &mut client_dispatcher,
             );
-            client_dispatcher.drain_post_actions(&mut client, &mut state);
         }
         assert_eq!(
             state
@@ -7893,7 +7890,6 @@ mod tests {
                 &mut state,
                 &mut client_dispatcher,
             );
-            client_dispatcher.drain_post_actions(&mut client, &mut state);
         }
 
         let sent = sent_events(&dispatcher);
@@ -7980,7 +7976,6 @@ mod tests {
                 &mut state,
                 &mut client_dispatcher,
             );
-            client_dispatcher.drain_post_actions(&mut client, &mut state);
         }
         let after =
             dispatcher.test_count_queued_action::<crate::xwayland::XwaylandAction>(|action| {
@@ -8019,7 +8014,6 @@ mod tests {
                 &mut state,
                 &mut client_dispatcher,
             );
-            client_dispatcher.drain_post_actions(&mut client, &mut state);
         }
         assert_eq!(
             state
@@ -8067,10 +8061,7 @@ mod tests {
         }
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            {
-                WlSurface::on_commit(closing, &mut client, &mut state, &mut client_dispatcher);
-            }
-            client_dispatcher.drain_post_actions(&mut client, &mut state);
+            WlSurface::on_commit(closing, &mut client, &mut state, &mut client_dispatcher);
         }
         assert_eq!(
             state
@@ -10660,14 +10651,17 @@ mod tests {
             let attached = crate::buffer_content::AttachedBuffer::resolve(&self.state, buffer)
                 .expect("test buffer");
             self.surface.ref_mut(&mut self.state).pending.buffer = Some(Some(attached));
-            let mut client_dispatcher = self.client.test_dispatcher(&mut self.dispatcher);
-            WlSurface::on_commit(
-                self.surface,
-                &mut self.client,
-                &mut self.state,
-                &mut client_dispatcher,
-            );
-            client_dispatcher.drain_post_actions(&mut self.client, &mut self.state);
+            {
+                let mut client_dispatcher = self.client.test_dispatcher(&mut self.dispatcher);
+                WlSurface::on_commit(
+                    self.surface,
+                    &mut self.client,
+                    &mut self.state,
+                    &mut client_dispatcher,
+                );
+            }
+            self.state
+                .drain_pending_buffer_releases(&mut self.dispatcher);
         }
 
         fn destroy_buffer(&mut self, buffer: Resolved<WlBufferId>) {
@@ -10682,7 +10676,6 @@ mod tests {
                     &mut client_dispatcher,
                 )
                 .unwrap();
-            client_dispatcher.drain_post_actions(&mut self.client, &mut self.state);
         }
 
         fn content_weak(
@@ -10818,7 +10811,6 @@ mod tests {
                 &mut life.state,
                 &mut client_dispatcher,
             );
-            client_dispatcher.drain_post_actions(&mut life.client, &mut life.state);
         }
         assert!(content.upgrade().is_none());
     }
@@ -11027,8 +11019,9 @@ mod tests {
                 &mut life.state,
                 &mut client_dispatcher,
             );
-            client_dispatcher.drain_post_actions(&mut life.client, &mut life.state);
         }
+        life.state
+            .drain_pending_buffer_releases(&mut life.dispatcher);
         assert!(life
             .dispatcher
             .test_has_queued_action_for::<ClientAction, _>(
@@ -11091,7 +11084,6 @@ mod tests {
     ) {
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         WlSurface::on_commit(surface, client, state, &mut client_dispatcher);
-        client_dispatcher.drain_post_actions(client, state);
     }
 
     /// A root parent (surface 1) and a synchronized subsurface child (surface 2,
@@ -13076,7 +13068,7 @@ mod tests {
     }
 
     #[test]
-    fn immediate_mapping_commit_runs_decoration_revert_and_commit_tail_without_post_actions() {
+    fn immediate_mapping_commit_runs_decoration_revert_and_commit_tail_inline() {
         let mut state = state_for_tests();
         let backend = BackendOutputRef::new(DrmId::from(91usize));
         let _output_id =

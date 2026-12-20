@@ -272,7 +272,6 @@ mod tests {
             (&*event.into_bytes()).try_into().unwrap(),
             &mut client_dispatcher,
         );
-        client_dispatcher.drain_post_actions(client, state);
     }
 
     fn closed(dispatcher: &Dispatcher, client: &Client) -> bool {

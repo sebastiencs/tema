@@ -421,7 +421,6 @@ mod tests {
         client_dispatcher.set_requester_object_id_for_tests(wire_id.into());
         let result =
             client.dispatch_request_for_tests(wire_id, state, request, &mut client_dispatcher);
-        client_dispatcher.drain_post_actions(client, state);
         result
     }
 

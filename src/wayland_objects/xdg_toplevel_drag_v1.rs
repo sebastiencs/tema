@@ -1212,7 +1212,6 @@ mod tests {
                 &mut client_dispatcher,
             )
             .unwrap();
-        client_dispatcher.drain_post_actions(&mut fix.client, &mut fix.state);
 
         assert!(fix
             .state
@@ -1679,7 +1678,6 @@ mod tests {
                 &mut client_dispatcher,
             )
             .unwrap();
-        client_dispatcher.drain_post_actions(&mut fix.client, &mut fix.state);
 
         assert!(fix
             .state
