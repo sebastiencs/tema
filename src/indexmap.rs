@@ -364,6 +364,33 @@ where
         }
     }
 
+    /// Safely borrows `N` distinct live entries mutably at once.
+    ///
+    /// Returns `None` if any key is out of bounds, stale (generation mismatch),
+    /// empty, grabbed-to-remove, or duplicates another key's slot index.
+    /// Panics with `"invalid state"` on `ValueOrEmpty::Grabbed` to match `try_get_mut`.
+    pub fn get_disjoint_mut<const N: usize>(&mut self, keys: [K; N]) -> Option<[&mut V; N]> {
+        let mut indices = [0usize; N];
+        for (i, &key) in keys.iter().enumerate() {
+            let idx = key.index() as usize;
+            let slot = self.map.get(idx)?;
+            if slot.generation != key.generation() {
+                return None;
+            }
+            match &slot.value {
+                ValueOrEmpty::Value(_) => {}
+                ValueOrEmpty::Empty { .. } | ValueOrEmpty::GrabbedToRemove => return None,
+                ValueOrEmpty::Grabbed => panic!("invalid state"),
+            }
+            indices[i] = idx;
+        }
+        let slots = self.map.get_disjoint_mut(indices).ok()?;
+        Some(slots.map(|slot| match &mut slot.value {
+            ValueOrEmpty::Value(v) => v,
+            _ => unreachable!("slot validated as Value above"),
+        }))
+    }
+
     pub fn is_grabbed(&self, key: K) -> bool {
         matches!(
             self.slot_ref(key).map(|slot| &slot.value),
@@ -434,6 +461,17 @@ impl IndexMap<ObjectId, Box<dyn Object>> {
             .and_then(|object| object.downcast_mut::<T>())
     }
 
+    pub fn try_ref_objects_mut_2<A: Object, B: Object>(
+        &mut self,
+        a: ObjectId,
+        b: ObjectId,
+    ) -> Option<(&mut A, &mut B)> {
+        let [obj_a, obj_b] = self.get_disjoint_mut([a, b])?;
+        let a = obj_a.downcast_mut::<A>()?;
+        let b = obj_b.downcast_mut::<B>()?;
+        Some((a, b))
+    }
+
     pub fn try_grab_object<T: Object>(
         self: &mut Box<Self>,
         key: ObjectId,
@@ -451,5 +489,173 @@ impl IndexMap<ObjectId, Box<dyn Object>> {
 
     pub fn grab_object<T: Object>(self: &mut Box<Self>, key: ObjectId) -> GrabbedObject<T> {
         self.try_grab_object(key).expect("invalid object type")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::{
+            clients::{Client, ClientDispatcher, RawRequest},
+            object::RequestResult,
+            protocol_generated::WaylandId,
+        },
+    };
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct TestKey {
+        index: u32,
+        generation: u32,
+    }
+
+    impl IndexMapKey for TestKey {
+        fn from_parts(index: u32, generation: u32) -> Self {
+            Self { index, generation }
+        }
+
+        fn index(self) -> u32 {
+            self.index
+        }
+
+        fn generation(self) -> u32 {
+            self.generation
+        }
+    }
+
+    struct TestObjA(u32);
+    impl Object for TestObjA {
+        fn id(&self) -> WaylandId {
+            WaylandId::from(1u32)
+        }
+
+        fn on(
+            self: GrabbedObject<Self>,
+            _client: &mut Client,
+            _state: &mut State,
+            _request: RawRequest,
+            _dispatcher: &mut ClientDispatcher,
+        ) -> RequestResult {
+            Ok(())
+        }
+    }
+
+    struct TestObjB(i32);
+    impl Object for TestObjB {
+        fn id(&self) -> WaylandId {
+            WaylandId::from(2u32)
+        }
+
+        fn on(
+            self: GrabbedObject<Self>,
+            _client: &mut Client,
+            _state: &mut State,
+            _request: RawRequest,
+            _dispatcher: &mut ClientDispatcher,
+        ) -> RequestResult {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn get_disjoint_mut_mutates_distinct_live_entries() {
+        let mut map = IndexMap::<TestKey, u32>::default();
+        let k1 = map.insert(10);
+        let k2 = map.insert(20);
+        let k3 = map.insert(30);
+
+        let [v1, v2, v3] = map.get_disjoint_mut([k1, k2, k3]).unwrap();
+        *v1 += 1;
+        *v2 += 2;
+        *v3 += 3;
+
+        assert_eq!(map[k1], 11);
+        assert_eq!(map[k2], 22);
+        assert_eq!(map[k3], 33);
+    }
+
+    #[test]
+    fn get_disjoint_mut_rejects_duplicate_key() {
+        let mut map = IndexMap::<TestKey, u32>::default();
+        let k1 = map.insert(10);
+        let k2 = map.insert(20);
+
+        assert!(map.get_disjoint_mut([k1, k1]).is_none());
+        assert!(map.get_disjoint_mut([k1, k2, k1]).is_none());
+    }
+
+    #[test]
+    fn get_disjoint_mut_rejects_missing_stale_and_grabbed_to_remove_keys() {
+        let mut map = Box::new(IndexMap::<TestKey, u32>::default());
+        let k_live = map.insert(1);
+        let k_empty = map.insert(2);
+        let k_stale = map.insert(3);
+        let k_grabbed_to_remove = map.insert(4);
+
+        assert_eq!(map.remove(k_empty), Some(2));
+        assert_eq!(map.remove(k_stale), Some(3));
+        // Reusing k_stale's slot bumps its generation, making k_stale stale.
+        let k_reused = map.insert(30);
+        assert_eq!(k_reused.index(), k_stale.index());
+        assert_ne!(k_reused.generation(), k_stale.generation());
+
+        let missing = TestKey::from_parts(999, 0);
+        assert!(map.get_disjoint_mut([k_live, missing]).is_none());
+        assert!(map.get_disjoint_mut([k_live, k_empty]).is_none());
+        assert!(map.get_disjoint_mut([k_live, k_stale]).is_none());
+
+        let _grab = map.grab(k_grabbed_to_remove);
+        assert!(map.remove_or_defer(k_grabbed_to_remove).is_none());
+        assert!(map
+            .get_disjoint_mut([k_live, k_grabbed_to_remove])
+            .is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid state")]
+    fn get_disjoint_mut_panics_on_grabbed_slot() {
+        let mut map = Box::new(IndexMap::<TestKey, u32>::default());
+        let k1 = map.insert(1);
+        let k2 = map.insert(2);
+        let _grab = map.grab(k1);
+        let _ = map.get_disjoint_mut([k1, k2]);
+    }
+
+    #[test]
+    fn try_ref_objects_mut_2_downcasts_distinct_types_and_rejects_duplicates_or_mismatches() {
+        let mut map = IndexMap::<ObjectId, Box<dyn Object>>::default();
+        let a1 = map.insert(Box::new(TestObjA(10)));
+        let a2 = map.insert(Box::new(TestObjA(20)));
+        let b1 = map.insert(Box::new(TestObjB(-5)));
+        let missing = ObjectId::from_parts(999, 0);
+
+        let (ra, rb) = map
+            .try_ref_objects_mut_2::<TestObjA, TestObjB>(a1, b1)
+            .unwrap();
+        ra.0 += 5;
+        rb.0 -= 5;
+        assert_eq!(map.try_ref_object::<TestObjA>(a1).unwrap().0, 15);
+        assert_eq!(map.try_ref_object::<TestObjB>(b1).unwrap().0, -10);
+
+        let (ra1, ra2) = map
+            .try_ref_objects_mut_2::<TestObjA, TestObjA>(a1, a2)
+            .unwrap();
+        ra1.0 += 1;
+        ra2.0 += 2;
+        assert_eq!(map.try_ref_object::<TestObjA>(a1).unwrap().0, 16);
+        assert_eq!(map.try_ref_object::<TestObjA>(a2).unwrap().0, 22);
+
+        assert!(map
+            .try_ref_objects_mut_2::<TestObjA, TestObjA>(a1, a1)
+            .is_none());
+        assert!(map
+            .try_ref_objects_mut_2::<TestObjA, TestObjA>(a1, b1)
+            .is_none());
+        assert!(map
+            .try_ref_objects_mut_2::<TestObjB, TestObjB>(a1, b1)
+            .is_none());
+        assert!(map
+            .try_ref_objects_mut_2::<TestObjA, TestObjB>(missing, b1)
+            .is_none());
     }
 }
