@@ -1,8 +1,12 @@
-use std::{collections::VecDeque, time::Instant};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::Instant,
+};
 
 use super::{
-    CompletedSubmission, DamageRegion, ExternalScanoutFb, OutputSubmission, RectI, RenderBuffer,
-    SceneItemState, SubmissionPresentationFeedback, SubmittedFrame, SurfaceKey,
+    CompletedSubmission, DamageRegion, ExternalScanoutFb, OutputSubmission, RecordedEffectState,
+    RectI, RenderBuffer, SceneItemState, SubmissionPresentationFeedback, SubmittedFrame,
+    SurfaceKey,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,15 +29,19 @@ pub(super) struct OutputPipeline {
 }
 
 #[derive(Debug, Default)]
-struct OutputPipelineCore {
+pub(super) struct OutputPipelineCore {
     phase: PipelinePhase,
     displayed_buffer_index: usize,
     render_buffer_index: usize,
     present_count: u64,
     damage_history: VecDeque<DamageRegion>,
     last_scene: Vec<SceneItemState>,
-    last_submission_had_effects: bool,
-    force_full_redraw: bool,
+    last_surface_revisions: BTreeMap<SurfaceKey, u64>,
+    last_effects: Vec<RecordedEffectState>,
+    force_full_redraw_generation: u64,
+    completed_full_redraw_generation: u64,
+    planned_full_redraw_generation: Option<u64>,
+    submitted_full_redraw_generation: Option<u64>,
     commits_stopped: bool,
     rendered_buffer_present_id: [Option<u64>; 2],
     in_flight_frame: Option<SubmittedFrame>,
@@ -69,42 +77,12 @@ impl OutputPipeline {
         displayed_buffer_index: usize,
     ) -> [RenderBuffer; 2] {
         let old = std::mem::replace(&mut self.buffers, buffers);
-        let displayed = displayed_buffer_index % 2;
-        self.core.displayed_buffer_index = displayed;
-        self.core.render_buffer_index = 1 - displayed;
-        self.core.rendered_buffer_present_id = [None, None];
-        self.core.damage_history.clear();
-        self.core.force_full_redraw = true;
+        self.core.restore_buffers_state(displayed_buffer_index);
         old
     }
 
     pub(super) fn new(buffers: [RenderBuffer; 2]) -> Self {
-        Self {
-            buffers,
-            core: OutputPipelineCore {
-                phase: PipelinePhase::Idle,
-                displayed_buffer_index: 0,
-                render_buffer_index: 1,
-                present_count: 0,
-                damage_history: VecDeque::new(),
-                last_scene: Vec::new(),
-                last_submission_had_effects: false,
-                force_full_redraw: true,
-                commits_stopped: false,
-                rendered_buffer_present_id: [None, None],
-                in_flight_frame: None,
-                displayed_external_fb: None,
-                retiring_external_fb: None,
-                displayed_cursor_slot: None,
-                retiring_cursor_slot: None,
-                next_submission_id: 1,
-                waiting_for_flip_since: None,
-                pending_damage: Vec::new(),
-                open_damage_generation: 0,
-                planned_damage_through: None,
-                submitted_damage_through: None,
-            },
-        }
+        Self { buffers, core: OutputPipelineCore::new() }
     }
 
     pub(super) fn phase(&self) -> PipelinePhase {
@@ -147,16 +125,20 @@ impl OutputPipeline {
         self.core.last_scene()
     }
 
-    pub(super) fn last_submission_had_effects(&self) -> bool {
-        self.core.last_submission_had_effects
+    pub(super) fn last_surface_revision(&self, surface: SurfaceKey) -> Option<u64> {
+        self.core.last_surface_revision(surface)
+    }
+
+    pub(super) fn core_mut(&mut self) -> &mut OutputPipelineCore {
+        &mut self.core
     }
 
     pub(super) fn force_full_redraw(&self) -> bool {
-        self.core.force_full_redraw
+        self.core.force_full_redraw()
     }
 
     pub(super) fn set_force_full_redraw(&mut self, force: bool) {
-        self.core.force_full_redraw = force;
+        self.core.set_force_full_redraw(force);
     }
 
     pub(super) fn accumulate_damage_from_age(
@@ -176,7 +158,7 @@ impl OutputPipeline {
     }
 
     pub(super) fn preserve_render_buffer_contents(&self) -> bool {
-        super::ENABLE_DAMAGE && self.core.buffer_age().is_some() && !self.core.force_full_redraw
+        self.core.preserve_render_buffer_contents()
     }
 
     pub(super) fn displayed_cursor_slot(&self) -> Option<usize> {
@@ -184,7 +166,7 @@ impl OutputPipeline {
     }
 
     pub(super) fn has_displayed_cursor_slot(&self) -> bool {
-        self.core.displayed_cursor_slot.is_some()
+        self.core.has_displayed_cursor_slot()
     }
 
     pub(super) fn is_waiting_for_flip(&self) -> bool {
@@ -213,9 +195,10 @@ impl OutputPipeline {
         output_id: Option<super::OutputId>,
         scene: Vec<SceneItemState>,
         in_frame_surfaces: Vec<SurfaceKey>,
+        surface_revisions: Vec<(SurfaceKey, u64)>,
         presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
         zero_copy: bool,
-        had_effects: bool,
+        effects: Vec<RecordedEffectState>,
         scene_build_duration: std::time::Duration,
         render_submit_duration: std::time::Duration,
         commit_duration: std::time::Duration,
@@ -228,9 +211,10 @@ impl OutputPipeline {
             output_id,
             scene,
             in_frame_surfaces,
+            surface_revisions,
             presentation_feedbacks,
             zero_copy,
-            had_effects,
+            effects,
             scene_build_duration,
             render_submit_duration,
             commit_duration,
@@ -278,6 +262,69 @@ impl OutputPipeline {
 }
 
 impl OutputPipelineCore {
+    pub(super) fn new() -> Self {
+        Self {
+            phase: PipelinePhase::Idle,
+            displayed_buffer_index: 0,
+            render_buffer_index: 1,
+            present_count: 0,
+            damage_history: VecDeque::new(),
+            last_scene: Vec::new(),
+            last_surface_revisions: BTreeMap::new(),
+            last_effects: Vec::new(),
+            force_full_redraw_generation: 1,
+            completed_full_redraw_generation: 0,
+            planned_full_redraw_generation: None,
+            submitted_full_redraw_generation: None,
+            commits_stopped: false,
+            rendered_buffer_present_id: [None, None],
+            in_flight_frame: None,
+            displayed_external_fb: None,
+            retiring_external_fb: None,
+            displayed_cursor_slot: None,
+            retiring_cursor_slot: None,
+            next_submission_id: 1,
+            waiting_for_flip_since: None,
+            pending_damage: Vec::new(),
+            open_damage_generation: 0,
+            planned_damage_through: None,
+            submitted_damage_through: None,
+        }
+    }
+
+    pub(super) fn render_buffer_index(&self) -> usize {
+        self.render_buffer_index
+    }
+
+    pub(super) fn preserve_render_buffer_contents(&self) -> bool {
+        super::ENABLE_DAMAGE && self.buffer_age().is_some() && !self.force_full_redraw()
+    }
+
+    pub(super) fn has_displayed_cursor_slot(&self) -> bool {
+        self.displayed_cursor_slot.is_some()
+    }
+
+    pub(super) fn last_surface_revision(&self, surface: SurfaceKey) -> Option<u64> {
+        self.last_surface_revisions.get(&surface).copied()
+    }
+
+    pub(super) fn restore_buffers_state(&mut self, displayed_buffer_index: usize) {
+        let displayed = displayed_buffer_index % 2;
+        self.displayed_buffer_index = displayed;
+        self.render_buffer_index = 1 - displayed;
+        self.rendered_buffer_present_id = [None, None];
+        self.damage_history.clear();
+        self.last_surface_revisions.clear();
+        self.last_effects.clear();
+        self.set_force_full_redraw(true);
+        self.planned_full_redraw_generation = None;
+        self.submitted_full_redraw_generation = None;
+    }
+
+    pub(super) fn last_effects(&self) -> &[RecordedEffectState] {
+        &self.last_effects
+    }
+
     fn phase(&self) -> PipelinePhase {
         self.phase
     }
@@ -318,7 +365,9 @@ impl OutputPipelineCore {
             }
         }
         self.phase = PipelinePhase::Idle;
-        self.force_full_redraw = true;
+        self.set_force_full_redraw(true);
+        self.planned_full_redraw_generation = None;
+        self.submitted_full_redraw_generation = None;
         self.waiting_for_flip_since = None;
         self.submitted_damage_through = None;
     }
@@ -339,7 +388,7 @@ impl OutputPipelineCore {
         });
     }
 
-    fn snapshot_pending_damage(&mut self) -> DamageRegion {
+    pub(super) fn snapshot_pending_damage(&mut self) -> DamageRegion {
         let through = self.open_damage_generation;
         let mut region = DamageRegion::new();
         for entry in &self.pending_damage {
@@ -349,6 +398,7 @@ impl OutputPipelineCore {
         }
         self.open_damage_generation = self.open_damage_generation.saturating_add(1);
         self.planned_damage_through = Some(through);
+        self.planned_full_redraw_generation = Some(self.force_full_redraw_generation);
         region
     }
 
@@ -366,7 +416,7 @@ impl OutputPipelineCore {
         }
     }
 
-    fn accumulate_damage_from_age(
+    pub(super) fn accumulate_damage_from_age(
         &self,
         mut damage: DamageRegion,
         output_bounds: RectI,
@@ -379,7 +429,7 @@ impl OutputPipelineCore {
             damage.add_rect(output_bounds);
             return damage;
         };
-        if age == 0 || self.force_full_redraw {
+        if age == 0 || self.force_full_redraw() {
             damage.add_rect(output_bounds);
             return damage;
         }
@@ -395,9 +445,25 @@ impl OutputPipelineCore {
 
     fn mark_frame_idle(&mut self) {
         self.phase = PipelinePhase::Idle;
+        self.planned_full_redraw_generation = None;
     }
 
-    fn buffer_age(&self) -> Option<usize> {
+    pub(super) fn force_full_redraw(&self) -> bool {
+        self.force_full_redraw_generation > self.completed_full_redraw_generation
+    }
+
+    fn set_force_full_redraw(&mut self, force: bool) {
+        if force {
+            self.force_full_redraw_generation = self
+                .force_full_redraw_generation
+                .saturating_add(1)
+                .max(self.completed_full_redraw_generation.saturating_add(1));
+        } else {
+            self.completed_full_redraw_generation = self.force_full_redraw_generation;
+        }
+    }
+
+    pub(super) fn buffer_age(&self) -> Option<usize> {
         let last_presented = self.rendered_buffer_present_id[self.render_buffer_index]?;
         let age = self
             .present_count
@@ -406,7 +472,7 @@ impl OutputPipelineCore {
         usize::try_from(age).ok()
     }
 
-    fn last_scene(&self) -> &[SceneItemState] {
+    pub(super) fn last_scene(&self) -> &[SceneItemState] {
         &self.last_scene
     }
 
@@ -415,11 +481,11 @@ impl OutputPipelineCore {
         self.retiring_external_fb = None;
     }
 
-    fn is_waiting_for_flip(&self) -> bool {
+    pub(super) fn is_waiting_for_flip(&self) -> bool {
         matches!(self.phase, PipelinePhase::WaitingForFlip)
     }
 
-    fn allocate_submission_id(&mut self) -> u64 {
+    pub(super) fn allocate_submission_id(&mut self) -> u64 {
         let id = if self.next_submission_id == 0 { 1 } else { self.next_submission_id };
         self.next_submission_id = id.wrapping_add(1);
         if self.next_submission_id == 0 {
@@ -438,16 +504,23 @@ impl OutputPipelineCore {
         })
     }
 
-    fn mark_frame_submitted(&mut self, frame: SubmittedFrame) {
+    pub(super) fn mark_frame_submitted(&mut self, frame: SubmittedFrame) {
         self.phase = PipelinePhase::WaitingForFlip;
         self.waiting_for_flip_since = Some(Instant::now());
         self.in_flight_frame = Some(frame);
         self.submitted_damage_through = self.planned_damage_through;
+        self.submitted_full_redraw_generation = Some(
+            self.planned_full_redraw_generation
+                .unwrap_or(self.force_full_redraw_generation),
+        );
         self.retiring_external_fb = self.displayed_external_fb.take();
         self.retiring_cursor_slot = self.displayed_cursor_slot.take();
     }
 
-    fn finish_page_flip(&mut self, submission_token: u64) -> Option<CompletedSubmission> {
+    pub(super) fn finish_page_flip(
+        &mut self,
+        submission_token: u64,
+    ) -> Option<CompletedSubmission> {
         if self.in_flight_submission_id() != Some(submission_token) {
             return None;
         }
@@ -472,10 +545,22 @@ impl OutputPipelineCore {
                     self.damage_history.pop_back();
                 }
                 self.last_scene = submission.scene.clone();
-                self.last_submission_had_effects = submission.had_effects;
+                self.last_surface_revisions =
+                    submission.surface_revisions.iter().copied().collect();
+                self.last_effects = submission.effects.clone();
                 self.displayed_external_fb = None;
                 self.displayed_cursor_slot = cursor_slot;
-                self.force_full_redraw = false;
+                let submitted_gen = self.submitted_full_redraw_generation.take();
+                if let Some(generation) = submitted_gen {
+                    self.completed_full_redraw_generation =
+                        self.completed_full_redraw_generation.max(generation);
+                    if self
+                        .planned_full_redraw_generation
+                        .is_some_and(|planned| planned <= generation)
+                    {
+                        self.planned_full_redraw_generation = None;
+                    }
+                }
                 self.retire_submitted_pending_damage();
                 Some(CompletedSubmission { submission, damage_blob })
             }
@@ -485,10 +570,14 @@ impl OutputPipelineCore {
                 cursor_slot,
                 cursor_release_tokens: _,
             }) => {
-                self.force_full_redraw = true;
+                self.submitted_full_redraw_generation = None;
+                self.planned_full_redraw_generation = None;
+                self.set_force_full_redraw(true);
                 self.retire_submitted_pending_damage();
                 self.last_scene = submission.scene.clone();
-                self.last_submission_had_effects = false;
+                self.last_surface_revisions =
+                    submission.surface_revisions.iter().copied().collect();
+                self.last_effects.clear();
                 self.displayed_external_fb = Some(scanout);
                 self.displayed_cursor_slot = cursor_slot;
                 self.rendered_buffer_present_id = [None, None];
@@ -507,6 +596,7 @@ impl OutputPipelineCore {
     ) -> (Vec<SubmissionPresentationFeedback>, Option<u64>) {
         self.phase = PipelinePhase::Idle;
         self.waiting_for_flip_since = None;
+        self.submitted_full_redraw_generation = None;
         let Some(in_flight) = self.in_flight_frame.take() else {
             if self.displayed_external_fb.is_none() {
                 self.displayed_external_fb = self.retiring_external_fb.take();
@@ -551,9 +641,10 @@ mod tests {
             output_id: None,
             scene: Vec::new(),
             in_frame_surfaces: Vec::new(),
+            surface_revisions: Vec::new(),
             presentation_feedbacks: Vec::new(),
             zero_copy: false,
-            had_effects: false,
+            effects: Vec::new(),
             scene_build_duration: std::time::Duration::ZERO,
             render_submit_duration: std::time::Duration::ZERO,
             commit_duration: std::time::Duration::ZERO,
@@ -568,7 +659,8 @@ mod tests {
         let mut core = OutputPipelineCore {
             phase: PipelinePhase::Idle,
             render_buffer_index: 1,
-            force_full_redraw: true,
+            force_full_redraw_generation: 1,
+            completed_full_redraw_generation: 0,
             next_submission_id: 1,
             ..Default::default()
         };
@@ -589,11 +681,11 @@ mod tests {
     fn stopping_commits_blocks_render_and_marks_a_full_redraw() {
         let mut core = OutputPipelineCore::default();
         core.phase = PipelinePhase::WaitingForFlip;
-        core.force_full_redraw = false;
+        core.set_force_full_redraw(false);
         core.commits_stopped = true;
         core.mark_render_failed();
         assert_eq!(core.phase(), PipelinePhase::Idle);
-        assert!(core.force_full_redraw);
+        assert!(core.force_full_redraw());
         assert!(!core.begin_render());
     }
 
@@ -602,7 +694,8 @@ mod tests {
         let mut core = OutputPipelineCore {
             phase: PipelinePhase::Idle,
             render_buffer_index: 1,
-            force_full_redraw: true,
+            force_full_redraw_generation: 1,
+            completed_full_redraw_generation: 0,
             next_submission_id: 1,
             ..Default::default()
         };
@@ -712,7 +805,8 @@ mod tests {
         let pending = rect(20, 0, 10, 10);
         let history = rect(40, 0, 10, 10);
         let mut core = OutputPipelineCore {
-            force_full_redraw: false,
+            force_full_redraw_generation: 0,
+            completed_full_redraw_generation: 0,
             present_count: 2,
             rendered_buffer_present_id: [Some(1), None],
             ..Default::default()
@@ -745,7 +839,8 @@ mod tests {
         let mut core = OutputPipelineCore {
             phase: PipelinePhase::Idle,
             render_buffer_index: 1,
-            force_full_redraw: true,
+            force_full_redraw_generation: 1,
+            completed_full_redraw_generation: 0,
             next_submission_id: 1,
             ..Default::default()
         };
@@ -940,5 +1035,126 @@ mod tests {
         submitted.mark_render_failed();
         assert_eq!(submitted.displayed_cursor_slot, Some(1));
         assert_eq!(submitted.phase(), PipelinePhase::Idle);
+    }
+
+    #[test]
+    fn force_full_redraw_queued_during_in_flight_flip_survives_flip_completion() {
+        let mut core = OutputPipelineCore {
+            phase: PipelinePhase::Idle,
+            render_buffer_index: 1,
+            force_full_redraw_generation: 1,
+            completed_full_redraw_generation: 0,
+            next_submission_id: 1,
+            ..Default::default()
+        };
+        assert!(core.force_full_redraw());
+
+        assert!(core.begin_render());
+        let _ = core.snapshot_pending_damage();
+        let id1 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 1,
+            damage: DamageRegion::new(),
+            submission: test_submission(id1),
+            damage_blob: None,
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+        });
+
+        // A new full-redraw request arrives while flip 1 is in flight.
+        core.set_force_full_redraw(true);
+        assert!(core.finish_page_flip(id1).is_some());
+        assert!(core.force_full_redraw());
+
+        assert!(core.begin_render());
+        let _ = core.snapshot_pending_damage();
+        let id2 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 0,
+            damage: DamageRegion::new(),
+            submission: test_submission(id2),
+            damage_blob: None,
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id2).is_some());
+        assert!(!core.force_full_redraw());
+    }
+
+    #[test]
+    fn force_full_redraw_between_snapshot_and_submit_and_restore_buffers_clear_state() {
+        let surface_key = |id: u32| {
+            crate::clients::Resolved::new(
+                crate::clients::ClientId::from_raw(1),
+                crate::protocol_generated::WlSurfaceId::from(id),
+                crate::state::ObjectId::from(id as usize),
+            )
+        };
+        let surf_a = surface_key(10);
+        let surf_b = surface_key(11);
+        let effect = RecordedEffectState {
+            phase: crate::render::FramePhase::Overlay,
+            after_texture_count: 0,
+            element: crate::render::EffectElement::DimOverlay {
+                clip: crate::state::RootSurfaceClip::new(
+                    rect(0, 0, 10, 10),
+                    0,
+                    crate::config::RoundingPower::DEFAULT,
+                ),
+                alpha: 128,
+            },
+        };
+
+        let mut core = OutputPipelineCore::new();
+        assert!(core.begin_render());
+        let _ = core.snapshot_pending_damage();
+        let id1 = core.allocate_submission_id();
+        let mut sub1 = test_submission(id1);
+        sub1.surface_revisions = vec![(surf_a, 10), (surf_b, 20)];
+        sub1.effects = vec![effect.clone()];
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 1,
+            damage: DamageRegion::new(),
+            submission: sub1,
+            damage_blob: None,
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id1).is_some());
+        assert!(!core.force_full_redraw());
+        assert_eq!(core.last_surface_revision(surf_a), Some(10));
+        assert_eq!(core.last_surface_revision(surf_b), Some(20));
+        assert_eq!(core.last_effects().len(), 1);
+
+        // Full-redraw request arriving between snapshot_pending_damage() and
+        // mark_frame_submitted() must survive finish_page_flip(), and finish_page_flip()
+        // must replace (not merge) last_surface_revisions.
+        assert!(core.begin_render());
+        let _ = core.snapshot_pending_damage();
+        core.set_force_full_redraw(true);
+        let id2 = core.allocate_submission_id();
+        let mut sub2 = test_submission(id2);
+        sub2.surface_revisions = vec![(surf_a, 11)];
+        sub2.effects = vec![effect];
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 0,
+            damage: DamageRegion::new(),
+            submission: sub2,
+            damage_blob: None,
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id2).is_some());
+        assert!(core.force_full_redraw());
+        assert_eq!(core.last_surface_revision(surf_a), Some(11));
+        assert_eq!(core.last_surface_revision(surf_b), None);
+        assert_eq!(core.last_effects().len(), 1);
+
+        // restore_buffers clears cached surface revisions and effects and forces full redraw.
+        core.restore_buffers_state(0);
+        assert_eq!(core.last_surface_revision(surf_a), None);
+        assert!(core.last_surface_revisions.is_empty());
+        assert!(core.last_effects().is_empty());
+        assert!(core.force_full_redraw());
     }
 }
