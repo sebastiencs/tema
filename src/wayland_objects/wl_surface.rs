@@ -7262,6 +7262,10 @@ mod tests {
             let mut surface = state.objects.grab_object::<WlSurface>(surface_object_id);
             surface.on_commit(client, state, &mut client_dispatcher);
         }
+        let root_surface = root(state, surface_object_id);
+        if let Some(managed) = state.managed_window_mut(root_surface) {
+            managed.lifecycle_animation.settle_idle();
+        }
         surface_object_id
     }
 

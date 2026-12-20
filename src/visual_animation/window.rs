@@ -512,6 +512,10 @@ impl WindowGeometryAnimation {
         self.position.active || self.size.active
     }
 
+    pub fn has_pending(self) -> bool {
+        self.pending.is_some()
+    }
+
     /// The animation is at rest at a goal other than `committed`.
     ///
     /// False while unarmed, while a goal is pending, while either axis is
@@ -541,6 +545,17 @@ impl WindowGeometryAnimation {
                 motion = WindowGeometryMotion::Relocation;
             }
         }
+        if motion == WindowGeometryMotion::Warp {
+            let goal = WindowBox::from_rect(rect);
+            self.pending = None;
+            self.opening_pose = false;
+            self.introduced = None;
+            self.position.warp(goal.x, goal.y);
+            self.size.warp(goal.width, goal.height);
+            self.position_class = PositionClass::Layout;
+            self.armed = true;
+            return;
+        }
         if self.armed && self.pending.is_none() && self.goal_is(rect) {
             let settled = !self.position.active && !self.size.active;
             if motion != WindowGeometryMotion::Warp || settled {
@@ -548,6 +563,36 @@ impl WindowGeometryAnimation {
             }
         }
         self.pending = Some(PendingGeometry { rect, motion });
+    }
+
+    /// Synchronize a client-committed floating rect:
+    /// - If settled away from `committed`, snaps synchronously (`Warp`).
+    /// - If a goal is still pending (e.g. unstarted `opening_pose`), updates `pending.rect` in place.
+    /// - If actively animating toward a different goal, retargets smoothly (`Layout`).
+    /// Returns `true` if the animation state changed.
+    pub fn retarget_floating_commit(&mut self, committed: RectI) -> bool {
+        if committed.width <= 0 || committed.height <= 0 {
+            return false;
+        }
+        if self.settled_away_from(committed) {
+            self.set_goal(committed, WindowGeometryMotion::Warp);
+            return true;
+        }
+        if let Some(pending) = self.pending.as_mut() {
+            if pending.rect != committed {
+                pending.rect = committed;
+                return true;
+            }
+            return false;
+        }
+        if self.armed
+            && (self.position.active || self.size.active || self.opening_pose)
+            && !self.goal_is(committed)
+        {
+            self.set_goal(committed, WindowGeometryMotion::Layout);
+            return true;
+        }
+        false
     }
 
     pub fn goal_rect(self) -> Option<RectI> {
@@ -1224,5 +1269,72 @@ mod tests {
         );
         assert_eq!(geometry.visual_rect(), Some(rect(160, 200, 80, 60)));
         assert_eq!(geometry.goal_rect(), Some(rect(300, 200, 80, 60)));
+    }
+
+    #[test]
+    fn warp_applies_synchronously_in_set_goal_without_waiting_for_advance() {
+        let now = Instant::now();
+        let mut geometry = WindowGeometryAnimation::unarmed();
+        let initial = rect(10, 20, 100, 80);
+        geometry.set_goal(initial, WindowGeometryMotion::Layout);
+        geometry.advance(now, linear(100), linear(100));
+        assert_eq!(geometry.visual_rect(), Some(initial));
+
+        let new_rect = rect(40, 60, 150, 120);
+        geometry.set_goal(new_rect, WindowGeometryMotion::Warp);
+        assert_eq!(geometry.visual_rect(), Some(new_rect));
+        assert_eq!(geometry.goal_rect(), Some(new_rect));
+        assert!(!geometry.has_pending());
+        assert!(!geometry.is_active());
+    }
+
+    #[test]
+    fn retarget_floating_commit_updates_pending_opening_and_active_animation_without_stretching() {
+        let now = Instant::now();
+        // 1. Pending opening goal updates in place and keeps wants_opening_pose().
+        let mut opening = WindowGeometryAnimation::unarmed();
+        opening.set_goal(rect(100, 100, 80, 60), WindowGeometryMotion::Layout);
+        opening.arm_opening_pose();
+        assert!(opening.has_pending());
+        assert!(opening.wants_opening_pose());
+        let resized = rect(100, 100, 120, 90);
+        assert!(opening.retarget_floating_commit(resized));
+        assert!(opening.wants_opening_pose());
+        assert_eq!(opening.goal_rect(), Some(resized));
+        assert!(!opening.retarget_floating_commit(resized));
+
+        // 2. Active animation retargets to new committed size and settles at the new committed size.
+        opening.advance_with_introduction(
+            now,
+            linear(100),
+            linear(100),
+            Some(intro(AnimationStyle::Popin { percent: 50 }, None, 100)),
+        );
+        assert!(opening.is_active());
+        let mid_commit = rect(100, 100, 160, 120);
+        assert!(opening.retarget_floating_commit(mid_commit));
+        opening.advance_with_introduction(
+            now + Duration::from_millis(20),
+            linear(100),
+            linear(100),
+            None,
+        );
+        assert!(opening.is_active());
+        opening.advance_with_introduction(
+            now + Duration::from_millis(120),
+            linear(100),
+            linear(100),
+            None,
+        );
+        assert!(!opening.is_active());
+        assert_eq!(opening.visual_rect(), Some(mid_commit));
+        assert_eq!(opening.goal_rect(), Some(mid_commit));
+
+        // 3. Settled away warps immediately.
+        let later = rect(100, 100, 200, 150);
+        assert!(opening.retarget_floating_commit(later));
+        assert!(!opening.is_active());
+        assert!(!opening.has_pending());
+        assert_eq!(opening.visual_rect(), Some(later));
     }
 }

@@ -313,6 +313,18 @@ impl FrameClock {
         self.latest_render_start
     }
 
+    /// Predict the next presentation timestamp at or after `now`, even when `pending_work` is false
+    /// (e.g. immediately after `FrameCompleted` when dispatching `KickOutput`).
+    pub fn predict_next_present(&self, now: Instant) -> Instant {
+        predict_next_present_parts(
+            self.next_target_present,
+            self.mode,
+            self.nominal_refresh_millihz,
+            self.last_present,
+            now,
+        )
+    }
+
     pub fn refresh_is_constant(&self) -> bool {
         !matches!(self.mode, FrameClockMode::Variable) || !self.vrr_enabled
     }
@@ -628,6 +640,49 @@ fn refresh_interval(refresh_millihz: u32) -> Duration {
         return Duration::from_millis(16);
     }
     Duration::from_nanos((1_000_000_000_000u64 / u64::from(refresh_millihz)).max(1))
+}
+
+fn predict_next_present_parts(
+    target_present: Option<Instant>,
+    mode: FrameClockMode,
+    nominal_refresh_millihz: u32,
+    last_present: Option<PresentSample>,
+    now: Instant,
+) -> Instant {
+    if let Some(target) = target_present.filter(|t| *t >= now) {
+        return target;
+    }
+    if nominal_refresh_millihz > 0 {
+        let interval = refresh_interval(nominal_refresh_millihz);
+        if mode == FrameClockMode::Fixed {
+            if let Some(last) = last_present {
+                if last.present_time >= now {
+                    return last.present_time.checked_add(interval).unwrap_or(now);
+                }
+                let elapsed = now.saturating_duration_since(last.present_time);
+                let steps = (elapsed.as_nanos() / interval.as_nanos().max(1)) as u64 + 1;
+                let advance = Duration::from_nanos(
+                    (u128::from(steps) * interval.as_nanos()).min(u128::from(u64::MAX)) as u64,
+                );
+                return last.present_time.checked_add(advance).unwrap_or(now);
+            }
+        }
+        return now + interval;
+    }
+    now
+}
+
+pub(crate) fn predict_next_present_from_snapshot(
+    clock: &FrameClockStateSnapshot,
+    now: Instant,
+) -> Instant {
+    predict_next_present_parts(
+        clock.target_present,
+        clock.mode,
+        clock.nominal_refresh_millihz,
+        clock.last_present,
+        now,
+    )
 }
 
 fn max_instant(lhs: Instant, rhs: Instant) -> Instant {
@@ -1124,5 +1179,47 @@ mod tests {
         let decision = clock.decide(now);
         assert_eq!(clock.snapshot().missed_frames, 0);
         assert!(decision.target_present > Some(now));
+    }
+
+    #[test]
+    fn predict_next_present_advances_fixed_vblank_cadence_and_uses_target_when_present() {
+        let base = Instant::now();
+        let mut clock = FrameClock::new();
+        clock.update_mode(FrameClockMode::Fixed, 60_000);
+        let interval = refresh_interval(60_000);
+
+        // Without last_present or target_present, returns now + interval.
+        assert_eq!(clock.predict_next_present(base), base + interval);
+
+        // With last_present and pending_work == false, steps forward on fixed cadence.
+        clock.notify_presented(presented_at(base));
+        assert!(!clock.pending_work());
+        assert_eq!(clock.predict_next_present(base), base + interval);
+        assert_eq!(
+            clock.predict_next_present(base + interval + Duration::from_millis(2)),
+            base + Duration::from_nanos((2 * interval.as_nanos()) as u64)
+        );
+        // Snapshot helper matches FrameClock::predict_next_present.
+        let snap = clock.snapshot();
+        assert_eq!(
+            predict_next_present_from_snapshot(&snap, base + interval + Duration::from_millis(2)),
+            base + Duration::from_nanos((2 * interval.as_nanos()) as u64)
+        );
+
+        // When target_present >= now, target_present wins.
+        let explicit_target = base + Duration::from_millis(7);
+        clock.request_frame(RequestFrameReason::Damage);
+        clock.next_target_present = Some(explicit_target);
+        assert_eq!(clock.predict_next_present(base), explicit_target);
+        assert_eq!(predict_next_present_from_snapshot(&clock.snapshot(), base), explicit_target);
+
+        // Variable mode without target_present >= now uses now + interval.
+        clock.consume_pending_work();
+        clock.update_mode(FrameClockMode::Variable, 120_000);
+        assert_eq!(clock.predict_next_present(base), base + refresh_interval(120_000));
+
+        // 0 Hz returns now.
+        clock.nominal_refresh_millihz = 0;
+        assert_eq!(clock.predict_next_present(base), base);
     }
 }

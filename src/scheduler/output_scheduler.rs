@@ -495,8 +495,10 @@ impl OutputScheduler {
                 self.clock.notify_no_present(Instant::now());
             }
         }
+        let sample_at = Some(self.clock.predict_next_present(Instant::now()));
         dispatcher.dispatch(crate::drm::VisualAnimationPumpAction::KickOutput {
             output_id: self.output_id,
+            sample_at,
         });
         self.try_dispatch_render(dispatcher);
         self.arm_from_clock(dispatcher);

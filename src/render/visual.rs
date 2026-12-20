@@ -455,6 +455,14 @@ impl RectMapping {
     pub fn unmap_point(self, point: (f64, f64)) -> (f64, f64) {
         unmap_layout_point(self.logical, self.visual, point)
     }
+
+    pub fn is_pure_translation(self) -> bool {
+        self.logical.width == self.visual.width && self.logical.height == self.visual.height
+    }
+
+    pub fn translation(self) -> (i32, i32) {
+        (self.visual.x.saturating_sub(self.logical.x), self.visual.y.saturating_sub(self.logical.y))
+    }
 }
 
 /// Logical-to-visual rectangles for one window.

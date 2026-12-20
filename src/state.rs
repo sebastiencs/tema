@@ -1329,6 +1329,41 @@ fn workspace_transition_direction(
     }
 }
 
+fn transition_side_animation(
+    animations: &crate::animation_config::AnimationsConfig,
+    transition: WorkspaceGroupTransition,
+    workspace_id: WorkspaceId,
+) -> crate::animation_config::ResolvedAnimation {
+    let showing_incoming = transition.goal() == crate::visual_animation::UnitValue::ONE;
+    if workspace_id == transition.from_workspace() {
+        if showing_incoming {
+            animations.workspace_out()
+        } else {
+            animations.workspace_in()
+        }
+    } else if showing_incoming {
+        animations.workspace_in()
+    } else {
+        animations.workspace_out()
+    }
+}
+
+fn transition_workspace_pose(
+    animations: &crate::animation_config::AnimationsConfig,
+    transition: WorkspaceGroupTransition,
+    workspace_id: WorkspaceId,
+) -> (f64, crate::visual_animation::UnitValue) {
+    let (mut offset, mut alpha) = transition.normalized_offset_and_alpha(workspace_id);
+    let side_anim = transition_side_animation(animations, transition, workspace_id);
+    if !side_anim.slides() && !transition.from_swipe() {
+        offset = 0.0;
+    }
+    if !side_anim.fades() {
+        alpha = crate::visual_animation::UnitValue::ONE;
+    }
+    (offset, alpha)
+}
+
 /// Why [`State::output_tearing_candidate`] found no window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TearingCandidateDenial {
@@ -2040,7 +2075,7 @@ impl State {
 
     /// Install a tracking slide from the active workspace of the active output's
     /// group to its neighbor in `direction` (wrapping like `activate_adjacent_workspace`).
-    /// A running non-tracking slide is snapped to its end first.
+    /// A running non-tracking transition hands off its current pose to the swipe.
     pub(crate) fn begin_workspace_swipe(
         &mut self,
         seat: crate::seats::SeatId,
@@ -2064,13 +2099,10 @@ impl State {
         if len <= 1 {
             return None;
         }
-        if let Some(transition) = group.transition {
-            if transition.is_tracking() {
-                return None;
-            }
-            // `active_workspace` already is the running slide's destination.
-            group.transition = None;
-        }
+        let existing_transition = match group.transition {
+            Some(transition) if transition.is_tracking() => return None,
+            other => other,
+        };
         let index = group
             .workspaces
             .iter()
@@ -2079,7 +2111,20 @@ impl State {
             WorkspaceTransitionDirection::Next => (index + 1) % len,
             WorkspaceTransitionDirection::Previous => (index + len - 1) % len,
         }];
-        group.transition = Some(WorkspaceGroupTransition::tracking(from, to, direction));
+        group.transition = Some(match existing_transition {
+            Some(existing) => {
+                let (start_offset, start_alpha) =
+                    transition_workspace_pose(&self.config.animations, existing, from);
+                WorkspaceGroupTransition::tracking_interrupted(
+                    from,
+                    to,
+                    direction,
+                    start_offset,
+                    start_alpha,
+                )
+            }
+            None => WorkspaceGroupTransition::tracking(from, to, direction),
+        });
         Some(WorkspaceSwipeStart { group_id, from, to })
     }
 
@@ -2204,20 +2249,13 @@ impl State {
             .map(|bounds| bounds.width)
             .unwrap_or(0);
         let mut motion = transition.motion_for(workspace_id, width);
-        let showing_incoming = transition.goal() == crate::visual_animation::UnitValue::ONE;
-        let fades = if workspace_id == transition.from_workspace() {
-            if showing_incoming {
-                self.config.animations.workspace_out().fades()
-            } else {
-                self.config.animations.workspace_in().fades()
-            }
-        } else if showing_incoming {
-            self.config.animations.workspace_in().fades()
-        } else {
-            self.config.animations.workspace_out().fades()
-        };
-        if !fades {
+        let side_anim =
+            transition_side_animation(&self.config.animations, transition, workspace_id);
+        if !side_anim.fades() {
             motion.alpha = u8::MAX;
+        }
+        if !side_anim.slides() && !transition.from_swipe() {
+            motion.translation_x = 0;
         }
         motion
     }
@@ -2260,7 +2298,20 @@ impl State {
             }
         }
         let direction = workspace_transition_direction(group, previous, next);
-        group.transition = Some(WorkspaceGroupTransition::pending(previous, next, direction));
+        group.transition = Some(match group.transition {
+            Some(existing) => {
+                let (start_offset, start_alpha) =
+                    transition_workspace_pose(&self.config.animations, existing, previous);
+                WorkspaceGroupTransition::interrupted(
+                    previous,
+                    next,
+                    direction,
+                    start_offset,
+                    start_alpha,
+                )
+            }
+            None => WorkspaceGroupTransition::pending(previous, next, direction),
+        });
     }
 
     fn clear_invalid_workspace_transition(&mut self, group_id: WorkspaceGroupId) {
@@ -2680,14 +2731,12 @@ impl State {
         else {
             return false;
         };
-        let Some(managed) = self.managed_window_state(window) else {
+        let Some(managed) = self.managed_window_state_mut(window) else {
             return false;
         };
-        if !managed.geometry_animation.settled_away_from(committed) {
-            return false;
-        }
-        self.sync_window_geometry_goal(window, WindowGeometryMotion::Warp);
-        true
+        managed
+            .geometry_animation
+            .retarget_floating_commit(committed)
     }
 
     /// Remember the frame's right and bottom edges when a floating resize drags the left or top.
@@ -3398,25 +3447,71 @@ impl State {
         {
             return false;
         }
-        if root
-            .try_ref(self)
-            .is_some_and(|surface| surface.has_xwayland_role())
-        {
+        let xdg_id = if !self.objects.is_grabbed(root.object_id()) {
+            let Some(surface) = root.try_ref(self) else {
+                return false;
+            };
+            if surface.has_xwayland_role() {
+                return false;
+            }
+            surface.xdg_surface()
+        } else {
+            let Some(role) = self
+                .window_for_root(root)
+                .and_then(|window| self.window_role_object(window))
+            else {
+                return false;
+            };
+            if self.objects.is_grabbed(role) {
+                return false;
+            }
+            self.objects
+                .try_ref_object::<crate::wayland_objects::xdg_surface::xdg_toplevel::XdgToplevel>(
+                    role,
+                )
+                .map(|toplevel| toplevel.xdg_surface())
+        };
+        let Some(xdg_id) = xdg_id else {
+            return false;
+        };
+        if self.objects.is_grabbed(xdg_id.object_id()) {
             return false;
         }
+        let Some(xdg_surface) = xdg_id.try_ref(self) else {
+            return false;
+        };
         let committed = self
             .geometry_for_mapping(root)
             .and_then(|geometry| geometry.logical_window_local)
             .map(|rect| (rect.width, rect.height))
             .unwrap_or((0, 0));
-        let xdg_id = root.try_ref(self).and_then(|surface| surface.xdg_surface());
-        let Some(xdg_id) = xdg_id else {
-            return false;
-        };
-        let Some(xdg_surface) = xdg_id.try_ref(self) else {
-            return false;
-        };
         xdg_surface.size_request_pending(committed)
+    }
+
+    pub(crate) fn workspace_translation_x_for_root(
+        &self,
+        root: Resolved<WlSurfaceId>,
+        reference_point: Option<(f64, f64)>,
+    ) -> i32 {
+        let Some(workspace_id) = self.root_surface_workspace(root) else {
+            return 0;
+        };
+        let Some(group_id) = self
+            .workspaces
+            .try_get(workspace_id)
+            .and_then(|workspace| workspace.group)
+        else {
+            return 0;
+        };
+        let Some(output_id) = reference_point
+            .and_then(|(x, y)| self.output_at_point(x.round() as i32, y.round() as i32))
+            .filter(|id| self.workspace_group_for_output(*id) == Some(group_id))
+            .or_else(|| self.workspace_output_id(workspace_id))
+        else {
+            return 0;
+        };
+        self.workspace_motion_for_output(output_id, Some(workspace_id))
+            .translation_x
     }
 
     /// Pointer position in the root's logical layout space.
@@ -3432,10 +3527,11 @@ impl State {
             return pointer;
         }
         let root = self.root_surface_for_surface(surface).unwrap_or(surface);
-        let Some(content) = self.window_render_mapping(root).content else {
-            return pointer;
-        };
-        content.unmap_point(pointer)
+        let tx = self.workspace_translation_x_for_root(root, Some(pointer));
+        let workspace_local = (pointer.0 - f64::from(tx), pointer.1);
+        self.window_render_mapping(root)
+            .content
+            .map_or(workspace_local, |content| content.unmap_point(workspace_local))
     }
 
     /// Global cursor position for a point already expressed in logical layout space.
@@ -3448,10 +3544,12 @@ impl State {
             return logical_pointer;
         }
         let root = self.root_surface_for_surface(surface).unwrap_or(surface);
-        let Some(content) = self.window_render_mapping(root).content else {
-            return logical_pointer;
-        };
-        content.map_point(logical_pointer)
+        let mapped = self
+            .window_render_mapping(root)
+            .content
+            .map_or(logical_pointer, |content| content.map_point(logical_pointer));
+        let tx = self.workspace_translation_x_for_root(root, Some(mapped));
+        (mapped.0 + f64::from(tx), mapped.1)
     }
 
     pub fn root_surface_visual_damage_rect(&self, surface: Resolved<WlSurfaceId>) -> Option<RectI> {
@@ -3459,6 +3557,46 @@ impl State {
             .map(|visual| visual.influence_bounds())
             .or_else(|| self.root_surface_surface_bounds_global(surface))
             .or_else(|| self.root_surface_content_rect_global(surface))
+    }
+
+    pub(crate) fn has_pending_visual_animation_work(&self) -> bool {
+        !self.closing_snapshots.is_empty()
+            || self
+                .workspace_groups
+                .iter()
+                .any(|(_, group)| group.transition.is_some())
+            || self
+                .seats
+                .iter()
+                .any(|(_, seat)| !seat.tiled_resize_snap_windows.is_empty())
+            || self.managed_window_states().any(|(window, managed)| {
+                managed.focus_animation.is_active()
+                    || managed.lifecycle_animation.is_active()
+                    || managed.geometry_animation.is_active()
+                    || managed.geometry_animation.has_pending()
+                    || self.window_root_surface(window).is_some_and(|surface| {
+                        managed.focus_animation.current() != self.focus_visual_base(surface)
+                    })
+            })
+    }
+
+    pub(crate) fn predicted_present_for_output(
+        &self,
+        output_id: OutputId,
+        now: Instant,
+    ) -> Instant {
+        self.frame_scheduler
+            .get(&output_id)
+            .map(|snap| {
+                crate::scheduler::frame_clock::predict_next_present_from_snapshot(&snap.clock, now)
+            })
+            .unwrap_or(now)
+    }
+
+    pub(crate) fn predicted_present_for_kick(&self, now: Instant) -> Instant {
+        self.active_output_id()
+            .map(|output_id| self.predicted_present_for_output(output_id, now))
+            .unwrap_or(now)
     }
 
     pub fn advance_visual_animations(&mut self, now: Instant) -> VisualAnimationAdvance {
@@ -3470,16 +3608,35 @@ impl State {
         output_id: OutputId,
         now: Instant,
     ) -> VisualAnimationAdvance {
+        if !self.has_pending_visual_animation_work() {
+            return VisualAnimationAdvance::default();
+        }
         let Some(output_bounds) = self.output_bounds(output_id) else {
             return VisualAnimationAdvance::default();
         };
         let included_surfaces = self
             .managed_windows()
             .map(|(surface, _)| surface)
-            .filter(|surface| {
-                self.root_surface_motion_bounds(*surface)
-                    .is_some_and(|rect| rect.intersects(output_bounds))
+            .filter(|surface| match self.root_surface_motion_bounds(*surface) {
+                Some(rect) => {
+                    rect.intersects(output_bounds)
+                        || self.outputs_intersecting_rect(rect).is_empty()
+                }
+                None => true,
             })
+            .collect::<BTreeSet<_>>();
+        let included_snapshots = self
+            .closing_snapshots
+            .iter()
+            .filter(|snapshot| {
+                let bounds = snapshot.motion_bounds();
+                bounds.intersects(output_bounds)
+                    || self.outputs_intersecting_rect(bounds).is_empty()
+                    || snapshot.workspace_id().is_some_and(|ws| {
+                        !crate::scene::visibility::workspace_participates_in_render(self, ws)
+                    })
+            })
+            .map(|snapshot| snapshot.id())
             .collect::<BTreeSet<_>>();
         let included_groups = self
             .workspace_group_ids()
@@ -3487,13 +3644,19 @@ impl State {
             .filter(|group_id| {
                 self.workspace_groups
                     .try_get(*group_id)
-                    .is_some_and(|group| group.outputs.contains(&output_id))
+                    .is_some_and(|group| {
+                        group.outputs.contains(&output_id)
+                            || group
+                                .outputs
+                                .iter()
+                                .all(|id| self.output_bounds(*id).is_none())
+                    })
             })
             .collect::<BTreeSet<_>>();
         self.advance_visual_animations_filtered(
             now,
             |surface| included_surfaces.contains(&surface),
-            |bounds| bounds.intersects(output_bounds),
+            |snapshot_id| included_snapshots.contains(&snapshot_id),
             |group_id| included_groups.contains(&group_id),
         )
     }
@@ -3507,7 +3670,7 @@ impl State {
     ) -> VisualAnimationAdvance
     where
         F: FnMut(Resolved<WlSurfaceId>) -> bool,
-        G: FnMut(RectI) -> bool,
+        G: FnMut(u64) -> bool,
         H: FnMut(WorkspaceGroupId) -> bool,
     {
         let focus = self.config.animations.focus();
@@ -3548,7 +3711,7 @@ impl State {
                 .root_surface_workspace(surface)
                 .and_then(|workspace_id| self.workspace_output_id(workspace_id))
                 .and_then(|output_id| self.output_bounds(output_id));
-            let (style_changed, after_visual) = {
+            let (style_changed, mut after_visual, check_floating_settled) = {
                 let Some(managed) = self.managed_window_state_mut(window) else {
                     continue;
                 };
@@ -3581,6 +3744,8 @@ impl State {
                 } else {
                     None
                 };
+                let was_geometry_active = managed.geometry_animation.is_active();
+                let had_pending = managed.geometry_animation.has_pending();
                 managed.geometry_animation.advance_with_introduction(
                     now,
                     layout_motion,
@@ -3593,11 +3758,31 @@ impl State {
                 );
                 let after_visual = managed.geometry_animation.visual_rect();
                 let geometry_active = managed.geometry_animation.is_active();
+                let check_floating_settled = (was_geometry_active || had_pending)
+                    && !geometry_active
+                    && managed.mode == ManagedWindowMode::Floating
+                    && !managed.fullscreen
+                    && !managed.hold_floating_layout;
                 has_active_animations |= managed.focus_animation.is_active()
                     || managed.lifecycle_animation.is_active()
                     || geometry_active;
-                (previous != next, after_visual)
+                (previous != next, after_visual, check_floating_settled)
             };
+            if check_floating_settled {
+                if let Some(committed) = self
+                    .ensure_root_geometry_fresh(surface)
+                    .map(|geometry| geometry.layout_rect_global)
+                {
+                    if let Some(managed) = self.managed_window_state_mut(window) {
+                        if managed.geometry_animation.settled_away_from(committed) {
+                            managed
+                                .geometry_animation
+                                .set_goal(committed, WindowGeometryMotion::Warp);
+                            after_visual = managed.geometry_animation.visual_rect();
+                        }
+                    }
+                }
+            }
             if style_changed || before_visual != after_visual {
                 if let Some(rect) = before_damage {
                     damaged_rects.push(rect);
@@ -3626,16 +3811,43 @@ impl State {
                     .workspace_id()
                     .and_then(|workspace_id| self.workspace_output_id(workspace_id))
                     .and_then(|output_id| self.output_bounds(output_id));
-                let pose = lifecycle_pose(close_style, snapshot.bounds(), output);
-                (pose != snapshot.bounds()).then_some(pose)
+                let frame = snapshot.frame_rect();
+                let target_frame = lifecycle_pose(close_style, frame, output);
+                if target_frame == frame {
+                    None
+                } else {
+                    Some(crate::render::visual::map_layout_rect(
+                        frame,
+                        target_frame,
+                        snapshot.bounds(),
+                    ))
+                }
+            })
+            .collect::<Vec<_>>();
+        let snapshot_render_eligible = self
+            .closing_snapshots
+            .iter()
+            .map(|snapshot| {
+                snapshot.workspace_id().is_none_or(|ws| {
+                    crate::scene::visibility::workspace_participates_in_render(self, ws)
+                })
             })
             .collect::<Vec<_>>();
         let mut finished_ids = Vec::new();
-        for (snapshot, pose) in self.closing_snapshots.iter_mut().zip(close_poses) {
+        for ((snapshot, pose), render_eligible) in self
+            .closing_snapshots
+            .iter_mut()
+            .zip(close_poses)
+            .zip(snapshot_render_eligible)
+        {
             if let Some(pose) = pose {
                 snapshot.arm_close_pose(pose);
             }
-            if !include_snapshot(snapshot.motion_bounds()) {
+            if !include_snapshot(snapshot.id()) {
+                continue;
+            }
+            if !render_eligible {
+                finished_ids.push(snapshot.id());
                 continue;
             }
             let before_alpha = snapshot.alpha();
@@ -3778,6 +3990,32 @@ impl State {
             if let Some(bounds) = self.output_bounds(*output_id) {
                 damaged_rects.push(bounds);
             }
+        }
+    }
+
+    pub(crate) fn prune_off_output_closing_snapshots(&mut self, detached_output: Option<OutputId>) {
+        if self.closing_snapshots.is_empty() {
+            return;
+        }
+        let mut remaining = Vec::with_capacity(self.closing_snapshots.len());
+        let mut removed = Vec::new();
+        for snapshot in std::mem::take(&mut self.closing_snapshots) {
+            let off_output = self
+                .outputs_intersecting_rect(snapshot.motion_bounds())
+                .into_iter()
+                .all(|id| Some(id) == detached_output);
+            let hidden_workspace = snapshot.workspace_id().is_some_and(|ws| {
+                !crate::scene::visibility::workspace_participates_in_render(self, ws)
+            });
+            if off_output || hidden_workspace {
+                removed.push(snapshot);
+            } else {
+                remaining.push(snapshot);
+            }
+        }
+        self.closing_snapshots = remaining;
+        for snapshot in removed {
+            release_closing_snapshot(self, snapshot);
         }
     }
 
@@ -5161,6 +5399,7 @@ impl State {
                 .find(|(other_id, other)| *other_id != output_id && other.enabled)
                 .map(|(other_id, _)| other_id);
         }
+        self.prune_off_output_closing_snapshots(Some(output_id));
     }
 
     pub fn remove_output(
@@ -8403,12 +8642,14 @@ mod tests {
     fn release_closing_snapshots_for_drm_removes_only_matching_device_and_preserves_order() {
         let mut state = state_for_tests();
         let make_snapshot = |id: u64, drm_raw: usize| {
+            let bounds = RectI::new(0, 0, 40, 20).unwrap();
             crate::visual_animation::RetainedClosingSnapshot::new(
                 id,
                 crate::test_support::test_resolved_wl_surface_client1(id as usize),
                 crate::window::WindowId::for_tests(id),
                 None,
-                RectI::new(0, 0, 40, 20).unwrap(),
+                bounds,
+                bounds,
                 None,
                 DrmId::from(drm_raw),
                 crate::render::inert_texture(),
@@ -8706,5 +8947,97 @@ mod tests {
             settled.damaged_rects
         );
         assert_eq!(state.root_surface_posed_damage_rect(parent_wl, None), Some(settled_tree));
+    }
+
+    #[test]
+    fn idle_kick_output_fast_path_skips_work_when_nothing_is_animating() {
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id =
+            state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
+        let workspace_id = state.active_workspace_for_output(output_id).unwrap();
+
+        let (_, object_id) = state.insert_object(WlSurface::new(
+            WlSurfaceId::from(120u32),
+            ClientId::from_raw(13),
+            6,
+        ));
+        {
+            let mut wl = state.objects.grab_object::<WlSurface>(object_id);
+            wl.test_map(ObjectId::from(1usize), 0, 0, 160, 120);
+        }
+        let surface = root(&state, object_id);
+        state.register_root_surface(surface);
+        crate::test_support::insert_window(&mut state, surface);
+        state.assign_root_surface_to_workspace(surface, workspace_id);
+
+        state.config.effects.opacity.active_alpha = 255;
+        state.config.effects.opacity.inactive_alpha = 180;
+        state.config.animations.set_focus_duration_msec(0);
+        state.config.animations.set_open_duration_msec(0);
+        let now = Instant::now();
+        {
+            let managed = state.managed_window_mut(surface).unwrap();
+            managed
+                .geometry_animation
+                .set_goal(RectI::new(0, 0, 160, 120).unwrap(), WindowGeometryMotion::Warp);
+            managed.lifecycle_animation.settle_idle();
+        }
+        let _ = state.advance_visual_animations(now);
+        assert!(!state.has_pending_visual_animation_work());
+
+        let idle = state.advance_visual_animations_for_output(output_id, now);
+        assert!(!idle.has_active_animations);
+        assert!(idle.damaged_rects.is_empty());
+        assert!(idle.completed_transition_outputs.is_empty());
+
+        // Focus change wakes up pending work.
+        state.config.animations.set_focus_duration_msec(100);
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
+        assert!(state.has_pending_visual_animation_work());
+        let _ = state.advance_visual_animations_for_output(output_id, now);
+        let _ =
+            state.advance_visual_animations_for_output(output_id, now + Duration::from_millis(100));
+        assert!(!state.has_pending_visual_animation_work());
+
+        // Queued geometry goal wakes up pending work.
+        state
+            .managed_window_mut(surface)
+            .unwrap()
+            .geometry_animation
+            .set_goal(RectI::new(20, 20, 160, 120).unwrap(), WindowGeometryMotion::Layout);
+        assert!(state.has_pending_visual_animation_work());
+        let _ =
+            state.advance_visual_animations_for_output(output_id, now + Duration::from_millis(100));
+        let _ = state
+            .advance_visual_animations_for_output(output_id, now + Duration::from_millis(1000));
+        assert!(!state.has_pending_visual_animation_work());
+
+        // Closing snapshot wakes up pending work.
+        let closing_bounds = RectI::new(0, 0, 40, 20).unwrap();
+        state
+            .closing_snapshots
+            .push(crate::visual_animation::RetainedClosingSnapshot::new(
+                99,
+                surface,
+                crate::window::WindowId::for_tests(99),
+                Some(workspace_id),
+                closing_bounds,
+                closing_bounds,
+                None,
+                DrmId::from(0usize),
+                crate::render::inert_texture(),
+                crate::color::ColorManager::untagged_srgb_gamma22(),
+            ));
+        assert!(state.has_pending_visual_animation_work());
+        state.closing_snapshots.clear();
+        assert!(!state.has_pending_visual_animation_work());
+
+        // Workspace transition wakes up pending work.
+        let group_id = state.workspace_group_for_output(output_id).unwrap();
+        let second_ws = state.create_workspace(Some(group_id), Some("2".to_string()));
+        state.config.animations.set_workspace_duration_msec(100);
+        assert!(state.activate_workspace(second_ws));
+        assert!(state.has_pending_visual_animation_work());
     }
 }

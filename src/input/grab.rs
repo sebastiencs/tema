@@ -470,6 +470,8 @@ fn anchored_grab_target(
         return target;
     }
     let pointer = state.seats[seat].pointer_position();
+    let tx = state.workspace_translation_x_for_root(target.root_surface, Some(pointer));
+    let pointer = (pointer.0 - f64::from(tx), pointer.1);
     let Some(frame) = state
         .window_render_mapping_with_logical_fallback(
             target.root_surface,

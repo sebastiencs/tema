@@ -1941,12 +1941,14 @@ mod tests {
         let mut udev = Udev::new().expect("udev monitor");
         let mut state = state_for_tests();
         let make_snapshot = |id: u64, drm_raw: usize| {
+            let bounds = RectI::new(0, 0, 32, 24).unwrap();
             crate::visual_animation::RetainedClosingSnapshot::new(
                 id,
                 test_resolved_wl_surface_client1(id as usize),
                 crate::window::WindowId::for_tests(id),
                 None,
-                RectI::new(0, 0, 32, 24).unwrap(),
+                bounds,
+                bounds,
                 None,
                 DrmId::from(drm_raw),
                 crate::render::inert_texture(),
