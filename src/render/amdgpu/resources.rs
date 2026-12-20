@@ -18,6 +18,7 @@ use crate::{
         DMA_BUF_SYNC_READ,
     },
     drm::Modifier,
+    region::RectI,
     render::{
         color_pipeline::{YUV_BT709_LIMITED_10, YUV_BT709_LIMITED_8},
         OffscreenTarget, RenderDeviceId, RenderTarget, RendererError, ShmImage, Texture,
@@ -1046,6 +1047,74 @@ pub(crate) fn import_shm_texture(
         row_bytes,
         format,
         is_opaque_format,
+    )
+}
+
+/// Pure row-copy helper shared by `update_shm_texture_subrects` and unit tests.
+pub(crate) fn copy_shm_subrects_into_linear_slice(
+    src: &[u8],
+    src_stride: usize,
+    width: i32,
+    height: i32,
+    bpp: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    rects: &[RectI],
+) -> Result<(), RendererError> {
+    checked_rows(width, height, src_stride, bpp, src.len())?;
+    checked_rows(width, height, dst_stride, bpp, dst.len())?;
+    let Some(bounds) = RectI::new(0, 0, width, height) else {
+        return Err(RendererError::UploadFailed);
+    };
+    for &rect in rects {
+        let Some(clamped) = rect.intersection(bounds) else {
+            continue;
+        };
+        if clamped.is_empty() {
+            continue;
+        }
+        let x_bytes = (clamped.x as usize) * bpp;
+        let copy_bytes = (clamped.width as usize) * bpp;
+        for row in 0..clamped.height as usize {
+            let y = clamped.y as usize + row;
+            let src_off = y * src_stride + x_bytes;
+            let dst_off = y * dst_stride + x_bytes;
+            dst[dst_off..dst_off + copy_bytes].copy_from_slice(&src[src_off..src_off + copy_bytes]);
+        }
+    }
+    Ok(())
+}
+
+/// Copy only the clamped damaged sub-rects from `image` into an existing linear `AmdGpuTexture`'s
+/// CPU-mapped BO. Caller MUST ensure `Rc::strong_count == 1 && Rc::weak_count == 0` on both `tex`
+/// and `tex.bo` (no in-flight `PendingFrame` or other holder reading the BO).
+pub(crate) fn update_shm_texture_subrects(
+    tex: &mut AmdGpuTexture,
+    image: ShmImage<'_>,
+    rects: &[RectI],
+) -> Result<(), RendererError> {
+    let (format, _) = parse_m3b_color_fourcc(image.fourcc)?;
+    let bpp = format.bytes_per_pixel() as usize;
+    let (w, h, _) = checked_rows(image.width, image.height, image.stride, bpp, image.bytes.len())?;
+    if tex.yuv_mode != 0
+        || tex.format != format
+        || tex.surface.width != w
+        || tex.surface.height != h
+    {
+        return Err(RendererError::UploadFailed);
+    }
+    let bo = Rc::get_mut(&mut tex.bo).ok_or(RendererError::UploadFailed)?;
+    let dst = bo.as_mut_slice().ok_or(RendererError::UploadFailed)?;
+    let dst_stride = tex.surface.stride_bytes as usize;
+    copy_shm_subrects_into_linear_slice(
+        image.bytes,
+        image.stride,
+        image.width,
+        image.height,
+        bpp,
+        dst,
+        dst_stride,
+        rects,
     )
 }
 
@@ -2784,6 +2853,87 @@ mod tests {
         assert_eq!(
             import_dmabuf_output_target(&dev, &dmabuf).unwrap_err(),
             RendererError::UnsupportedFormat
+        );
+    }
+
+    #[test]
+    fn copy_shm_subrects_into_linear_slice_updates_only_damaged_subrects_with_aligned_dst_stride() {
+        let width = 6;
+        let height = 4;
+        let bpp = 4;
+        let src_stride = 32;
+        let dst_stride = 256;
+
+        let mut src = vec![0xAAu8; src_stride * height as usize];
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let off = y * src_stride + x * bpp;
+                src[off..off + 4].copy_from_slice(&[x as u8 + 1, y as u8 + 1, 0xCC, 0xFF]);
+            }
+        }
+        let mut dst = vec![0x55u8; dst_stride * height as usize];
+
+        let rects = [
+            // Partially negative origin -> clamps to (0, 1, 2, 2)
+            RectI::new(-1, 1, 3, 2).unwrap(),
+            // Partially past right/bottom -> clamps to (4, 2, 2, 2)
+            RectI::new(4, 2, 4, 3).unwrap(),
+            // Completely out-of-bounds -> skipped
+            RectI::new(10, 10, 2, 2).unwrap(),
+        ];
+
+        copy_shm_subrects_into_linear_slice(
+            &src, src_stride, width, height, bpp, &mut dst, dst_stride, &rects,
+        )
+        .expect("partial copy");
+
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let dst_off = y * dst_stride + x * bpp;
+                let in_rect1 = x < 2 && (1..3).contains(&y);
+                let in_rect2 = (4..6).contains(&x) && (2..4).contains(&y);
+                if in_rect1 || in_rect2 {
+                    assert_eq!(
+                        &dst[dst_off..dst_off + 4],
+                        &[x as u8 + 1, y as u8 + 1, 0xCC, 0xFF],
+                        "damaged pixel ({x}, {y}) must be updated"
+                    );
+                } else {
+                    assert_eq!(
+                        &dst[dst_off..dst_off + 4],
+                        &[0x55, 0x55, 0x55, 0x55],
+                        "undamaged pixel ({x}, {y}) must stay untouched"
+                    );
+                }
+            }
+            // Linear 256-byte stride padding must stay untouched
+            let pad_start = y * dst_stride + (width as usize) * bpp;
+            assert!(
+                dst[pad_start..(y + 1) * dst_stride]
+                    .iter()
+                    .all(|&b| b == 0x55),
+                "row {y} stride padding must stay untouched"
+            );
+        }
+
+        // Validation error paths
+        assert_eq!(
+            copy_shm_subrects_into_linear_slice(
+                &src, 20, width, height, bpp, &mut dst, dst_stride, &rects,
+            ),
+            Err(RendererError::UploadFailed)
+        );
+        assert_eq!(
+            copy_shm_subrects_into_linear_slice(
+                &src, src_stride, width, height, bpp, &mut dst, 20, &rects,
+            ),
+            Err(RendererError::UploadFailed)
+        );
+        assert_eq!(
+            copy_shm_subrects_into_linear_slice(
+                &src, src_stride, 0, height, bpp, &mut dst, dst_stride, &rects,
+            ),
+            Err(RendererError::UploadFailed)
         );
     }
 }
