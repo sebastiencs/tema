@@ -93,7 +93,7 @@ All three backends implement the same observable rendering semantics:
 - **Decaying commit-cost budget:** The scheduler's submit budget measures actual render+commit CPU/GPU submission cost with decay, rather than taking a monotonic max of vblank slack (`present - submitted_at`), keeping `WaitUntil` scheduling effective and avoiding +1 frame latency.
 - **Safe timers & error backoff:** One-shot timerfd expirations clamp past-due deadlines to a 1 ns floor (never `Duration::ZERO`, which disarms timerfd; must land before or with the budget fix). Failed atomic commits back off exponentially instead of retrying immediately.
 - **Refcounted output-independent buffer release & per-output callbacks:** Buffer releases and explicit-sync release points are owned by refcounted release tokens held by any active output's on-screen/in-flight/displayed frame. When a surface replaces or destroys a buffer (even on a hidden workspace, off-output, or VT-away), dropping the surface's reference resolves release immediately if no output holds a token, and otherwise resolves automatically when the last output finishes scanning out that buffer — eliminating both hidden-client deadlocks and multi-output premature releases. Frame callbacks are taken at plan time and scoped to the surface's primary/presented output.
-- **Lock-screen cursor:** Protected/locked sessions still render the session-lock client's own cursor.
+- **Lock-screen cursor:** Protected/locked sessions render the compositor's default cursor over mapped lock surfaces unless the session-lock client explicitly hides it with `wl_pointer.set_cursor(serial, None)` or installs its own cursor; desktop client cursors never leak, and no cursor is drawn when abandoned/red-screened or without lock-surface pointer focus.
 
 ### 5. Damage Tracking, Multi-Output Scene Planning & Direct Scanout
 - **Unaccumulated damage history:** Per-output damage history records each frame's *own* new damage, not the already age-accumulated damage, so buffer-age accumulation shrinks back down after a full frame.
@@ -101,7 +101,7 @@ All three backends implement the same observable rendering semantics:
 - **Feedback-free scoped effect & blur damage:** Borders, rounding, and shadows expand damage locally and preserve contents rather than forcing `preserve_contents = false` full-output redraws. Because all three renderers sample blur backdrops from the same target framebuffer they composite onto, blur backdrop expansion runs **after** buffer-age accumulation and iterates to a **fixed point** across overlapping blur elements: any damage intersecting a blur element expands backdrop-repaint damage to that blur's full padded backdrop bounds (and occlusion never culls backdrop items inside an active blur's padded bounds), so partial redraws never re-blur previously composited foreground+blur pixels; when damage is disjoint from a blur element, blur execution is skipped and contents are preserved.
 - **Complete animation damage:** Alpha-only animation changes damage the active posed bounds (not logical bounds), and pose-change damage covers attached popups and subsurfaces outside the frame rect.
 - **Per-output surface damage & deferred feedback:** Surface damage is tracked per output, and presentation feedbacks are taken only after culling and texture import succeed.
-- **Occlusion-aware direct scanout & fullscreen layering:** Any mapped fullscreen window on an output suppresses `Top`-layer surfaces (e.g. bars) while `Overlay`-layer surfaces remain above (per D9); fully occluded items beneath an opaque item (such as `Background`/`Bottom` wallpapers) are culled before scanout eligibility, while direct-scanout eligibility separately requires opacity. Explicit-sync `TimelinePoint` acquires are converted to a `SyncFile` for `IN_FENCE_FD`, and KMS framebuffers are cached per dma-buf with rejection backoff.
+- **Occlusion-aware direct scanout & fullscreen layering:** By default (configurable via `config.toml`), any mapped fullscreen window on an output suppresses `Top`-layer surfaces (e.g. bars) while `Overlay`-layer surfaces remain above (per D9); fully occluded items beneath an opaque item (such as `Background`/`Bottom` wallpapers) are culled before scanout eligibility, while direct-scanout eligibility separately requires opacity. Explicit-sync `TimelinePoint` acquires are converted to a `SyncFile` for `IN_FENCE_FD`, and KMS framebuffers are cached per dma-buf with rejection backoff.
 
 ### 6. KMS Discovery, Color Lifecycle & Animations
 - **Safe, multi-CRTC KMS enumeration & restore:** Enumeration never panics on unknown kernel fourccs, bit-63 format modifiers, or ioctl errors. Each scanout format uses its own plane modifier list. Planes are claimed globally per CRTC. Startup verifies inherited CRTC modes and cleans unused CRTCs/overlays. GPUs with zero monitors at startup stay open for later hotplug. Hotplug and resume compare full mode timings (distinguishing interlaced/doublescan modes), and VT restore handles conflicting CRTC routes atomically without leaving zombie outputs.
@@ -120,9 +120,9 @@ All three backends implement the same observable rendering semantics:
 | **D4** | **Include `amdgpu` in every shared renderer fix (M2a, M6a, M8a, M8b)** | Fixing only GLES and Vulkan (the two backends present when `RENDER_REVIEW` was written) | PR #2 is now in `wip`; auditing it revealed shared bugs/churn (`4-#2`, `4-#11`, `3-#14`, `3-#16`, `3-#17`, `3-#18`, `4-#15e`, `4-#9` direct-pass effects, `6-#1`/`6-#6`/`6-#11`/`6-#13`, `2-#2`/`3-#2`/`3-#13`) that are clean to fix uniformly alongside GLES/Vulkan. |
 | **D5** | **Fix per-format plane modifiers (`8-#5`, M5a) before gating HDR on 10-bit (`6-#9`, M6b)** | Gating HDR on 10-bit immediately | On drivers with format-specific modifiers, 10-bit allocation fails until `8-#5` fixes modifier selection; ordering M5a before M6b ensures HDR keeps working on 10-bit hardware. |
 | **D6** | **Keep `CursorPlaneHotspot` enabled and write `HOTSPOT_X`/`HOTSPOT_Y` (M5a)** | Unconditionally disabling `CursorPlaneHotspot` cap | Writing the hotspot properties fixes virtualized KMS drivers (`virtio-gpu`, `vmwgfx`, `qxl`) properly while keeping hardware cursor support there. |
-| **D7** | **Keep logical pointer picking during workspace transitions (`7-#14`) as default** | Translating pointer hit-testing by transient workspace animation offset | Matches the explicit comment in scene visibility; avoids chasing moving targets mid-swipe. Flagged as an open question below so the user can flip it if desired. |
+| **D7** | **Translate pointer hit-testing by workspace transition offset for the incoming workspace (`7-#14`, Option B1, M7)** | Keeping untranslated logical picking (Option A), or letting outgoing sliding windows remain clickable (Option B2) | User chose Option B1: `logical_pointer_for_surface`/`visual_pointer_for_surface` and split handles already support visual-space transforms, so tracking the incoming workspace visually during swipes is small (~1 phase in M7) while keeping sliding-out windows non-interactive. |
 | **D8** | **SHM caching via buffer-identity/commit key + partial upload on `Renderer` trait (M8a)** | Caching only inside each backend by raw pointer | Pointer reuse after `munmap`/`mmap` or in-place client buffer edits would serve stale pixels; keying by buffer identity + commit generation with surface damage rects is both safe and enables partial uploads. |
-| **D9** | **Any mapped fullscreen window suppresses `Top`-layer surfaces (bars) while `Overlay`-layer remains above (`2-#6`, M4b)** | Always drawing `Top`-layer bars above fullscreen windows | Matches standard Wayland compositor behavior (Hyprland/Sway/Niri) and allows opaque fullscreen video/games to achieve direct scanout even when a bar like `waybar` is active. |
+| **D9** | **Configurable fullscreen vs `Top`-layer bar policy, defaulting to suppressing `Top`-layer behind fullscreen (`2-#6`, M4b)** | Hardcoding `Top`-layer always hidden or always visible above fullscreen | User requested a `config.toml` option defaulting to suppressing `Top`-layer bars behind fullscreen windows (`Overlay` always stays above), so direct scanout works out-of-the-box with `waybar` while users who want persistent bars over fullscreen can opt in. |
 | **D10** | **Explicit-sync commit-queue waits for signaled fences (`5-#12a`, M1)** | Keeping `WAIT_AVAILABLE` for client-to-compositor GPU pipelining | Trades cross-process GPU pipelining (matching existing implicit-sync commit-queue behavior) to guarantee one slow/stalled client can never block the compositor's GPU queue or trigger flip watchdog timeouts; forced commits still use GPU `wait_acquire` / `IN_FENCE_FD`. |
 | **D11** | **Defer full 90°/180°/270° rotated output rendering (`8-#12` `panel orientation`) out of scope** | Trying to bolt output rotation into M5a KMS discovery | Output rotation touches scene bounds, damage, cursors, input picking, capture, and all three renderers — it deserves its own design doc if ever needed. |
 | **D12** | **Local tagged atomic-commit wrapper calling the atomic ioctl with `user_data` (M3a)** | Patching the forked `drm-rs` / `drm-ffi` git dependencies | `drm-ffi` hardcodes `user_data: 0` and `AtomicModeReq` fields are private; a tiny local wrapper avoids touching external git forks while giving exact `(crtc, submission_token)` flip matching. |
@@ -136,14 +136,22 @@ All three backends implement the same observable rendering semantics:
 
 ---
 
-## Open Questions for the User
+## Resolved User Decisions
 
-These are low-risk product/UX choices with sensible defaults chosen above so autonomous work can proceed cleanly without blocking; please confirm or override when you review:
+All four product/UX questions have been settled by the user:
 
-1. **Fullscreen vs `Top`-layer bars (`2-#6`, D9):** Suppress `Top`-layer bars behind fullscreen windows (current default, enabling direct scanout with `waybar` active), or keep `Top`-layer bars always visible above fullscreen?
-2. **Workspace transition pointer picking (`7-#14`, D7):** Keep pointer hit-testing against the logical (untranslated) workspace during workspace switches/swipes (current default), or translate pointer coordinates to track animating workspace visuals?
-3. **Session-lock cursor (`2-#11` / `5-#11`):** Render the session-lock client's cursor when it sets one (planned in M3c), or was hiding the cursor completely while locked intentional?
-4. **DRM module split (D2):** After these rendering milestones land, do you want a dedicated behavior-preserving refactor milestone to split `drm.rs` (~17k LOC) into smaller submodules?
+1. **Fullscreen vs `Top`-layer bars (`2-#6`, D9):** Configurable in `config.toml`, defaulting to suppressing `Top`-layer bars behind fullscreen windows (`Overlay` stays above) so direct scanout works with `waybar` active.
+2. **Workspace transition pointer picking (`7-#14`, D7):** **Option B1** — translate pointer hit-testing (and split-resize handles) by the output's workspace transition offset for the incoming workspace; outgoing sliding workspaces do not participate in input.
+3. **Session-lock cursor (`2-#11a` / `5-#11`, M3c):** **Option B** — render the compositor's default cursor over mapped lock surfaces unless the lock client explicitly calls `wl_pointer.set_cursor(serial, None)` or sets its own cursor; desktop client cursors never leak, and no cursor renders when abandoned/red-screened or without lock-surface focus.
+4. **DRM module split (D2):** **Option B** — keep deferred out of this initiative and run as a standalone behavior-preserving refactor milestone afterward.
+
+## Milestone Independence & Parallel Waves
+
+Where dependencies allow, independent milestones may execute concurrently in separate git worktrees and merge back into `render-review` one at a time with full verification after each merge:
+- **Wave 1 (after M3c):** `M4a` and `M6a` are independent (`M4a` touches scene/damage planning and output pipeline; `M6a` touches EDID/color math, shaders, and renderer color/effect encoding).
+- **Wave 2 (after Wave 1):** `M4b` (depends on `M4a`, `M3a`) and `M5a` (depends on `M1`, `M3a`) are independent.
+- **Wave 3 (after Wave 2):** `M5b` (depends on `M5a`) and `M6b` (depends on `M5a`, `M6a`) and `M7` (depends on `M3b`, `M4a`, `M6a`) are mutually independent (`M5b` || `M6b`, or `M6b` || `M7`).
+- **Wave 4 (after Wave 3):** `M8a` -> `M8b` (with parallel per-backend phases for GLES, Vulkan, and AMDGPU inside each plan where file Edit lists are disjoint).
 
 ---
 
@@ -194,7 +202,7 @@ Each milestone is sized to one cohesive **3–5 phase** plan, drafted from the c
 - **Leaves out:** Buffer release lifecycle, per-output frame callbacks, and lock cursor (M3c); animation `target_present` sampling (M7).
 
 ### M3c — Output-Independent Buffer Release, Per-Output Frame Callbacks & Lock Cursor
-- **Delivers:** Refcounted output-independent buffer and explicit-sync release lifecycle (eliminating hidden-workspace/off-output/VT-away deadlocks and multi-output premature releases); output-scoped plan-time frame callbacks (preventing double-rate firing across multiple outputs); and lock-client cursor rendering during locked sessions.
+- **Delivers:** Refcounted output-independent buffer and explicit-sync release lifecycle (eliminating hidden-workspace/off-output/VT-away deadlocks and multi-output premature releases); output-scoped plan-time frame callbacks (preventing double-rate firing across multiple outputs); and lock-screen cursor rendering during locked sessions (compositor default cursor over mapped lock surfaces unless hidden via `wl_pointer.set_cursor(serial, None)` or replaced by the lock client's own cursor).
 - **Covers:** `5-#7`, `5-#11` / `2-#11a`, `5-#13`.
 - **Depends on:** M3a + M3b.
 - **Leaves out:** Damage tracking re-enablement (M4a).
@@ -236,8 +244,8 @@ Each milestone is sized to one cohesive **3–5 phase** plan, drafted from the c
 - **Leaves out:** Animation timing & behavior fixes (M7) and GPU allocation pooling (M8a/b).
 
 ### M7 — Animation Timing, Pose Fidelity & Lifecycle Polish
-- **Delivers:** Zero-frame-lag interactive move/resize (`Warp`), scheduler `target_present` animation sampling, pruning of off-output/orphaned animations and snapshots, per-output global kick wakeups, in-flight pose and output-local closing captures, clean floating resize retargeting mid-animation, offset-preserving interrupted workspace transitions, non-sliding `fade` workspace style, bounded animation `speed`, idle `KickOutput` fast path and pure-translation opacity preservation, and skipped/early-ended invisible closing captures (with `7-#14` documented per D7).
-- **Covers:** `7-#1`, `7-#3`–`7-#11`, `7-#13`, `2-#11f`.
+- **Delivers:** Zero-frame-lag interactive move/resize (`Warp`), scheduler `target_present` animation sampling, pruning of off-output/orphaned animations and snapshots, per-output global kick wakeups, in-flight pose and output-local closing captures, clean floating resize retargeting mid-animation, offset-preserving interrupted workspace transitions, non-sliding `fade` workspace style, bounded animation `speed`, idle `KickOutput` fast path and pure-translation opacity preservation, skipped/early-ended invisible closing captures, and visual-space incoming-workspace pointer picking during workspace transitions (`7-#14`, Option B1 per D7).
+- **Covers:** `7-#1`, `7-#3`–`7-#11`, `7-#13`, `7-#14`, `2-#11f`.
 - **Depends on:** M3b (`FrameClock` `target_present`), M4a (partial damage + `7-#12`), M6a (closing snapshot color fidelity).
 - **Leaves out:** GPU resource pooling and SHM texture caching (M8a/b).
 
