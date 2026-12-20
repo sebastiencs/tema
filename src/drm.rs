@@ -1926,6 +1926,7 @@ struct FramePlan {
     in_frame_surfaces: Vec<SurfaceKey>,
     surface_revisions: Vec<(SurfaceKey, u64)>,
     presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
+    culled_presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
     damage: DamageRegion,
     history_damage: DamageRegion,
     effects: Vec<RecordedEffectState>,
@@ -8741,6 +8742,7 @@ impl DrmOutputModel {
                 mut in_frame_surfaces,
                 mut surface_revisions,
                 mut presentation_feedbacks,
+                culled_presentation_feedbacks,
                 mut damage,
                 mut history_damage,
                 mut effects,
@@ -8751,6 +8753,14 @@ impl DrmOutputModel {
                 protected,
                 live_workspace_transition,
             } = frame;
+            if !culled_presentation_feedbacks.is_empty() {
+                PresentationSubsystem::dispatch_discarded(
+                    dispatcher,
+                    &[crate::scheduler::presentation::DiscardedFeedback {
+                        feedbacks: culled_presentation_feedbacks,
+                    }],
+                );
+            }
             if crate::capture::output_capture_pending(state, self.output_id) {
                 direct_scanout = None;
                 scanout_candidate = None;
@@ -8932,6 +8942,14 @@ impl DrmOutputModel {
                         protected,
                         live_workspace_transition,
                     );
+                    if !fallback_plan.culled_presentation_feedbacks.is_empty() {
+                        PresentationSubsystem::dispatch_discarded(
+                            dispatcher,
+                            &[crate::scheduler::presentation::DiscardedFeedback {
+                                feedbacks: fallback_plan.culled_presentation_feedbacks,
+                            }],
+                        );
+                    }
                     items = fallback_plan.items;
                     software_cursor_items = fallback_plan.software_cursor_items;
                     frame_elements = fallback_plan.frame_elements;
@@ -9169,6 +9187,14 @@ impl DrmOutputModel {
                                 protected,
                                 live_workspace_transition,
                             );
+                            if !fallback_plan.culled_presentation_feedbacks.is_empty() {
+                                PresentationSubsystem::dispatch_discarded(
+                                    dispatcher,
+                                    &[crate::scheduler::presentation::DiscardedFeedback {
+                                        feedbacks: fallback_plan.culled_presentation_feedbacks,
+                                    }],
+                                );
+                            }
                             wait_scene_acquires(drm, &fallback_plan.items);
                             let fallback_recipe = build_output_frame_recipe(
                                 &fallback_plan.items,
