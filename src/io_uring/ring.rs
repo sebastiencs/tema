@@ -260,6 +260,11 @@ pub(super) enum Operation {
         fd: RawFd,
         dispatch_to: Redispatcher<std::io::Result<PollCompleted>>,
     },
+    PollOut {
+        id: RingId,
+        fd: RawFd,
+        dispatch_to: Redispatcher<std::io::Result<PollCompleted>>,
+    },
     Cancel {
         id: RingId,
         target: RingId,
@@ -356,6 +361,12 @@ impl Debug for Operation {
                 .field("fd", fd)
                 .field("dispatch_to", dispatch_to)
                 .finish(),
+            Self::PollOut { id, fd, dispatch_to } => f
+                .debug_struct("PollOut")
+                .field("id", id)
+                .field("fd", fd)
+                .field("dispatch_to", dispatch_to)
+                .finish(),
             Self::Cancel { id, target } => f
                 .debug_struct("Cancel")
                 .field("id", id)
@@ -381,6 +392,7 @@ impl Operation {
             Operation::Sendmsg { id, .. } => Some(*id),
             Operation::Accept { id, .. } => Some(*id),
             Operation::Poll { id, .. } => Some(*id),
+            Operation::PollOut { id, .. } => Some(*id),
             Operation::Cancel { id, .. } => Some(*id),
             Operation::PollRemove { id, .. } => Some(*id),
         }
@@ -504,6 +516,13 @@ impl SubmissionQueueEntry {
                 self.len = IORING_POLL_ADD_MULTI;
                 self.user_data = id.to_user_data();
             }
+            Operation::PollOut { id, fd, dispatch_to: _ } => {
+                self.opcode = IORING_OP_POLL_ADD;
+                self.fd = *fd;
+                self.flags = libc::POLLOUT as u32;
+                self.len = 0; // one-shot
+                self.user_data = id.to_user_data();
+            }
             Operation::Cancel { id, target } => {
                 self.opcode = IORING_OP_ASYNC_CANCEL;
                 self.fd = -1;
@@ -620,10 +639,6 @@ impl PendingOps {
 
     pub(super) fn len(&self) -> usize {
         self.len
-    }
-
-    pub(super) fn values(&self) -> impl Iterator<Item = &Operation> {
-        self.slots.iter().filter_map(|s| s.op.as_ref())
     }
 
     pub(super) fn cancellable_ids(&self) -> Vec<RingId> {

@@ -1,6 +1,6 @@
 use std::{
     any::TypeId,
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     os::{
@@ -20,7 +20,7 @@ use crate::{
     input::ime::{ImEvent, KeyboardGrabClientEvent, TextInputClientEvent},
     io_uring::{
         model::IoUringAction,
-        ring::{AcceptCompleted, RecvmsgCompleted, RingId},
+        ring::{AcceptCompleted, PollCompleted, RecvmsgCompleted, RingId},
     },
     object::{AbortRequest, IdToObject, Object, ObjectWithId, Parser, ParserError, PostAction},
     protocol_generated::{
@@ -931,14 +931,178 @@ struct ClientObjectEntry {
     object_id: ObjectId,
 }
 
+/// Maximum queued outgoing bytes per client before disconnecting a peer that stopped reading.
+pub(crate) const MAX_QUEUED_SEND_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum queued outgoing file descriptors per client before disconnecting.
+pub(crate) const MAX_QUEUED_SEND_FDS: usize = 512;
+/// `libwayland-client`'s `recvmsg` cmsg buffer holds at most 28 fds per message (`MAX_FDS_OUT`).
+const MAX_FDS_PER_SENDMSG: usize = 28;
+/// Compact the outbox buffer once at least this many leading bytes have been sent and half is dead.
+const OUTBOX_COMPACT_THRESHOLD: usize = 64 * 1024;
+
+struct QueuedFd {
+    /// Monotonic stream byte offset where the event carrying this fd starts.
+    byte_offset: u64,
+    fd: Rc<OwnedFd>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum OutboxOverflow {
+    Bytes,
+    Fds,
+}
+
+enum FlushResult {
+    Drained,
+    WouldBlock,
+    Error(std::io::Error),
+}
+
+#[derive(Default)]
+struct ClientOutbox {
+    bytes: Vec<u8>,
+    read_pos: usize,
+    /// Monotonic byte offset corresponding to `bytes[0]`.
+    base_offset: u64,
+    fds: VecDeque<QueuedFd>,
+    /// True once `ClientAction::Flush` has been dispatched and has not run yet.
+    flush_scheduled: bool,
+    /// True once `ClientAction::Close` or an outbox overflow has started tearing down the client.
+    closing: bool,
+}
+
+impl ClientOutbox {
+    fn pending_bytes(&self) -> usize {
+        self.bytes.len() - self.read_pos
+    }
+
+    fn is_empty(&self) -> bool {
+        self.read_pos == self.bytes.len()
+    }
+
+    fn push(
+        &mut self,
+        event_bytes: &[u8],
+        event_fds: Vec<Rc<OwnedFd>>,
+    ) -> Result<(), OutboxOverflow> {
+        if self.pending_bytes().saturating_add(event_bytes.len()) > MAX_QUEUED_SEND_BYTES {
+            return Err(OutboxOverflow::Bytes);
+        }
+        if self.fds.len().saturating_add(event_fds.len()) > MAX_QUEUED_SEND_FDS {
+            return Err(OutboxOverflow::Fds);
+        }
+        let event_start = self.base_offset + self.bytes.len() as u64;
+        self.bytes.extend_from_slice(event_bytes);
+        for fd in event_fds {
+            self.fds
+                .push_back(QueuedFd { byte_offset: event_start, fd });
+        }
+        Ok(())
+    }
+
+    fn next_chunk(&self) -> (&[u8], usize) {
+        let avail = &self.bytes[self.read_pos..];
+        let start_offset = self.base_offset + self.read_pos as u64;
+        if self.fds.is_empty() {
+            return (avail, 0);
+        }
+        if self.fds[0].byte_offset > start_offset {
+            let len = (self.fds[0].byte_offset - start_offset) as usize;
+            return (&avail[..len], 0);
+        }
+        if self.fds.len() > MAX_FDS_PER_SENDMSG {
+            let boundary = self.fds[MAX_FDS_PER_SENDMSG].byte_offset;
+            let chunk_len = if boundary > start_offset {
+                (boundary - start_offset) as usize
+            } else {
+                // At least 1 byte is required for `SCM_RIGHTS` on `SOCK_STREAM`.
+                1
+            };
+            return (&avail[..chunk_len], MAX_FDS_PER_SENDMSG);
+        }
+        (avail, self.fds.len())
+    }
+
+    fn flush(&mut self, fd: RawFd) -> FlushResult {
+        while !self.is_empty() {
+            let (chunk, fd_count) = self.next_chunk();
+            let mut raw_fds = [0 as RawFd; MAX_FDS_PER_SENDMSG];
+            for (slot, queued) in raw_fds[..fd_count].iter_mut().zip(self.fds.iter()) {
+                *slot = queued.fd.as_raw_fd();
+            }
+            let buffer_aux = if fd_count > 0 {
+                crate::io_uring::model::write_fds(&raw_fds[..fd_count])
+            } else {
+                Box::new([])
+            };
+            let mut iov = libc::iovec { iov_base: chunk.as_ptr() as *mut _, iov_len: chunk.len() };
+            let mut msghdr = crate::io_uring::model::empty_msghdr();
+            msghdr.msg_iov = &mut iov;
+            msghdr.msg_iovlen = 1;
+            if !buffer_aux.is_empty() {
+                msghdr.msg_control = buffer_aux.as_ptr() as *mut _;
+                msghdr.msg_controllen = buffer_aux.len();
+            }
+            let res =
+                unsafe { libc::sendmsg(fd, &msghdr, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+            if res < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    return FlushResult::WouldBlock;
+                }
+                self.clear();
+                return FlushResult::Error(err);
+            }
+            if res == 0 {
+                self.clear();
+                return FlushResult::Error(std::io::ErrorKind::WriteZero.into());
+            }
+            let sent = res as usize;
+            self.read_pos += sent;
+            // The kernel transferred the ancillary fds with the first byte; dropping
+            // sole-owner `Rc<OwnedFd>`s closes clipboard pipe ends immediately.
+            for _ in 0..fd_count {
+                self.fds.pop_front();
+            }
+            if self.read_pos == self.bytes.len() {
+                self.base_offset += self.bytes.len() as u64;
+                self.bytes.clear();
+                self.read_pos = 0;
+                if self.bytes.capacity() > OUTBOX_COMPACT_THRESHOLD {
+                    self.bytes.shrink_to(OUTBOX_COMPACT_THRESHOLD);
+                }
+            } else if self.read_pos >= OUTBOX_COMPACT_THRESHOLD
+                && self.read_pos * 2 >= self.bytes.len()
+            {
+                self.bytes.drain(..self.read_pos);
+                self.base_offset += self.read_pos as u64;
+                self.read_pos = 0;
+            }
+        }
+        FlushResult::Drained
+    }
+
+    fn clear(&mut self) {
+        self.base_offset += self.bytes.len() as u64;
+        self.bytes.clear();
+        self.read_pos = 0;
+        self.fds.clear();
+    }
+}
+
 pub struct Client {
     id: ClientId,
-    /// Shared with the io_uring model when the client closes, so the socket outlives the
-    /// events still being sent on it (see `IoUringAction::CloseWhenSent`).
-    fd: Rc<OwnedFd>,
+    fd: OwnedFd,
     /// Set once the client was sent a fatal `wl_display.error` or was asked to disconnect.
     /// Its remaining requests are dropped. Shared with the `ClientDispatcher`s of this client.
     dead: Rc<Cell<bool>>,
+    outbox: Rc<RefCell<ClientOutbox>>,
+    poll_out_op_id: Option<RingId>,
+    #[cfg(test)]
+    dummy_fd: bool,
     xwayland: bool,
     /// Pid to use instead of `SO_PEERCRED`, for a client we spawned ourselves.
     pid_override: Option<i32>,
@@ -1179,6 +1343,10 @@ pub enum ClientAction {
         xdg_toplevel: Resolved<XdgToplevelId>,
     },
     Close,
+    /// Flush coalesced outgoing Wayland events on the client socket.
+    Flush,
+    /// The client socket became writable after a non-blocking send hit `EAGAIN`.
+    Writable(std::io::Result<PollCompleted>),
     /// Send capture `stopped`, `failed`, `closed`, or foreign-toplevel announcements queued for
     /// this client.
     DeliverCaptureEvents,
@@ -1237,8 +1405,12 @@ impl Client {
     fn new(client_id: ClientId, fd: OwnedFd, origin: ClientOrigin) -> Self {
         Self {
             id: client_id,
-            fd: Rc::new(fd),
+            fd,
             dead: Rc::default(),
+            outbox: Rc::default(),
+            poll_out_op_id: None,
+            #[cfg(test)]
+            dummy_fd: false,
             xwayland: origin.xwayland,
             pid_override: origin.pid,
             reader_id: None,
@@ -1256,13 +1428,28 @@ impl Client {
     #[cfg(test)]
     pub(crate) fn new_for_tests(client_id: ClientId) -> Self {
         let fd = std::fs::File::open("/dev/null").unwrap().into();
-        Self::new(client_id, fd, ClientOrigin { xwayland: false, pid: None })
+        let mut client = Self::new(client_id, fd, ClientOrigin { xwayland: false, pid: None });
+        client.dummy_fd = true;
+        client
     }
 
     #[cfg(test)]
     pub(crate) fn new_xwayland_for_tests(client_id: ClientId) -> Self {
         let fd = std::fs::File::open("/dev/null").unwrap().into();
-        Self::new(client_id, fd, ClientOrigin { xwayland: true, pid: None })
+        let mut client = Self::new(client_id, fd, ClientOrigin { xwayland: true, pid: None });
+        client.dummy_fd = true;
+        client
+    }
+
+    fn is_dummy_fd(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.dummy_fd
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
     }
 
     pub fn is_xwayland(&self) -> bool {
@@ -3940,13 +4127,15 @@ pub(crate) fn all_active_dnd_icon_surfaces(
 
 /// A specialized `Dispatcher`
 ///
-/// Difference is that this one contains the client fd, so we can send events
+/// Difference is that this one queues events onto the client's outbox so we can send events.
 #[derive(derive_more::Deref, derive_more::DerefMut)]
 pub struct ClientDispatcher<'a> {
     #[deref]
     #[deref_mut]
     dispatcher: &'a mut Dispatcher,
-    client_fd: RawFd,
+    outbox: Rc<RefCell<ClientOutbox>>,
+    #[cfg(test)]
+    dummy_fd: bool,
     client_id: ClientId,
     /// The client's `dead` flag.
     client_dead: Rc<Cell<bool>>,
@@ -3965,13 +4154,26 @@ impl<'a> ClientDispatcher<'a> {
             if log::Level::Trace <= log::max_level() { client.info.clone() } else { None };
         Self {
             dispatcher,
-            client_fd: client.fd.as_raw_fd(),
+            outbox: Rc::clone(&client.outbox),
+            #[cfg(test)]
+            dummy_fd: client.dummy_fd,
             client_id: client.id,
             client_dead: Rc::clone(&client.dead),
             requester_object_id: None,
             command,
             wire_scale: client.wire_scale(),
             post_actions: VecDeque::new(),
+        }
+    }
+
+    fn is_dummy_fd(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.dummy_fd
+        }
+        #[cfg(not(test))]
+        {
+            false
         }
     }
 
@@ -4045,21 +4247,74 @@ impl<'a> ClientDispatcher<'a> {
     }
 
     pub fn send_event(&mut self, mut event: RawEvent) {
-        let fds = event.take_fds();
-        let buffer = event.into_bytes();
-        #[cfg(test)]
-        self.dispatcher
-            .test_record_sent_event(crate::runner::SentClientEvent {
-                buffer: buffer.clone(),
-                fd_count: fds.len(),
-            });
-        let action = IoUringAction::Sendmsg {
-            fd: self.client_fd,
-            buffer,
-            fds,
-            dispatch_to: Redispatcher::None,
+        let schedule_flush = {
+            let mut outbox = self.outbox.borrow_mut();
+            if outbox.closing {
+                return;
+            }
+            let fds = event.take_fds();
+            #[cfg(test)]
+            let fd_count = fds.len();
+            let buffer = event.into_bytes();
+            match outbox.push(&buffer, fds) {
+                Err(reason) => {
+                    log::warn!(
+                        "client {:?} outgoing backlog exceeded ({reason:?}), disconnecting",
+                        self.client_id
+                    );
+                    outbox.closing = true;
+                    outbox.clear();
+                    drop(outbox);
+                    self.disconnect_client(self.client_id);
+                    return;
+                }
+                Ok(()) => {
+                    #[cfg(test)]
+                    self.dispatcher
+                        .test_record_sent_event(crate::runner::SentClientEvent {
+                            buffer,
+                            fd_count,
+                        });
+                    if !self.is_dummy_fd() && !outbox.flush_scheduled {
+                        outbox.flush_scheduled = true;
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
         };
-        self.dispatch(action);
+        if schedule_flush {
+            let client_id = self.client_id;
+            self.dispatch_to(client_id, ClientAction::Flush);
+        }
+    }
+}
+
+impl Client {
+    fn flush_outbox(&mut self, dispatcher: &mut ClientDispatcher) {
+        if self.is_dummy_fd() {
+            return;
+        }
+        let result = self.outbox.borrow_mut().flush(self.fd.as_raw_fd());
+        match result {
+            FlushResult::Drained => {}
+            FlushResult::WouldBlock => {
+                if !self.dead.get() && self.poll_out_op_id.is_none() {
+                    let poll_id = RingId::fresh();
+                    self.poll_out_op_id = Some(poll_id);
+                    dispatcher.dispatch(IoUringAction::PollOut {
+                        id: Some(poll_id),
+                        fd: self.fd.as_raw_fd(),
+                        dispatch_to: Redispatcher::to_instance(self.id, ClientAction::Writable),
+                    });
+                }
+            }
+            FlushResult::Error(error) => {
+                log::debug!("client {:?} sendmsg failed ({error}), disconnecting", self.id);
+                dispatcher.disconnect_client(self.id);
+            }
+        }
     }
 }
 
@@ -4569,7 +4824,25 @@ impl Model for Client {
             DeliverCaptureEvents => {
                 crate::capture::deliver(self, state, &mut dispatcher);
             }
+            Flush => {
+                self.outbox.borrow_mut().flush_scheduled = false;
+                if self.poll_out_op_id.is_none() {
+                    self.flush_outbox(&mut dispatcher);
+                }
+            }
+            Writable(result) => {
+                self.poll_out_op_id = None;
+                match result {
+                    Ok(_) => self.flush_outbox(&mut dispatcher),
+                    Err(error) => {
+                        log::debug!("client {:?} pollout failed ({error}), disconnecting", self.id);
+                        dispatcher.disconnect_client(self.id);
+                    }
+                }
+            }
             Close => {
+                self.dead.set(true);
+                self.outbox.borrow_mut().closing = true;
                 state.commit_queues.remove_client(self.id);
                 state.commit_gate.remove_client(self.id);
                 log::info!("client_id={:?} closed", self.id);
@@ -4640,9 +4913,13 @@ impl Model for Client {
                 if had_client_objects {
                     dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
                 }
-                // Last, after every event queued above: the socket closes once the events
-                // sent on it are out, so a fatal `wl_display.error` reaches the client.
-                dispatcher.dispatch(IoUringAction::CloseWhenSent { fd: Rc::clone(&self.fd) });
+                if let Some(poll_id) = self.poll_out_op_id.take() {
+                    dispatcher.dispatch(IoUringAction::PollRemove { target: poll_id });
+                }
+                if !self.is_dummy_fd() {
+                    let _ = self.outbox.borrow_mut().flush(self.fd.as_raw_fd());
+                }
+                self.outbox.borrow_mut().clear();
             }
         };
 
@@ -7786,37 +8063,6 @@ mod type_index_tests {
     }
 
     #[test]
-    fn closing_a_client_hands_its_socket_to_the_ring_after_its_last_event() {
-        use crate::{clients::ClientAction, io_uring::model::IoUringAction, runner::Model};
-
-        let mut state = state_for_tests();
-        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
-        client.insert_object(&mut state, WlDisplay::default());
-        {
-            let cd = &mut client.test_dispatcher(&mut dispatcher);
-            client.send_protocol_error(cd, WaylandId::from(1u32), 0, "fatal");
-        }
-        let raw = std::os::fd::AsRawFd::as_raw_fd(&*client.fd);
-        client
-            .process(&mut state, ClientAction::Close, &mut dispatcher)
-            .unwrap();
-        let sends = dispatcher.test_queued_positions(|action: &IoUringAction| {
-            matches!(action, IoUringAction::Sendmsg { fd, .. } if *fd == raw)
-        });
-        let closes = dispatcher.test_queued_positions(|action: &IoUringAction| {
-            matches!(
-                action,
-                IoUringAction::CloseWhenSent { fd } if std::os::fd::AsRawFd::as_raw_fd(&**fd) == raw
-            )
-        });
-        assert_eq!(closes.len(), 1);
-        assert!(!sends.is_empty());
-        assert!(sends.iter().all(|send| *send < closes[0]));
-        // The queued action keeps the socket open after the client is gone.
-        drop(client);
-        assert!(unsafe { libc::fcntl(raw, libc::F_GETFD) } >= 0);
-    }
-    #[test]
     fn type_index_tracks_insert_delete_and_id_reuse() {
         let mut state = state_for_tests();
         let output = state.insert_output(test_output(
@@ -8287,5 +8533,502 @@ mod targeted_dispatch_tests {
             )
             .unwrap();
         assert!(!capture::test_sent(&dispatcher, 41, 1));
+    }
+}
+
+#[cfg(test)]
+mod outbox_tests {
+    use std::{
+        os::{
+            fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+            unix::net::UnixStream,
+        },
+        rc::Rc,
+    };
+
+    use {
+        super::{
+            Client, ClientAction, ClientManagerAction, ClientOrigin, RawEvent, MAX_FDS_PER_SENDMSG,
+            MAX_QUEUED_SEND_BYTES, MAX_QUEUED_SEND_FDS,
+        },
+        crate::{
+            clients::ClientId,
+            io_uring::{
+                model::IoUringAction,
+                ring::{PollCompleted, RingId},
+            },
+            protocol_generated::WaylandId,
+            runner::{Dispatcher, Model},
+            test_support::state_for_tests,
+            wayland_objects::wl_display::WlDisplay,
+        },
+    };
+
+    fn socket_pair() -> (UnixStream, UnixStream) {
+        UnixStream::pair().unwrap()
+    }
+
+    fn pipe() -> (OwnedFd, OwnedFd) {
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    }
+
+    fn sample_event(object_id: u32, opcode: u16, word: u32) -> RawEvent {
+        let mut raw = RawEvent::new(WaylandId::from(object_id), opcode, 1);
+        raw.uint(word);
+        raw
+    }
+
+    fn fill_socket_send_buffer(fd: RawFd) {
+        let chunk = [0xAAu8; 4096];
+        loop {
+            let sent = unsafe {
+                libc::send(
+                    fd,
+                    chunk.as_ptr().cast(),
+                    chunk.len(),
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                )
+            };
+            if sent < 0 {
+                assert_eq!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::WouldBlock);
+                break;
+            }
+        }
+    }
+
+    fn recv_with_cmsg(
+        fd: RawFd,
+        max_fds: usize,
+        out_bytes: &mut Vec<u8>,
+        out_fds: &mut Vec<OwnedFd>,
+    ) -> bool {
+        let mut data = [0u8; 64 * 1024];
+        let control_len =
+            unsafe { libc::CMSG_SPACE((max_fds * std::mem::size_of::<RawFd>()) as u32) as usize };
+        let mut control = vec![0u8; control_len];
+        let mut iov = libc::iovec { iov_base: data.as_mut_ptr().cast(), iov_len: data.len() };
+        let mut msg = crate::io_uring::model::empty_msghdr();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = control.len();
+
+        let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+            return false;
+        }
+        assert_eq!(msg.msg_flags & libc::MSG_CTRUNC, 0, "ancillary data truncated");
+        if n == 0 {
+            return false;
+        }
+        out_bytes.extend_from_slice(&data[..n as usize]);
+
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                    let hdr_len = libc::CMSG_LEN(0) as usize;
+                    let data_len = ((*cmsg).cmsg_len as usize).saturating_sub(hdr_len);
+                    let ptr = libc::CMSG_DATA(cmsg);
+                    for i in (0..data_len).step_by(std::mem::size_of::<RawFd>()) {
+                        let raw = std::ptr::read_unaligned(ptr.add(i).cast::<RawFd>());
+                        out_fds.push(OwnedFd::from_raw_fd(raw));
+                    }
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+        true
+    }
+
+    fn drain_all_with_cmsg(
+        fd: RawFd,
+        max_fds: usize,
+        out_bytes: &mut Vec<u8>,
+        out_fds: &mut Vec<OwnedFd>,
+    ) {
+        while recv_with_cmsg(fd, max_fds, out_bytes, out_fds) {}
+    }
+
+    fn read_to_eof(fd: RawFd) -> Vec<u8> {
+        let mut received = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n == 0 {
+                return received;
+            }
+            assert!(n > 0, "unexpected read error: {}", std::io::Error::last_os_error());
+            received.extend_from_slice(&buf[..n as usize]);
+        }
+    }
+
+    #[test]
+    fn multiple_events_coalesce_into_one_flush_in_order() {
+        let mut state = state_for_tests();
+        let (peer, client_sock) = socket_pair();
+        let mut client = Client::new(
+            ClientId::from_raw(1),
+            client_sock.into(),
+            ClientOrigin { xwayland: false, pid: None },
+        );
+        let mut dispatcher = Dispatcher::default();
+
+        let e1 = sample_event(1, 0, 0x1111_2222);
+        let e2 = sample_event(2, 1, 0x3333_4444);
+        let e3 = sample_event(3, 2, 0x5555_6666);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&sample_event(1, 0, 0x1111_2222).into_bytes());
+        expected.extend_from_slice(&sample_event(2, 1, 0x3333_4444).into_bytes());
+        expected.extend_from_slice(&sample_event(3, 2, 0x5555_6666).into_bytes());
+
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            cd.send_event(e1);
+            cd.send_event(e2);
+            cd.send_event(e3);
+        }
+
+        assert_eq!(
+            dispatcher
+                .test_count_queued_action(|a: &ClientAction| matches!(a, ClientAction::Flush)),
+            1
+        );
+        assert!(client.outbox.borrow().flush_scheduled);
+
+        client
+            .process(&mut state, ClientAction::Flush, &mut dispatcher)
+            .unwrap();
+        assert!(client.outbox.borrow().is_empty());
+        assert!(!client.outbox.borrow().flush_scheduled);
+
+        let mut received = Vec::new();
+        let mut fds = Vec::new();
+        drain_all_with_cmsg(peer.as_raw_fd(), 8, &mut received, &mut fds);
+        assert_eq!(received, expected);
+        assert!(fds.is_empty());
+    }
+
+    #[test]
+    fn partial_send_resumes_at_offset_and_delivers_fds_once() {
+        let mut state = state_for_tests();
+        let (peer, client_sock) = socket_pair();
+        let sndbuf: libc::c_int = 4096;
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    client_sock.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&sndbuf as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            },
+            0
+        );
+
+        let mut client = Client::new(
+            ClientId::from_raw(1),
+            client_sock.into(),
+            ClientOrigin { xwayland: false, pid: None },
+        );
+        let mut dispatcher = Dispatcher::default();
+
+        let (pipe_read, pipe_write) = pipe();
+        let big_event: Vec<u8> = (0..(300 * 1024)).map(|i| (i % 251) as u8).collect();
+        client
+            .outbox
+            .borrow_mut()
+            .push(&big_event, vec![Rc::new(pipe_write)])
+            .unwrap();
+
+        let second = sample_event(9, 4, 0xDEAD_BEEF);
+        let second_bytes = sample_event(9, 4, 0xDEAD_BEEF).into_bytes();
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            cd.send_event(second);
+        }
+
+        let mut expected = big_event;
+        expected.extend_from_slice(&second_bytes);
+
+        client
+            .process(&mut state, ClientAction::Flush, &mut dispatcher)
+            .unwrap();
+
+        let mut received = Vec::new();
+        let mut fds = Vec::new();
+        for _ in 0..512 {
+            drain_all_with_cmsg(peer.as_raw_fd(), 8, &mut received, &mut fds);
+            if client.outbox.borrow().is_empty() {
+                break;
+            }
+            assert!(client.poll_out_op_id.is_some());
+            client
+                .process(&mut state, ClientAction::Writable(Ok(PollCompleted {})), &mut dispatcher)
+                .unwrap();
+        }
+        drain_all_with_cmsg(peer.as_raw_fd(), 8, &mut received, &mut fds);
+
+        assert!(client.outbox.borrow().is_empty());
+        assert_eq!(received, expected);
+        assert_eq!(fds.len(), 1);
+
+        let received_write = fds.into_iter().next().unwrap();
+        let probe = b"clipboard";
+        assert_eq!(
+            unsafe { libc::write(received_write.as_raw_fd(), probe.as_ptr().cast(), probe.len()) },
+            probe.len() as isize
+        );
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            unsafe { libc::read(pipe_read.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) },
+            probe.len() as isize
+        );
+        assert_eq!(&buf[..probe.len()], probe);
+
+        // Sole-owner write end inside the compositor was dropped after the first partial send;
+        // once the receiver closes its copy, the read end sees EOF immediately.
+        drop(received_write);
+        let flags = unsafe { libc::fcntl(pipe_read.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(pipe_read.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        assert_eq!(
+            unsafe { libc::read(pipe_read.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) },
+            0
+        );
+    }
+
+    #[test]
+    fn fd_batches_exceeding_28_are_split_across_sendmsg_calls() {
+        let mut state = state_for_tests();
+        let (peer, client_sock) = socket_pair();
+        let mut client = Client::new(
+            ClientId::from_raw(1),
+            client_sock.into(),
+            ClientOrigin { xwayland: false, pid: None },
+        );
+        let mut dispatcher = Dispatcher::default();
+
+        let mut expected = Vec::new();
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            for i in 0..35u32 {
+                let mut ev = sample_event(10 + i, 0, i);
+                let fd: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+                ev.fd(Rc::new(fd));
+                expected.extend_from_slice(&sample_event(10 + i, 0, i).into_bytes());
+                cd.send_event(ev);
+            }
+        }
+
+        client
+            .process(&mut state, ClientAction::Flush, &mut dispatcher)
+            .unwrap();
+        assert!(client.outbox.borrow().is_empty());
+
+        let mut received = Vec::new();
+        let mut fds = Vec::new();
+        drain_all_with_cmsg(peer.as_raw_fd(), MAX_FDS_PER_SENDMSG, &mut received, &mut fds);
+        assert_eq!(received, expected);
+        assert_eq!(fds.len(), 35);
+    }
+
+    #[test]
+    fn eagain_arms_one_poll_out_and_writable_drains_the_rest() {
+        let mut state = state_for_tests();
+        let (peer, client_sock) = socket_pair();
+        fill_socket_send_buffer(client_sock.as_raw_fd());
+
+        let mut client = Client::new(
+            ClientId::from_raw(1),
+            client_sock.into(),
+            ClientOrigin { xwayland: false, pid: None },
+        );
+        let mut dispatcher = Dispatcher::default();
+
+        let mut expected = Vec::new();
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            cd.send_event(sample_event(1, 0, 1));
+            cd.send_event(sample_event(1, 0, 2));
+        }
+        expected.extend_from_slice(&sample_event(1, 0, 1).into_bytes());
+        expected.extend_from_slice(&sample_event(1, 0, 2).into_bytes());
+
+        client
+            .process(&mut state, ClientAction::Flush, &mut dispatcher)
+            .unwrap();
+        assert_eq!(
+            dispatcher.test_count_queued_action(|a: &IoUringAction| {
+                matches!(a, IoUringAction::PollOut { .. })
+            }),
+            1
+        );
+        let first_poll_id = client.poll_out_op_id.expect("PollOut must be armed");
+        assert!(!client.outbox.borrow().is_empty());
+
+        // Sending another event while PollOut is pending schedules Flush, which must not arm a second PollOut.
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            cd.send_event(sample_event(1, 0, 3));
+        }
+        expected.extend_from_slice(&sample_event(1, 0, 3).into_bytes());
+        client
+            .process(&mut state, ClientAction::Flush, &mut dispatcher)
+            .unwrap();
+        assert_eq!(
+            dispatcher.test_count_queued_action(|a: &IoUringAction| {
+                matches!(a, IoUringAction::PollOut { .. })
+            }),
+            1
+        );
+        assert_eq!(client.poll_out_op_id, Some(first_poll_id));
+
+        // Drain the pre-fill bytes from the peer so the socket is writable again.
+        let mut prefill = Vec::new();
+        let mut dummy_fds = Vec::new();
+        drain_all_with_cmsg(peer.as_raw_fd(), 8, &mut prefill, &mut dummy_fds);
+
+        client
+            .process(&mut state, ClientAction::Writable(Ok(PollCompleted {})), &mut dispatcher)
+            .unwrap();
+        assert!(client.poll_out_op_id.is_none());
+        assert!(client.outbox.borrow().is_empty());
+
+        let mut received = Vec::new();
+        drain_all_with_cmsg(peer.as_raw_fd(), 8, &mut received, &mut dummy_fds);
+        assert_eq!(received, expected);
+    }
+
+    #[test]
+    fn backlog_exceeding_max_bytes_or_fds_clears_outbox_and_disconnects() {
+        // Case 1: byte backlog overflow.
+        let (_peer1, sock1) = socket_pair();
+        let client = Client::new(
+            ClientId::from_raw(1),
+            sock1.into(),
+            ClientOrigin { xwayland: false, pid: None },
+        );
+        let mut dispatcher = Dispatcher::default();
+
+        let fill = vec![0x42u8; MAX_QUEUED_SEND_BYTES];
+        client.outbox.borrow_mut().push(&fill, Vec::new()).unwrap();
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            cd.send_event(sample_event(5, 0, 99));
+        }
+        assert!(client.outbox.borrow().is_empty());
+        assert!(!dispatcher.test_has_sent_event(|_| true));
+        assert_eq!(
+            dispatcher.test_count_queued_action(|a: &ClientManagerAction| {
+                matches!(a, ClientManagerAction::Close { id } if *id == client.id)
+            }),
+            1
+        );
+
+        // Case 2: fd backlog overflow.
+        let (_peer2, sock2) = socket_pair();
+        let client = Client::new(
+            ClientId::from_raw(2),
+            sock2.into(),
+            ClientOrigin { xwayland: false, pid: None },
+        );
+        let mut dispatcher = Dispatcher::default();
+
+        let fds: Vec<Rc<OwnedFd>> = (0..MAX_QUEUED_SEND_FDS)
+            .map(|_| Rc::new(std::fs::File::open("/dev/null").unwrap().into()))
+            .collect();
+        client.outbox.borrow_mut().push(&[0u8; 8], fds).unwrap();
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            let mut ev = sample_event(6, 0, 1);
+            ev.fd(Rc::new(std::fs::File::open("/dev/null").unwrap().into()));
+            cd.send_event(ev);
+        }
+        assert!(client.outbox.borrow().is_empty());
+        assert!(!dispatcher.test_has_sent_event(|_| true));
+        assert_eq!(
+            dispatcher.test_count_queued_action(|a: &ClientManagerAction| {
+                matches!(a, ClientManagerAction::Close { id } if *id == client.id)
+            }),
+            1
+        );
+    }
+
+    #[test]
+    fn closing_a_client_flushes_fatal_error_cancels_poll_out_and_closes_socket() {
+        let mut state = state_for_tests();
+        let (peer, client_sock) = socket_pair();
+        let mut client = Client::new(
+            ClientId::from_raw(9),
+            client_sock.into(),
+            ClientOrigin { xwayland: false, pid: None },
+        );
+        let mut dispatcher = Dispatcher::default();
+        client.insert_object(&mut state, WlDisplay::default());
+
+        let poll_id = RingId::fresh();
+        client.poll_out_op_id = Some(poll_id);
+        {
+            let cd = &mut client.test_dispatcher(&mut dispatcher);
+            client.send_protocol_error(cd, WaylandId::from(1u32), 0, "fatal");
+        }
+        let mut expected = Vec::new();
+        dispatcher.test_for_each_sent_event(|ev| expected.extend_from_slice(&ev.buffer));
+        assert!(!expected.is_empty());
+
+        client
+            .process(&mut state, ClientAction::Close, &mut dispatcher)
+            .unwrap();
+        assert!(client.poll_out_op_id.is_none());
+        assert!(client.outbox.borrow().is_empty());
+        assert_eq!(
+            dispatcher.test_count_queued_action(|a: &IoUringAction| {
+                matches!(a, IoUringAction::PollRemove { target } if *target == poll_id)
+            }),
+            1
+        );
+
+        drop(client);
+        let received = read_to_eof(peer.as_raw_fd());
+        assert_eq!(received, expected);
+    }
+
+    #[test]
+    fn closing_a_client_whose_peer_stopped_reading_does_not_block() {
+        let mut state = state_for_tests();
+        let (peer, client_sock) = socket_pair();
+        fill_socket_send_buffer(client_sock.as_raw_fd());
+
+        let mut client = Client::new(
+            ClientId::from_raw(9),
+            client_sock.into(),
+            ClientOrigin { xwayland: false, pid: None },
+        );
+        let mut dispatcher = Dispatcher::default();
+        client.insert_object(&mut state, WlDisplay::default());
+        {
+            let cd = &mut client.test_dispatcher(&mut dispatcher);
+            client.send_protocol_error(cd, WaylandId::from(1u32), 0, "fatal");
+        }
+        assert!(!client.outbox.borrow().is_empty());
+
+        // Must return immediately without blocking on the full socket.
+        client
+            .process(&mut state, ClientAction::Close, &mut dispatcher)
+            .unwrap();
+        assert!(client.outbox.borrow().is_empty());
+
+        drop(client);
+        // Draining the peer reaches EOF immediately once the client socket is dropped.
+        let _ = read_to_eof(peer.as_raw_fd());
     }
 }
