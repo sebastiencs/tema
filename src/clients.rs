@@ -22,7 +22,10 @@ use crate::{
         model::IoUringAction,
         ring::{AcceptCompleted, PollCompleted, RecvmsgCompleted, RingId},
     },
-    object::{AbortRequest, IdToObject, Object, ObjectWithId, Parser, ParserError, PostAction},
+    object::{
+        AbortRequest, IdToObject, Object, ObjectWithId, Parser, ParserError, PostAction,
+        RequestResult,
+    },
     protocol_generated::{
         wl_data_device_manager::DndAction, wl_data_offer, wl_display, wl_pointer, Array, Constants,
         ExtDataControlSourceV1Id, ExtWorkspaceManagerV1Id, WaylandId, WlCallbackId, WlDataOfferId,
@@ -4262,6 +4265,47 @@ impl<'a> ClientDispatcher<'a> {
 }
 
 impl Client {
+    fn dispatch_object_request(
+        &mut self,
+        state: &mut State,
+        wid: WaylandId,
+        obj_id: ObjectId,
+        request: RawRequest,
+        dispatcher: &mut ClientDispatcher,
+    ) -> RequestResult {
+        let id_on_fn = state
+            .objects
+            .try_get(obj_id)
+            .and_then(|object| object.id_on_fn());
+        if let Some(on_fn) = id_on_fn {
+            on_fn(self.client_id(), wid, obj_id, self, state, request, dispatcher)
+        } else {
+            let obj = state.objects.grab(obj_id);
+            obj.on(self, state, request, dispatcher)
+        }
+    }
+
+    fn dispatch_object_disconnect(
+        &mut self,
+        state: &mut State,
+        wid: WaylandId,
+        obj_id: ObjectId,
+        dispatcher: &mut ClientDispatcher,
+    ) {
+        let Some(id_disconnect_fn) = state
+            .objects
+            .try_get(obj_id)
+            .map(|object| object.id_disconnect_fn())
+        else {
+            return;
+        };
+        if let Some(disconnect_fn) = id_disconnect_fn {
+            disconnect_fn(self.client_id(), wid, obj_id, self, state, dispatcher);
+        } else if let Some(mut object) = state.objects.try_grab(obj_id) {
+            object.on_client_disconnect(self, state, dispatcher);
+        }
+    }
+
     fn flush_outbox(&mut self, dispatcher: &mut ClientDispatcher) {
         if self.is_dummy_fd() {
             return;
@@ -4295,6 +4339,34 @@ impl Client {
         dispatcher: &'a mut Dispatcher,
     ) -> ClientDispatcher<'a> {
         ClientDispatcher::make(self, dispatcher)
+    }
+
+    pub(crate) fn dispatch_request_for_tests<K>(
+        &mut self,
+        id: K,
+        state: &mut State,
+        request: RawRequest,
+        dispatcher: &mut ClientDispatcher,
+    ) -> RequestResult
+    where
+        K: Into<WaylandId>,
+    {
+        let wid: WaylandId = id.into();
+        let obj_id = self.objects[&wid].object_id;
+        self.dispatch_object_request(state, wid, obj_id, request, dispatcher)
+    }
+
+    pub(crate) fn dispatch_disconnect_for_tests<K>(
+        &mut self,
+        id: K,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+    ) where
+        K: Into<WaylandId>,
+    {
+        let wid: WaylandId = id.into();
+        let obj_id = self.objects[&wid].object_id;
+        self.dispatch_object_disconnect(state, wid, obj_id, dispatcher);
     }
 }
 
@@ -4743,10 +4815,13 @@ impl Model for Client {
                 request.fds = Some(&mut pending_fds);
                 dispatcher.requester_object_id = Some(requester_object_id);
 
-                let _ = {
-                    let obj = state.objects.grab(obj_id);
-                    obj.on(self, state, request, &mut dispatcher)
-                };
+                let _ = self.dispatch_object_request(
+                    state,
+                    requester_object_id,
+                    obj_id,
+                    request,
+                    &mut dispatcher,
+                );
                 while let Some(action) = dispatcher.post_actions.pop_front() {
                     action.execute(self, state, &mut dispatcher);
                 }
@@ -4838,10 +4913,8 @@ impl Model for Client {
                     .map(|(wid, entry)| (*wid, entry.object_id))
                     .collect();
                 let had_client_objects = !client_objects.is_empty();
-                for (_, object_id) in &client_objects {
-                    if let Some(mut object) = state.objects.try_grab(*object_id) {
-                        object.on_client_disconnect(self, state, &mut dispatcher);
-                    }
+                for &(wid, object_id) in &client_objects {
+                    self.dispatch_object_disconnect(state, wid, object_id, &mut dispatcher);
                 }
                 for (wid, object_id) in client_objects {
                     self.remove_object_entry(wid);
@@ -9010,5 +9083,29 @@ mod outbox_tests {
         drop(client);
         // Draining the peer reaches EOF immediately once the client socket is dropped.
         let _ = read_to_eof(peer.as_raw_fd());
+    }
+}
+
+#[cfg(test)]
+mod dual_dispatch_tests {
+    use {
+        super::{Client, ClientId},
+        crate::{
+            object::Object, runner::Dispatcher, test_support::state_for_tests,
+            wayland_objects::wl_shell::WlShell,
+        },
+    };
+
+    #[test]
+    #[should_panic(
+        expected = "migrated WaylandObject dispatched through legacy Object::on_client_disconnect"
+    )]
+    fn legacy_disconnect_guard_panics_when_called_directly_on_wayland_object() {
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(9));
+        let mut dispatcher = Dispatcher::default();
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        let mut shell = WlShell;
+        Object::on_client_disconnect(&mut shell, &mut client, &mut state, &mut client_dispatcher);
     }
 }

@@ -156,17 +156,17 @@ pub mod zxdg_toplevel_decoration_v1;
 macro_rules! fake_obj {
     ($({$module:ident, $name:ident},)+) => ($(
         pub mod $module {
-            use crate::clients::{Client, ClientDispatcher, RawRequest};
-            use crate::object::{Object, RequestResult};
+            use crate::clients::{Client, ClientDispatcher, RawRequest, Resolved};
+            use crate::object::{RequestResult, WaylandObject};
             use crate::protocol_generated::WaylandId;
-            use crate::state::{GrabbedObject, State};
+            use crate::state::State;
             pub struct $name;
-            impl Object for $name {
-                fn id(&self) -> WaylandId {
+            impl WaylandObject for $name {
+                fn wayland_id(&self) -> WaylandId {
                     todo!()
                 }
                 fn on(
-                    mut self: GrabbedObject<Self>,
+                    _id: Resolved<Self::Id>,
                     _client: &mut Client,
                     _state: &mut State,
                     _request: RawRequest,
@@ -175,6 +175,7 @@ macro_rules! fake_obj {
                     todo!()
                 }
             }
+            crate::object::impl_object_for_wayland!($name);
         }
     )+)
 }
