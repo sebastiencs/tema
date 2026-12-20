@@ -14,20 +14,24 @@ use crate::{
 
 use super::{allocator::GpuAllocation, device::VulkanDevice, format::vk_format, memory};
 
-pub(super) struct OutputTarget {
+struct OutputTargetInner {
     device: Rc<VulkanDevice>,
     image: vk::Image,
     memories: Vec<vk::DeviceMemory>,
     view: vk::ImageView,
     render_pass: vk::RenderPass,
     framebuffer: vk::Framebuffer,
+    /// `UNDEFINED` before the first successful use. After each release to the
+    /// foreign queue it is `GENERAL`.
+    layout: Cell<vk::ImageLayout>,
+}
+
+pub(super) struct OutputTarget {
+    inner: Rc<OutputTargetInner>,
     width: i32,
     height: i32,
     format: vk::Format,
     readback_opaque: bool,
-    /// `UNDEFINED` before the first successful use. After each release to the
-    /// foreign queue it is `GENERAL`.
-    layout: Cell<vk::ImageLayout>,
 }
 
 impl OutputTarget {
@@ -156,31 +160,37 @@ impl OutputTarget {
         pass_guard.disarm();
         image_guard.disarm();
         Ok(Self {
-            device: device.clone(),
-            image,
-            memories,
-            view,
-            render_pass,
-            framebuffer,
+            inner: Rc::new(OutputTargetInner {
+                device: device.clone(),
+                image,
+                memories,
+                view,
+                render_pass,
+                framebuffer,
+                layout: Cell::new(vk::ImageLayout::UNDEFINED),
+            }),
             width: source.width,
             height: source.height,
             format: vk_format,
             readback_opaque: !source.format.has_alpha,
-            layout: Cell::new(vk::ImageLayout::UNDEFINED),
         })
     }
 }
 
-pub(super) struct OffscreenImage {
+struct OffscreenImageInner {
     device: Rc<VulkanDevice>,
     image: vk::Image,
-    allocation: GpuAllocation,
+    _allocation: GpuAllocation,
     view: vk::ImageView,
     render_pass: vk::RenderPass,
     framebuffer: vk::Framebuffer,
+    layout: Cell<vk::ImageLayout>,
+}
+
+pub(super) struct OffscreenImage {
+    inner: Rc<OffscreenImageInner>,
     width: i32,
     height: i32,
-    layout: Cell<vk::ImageLayout>,
 }
 
 impl OffscreenImage {
@@ -263,15 +273,17 @@ impl OffscreenImage {
             }
         };
         Ok(Self {
-            device: device.clone(),
-            image,
-            allocation,
-            view,
-            render_pass,
-            framebuffer,
+            inner: Rc::new(OffscreenImageInner {
+                device: device.clone(),
+                image,
+                _allocation: allocation,
+                view,
+                render_pass,
+                framebuffer,
+                layout: Cell::new(vk::ImageLayout::UNDEFINED),
+            }),
             width,
             height,
-            layout: Cell::new(vk::ImageLayout::UNDEFINED),
         })
     }
 }
@@ -398,19 +410,20 @@ pub(super) trait PaintedTarget {
     fn external(&self) -> bool;
     fn attachment_format(&self) -> vk::Format;
     fn readback_opaque(&self) -> bool;
+    fn keep_alive(&self) -> Rc<dyn Any>;
 }
 
 impl PaintedTarget for OutputTarget {
     fn image(&self) -> vk::Image {
-        self.image
+        self.inner.image
     }
 
     fn framebuffer(&self) -> vk::Framebuffer {
-        self.framebuffer
+        self.inner.framebuffer
     }
 
     fn render_pass(&self) -> vk::RenderPass {
-        self.render_pass
+        self.inner.render_pass
     }
 
     fn width(&self) -> i32 {
@@ -422,7 +435,7 @@ impl PaintedTarget for OutputTarget {
     }
 
     fn layout(&self) -> &Cell<vk::ImageLayout> {
-        &self.layout
+        &self.inner.layout
     }
 
     fn clear_color(&self) -> [f32; 4] {
@@ -444,19 +457,23 @@ impl PaintedTarget for OutputTarget {
     fn readback_opaque(&self) -> bool {
         self.readback_opaque
     }
+
+    fn keep_alive(&self) -> Rc<dyn Any> {
+        Rc::clone(&self.inner) as Rc<dyn Any>
+    }
 }
 
 impl PaintedTarget for OffscreenImage {
     fn image(&self) -> vk::Image {
-        self.image
+        self.inner.image
     }
 
     fn framebuffer(&self) -> vk::Framebuffer {
-        self.framebuffer
+        self.inner.framebuffer
     }
 
     fn render_pass(&self) -> vk::RenderPass {
-        self.render_pass
+        self.inner.render_pass
     }
 
     fn width(&self) -> i32 {
@@ -468,7 +485,7 @@ impl PaintedTarget for OffscreenImage {
     }
 
     fn layout(&self) -> &Cell<vk::ImageLayout> {
-        &self.layout
+        &self.inner.layout
     }
 
     fn clear_color(&self) -> [f32; 4] {
@@ -489,6 +506,10 @@ impl PaintedTarget for OffscreenImage {
 
     fn readback_opaque(&self) -> bool {
         false
+    }
+
+    fn keep_alive(&self) -> Rc<dyn Any> {
+        Rc::clone(&self.inner) as Rc<dyn Any>
     }
 }
 
@@ -550,12 +571,9 @@ impl RenderTarget for OffscreenImage {
 
 impl OffscreenTarget for OffscreenImage {}
 
-impl Drop for OffscreenImage {
+impl Drop for OffscreenImageInner {
     fn drop(&mut self) {
         unsafe {
-            if let Err(error) = self.device.device.device_wait_idle() {
-                log::error!("vulkan wait before destroying an offscreen image failed: {error}");
-            }
             self.device
                 .device
                 .destroy_framebuffer(self.framebuffer, None);
@@ -568,14 +586,9 @@ impl Drop for OffscreenImage {
     }
 }
 
-impl Drop for OutputTarget {
+impl Drop for OutputTargetInner {
     fn drop(&mut self) {
-        // Finish command use of this image before freeing it. Frame submission
-        // does not idle; this wait belongs to teardown.
         unsafe {
-            if let Err(error) = self.device.device.device_wait_idle() {
-                log::error!("vulkan wait before destroying an output image failed: {error}");
-            }
             self.device
                 .device
                 .destroy_framebuffer(self.framebuffer, None);

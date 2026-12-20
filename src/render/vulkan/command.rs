@@ -11,16 +11,15 @@ pub(super) fn create_pool(device: &Device, queue_family: u32) -> Result<vk::Comm
 pub(super) fn allocate_command(
     device: &Device,
     pool: vk::CommandPool,
-) -> Result<vk::CommandBuffer, String> {
+) -> Result<vk::CommandBuffer, vk::Result> {
     let info = vk::CommandBufferAllocateInfo::default()
         .command_pool(pool)
         .level(vk::CommandBufferLevel::PRIMARY)
         .command_buffer_count(1);
-    unsafe { device.allocate_command_buffers(&info) }
-        .map_err(|error| format!("failed to allocate a vulkan command buffer: {error}"))?
+    unsafe { device.allocate_command_buffers(&info) }?
         .into_iter()
         .next()
-        .ok_or_else(|| "vulkan allocated no command buffer".to_string())
+        .ok_or(vk::Result::ERROR_UNKNOWN)
 }
 
 /// Layout and queue-family transfer recorded by [`image_ownership_barrier`].
@@ -91,17 +90,6 @@ pub(super) fn record_barrier(
     spec: BarrierSpec,
 ) {
     record_barrier_aspect(device, command, image, spec, vk::ImageAspectFlags::COLOR);
-}
-
-/// NV12 and P010 keep a layout per plane. `COLOR` is not valid on a disjoint image.
-pub(super) fn record_plane_barriers(
-    device: &Device,
-    command: vk::CommandBuffer,
-    image: vk::Image,
-    spec: BarrierSpec,
-) {
-    record_barrier_aspect(device, command, image, spec, vk::ImageAspectFlags::PLANE_0);
-    record_barrier_aspect(device, command, image, spec, vk::ImageAspectFlags::PLANE_1);
 }
 
 fn record_barrier_aspect(

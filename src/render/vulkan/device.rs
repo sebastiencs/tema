@@ -23,6 +23,8 @@ use {
     crate::render::{RenderDeviceId, RendererError},
 };
 
+pub(super) const FENCE_WAIT_TIMEOUT_NS: u64 = 2_000_000_000;
+
 pub(super) struct VulkanDevice {
     pub(super) device: Device,
     pub(super) graphics_queue: vk::Queue,
@@ -53,6 +55,10 @@ pub(super) struct VulkanDevice {
     /// `false` after the kernel rejects `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` or
     /// `DMA_BUF_IOCTL_IMPORT_SYNC_FILE`. Later frames poll the dma-buf instead.
     implicit_sync: Cell<bool>,
+    device_lost: Cell<bool>,
+    orphaned_fences: RefCell<Vec<vk::Fence>>,
+    orphaned_semaphores: RefCell<Vec<vk::Semaphore>>,
+    orphaned_descriptor_pools: RefCell<Vec<vk::DescriptorPool>>,
 }
 
 /// One explicit submission. The renderer keeps it until the fence signals.
@@ -60,18 +66,39 @@ pub(super) struct PendingFrame {
     device: Rc<VulkanDevice>,
     resources: Option<Box<dyn Any>>,
     fence: vk::Fence,
+    fence_completed: Cell<bool>,
     semaphores: Vec<vk::Semaphore>,
-    descriptor_pool: vk::DescriptorPool,
+    descriptor_pools: Vec<vk::DescriptorPool>,
     command: vk::CommandBuffer,
 }
 
 impl PendingFrame {
+    pub(super) fn fence(&self) -> vk::Fence {
+        self.fence
+    }
+
+    pub(super) fn mark_fence_completed(&self) {
+        self.fence_completed.set(true);
+    }
+
     pub(super) fn signaled(&self) -> bool {
+        if self.fence_completed.get() {
+            return true;
+        }
         match unsafe { self.device.device.get_fence_status(self.fence) } {
-            Ok(signaled) => signaled,
+            Ok(true) => {
+                self.fence_completed.set(true);
+                true
+            }
+            Ok(false) => self.device.is_lost(),
             Err(error) => {
-                log::warn!("vulkan fence status failed: {error}");
-                false
+                if self.device.note_vk_error(error) {
+                    self.fence_completed.set(true);
+                    true
+                } else {
+                    log::warn!("vulkan fence status failed: {error}");
+                    self.device.is_lost()
+                }
             }
         }
     }
@@ -80,18 +107,35 @@ impl PendingFrame {
 impl Drop for PendingFrame {
     fn drop(&mut self) {
         self.resources.take();
-        unsafe {
-            self.device.device.destroy_fence(self.fence, None);
-            for semaphore in self.semaphores.drain(..) {
-                self.device.device.destroy_semaphore(semaphore, None);
+        let completed = self.fence_completed.get()
+            || matches!(
+                unsafe { self.device.device.get_fence_status(self.fence) },
+                Ok(true) | Err(vk::Result::ERROR_DEVICE_LOST)
+            );
+        if completed {
+            unsafe {
+                self.device.device.destroy_fence(self.fence, None);
+                for semaphore in self.semaphores.drain(..) {
+                    self.device.device.destroy_semaphore(semaphore, None);
+                }
+                for pool in self.descriptor_pools.drain(..) {
+                    if pool != vk::DescriptorPool::null() {
+                        self.device.device.destroy_descriptor_pool(pool, None);
+                    }
+                }
             }
-            if self.descriptor_pool != vk::DescriptorPool::null() {
-                self.device
-                    .device
-                    .destroy_descriptor_pool(self.descriptor_pool, None);
+            self.device.recycle_command(self.command);
+        } else {
+            // Fence is still unsignaled in flight (e.g. teardown timeout or manual device_lost):
+            // do not destroy in-flight fence/semaphores/descriptor pools or recycle the executing command buffer.
+            self.device.orphan_fence(self.fence);
+            for semaphore in self.semaphores.drain(..) {
+                self.device.orphan_semaphore(semaphore);
+            }
+            for pool in self.descriptor_pools.drain(..) {
+                self.device.orphan_descriptor_pool(pool);
             }
         }
-        self.device.recycle_command(self.command);
     }
 }
 
@@ -111,7 +155,7 @@ impl DetachedSubmit {
         self,
         device: &Rc<VulkanDevice>,
         mut waits: Vec<vk::Semaphore>,
-        descriptor_pool: vk::DescriptorPool,
+        descriptor_pools: Vec<vk::DescriptorPool>,
         resources: Box<dyn Any>,
     ) -> (OwnedFd, PendingFrame) {
         waits.push(self.signal);
@@ -119,8 +163,9 @@ impl DetachedSubmit {
             device: device.clone(),
             resources: Some(resources),
             fence: self.fence,
+            fence_completed: Cell::new(false),
             semaphores: waits,
-            descriptor_pool,
+            descriptor_pools,
             command: self.command,
         };
         (self.sync_fd, frame)
@@ -135,8 +180,19 @@ pub(super) enum RenderedSubmit {
 impl Drop for VulkanDevice {
     fn drop(&mut self) {
         unsafe {
-            if let Err(error) = self.device.device_wait_idle() {
-                log::error!("vulkan device wait before destruction failed: {error}");
+            if !self.is_lost() {
+                if let Err(error) = self.device.device_wait_idle() {
+                    log::error!("vulkan device wait before destruction failed: {error}");
+                }
+            }
+            for fence in self.orphaned_fences.get_mut().drain(..) {
+                self.device.destroy_fence(fence, None);
+            }
+            for semaphore in self.orphaned_semaphores.get_mut().drain(..) {
+                self.device.destroy_semaphore(semaphore, None);
+            }
+            for pool in self.orphaned_descriptor_pools.get_mut().drain(..) {
+                self.device.destroy_descriptor_pool(pool, None);
             }
             self.allocator
                 .get_mut()
@@ -170,7 +226,7 @@ impl VulkanDevice {
             Ok(buffer) => buffer,
             Err(error) => {
                 abandon(device, Some(command_pool));
-                return Err(error);
+                return Err(format!("failed to allocate a vulkan command buffer: {error}"));
             }
         };
         let external_semaphore =
@@ -208,7 +264,60 @@ impl VulkanDevice {
             formats,
             device_id: RenderDeviceId::next(),
             implicit_sync: Cell::new(true),
+            device_lost: Cell::new(false),
+            orphaned_fences: RefCell::new(Vec::new()),
+            orphaned_semaphores: RefCell::new(Vec::new()),
+            orphaned_descriptor_pools: RefCell::new(Vec::new()),
         }))
+    }
+
+    pub(super) fn is_lost(&self) -> bool {
+        self.device_lost.get()
+    }
+
+    pub(super) fn mark_device_lost(&self, reason: &str) {
+        if !self.device_lost.replace(true) {
+            log::error!("vulkan renderer device lost: {reason}");
+        }
+    }
+
+    pub(super) fn note_vk_error(&self, error: vk::Result) -> bool {
+        if error == vk::Result::ERROR_DEVICE_LOST {
+            self.mark_device_lost("VK_ERROR_DEVICE_LOST");
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn check_not_lost(&self) -> Result<(), RendererError> {
+        if self.is_lost() {
+            Err(RendererError::DeviceLost)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn map_error(&self, fallback: RendererError) -> RendererError {
+        if self.is_lost() {
+            RendererError::DeviceLost
+        } else {
+            fallback
+        }
+    }
+
+    pub(super) fn orphan_fence(&self, fence: vk::Fence) {
+        self.orphaned_fences.borrow_mut().push(fence);
+    }
+
+    pub(super) fn orphan_semaphore(&self, semaphore: vk::Semaphore) {
+        self.orphaned_semaphores.borrow_mut().push(semaphore);
+    }
+
+    pub(super) fn orphan_descriptor_pool(&self, pool: vk::DescriptorPool) {
+        if pool != vk::DescriptorPool::null() {
+            self.orphaned_descriptor_pools.borrow_mut().push(pool);
+        }
     }
 
     pub(super) fn implicit_sync_available(&self) -> bool {
@@ -239,15 +348,16 @@ impl VulkanDevice {
         failed: RendererError,
         record: impl FnOnce(&Device, vk::CommandBuffer) -> Result<(), String>,
     ) -> Result<(), RendererError> {
+        self.check_not_lost()?;
         match self.record_submit(&[], false, record) {
             Ok(RenderedSubmit::Blocked) => Ok(()),
             Ok(RenderedSubmit::Explicit(_)) => {
                 log::error!("vulkan blocking submit returned an explicit fence");
-                Err(failed)
+                Err(self.map_error(failed))
             }
             Err(error) => {
                 log::error!("{error}");
-                Err(failed)
+                Err(self.map_error(failed))
             }
         }
     }
@@ -259,10 +369,11 @@ impl VulkanDevice {
         waits: &[vk::Semaphore],
         record: impl FnOnce(&Device, vk::CommandBuffer) -> Result<(), String>,
     ) -> Result<RenderedSubmit, RendererError> {
+        self.check_not_lost()?;
         self.record_submit(waits, explicit, record)
             .map_err(|error| {
                 log::error!("{error}");
-                RendererError::RenderFailed
+                self.map_error(RendererError::RenderFailed)
             })
     }
 
@@ -279,6 +390,7 @@ impl VulkanDevice {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             ) {
+                self.note_vk_error(error);
                 self.recycle_command(command);
                 return Err(format!("failed to begin a vulkan command buffer: {error}"));
             }
@@ -288,6 +400,7 @@ impl VulkanDevice {
                 return Err(error);
             }
             if let Err(error) = self.device.end_command_buffer(command) {
+                self.note_vk_error(error);
                 self.recycle_command(command);
                 return Err(format!("failed to end a vulkan command buffer: {error}"));
             }
@@ -298,6 +411,7 @@ impl VulkanDevice {
         } {
             Ok(fence) => fence,
             Err(error) => {
+                self.note_vk_error(error);
                 self.recycle_command(command);
                 return Err(format!("failed to create a vulkan fence: {error}"));
             }
@@ -306,6 +420,11 @@ impl VulkanDevice {
             match self.create_export_semaphore() {
                 Ok(semaphore) => Some(semaphore),
                 Err(error) => {
+                    if self.is_lost() {
+                        unsafe { self.device.destroy_fence(fence, None) };
+                        self.recycle_command(command);
+                        return Err(error);
+                    }
                     log::warn!(
                         "vulkan explicit fence export failed, falling back to a blocking finish: {error}"
                     );
@@ -333,7 +452,8 @@ impl VulkanDevice {
             return Err(error);
         }
         let Some(signal) = signal else {
-            self.wait_fence_and_recycle(fence, command)?;
+            self.wait_fence_and_recycle(fence, command)
+                .map_err(|(error, _)| error)?;
             return Ok(RenderedSubmit::Blocked);
         };
         match self.export_sync_fd(signal) {
@@ -362,10 +482,15 @@ impl VulkanDevice {
         signal: Option<vk::Semaphore>,
     ) -> Result<RenderedSubmit, String> {
         let waited = self.wait_fence_and_recycle(fence, command);
+        let fence_completed = matches!(&waited, Ok(()) | Err((_, true)));
         if let Some(semaphore) = signal {
-            unsafe { self.device.destroy_semaphore(semaphore, None) };
+            if fence_completed {
+                unsafe { self.device.destroy_semaphore(semaphore, None) };
+            } else {
+                self.orphan_semaphore(semaphore);
+            }
         }
-        waited?;
+        waited.map_err(|(error, _)| error)?;
         Ok(RenderedSubmit::Blocked)
     }
 
@@ -373,20 +498,37 @@ impl VulkanDevice {
         &self,
         fence: vk::Fence,
         command: vk::CommandBuffer,
-    ) -> Result<(), String> {
+    ) -> Result<(), (String, bool)> {
         let waited = unsafe {
             self.device
-                .wait_for_fences(std::slice::from_ref(&fence), true, u64::MAX)
+                .wait_for_fences(std::slice::from_ref(&fence), true, FENCE_WAIT_TIMEOUT_NS)
         };
-        if let Err(error) = waited {
-            log::error!("vulkan fence wait failed: {error}");
-            unsafe {
-                let _ = self.device.device_wait_idle();
+        match waited {
+            Ok(()) => {
+                unsafe { self.device.destroy_fence(fence, None) };
+                self.recycle_command(command);
+                Ok(())
+            }
+            Err(vk::Result::ERROR_DEVICE_LOST) => {
+                log::error!("vulkan fence wait failed: {}", vk::Result::ERROR_DEVICE_LOST);
+                self.mark_device_lost("vulkan fence wait returned VK_ERROR_DEVICE_LOST");
+                unsafe { self.device.destroy_fence(fence, None) };
+                self.recycle_command(command);
+                Err((format!("vulkan fence wait failed: {}", vk::Result::ERROR_DEVICE_LOST), true))
+            }
+            Err(vk::Result::TIMEOUT) => {
+                log::error!("vulkan fence wait failed: {}", vk::Result::TIMEOUT);
+                self.mark_device_lost("vulkan blocking fence wait timed out");
+                self.orphan_fence(fence);
+                Err((format!("vulkan fence wait failed: {}", vk::Result::TIMEOUT), false))
+            }
+            Err(error) => {
+                log::error!("vulkan fence wait failed: {error}");
+                self.mark_device_lost(&format!("vulkan fence wait failed: {error}"));
+                self.orphan_fence(fence);
+                Err((format!("vulkan fence wait failed: {error}"), false))
             }
         }
-        unsafe { self.device.destroy_fence(fence, None) };
-        self.recycle_command(command);
-        waited.map_err(|error| format!("vulkan fence wait failed: {error}"))
     }
 
     fn queue_submit(
@@ -411,23 +553,30 @@ impl VulkanDevice {
             self.device
                 .queue_submit(self.graphics_queue, std::slice::from_ref(&info), fence)
         }
-        .map_err(|error| format!("vulkan queue submit failed: {error}"))
+        .map_err(|error| {
+            self.note_vk_error(error);
+            format!("vulkan queue submit failed: {error}")
+        })
     }
 
     fn create_export_semaphore(&self) -> Result<vk::Semaphore, String> {
         let mut export = vk::ExportSemaphoreCreateInfo::default()
             .handle_types(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
         let info = vk::SemaphoreCreateInfo::default().push_next(&mut export);
-        unsafe { self.device.create_semaphore(&info, None) }
-            .map_err(|error| format!("vulkan export semaphore creation failed: {error}"))
+        unsafe { self.device.create_semaphore(&info, None) }.map_err(|error| {
+            self.note_vk_error(error);
+            format!("vulkan export semaphore creation failed: {error}")
+        })
     }
 
     fn export_sync_fd(&self, semaphore: vk::Semaphore) -> Result<Option<OwnedFd>, String> {
         let info = vk::SemaphoreGetFdInfoKHR::default()
             .semaphore(semaphore)
             .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
-        let fd = unsafe { self.external_semaphore.get_semaphore_fd(&info) }
-            .map_err(|error| format!("vulkan sync-file export failed: {error}"))?;
+        let fd = unsafe { self.external_semaphore.get_semaphore_fd(&info) }.map_err(|error| {
+            self.note_vk_error(error);
+            format!("vulkan sync-file export failed: {error}")
+        })?;
         if fd < 0 {
             Ok(None)
         } else {
@@ -438,12 +587,18 @@ impl VulkanDevice {
     fn checkout(&self) -> Result<vk::CommandBuffer, String> {
         let command = match self.free_commands.borrow_mut().pop() {
             Some(command) => command,
-            None => command::allocate_command(&self.device, self.command_pool)?,
+            None => {
+                command::allocate_command(&self.device, self.command_pool).map_err(|error| {
+                    self.note_vk_error(error);
+                    format!("failed to allocate a vulkan command buffer: {error}")
+                })?
+            }
         };
         if let Err(error) = unsafe {
             self.device
                 .reset_command_buffer(command, vk::CommandBufferResetFlags::empty())
         } {
+            self.note_vk_error(error);
             log::error!("vulkan command buffer reset failed: {error}");
             return Err(format!("failed to reset a vulkan command buffer: {error}"));
         }

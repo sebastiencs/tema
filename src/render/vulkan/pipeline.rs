@@ -16,14 +16,14 @@ pub(super) struct DrawState {
     pipeline_layout: vk::PipelineLayout,
     render_pass: vk::RenderPass,
     set_layout: vk::DescriptorSetLayout,
-    pool: vk::DescriptorPool,
+    pools: Vec<vk::DescriptorPool>,
     sampler: vk::Sampler,
     vertices: AllocatedBuffer,
     effects: EffectGpu,
     /// Pipelines other than the identity blend-on program. Created on first use.
     texture_pipelines: HashMap<TexturePipelineKey, vk::Pipeline>,
-    /// FP16 linear intermediate. Created on the first HDR frame that needs it.
-    blend_image: Option<resources::BlendImage>,
+    /// FP16 linear intermediates keyed by `(width, height)`.
+    blend_images: HashMap<(i32, i32), Rc<resources::BlendImage>>,
     /// Attachment format selected for the frame being recorded.
     active: vk::Format,
     /// Render passes other than `B8G8R8A8`. A 10-bit target needs its own pipelines.
@@ -52,7 +52,7 @@ impl DrawState {
                 return Err(error);
             }
         };
-        let pool = match descriptor_pool(&device.device) {
+        let pool = match descriptor_pool(device) {
             Ok(pool) => pool,
             Err(error) => {
                 unsafe {
@@ -154,12 +154,12 @@ impl DrawState {
             pipeline_layout,
             render_pass,
             set_layout,
-            pool,
+            pools: vec![pool],
             sampler,
             vertices,
             effects,
             texture_pipelines: HashMap::new(),
-            blend_image: None,
+            blend_images: HashMap::new(),
             active: vk::Format::B8G8R8A8_UNORM,
             extra: HashMap::new(),
         })
@@ -193,25 +193,22 @@ impl DrawState {
         &mut self,
         width: i32,
         height: i32,
-    ) -> Result<(vk::Image, vk::ImageView, vk::Framebuffer), String> {
-        let stale = self
-            .blend_image
-            .as_ref()
-            .is_none_or(|image| image.width != width || image.height != height);
-        if stale {
-            self.blend_image = Some(resources::BlendImage::new(
-                &self.device,
-                width,
-                height,
-                self.active_render_pass(),
-            )?);
+    ) -> Result<Rc<resources::BlendImage>, String> {
+        if let Some(existing) = self.blend_images.get(&(width, height)) {
+            return Ok(Rc::clone(existing));
         }
-        let image = self.blend_image.as_ref().unwrap();
-        Ok((image.image(), image.view(), image.framebuffer()))
-    }
-
-    pub(super) fn blend_layout(&self) -> Option<&std::cell::Cell<vk::ImageLayout>> {
-        self.blend_image.as_ref().map(|image| &image.layout)
+        if self.blend_images.len() >= 8 {
+            self.blend_images
+                .retain(|_, image| Rc::strong_count(image) > 1);
+        }
+        let image = Rc::new(resources::BlendImage::new(
+            &self.device,
+            width,
+            height,
+            self.active_render_pass(),
+        )?);
+        self.blend_images.insert((width, height), Rc::clone(&image));
+        Ok(image)
     }
 
     pub(super) fn pipeline(&self) -> vk::Pipeline {
@@ -297,12 +294,32 @@ impl DrawState {
         &mut self,
         layout: vk::DescriptorSetLayout,
     ) -> Result<vk::DescriptorSet, String> {
+        if self.pools.is_empty() {
+            self.pools.push(descriptor_pool(&self.device)?);
+        }
         let layouts = [layout];
-        let info = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(self.pool)
-            .set_layouts(&layouts);
-        unsafe { self.device.device.allocate_descriptor_sets(&info) }
-            .map_err(|error| format!("vulkan descriptor allocation failed: {error}"))?
+        let try_alloc = |pool: vk::DescriptorPool| {
+            let info = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(pool)
+                .set_layouts(&layouts);
+            unsafe { self.device.device.allocate_descriptor_sets(&info) }
+        };
+        let allocated = match try_alloc(*self.pools.last().unwrap()) {
+            Ok(sets) => sets,
+            Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => {
+                let new_pool = descriptor_pool(&self.device)?;
+                self.pools.push(new_pool);
+                try_alloc(new_pool).map_err(|error| {
+                    self.device.note_vk_error(error);
+                    format!("vulkan descriptor allocation failed: {error}")
+                })?
+            }
+            Err(error) => {
+                self.device.note_vk_error(error);
+                return Err(format!("vulkan descriptor allocation failed: {error}"));
+            }
+        };
+        allocated
             .into_iter()
             .next()
             .ok_or_else(|| "vulkan allocated no descriptor set".to_string())
@@ -349,32 +366,37 @@ impl DrawState {
     }
 
     pub(super) fn reset_descriptors(&mut self) -> Result<(), String> {
-        if self.pool == vk::DescriptorPool::null() {
-            self.pool = descriptor_pool(&self.device.device)?;
+        if self.pools.is_empty() {
+            self.pools.push(descriptor_pool(&self.device)?);
+            return Ok(());
+        }
+        for pool in self.pools.drain(1..) {
+            unsafe { self.device.device.destroy_descriptor_pool(pool, None) };
         }
         unsafe {
             self.device
                 .device
-                .reset_descriptor_pool(self.pool, vk::DescriptorPoolResetFlags::empty())
+                .reset_descriptor_pool(self.pools[0], vk::DescriptorPoolResetFlags::empty())
         }
-        .map_err(|error| format!("vulkan descriptor reset failed: {error}"))
+        .map_err(|error| {
+            self.device.note_vk_error(error);
+            format!("vulkan descriptor reset failed: {error}")
+        })
     }
 
-    /// Hand the pool an in-flight frame still references to that frame.
+    /// Hand the pools an in-flight frame still references to that frame.
     ///
-    /// The next frame allocates another pool. Resetting this one would free
+    /// The next frame allocates another pool. Resetting these would free
     /// descriptor sets the GPU is still reading.
-    pub(super) fn park_pool(&mut self) -> vk::DescriptorPool {
-        std::mem::replace(&mut self.pool, vk::DescriptorPool::null())
+    pub(super) fn park_pools(&mut self) -> Vec<vk::DescriptorPool> {
+        std::mem::take(&mut self.pools)
     }
 }
 
 impl Drop for DrawState {
     fn drop(&mut self) {
+        self.blend_images.clear();
         unsafe {
-            if let Err(error) = self.device.device.device_wait_idle() {
-                log::error!("vulkan wait before destroying the pipeline failed: {error}");
-            }
             for pipeline in self.texture_pipelines.values().copied() {
                 self.device.device.destroy_pipeline(pipeline, None);
             }
@@ -387,14 +409,17 @@ impl Drop for DrawState {
             self.device
                 .device
                 .destroy_pipeline_layout(self.pipeline_layout, None);
-            if self.pool != vk::DescriptorPool::null() {
-                self.device.device.destroy_descriptor_pool(self.pool, None);
+            for pool in self.pools.drain(..) {
+                if pool != vk::DescriptorPool::null() {
+                    self.device.device.destroy_descriptor_pool(pool, None);
+                }
             }
             self.device
                 .device
                 .destroy_descriptor_set_layout(self.set_layout, None);
             self.device.device.destroy_sampler(self.sampler, None);
         }
+        self.extra.clear();
     }
 }
 
@@ -425,7 +450,7 @@ fn set_layout(
         .map_err(|error| format!("vulkan descriptor layout failed: {error}"))
 }
 
-fn descriptor_pool(device: &ash::Device) -> Result<vk::DescriptorPool, String> {
+fn descriptor_pool(device: &VulkanDevice) -> Result<vk::DescriptorPool, String> {
     let sizes = [
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
@@ -439,8 +464,10 @@ fn descriptor_pool(device: &ash::Device) -> Result<vk::DescriptorPool, String> {
     let info = vk::DescriptorPoolCreateInfo::default()
         .max_sets(1024)
         .pool_sizes(&sizes);
-    unsafe { device.create_descriptor_pool(&info, None) }
-        .map_err(|error| format!("vulkan descriptor pool failed: {error}"))
+    unsafe { device.device.create_descriptor_pool(&info, None) }.map_err(|error| {
+        device.note_vk_error(error);
+        format!("vulkan descriptor pool failed: {error}")
+    })
 }
 
 fn pipeline_layout(

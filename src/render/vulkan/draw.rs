@@ -144,9 +144,7 @@ const _: () = assert!(std::mem::offset_of!(ShadowUniforms, shadow_color) == 80);
 const _: () = assert!(std::mem::offset_of!(ShadowUniforms, inner_rect) == 96);
 
 struct BlendPass {
-    image: vk::Image,
-    view: vk::ImageView,
-    framebuffer: vk::Framebuffer,
+    blend_image: Rc<super::resources::BlendImage>,
     render_pass: vk::RenderPass,
     ops: Vec<FrameOp>,
     clears: Vec<vk::Rect2D>,
@@ -160,7 +158,7 @@ fn prepare_linear_pass(
     frame: &RenderFrame<'_>,
     ops: &mut Vec<FrameOp>,
     kept_textures: &mut Vec<Rc<dyn Texture>>,
-    foreign_images: &mut Vec<(vk::Image, bool)>,
+    foreign_images: &mut Vec<vk::Image>,
     foreign_textures: &mut Vec<Rc<dyn Texture>>,
 ) -> Result<Option<BlendPass>, RendererError> {
     let Some(output_tf) = frame.linear_blend else {
@@ -179,14 +177,19 @@ fn prepare_linear_pass(
     }
     let output_format = target.attachment_format();
     if let Err(error) = draw.use_attachment(vk::Format::R16G16B16A16_SFLOAT) {
+        if device.is_lost() {
+            return Err(RendererError::DeviceLost);
+        }
         log::warn!("FP16 blend buffer is unavailable ({error}); blending in the output encoding");
         let _ = draw.use_attachment(output_format);
         return Ok(None);
     }
-    let (image, view, framebuffer) = match draw.ensure_blend_image(target.width(), target.height())
-    {
-        Ok(handles) => handles,
+    let blend_image = match draw.ensure_blend_image(target.width(), target.height()) {
+        Ok(image) => image,
         Err(error) => {
+            if device.is_lost() {
+                return Err(RendererError::DeviceLost);
+            }
             log::warn!(
                 "FP16 blend buffer is unavailable ({error}); blending in the output encoding"
             );
@@ -220,7 +223,7 @@ fn prepare_linear_pass(
     )?;
     draw.use_attachment(output_format).map_err(|error| {
         log::error!("{error}");
-        RendererError::RenderFailed
+        device.map_error(RendererError::RenderFailed)
     })?;
     let direct = crate::render::blend::intersect_damage(&regions.direct, frame.damage);
     let direct_frame = RenderFrame {
@@ -244,9 +247,7 @@ fn prepare_linear_pass(
         foreign_textures,
     )?;
     let pass = BlendPass {
-        image,
-        view,
-        framebuffer,
+        blend_image,
         render_pass,
         ops: blend_ops,
         clears: region_clears(target.height(), &blend_damage, frame.presentation_transform),
@@ -278,7 +279,7 @@ fn prepare_blend_copy(
     key.alpha_mode = 0;
     let pipeline = draw.pipeline_for(key).map_err(|error| {
         log::error!("{error}");
-        RendererError::RenderFailed
+        device.map_error(RendererError::RenderFailed)
     })?;
     let frame = RenderFrame {
         recipe: &OutputFrameRecipe { elements: Vec::new() },
@@ -296,8 +297,8 @@ fn prepare_blend_copy(
         target,
         &frame,
         pipeline,
-        pass.view,
-        pass.view,
+        pass.blend_image.view(),
+        pass.blend_image.view(),
         [target.width() as f32, target.height() as f32],
         crate::color::ColorRepresentation::default().yuv_conversion(false),
         0,
@@ -319,7 +320,7 @@ fn append_elements(
     frame: &RenderFrame<'_>,
     ops: &mut Vec<FrameOp>,
     kept_textures: &mut Vec<Rc<dyn Texture>>,
-    foreign_images: &mut Vec<(vk::Image, bool)>,
+    foreign_images: &mut Vec<vk::Image>,
     foreign_textures: &mut Vec<Rc<dyn Texture>>,
 ) -> Result<(), RendererError> {
     for element in &frame.recipe.elements {
@@ -329,12 +330,8 @@ fn append_elements(
                     if let Some(texture) =
                         texture::sampled_texture(element.texture.as_ref(), device.device_id())
                     {
-                        if texture.foreign()
-                            && !foreign_images
-                                .iter()
-                                .any(|(image, _)| *image == texture.image())
-                        {
-                            foreign_images.push((texture.image(), texture.yuv_mode() != 0));
+                        if texture.foreign() && !foreign_images.contains(&texture.image()) {
+                            foreign_images.push(texture.image());
                             foreign_textures.push(Rc::clone(&element.texture));
                         }
                     }
@@ -359,10 +356,7 @@ fn record_blend_pass(
     target: &dyn PaintedTarget,
     pass: &BlendPass,
 ) {
-    let old = draw
-        .blend_layout()
-        .map(|layout| layout.get())
-        .unwrap_or(vk::ImageLayout::UNDEFINED);
+    let old = pass.blend_image.layout.get();
     let (src_stage, src_access) = if old == vk::ImageLayout::UNDEFINED {
         (vk::PipelineStageFlags::TOP_OF_PIPE, vk::AccessFlags::empty())
     } else {
@@ -371,7 +365,7 @@ fn record_blend_pass(
     command::image_barrier(
         vulkan,
         command,
-        pass.image,
+        pass.blend_image.image(),
         old,
         vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
         src_stage,
@@ -385,7 +379,7 @@ fn record_blend_pass(
         command,
         draw,
         pass.render_pass,
-        pass.framebuffer,
+        pass.blend_image.framebuffer(),
         target.width(),
         target.height(),
         &pass.clears,
@@ -398,14 +392,14 @@ fn record_blend_pass(
             FrameOp::Blur { job, results } => {
                 unsafe { vulkan.cmd_end_render_pass(command) };
                 let mut layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-                job.record(vulkan, command, draw, pass.image, &mut layout);
+                job.record(vulkan, command, draw, pass.blend_image.image(), &mut layout);
                 cleared = true;
                 begin_pass(
                     vulkan,
                     command,
                     draw,
                     pass.render_pass,
-                    pass.framebuffer,
+                    pass.blend_image.framebuffer(),
                     target.width(),
                     target.height(),
                     &pass.clears,
@@ -422,7 +416,7 @@ fn record_blend_pass(
     command::image_barrier(
         vulkan,
         command,
-        pass.image,
+        pass.blend_image.image(),
         vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
@@ -430,9 +424,6 @@ fn record_blend_pass(
         vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
         vk::AccessFlags::SHADER_READ,
     );
-    if let Some(layout) = draw.blend_layout() {
-        layout.set(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-    }
 }
 
 fn region_clears(
@@ -468,16 +459,16 @@ pub(super) fn paint(
     let effective_frame = RenderFrame { damage: &effective_damage, ..frame };
     draw.reset_descriptors().map_err(|error| {
         log::error!("{error}");
-        RendererError::RenderFailed
+        device.map_error(RendererError::RenderFailed)
     })?;
     draw.use_attachment(target.attachment_format())
         .map_err(|error| {
             log::error!("{error}");
-            RendererError::RenderFailed
+            device.map_error(RendererError::RenderFailed)
         })?;
     let mut ops = Vec::new();
     let mut kept_textures = Vec::new();
-    let mut foreign_images: Vec<(vk::Image, bool)> = Vec::new();
+    let mut foreign_images: Vec<vk::Image> = Vec::new();
     let mut foreign_textures = Vec::new();
     let blend_pass = prepare_linear_pass(
         device,
@@ -553,7 +544,7 @@ pub(super) fn paint(
                 vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
             );
         }
-        for (image, yuv) in &foreign_images {
+        for image in &foreign_images {
             let spec = command::foreign_acquire(
                 false,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -561,11 +552,7 @@ pub(super) fn paint(
                 vk::AccessFlags::SHADER_READ,
                 graphics_family,
             );
-            if *yuv {
-                command::record_plane_barriers(vulkan, command, *image, spec);
-            } else {
-                command::record_barrier(vulkan, command, *image, spec);
-            }
+            command::record_barrier(vulkan, command, *image, spec);
         }
         if let Some(pass) = &blend_pass {
             record_blend_pass(vulkan, command, draw, target, pass);
@@ -632,18 +619,14 @@ pub(super) fn paint(
             );
         }
         unsafe { vulkan.cmd_end_render_pass(command) };
-        for (image, yuv) in &foreign_images {
+        for image in &foreign_images {
             let spec = command::foreign_release(
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 vk::PipelineStageFlags::FRAGMENT_SHADER,
                 vk::AccessFlags::SHADER_READ,
                 graphics_family,
             );
-            if *yuv {
-                command::record_plane_barriers(vulkan, command, *image, spec);
-            } else {
-                command::record_barrier(vulkan, command, *image, spec);
-            }
+            command::record_barrier(vulkan, command, *image, spec);
         }
         if external {
             // Jay's final_barriers releases a direct framebuffer from
@@ -667,16 +650,22 @@ pub(super) fn paint(
     } else {
         vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
     });
+    if let Some(pass) = &blend_pass {
+        pass.blend_image
+            .layout
+            .set(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    }
     match submitted {
         RenderedSubmit::Blocked => Ok(RenderCompletion::blocking_fallback()),
         RenderedSubmit::Explicit(detached) => {
             super::sync::attach_implicit_read_fence(device, &foreign_planes, detached.sync_fd());
-            let pool = draw.park_pool();
+            let pools = draw.park_pools();
+            let target_keep_alive = target.keep_alive();
             let (sync_fd, parked) = detached.into_frame(
                 device,
                 waits.into_handles(),
-                pool,
-                Box::new((ops, kept_textures)),
+                pools,
+                Box::new((ops, blend_pass, kept_textures, target_keep_alive)),
             );
             if crate::logger::ENABLE_NOISY_LOG {
                 log::debug!("vulkan exported explicit render fence fd={}", sync_fd.as_raw_fd());
@@ -724,7 +713,7 @@ fn prepare_texture(
     }
     let pipeline = draw.pipeline_for(key).map_err(|error| {
         log::error!("{error}");
-        RendererError::RenderFailed
+        device.map_error(RendererError::RenderFailed)
     })?;
     let chroma =
         if texture.uv_view() == vk::ImageView::null() { texture.view() } else { texture.uv_view() };
@@ -851,11 +840,11 @@ fn prepare_sampled(
     };
     let uniform = uniform_buffer(device, &uniforms).map_err(|error| {
         log::error!("{error}");
-        RendererError::RenderFailed
+        device.map_error(RendererError::RenderFailed)
     })?;
     let set = draw.allocate_set().map_err(|error| {
         log::error!("{error}");
-        RendererError::RenderFailed
+        device.map_error(RendererError::RenderFailed)
     })?;
     write_set(
         &device.device,
@@ -1582,7 +1571,7 @@ mod tests {
             transform::OutputPresentationTransform,
         },
         ash::vk,
-        std::cell::Cell,
+        std::{any::Any, cell::Cell, rc::Rc},
     };
 
     struct TestTarget {
@@ -1640,6 +1629,10 @@ mod tests {
 
         fn readback_opaque(&self) -> bool {
             true
+        }
+
+        fn keep_alive(&self) -> Rc<dyn Any> {
+            Rc::new(())
         }
     }
 

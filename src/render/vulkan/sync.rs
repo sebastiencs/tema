@@ -102,9 +102,14 @@ impl OwnedSemaphores {
 
 impl Drop for OwnedSemaphores {
     fn drop(&mut self) {
+        let lost = self.device.is_lost();
         for semaphore in self.handles.drain(..) {
-            unsafe {
-                self.device.device.destroy_semaphore(semaphore, None);
+            if lost {
+                self.device.orphan_semaphore(semaphore);
+            } else {
+                unsafe {
+                    self.device.device.destroy_semaphore(semaphore, None);
+                }
             }
         }
     }
@@ -121,6 +126,7 @@ pub(super) fn import_sync_file(
     } {
         Ok(semaphore) => semaphore,
         Err(error) => {
+            device.note_vk_error(error);
             return Err((format!("vulkan semaphore creation failed: {error}"), sync_file));
         }
     };
@@ -131,6 +137,7 @@ pub(super) fn import_sync_file(
         .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
         .fd(sync_file.as_raw_fd());
     if let Err(error) = unsafe { device.external_semaphore.import_semaphore_fd(&info) } {
+        device.note_vk_error(error);
         unsafe { device.device.destroy_semaphore(semaphore, None) };
         return Err((format!("vulkan sync-file import failed: {error}"), sync_file));
     }
@@ -160,7 +167,7 @@ pub(super) fn implicit_read_waits(
             Ok(sync_file) => {
                 waits.push(import_sync_file(device, sync_file).map_err(|(error, _fd)| {
                     log::error!("{error}");
-                    crate::render::RendererError::RenderFailed
+                    device.map_error(crate::render::RendererError::RenderFailed)
                 })?)
             }
             Err(error) if implicit_sync_unsupported(&error) => {

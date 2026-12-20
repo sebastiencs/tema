@@ -22,8 +22,9 @@ pub(super) fn import_memory(
                 &mut fd_properties,
             )
             .map_err(|error| {
+                device.note_vk_error(error);
                 log::error!("vulkan dma-buf memory properties failed: {error}");
-                RendererError::ImportFailed
+                device.map_error(RendererError::ImportFailed)
             })?;
     }
     let requirements = memory_requirements(device, image, plane_aspect);
@@ -50,8 +51,9 @@ pub(super) fn import_memory(
             Ok(memory)
         }
         Err(error) => {
+            device.note_vk_error(error);
             log::error!("vulkan dma-buf memory import failed: {error}");
-            Err(RendererError::ImportFailed)
+            Err(device.map_error(RendererError::ImportFailed))
         }
     }
 }

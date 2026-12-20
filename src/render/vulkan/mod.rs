@@ -60,15 +60,45 @@ pub struct VulkanRenderer {
 
 impl Drop for VulkanRenderer {
     fn drop(&mut self) {
-        if self.pending_frames.is_empty() {
-            return;
-        }
-        log::warn!("vulkan renderer dropped with {} in-flight frame(s)", self.pending_frames.len());
-        unsafe {
-            if let Err(error) = self.device.device.device_wait_idle() {
-                log::error!("vulkan wait before dropping in-flight frames failed: {error}");
+        if !self.pending_frames.is_empty() && !self.device.is_lost() {
+            log::warn!(
+                "vulkan renderer dropped with {} in-flight frame(s)",
+                self.pending_frames.len()
+            );
+            let fences: Vec<vk::Fence> = self
+                .pending_frames
+                .iter()
+                .map(PendingFrame::fence)
+                .collect();
+            let waited = unsafe {
+                self.device
+                    .device
+                    .wait_for_fences(&fences, true, device::FENCE_WAIT_TIMEOUT_NS)
+            };
+            match waited {
+                Ok(()) => {
+                    for frame in &self.pending_frames {
+                        frame.mark_fence_completed();
+                    }
+                }
+                Err(vk::Result::ERROR_DEVICE_LOST) => {
+                    log::error!("vulkan bounded drop wait saw VK_ERROR_DEVICE_LOST");
+                    self.device
+                        .mark_device_lost("vulkan drop wait saw VK_ERROR_DEVICE_LOST");
+                    for frame in &self.pending_frames {
+                        frame.mark_fence_completed();
+                    }
+                }
+                Err(error) => {
+                    log::error!("vulkan bounded drop wait failed: {error}");
+                    self.device
+                        .mark_device_lost("vulkan drop wait failed or timed out");
+                }
             }
         }
+        // Drop all pending frames and acquires BEFORE `DrawState` drops.
+        self.pending_frames.clear();
+        self.pending_acquires.clear();
     }
 }
 
@@ -87,9 +117,32 @@ impl VulkanRenderer {
     }
 
     fn reap(&mut self) {
+        if self.device.is_lost() {
+            self.pending_frames.clear();
+            self.pending_acquires.clear();
+            return;
+        }
         let mut pending = std::mem::take(&mut self.pending_frames);
         pending.retain(|frame| !frame.signaled());
+        if self.device.is_lost() {
+            pending.clear();
+            self.pending_acquires.clear();
+        }
         self.pending_frames = pending;
+    }
+
+    fn finish_result<T>(&mut self, result: Result<T, RendererError>) -> Result<T, RendererError> {
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                if matches!(error, RendererError::DeviceLost) || self.device.is_lost() {
+                    self.reap();
+                    Err(RendererError::DeviceLost)
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
 }
 
@@ -130,6 +183,7 @@ impl Renderer for VulkanRenderer {
 
     fn import_dmabuf(&mut self, source: &DmaBuf) -> Result<Rc<dyn Texture>, RendererError> {
         self.reap();
+        self.device.check_not_lost()?;
         self.dmabuf_textures
             .retain(|_, texture| texture.strong_count() > 0);
         if let Some(texture) = self
@@ -139,7 +193,8 @@ impl Renderer for VulkanRenderer {
         {
             return Ok(texture);
         }
-        let texture = VulkanTexture::import_dmabuf(&self.device, source)?;
+        let imported = VulkanTexture::import_dmabuf(&self.device, source);
+        let texture = self.finish_result(imported)?;
         let texture: Rc<dyn Texture> = Rc::new(texture);
         self.dmabuf_textures
             .insert(source.id, Rc::downgrade(&texture));
@@ -148,8 +203,10 @@ impl Renderer for VulkanRenderer {
 
     fn import_shm(&mut self, image: ShmImage<'_>) -> Result<Rc<dyn Texture>, RendererError> {
         self.reap();
-        VulkanTexture::import_shm(&self.device, image)
-            .map(|texture| Rc::new(texture) as Rc<dyn Texture>)
+        self.device.check_not_lost()?;
+        let imported = VulkanTexture::import_shm(&self.device, image)
+            .map(|texture| Rc::new(texture) as Rc<dyn Texture>);
+        self.finish_result(imported)
     }
 
     fn upload_rgba(
@@ -159,16 +216,21 @@ impl Renderer for VulkanRenderer {
         height: i32,
     ) -> Result<Rc<dyn Texture>, RendererError> {
         self.reap();
-        VulkanTexture::upload_rgba(&self.device, pixels, width, height)
-            .map(|texture| Rc::new(texture) as Rc<dyn Texture>)
+        self.device.check_not_lost()?;
+        let uploaded = VulkanTexture::upload_rgba(&self.device, pixels, width, height)
+            .map(|texture| Rc::new(texture) as Rc<dyn Texture>);
+        self.finish_result(uploaded)
     }
 
     fn import_output_target(
         &mut self,
         source: &DmaBuf,
     ) -> Result<Box<dyn RenderTarget>, RendererError> {
-        OutputTarget::import(&self.device, source)
-            .map(|target| Box::new(target) as Box<dyn RenderTarget>)
+        self.reap();
+        self.device.check_not_lost()?;
+        let imported = OutputTarget::import(&self.device, source)
+            .map(|target| Box::new(target) as Box<dyn RenderTarget>);
+        self.finish_result(imported)
     }
 
     fn create_offscreen_target(
@@ -176,8 +238,11 @@ impl Renderer for VulkanRenderer {
         width: i32,
         height: i32,
     ) -> Result<Box<dyn OffscreenTarget>, RendererError> {
-        OffscreenImage::new(&self.device, width, height)
-            .map(|target| Box::new(target) as Box<dyn OffscreenTarget>)
+        self.reap();
+        self.device.check_not_lost()?;
+        let created = OffscreenImage::new(&self.device, width, height)
+            .map(|target| Box::new(target) as Box<dyn OffscreenTarget>);
+        self.finish_result(created)
     }
 
     fn render(
@@ -186,9 +251,10 @@ impl Renderer for VulkanRenderer {
         frame: RenderFrame<'_>,
     ) -> Result<RenderCompletion, RendererError> {
         self.reap();
+        self.device.check_not_lost()?;
         let acquires = std::mem::take(&mut self.pending_acquires);
         if let Some(target) = target.as_any().downcast_ref::<OutputTarget>() {
-            return draw::paint(
+            let painted = draw::paint(
                 &self.device,
                 &mut self.draw,
                 target,
@@ -196,9 +262,10 @@ impl Renderer for VulkanRenderer {
                 &mut self.pending_frames,
                 acquires,
             );
+            return self.finish_result(painted);
         }
         if let Some(target) = target.as_any().downcast_ref::<OffscreenImage>() {
-            return draw::paint(
+            let painted = draw::paint(
                 &self.device,
                 &mut self.draw,
                 target,
@@ -206,6 +273,7 @@ impl Renderer for VulkanRenderer {
                 &mut self.pending_frames,
                 acquires,
             );
+            return self.finish_result(painted);
         }
         log::error!("vulkan renderer received a target from a different backend");
         Err(RendererError::RenderFailed)
@@ -219,11 +287,14 @@ impl Renderer for VulkanRenderer {
         dst: &mut [u8],
     ) -> Result<(), RendererError> {
         self.reap();
+        self.device.check_not_lost()?;
         if let Some(target) = target.as_any().downcast_ref::<OffscreenImage>() {
-            return readback::read_color(&self.device, target, rect, stride, dst);
+            let read = readback::read_color(&self.device, target, rect, stride, dst);
+            return self.finish_result(read);
         }
         if let Some(target) = target.as_any().downcast_ref::<OutputTarget>() {
-            return readback::read_color(&self.device, target, rect, stride, dst);
+            let read = readback::read_color(&self.device, target, rect, stride, dst);
+            return self.finish_result(read);
         }
         Err(RendererError::ReadbackFailed)
     }
@@ -236,17 +307,19 @@ impl Renderer for VulkanRenderer {
         blur_reference: (i32, i32),
         presentation_transform: OutputPresentationTransform,
     ) -> Result<Rc<dyn Texture>, RendererError> {
+        self.reap();
+        self.device.check_not_lost()?;
         if width <= 0 || height <= 0 {
             log::error!("vulkan transparent capture has no positive size");
             return Err(RendererError::RenderFailed);
         }
-        self.reap();
-        let acquires = std::mem::take(&mut self.pending_acquires);
         let bounds = RectI::new(0, 0, width, height).ok_or(RendererError::RenderFailed)?;
-        let target = OffscreenImage::new(&self.device, width, height)?;
+        let target = OffscreenImage::new(&self.device, width, height);
+        let target = self.finish_result(target)?;
+        let acquires = std::mem::take(&mut self.pending_acquires);
         let recipe = OutputFrameRecipe { elements: elements.to_vec() };
         let damage = DamageRegion::from_rect(bounds);
-        draw::paint(
+        let painted = draw::paint(
             &self.device,
             &mut self.draw,
             &target,
@@ -262,12 +335,16 @@ impl Renderer for VulkanRenderer {
             },
             &mut self.pending_frames,
             acquires,
-        )?;
-        VulkanTexture::copy_from(&self.device, &target)
-            .map(|texture| Rc::new(texture) as Rc<dyn Texture>)
+        );
+        self.finish_result(painted)?;
+        let copied = VulkanTexture::copy_from(&self.device, &target)
+            .map(|texture| Rc::new(texture) as Rc<dyn Texture>);
+        self.finish_result(copied)
     }
 
     fn wait_acquire(&mut self, acquire: &AcquireSync) -> Result<(), RendererError> {
+        self.reap();
+        self.device.check_not_lost()?;
         let sync_file = match acquire.prepare_wait_fd() {
             Ok(None) => return Ok(()),
             Ok(Some(sync_file)) => sync_file,
@@ -282,6 +359,10 @@ impl Renderer for VulkanRenderer {
                 Ok(())
             }
             Err((error, sync_file)) => {
+                if self.device.is_lost() {
+                    self.reap();
+                    return Err(RendererError::DeviceLost);
+                }
                 log::warn!("vulkan acquire sync-file import failed: {error}");
                 crate::sync::wait_sync_file_cpu(sync_file.as_fd()).map_err(|error| {
                     log::warn!("vulkan acquire CPU wait failed: {error}");
@@ -294,6 +375,8 @@ impl Renderer for VulkanRenderer {
     fn make_current(&self) {}
 
     fn wait_fence(&mut self, fence: std::os::fd::OwnedFd) -> Result<(), RendererError> {
+        self.reap();
+        self.device.check_not_lost()?;
         crate::sync::wait_sync_file_cpu(fence.as_fd()).map_err(|error| {
             log::warn!("vulkan fence wait failed: {error}");
             RendererError::FenceWaitFailed
