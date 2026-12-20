@@ -1,7 +1,7 @@
 use crate::{
     clients::{Client, ClientDispatcher, Resolved},
     protocol_generated::{NewId, WlRegistryId},
-    state::{Grab, IndexMap, State},
+    state::{IndexMap, State},
     wayland_objects::{
         ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1Global,
         ext_data_control_manager_v1::ExtDataControlManagerV1Global,
@@ -66,10 +66,13 @@ use crate::{
     },
 };
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 pub struct Globals {
-    pub map: Box<IndexMap<GlobalSlotId, Box<dyn Global>>>,
+    pub map: IndexMap<GlobalSlotId, Rc<dyn Global>>,
     current_name: u32,
     names_by_slot: BTreeMap<GlobalSlotId, GlobalName>,
     slots_by_name: BTreeMap<GlobalName, GlobalSlotId>,
@@ -118,7 +121,7 @@ pub trait Global {
         false
     }
     fn bind(
-        &mut self,
+        &self,
         client: &mut Client,
         state: &mut State,
         id: NewId,
@@ -148,7 +151,7 @@ impl ClientClass {
 impl Globals {
     pub fn new() -> Self {
         Self {
-            map: Box::default(),
+            map: IndexMap::default(),
             current_name: 1,
             names_by_slot: BTreeMap::new(),
             slots_by_name: BTreeMap::new(),
@@ -229,7 +232,7 @@ impl Globals {
         }
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (GlobalName, &Box<dyn Global>)> {
+    pub fn iter(&self) -> impl Iterator<Item = (GlobalName, &Rc<dyn Global>)> {
         self.map.iter().filter_map(|(slot_id, global)| {
             let name = *self
                 .names_by_slot
@@ -243,7 +246,7 @@ impl Globals {
     pub fn iter_for(
         &self,
         class: ClientClass,
-    ) -> impl Iterator<Item = (GlobalName, &Box<dyn Global>)> {
+    ) -> impl Iterator<Item = (GlobalName, &Rc<dyn Global>)> {
         self.iter()
             .filter(move |(_, global)| class.may_see(&***global))
     }
@@ -265,7 +268,7 @@ impl Globals {
     }
 
     pub fn insert(&mut self, global: Box<dyn Global>) -> GlobalName {
-        let slot_id = self.map.insert(global);
+        let slot_id = self.map.insert(Rc::from(global));
         let name = GlobalName(self.current_name);
         self.current_name = self
             .current_name
@@ -285,7 +288,7 @@ impl Globals {
         name.is_some_and(|name| self.remove(name).is_some())
     }
 
-    pub fn remove(&mut self, name: GlobalName) -> Option<Box<dyn Global>> {
+    pub fn remove(&mut self, name: GlobalName) -> Option<Rc<dyn Global>> {
         let slot_id = self.slots_by_name.remove(&name)?;
         self.names_by_slot.remove(&slot_id);
         self.removed.remove(&name);
@@ -296,7 +299,7 @@ impl Globals {
     /// Stop advertising `name` but keep it bindable until every registry that saw it
     /// acknowledges the removal or is destroyed. Returns the global only when nothing
     /// is left to wait for.
-    pub fn withdraw(&mut self, name: GlobalName) -> Option<Box<dyn Global>> {
+    pub fn withdraw(&mut self, name: GlobalName) -> Option<Rc<dyn Global>> {
         if !self.slots_by_name.contains_key(&name) || !self.removed.insert(name) {
             return None;
         }
@@ -328,7 +331,7 @@ impl Globals {
         &mut self,
         name: GlobalName,
         registry: Resolved<WlRegistryId>,
-    ) -> Result<Option<Box<dyn Global>>, GlobalRemoveAckError> {
+    ) -> Result<Option<Rc<dyn Global>>, GlobalRemoveAckError> {
         if !self.was_offered(name, registry) {
             return Err(GlobalRemoveAckError::Unknown);
         }
@@ -359,7 +362,7 @@ impl Globals {
         removed
     }
 
-    fn finish_if_withdrawn(&mut self, name: GlobalName) -> Option<Box<dyn Global>> {
+    fn finish_if_withdrawn(&mut self, name: GlobalName) -> Option<Rc<dyn Global>> {
         if !self.removed.contains(&name) || self.offers.contains_key(&name) {
             return None;
         }
@@ -376,9 +379,10 @@ impl Globals {
             .find_map(|(name, global)| (global.interface().0 == interface).then_some(name))
     }
 
-    /// Take a global out of the registry for binding. Fails if `name` is not a live global slot.
-    pub fn try_grab_global(&mut self, name: u32) -> Option<Grab<GlobalSlotId, Box<dyn Global>>> {
-        let slot_id = *self.slots_by_name.get(&GlobalName(name))?;
-        self.map.try_grab(slot_id)
+    /// Look up a live global slot by wire name for binding or inspection.
+    pub fn get(&self, name: u32) -> Option<Rc<dyn Global>> {
+        self.map
+            .try_get(*self.slots_by_name.get(&GlobalName::from_raw(name))?)
+            .cloned()
     }
 }

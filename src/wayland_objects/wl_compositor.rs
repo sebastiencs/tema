@@ -21,7 +21,7 @@ impl Global for WlCompositorGlobal {
         (WlCompositor::INTERFACE_NAME, WlCompositor::INTERFACE_VERSION)
     }
     fn bind(
-        &mut self,
+        &self,
         client: &mut Client,
         state: &mut State,
         id: NewId,

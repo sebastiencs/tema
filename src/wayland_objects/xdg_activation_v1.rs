@@ -25,7 +25,7 @@ impl Global for XdgActivationV1Global {
         (XdgActivationV1::INTERFACE_NAME, XdgActivationV1::INTERFACE_VERSION)
     }
     fn bind(
-        &mut self,
+        &self,
         client: &mut Client,
         state: &mut State,
         id: NewId,

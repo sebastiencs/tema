@@ -8300,7 +8300,7 @@ mod targeted_dispatch_tests {
         }
 
         fn bind(
-            &mut self,
+            &self,
             _client: &mut Client,
             _state: &mut State,
             _id: NewId,

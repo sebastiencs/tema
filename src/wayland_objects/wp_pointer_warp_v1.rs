@@ -23,7 +23,7 @@ impl Global for WpPointerWarpV1Global {
     }
 
     fn bind(
-        &mut self,
+        &self,
         client: &mut Client,
         state: &mut State,
         id: NewId,
@@ -195,7 +195,7 @@ mod tests {
         let mut state = state_for_tests();
         let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-        let mut global = WpPointerWarpV1Global;
+        let global = WpPointerWarpV1Global;
         global.bind(&mut client, &mut state, NewId::from(6), 1, &mut client_dispatcher);
         assert!(client.contains_object(WpPointerWarpV1Id::from(6), &state));
         assert_eq!(WpPointerWarpV1Global.interface(), ("wp_pointer_warp_v1", 1));

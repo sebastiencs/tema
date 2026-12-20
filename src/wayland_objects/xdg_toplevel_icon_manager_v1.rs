@@ -30,7 +30,7 @@ impl Global for XdgToplevelIconManagerV1Global {
     }
 
     fn bind(
-        &mut self,
+        &self,
         client: &mut Client,
         state: &mut State,
         id: NewId,
@@ -422,7 +422,7 @@ mod tests {
         let mut state = state_for_tests();
         let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-        let mut global = XdgToplevelIconManagerV1Global;
+        let global = XdgToplevelIconManagerV1Global;
         global.bind(&mut client, &mut state, NewId::from(MANAGER), 1, &mut client_dispatcher);
         assert_eq!(
             sent_events(&dispatcher),

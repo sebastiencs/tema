@@ -33,7 +33,7 @@ impl Global for ZwpKeyboardShortcutsInhibitManagerV1Global {
     }
 
     fn bind(
-        &mut self,
+        &self,
         client: &mut Client,
         state: &mut State,
         id: NewId,
@@ -242,7 +242,7 @@ mod tests {
         let mut state = state_for_tests();
         let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-        let mut global = ZwpKeyboardShortcutsInhibitManagerV1Global;
+        let global = ZwpKeyboardShortcutsInhibitManagerV1Global;
         global.bind(&mut client, &mut state, NewId::from(6), 1, &mut client_dispatcher);
         assert!(client.contains_object(ZwpKeyboardShortcutsInhibitManagerV1Id::from(6), &state));
         assert_eq!(

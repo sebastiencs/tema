@@ -44,7 +44,7 @@ impl Global for ExtBackgroundEffectManagerV1Global {
     }
 
     fn bind(
-        &mut self,
+        &self,
         client: &mut Client,
         state: &mut State,
         id: NewId,
@@ -236,7 +236,7 @@ mod tests {
         let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut global = ExtBackgroundEffectManagerV1Global;
+            let global = ExtBackgroundEffectManagerV1Global;
             global.bind(&mut client, &mut state, NewId::from(6), 1, &mut client_dispatcher);
         }
         assert!(client.contains_object(ExtBackgroundEffectManagerV1Id::from(6), &state));
@@ -253,7 +253,7 @@ mod tests {
         let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut global = ExtBackgroundEffectManagerV1Global;
+            let global = ExtBackgroundEffectManagerV1Global;
             global.bind(&mut client, &mut state, NewId::from(6), 1, &mut client_dispatcher);
         }
         assert_eq!(

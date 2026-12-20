@@ -28,7 +28,7 @@ impl Global for XdgWmBaseGlobal {
         (XdgWmBase::INTERFACE_NAME, XdgWmBase::INTERFACE_VERSION)
     }
     fn bind(
-        &mut self,
+        &self,
         client: &mut Client,
         state: &mut State,
         id: NewId,

@@ -336,7 +336,7 @@ mod tests {
 
     fn bind_manager(fixture: &mut Fixture, wire: u32) {
         let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
-        let mut global = ZwlrOutputManagerV1Global;
+        let global = ZwlrOutputManagerV1Global;
         global.bind(
             &mut fixture.client,
             &mut fixture.state,

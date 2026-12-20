@@ -32,7 +32,7 @@ impl Global for ZxdgExporterV1Global {
     }
 
     fn bind(
-        &mut self,
+        &self,
         client: &mut Client,
         state: &mut State,
         id: NewId,
@@ -59,7 +59,7 @@ impl Global for ZxdgImporterV1Global {
     }
 
     fn bind(
-        &mut self,
+        &self,
         client: &mut Client,
         state: &mut State,
         id: NewId,
@@ -359,10 +359,10 @@ mod tests {
         let mut state = state_for_tests();
         let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-        let mut exporter = ZxdgExporterV1Global;
+        let exporter = ZxdgExporterV1Global;
         exporter.bind(&mut client, &mut state, NewId::from(6), 1, &mut client_dispatcher);
         assert!(client.contains_object(ZxdgExporterV1Id::from(6), &state));
-        let mut importer = ZxdgImporterV1Global;
+        let importer = ZxdgImporterV1Global;
         importer.bind(&mut client, &mut state, NewId::from(7), 1, &mut client_dispatcher);
         assert!(client.contains_object(ZxdgImporterV1Id::from(7), &state));
         assert_eq!(ZxdgExporterV1Global.interface(), ("zxdg_exporter_v1", 1));

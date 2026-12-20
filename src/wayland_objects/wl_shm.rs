@@ -51,7 +51,7 @@ impl Global for WlShmGlobal {
         (WlShm::INTERFACE_NAME, WlShm::INTERFACE_VERSION)
     }
     fn bind(
-        &mut self,
+        &self,
         client: &mut Client,
         state: &mut State,
         id: NewId,

@@ -30,7 +30,7 @@ impl Global for XdgWmDialogV1Global {
     }
 
     fn bind(
-        &mut self,
+        &self,
         client: &mut Client,
         state: &mut State,
         id: NewId,
@@ -485,7 +485,7 @@ mod tests {
         let mut state = state_for_tests();
         let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-        let mut global = XdgWmDialogV1Global;
+        let global = XdgWmDialogV1Global;
         global.bind(&mut client, &mut state, NewId::from(MANAGER), 1, &mut client_dispatcher);
         assert!(client.contains_object(XdgWmDialogV1Id::from(MANAGER), &state));
         assert_eq!(XdgWmDialogV1Global.interface(), ("xdg_wm_dialog_v1", 1));

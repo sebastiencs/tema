@@ -33,7 +33,7 @@ impl Global for ZwpInputMethodManagerV2Global {
     }
 
     fn bind(
-        &mut self,
+        &self,
         client: &mut Client,
         state: &mut State,
         id: NewId,
