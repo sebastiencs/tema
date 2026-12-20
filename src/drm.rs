@@ -1675,13 +1675,15 @@ fn select_retired_mode_on_install<B, M>(
 
 /// Decide whether a failed modeset commit may roll back to `retired_mode`.
 /// Requires an active CRTC (never roll back an inactive/deactivated CRTC restore),
-/// no newer `staged_mode` already queued, and a stored `retired_mode`.
+/// no newer `staged_mode` already queued, a committed geometry on the retired mode,
+/// and a stored `retired_mode`.
 fn take_retired_mode_for_rollback<M>(
     crtc_active: bool,
     has_staged_mode: bool,
+    has_committed_geometry: bool,
     retired_mode: &mut Option<M>,
 ) -> Option<M> {
-    if !crtc_active || has_staged_mode {
+    if !crtc_active || has_staged_mode || !has_committed_geometry {
         return None;
     }
     retired_mode.take()
@@ -3820,9 +3822,14 @@ impl Drm {
             let Some(output) = self.output_mut(drm_crtc_id) else {
                 return false;
             };
+            let has_committed_geometry = output
+                .retired_mode
+                .as_ref()
+                .is_some_and(|r| r.geometry.is_some());
             let Some(retired) = take_retired_mode_for_rollback(
                 output.in_use.crtc.active,
                 output.staged_mode.is_some(),
+                has_committed_geometry,
                 &mut output.retired_mode,
             ) else {
                 return false;
@@ -3908,7 +3915,7 @@ impl Drm {
             let _ = self.fd.destroy_property_blob(mode_blob_id);
             return Err(OutputRestoreError::Refresh("retained mode is not usable".into()));
         };
-        let (replaced_blob, reset) = {
+        let (replaced_blob, reset, stale_retired) = {
             let Some(output) = self.output_mut(drm_crtc_id) else {
                 let _ = self.fd.destroy_property_blob(mode_blob_id);
                 return Err(OutputRestoreError::Modeset("missing DRM output".into()));
@@ -3930,8 +3937,13 @@ impl Drm {
             let reset = output.pipeline.reset_after_session_resume();
             output.pipeline.resume_commits();
             output.pipeline.queue_pending_damage(bounds);
-            (mode_blob_replaced(previous_blob, mode_blob_id), reset)
+            let stale_retired = output.retired_mode.take();
+            (mode_blob_replaced(previous_blob, mode_blob_id), reset, stale_retired)
         };
+        if stale_retired.is_some() {
+            self.renderer.make_current();
+            drop(stale_retired);
+        }
         if let Some(blob) = replaced_blob {
             let _ = self.fd.destroy_property_blob(blob);
         }
@@ -8408,9 +8420,11 @@ impl DrmOutputModel {
                                 async_flip: registration.async_flip,
                             },
                         );
-                        drm.output_mut(drm_crtc_id)
-                            .unwrap()
-                            .note_cursor_plane_success();
+                        if submitted_cursor {
+                            drm.output_mut(drm_crtc_id)
+                                .unwrap()
+                                .note_cursor_plane_success();
+                        }
                         dispatch_submission_frame_callbacks(
                             &registration.callback_surfaces,
                             frame_time_msec,
@@ -9052,15 +9066,7 @@ impl DrmOutputModel {
         if rolled_back {
             log::warn!("rolled back failed modeset on output {:?}", self.output_id);
             let changed_outputs = sync_output_nodes_for_backend(state, self.drm_id);
-            for changed_output_id in changed_outputs {
-                dispatcher.dispatch_to(
-                    output_scheduler_id(changed_output_id),
-                    OutputSchedulerAction::ModeUpdated,
-                );
-                dispatcher.dispatch(ClientManagerAction::OutputStateChanged {
-                    output_id: changed_output_id,
-                });
-            }
+            crate::output_management::publish_output_changes(state, dispatcher, &changed_outputs);
         }
         sample_pending_toplevel_captures(state, self.drm_id, drm_crtc_id, self.output_id);
         crate::capture::start_capture_fence_waiters(state, dispatcher);
@@ -15619,15 +15625,22 @@ mod presentation_timing_tests {
         let mut retired_mode = Some("mode_a");
 
         // Inactive CRTC must not roll back and must preserve retired_mode.
-        assert_eq!(take_retired_mode_for_rollback(false, false, &mut retired_mode), None);
+        assert_eq!(take_retired_mode_for_rollback(false, false, true, &mut retired_mode), None);
         assert_eq!(retired_mode, Some("mode_a"));
 
         // Pending staged_mode must not roll back and must preserve retired_mode.
-        assert_eq!(take_retired_mode_for_rollback(true, true, &mut retired_mode), None);
+        assert_eq!(take_retired_mode_for_rollback(true, true, true, &mut retired_mode), None);
         assert_eq!(retired_mode, Some("mode_a"));
 
-        // Active CRTC with no newer staged_mode takes retired_mode for rollback.
-        assert_eq!(take_retired_mode_for_rollback(true, false, &mut retired_mode), Some("mode_a"));
+        // Retired mode without committed geometry must not roll back and must preserve retired_mode.
+        assert_eq!(take_retired_mode_for_rollback(true, false, false, &mut retired_mode), None);
+        assert_eq!(retired_mode, Some("mode_a"));
+
+        // Active CRTC with no newer staged_mode and committed geometry takes retired_mode for rollback.
+        assert_eq!(
+            take_retired_mode_for_rollback(true, false, true, &mut retired_mode),
+            Some("mode_a")
+        );
         assert_eq!(retired_mode, None);
     }
 

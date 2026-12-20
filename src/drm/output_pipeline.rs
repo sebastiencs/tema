@@ -292,12 +292,18 @@ impl OutputPipelineCore {
                 }
             }
             Some(SubmittedFrame::Composited { cursor_slot, .. }) => {
+                if self.displayed_external_fb.is_none() {
+                    self.displayed_external_fb = self.retiring_external_fb.take();
+                }
                 if self.displayed_cursor_slot.is_none() {
                     self.displayed_cursor_slot =
                         cursor_slot.or_else(|| self.retiring_cursor_slot.take());
                 }
             }
             None => {
+                if self.displayed_external_fb.is_none() {
+                    self.displayed_external_fb = self.retiring_external_fb.take();
+                }
                 if self.displayed_cursor_slot.is_none() {
                     self.displayed_cursor_slot = self.retiring_cursor_slot.take();
                 }
@@ -491,6 +497,9 @@ impl OutputPipelineCore {
         self.phase = PipelinePhase::Idle;
         self.waiting_for_flip_since = None;
         let Some(in_flight) = self.in_flight_frame.take() else {
+            if self.displayed_external_fb.is_none() {
+                self.displayed_external_fb = self.retiring_external_fb.take();
+            }
             if self.displayed_cursor_slot.is_none() {
                 self.displayed_cursor_slot = self.retiring_cursor_slot.take();
             }
@@ -498,6 +507,9 @@ impl OutputPipelineCore {
         };
         match in_flight {
             SubmittedFrame::Composited { submission, damage_blob, cursor_slot, .. } => {
+                if self.displayed_external_fb.is_none() {
+                    self.displayed_external_fb = self.retiring_external_fb.take();
+                }
                 if self.displayed_cursor_slot.is_none() {
                     self.displayed_cursor_slot =
                         cursor_slot.or_else(|| self.retiring_cursor_slot.take());
