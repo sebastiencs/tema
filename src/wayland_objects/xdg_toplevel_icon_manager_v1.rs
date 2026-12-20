@@ -1,14 +1,14 @@
 //! `xdg_toplevel_icon_manager_v1`. `set_icon` is applied on the toplevel's next commit.
 
 use crate::{
-    clients::{Client, ClientDispatcher, EventWriter, RawRequest},
+    clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     globals::Global,
-    object::{Object, RequestResult},
+    object::{RequestResult, WaylandObject},
     protocol_generated::{
         xdg_toplevel_icon_manager_v1, Constants, NewId, WaylandId, XdgToplevelIconManagerV1Id,
         XdgToplevelIconV1Id, XdgToplevelId,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{wl_display::WlDisplay, xdg_toplevel_icon_v1::XdgToplevelIconV1},
 };
 
@@ -51,13 +51,13 @@ pub struct XdgToplevelIconManagerV1 {
     id: XdgToplevelIconManagerV1Id,
 }
 
-impl Object for XdgToplevelIconManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for XdgToplevelIconManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -67,7 +67,12 @@ impl Object for XdgToplevelIconManagerV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             CreateIcon { id } => {
                 client.insert_object(state, XdgToplevelIconV1::new(id));
@@ -92,6 +97,8 @@ impl Object for XdgToplevelIconManagerV1 {
     }
 }
 
+crate::object::impl_object_for_wayland!(XdgToplevelIconManagerV1);
+
 #[cfg(test)]
 mod tests {
     use std::os::fd::OwnedFd;
@@ -102,7 +109,7 @@ mod tests {
         dmabuf::{DmaBuf, DmaBufId, DmaBufPlane},
         drm::{Modifier, ARGB8888, XRGB8888},
         globals::{Global, Globals},
-        object::{Object, RequestResult},
+        object::RequestResult,
         protocol_generated::{
             Constants, NewId, WaylandId, WlBufferId, XdgSurfaceId, XdgToplevelIconManagerV1Id,
             XdgToplevelIconV1Id, XdgToplevelId, XdgWmBaseId,
@@ -174,11 +181,9 @@ mod tests {
                 .objects
                 .grab_object::<WlSurface>(root.object_id())
                 .set_xdg_surface_impl(xdg_surface);
-            state
-                .objects
-                .grab_object::<XdgSurface>(xdg_surface.object_id())
-                .on(
-                    &mut client,
+            client
+                .dispatch_request_for_tests(
+                    xdg_surface_id,
                     &mut state,
                     get_toplevel_request(xdg_surface_id, XdgToplevelId::from(TOPLEVEL)),
                     &mut client_dispatcher,
@@ -216,14 +221,14 @@ mod tests {
 
     fn dispatch_at(
         fixture: &mut Fixture,
-        object: ObjectId,
+        _object: ObjectId,
         wire_id: u32,
         request: RawRequest<'static>,
     ) -> RequestResult {
         let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(WaylandId::from(wire_id));
-        fixture.state.objects.grab(object).on(
-            &mut fixture.client,
+        fixture.client.dispatch_request_for_tests(
+            WaylandId::from(wire_id),
             &mut fixture.state,
             request,
             &mut client_dispatcher,

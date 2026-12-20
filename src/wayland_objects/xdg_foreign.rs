@@ -426,7 +426,7 @@ pub(crate) mod testing {
                 Client, ClientAction, ClientDispatcher, ClientId, ClientManagerAction, RawEvent,
                 RawRequest, Resolved,
             },
-            object::{Object, RequestResult},
+            object::RequestResult,
             protocol_generated::{
                 WaylandId, WlSurfaceId, XdgSurfaceId, XdgToplevelId, XdgWmBaseId, ZxdgExportedV1Id,
                 ZxdgExportedV2Id, ZxdgImportedV1Id, ZxdgImportedV2Id,
@@ -512,14 +512,14 @@ pub(crate) mod testing {
             let mut surface = state.objects.grab_object::<WlSurface>(root.object_id());
             surface.set_xdg_surface_impl(xdg_surface);
         }
-        {
-            let xdg_surface = state
-                .objects
-                .grab_object::<XdgSurface>(xdg_surface.object_id());
-            xdg_surface
-                .on(client, state, get_toplevel_request(xdg_surface_id, toplevel_id), dispatcher)
-                .unwrap();
-        }
+        client
+            .dispatch_request_for_tests(
+                xdg_surface_id,
+                state,
+                get_toplevel_request(xdg_surface_id, toplevel_id),
+                dispatcher,
+            )
+            .unwrap();
         let window = state.window_for_root(root).unwrap();
         let toplevel = client.resolve(toplevel_id, state).unwrap();
         Opened { window, root, toplevel }
@@ -561,15 +561,15 @@ pub(crate) mod testing {
         pub(crate) fn dispatch(
             &mut self,
             portal: bool,
-            object: ObjectId,
+            _object: ObjectId,
             wire: u32,
             request: RawRequest<'static>,
         ) -> RequestResult {
             let client = if portal { &mut self.portal } else { &mut self.app };
             let mut client_dispatcher = client.test_dispatcher(&mut self.dispatcher);
             client_dispatcher.set_requester_object_id_for_tests(WaylandId::from(wire));
-            self.state.objects.grab(object).on(
-                client,
+            client.dispatch_request_for_tests(
+                WaylandId::from(wire),
                 &mut self.state,
                 request,
                 &mut client_dispatcher,

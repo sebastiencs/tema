@@ -4,13 +4,13 @@
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, RequestResult},
+    object::{RequestResult, WaylandObject},
     protocol_generated::{
         xdg_dialog_v1, xdg_wm_dialog_v1, Constants, NewId, WaylandId, WlSurfaceId, XdgDialogV1Id,
         XdgToplevelId, XdgWmDialogV1Id,
     },
     runner::Dispatcher,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{wl_display::WlDisplay, xdg_surface::xdg_toplevel::XdgToplevel},
 };
 
@@ -52,13 +52,13 @@ impl XdgWmDialogV1 {
     }
 }
 
-impl Object for XdgWmDialogV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for XdgWmDialogV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -68,7 +68,12 @@ impl Object for XdgWmDialogV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetXdgDialog { id, toplevel } => {
                 let toplevel = client.resolve_or_disconnect(toplevel, state, dispatcher)?;
@@ -78,7 +83,7 @@ impl Object for XdgWmDialogV1 {
                 {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         xdg_wm_dialog_v1::Error::AlreadyUsed as u32,
                         "xdg_toplevel already has an xdg_dialog_v1",
                     );
@@ -93,6 +98,8 @@ impl Object for XdgWmDialogV1 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(XdgWmDialogV1);
 
 /// Ancillary object of one toplevel. Inert once that toplevel is destroyed.
 #[derive(Debug)]
@@ -113,12 +120,12 @@ impl XdgDialogV1 {
 
     /// Apply `change` to the live toplevel; mark IPC dirty when the modal value changed.
     fn update_toplevel(
-        &mut self,
+        this: Resolved<XdgDialogV1Id>,
         state: &mut State,
         dispatcher: &mut Dispatcher,
         change: impl FnOnce(&mut XdgToplevel),
     ) {
-        let Some(toplevel) = self.toplevel else {
+        let Some(toplevel) = this.rref(state).toplevel else {
             return;
         };
         let Some(changed) = toplevel.try_ref_mut(state).map(|toplevel| {
@@ -126,7 +133,7 @@ impl XdgDialogV1 {
             change(toplevel);
             toplevel.dialog_modal_parent() != before
         }) else {
-            self.toplevel = None;
+            this.ref_mut(state).toplevel = None;
             return;
         };
         if changed {
@@ -135,13 +142,13 @@ impl XdgDialogV1 {
     }
 }
 
-impl Object for XdgDialogV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for XdgDialogV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -151,15 +158,22 @@ impl Object for XdgDialogV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                self.update_toplevel(state, dispatcher, |toplevel| toplevel.detach_dialog());
-                self.toplevel = None;
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                Self::update_toplevel(this, state, dispatcher, |toplevel| toplevel.detach_dialog());
+                this.ref_mut(state).toplevel = None;
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             SetModal => {
-                self.update_toplevel(state, dispatcher, |toplevel| toplevel.set_dialog_modal(true));
+                Self::update_toplevel(this, state, dispatcher, |toplevel| {
+                    toplevel.set_dialog_modal(true)
+                });
             }
             UnsetModal => {
-                self.update_toplevel(state, dispatcher, |toplevel| {
+                Self::update_toplevel(this, state, dispatcher, |toplevel| {
                     toplevel.set_dialog_modal(false)
                 });
             }
@@ -167,6 +181,8 @@ impl Object for XdgDialogV1 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(XdgDialogV1);
 
 /// Center a window floated as a dialog, once, on the map after that decision.
 pub(crate) fn place_on_map(
@@ -251,7 +267,7 @@ mod tests {
     use crate::{
         clients::{Client, ClientId, ClientManagerAction, RawEvent, RawRequest, Resolved},
         globals::{Global, Globals},
-        object::{Object, RequestResult},
+        object::RequestResult,
         protocol_generated::{
             Constants, NewId, WaylandId, WlSurfaceId, XdgDialogV1Id, XdgSurfaceId, XdgToplevelId,
             XdgWmBaseId, XdgWmDialogV1Id,
@@ -323,14 +339,14 @@ mod tests {
             let mut surface = state.objects.grab_object::<WlSurface>(root.object_id());
             surface.set_xdg_surface_impl(xdg_surface);
         }
-        {
-            let xdg_surface = state
-                .objects
-                .grab_object::<XdgSurface>(xdg_surface.object_id());
-            xdg_surface
-                .on(client, state, get_toplevel_request(xdg_surface_id, toplevel_id), dispatcher)
-                .unwrap();
-        }
+        client
+            .dispatch_request_for_tests(
+                xdg_surface_id,
+                state,
+                get_toplevel_request(xdg_surface_id, toplevel_id),
+                dispatcher,
+            )
+            .unwrap();
         let window = state.window_for_root(root).unwrap();
         Opened {
             window,
@@ -381,14 +397,14 @@ mod tests {
 
         fn dispatch(
             &mut self,
-            object: ObjectId,
+            _object: ObjectId,
             wire: u32,
             request: RawRequest<'static>,
         ) -> RequestResult {
             let mut client_dispatcher = self.client.test_dispatcher(&mut self.dispatcher);
             client_dispatcher.set_requester_object_id_for_tests(WaylandId::from(wire));
-            self.state.objects.grab(object).on(
-                &mut self.client,
+            self.client.dispatch_request_for_tests(
+                WaylandId::from(wire),
                 &mut self.state,
                 request,
                 &mut client_dispatcher,
@@ -695,14 +711,14 @@ mod tests {
 
         fn dispatch(
             &mut self,
-            object: ObjectId,
+            _object: ObjectId,
             wire: u32,
             request: RawRequest<'static>,
         ) -> RequestResult {
             let mut client_dispatcher = self.client.test_dispatcher(&mut self.dispatcher);
             client_dispatcher.set_requester_object_id_for_tests(WaylandId::from(wire));
-            self.state.objects.grab(object).on(
-                &mut self.client,
+            self.client.dispatch_request_for_tests(
+                WaylandId::from(wire),
                 &mut self.state,
                 request,
                 &mut client_dispatcher,

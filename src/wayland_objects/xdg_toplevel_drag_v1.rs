@@ -2,11 +2,11 @@
 
 use crate::{
     clients::{Client, ClientDispatcher, ClientId, RawRequest, Resolved},
-    object::{Object, RequestResult},
+    object::{RequestResult, WaylandObject},
     protocol_generated::{
         xdg_toplevel_drag_v1, WaylandId, WlDataSourceId, XdgToplevelDragV1Id, XdgToplevelId,
     },
-    state::{GrabbedObject, ObjectId, State},
+    state::{ObjectId, State},
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -108,16 +108,19 @@ impl XdgToplevelDragV1 {
         }
     }
 
-    fn release_links(&mut self, state: &mut State) {
-        let this = self.resolved();
-        if let Some(source) = self.source.take() {
+    fn release_links(this: Resolved<XdgToplevelDragV1Id>, state: &mut State) {
+        let (source, pending) = {
+            let drag = this.ref_mut(state);
+            (drag.source.take(), drag.pending.take())
+        };
+        if let Some(source) = source {
             if let Some(mut source) = source.try_ref_mut(state) {
                 if source.toplevel_drag() == Some(this) {
                     source.set_toplevel_drag(None);
                 }
             }
         }
-        if let Some((toplevel, _)) = self.pending.take() {
+        if let Some((toplevel, _)) = pending {
             if let Some(mut toplevel) = toplevel.try_ref_mut(state) {
                 if toplevel.toplevel_drag() == Some(this) {
                     toplevel.set_toplevel_drag(None);
@@ -127,13 +130,13 @@ impl XdgToplevelDragV1 {
     }
 }
 
-impl Object for XdgToplevelDragV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for XdgToplevelDragV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -143,42 +146,45 @@ impl Object for XdgToplevelDragV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                if self.phase == DragObjPhase::Active {
+                if this.rref(state).phase == DragObjPhase::Active {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         xdg_toplevel_drag_v1::Error::OngoingDrag as u32,
                         "xdg_toplevel_drag destroyed during an active drag",
                     );
                     return Ok(());
                 }
-                self.release_links(state);
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                Self::release_links(this, state);
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             Attach { toplevel, x_offset, y_offset } => {
                 let toplevel = client.resolve_or_disconnect(toplevel, state, dispatcher)?;
-                if self.phase == DragObjPhase::Ended {
+                let phase = this.rref(state).phase;
+                if phase == DragObjPhase::Ended {
                     return Ok(());
                 }
-                let this_drag = self.resolved();
                 if toplevel.try_ref(state).is_some_and(|toplevel| {
-                    toplevel
-                        .toplevel_drag()
-                        .is_some_and(|other| other != this_drag)
+                    toplevel.toplevel_drag().is_some_and(|other| other != this)
                 }) {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         xdg_toplevel_drag_v1::Error::ToplevelAttached as u32,
                         "toplevel is already attached to a drag",
                     );
                     return Ok(());
                 }
-                if let Some(current) = self.current_attachment(state) {
+                if let Some(current) = this.rref(state).current_attachment(state) {
                     if toplevel_is_mapped(state, current) {
                         client.protocol_violation_disconnect(
                             dispatcher,
-                            self.id.into(),
+                            this.wayland_id().into(),
                             xdg_toplevel_drag_v1::Error::ToplevelAttached as u32,
                             "a mapped toplevel is already attached",
                         );
@@ -186,22 +192,22 @@ impl Object for XdgToplevelDragV1 {
                     }
                     if current != toplevel {
                         if let Some(mut current) = current.try_ref_mut(state) {
-                            if current.toplevel_drag() == Some(this_drag) {
+                            if current.toplevel_drag() == Some(this) {
                                 current.set_toplevel_drag(None);
                             }
                         }
                     }
                 }
                 if let Some(mut toplevel_object) = toplevel.try_ref_mut(state) {
-                    toplevel_object.set_toplevel_drag(Some(this_drag));
+                    toplevel_object.set_toplevel_drag(Some(this));
                 }
                 let offset = (x_offset, y_offset);
-                match self.phase {
-                    DragObjPhase::NotStarted => self.pending = Some((toplevel, offset)),
+                match phase {
+                    DragObjPhase::NotStarted => {
+                        this.ref_mut(state).pending = Some((toplevel, offset));
+                    }
                     DragObjPhase::Active => {
-                        if let Some(seat) =
-                            crate::seats::seat_with_toplevel_drag(state, self.resolved())
-                        {
+                        if let Some(seat) = crate::seats::seat_with_toplevel_drag(state, this) {
                             crate::input::toplevel_drag::attach(
                                 state, dispatcher, seat, toplevel, offset,
                             );
@@ -215,16 +221,17 @@ impl Object for XdgToplevelDragV1 {
     }
 
     fn on_client_disconnect(
-        &mut self,
+        this: Resolved<Self::Id>,
         _client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        let this = self.resolved();
-        self.release_links(state);
+        Self::release_links(this, state);
         crate::input::toplevel_drag::clear_attached_for_drag(state, this);
     }
 }
+
+crate::object::impl_object_for_wayland!(XdgToplevelDragV1);
 
 /// A toplevel counts as mapped once its root has a committed buffer.
 #[cfg(test)]

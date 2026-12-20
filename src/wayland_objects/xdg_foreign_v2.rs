@@ -2,14 +2,14 @@
 //! Shared registry and rules: `super::xdg_foreign`. See `XDG_FOREIGN_PLAN.md`.
 
 use crate::{
-    clients::{Client, ClientAction, ClientDispatcher, EventWriter, RawRequest},
+    clients::{Client, ClientAction, ClientDispatcher, EventWriter, RawRequest, Resolved},
     globals::Global,
-    object::{Object, RequestResult},
+    object::{RequestResult, WaylandObject},
     protocol_generated::{
         zxdg_exported_v2, zxdg_exporter_v2, zxdg_imported_v2, zxdg_importer_v2, Constants, NewId,
         WaylandId, ZxdgExportedV2Id, ZxdgExporterV2Id, ZxdgImportedV2Id, ZxdgImporterV2Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         wl_display::WlDisplay,
         xdg_foreign::{self, ExportedRef, ImportedRef},
@@ -81,13 +81,13 @@ impl ZxdgExporterV2 {
     }
 }
 
-impl Object for ZxdgExporterV2 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZxdgExporterV2 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -97,14 +97,19 @@ impl Object for ZxdgExporterV2 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             ExportToplevel { id, surface } => {
                 let surface = client.resolve_or_disconnect(surface, state, dispatcher)?;
                 if xdg_foreign::exports_held(state, client) >= xdg_foreign::MAX_EXPORTS_PER_CLIENT {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         crate::protocol_generated::wl_display::Error::NoMemory as u32,
                         "too many xdg-foreign exports",
                     );
@@ -114,7 +119,7 @@ impl Object for ZxdgExporterV2 {
                 else {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         zxdg_exporter_v2::Error::InvalidSurface as u32,
                         "export_toplevel surface is not an xdg_toplevel",
                     );
@@ -132,6 +137,8 @@ impl Object for ZxdgExporterV2 {
     }
 }
 
+crate::object::impl_object_for_wayland!(ZxdgExporterV2);
+
 #[derive(Debug)]
 pub struct ZxdgImporterV2 {
     id: ZxdgImporterV2Id,
@@ -143,13 +150,13 @@ impl ZxdgImporterV2 {
     }
 }
 
-impl Object for ZxdgImporterV2 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZxdgImporterV2 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -159,13 +166,18 @@ impl Object for ZxdgImporterV2 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             ImportToplevel { id, handle } => {
                 if xdg_foreign::imports_held(state, client) >= xdg_foreign::MAX_IMPORTS_PER_CLIENT {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         crate::protocol_generated::wl_display::Error::NoMemory as u32,
                         "too many xdg-foreign imports",
                     );
@@ -185,6 +197,8 @@ impl Object for ZxdgImporterV2 {
     }
 }
 
+crate::object::impl_object_for_wayland!(ZxdgImporterV2);
+
 /// Live while its export lives; inert afterwards.
 #[derive(Debug)]
 pub struct ZxdgExportedV2 {
@@ -197,13 +211,13 @@ impl ZxdgExportedV2 {
     }
 }
 
-impl Object for ZxdgExportedV2 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZxdgExportedV2 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -213,26 +227,29 @@ impl Object for ZxdgExportedV2 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                if let Some(this) = client.resolve(self.id, state) {
-                    xdg_foreign::destroy_export(state, dispatcher, ExportedRef::V2(this));
-                }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                xdg_foreign::destroy_export(state, dispatcher, ExportedRef::V2(this));
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        this: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        if let Some(this) = client.resolve(self.id, state) {
-            xdg_foreign::destroy_export(state, dispatcher, ExportedRef::V2(this));
-        }
+        xdg_foreign::destroy_export(state, dispatcher, ExportedRef::V2(this));
     }
 }
+
+crate::object::impl_object_for_wayland!(ZxdgExportedV2);
 
 #[derive(Debug)]
 pub struct ZxdgImportedV2 {
@@ -245,13 +262,13 @@ impl ZxdgImportedV2 {
     }
 }
 
-impl Object for ZxdgImportedV2 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZxdgImportedV2 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -261,46 +278,46 @@ impl Object for ZxdgImportedV2 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                if let Some(this) = client.resolve(self.id, state) {
-                    xdg_foreign::destroy_import(state, dispatcher, ImportedRef::V2(this));
-                }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                xdg_foreign::destroy_import(state, dispatcher, ImportedRef::V2(this));
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             SetParentOf { surface } => {
                 let surface = client.resolve_or_disconnect(surface, state, dispatcher)?;
-                let Some(this) = client.resolve(self.id, state) else {
-                    return Ok(());
-                };
-                let this = ImportedRef::V2(this);
-                if !state.xdg_foreign.is_live_import(this) {
+                let imported = ImportedRef::V2(this);
+                if !state.xdg_foreign.is_live_import(imported) {
                     return Ok(());
                 }
                 let Some((child, _)) = xdg_foreign::toplevel_for_surface(state, surface) else {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         zxdg_imported_v2::Error::InvalidSurface as u32,
                         "set_parent_of surface is not an xdg_toplevel",
                     );
                     return Ok(());
                 };
-                xdg_foreign::set_parent_of(state, dispatcher, this, child);
+                xdg_foreign::set_parent_of(state, dispatcher, imported, child);
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        this: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        if let Some(this) = client.resolve(self.id, state) {
-            xdg_foreign::forget_import(state, ImportedRef::V2(this));
-        }
+        xdg_foreign::forget_import(state, ImportedRef::V2(this));
     }
 }
+
+crate::object::impl_object_for_wayland!(ZxdgImportedV2);
 
 #[cfg(test)]
 mod tests {
