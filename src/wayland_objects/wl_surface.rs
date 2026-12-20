@@ -5401,9 +5401,7 @@ mod tests {
         surface: Resolved<WlSurfaceId>,
         parent: Resolved<WlSurfaceId>,
     ) -> Resolved<WlSubsurfaceId> {
-        let object_id = state
-            .insert_object(WlSubsurface::new(id, surface, parent))
-            .1;
+        let object_id = state.insert_object(WlSubsurface::new(id, surface, parent));
         Resolved::new(surface.client_id(), id, object_id)
     }
 
@@ -5421,7 +5419,7 @@ mod tests {
     fn insert_surface(state: &mut State, surface: WlSurface) -> ObjectId {
         let client_id = surface.client_id();
         let wl_id = surface.surface_id();
-        let object_id = state.insert_object(surface).1;
+        let object_id = state.insert_object(surface);
         state.register_root_surface(Resolved::new(client_id, wl_id, object_id));
         object_id
     }
@@ -5429,8 +5427,7 @@ mod tests {
     fn attach_fractional_scale_object(state: &mut State, surface_object_id: ObjectId) -> ObjectId {
         let fractional_id = WpFractionalScaleV1Id::from(77);
         let object_id = state
-            .insert_object(WpFractionalScaleV1::new(fractional_id, root(state, surface_object_id)))
-            .1;
+            .insert_object(WpFractionalScaleV1::new(fractional_id, root(state, surface_object_id)));
         state
             .objects
             .get_mut(surface_object_id)
@@ -8771,7 +8768,7 @@ mod tests {
             200,
             120,
         ));
-        let (_, surface_object_id) =
+        let surface_object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(11u32), ClientId::from_raw(4), 6));
 
         let resolved =

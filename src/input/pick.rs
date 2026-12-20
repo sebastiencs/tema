@@ -713,7 +713,7 @@ mod tests {
     };
 
     fn insert_pick_root(state: &mut crate::state::State, raw: u32) -> Resolved<WlSurfaceId> {
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(raw), ClientId::from_raw(1), 6));
         let surface = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(raw), object_id);
         state.register_root_surface(surface);
@@ -727,11 +727,10 @@ mod tests {
         wl_surface_id: WlSurfaceId,
         xdg_surface_id: XdgSurfaceId,
     ) -> (Resolved<WlSurfaceId>, Resolved<XdgSurfaceId>) {
-        let (_, surface_object_id) =
-            state.insert_object(WlSurface::new(wl_surface_id, client_id, 6));
+        let surface_object_id = state.insert_object(WlSurface::new(wl_surface_id, client_id, 6));
         let wl_surface = Resolved::new(client_id, wl_surface_id, surface_object_id);
         state.register_root_surface(wl_surface);
-        let (_, xdg_surface_object_id) = state.insert_object(XdgSurface::new(
+        let xdg_surface_object_id = state.insert_object(XdgSurface::new(
             xdg_surface_id,
             Resolved::new(client_id, XdgWmBaseId::from(1), ObjectId::from(1usize)),
             wl_surface,
@@ -751,9 +750,8 @@ mod tests {
     fn protocol_window_target_uses_projected_geometry_root_position() {
         let mut state = state_for_tests();
         let root_surface_id = WlSurfaceId::from(41u32);
-        let root_object_id = state
-            .insert_object(WlSurface::new(root_surface_id, ClientId::from_raw(7), 6))
-            .1;
+        let root_object_id =
+            state.insert_object(WlSurface::new(root_surface_id, ClientId::from_raw(7), 6));
         let root_surface = Resolved::new(ClientId::from_raw(7), root_surface_id, root_object_id);
         state.register_root_surface(root_surface);
         {
@@ -804,9 +802,8 @@ mod tests {
     fn protocol_resize_target_keeps_live_ssd_anchor_but_uses_configure_size() {
         let mut state = state_for_tests();
         let root_surface_id = WlSurfaceId::from(51u32);
-        let root_object_id = state
-            .insert_object(WlSurface::new(root_surface_id, ClientId::from_raw(8), 6))
-            .1;
+        let root_object_id =
+            state.insert_object(WlSurface::new(root_surface_id, ClientId::from_raw(8), 6));
         let root_surface = Resolved::new(ClientId::from_raw(8), root_surface_id, root_object_id);
         state.register_root_surface(root_surface);
         {
@@ -888,7 +885,7 @@ mod tests {
             .unwrap()
             .test_map(ObjectId::from(402usize), 0, 0, 299, 457);
 
-        let (_, popup_object_id) = state.insert_object(XdgPopup::new(
+        let popup_object_id = state.insert_object(XdgPopup::new(
             XdgPopupId::from(65),
             popup_xdg,
             Some(parent_xdg),
@@ -954,12 +951,10 @@ mod tests {
             backend, 1, 0, 0, 200, 100,
         ));
         let workspace_id = state.active_workspace_for_output(output_id).unwrap();
-        let lower_object_id = state
-            .insert_object(WlSurface::new(WlSurfaceId::from(71), ClientId::from_raw(1), 6))
-            .1;
-        let upper_object_id = state
-            .insert_object(WlSurface::new(WlSurfaceId::from(72), ClientId::from_raw(1), 6))
-            .1;
+        let lower_object_id =
+            state.insert_object(WlSurface::new(WlSurfaceId::from(71), ClientId::from_raw(1), 6));
+        let upper_object_id =
+            state.insert_object(WlSurface::new(WlSurfaceId::from(72), ClientId::from_raw(1), 6));
         let lower = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(71), lower_object_id);
         let upper = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(72), upper_object_id);
         state.register_root_surface(lower);
@@ -1059,7 +1054,7 @@ mod tests {
     fn scene_pick_inherits_subsurface_without_making_it_a_scene_root() {
         let mut state = state_for_tests();
         let parent = insert_pick_root(&mut state, 91);
-        let (_, child_object_id) =
+        let child_object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(92), ClientId::from_raw(1), 6));
         let child = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(92), child_object_id);
         state
@@ -1074,7 +1069,7 @@ mod tests {
             .downcast_mut::<WlSurface>()
             .unwrap()
             .add_pending_child(child);
-        let (_, subsurface_object_id) =
+        let subsurface_object_id =
             state.insert_object(WlSubsurface::new(WlSubsurfaceId::from(93), child, parent));
         let subsurface =
             Resolved::new(ClientId::from_raw(1), WlSubsurfaceId::from(93), subsurface_object_id);
@@ -1350,7 +1345,7 @@ mod tests {
             .unwrap()
             .test_map(ObjectId::from(1402usize), 0, 0, 299, 457);
 
-        let (_, popup_object_id) = state.insert_object(XdgPopup::new(
+        let popup_object_id = state.insert_object(XdgPopup::new(
             XdgPopupId::from(165),
             popup_xdg,
             Some(parent_xdg),
@@ -1434,7 +1429,7 @@ mod tests {
     #[test]
     fn pick_finds_a_shown_x_root_with_a_buffer_at_its_x_position() {
         let mut state = state_for_tests();
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(40), ClientId::from_raw(1), 6));
         let surface = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(40), object_id);
         state.register_root_surface(surface);
@@ -1526,7 +1521,7 @@ mod tests {
                 XdgSurfaceId::from(raw),
             );
             let window = state.allocate_window_id();
-            let (_, toplevel_object) = state.insert_object(
+            let toplevel_object = state.insert_object(
                 crate::wayland_objects::xdg_surface::xdg_toplevel::XdgToplevel::new(
                     crate::protocol_generated::XdgToplevelId::from(raw),
                     xdg_surface,

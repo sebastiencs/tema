@@ -1145,9 +1145,8 @@ mod tests {
         let seat1 = state.seats.insert_test_seat("seat1");
         state.seats[seat1].pointer_pos = (150.0, 10.0);
         let root_surface_id = WlSurfaceId::from(71u32);
-        let root_object_id = state
-            .insert_object(WlSurface::new(root_surface_id, ClientId::from_raw(7), 6))
-            .1;
+        let root_object_id =
+            state.insert_object(WlSurface::new(root_surface_id, ClientId::from_raw(7), 6));
         let root = Resolved::new(ClientId::from_raw(7), root_surface_id, root_object_id);
         state.register_root_surface(root);
         crate::test_support::insert_window(&mut state, root);
@@ -1180,9 +1179,8 @@ mod tests {
     fn interactive_damage_rect_prefers_visual_outer_rect() {
         let mut state = state_for_tests();
         let root_surface_id = WlSurfaceId::from(71u32);
-        let root_object_id = state
-            .insert_object(WlSurface::new(root_surface_id, ClientId::from_raw(7), 6))
-            .1;
+        let root_object_id =
+            state.insert_object(WlSurface::new(root_surface_id, ClientId::from_raw(7), 6));
         let root_surface = Resolved::new(ClientId::from_raw(7), root_surface_id, root_object_id);
         state.register_root_surface(root_surface);
         state.root_geometry_cache.insert(

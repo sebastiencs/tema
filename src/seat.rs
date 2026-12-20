@@ -4689,7 +4689,7 @@ mod xdg_seat_tests {
             XdgSurfaceId::from(181),
             popup_xdg_object_id,
         );
-        let (_, popup_role_object_id) = state.insert_object(XdgPopup::new(
+        let popup_role_object_id = state.insert_object(XdgPopup::new(
             XdgPopupId::from(182),
             popup_xdg,
             Some(parent_xdg),
@@ -6252,7 +6252,7 @@ mod xdg_seat_tests {
             .unwrap();
         let popup_xdg_resolved =
             Resolved::new(client.client_id(), XdgSurfaceId::from(316), popup_xdg);
-        let (_, popup_object_id) = state.insert_object(XdgPopup::new(
+        let popup_object_id = state.insert_object(XdgPopup::new(
             XdgPopupId::from(326),
             popup_xdg_resolved,
             Some(parent_xdg),

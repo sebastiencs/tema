@@ -15683,7 +15683,7 @@ mod window_animation_tests {
         let output_id =
             state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
         let workspace_id = state.active_workspace_for_output(output_id).unwrap();
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(55u32), ClientId::from_raw(2), 6));
         {
             let surface = state
@@ -16611,12 +16611,12 @@ mod window_animation_tests {
         state.config.animations.set_workspace_duration_msec(200);
         let (_, _, from, to) = live_group(&mut state, 200, 100, 1);
         assert!(state.activate_workspace(to));
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(70u32), ClientId::from_raw(1), 6));
         let surface = root(&mut state, object_id);
         state.register_root_surface(surface);
         state.assign_root_surface_to_workspace(surface, from);
-        let (_, other_id) =
+        let other_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(71u32), ClientId::from_raw(1), 6));
         let other = root(&mut state, other_id);
 
@@ -16653,7 +16653,7 @@ mod window_animation_tests {
         let surface_key = crate::test_support::resolved_wl_surface(&state, object_id);
         let buf_id = crate::protocol_generated::WlBufferId::from(100);
         let pixels = vec![0u8; 40 * 30 * 4];
-        let (_, buf_object_id) = state.insert_object(
+        let buf_object_id = state.insert_object(
             crate::wayland_objects::wl_buffer::WlBuffer::new(
                 crate::wayland_objects::wl_buffer::NewWlBufferParams {
                     id: buf_id,
@@ -16736,7 +16736,7 @@ mod window_animation_tests {
 
         let make_window =
             |state: &mut crate::state::State, id: u32, ws: crate::state::WorkspaceId, x: i32| {
-                let (_, object_id) = state.insert_object(WlSurface::new(
+                let object_id = state.insert_object(WlSurface::new(
                     WlSurfaceId::from(id),
                     ClientId::from_raw(2),
                     6,
@@ -16811,7 +16811,7 @@ mod window_animation_tests {
             );
         state.closing_snapshots.push(off_snapshot);
 
-        let (_, off_obj) =
+        let off_obj =
             state.insert_object(WlSurface::new(WlSurfaceId::from(90u32), ClientId::from_raw(3), 6));
         {
             let wl = state
@@ -16944,7 +16944,7 @@ mod closing_capture_tests {
         x: i32,
         y: i32,
     ) -> crate::clients::Resolved<WlSurfaceId> {
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(40u32), ClientId::from_raw(1), 6));
         let buffer =
             insert_test_shm_buffer(state, ClientId::from_raw(1), WlBufferId::from(41), 20, 10);
@@ -16986,7 +16986,7 @@ mod closing_capture_tests {
         state.config.decorations.shadow.radius = 16;
         state.config.effects.blur.enabled = true;
         let parent = mapped_root(&mut state, 100, 80);
-        let (_, xdg_object) = state.insert_object(XdgSurface::new(
+        let xdg_object = state.insert_object(XdgSurface::new(
             XdgSurfaceId::from(50),
             crate::clients::Resolved::new(
                 ClientId::from_raw(1),
@@ -17008,7 +17008,7 @@ mod closing_capture_tests {
             .unwrap()
             .set_xdg_surface_impl(xdg_resolved);
         let window = state.allocate_window_id();
-        let (_, toplevel_object) = state.insert_object(
+        let toplevel_object = state.insert_object(
             crate::wayland_objects::xdg_surface::xdg_toplevel::XdgToplevel::new(
                 crate::protocol_generated::XdgToplevelId::from(51),
                 xdg_resolved,
@@ -17028,7 +17028,7 @@ mod closing_capture_tests {
         state.managed_window_mut(parent).unwrap().mapped = true;
         state.mark_root_geometry_dirty(parent);
 
-        let (_, child_object) =
+        let child_object =
             state.insert_object(WlSurface::new(WlSurfaceId::from(60), ClientId::from_raw(1), 6));
         let child_buffer =
             insert_test_shm_buffer(&mut state, ClientId::from_raw(1), WlBufferId::from(61), 8, 8);
@@ -17053,7 +17053,7 @@ mod closing_capture_tests {
             .test_push_current_child(child);
 
         let (popup_wl, _) = {
-            let (_, object_id) = state.insert_object(WlSurface::new(
+            let object_id = state.insert_object(WlSurface::new(
                 WlSurfaceId::from(70),
                 ClientId::from_raw(1),
                 6,
@@ -17073,7 +17073,7 @@ mod closing_capture_tests {
                 .test_map(buffer, 0, 0, 30, 20);
             (crate::test_support::resolved_wl_surface(&state, object_id), object_id)
         };
-        let (_, popup_xdg_object) = state.insert_object(XdgSurface::new(
+        let popup_xdg_object = state.insert_object(XdgSurface::new(
             XdgSurfaceId::from(72),
             crate::clients::Resolved::new(
                 ClientId::from_raw(1),
@@ -17094,7 +17094,7 @@ mod closing_capture_tests {
             .downcast_mut::<WlSurface>()
             .unwrap()
             .set_xdg_surface_impl(popup_xdg);
-        let (_, popup_object) = state.insert_object(XdgPopup::new(
+        let popup_object = state.insert_object(XdgPopup::new(
             XdgPopupId::from(73),
             popup_xdg,
             Some(xdg_resolved),
@@ -17610,7 +17610,7 @@ mod closing_capture_tests {
 
         let make_xdg_window =
             |state: &mut crate::state::State, raw: u32, ws: crate::state::WorkspaceId| {
-                let (_, oid) = state.insert_object(WlSurface::new(
+                let oid = state.insert_object(WlSurface::new(
                     WlSurfaceId::from(raw),
                     ClientId::from_raw(1),
                     6,
@@ -17624,7 +17624,7 @@ mod closing_capture_tests {
                 );
                 let surface = crate::test_support::resolved_wl_surface(state, oid);
                 state.register_root_surface(surface);
-                let (_, xdg_oid) = state.insert_object(XdgSurface::new(
+                let xdg_oid = state.insert_object(XdgSurface::new(
                     XdgSurfaceId::from(raw + 200),
                     crate::clients::Resolved::new(
                         ClientId::from_raw(1),
@@ -17788,7 +17788,7 @@ mod closing_capture_tests {
         let output_id = state.insert_output(test_output_drm0_wh(800, 600));
         let active_ws = state.active_workspace_for_output(output_id).unwrap();
 
-        let (_, oid) =
+        let oid =
             state.insert_object(WlSurface::new(WlSurfaceId::from(310), ClientId::from_raw(1), 6));
         let buffer = insert_test_shm_buffer(
             &mut state,
@@ -17799,7 +17799,7 @@ mod closing_capture_tests {
         );
         let surface = crate::test_support::resolved_wl_surface(&state, oid);
         state.register_root_surface(surface);
-        let (_, xdg_oid) = state.insert_object(XdgSurface::new(
+        let xdg_oid = state.insert_object(XdgSurface::new(
             XdgSurfaceId::from(510),
             crate::clients::Resolved::new(
                 ClientId::from_raw(1),
@@ -17861,7 +17861,7 @@ mod closing_capture_tests {
         let output_id = state.insert_output(test_output_drm0_wh(800, 600));
         state.config.decorations.border.size = 4;
         let parent = mapped_root(&mut state, 100, 80);
-        let (_, xdg_object) = state.insert_object(XdgSurface::new(
+        let xdg_object = state.insert_object(XdgSurface::new(
             XdgSurfaceId::from(350),
             crate::clients::Resolved::new(
                 ClientId::from_raw(1),
@@ -17883,7 +17883,7 @@ mod closing_capture_tests {
             .unwrap()
             .set_xdg_surface_impl(xdg_resolved);
         let window = state.allocate_window_id();
-        let (_, toplevel_object) = state.insert_object(
+        let toplevel_object = state.insert_object(
             crate::wayland_objects::xdg_surface::xdg_toplevel::XdgToplevel::new(
                 crate::protocol_generated::XdgToplevelId::from(351),
                 xdg_resolved,
@@ -20429,17 +20429,14 @@ mod presentation_timing_tests {
     #[test]
     fn simple_surface_cursor_can_build_hardware_cursor_request() {
         let mut state = state_for_tests();
-        let buffer_object_id = state
-            .insert_object(WlBuffer::test_argb8888_shm(
-                WlBufferId::from(1),
-                16,
-                12,
-                vec![0x80; 16 * 12 * 4],
-            ))
-            .1;
-        let surface_object_id = state
-            .insert_object(WlSurface::new(WlSurfaceId::from(2), ClientId::from_raw(1), 6))
-            .1;
+        let buffer_object_id = state.insert_object(WlBuffer::test_argb8888_shm(
+            WlBufferId::from(1),
+            16,
+            12,
+            vec![0x80; 16 * 12 * 4],
+        ));
+        let surface_object_id =
+            state.insert_object(WlSurface::new(WlSurfaceId::from(2), ClientId::from_raw(1), 6));
         {
             let surface = state
                 .objects
@@ -20503,17 +20500,14 @@ mod presentation_timing_tests {
         let mut state = state_for_tests();
         let srgb = state.color_manager.srgb_gamma22();
         let wide = state.color_manager.windows_scrgb();
-        let buffer_object_id = state
-            .insert_object(WlBuffer::test_argb8888_shm(
-                WlBufferId::from(1),
-                16,
-                12,
-                vec![0x80; 16 * 12 * 4],
-            ))
-            .1;
-        let surface_object_id = state
-            .insert_object(WlSurface::new(WlSurfaceId::from(2), ClientId::from_raw(1), 6))
-            .1;
+        let buffer_object_id = state.insert_object(WlBuffer::test_argb8888_shm(
+            WlBufferId::from(1),
+            16,
+            12,
+            vec![0x80; 16 * 12 * 4],
+        ));
+        let surface_object_id =
+            state.insert_object(WlSurface::new(WlSurfaceId::from(2), ClientId::from_raw(1), 6));
         {
             let surface = state
                 .objects
@@ -20601,9 +20595,8 @@ mod presentation_timing_tests {
     #[test]
     fn surface_cursor_request_rejects_subsurface_trees() {
         let mut state = state_for_tests();
-        let surface_object_id = state
-            .insert_object(WlSurface::new(WlSurfaceId::from(10), ClientId::from_raw(1), 6))
-            .1;
+        let surface_object_id =
+            state.insert_object(WlSurface::new(WlSurfaceId::from(10), ClientId::from_raw(1), 6));
         {
             let surface = state
                 .objects
@@ -20740,7 +20733,7 @@ mod presentation_timing_tests {
         let out_a = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, ""));
         let out_b = state.insert_output(test_output(backend, 2, 100, 0, 100, 100, ""));
 
-        let (_, surface_object) =
+        let surface_object =
             state.insert_object(WlSurface::new(WlSurfaceId::from(10), ClientId::from_raw(1), 6));
         let surface_key = crate::test_support::resolved_wl_surface(&state, surface_object);
         let c1 = Resolved::new(
@@ -21270,7 +21263,7 @@ mod presentation_timing_tests {
         let surface_key = crate::test_support::resolved_wl_surface(&state, object_id);
         let buf_id = crate::protocol_generated::WlBufferId::from(100);
         let pixels = vec![0u8; 30 * 40 * 4];
-        let (_, buf_object_id) = state.insert_object(
+        let buf_object_id = state.insert_object(
             crate::wayland_objects::wl_buffer::WlBuffer::new(
                 crate::wayland_objects::wl_buffer::NewWlBufferParams {
                     id: buf_id,
@@ -21549,11 +21542,10 @@ mod surface_tree_render_tests {
         wl_surface_id: WlSurfaceId,
         xdg_surface_id: XdgSurfaceId,
     ) -> (crate::clients::Resolved<WlSurfaceId>, crate::clients::Resolved<XdgSurfaceId>) {
-        let (_, surface_object_id) =
-            state.insert_object(WlSurface::new(wl_surface_id, client_id, 6));
+        let surface_object_id = state.insert_object(WlSurface::new(wl_surface_id, client_id, 6));
         let wl_surface = crate::clients::Resolved::new(client_id, wl_surface_id, surface_object_id);
         state.register_root_surface(wl_surface);
-        let (_, xdg_surface_object_id) = state.insert_object(XdgSurface::new(
+        let xdg_surface_object_id = state.insert_object(XdgSurface::new(
             xdg_surface_id,
             crate::clients::Resolved::new(client_id, XdgWmBaseId::from(1), ObjectId::from(1usize)),
             wl_surface,
@@ -21839,7 +21831,7 @@ mod surface_tree_render_tests {
             .unwrap()
             .test_map(ObjectId::from(302usize), 0, 0, 110, 140);
 
-        let (_, popup_object_id) = state.insert_object(XdgPopup::new(
+        let popup_object_id = state.insert_object(XdgPopup::new(
             XdgPopupId::from(96),
             popup_xdg,
             Some(parent_xdg),
@@ -21877,7 +21869,7 @@ mod surface_tree_render_tests {
             .unwrap()
             .add_popup_child(popup);
 
-        let (_, nested_popup_object_id) = state.insert_object(XdgPopup::new(
+        let nested_popup_object_id = state.insert_object(XdgPopup::new(
             XdgPopupId::from(97),
             nested_xdg,
             Some(popup_xdg),
@@ -23313,7 +23305,7 @@ mod tearing_policy_tests {
     fn mapped_root(state: &mut crate::state::State, raw: u32) -> (OutputId, Resolved<WlSurfaceId>) {
         let backend = BackendOutputRef::new(DrmId::from(0usize));
         let output_id = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, "DP-1"));
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(raw), ClientId::from_raw(1), 6));
         let surface = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(raw), object_id);
         state.register_root_surface(surface);
@@ -23423,10 +23415,10 @@ mod tearing_policy_tests {
     fn a_layer_shell_surface_on_top_does_not_tear() {
         let mut state = state_for_tests();
         let (output_id, surface) = async_fullscreen(&mut state);
-        let (_, layer_wl_object) =
+        let layer_wl_object =
             state.insert_object(WlSurface::new(WlSurfaceId::from(80), ClientId::from_raw(1), 6));
         let layer_wl = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(80), layer_wl_object);
-        let (_, layer_object) = state.insert_object(ZwlrLayerSurfaceV1::new(
+        let layer_object = state.insert_object(ZwlrLayerSurfaceV1::new(
             ZwlrLayerSurfaceV1Id::from(81),
             Resolved::new(
                 ClientId::from_raw(1),
@@ -23483,7 +23475,7 @@ mod tearing_policy_tests {
     fn a_popup_of_the_fullscreen_root_can_tear() {
         let mut state = state_for_tests();
         let (output_id, surface) = async_fullscreen(&mut state);
-        let (_, parent_xdg_object) = state.insert_object(XdgSurface::new(
+        let parent_xdg_object = state.insert_object(XdgSurface::new(
             XdgSurfaceId::from(50),
             Resolved::new(ClientId::from_raw(1), XdgWmBaseId::from(1u32), ObjectId::from(1usize)),
             surface,
@@ -23498,10 +23490,10 @@ mod tearing_policy_tests {
             .unwrap()
             .set_xdg_surface_impl(parent_xdg);
 
-        let (_, popup_wl_object) =
+        let popup_wl_object =
             state.insert_object(WlSurface::new(WlSurfaceId::from(60), ClientId::from_raw(1), 6));
         let popup_wl = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(60), popup_wl_object);
-        let (_, popup_xdg_object) = state.insert_object(XdgSurface::new(
+        let popup_xdg_object = state.insert_object(XdgSurface::new(
             XdgSurfaceId::from(61),
             Resolved::new(ClientId::from_raw(1), XdgWmBaseId::from(1u32), ObjectId::from(1usize)),
             popup_wl,
@@ -23515,7 +23507,7 @@ mod tearing_policy_tests {
             .downcast_mut::<WlSurface>()
             .unwrap()
             .set_xdg_surface_impl(popup_xdg);
-        let (_, popup_object) = state.insert_object(XdgPopup::new(
+        let popup_object = state.insert_object(XdgPopup::new(
             XdgPopupId::from(62),
             popup_xdg,
             Some(parent_xdg),

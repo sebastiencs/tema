@@ -283,9 +283,10 @@ fn leaving_x_clears_the_active_window_and_sends_focus_none() {
     assert!(sent.is_empty());
 
     focus_root(&mut wm, &mut state, &mut dispatcher, &surfaces, focused.surface);
-    let plain = WlSurface::new(WlSurfaceId::from(90), ClientId::from_raw(1), 1);
-    let (wayland_id, object_id) = state.insert_object(plain);
-    let plain = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(wayland_id), object_id);
+    let plain_id = WlSurfaceId::from(90);
+    let plain = WlSurface::new(plain_id, ClientId::from_raw(1), 1);
+    let object_id = state.insert_object(plain);
+    let plain = Resolved::new(ClientId::from_raw(1), plain_id, object_id);
     state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(plain));
     let sent =
         handle_event(&mut wm, &mut state, &mut dispatcher, &surfaces, WmEvent::KeyboardFocus);
@@ -397,9 +398,9 @@ fn destroying_the_focused_window_clears_x_focus() {
 fn set_keyboard_focus_queues_keyboard_focus() {
     let mut state = state_for_tests();
     let mut dispatcher = Dispatcher::default();
-    let (wayland_id, object_id) =
-        state.insert_object(WlSurface::new(WlSurfaceId::from(4), ClientId::from_raw(1), 1));
-    let surface = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(wayland_id), object_id);
+    let wl_id = WlSurfaceId::from(4);
+    let object_id = state.insert_object(WlSurface::new(wl_id, ClientId::from_raw(1), 1));
+    let surface = Resolved::new(ClientId::from_raw(1), wl_id, object_id);
     crate::input::set_keyboard_focus(
         &mut state,
         &mut dispatcher,
@@ -498,9 +499,9 @@ fn a_new_x_window_does_not_take_focus_from_another_workspace() {
     let (mut wm, mut state, mut dispatcher, mut surfaces) = super::tests::open_wm();
     let output = add_output(&mut state);
     let hidden = hidden_workspace(&state, output);
-    let (wayland_id, object_id) =
-        state.insert_object(WlSurface::new(WlSurfaceId::from(70), ClientId::from_raw(1), 1));
-    let other = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(wayland_id), object_id);
+    let other_id = WlSurfaceId::from(70);
+    let object_id = state.insert_object(WlSurface::new(other_id, ClientId::from_raw(1), 1));
+    let other = Resolved::new(ClientId::from_raw(1), other_id, object_id);
     state.register_root_surface(other);
     state.assign_root_surface_to_workspace(other, hidden);
     crate::input::set_keyboard_focus(
@@ -657,9 +658,9 @@ pub(super) fn focus_surface(
     dispatcher: &mut Dispatcher,
     raw: u32,
 ) -> Resolved<WlSurfaceId> {
-    let (wayland_id, object_id) =
-        state.insert_object(WlSurface::new(WlSurfaceId::from(raw), ClientId::from_raw(1), 1));
-    let surface = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(wayland_id), object_id);
+    let wl_id = WlSurfaceId::from(raw);
+    let object_id = state.insert_object(WlSurface::new(wl_id, ClientId::from_raw(1), 1));
+    let surface = Resolved::new(ClientId::from_raw(1), wl_id, object_id);
     crate::input::set_keyboard_focus(
         state,
         dispatcher,

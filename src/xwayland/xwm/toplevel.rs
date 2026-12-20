@@ -379,7 +379,7 @@ mod tests {
     fn an_inserted_xtoplevel_is_reached_as_a_toplevel() {
         let mut state = state_for_tests();
         let window = WindowId::for_tests(5);
-        let (_, object_id) = state.insert_object(XToplevel::new(window, Window(1), 2));
+        let object_id = state.insert_object(XToplevel::new(window, Window(1), 2));
 
         let toplevel = state
             .objects

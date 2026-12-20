@@ -1723,7 +1723,7 @@ mod tests {
         layer_surface.current.desired_width = 0;
         layer_surface.current.desired_height = 10;
         layer_surface.current.exclusive_zone = 10;
-        let (_, layer_surface_object_id) = state.insert_object(layer_surface);
+        let layer_surface_object_id = state.insert_object(layer_surface);
         let layer_surface_resolved = Resolved::new(
             ClientId::from_raw(1),
             ZwlrLayerSurfaceV1Id::from(41u32),
@@ -2030,7 +2030,7 @@ mod tests {
         top_layer_surface.current.keyboard_interactivity =
             zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive as u32;
         top_layer_surface.committed = top_layer_surface.current;
-        let (_, top_layer_oid) = state.insert_object(top_layer_surface);
+        let top_layer_oid = state.insert_object(top_layer_surface);
         let top_layer_resolved =
             Resolved::new(ClientId::from_raw(1), ZwlrLayerSurfaceV1Id::from(61u32), top_layer_oid);
 
@@ -2050,7 +2050,7 @@ mod tests {
         overlay_layer_surface.current.keyboard_interactivity =
             zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive as u32;
         overlay_layer_surface.committed = overlay_layer_surface.current;
-        let (_, overlay_layer_oid) = state.insert_object(overlay_layer_surface);
+        let overlay_layer_oid = state.insert_object(overlay_layer_surface);
         let overlay_layer_resolved = Resolved::new(
             ClientId::from_raw(1),
             ZwlrLayerSurfaceV1Id::from(62u32),

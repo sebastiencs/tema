@@ -1326,7 +1326,7 @@ mod tests {
         state: &mut crate::state::State,
         raw: u32,
     ) -> crate::clients::Resolved<WlSurfaceId> {
-        let (_, oid) =
+        let oid =
             state.insert_object(WlSurface::new(WlSurfaceId::from(raw), ClientId::from_raw(1), 6));
         let surface =
             crate::clients::Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(raw), oid);
@@ -1730,7 +1730,7 @@ mod tests {
         x: i32,
         y: i32,
     ) -> crate::clients::Resolved<WlSurfaceId> {
-        let (_, oid) = state.insert_object(WlSurface::new(WlSurfaceId::from(raw), client_id, 6));
+        let oid = state.insert_object(WlSurface::new(WlSurfaceId::from(raw), client_id, 6));
         let surface = crate::clients::Resolved::new(client_id, WlSurfaceId::from(raw), oid);
         state.register_root_surface(surface);
         crate::test_support::insert_window(state, surface);
@@ -1955,7 +1955,7 @@ mod tests {
             crate::seats::SeatId::SEAT0,
             Some(SurfaceFocus::new(windows.older)),
         );
-        let (_, oid) =
+        let oid =
             state.insert_object(WlSurface::new(WlSurfaceId::from(95), ClientId::from_raw(2), 6));
         let menu = crate::clients::Resolved::new(ClientId::from_raw(2), WlSurfaceId::from(95), oid);
         state.register_root_surface(menu);
@@ -2146,7 +2146,7 @@ mod tests {
                             layer_raw: u32,
                             layer: LayerShellLayer,
                             interactivity: u32| {
-            let (_, oid) = state.insert_object(WlSurface::new(
+            let oid = state.insert_object(WlSurface::new(
                 WlSurfaceId::from(surface_raw),
                 ClientId::from_raw(1),
                 6,
@@ -2178,7 +2178,7 @@ mod tests {
             );
             layer_obj.test_set_mapped(true);
             layer_obj.test_set_keyboard_interactivity(interactivity);
-            let (_, layer_oid) = state.insert_object(layer_obj);
+            let layer_oid = state.insert_object(layer_obj);
             let layer_resolved = crate::clients::Resolved::new(
                 ClientId::from_raw(1),
                 ZwlrLayerSurfaceV1Id::from(layer_raw),

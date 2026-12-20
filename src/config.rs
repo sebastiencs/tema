@@ -4923,7 +4923,7 @@ mod tests {
     fn insert_managed_root(state: &mut State) -> (OutputId, Resolved<WlSurfaceId>) {
         let backend = BackendOutputRef::new(DrmId::from(0usize));
         let output = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 100, 100));
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(41u32), ClientId::from_raw(1), 6));
         let surface = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(41u32), object_id);
         state.register_root_surface(surface);
@@ -5081,7 +5081,7 @@ mod tests {
     }
 
     fn add_root(state: &mut State, raw: u32) -> Resolved<WlSurfaceId> {
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(raw), ClientId::from_raw(1), 6));
         let surface = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(raw), object_id);
         state.register_root_surface(surface);
@@ -5507,7 +5507,7 @@ mod tests {
         let backend = BackendOutputRef::new(DrmId::from(0usize));
         let left = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 100, 100));
         let right = state.insert_output(test_output_with_crtc_name(backend, 2, 100, 0, 100, 100));
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(51u32), ClientId::from_raw(1), 6));
         let surface = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(51u32), object_id);
         state.register_root_surface(surface);

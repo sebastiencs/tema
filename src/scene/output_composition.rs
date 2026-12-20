@@ -252,7 +252,7 @@ mod tests {
         state: &mut crate::state::State,
         raw: u32,
     ) -> crate::clients::Resolved<WlSurfaceId> {
-        let (_, oid) =
+        let oid =
             state.insert_object(WlSurface::new(WlSurfaceId::from(raw), ClientId::from_raw(1), 6));
         let surface =
             crate::clients::Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(raw), oid);
@@ -499,7 +499,7 @@ mod tests {
             crate::wayland_objects::zwlr_layer_surface_v1::LayerShellLayer::Top,
             "panel".to_string(),
         );
-        let (_, layer_oid) = state.insert_object(layer);
+        let layer_oid = state.insert_object(layer);
         let layer_surface = crate::clients::Resolved::new(
             ClientId::from_raw(1),
             crate::protocol_generated::ZwlrLayerSurfaceV1Id::from(95u32),

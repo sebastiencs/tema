@@ -44,7 +44,7 @@ use super::{
 #[test]
 fn selection_cancelled_removes_the_source_object() {
     let (mut wm, mut state, mut dispatcher, surfaces) = open_wm();
-    let (_, object) = state.insert_object(crate::xwayland::XSelectionSourceObject::new(
+    let object = state.insert_object(crate::xwayland::XSelectionSourceObject::new(
         1,
         crate::xwayland::SelectionKind::Clipboard,
         vec!["text/plain".to_string()],
@@ -681,7 +681,7 @@ fn held_fd(wm: &Wm) -> (Rc<OwnedFd>, RawFd, Option<File>) {
 }
 
 fn offer_clipboard(state: &mut crate::State, mime: &str) -> crate::state::ObjectId {
-    let (_, object) = state.insert_object(crate::xwayland::XSelectionSourceObject::new(
+    let object = state.insert_object(crate::xwayland::XSelectionSourceObject::new(
         1,
         SelectionKind::Clipboard,
         vec![mime.to_string()],

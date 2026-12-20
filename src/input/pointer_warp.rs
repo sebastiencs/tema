@@ -747,7 +747,7 @@ mod tests {
         let cid = ClientId::from_raw(CLIENT);
         let wm_base = Resolved::new(cid, XdgWmBaseId::from(1), ObjectId::from(1usize));
 
-        let (_, root_xdg_object) =
+        let root_xdg_object =
             state.insert_object(XdgSurface::new(XdgSurfaceId::from(40), wm_base, surface, 7));
         let root_xdg = Resolved::new(cid, XdgSurfaceId::from(40), root_xdg_object);
         surface
@@ -755,14 +755,13 @@ mod tests {
             .unwrap()
             .set_xdg_surface_impl(root_xdg);
 
-        let (_, popup_wl_object) =
-            state.insert_object(WlSurface::new(WlSurfaceId::from(63), cid, 6));
+        let popup_wl_object = state.insert_object(WlSurface::new(WlSurfaceId::from(63), cid, 6));
         let popup_wl = Resolved::new(cid, WlSurfaceId::from(63), popup_wl_object);
         popup_wl
             .try_ref_mut(&mut state)
             .unwrap()
             .test_map(ObjectId::from(402usize), 0, 0, 40, 30);
-        let (_, popup_xdg_object) =
+        let popup_xdg_object =
             state.insert_object(XdgSurface::new(XdgSurfaceId::from(41), wm_base, popup_wl, 7));
         let popup_xdg = Resolved::new(cid, XdgSurfaceId::from(41), popup_xdg_object);
         popup_wl
@@ -770,7 +769,7 @@ mod tests {
             .unwrap()
             .set_xdg_surface_impl(popup_xdg);
 
-        let (_, popup_object) = state.insert_object(XdgPopup::new(
+        let popup_object = state.insert_object(XdgPopup::new(
             XdgPopupId::from(65),
             popup_xdg,
             Some(root_xdg),

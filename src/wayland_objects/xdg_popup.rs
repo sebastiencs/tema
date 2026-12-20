@@ -568,9 +568,11 @@ mod tests {
         let parent = Resolved::new(client_id, WlSurfaceId::from(2), ObjectId::from(2usize));
         let popup = Resolved::new(client_id, XdgPopupId::from(3), ObjectId::from(3usize));
         // A real surface of the requesting client: only the seat guard stops the grab.
-        let (_, popup_object) = state.insert_object(
-            crate::wayland_objects::wl_surface::WlSurface::new(WlSurfaceId::from(4), client_id, 6),
-        );
+        let popup_object = state.insert_object(crate::wayland_objects::wl_surface::WlSurface::new(
+            WlSurfaceId::from(4),
+            client_id,
+            6,
+        ));
         let popup_surface = Resolved::new(client_id, WlSurfaceId::from(4), popup_object);
         let granted = crate::seat::request_popup_grab(
             &mut state,

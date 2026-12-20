@@ -561,7 +561,7 @@ impl Wm {
             return Ok(());
         }
         let Some(client) = ctx.client else { return Ok(()) };
-        let (_, object) = ctx
+        let object = ctx
             .state
             .insert_object(XSelectionSourceObject::new(ctx.run, kind, mime_types));
         if let WmPhase::Ready(ready) = &mut self.phase {

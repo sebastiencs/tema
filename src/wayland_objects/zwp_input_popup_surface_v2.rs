@@ -194,8 +194,7 @@ mod tests {
         let focus = map_surface(&mut state, 5, focus_at.0, focus_at.1, 80, 40);
         state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(focus));
         if cursor.is_some() {
-            let (_, object_id) =
-                state.insert_object(ZwpTextInputV3::new(ZwpTextInputV3Id::from(9), 1));
+            let object_id = state.insert_object(ZwpTextInputV3::new(ZwpTextInputV3Id::from(9), 1));
             let text_input =
                 Resolved::new(ClientId::from_raw(1), ZwpTextInputV3Id::from(9), object_id);
             {
@@ -223,7 +222,7 @@ mod tests {
             popup_size.0,
             popup_size.1,
         );
-        let (_, object_id) = state.insert_object(ZwpInputPopupSurfaceV2::new(
+        let object_id = state.insert_object(ZwpInputPopupSurfaceV2::new(
             ZwpInputPopupSurfaceV2Id::from(8),
             popup_surface,
             false,
@@ -281,7 +280,7 @@ mod tests {
     #[test]
     fn a_subsurface_offset_moves_the_anchor() {
         let mut fixture = placement_fixture((100, 100), (20, 20), (800, 600), None);
-        let (_, child_object_id) = fixture.state.insert_object(WlSurface::new(
+        let child_object_id = fixture.state.insert_object(WlSurface::new(
             WlSurfaceId::from(12),
             ClientId::from_raw(1),
             6,
@@ -305,7 +304,7 @@ mod tests {
         let popup_surface = fixture.popup.ref_mut(&mut fixture.state).surface();
         assert!(!ime::input_popup_visible(&fixture.state, popup_surface));
 
-        let (_, object_id) = fixture.state.insert_object(ZwpInputMethodV2::new(
+        let object_id = fixture.state.insert_object(ZwpInputMethodV2::new(
             ZwpInputMethodV2Id::from(40),
             1,
             false,

@@ -3534,11 +3534,10 @@ mod tests {
         wl_surface_id: WlSurfaceId,
         xdg_surface_id: XdgSurfaceId,
     ) -> (Resolved<WlSurfaceId>, Resolved<XdgSurfaceId>) {
-        let (_, surface_object_id) =
-            state.insert_object(WlSurface::new(wl_surface_id, client_id, 6));
+        let surface_object_id = state.insert_object(WlSurface::new(wl_surface_id, client_id, 6));
         let wl_surface = Resolved::new(client_id, wl_surface_id, surface_object_id);
         state.register_root_surface(wl_surface);
-        let (_, xdg_surface_object_id) = state.insert_object(XdgSurface::new(
+        let xdg_surface_object_id = state.insert_object(XdgSurface::new(
             xdg_surface_id,
             Resolved::new(client_id, XdgWmBaseId::from(1), ObjectId::from(1usize)),
             wl_surface,
@@ -3563,7 +3562,7 @@ mod tests {
         geometry: RectI,
         window_geometry: RectI,
     ) -> Resolved<XdgPopupId> {
-        let (_, popup_object_id) = state.insert_object(XdgPopup::new(
+        let popup_object_id = state.insert_object(XdgPopup::new(
             popup_id,
             popup_xdg_surface,
             parent_xdg_surface,
@@ -4001,7 +4000,7 @@ mod tests {
         }
         assert!(!state.tiled_size_answer_pending(wl_surface));
         let window = state.allocate_window_id();
-        let (_, toplevel_object_id) =
+        let toplevel_object_id =
             state.insert_object(XdgToplevel::new(XdgToplevelId::from(12), xdg_surface, 7, window));
         let toplevel = Resolved::new(client_id, XdgToplevelId::from(12), toplevel_object_id);
         state.insert_window(window, wl_surface, toplevel.object_id());
@@ -4828,7 +4827,7 @@ mod tests {
     fn layer_parent_popup_scene_origin_uses_layer_root_transform() {
         let mut state = state_for_tests();
         let client_id = ClientId::from_raw(9);
-        let (_, layer_root_object_id) =
+        let layer_root_object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(70), client_id, 6));
         let layer_root = Resolved::new(client_id, WlSurfaceId::from(70), layer_root_object_id);
         state.register_root_surface(layer_root);
@@ -4845,7 +4844,7 @@ mod tests {
             .unwrap()
             .set_root_position(50, 60);
 
-        let (_, layer_object_id) = state.insert_object(ZwlrLayerSurfaceV1::new(
+        let layer_object_id = state.insert_object(ZwlrLayerSurfaceV1::new(
             ZwlrLayerSurfaceV1Id::from(71),
             Resolved::new(client_id, ZwlrLayerShellV1Id::from(1), ObjectId::from(1usize)),
             5,
@@ -4882,7 +4881,7 @@ mod tests {
             .unwrap()
             .set_popup_parent_layer_surface(Some(layer_surface));
 
-        let (_, popup_object_id) = state.insert_object(XdgPopup::new(
+        let popup_object_id = state.insert_object(XdgPopup::new(
             XdgPopupId::from(74),
             popup_xdg,
             None,
@@ -4953,13 +4952,13 @@ mod tests {
     fn capture_takes_window_geometry_and_icon() {
         let mut state = state_for_tests();
         let client_id = ClientId::from_raw(1);
-        let (_, xdg_object) = state.insert_object(test_xdg_surface());
+        let xdg_object = state.insert_object(test_xdg_surface());
         let xdg_surface = Resolved::new(client_id, XdgSurfaceId::from(11), xdg_object);
         let geometry = RectI { x: 1, y: 2, width: 30, height: 40 };
         xdg_surface
             .ref_mut(&mut state)
             .test_set_pending_window_geometry(Some(geometry));
-        let (_, toplevel_object) = state.insert_object(test_toplevel());
+        let toplevel_object = state.insert_object(test_toplevel());
         let toplevel = Resolved::new(client_id, XdgToplevelId::from(12), toplevel_object);
         toplevel.ref_mut(&mut state).set_pending_icon(None);
         xdg_surface

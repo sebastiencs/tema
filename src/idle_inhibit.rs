@@ -187,7 +187,7 @@ mod tests {
         if state.outputs.iter().next().is_none() {
             state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 100, 100));
         }
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(raw), ClientId::from_raw(1), 6));
         let surface = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(raw), object_id);
         state.register_root_surface(surface);
@@ -204,7 +204,7 @@ mod tests {
         surface: Resolved<WlSurfaceId>,
         raw: u32,
     ) -> Resolved<ZwpIdleInhibitorV1Id> {
-        let (_, object_id) =
+        let object_id =
             state.insert_object(ZwpIdleInhibitorV1::new(ZwpIdleInhibitorV1Id::from(raw), surface));
         let inhibitor =
             Resolved::new(ClientId::from_raw(1), ZwpIdleInhibitorV1Id::from(raw), object_id);
@@ -258,7 +258,7 @@ mod tests {
         assert!(!inhibitor_is_honored(&state, covered));
         assert!(inhibitor_is_honored(&state, fullscreen));
 
-        let (_, child_id) =
+        let child_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(13), ClientId::from_raw(1), 6));
         let child = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(13), child_id);
         state
@@ -293,7 +293,7 @@ mod tests {
             .layout
             .set_fullscreen(Some(layout_window));
 
-        let (_, layer_root_id) =
+        let layer_root_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(15), ClientId::from_raw(1), 6));
         let layer_root = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(15), layer_root_id);
         let manager = Resolved::new(
@@ -301,7 +301,7 @@ mod tests {
             ZwlrLayerShellV1Id::from(1),
             ObjectId::from(1usize),
         );
-        let (_, layer_object_id) = state.insert_object(ZwlrLayerSurfaceV1::new(
+        let layer_object_id = state.insert_object(ZwlrLayerSurfaceV1::new(
             ZwlrLayerSurfaceV1Id::from(16),
             manager,
             4,
@@ -485,17 +485,17 @@ mod tests {
         raw: u32,
     ) -> Resolved<WlSurfaceId> {
         let client = ClientId::from_raw(1);
-        let (_, parent_xdg_id) = state.insert_object(XdgSurface::new(
+        let parent_xdg_id = state.insert_object(XdgSurface::new(
             XdgSurfaceId::from(raw + 100),
             Resolved::new(client, XdgWmBaseId::from(1), ObjectId::from(1usize)),
             parent,
             7,
         ));
         let parent_xdg = Resolved::new(client, XdgSurfaceId::from(raw + 100), parent_xdg_id);
-        let (_, popup_surface_id) =
+        let popup_surface_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(raw), client, 6));
         let popup_surface = Resolved::new(client, WlSurfaceId::from(raw), popup_surface_id);
-        let (_, popup_xdg_id) = state.insert_object(XdgSurface::new(
+        let popup_xdg_id = state.insert_object(XdgSurface::new(
             XdgSurfaceId::from(raw + 1),
             Resolved::new(client, XdgWmBaseId::from(1), ObjectId::from(1usize)),
             popup_surface,
@@ -508,7 +508,7 @@ mod tests {
             .downcast_mut::<WlSurface>()
             .unwrap()
             .set_xdg_surface_impl(popup_xdg);
-        let (_, popup_id) = state.insert_object(XdgPopup::new(
+        let popup_id = state.insert_object(XdgPopup::new(
             XdgPopupId::from(raw + 2),
             popup_xdg,
             Some(parent_xdg),

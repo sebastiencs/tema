@@ -832,7 +832,7 @@ impl Wm {
         if let Some(atoms) = atoms {
             toplevel.refresh(&props, parent, &atoms, ctx.wire_scale());
         }
-        let (_, object) = ctx.state.insert_object(toplevel);
+        let object = ctx.state.insert_object(toplevel);
         ctx.state.insert_window(window_id, surface, object);
         reveal(Some(surface), ctx);
         let floating = match &self.phase {

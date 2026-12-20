@@ -180,7 +180,7 @@ mod tests {
         state: &mut crate::state::State,
         raw: u32,
     ) -> crate::clients::Resolved<WlSurfaceId> {
-        let (_, oid) =
+        let oid =
             state.insert_object(WlSurface::new(WlSurfaceId::from(raw), ClientId::from_raw(1), 6));
         let surface =
             crate::clients::Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(raw), oid);
@@ -194,7 +194,7 @@ mod tests {
         raw_xdg: u32,
     ) -> (crate::clients::Resolved<WlSurfaceId>, crate::clients::Resolved<XdgSurfaceId>) {
         let wl_surface = insert_root(state, raw_surface);
-        let (_, xdg_oid) = state.insert_object(XdgSurface::new(
+        let xdg_oid = state.insert_object(XdgSurface::new(
             XdgSurfaceId::from(raw_xdg),
             crate::clients::Resolved::new(
                 ClientId::from_raw(1),
@@ -221,7 +221,7 @@ mod tests {
     #[test]
     fn excludes_dnd_roots_from_scene_model() {
         let mut state = state_for_tests();
-        let (_, dnd_oid) =
+        let dnd_oid =
             state.insert_object(WlSurface::new(WlSurfaceId::from(2), ClientId::from_raw(1), 6));
         let dnd =
             crate::clients::Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(2), dnd_oid);
@@ -375,7 +375,7 @@ mod tests {
             LayerShellLayer::Top,
             "test-layer".to_string(),
         );
-        let (_, layer_oid) = state.insert_object(layer);
+        let layer_oid = state.insert_object(layer);
         let layer_surface = crate::clients::Resolved::new(
             ClientId::from_raw(1),
             crate::protocol_generated::ZwlrLayerSurfaceV1Id::from(21u32),
@@ -402,7 +402,7 @@ mod tests {
         let (parent_wl, parent_xdg) = insert_test_xdg_surface(&mut state, 30, 31);
         let (popup_wl, popup_xdg) = insert_test_xdg_surface(&mut state, 32, 33);
         let _ = state.assign_root_surface_to_workspace(parent_wl, workspace_id);
-        let (_, popup_oid) = state.insert_object(XdgPopup::new(
+        let popup_oid = state.insert_object(XdgPopup::new(
             XdgPopupId::from(34u32),
             popup_xdg,
             Some(parent_xdg),

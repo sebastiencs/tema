@@ -10,9 +10,8 @@ use crate::{
     libinput::Input,
     object::Object,
     protocol_generated::{
-        ExtIdleNotificationV1Id, HyprlandCtmControlManagerV1Id, WaylandId, WlDataOfferId,
-        WlDataSourceId, WlSurfaceId, ZwlrGammaControlV1Id, ZwlrLayerSurfaceV1Id,
-        ZwpIdleInhibitorV1Id,
+        ExtIdleNotificationV1Id, HyprlandCtmControlManagerV1Id, WlDataOfferId, WlDataSourceId,
+        WlSurfaceId, ZwlrGammaControlV1Id, ZwlrLayerSurfaceV1Id, ZwpIdleInhibitorV1Id,
     },
     region::{DamageRegion, RectI},
     render::{
@@ -5057,10 +5056,8 @@ impl State {
         self.workspaces.remove(workspace_id).is_some()
     }
 
-    pub fn insert_object<O: Object + 'static>(&mut self, object: O) -> (WaylandId, ObjectId) {
-        let wayland_id = object.id();
-        let object_id = self.objects.insert(Box::new(object));
-        (wayland_id, object_id)
+    pub fn insert_object<O: Object>(&mut self, object: O) -> ObjectId {
+        self.objects.insert(Box::new(object))
     }
     /// Removes the object now, or defers if the slot is currently grabbed.
     /// Returns `None` if deferred or if the slot was already empty.
@@ -6144,7 +6141,7 @@ mod tests {
         let backend = BackendOutputRef::new(DrmId::from(0usize));
         let dp1 = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1920, 1080));
         let hdmi = state.insert_output(test_output_with_crtc_name(backend, 2, 1920, 0, 2560, 1440));
-        let (_, object_id) = state.insert_object(WlSurface::new(
+        let object_id = state.insert_object(WlSurface::new(
             WlSurfaceId::from(21u32),
             ClientId::from_raw(10),
             6,
@@ -6187,7 +6184,7 @@ mod tests {
         let backend = BackendOutputRef::new(DrmId::from(0usize));
         let dp1 = state.insert_output(test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
         let hdmi = state.insert_output(test_output(backend, 2, 1920, 0, 2560, 1440, "HDMI-A-1"));
-        let (_, object_id) = state.insert_object(WlSurface::new(
+        let object_id = state.insert_object(WlSurface::new(
             WlSurfaceId::from(21u32),
             ClientId::from_raw(10),
             6,
@@ -6682,7 +6679,7 @@ mod tests {
         let output_id =
             state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
         let workspace_id = state.active_workspace_for_output(output_id).unwrap();
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(90u32), ClientId::from_raw(5), 6));
         {
             let surface = state
@@ -6742,7 +6739,7 @@ mod tests {
         let output_id =
             state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
         let workspace_id = state.active_workspace_for_output(output_id).unwrap();
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(94u32), ClientId::from_raw(9), 6));
         {
             let surface = state
@@ -6833,7 +6830,7 @@ mod tests {
     #[test]
     fn unmanaged_root_uses_the_logical_focus_style() {
         let mut state = state_for_tests();
-        let (_, object_id) = state.insert_object(WlSurface::new(
+        let object_id = state.insert_object(WlSurface::new(
             WlSurfaceId::from(95u32),
             ClientId::from_raw(10),
             6,
@@ -6870,7 +6867,7 @@ mod tests {
         let output_id =
             state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
         let workspace_id = state.active_workspace_for_output(output_id).unwrap();
-        let (_, object_id) = state.insert_object(WlSurface::new(
+        let object_id = state.insert_object(WlSurface::new(
             WlSurfaceId::from(96u32),
             ClientId::from_raw(11),
             6,
@@ -6965,7 +6962,7 @@ mod tests {
         let output_id =
             state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
         let workspace_id = state.active_workspace_for_output(output_id).unwrap();
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(91u32), ClientId::from_raw(6), 6));
         {
             let surface = state
@@ -6992,7 +6989,7 @@ mod tests {
         let mut state = state_for_tests();
         state.config.decorations.shadow.radius = 8;
         state.config.effects.blur.enabled = true;
-        let (_, object_id) = state.insert_object(WlSurface::new(
+        let object_id = state.insert_object(WlSurface::new(
             WlSurfaceId::from(96u32),
             ClientId::from_raw(11),
             6,
@@ -7088,7 +7085,7 @@ mod tests {
     #[test]
     fn root_surface_window_clip_rounds_csd_windows_without_ssd_frame() {
         let mut state = state_for_tests();
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(94u32), ClientId::from_raw(9), 6));
         {
             let surface = state
@@ -7173,7 +7170,7 @@ mod tests {
     #[test]
     fn protocol_geometry_override_rebuilds_when_cached_decoration_mode_differs() {
         let mut state = state_for_tests();
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(92u32), ClientId::from_raw(7), 6));
         {
             let surface = state
@@ -7225,7 +7222,7 @@ mod tests {
     #[test]
     fn committed_root_geometry_rebuilds_dirty_entries_for_readers() {
         let mut state = state_for_tests();
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(93u32), ClientId::from_raw(8), 6));
         {
             let surface = state
@@ -7258,7 +7255,7 @@ mod tests {
     #[test]
     fn register_root_surface_prepopulates_geometry_cache_entry() {
         let mut state = state_for_tests();
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(94u32), ClientId::from_raw(9), 6));
 
         state.register_root_surface(root(&state, object_id));
@@ -7270,7 +7267,7 @@ mod tests {
     #[test]
     fn unregister_root_surface_without_workspace_clears_geometry_cache_entry() {
         let mut state = state_for_tests();
-        let (_, object_id) = state.insert_object(WlSurface::new(
+        let object_id = state.insert_object(WlSurface::new(
             WlSurfaceId::from(95u32),
             ClientId::from_raw(10),
             6,
@@ -7761,7 +7758,7 @@ mod tests {
             100,
             100,
         ));
-        let (_, surface_object_id) =
+        let surface_object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(1), ClientId::from_raw(2), 6));
         let surface_resolved = crate::clients::Resolved::new(
             ClientId::from_raw(2),
@@ -7900,7 +7897,7 @@ mod tests {
         let first_workspace = state.active_workspace_for_output(output_id).unwrap();
         let second_workspace = state.create_workspace(Some(group_id), Some("2".to_string()));
 
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(10u32), ClientId::from_raw(1), 6));
         state.register_root_surface(root(&state, object_id));
         state.assign_root_surface_to_workspace(root(&state, object_id), second_workspace);
@@ -7925,7 +7922,7 @@ mod tests {
             state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
         let workspace_id = state.active_workspace_for_output(output_id).unwrap();
 
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(12u32), ClientId::from_raw(3), 6));
         state.register_root_surface(root(&state, object_id));
         assert_eq!(state.root_surface_workspace(root(&state, object_id)), Some(workspace_id));
@@ -7972,7 +7969,7 @@ mod tests {
             state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
         let _workspace_id = state.active_workspace_for_output(output_id).unwrap();
 
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(15u32), ClientId::from_raw(6), 6));
         {
             let surface = state
@@ -8032,9 +8029,9 @@ mod tests {
             state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
         let workspace_id = state.active_workspace_for_output(output_id).unwrap();
 
-        let (_, first_object_id) =
+        let first_object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(13u32), ClientId::from_raw(4), 6));
-        let (_, second_object_id) =
+        let second_object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(14u32), ClientId::from_raw(5), 6));
         state.register_root_surface(root(&state, first_object_id));
         state.register_root_surface(root(&state, second_object_id));
@@ -8085,7 +8082,7 @@ mod tests {
             state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
         let _workspace_id = state.active_workspace_for_output(output_id).unwrap();
 
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(18u32), ClientId::from_raw(9), 6));
         {
             let surface = state
@@ -8162,7 +8159,7 @@ mod tests {
             state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
         let _workspace_id = state.active_workspace_for_output(output_id).unwrap();
 
-        let (_, object_id) = state.insert_object(WlSurface::new(
+        let object_id = state.insert_object(WlSurface::new(
             WlSurfaceId::from(19u32),
             ClientId::from_raw(10),
             6,
@@ -8216,7 +8213,7 @@ mod tests {
         let backend = BackendOutputRef::new(DrmId::from(0usize));
         let _output_id =
             state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
-        let (_, object_id) = state.insert_object(WlSurface::new(
+        let object_id = state.insert_object(WlSurface::new(
             WlSurfaceId::from(19u32),
             ClientId::from_raw(10),
             6,
@@ -8384,7 +8381,7 @@ mod tests {
         let left_workspace = state.active_workspace_for_output(left_output).unwrap();
         let right_group = state.workspace_group_for_output(right_output).unwrap();
 
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(11u32), ClientId::from_raw(2), 6));
         {
             let surface = state
@@ -8417,7 +8414,7 @@ mod tests {
         let left_workspace = state.active_workspace_for_output(left_output).unwrap();
         let right_group = state.workspace_group_for_output(right_output).unwrap();
 
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(16u32), ClientId::from_raw(7), 6));
         state.register_root_surface(root(&state, object_id));
         let managed_object_id = root(&state, object_id);
@@ -8459,7 +8456,7 @@ mod tests {
         let left_workspace = state.active_workspace_for_output(left_output).unwrap();
         let right_group = state.workspace_group_for_output(right_output).unwrap();
 
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(17u32), ClientId::from_raw(8), 6));
         state.register_root_surface(root(&state, object_id));
         let managed_object_id = root(&state, object_id);
@@ -8551,7 +8548,7 @@ mod tests {
     }
 
     fn urgent_window(state: &mut State, raw: u32) -> WindowId {
-        let (_, object_id) =
+        let object_id =
             state.insert_object(WlSurface::new(WlSurfaceId::from(raw), ClientId::from_raw(1), 6));
         let surface = root(state, object_id);
         state.register_root_surface(surface);
@@ -8696,7 +8693,7 @@ mod tests {
         let mut state = state_for_tests();
         state.config.effects.blur.enabled = true;
         let parent_id = crate::test_support::insert_root_surface(&mut state, 72);
-        let (_, child_object) =
+        let child_object =
             state.insert_object(WlSurface::new(WlSurfaceId::from(73), ClientId::from_raw(1), 6));
         let child = root(&state, child_object);
         let parent = root(&state, parent_id);
@@ -8788,7 +8785,7 @@ mod tests {
         let output_id =
             state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
         let workspace_id = state.active_workspace_for_output(output_id).unwrap();
-        let (_, object_id) = state.insert_object(WlSurface::new(
+        let object_id = state.insert_object(WlSurface::new(
             WlSurfaceId::from(110u32),
             ClientId::from_raw(12),
             6,
@@ -8884,7 +8881,7 @@ mod tests {
             state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
         let workspace_id = state.active_workspace_for_output(output_id).unwrap();
 
-        let (_, parent_oid) = state.insert_object(WlSurface::new(
+        let parent_oid = state.insert_object(WlSurface::new(
             WlSurfaceId::from(111u32),
             ClientId::from_raw(1),
             6,
@@ -8898,7 +8895,7 @@ mod tests {
             wl.set_root_position(100, 100);
         }
         let parent_wl = root(&state, parent_oid);
-        let (_, parent_xdg_oid) = state.insert_object(XdgSurface::new(
+        let parent_xdg_oid = state.insert_object(XdgSurface::new(
             XdgSurfaceId::from(112u32),
             Resolved::new(ClientId::from_raw(1), XdgWmBaseId::from(1u32), ObjectId::from(1usize)),
             parent_wl,
@@ -8918,7 +8915,7 @@ mod tests {
         state.managed_window_mut(parent_wl).unwrap().mode = ManagedWindowMode::Floating;
         state.mark_root_geometry_dirty(parent_wl);
 
-        let (_, popup_oid) = state.insert_object(WlSurface::new(
+        let popup_oid = state.insert_object(WlSurface::new(
             WlSurfaceId::from(113u32),
             ClientId::from_raw(1),
             6,
@@ -8931,7 +8928,7 @@ mod tests {
             wl.test_map(ObjectId::from(2usize), 0, 0, 80, 60);
         }
         let popup_wl = root(&state, popup_oid);
-        let (_, popup_xdg_oid) = state.insert_object(XdgSurface::new(
+        let popup_xdg_oid = state.insert_object(XdgSurface::new(
             XdgSurfaceId::from(114u32),
             Resolved::new(ClientId::from_raw(1), XdgWmBaseId::from(1u32), ObjectId::from(1usize)),
             popup_wl,
@@ -8945,7 +8942,7 @@ mod tests {
             .unwrap()
             .set_xdg_surface_impl(popup_xdg);
 
-        let (_, popup_role_oid) = state.insert_object(XdgPopup::new(
+        let popup_role_oid = state.insert_object(XdgPopup::new(
             XdgPopupId::from(115u32),
             popup_xdg,
             Some(parent_xdg),
@@ -9045,7 +9042,7 @@ mod tests {
             state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
         let workspace_id = state.active_workspace_for_output(output_id).unwrap();
 
-        let (_, object_id) = state.insert_object(WlSurface::new(
+        let object_id = state.insert_object(WlSurface::new(
             WlSurfaceId::from(120u32),
             ClientId::from_raw(13),
             6,

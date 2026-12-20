@@ -989,7 +989,7 @@ mod tests {
     };
 
     fn insert_root(state: &mut State, raw: u32) -> Resolved<WlSurfaceId> {
-        let (_, oid) =
+        let oid =
             state.insert_object(WlSurface::new(WlSurfaceId::from(raw), ClientId::from_raw(1), 6));
         let surface = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(raw), oid);
         state.register_root_surface(surface);

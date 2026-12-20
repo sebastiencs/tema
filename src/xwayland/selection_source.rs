@@ -89,7 +89,7 @@ mod tests {
         mime_types: &[&str],
     ) -> XSelectionSource {
         let mime_types = mime_types.iter().map(|mime| (*mime).to_string()).collect();
-        let (_, object) = state.insert_object(XSelectionSourceObject::new(1, kind, mime_types));
+        let object = state.insert_object(XSelectionSourceObject::new(1, kind, mime_types));
         XSelectionSource { client, object }
     }
 

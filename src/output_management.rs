@@ -779,7 +779,7 @@ mod tests {
     #[test]
     fn a_position_change_moves_the_output_and_its_floating_windows() {
         let (mut state, first, second) = real_outputs();
-        let (_, object_id) = state.insert_object(WlSurface::new(
+        let object_id = state.insert_object(WlSurface::new(
             WlSurfaceId::from(19u32),
             ClientId::from_raw(10),
             6,

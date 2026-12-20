@@ -54,9 +54,7 @@ pub fn resolved_wl_surface(state: &State, object_id: ObjectId) -> Resolved<WlSur
 /// Root `WlSurface` for client 1, wl object version 6.
 pub fn insert_root_surface(state: &mut State, wl_surface_id: u32) -> ObjectId {
     let wl_id = WlSurfaceId::from(wl_surface_id);
-    let object_id = state
-        .insert_object(WlSurface::new(wl_id, ClientId::from_raw(1), 6))
-        .1;
+    let object_id = state.insert_object(WlSurface::new(wl_id, ClientId::from_raw(1), 6));
     state.register_root_surface(Resolved::new(ClientId::from_raw(1), wl_id, object_id));
     object_id
 }
@@ -96,13 +94,11 @@ pub fn insert_wl_subsurface(
     surface_object_id: ObjectId,
     parent_object_id: ObjectId,
 ) -> Resolved<WlSubsurfaceId> {
-    let object_id = state
-        .insert_object(WlSubsurface::new(
-            id,
-            resolved_wl_surface(state, surface_object_id),
-            resolved_wl_surface(state, parent_object_id),
-        ))
-        .1;
+    let object_id = state.insert_object(WlSubsurface::new(
+        id,
+        resolved_wl_surface(state, surface_object_id),
+        resolved_wl_surface(state, parent_object_id),
+    ));
     Resolved::new(client_id, id, object_id)
 }
 
@@ -217,20 +213,18 @@ pub fn insert_test_shm_buffer(
 ) -> ObjectId {
     let byte_len = (width.max(1) * height.max(1) * 4) as usize;
     let bytes = vec![0u8; byte_len];
-    state
-        .insert_object(
-            WlBuffer::new(NewWlBufferParams {
-                id: buffer_id,
-                offset: 0,
-                width,
-                height,
-                stride: width.saturating_mul(4),
-                format: &ARGB8888,
-                mem: shared_memory_from_bytes(&bytes),
-            })
-            .unwrap(),
-        )
-        .1
+    state.insert_object(
+        WlBuffer::new(NewWlBufferParams {
+            id: buffer_id,
+            offset: 0,
+            width,
+            height,
+            stride: width.saturating_mul(4),
+            format: &ARGB8888,
+            mem: shared_memory_from_bytes(&bytes),
+        })
+        .unwrap(),
+    )
 }
 
 /// Finalize a [`RawEvent`] built in tests (mirrors `(&*event.into_bytes()).try_into().unwrap()`).

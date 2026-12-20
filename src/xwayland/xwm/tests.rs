@@ -1737,11 +1737,12 @@ fn open_with_read(
 }
 
 pub(super) fn x_surface(state: &mut crate::State, raw: u32, serial: u64) -> Resolved<WlSurfaceId> {
-    let mut surface = WlSurface::new(WlSurfaceId::from(raw), ClientId::from_raw(1), 1);
+    let wl_id = WlSurfaceId::from(raw);
+    let mut surface = WlSurface::new(wl_id, ClientId::from_raw(1), 1);
     assert!(surface.assign_xwayland_role());
     surface.test_set_xwayland_serial(serial);
-    let (wayland_id, object_id) = state.insert_object(surface);
-    Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(wayland_id), object_id)
+    let object_id = state.insert_object(surface);
+    Resolved::new(ClientId::from_raw(1), wl_id, object_id)
 }
 
 pub(super) fn note_surface(

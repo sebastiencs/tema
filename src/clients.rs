@@ -1863,7 +1863,7 @@ impl Client {
         object: O,
     ) -> (Resolved<O::Id>, &'a mut O) {
         let wayland_id = object.wayland_id();
-        let (_, object_id) = state.insert_object(object);
+        let object_id = state.insert_object(object);
         self.add_object_entry(
             wayland_id,
             ClientObjectEntry {
@@ -5879,12 +5879,10 @@ mod surface_output_refresh_tests {
         let surface_object_id = surface_resolved.object_id();
         state.register_root_surface(surface_resolved);
 
-        let fractional_object_id = state
-            .insert_object(WpFractionalScaleV1::new(
-                fractional_id,
-                Resolved::new(client.client_id(), surface_id, surface_object_id),
-            ))
-            .1;
+        let fractional_object_id = state.insert_object(WpFractionalScaleV1::new(
+            fractional_id,
+            Resolved::new(client.client_id(), surface_id, surface_object_id),
+        ));
         {
             let surface = state
                 .objects
