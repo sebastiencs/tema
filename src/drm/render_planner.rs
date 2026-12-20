@@ -143,6 +143,8 @@ pub(super) fn build_frame_plan_with_core(
         &mut frame_elements,
         cursor_plane.is_some(),
     );
+    let culled_presentation_feedbacks =
+        cull_occluded_elements(output_bounds, &mut items, &mut frame_elements);
     let (scene, in_frame_surfaces, presentation_feedbacks, surface_revisions) =
         super::collect_submission_metadata(&items, &software_cursor_items);
     let current_effects = collect_recorded_effects(&frame_elements);
@@ -239,14 +241,9 @@ pub(super) fn build_frame_plan_with_core(
         let sync = items[0].sync.clone();
         let release_token = items[0].release_token.clone();
         items[0]
-            .direct_scanout
+            .scanout_buffer
             .take()
-            .map(|framebuffer| super::DirectScanoutCandidate {
-                bounds,
-                sync,
-                framebuffer,
-                release_token,
-            })
+            .map(|buffer| super::PendingDirectScanout { bounds, sync, buffer, release_token })
     } else {
         None
     };
@@ -259,6 +256,7 @@ pub(super) fn build_frame_plan_with_core(
         in_frame_surfaces,
         surface_revisions,
         presentation_feedbacks,
+        culled_presentation_feedbacks,
         damage: render_damage,
         history_damage,
         effects: current_effects,
@@ -291,6 +289,90 @@ pub(super) fn incorporate_software_cursor(
         item_index: first_index + offset,
     }));
     items.append(software_cursor_items);
+}
+
+pub(super) fn cull_occluded_elements(
+    output_bounds: RectI,
+    items: &mut Vec<super::SceneItem>,
+    frame_elements: &mut Vec<super::RecordedFrameElement>,
+) -> Vec<super::SubmissionPresentationFeedback> {
+    let mut keep_element = vec![false; frame_elements.len()];
+    let mut keep_item = vec![false; items.len()];
+    let mut occluded = DamageRegion::new();
+
+    for (idx, element) in frame_elements.iter().enumerate().rev() {
+        match element {
+            super::RecordedFrameElement::Texture { item_index, .. } => {
+                let item = &items[*item_index];
+                let mut visible = DamageRegion::from_rect(item.state.bounds);
+                visible.intersect_rect(output_bounds);
+                visible.subtract_region(&occluded);
+                if !visible.is_empty() {
+                    keep_element[idx] = true;
+                    keep_item[*item_index] = true;
+                    if item.opaque {
+                        occluded.add_region(&item.opaque_region);
+                    }
+                }
+            }
+            super::RecordedFrameElement::Effect { element, .. } => {
+                if let Some((effect_rect, padded_rect)) = blur_padded_bounds(element, output_bounds)
+                {
+                    let mut visible = DamageRegion::from_rect(effect_rect);
+                    visible.subtract_region(&occluded);
+                    if !visible.is_empty() {
+                        keep_element[idx] = true;
+                        occluded.subtract_rect(padded_rect);
+                    }
+                } else if let Some(rect) = effect_damage_bounds(element) {
+                    let mut visible = DamageRegion::from_rect(rect);
+                    visible.intersect_rect(output_bounds);
+                    visible.subtract_region(&occluded);
+                    if !visible.is_empty() {
+                        keep_element[idx] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut culled_feedbacks = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        if !keep_item[i] {
+            culled_feedbacks.extend(item.presentation_feedbacks.iter().copied().map(|fb| {
+                super::SubmissionPresentationFeedback {
+                    feedback: fb.feedback,
+                    version: fb.version,
+                    surface: item.state.surface_key,
+                }
+            }));
+        }
+    }
+
+    let mut index_map = vec![None; items.len()];
+    let mut kept_items = Vec::with_capacity(items.len());
+    for (i, item) in items.drain(..).enumerate() {
+        if keep_item[i] {
+            index_map[i] = Some(kept_items.len());
+            kept_items.push(item);
+        }
+    }
+    *items = kept_items;
+
+    let mut idx = 0usize;
+    frame_elements.retain_mut(|element| {
+        let keep = keep_element[idx];
+        idx += 1;
+        if keep {
+            if let super::RecordedFrameElement::Texture { item_index, .. } = element {
+                *item_index =
+                    index_map[*item_index].expect("kept texture element references kept item");
+            }
+        }
+        keep
+    });
+
+    culled_feedbacks
 }
 
 fn collect_protected_output_render_plan(
@@ -714,7 +796,7 @@ mod tests {
             opaque_region: DamageRegion::new(),
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
-            direct_scanout: None,
+            scanout_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -1700,7 +1782,8 @@ mod tests {
         // padding = 2 * 1 * 4 = 8
         let padded_rect1 = RectI::new(92, 92, 56, 56).unwrap();
         let padded_rect2 = RectI::new(142, 92, 56, 56).unwrap();
-        let occluder_rect = RectI::new(90, 90, 120, 70).unwrap();
+        let upper_rect = RectI::new(40, 40, 320, 220).unwrap();
+        let occluder_rect = RectI::new(90, 90, 120, 30).unwrap();
         let small_rect = RectI::new(0, 0, 30, 30).unwrap();
 
         let make_scene = |small_damage: Option<RectI>, occluder_damage: Option<RectI>| {
@@ -1709,10 +1792,11 @@ mod tests {
             deep.opaque = true;
             deep.opaque_region = DamageRegion::from_rect(bounds);
 
-            let mut upper = item(2, bounds, u8::MAX, super::super::SceneItemMask::None, bounds);
+            let mut upper =
+                item(2, upper_rect, u8::MAX, super::super::SceneItemMask::None, upper_rect);
             upper.damage = DamageRegion::new();
             upper.opaque = true;
-            upper.opaque_region = DamageRegion::from_rect(bounds);
+            upper.opaque_region = DamageRegion::from_rect(upper_rect);
 
             let mut occluder =
                 item(3, occluder_rect, u8::MAX, super::super::SceneItemMask::None, occluder_rect);
@@ -1950,7 +2034,7 @@ mod tests {
         let blur_rect = RectI::new(100, 100, 40, 40).unwrap();
         // padding = 2 * 1 * 4 = 8
         let padded_rect = RectI::new(92, 92, 56, 56).unwrap();
-        let occluder_rect = padded_rect;
+        let occluder_rect = RectI::new(92, 92, 56, 28).unwrap();
         let small_rect = RectI::new(0, 0, 30, 30).unwrap();
 
         let make_scene = |small_damage: Option<RectI>, occluder_damage: Option<RectI>| {
@@ -2044,6 +2128,7 @@ mod tests {
             false,
         );
         assert!(!plan3.damage.intersects_rect(padded_rect));
+        assert!(!plan3.items[0].damage.intersects_rect(occluder_rect));
         assert!(!plan3.items[0].damage.intersects_rect(padded_rect));
         submit_composited_and_flip(&mut core, plan3);
 
@@ -2085,5 +2170,253 @@ mod tests {
         assert!(plan5.items[0].damage.covers_rect(bounds));
         assert!(plan5.items[1].damage.covers_rect(occluder_rect));
         assert!(plan5.items[2].damage.covers_rect(small_rect));
+    }
+
+    #[test]
+    fn cull_occluded_elements_drops_covered_wallpaper_enabling_sole_fullscreen_scanout() {
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+        let bounds = RectI::new(0, 0, 400, 300).unwrap();
+        let fb_id = Resolved::new(
+            ClientId::from_raw(1),
+            crate::protocol_generated::WpPresentationFeedbackId::from(77u32),
+            ObjectId::from(77usize),
+        );
+
+        let mut wallpaper = item(1, bounds, u8::MAX, super::super::SceneItemMask::None, bounds);
+        wallpaper.opaque = true;
+        wallpaper.opaque_region = DamageRegion::from_rect(bounds);
+        wallpaper.presentation_feedbacks.push(
+            crate::wayland_objects::wl_surface::SurfacePresentationFeedback {
+                feedback: fb_id,
+                version: 1,
+                output_id: None,
+            },
+        );
+
+        let mut fullscreen = item(2, bounds, u8::MAX, super::super::SceneItemMask::None, bounds);
+        fullscreen.opaque = true;
+        fullscreen.opaque_region = DamageRegion::from_rect(bounds);
+        fullscreen.scanout_candidate = true;
+
+        let elements = vec![
+            super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 0,
+            },
+            super::super::RecordedFrameElement::Effect {
+                phase: crate::render::FramePhase::UnderWindow,
+                element: crate::render::EffectElement::WindowShadow {
+                    clip: clip(20, 20, 100, 80, 4),
+                    style: crate::render::ShadowVisualStyle {
+                        radius: 12,
+                        offset_x: 0,
+                        offset_y: 4,
+                        color: crate::config::RgbaColor::new(0, 0, 0, 128).into(),
+                        power: crate::config::ShadowPower::DEFAULT,
+                    },
+                    alpha: u8::MAX,
+                },
+            },
+            super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 1,
+            },
+        ];
+
+        let plan = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            vec![wallpaper, fullscreen],
+            Vec::new(),
+            elements,
+            None,
+            false,
+            false,
+        );
+
+        assert_eq!(plan.items.len(), 1);
+        assert_eq!(plan.items[0].state.surface_key, Some(surface_key(2)));
+        assert!(plan.effects.is_empty());
+        assert_eq!(plan.scanout_candidate, Some(surface_key(2)));
+        assert!(plan.presentation_feedbacks.is_empty());
+        assert_eq!(
+            plan.culled_presentation_feedbacks,
+            vec![super::super::SubmissionPresentationFeedback {
+                feedback: fb_id,
+                version: 1,
+                surface: Some(surface_key(1)),
+            }]
+        );
+    }
+
+    #[test]
+    fn cull_occluded_elements_preserves_backdrop_behind_visible_blur() {
+        let bounds = RectI::new(0, 0, 400, 300).unwrap();
+        let blur_rect = RectI::new(100, 100, 40, 40).unwrap();
+        let blur_style = crate::render::BlurVisualStyle { radius: 2, passes: 1 };
+        // Covers the top half of `blur_rect` (y = 100..120) and sits inside `padded_rect` (92..148).
+        let top_half = RectI::new(92, 92, 56, 28).unwrap();
+
+        let make_blur = || super::super::RecordedFrameElement::Effect {
+            phase: crate::render::FramePhase::UnderWindow,
+            element: crate::render::EffectElement::WindowBlurBackdrop {
+                ring: crate::render::RoundedRing {
+                    outer: clip(blur_rect.x, blur_rect.y, blur_rect.width, blur_rect.height, 0),
+                    inner: clip(blur_rect.x, blur_rect.y, blur_rect.width, blur_rect.height, 0),
+                },
+                style: blur_style,
+                alpha: u8::MAX,
+            },
+        };
+
+        // 1. `partial_occluder` covers 100% of `wallpaper` (`top_half`), yet `blur` remains visible
+        // at y = 120..140 and subtracts `padded_rect` from `occluded`, preserving `wallpaper`.
+        let mut wallpaper = item(1, top_half, u8::MAX, super::super::SceneItemMask::None, top_half);
+        wallpaper.opaque = true;
+        wallpaper.opaque_region = DamageRegion::from_rect(top_half);
+
+        let mut partial_occluder =
+            item(2, top_half, u8::MAX, super::super::SceneItemMask::None, top_half);
+        partial_occluder.opaque = true;
+        partial_occluder.opaque_region = DamageRegion::from_rect(top_half);
+
+        let mut items_visible_blur = vec![wallpaper, partial_occluder];
+        let mut elems_visible_blur = vec![
+            super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 0,
+            },
+            make_blur(),
+            super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 1,
+            },
+        ];
+        let culled =
+            super::cull_occluded_elements(bounds, &mut items_visible_blur, &mut elems_visible_blur);
+        assert!(culled.is_empty());
+        assert_eq!(items_visible_blur.len(), 2);
+        assert_eq!(elems_visible_blur.len(), 3);
+
+        // 2. When an opaque fullscreen item covers the blur completely, both blur and wallpaper are culled.
+        let mut wallpaper2 =
+            item(1, top_half, u8::MAX, super::super::SceneItemMask::None, top_half);
+        wallpaper2.opaque = true;
+        wallpaper2.opaque_region = DamageRegion::from_rect(top_half);
+
+        let mut fullscreen = item(4, bounds, u8::MAX, super::super::SceneItemMask::None, bounds);
+        fullscreen.opaque = true;
+        fullscreen.opaque_region = DamageRegion::from_rect(bounds);
+
+        let mut items_covered_blur = vec![wallpaper2, fullscreen];
+        let mut elems_covered_blur = vec![
+            super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 0,
+            },
+            make_blur(),
+            super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 1,
+            },
+        ];
+        let culled2 =
+            super::cull_occluded_elements(bounds, &mut items_covered_blur, &mut elems_covered_blur);
+        assert!(culled2.is_empty());
+        assert_eq!(items_covered_blur.len(), 1);
+        assert_eq!(items_covered_blur[0].state.surface_key, Some(surface_key(4)));
+        assert_eq!(elems_covered_blur.len(), 1);
+    }
+
+    #[test]
+    fn cull_occluded_elements_keeps_items_beneath_translucent_fullscreen() {
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+        let bounds = RectI::new(0, 0, 400, 300).unwrap();
+
+        let mut wallpaper = item(1, bounds, u8::MAX, super::super::SceneItemMask::None, bounds);
+        wallpaper.opaque = true;
+        wallpaper.opaque_region = DamageRegion::from_rect(bounds);
+
+        let mut fullscreen = item(2, bounds, u8::MAX, super::super::SceneItemMask::None, bounds);
+        fullscreen.opaque = false;
+        fullscreen.opaque_region = DamageRegion::new();
+        fullscreen.scanout_candidate = true;
+
+        let elements = vec![
+            super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 0,
+            },
+            super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 1,
+            },
+        ];
+
+        let plan = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            vec![wallpaper, fullscreen],
+            Vec::new(),
+            elements,
+            None,
+            false,
+            false,
+        );
+
+        assert_eq!(plan.items.len(), 2);
+        assert_eq!(plan.scanout_candidate, None);
+        assert!(plan.culled_presentation_feedbacks.is_empty());
+    }
+
+    #[test]
+    fn cull_occluded_elements_remaps_texture_indices_correctly() {
+        let bounds = RectI::new(0, 0, 400, 300).unwrap();
+        let rect0 = RectI::new(10, 10, 100, 100).unwrap();
+        let rect1 = RectI::new(10, 10, 100, 100).unwrap();
+        let rect2 = RectI::new(200, 10, 50, 50).unwrap();
+
+        let item0 = item(1, rect0, u8::MAX, super::super::SceneItemMask::None, rect0);
+        let mut item1 = item(2, rect1, u8::MAX, super::super::SceneItemMask::None, rect1);
+        item1.opaque = true;
+        item1.opaque_region = DamageRegion::from_rect(rect1);
+        let item2 = item(3, rect2, u8::MAX, super::super::SceneItemMask::None, rect2);
+
+        let mut items = vec![item0, item1, item2];
+        let mut elements = vec![
+            super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 0,
+            },
+            super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 1,
+            },
+            super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Overlay,
+                item_index: 2,
+            },
+        ];
+
+        let culled = super::cull_occluded_elements(bounds, &mut items, &mut elements);
+        assert!(culled.is_empty());
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].state.surface_key, Some(surface_key(2)));
+        assert_eq!(items[1].state.surface_key, Some(surface_key(3)));
+        assert_eq!(
+            elements,
+            vec![
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::Content,
+                    item_index: 0,
+                },
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::Overlay,
+                    item_index: 1,
+                },
+            ]
+        );
     }
 }

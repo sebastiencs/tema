@@ -35,6 +35,11 @@ send_content_type = true
 # "on", "off" or "auto".
 vrr = "on"
 
+# Hide Top-layer surfaces (such as panels and bars) behind a mapped fullscreen window
+# on the same output, sizing fullscreen windows to the full output bounds so direct
+# scanout can engage. Overlay-layer surfaces stay visible above fullscreen. Applies on reload.
+fullscreen_hides_top_layer = true
+
 # Tiling gaps (logical pixels). Outer gap shrinks the tiling region inside the usable area;
 # inner gap is space between sibling tiles. Fullscreen ignores gaps.
 outer_gap = 10

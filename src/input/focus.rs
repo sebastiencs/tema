@@ -417,6 +417,8 @@ fn keyboard_focus_is_usable(state: &State, focus: SurfaceFocus) -> bool {
     !matches!(
         layer_surface_keyboard_focus_with_snapshot(state, root, None),
         Some(LayerKeyboardFocus::None)
+    ) && !crate::scene::visibility::layer_root_suppressed_by_fullscreen_with_snapshot(
+        state, root, None,
     )
 }
 
@@ -1171,6 +1173,15 @@ fn normalize_keyboard_focus_with_snapshot(
         let root_surface = root_surface_for_focus(state, focus)?;
         match layer_surface_keyboard_focus_with_snapshot(state, root_surface, snapshot) {
             Some(LayerKeyboardFocus::None) => None,
+            Some(_)
+                if crate::scene::visibility::layer_root_suppressed_by_fullscreen_with_snapshot(
+                    state,
+                    root_surface,
+                    snapshot,
+                ) =>
+            {
+                None
+            }
             _ => Some(focus),
         }
     });
@@ -1197,6 +1208,9 @@ fn topmost_exclusive_layer_focus_with_snapshot(
         }
         let view = compose_output(state, &scene, output_id, snapshot);
         for entry in view.entries {
+            if !entry.participates_in_input {
+                continue;
+            }
             let expected_layer = match entry.tier {
                 CompositionTier::Top => LayerShellLayer::Top,
                 CompositionTier::Overlay => LayerShellLayer::Overlay,
@@ -2103,6 +2117,194 @@ mod tests {
             Some(SurfaceFocus::new(windows.older)),
         );
         assert_eq!(keyboard_focus_actions(&dispatcher), 1);
+    }
+
+    #[test]
+    fn suppressed_top_exclusive_and_on_demand_layers_cannot_hold_focus_behind_fullscreen() {
+        use crate::{
+            protocol_generated::{zwlr_layer_surface_v1, ZwlrLayerShellV1Id, ZwlrLayerSurfaceV1Id},
+            state::ObjectId,
+            wayland_objects::zwlr_layer_surface_v1::{LayerShellLayer, ZwlrLayerSurfaceV1},
+        };
+
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 100, 100));
+        let workspace_id = state.active_workspace_for_output(output_id).unwrap();
+        let fullscreen = place_window(&mut state, 120, workspace_id, 0, 0);
+        let fullscreen_window = state.window_for_root(fullscreen).unwrap();
+        state
+            .workspaces
+            .try_get_mut(workspace_id)
+            .unwrap()
+            .layout
+            .fullscreen = Some(crate::tiling::FullscreenState { window: fullscreen_window });
+
+        let insert_layer = |state: &mut crate::state::State,
+                            surface_raw: u32,
+                            layer_raw: u32,
+                            layer: LayerShellLayer,
+                            interactivity: u32| {
+            let (_, oid) = state.insert_object(WlSurface::new(
+                WlSurfaceId::from(surface_raw),
+                ClientId::from_raw(1),
+                6,
+            ));
+            let root = crate::clients::Resolved::new(
+                ClientId::from_raw(1),
+                WlSurfaceId::from(surface_raw),
+                oid,
+            );
+            state.register_root_surface(root);
+            state
+                .objects
+                .get_mut(root.object_id())
+                .downcast_mut::<WlSurface>()
+                .unwrap()
+                .test_map(ObjectId::from(surface_raw as usize), 0, 0, 100, 20);
+            let mut layer_obj = ZwlrLayerSurfaceV1::new(
+                ZwlrLayerSurfaceV1Id::from(layer_raw),
+                crate::clients::Resolved::new(
+                    ClientId::from_raw(1),
+                    ZwlrLayerShellV1Id::from(96u32),
+                    ObjectId::from(96usize),
+                ),
+                4,
+                root,
+                Some(output_id),
+                layer,
+                "panel".to_string(),
+            );
+            layer_obj.test_set_mapped(true);
+            layer_obj.test_set_keyboard_interactivity(interactivity);
+            let (_, layer_oid) = state.insert_object(layer_obj);
+            let layer_resolved = crate::clients::Resolved::new(
+                ClientId::from_raw(1),
+                ZwlrLayerSurfaceV1Id::from(layer_raw),
+                layer_oid,
+            );
+            state
+                .objects
+                .get_mut(root.object_id())
+                .downcast_mut::<WlSurface>()
+                .unwrap()
+                .set_layer_surface_impl(layer_resolved);
+            state.register_layer_surface_object(layer_resolved);
+            root
+        };
+
+        let top_on_demand = insert_layer(
+            &mut state,
+            121,
+            221,
+            LayerShellLayer::Top,
+            zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand as u32,
+        );
+        let top_exclusive = insert_layer(
+            &mut state,
+            122,
+            222,
+            LayerShellLayer::Top,
+            zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive as u32,
+        );
+
+        // With fullscreen_hides_top_layer = true, neither OnDemand nor Exclusive Top layer can take focus.
+        set_keyboard_focus(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            Some(SurfaceFocus::new(fullscreen)),
+        );
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(fullscreen)
+        );
+        set_keyboard_focus(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            Some(SurfaceFocus::new(top_on_demand)),
+        );
+        assert_eq!(state.seats.seat0.keyboard_focus(), None);
+
+        // Also ensure an OnDemand Top layer that held focus before fullscreen becomes unusable and
+        // releases focus back to the fullscreen window on keep_or_restore_keyboard_focus.
+        state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(top_on_demand));
+        keep_or_restore_keyboard_focus(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0);
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(fullscreen)
+        );
+
+        // An Exclusive Overlay layer still steals focus above fullscreen.
+        let overlay_exclusive = insert_layer(
+            &mut state,
+            123,
+            223,
+            LayerShellLayer::Overlay,
+            zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive as u32,
+        );
+        set_keyboard_focus(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            Some(SurfaceFocus::new(fullscreen)),
+        );
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(overlay_exclusive)
+        );
+
+        // Unmap the overlay layer and opt out of fullscreen_hides_top_layer: Exclusive Top takes focus.
+        state
+            .objects
+            .get_mut(
+                state
+                    .layer_surface(crate::clients::Resolved::new(
+                        ClientId::from_raw(1),
+                        ZwlrLayerSurfaceV1Id::from(223),
+                        state
+                            .objects
+                            .try_ref_object::<WlSurface>(overlay_exclusive.object_id())
+                            .unwrap()
+                            .layer_surface()
+                            .unwrap()
+                            .object_id(),
+                    ))
+                    .unwrap()
+                    .object_id(),
+            )
+            .downcast_mut::<ZwlrLayerSurfaceV1>()
+            .unwrap()
+            .test_set_mapped(false);
+        state.config.general.fullscreen_hides_top_layer = false;
+        set_keyboard_focus(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            Some(SurfaceFocus::new(fullscreen)),
+        );
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(top_exclusive)
+        );
     }
 
     fn workspace_state_changed(dispatcher: &Dispatcher) -> usize {

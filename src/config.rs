@@ -307,6 +307,7 @@ pub struct GeneralConfig {
     pub import_environment: bool,
     pub allow_tearing: bool,
     pub send_content_type: bool,
+    pub fullscreen_hides_top_layer: bool,
     pub vrr: VrrMode,
 }
 
@@ -924,6 +925,8 @@ struct GeneralConfigFile {
     import_environment: bool,
     allow_tearing: bool,
     send_content_type: bool,
+    #[serde(default = "GeneralConfig::default_fullscreen_hides_top_layer")]
+    fullscreen_hides_top_layer: bool,
     vrr: String,
 }
 
@@ -1085,6 +1088,7 @@ impl RuntimeConfig {
                 import_environment: parsed.general.import_environment,
                 allow_tearing: parsed.general.allow_tearing,
                 send_content_type: parsed.general.send_content_type,
+                fullscreen_hides_top_layer: parsed.general.fullscreen_hides_top_layer,
                 vrr: parse_vrr_mode(&parsed.general.vrr, "general.vrr")?,
             },
             xwayland: XwaylandConfig {
@@ -1136,6 +1140,7 @@ impl RuntimeConfig {
                 import_environment: GeneralConfig::default_import_environment(),
                 allow_tearing: true,
                 send_content_type: GeneralConfig::default_send_content_type(),
+                fullscreen_hides_top_layer: GeneralConfig::default_fullscreen_hides_top_layer(),
                 vrr: GeneralConfig::default_vrr(),
             },
             xwayland: XwaylandConfig::default(),
@@ -1327,6 +1332,10 @@ impl GeneralConfig {
         true
     }
 
+    pub fn default_fullscreen_hides_top_layer() -> bool {
+        true
+    }
+
     pub fn default_vrr() -> VrrMode {
         VrrMode::On
     }
@@ -1452,6 +1461,7 @@ impl Default for GeneralConfigFile {
             import_environment: GeneralConfig::default_import_environment(),
             allow_tearing: GeneralConfig::default_allow_tearing(),
             send_content_type: GeneralConfig::default_send_content_type(),
+            fullscreen_hides_top_layer: GeneralConfig::default_fullscreen_hides_top_layer(),
             vrr: "on".to_string(),
         }
     }
@@ -1799,11 +1809,14 @@ pub fn reload_from_disk(
     let scaling_mode_changed = next.xwayland.scaling_mode != state.config.xwayland.scaling_mode;
     let import_changed = next.general.import_environment != state.config.general.import_environment;
     let session_management_changed = next.session_management != state.config.session_management;
+    let fullscreen_layer_changed =
+        next.general.fullscreen_hides_top_layer != state.config.general.fullscreen_hides_top_layer;
     // Settings read at render time only: the next frame must commit even without damage.
     let output_policy_changed = next.general.send_content_type
         != state.config.general.send_content_type
         || next.general.vrr != state.config.general.vrr
-        || next.output_vrr != state.config.output_vrr;
+        || next.output_vrr != state.config.output_vrr
+        || fullscreen_layer_changed;
     let previous_blur = state.config.effects.blur;
     let changed = state.config != next;
     let previous_config = state.config.clone();
@@ -1831,6 +1844,12 @@ pub fn reload_from_disk(
     }
     apply_output_settings(state, dispatcher);
     crate::seats::apply_seat_config(state, dispatcher, previous_config.seats != state.config.seats);
+    if fullscreen_layer_changed {
+        for seat in state.seats.ids() {
+            crate::input::focus::refresh_pointer_focus_only(state, dispatcher, seat);
+            crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher, seat);
+        }
+    }
     if output_policy_changed {
         let output_ids: Vec<_> = state
             .outputs
@@ -4251,6 +4270,48 @@ mod tests {
 
         assert!(changed);
         assert!(!state.config.general.send_content_type);
+        assert!(output_frame_requested(&dispatcher, output_id));
+    }
+
+    #[test]
+    fn fullscreen_hides_top_layer_defaults_to_true_and_parses_false() {
+        let xkb = Xkb::new();
+        assert!(
+            RuntimeConfig::parse_for_test("", &xkb)
+                .unwrap()
+                .general
+                .fullscreen_hides_top_layer
+        );
+        assert!(
+            !RuntimeConfig::parse_for_test("[general]\nfullscreen_hides_top_layer = false\n", &xkb)
+                .unwrap()
+                .general
+                .fullscreen_hides_top_layer
+        );
+        assert!(
+            RuntimeConfig::parse_for_test("[general]\nfullscreen_hides_top_layer = true\n", &xkb)
+                .unwrap()
+                .general
+                .fullscreen_hides_top_layer
+        );
+
+        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let path = temp_dir.to_path_buf().join("config.toml");
+        fs::write(&path, "[general]\nfullscreen_hides_top_layer = true\n").unwrap();
+
+        let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
+        let mut state = state_for_tests_with_config(config);
+        state.config.path = path.clone();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, "DP-1"));
+        let mut dispatcher = Dispatcher::default();
+
+        fs::write(&path, "[general]\nfullscreen_hides_top_layer = false\n").unwrap();
+        let changed =
+            reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
+
+        assert!(changed);
+        assert!(!state.config.general.fullscreen_hides_top_layer);
         assert!(output_frame_requested(&dispatcher, output_id));
     }
 
