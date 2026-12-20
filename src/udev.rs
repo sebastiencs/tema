@@ -204,6 +204,7 @@ impl Model for Udev {
                 }));
             }
             UdevAction::FinalizeBackendRemoval { drm_id } => {
+                state.release_closing_snapshots_for_drm(drm_id);
                 let _ = state.drm.remove(drm_id);
                 crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::refresh_dmabuf_feedback(
                     state, dispatcher,
@@ -655,6 +656,7 @@ impl Udev {
         for output_id in state.output_ids_for_backend(backend) {
             self.remove_output_node(output_id, state, dispatcher);
         }
+        state.release_closing_snapshots_for_drm(drm_id);
 
         if let Some(global_name) = state.backend_syncobj_globals.remove(&drm_id) {
             let _ = state.remove_global(global_name);
@@ -1832,6 +1834,41 @@ mod tests {
         )
         .expect("the backend is gone");
         assert!(!output_change_was_broadcast(&dispatcher));
+    }
+
+    #[test]
+    fn finalize_backend_removal_purges_closing_snapshots_for_removed_drm() {
+        use crate::{region::RectI, runner::Model, test_support::test_resolved_wl_surface_client1};
+
+        let mut udev = Udev::new().expect("udev monitor");
+        let mut state = state_for_tests();
+        let make_snapshot = |id: u64, drm_raw: usize| {
+            crate::visual_animation::RetainedClosingSnapshot::new(
+                id,
+                test_resolved_wl_surface_client1(id as usize),
+                crate::window::WindowId::for_tests(id),
+                None,
+                RectI::new(0, 0, 32, 24).unwrap(),
+                None,
+                DrmId::from(drm_raw),
+                crate::render::inert_texture(),
+            )
+        };
+        state.closing_snapshots.push(make_snapshot(10, 0));
+        state.closing_snapshots.push(make_snapshot(11, 1));
+        state.closing_snapshots.push(make_snapshot(12, 0));
+
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        udev.process(
+            &mut state,
+            super::UdevAction::FinalizeBackendRemoval { drm_id: DrmId::from(0usize) },
+            &mut dispatcher,
+        )
+        .expect("backend removal finalizes cleanly");
+
+        assert_eq!(state.closing_snapshots.len(), 1);
+        assert_eq!(state.closing_snapshots[0].id(), 11);
+        assert_eq!(state.closing_snapshots[0].drm_id(), DrmId::from(1usize));
     }
 
     fn first_device(subsystem: &str) -> udev::Device {

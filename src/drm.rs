@@ -7788,7 +7788,7 @@ impl DrmOutputModel {
         let Some(drm_crtc_id) = state.output_crtc_id(self.output_id) else {
             return;
         };
-        let frame_time_msec = monotonic_time_msec();
+        let frame_time_msec = crate::utils::monotonic_time_msec();
         let ready = {
             let drm = state.drm.get_mut(self.drm_id);
             let ready = drm
@@ -9173,6 +9173,33 @@ fn collect_lock_surface_snapshots(
     retired_candidates: &mut Vec<RetiredBufferCandidate>,
     snapshots: &mut Vec<crate::wayland_objects::wl_surface::SurfaceRenderState>,
 ) {
+    collect_lock_surface_snapshots_bounded(
+        state,
+        surface,
+        base_x,
+        base_y,
+        retired_candidates,
+        snapshots,
+        0,
+    );
+}
+
+fn collect_lock_surface_snapshots_bounded(
+    state: &mut crate::state::State,
+    surface: Resolved<WlSurfaceId>,
+    base_x: i32,
+    base_y: i32,
+    retired_candidates: &mut Vec<RetiredBufferCandidate>,
+    snapshots: &mut Vec<crate::wayland_objects::wl_surface::SurfaceRenderState>,
+    depth: usize,
+) {
+    if depth > crate::wayland_objects::wl_surface::MAX_SURFACE_TREE_DEPTH {
+        log::warn!(
+            "truncating surface tree traversal past depth {}",
+            crate::wayland_objects::wl_surface::MAX_SURFACE_TREE_DEPTH
+        );
+        return;
+    }
     let (stack, mut surface_state) = {
         let surface_obj = surface.ref_mut(state);
         retired_candidates.extend(surface_obj.take_retired_buffers());
@@ -9191,13 +9218,14 @@ fn collect_lock_surface_snapshots(
                 let (x, y) = child_surface.current_subsurface_position();
                 (surface_state.x.saturating_add(x), surface_state.y.saturating_add(y))
             };
-            collect_lock_surface_snapshots(
+            collect_lock_surface_snapshots_bounded(
                 state,
                 child_surface_id,
                 child_base.0,
                 child_base.1,
                 retired_candidates,
                 snapshots,
+                depth + 1,
             );
         } else {
             snapshots.push(surface_state.clone());
@@ -9214,6 +9242,35 @@ fn collect_surface_snapshots(
     retired_candidates: &mut Vec<RetiredBufferCandidate>,
     snapshots: &mut Vec<crate::wayland_objects::wl_surface::SurfaceRenderState>,
 ) {
+    collect_surface_snapshots_bounded(
+        state,
+        surface,
+        base_x,
+        base_y,
+        inherit_root_clip,
+        retired_candidates,
+        snapshots,
+        0,
+    );
+}
+
+fn collect_surface_snapshots_bounded(
+    state: &mut crate::state::State,
+    surface: Resolved<WlSurfaceId>,
+    base_x: i32,
+    base_y: i32,
+    inherit_root_clip: bool,
+    retired_candidates: &mut Vec<RetiredBufferCandidate>,
+    snapshots: &mut Vec<crate::wayland_objects::wl_surface::SurfaceRenderState>,
+    depth: usize,
+) {
+    if depth > crate::wayland_objects::wl_surface::MAX_SURFACE_TREE_DEPTH {
+        log::warn!(
+            "truncating surface tree traversal past depth {}",
+            crate::wayland_objects::wl_surface::MAX_SURFACE_TREE_DEPTH
+        );
+        return;
+    }
     let (stack, mut surface_state) = {
         let surface_obj = surface.ref_mut(state);
         retired_candidates.extend(surface_obj.take_retired_buffers());
@@ -9233,7 +9290,7 @@ fn collect_surface_snapshots(
                 let (x, y) = child_surface.current_subsurface_position();
                 (surface_state.x.saturating_add(x), surface_state.y.saturating_add(y))
             };
-            collect_surface_snapshots(
+            collect_surface_snapshots_bounded(
                 state,
                 child_surface_id,
                 child_base.0,
@@ -9241,6 +9298,7 @@ fn collect_surface_snapshots(
                 inherit_root_clip,
                 retired_candidates,
                 snapshots,
+                depth + 1,
             );
         } else {
             snapshots.push(surface_state.clone());
@@ -9250,7 +9308,7 @@ fn collect_surface_snapshots(
         let Some((popup_x, popup_y)) = state.surface_scene_origin(popup_surface) else {
             continue;
         };
-        collect_surface_snapshots(
+        collect_surface_snapshots_bounded(
             state,
             popup_surface,
             popup_x,
@@ -9258,23 +9316,13 @@ fn collect_surface_snapshots(
             false,
             retired_candidates,
             snapshots,
+            depth + 1,
         );
     }
 }
 
 fn scene_order(scene: &[SceneItemState]) -> Vec<SceneItemKey> {
     scene.iter().map(|item| item.key).collect()
-}
-
-fn monotonic_time_msec() -> u32 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
-        return 0;
-    }
-    let millis = (ts.tv_sec as u64)
-        .saturating_mul(1000)
-        .saturating_add((ts.tv_nsec as u64) / 1_000_000);
-    millis.min(u64::from(u32::MAX)) as u32
 }
 
 fn flip_watchdog_deadline_for_output(state: &State, output_id: OutputId) -> Instant {
@@ -9628,7 +9676,8 @@ fn capture_cursor_overlay(
     state: &mut crate::state::State,
     output_id: OutputId,
 ) -> Option<crate::capture::CaptureCursorImage> {
-    let request = seat0_cursor_plane_request(state, output_id, monotonic_time_msec())?;
+    let request =
+        seat0_cursor_plane_request(state, output_id, crate::utils::monotonic_time_msec())?;
     let output = state.outputs.try_get(output_id)?;
     let (argb, stride, pixel_width, pixel_height) = match &request.upload {
         CursorPlaneUploadSource::Named { image } => {
@@ -10642,6 +10691,7 @@ fn collect_peeked_root(state: &State, peek: &ClosingRootPeek, out: &mut Vec<Surf
                     render.y.saturating_add(offset.1),
                     true,
                     out,
+                    1,
                 );
             }
             StackEntry::Parent => out.push(render.clone()),
@@ -10654,7 +10704,7 @@ fn collect_peeked_root(state: &State, peek: &ClosingRootPeek, out: &mut Vec<Surf
         let Some(origin) = popup_origin_from_parent(state, popup, (render.x, render.y)) else {
             continue;
         };
-        peek_surface_tree(state, popup, origin.0, origin.1, false, out);
+        peek_surface_tree(state, popup, origin.0, origin.1, false, out, 1);
     }
 }
 
@@ -10665,7 +10715,15 @@ fn peek_surface_tree(
     base_y: i32,
     inherit_root_clip: bool,
     out: &mut Vec<SurfaceRenderState>,
+    depth: usize,
 ) {
+    if depth > crate::wayland_objects::wl_surface::MAX_SURFACE_TREE_DEPTH {
+        log::warn!(
+            "truncating surface tree traversal past depth {}",
+            crate::wayland_objects::wl_surface::MAX_SURFACE_TREE_DEPTH
+        );
+        return;
+    }
     let Some((render, stack, xdg_surface)) = (|| {
         let wl_surface = surface.try_ref(state)?;
         let mut render = wl_surface.render_state_at(base_x, base_y)?;
@@ -10688,6 +10746,7 @@ fn peek_surface_tree(
                     render.y.saturating_add(offset.1),
                     inherit_root_clip,
                     out,
+                    depth + 1,
                 );
             }
             StackEntry::Parent => out.push(render.clone()),
@@ -10700,7 +10759,7 @@ fn peek_surface_tree(
         let Some(origin) = popup_origin_from_parent(state, popup, (render.x, render.y)) else {
             continue;
         };
-        peek_surface_tree(state, popup, origin.0, origin.1, false, out);
+        peek_surface_tree(state, popup, origin.0, origin.1, false, out, depth + 1);
     }
 }
 
@@ -10957,6 +11016,7 @@ fn scale_u8(value: u8, factor: u8) -> u8 {
 
 fn append_closing_snapshots(
     state: &State,
+    drm_id: DrmId,
     output_bounds: RectI,
     workspace_id: Option<WorkspaceId>,
     motion: WorkspaceMotion,
@@ -10964,7 +11024,7 @@ fn append_closing_snapshots(
     frame_elements: &mut Vec<RecordedFrameElement>,
 ) {
     for snapshot in &state.closing_snapshots {
-        if snapshot.workspace_id() != workspace_id {
+        if snapshot.drm_id() != drm_id || snapshot.workspace_id() != workspace_id {
             continue;
         }
         let alpha = scale_u8(snapshot.alpha(), motion.alpha);
@@ -11725,6 +11785,7 @@ fn render_workspace_content(
         }
         append_closing_snapshots(
             state,
+            drm_id,
             output_bounds,
             Some(workspace_id),
             motion,
@@ -11760,6 +11821,7 @@ fn render_workspace_content(
     }
     append_closing_snapshots(
         state,
+        drm_id,
         output_bounds,
         None,
         WorkspaceMotion::IDENTITY,
@@ -13469,6 +13531,7 @@ mod closing_capture_tests {
         let mut elements = Vec::new();
         append_closing_snapshots(
             &state,
+            DrmId::from(0usize),
             RectI::new(0, 0, 200, 200).unwrap(),
             None,
             crate::visual_animation::WorkspaceMotion::IDENTITY,
@@ -13643,6 +13706,42 @@ mod closing_capture_tests {
         state.session_active = false;
         super::begin_managed_toplevel_close_id(&mut state, window, surface, None, &mut dispatcher);
         assert!(state.closing_snapshots.is_empty());
+    }
+
+    #[test]
+    fn append_closing_snapshots_skips_other_drm_devices() {
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output_drm0_wh(800, 600));
+        let workspace_id = state.active_workspace_for_output(output_id).unwrap();
+        for (id, drm_raw) in [(31u64, 0usize), (32, 1usize)] {
+            state
+                .closing_snapshots
+                .push(crate::visual_animation::RetainedClosingSnapshot::new(
+                    id,
+                    test_resolved_wl_surface_client1(id as usize),
+                    crate::window::WindowId::for_tests(id),
+                    Some(workspace_id),
+                    RectI::new(10, 10, 50, 40).unwrap(),
+                    None,
+                    DrmId::from(drm_raw),
+                    crate::render::inert_texture(),
+                ));
+        }
+
+        let mut items = Vec::new();
+        let mut elements = Vec::new();
+        append_closing_snapshots(
+            &state,
+            DrmId::from(0usize),
+            RectI::new(0, 0, 800, 600).unwrap(),
+            Some(workspace_id),
+            crate::visual_animation::WorkspaceMotion::IDENTITY,
+            &mut items,
+            &mut elements,
+        );
+
+        assert_eq!(items.len(), 1);
+        assert!(matches!(items[0].state.key, SceneItemKey::ClosingSnapshot(31)));
     }
 }
 
@@ -15881,7 +15980,7 @@ mod presentation_timing_tests {
 #[cfg(test)]
 mod surface_tree_render_tests {
     use {
-        super::{collect_cursor_surface_snapshots, collect_surface_snapshots},
+        super::{collect_cursor_surface_snapshots, collect_surface_snapshots, peek_surface_tree},
         crate::{
             clients::ClientId,
             protocol_generated::{
@@ -16333,6 +16432,71 @@ mod surface_tree_render_tests {
             .collect();
         assert_eq!(positions, vec![(640, 0), (1004, 19), (1049, 73)]);
         assert_eq!(clip_flags, vec![true, false, false]);
+    }
+
+    #[test]
+    fn collect_surface_snapshots_stops_at_max_surface_tree_depth() {
+        use crate::wayland_objects::wl_surface::MAX_SURFACE_TREE_DEPTH;
+
+        let mut state = state_for_tests();
+        let total = MAX_SURFACE_TREE_DEPTH + 6;
+        let mut object_ids = Vec::with_capacity(total);
+        for i in 0..total {
+            let object_id = insert_surface(&mut state, (i + 1) as u32);
+            state
+                .objects
+                .get_mut(object_id)
+                .downcast_mut::<WlSurface>()
+                .unwrap()
+                .test_map(ObjectId::from(1000 + i), 0, 0, 10, 10);
+            object_ids.push(object_id);
+        }
+
+        for i in 1..total {
+            let parent_id = object_ids[i - 1];
+            let child_id = object_ids[i];
+            let parent_resolved = root(&state, parent_id);
+            let child_resolved = root(&state, child_id);
+            let subsurface = insert_subsurface(
+                &mut state,
+                WlSubsurfaceId::from((1000 + i) as u32),
+                child_id,
+                parent_id,
+            );
+            state
+                .objects
+                .get_mut(child_id)
+                .downcast_mut::<WlSurface>()
+                .unwrap()
+                .assign_subsurface(subsurface, parent_resolved);
+            state
+                .objects
+                .get_mut(parent_id)
+                .downcast_mut::<WlSurface>()
+                .unwrap()
+                .add_pending_child(child_resolved);
+            let mut parent_surface = state.objects.grab_object::<WlSurface>(parent_id);
+            assert!(parent_surface.apply_pending_tree_state(&mut state));
+        }
+
+        let root_resolved = root(&state, object_ids[0]);
+        let mut retired = Vec::new();
+        let mut snapshots = Vec::new();
+        collect_surface_snapshots(
+            &mut state,
+            root_resolved,
+            0,
+            0,
+            true,
+            &mut retired,
+            &mut snapshots,
+        );
+        assert_eq!(snapshots.len(), MAX_SURFACE_TREE_DEPTH + 1);
+
+        let first_child = root(&state, object_ids[1]);
+        let mut peeked = Vec::new();
+        peek_surface_tree(&state, first_child, 0, 0, true, &mut peeked, 1);
+        assert_eq!(peeked.len(), MAX_SURFACE_TREE_DEPTH);
     }
 }
 

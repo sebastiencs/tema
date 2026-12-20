@@ -3691,6 +3691,22 @@ impl State {
             }
         }
     }
+
+    pub(crate) fn release_closing_snapshots_for_drm(&mut self, drm_id: DrmId) {
+        let mut remaining = Vec::with_capacity(self.closing_snapshots.len());
+        let mut removed = Vec::new();
+        for snapshot in std::mem::take(&mut self.closing_snapshots) {
+            if snapshot.drm_id() == drm_id {
+                removed.push(snapshot);
+            } else {
+                remaining.push(snapshot);
+            }
+        }
+        self.closing_snapshots = remaining;
+        for snapshot in removed {
+            release_closing_snapshot(self, snapshot);
+        }
+    }
 }
 
 impl Drop for State {
@@ -8214,5 +8230,31 @@ mod tests {
         }
 
         assert!(state.root_surface_blur_region(child).is_none());
+    }
+
+    #[test]
+    fn release_closing_snapshots_for_drm_removes_only_matching_device_and_preserves_order() {
+        let mut state = state_for_tests();
+        let make_snapshot = |id: u64, drm_raw: usize| {
+            crate::visual_animation::RetainedClosingSnapshot::new(
+                id,
+                crate::test_support::test_resolved_wl_surface_client1(id as usize),
+                crate::window::WindowId::for_tests(id),
+                None,
+                RectI::new(0, 0, 40, 20).unwrap(),
+                None,
+                DrmId::from(drm_raw),
+                crate::render::inert_texture(),
+            )
+        };
+        state.closing_snapshots.push(make_snapshot(1, 0));
+        state.closing_snapshots.push(make_snapshot(2, 1));
+        state.closing_snapshots.push(make_snapshot(3, 0));
+
+        state.release_closing_snapshots_for_drm(DrmId::from(0usize));
+
+        assert_eq!(state.closing_snapshots.len(), 1);
+        assert_eq!(state.closing_snapshots[0].id(), 2);
+        assert_eq!(state.closing_snapshots[0].drm_id(), DrmId::from(1usize));
     }
 }
