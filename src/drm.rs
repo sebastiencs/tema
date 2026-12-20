@@ -1080,6 +1080,8 @@ struct CursorPlaneBuffer {
 struct CursorPlaneCandidate {
     x: i32,
     y: i32,
+    hotspot_x: i32,
+    hotspot_y: i32,
     slot: usize,
     /// Render completion for this slot. It stays alive until the atomic commit
     /// returns, including optional-property retries.
@@ -1166,6 +1168,53 @@ fn select_cursor_upload_slot(
 fn cursor_plane_commit_dimensions(fixed_cursor_size: (u32, u32)) -> (u64, u64, u64, u64) {
     let (width, height) = fixed_cursor_size;
     (width as u64, height as u64, (width as u64) << 16, (height as u64) << 16)
+}
+
+fn parse_plane_size_hints(blob: &[u8]) -> Vec<(u32, u32)> {
+    blob.chunks_exact(4)
+        .filter_map(|chunk| {
+            let w = u32::from(u16::from_ne_bytes([chunk[0], chunk[1]]));
+            let h = u32::from(u16::from_ne_bytes([chunk[2], chunk[3]]));
+            (w > 0 && h > 0).then_some((w, h))
+        })
+        .collect()
+}
+
+/// Pick a cursor plane size from `SIZE_HINTS`, respecting `min_size` and preserving HiDPI
+/// cursor headroom up to `driver_fallback` (e.g. 256×256 on AMD/Intel) when hinted.
+///
+/// Rules:
+/// 1. Filter hints to `w >= min_size && h >= min_size`.
+/// 2. If none qualify, fall back to `(driver_fallback.0.max(min_size), driver_fallback.1.max(min_size))`.
+/// 3. Among qualifying hints, prefer the largest hint that fits within `driver_fallback`
+///    (key `(u64::from(w) * u64::from(h), w, h)`), else the smallest qualifying hint by
+///    `(u64::from(w) * u64::from(h), w, h)`.
+fn select_cursor_plane_size(
+    size_hints: &[(u32, u32)],
+    driver_fallback: (u32, u32),
+    min_size: u32,
+) -> (u32, u32) {
+    let area = |&(w, h): &(u32, u32)| (u64::from(w) * u64::from(h), w, h);
+    let qualifying: Vec<(u32, u32)> = size_hints
+        .iter()
+        .copied()
+        .filter(|&(w, h)| w >= min_size && h >= min_size)
+        .collect();
+    if qualifying.is_empty() {
+        return (driver_fallback.0.max(min_size), driver_fallback.1.max(min_size));
+    }
+    if let Some(best_fit) = qualifying
+        .iter()
+        .copied()
+        .filter(|&(w, h)| w <= driver_fallback.0 && h <= driver_fallback.1)
+        .max_by_key(area)
+    {
+        return best_fit;
+    }
+    qualifying
+        .into_iter()
+        .min_by_key(area)
+        .expect("qualifying hints is non-empty")
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1471,6 +1520,8 @@ struct CommittedCursor {
     slot: usize,
     x: i32,
     y: i32,
+    hotspot_x: i32,
+    hotspot_y: i32,
 }
 
 /// Cursor plane recorded after a successful commit. `None` on the output means
@@ -1552,9 +1603,13 @@ fn async_flip_is_allowed(gate: &AsyncFlipGate) -> bool {
 
 fn recorded_cursor(cursor: Option<&CursorPlaneCandidate>) -> RecordedCursor {
     match cursor {
-        Some(cursor) => {
-            RecordedCursor::Shown(CommittedCursor { slot: cursor.slot, x: cursor.x, y: cursor.y })
-        }
+        Some(cursor) => RecordedCursor::Shown(CommittedCursor {
+            slot: cursor.slot,
+            x: cursor.x,
+            y: cursor.y,
+            hotspot_x: cursor.hotspot_x,
+            hotspot_y: cursor.hotspot_y,
+        }),
         None => RecordedCursor::Hidden,
     }
 }
@@ -1747,6 +1802,28 @@ fn detach_plane(
 ) {
     changes.add_property(handle, fb_id, control::property::Value::Object(None));
     changes.add_property(handle, crtc_id, control::property::Value::CRTC(None));
+}
+
+fn append_cursor_hotspot_properties(
+    changes: &mut TaggedAtomicModeReq,
+    plane: &Plane,
+    hotspot: Option<(i32, i32)>,
+) {
+    let (hx, hy) = hotspot.unwrap_or((0, 0));
+    if let Some(prop) = plane.hotspot_x {
+        changes.add_property(
+            plane.handle,
+            prop,
+            control::property::Value::SignedRange(i64::from(hx)),
+        );
+    }
+    if let Some(prop) = plane.hotspot_y {
+        changes.add_property(
+            plane.handle,
+            prop,
+            control::property::Value::SignedRange(i64::from(hy)),
+        );
+    }
 }
 
 fn cursor_fences_for_attempts(completion: &RenderCompletion, attempts: usize) -> Vec<i64> {
@@ -2511,6 +2588,9 @@ pub struct Plane {
     pub in_fence_fd: Option<control::property::Handle>,
     pub fb_damage_clips: Option<control::property::Handle>,
     pub fb_handle: Option<control::framebuffer::Handle>,
+    pub hotspot_x: Option<control::property::Handle>,
+    pub hotspot_y: Option<control::property::Handle>,
+    pub size_hints: Vec<(u32, u32)>,
 }
 
 impl Plane {
@@ -4303,10 +4383,11 @@ impl Drm {
         drm_crtc_id: u32,
         request: &CursorPlaneRequest,
     ) -> Option<CursorPlaneCandidate> {
+        let (fb_width, fb_height) = self.cursor_plane_size_for_crtc(drm_crtc_id);
         if request.pixel_width <= 0
             || request.pixel_height <= 0
-            || request.pixel_width as u64 > self.resources.cursor_width
-            || request.pixel_height as u64 > self.resources.cursor_height
+            || request.pixel_width as u32 > fb_width
+            || request.pixel_height as u32 > fb_height
         {
             return None;
         }
@@ -4339,7 +4420,6 @@ impl Drm {
                 return None;
             }
         }
-        let (fb_width, fb_height) = self.fixed_cursor_plane_size();
         let (slot, completion) = if let Some(slot) = self
             .output(drm_crtc_id)?
             .cursor_slot_index_for_content_key(request.content_key)
@@ -4382,7 +4462,14 @@ impl Drm {
             }
             (slot, completion)
         };
-        Some(CursorPlaneCandidate { x, y, slot, completion })
+        Some(CursorPlaneCandidate {
+            x,
+            y,
+            hotspot_x: request.pixel_hotspot_x,
+            hotspot_y: request.pixel_hotspot_y,
+            slot,
+            completion,
+        })
     }
 
     fn append_cursor_plane_changes(
@@ -4399,7 +4486,7 @@ impl Drm {
         };
         let crtc = output.in_use.crtc.handle;
         let (cursor_plane_width, cursor_plane_height, cursor_src_width, cursor_src_height) =
-            cursor_plane_commit_dimensions(self.fixed_cursor_plane_size());
+            cursor_plane_commit_dimensions(self.cursor_plane_size_for_crtc(drm_crtc_id));
         let (fb, crtc_value, x, y, width, height, src_width, src_height) = match cursor {
             Some(cursor) => (
                 control::property::Value::Object(Some(
@@ -4485,6 +4572,11 @@ impl Drm {
         if let Some(property) = plane.fb_damage_clips {
             changes.add_property(plane.handle, property, control::property::Value::Blob(0));
         }
+        append_cursor_hotspot_properties(
+            changes,
+            plane,
+            cursor.map(|cursor| (cursor.hotspot_x, cursor.hotspot_y)),
+        );
     }
 
     fn wait_cursor_render_from(&mut self, cursor: Option<CursorPlaneCandidate>) {
@@ -5371,9 +5463,10 @@ impl Drm {
             self.clear_cursor_plane_slots(drm_crtc_id);
             return;
         }
-        let first = self.allocate_cursor_plane_buffer(&plane_format);
+        let fb_size = self.cursor_plane_size_for_crtc(drm_crtc_id);
+        let first = self.allocate_cursor_plane_buffer(&plane_format, fb_size);
         let second = if first.is_ok() {
-            self.allocate_cursor_plane_buffer(&plane_format)
+            self.allocate_cursor_plane_buffer(&plane_format, fb_size)
         } else {
             Err(String::new())
         };
@@ -5400,7 +5493,7 @@ impl Drm {
             self.clear_cursor_plane_slots(drm_crtc_id);
             return;
         };
-        let (fb_width, fb_height) = self.fixed_cursor_plane_size();
+        let (fb_width, fb_height) = fb_size;
         let Some(output) = self.output_mut(drm_crtc_id) else {
             return;
         };
@@ -5439,12 +5532,33 @@ impl Drm {
         Some(plane_format)
     }
 
-    fn fixed_cursor_plane_size(&self) -> (u32, u32) {
+    fn min_cursor_plane_size(&self) -> u32 {
         // virtio rejects AddFB2 framebuffers smaller than 32x32 even for cursor planes.
-        let min_cursor_fb_size = if self.driver.name == "virtio_gpu" { 32 } else { 1 };
+        if self.driver.name == "virtio_gpu" {
+            32
+        } else {
+            1
+        }
+    }
+
+    fn fixed_cursor_plane_size(&self) -> (u32, u32) {
+        let min_cursor_fb_size = self.min_cursor_plane_size();
         let cursor_width = u32::try_from(self.resources.cursor_width).unwrap_or(u32::MAX);
         let cursor_height = u32::try_from(self.resources.cursor_height).unwrap_or(u32::MAX);
         (cursor_width.max(min_cursor_fb_size), cursor_height.max(min_cursor_fb_size))
+    }
+
+    fn cursor_plane_size_for_crtc(&self, drm_crtc_id: u32) -> (u32, u32) {
+        let size_hints = self
+            .output(drm_crtc_id)
+            .and_then(|output| output.in_use.cursor_plane())
+            .map(|plane| plane.size_hints.as_slice())
+            .unwrap_or(&[]);
+        select_cursor_plane_size(
+            size_hints,
+            self.fixed_cursor_plane_size(),
+            self.min_cursor_plane_size(),
+        )
     }
 
     fn upload_cursor_plane_slot(
@@ -5467,7 +5581,7 @@ impl Drm {
             );
             return Some(RenderCompletion::blocking_fallback());
         }
-        let (fb_width, fb_height) = self.fixed_cursor_plane_size();
+        let (fb_width, fb_height) = self.cursor_plane_size_for_crtc(drm_crtc_id);
         let sync_mode = self.cursor_plane_sync_mode(drm_crtc_id);
         let Some(damage) = cursor_target_damage(fb_width, fb_height) else {
             log::warn!(
@@ -5580,8 +5694,9 @@ impl Drm {
     fn allocate_cursor_plane_buffer(
         &mut self,
         plane_format: &PlaneFormat,
+        fb_size: (u32, u32),
     ) -> Result<CursorPlaneBuffer, String> {
-        let (fb_width, fb_height) = self.fixed_cursor_plane_size();
+        let (fb_width, fb_height) = fb_size;
         let render_modifiers = argb8888_render_modifiers(self.renderer.capabilities()).to_vec();
         let allocations = cursor_buffer_allocations(&plane_format.modifiers, &render_modifiers);
         if allocations.is_empty() {
@@ -6650,6 +6765,20 @@ impl Drm {
         let crtc_id = get_handle("CRTC_ID")?;
         let in_fence_fd = props.get("IN_FENCE_FD").map(|(_, info)| info.handle());
         let fb_damage_clips = props.get("FB_DAMAGE_CLIPS").map(|(_, info)| info.handle());
+        let hotspot_x = props.get("HOTSPOT_X").map(|(_, info)| info.handle());
+        let hotspot_y = props.get("HOTSPOT_Y").map(|(_, info)| info.handle());
+        let size_hints = match props.get("SIZE_HINTS") {
+            Some(&(blob_id, _)) if blob_id != 0 => match drm.get_property_blob(blob_id) {
+                Ok(blob) => parse_plane_size_hints(&blob),
+                Err(error) => {
+                    log::debug!(
+                        "Failed to read SIZE_HINTS blob {blob_id} on DRM plane {plane:?}: {error}"
+                    );
+                    Vec::new()
+                }
+            },
+            _ => Vec::new(),
+        };
 
         let handle = plane;
         let plane = Plane {
@@ -6665,6 +6794,9 @@ impl Drm {
             crtc_id,
             in_fence_fd,
             fb_damage_clips,
+            hotspot_x,
+            hotspot_y,
+            size_hints,
         };
 
         Some((handle, plane))
@@ -11296,10 +11428,14 @@ fn build_surface_cursor_plane_request(
     let bounds =
         RectI::new(render_state.x, render_state.y, render_state.width, render_state.height)?;
     let (pixel_width, pixel_height) = scaled_destination_size(bounds, output_bounds, scale)?;
-    let pixel_hotspot_x = scale.scale_length(cursor.hotspot_x);
-    let pixel_hotspot_y = scale.scale_length(cursor.hotspot_y);
     let extra_x = render_state.x - (pointer_x.round() as i32 - cursor.hotspot_x);
     let extra_y = render_state.y - (pointer_y.round() as i32 - cursor.hotspot_y);
+    let pixel_hotspot_x = scale
+        .scale_length(cursor.hotspot_x)
+        .saturating_sub(scale.scale_edge(extra_x));
+    let pixel_hotspot_y = scale
+        .scale_length(cursor.hotspot_y)
+        .saturating_sub(scale.scale_edge(extra_y));
     Some(CursorPlaneRequest {
         x: render_state.x,
         y: render_state.y,
@@ -11307,10 +11443,8 @@ fn build_surface_cursor_plane_request(
         height: render_state.height,
         hotspot_x: cursor.hotspot_x,
         hotspot_y: cursor.hotspot_y,
-        plane_x: scale.scale_coord(pointer_x - f64::from(output_origin.0)) - pixel_hotspot_x
-            + scale.scale_edge(extra_x),
-        plane_y: scale.scale_coord(pointer_y - f64::from(output_origin.1)) - pixel_hotspot_y
-            + scale.scale_edge(extra_y),
+        plane_x: scale.scale_coord(pointer_x - f64::from(output_origin.0)) - pixel_hotspot_x,
+        plane_y: scale.scale_coord(pointer_y - f64::from(output_origin.1)) - pixel_hotspot_y,
         pixel_width,
         pixel_height,
         pixel_hotspot_x,
@@ -16170,13 +16304,13 @@ mod presentation_timing_tests {
             einval_counts_as_content_type_rejection, find_cursor_slot_index_for_key,
             flip_watchdog_duration, hdr_property_update, import_cursor_render_target,
             is_transient_modeset_commit_error, log_async_flip_rejection, mode_blob_replaced,
-            multiplier_hides_opaque_region, optional_plane_attempts, pending_modeset_scope,
-            primary_plane_geometry, rejected_explicit_kms_sync, render_buffer_commit_flags,
-            render_commit_attempts, render_output_failure_decision,
+            multiplier_hides_opaque_region, optional_plane_attempts, parse_plane_size_hints,
+            pending_modeset_scope, primary_plane_geometry, rejected_explicit_kms_sync,
+            render_buffer_commit_flags, render_commit_attempts, render_output_failure_decision,
             render_planner::select_presentation_output_for_scene, request_active_output_for_seat,
             request_output, request_outputs_for_rects, restore_plan_frame_callbacks,
             retired_mode_blob, rgba_to_drm_argb8888, scene_item_requires_compositor_compositing,
-            select_cursor_upload_slot, select_retired_mode_on_install,
+            select_cursor_plane_size, select_cursor_upload_slot, select_retired_mode_on_install,
             surface_allows_direct_scanout, surface_frame_callbacks_owned_by_output,
             take_plan_frame_callbacks, take_retired_mode_for_rollback, AsyncFencePlan,
             AsyncFlipBlock, AsyncFlipGate, AsyncFlipStep, CommittedCursor, ContentTypeWrite,
@@ -16385,6 +16519,37 @@ mod presentation_timing_tests {
     #[test]
     fn cursor_plane_commit_dimensions_use_fixed_cursor_size() {
         assert_eq!(cursor_plane_commit_dimensions((64, 32)), (64, 32, 64 << 16, 32 << 16));
+    }
+
+    #[test]
+    fn parse_plane_size_hints_decodes_pairs_and_skips_zeros() {
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&32u16.to_ne_bytes());
+        blob.extend_from_slice(&32u16.to_ne_bytes());
+        blob.extend_from_slice(&0u16.to_ne_bytes());
+        blob.extend_from_slice(&64u16.to_ne_bytes());
+        blob.extend_from_slice(&64u16.to_ne_bytes());
+        blob.extend_from_slice(&0u16.to_ne_bytes());
+        blob.extend_from_slice(&128u16.to_ne_bytes());
+        blob.extend_from_slice(&256u16.to_ne_bytes());
+        blob.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+
+        assert_eq!(parse_plane_size_hints(&blob), vec![(32, 32), (128, 256)]);
+        assert!(parse_plane_size_hints(&[]).is_empty());
+        assert!(parse_plane_size_hints(&[1, 2, 3]).is_empty());
+    }
+
+    #[test]
+    fn select_cursor_plane_size_respects_hints_min_size_and_hidpi_headroom() {
+        assert_eq!(select_cursor_plane_size(&[], (256, 256), 1), (256, 256));
+        assert_eq!(
+            select_cursor_plane_size(&[(64, 64), (128, 128), (256, 256)], (256, 256), 1),
+            (256, 256)
+        );
+        assert_eq!(select_cursor_plane_size(&[(32, 32), (64, 64)], (256, 256), 1), (64, 64));
+        assert_eq!(select_cursor_plane_size(&[(16, 16)], (64, 64), 32), (64, 64));
+        assert_eq!(select_cursor_plane_size(&[(16, 16)], (16, 16), 32), (32, 32));
+        assert_eq!(select_cursor_plane_size(&[(128, 128), (256, 256)], (64, 64), 1), (128, 128));
     }
 
     fn modifiers(values: &[Modifier]) -> BTreeSet<Modifier> {
@@ -16664,7 +16829,13 @@ mod presentation_timing_tests {
 
     fn matching_async_gate() -> AsyncFlipGate {
         let geometry = primary_plane_geometry(1920, 1080);
-        let cursor = RecordedCursor::Shown(CommittedCursor { slot: 0, x: 10, y: 20 });
+        let cursor = RecordedCursor::Shown(CommittedCursor {
+            slot: 0,
+            x: 10,
+            y: 20,
+            hotspot_x: 0,
+            hotspot_y: 0,
+        });
         AsyncFlipGate {
             supports_async_flip: true,
             pending_modeset: false,
@@ -16805,7 +16976,13 @@ mod presentation_timing_tests {
         assert!(!async_flip_is_allowed(&uncommitted));
 
         let mut moved = matching_async_gate();
-        moved.cursor = RecordedCursor::Shown(CommittedCursor { slot: 0, x: 11, y: 20 });
+        moved.cursor = RecordedCursor::Shown(CommittedCursor {
+            slot: 0,
+            x: 11,
+            y: 20,
+            hotspot_x: 0,
+            hotspot_y: 0,
+        });
         assert!(!async_flip_is_allowed(&moved));
         assert_eq!(async_flip_block_reason(&moved), Some(AsyncFlipBlock::Cursor));
         assert_eq!(async_flip_block_reason(&matching_async_gate()), None);
@@ -16829,6 +17006,29 @@ mod presentation_timing_tests {
         let mut vrr = matching_async_gate();
         vrr.vrr_enabled = true;
         assert!(!async_flip_is_allowed(&vrr));
+    }
+
+    #[test]
+    fn committed_cursor_hotspot_change_blocks_async_flip() {
+        let mut hotspot_x_changed = matching_async_gate();
+        hotspot_x_changed.cursor = RecordedCursor::Shown(CommittedCursor {
+            slot: 0,
+            x: 10,
+            y: 20,
+            hotspot_x: 4,
+            hotspot_y: 0,
+        });
+        assert_eq!(async_flip_block_reason(&hotspot_x_changed), Some(AsyncFlipBlock::Cursor));
+
+        let mut hotspot_y_changed = matching_async_gate();
+        hotspot_y_changed.cursor = RecordedCursor::Shown(CommittedCursor {
+            slot: 0,
+            x: 10,
+            y: 20,
+            hotspot_x: 0,
+            hotspot_y: 7,
+        });
+        assert_eq!(async_flip_block_reason(&hotspot_y_changed), Some(AsyncFlipBlock::Cursor));
     }
 
     #[test]
@@ -18099,9 +18299,10 @@ mod crtc_assignment_tests {
     use drm::control::{connector, crtc, plane, property};
 
     use super::{
-        assign_crtcs, crtcs_to_reset, intersect_scanout_modifiers, known_format, Connector,
-        ConnectorInUse, Crtc, CrtcChoice, CrtcColorProperties, Drm, DrmFourcc, Geometry, Modifier,
-        Plane, PlaneFormat, PlaneType, Property,
+        append_cursor_hotspot_properties, assign_crtcs, crtcs_to_reset,
+        intersect_scanout_modifiers, known_format, Connector, ConnectorInUse, Crtc, CrtcChoice,
+        CrtcColorProperties, Drm, DrmFourcc, Geometry, Modifier, Plane, PlaneFormat, PlaneType,
+        Property, TaggedAtomicModeReq,
     };
 
     fn raw(id: u32) -> NonZeroU32 {
@@ -18159,6 +18360,9 @@ mod crtc_assignment_tests {
             in_fence_fd: None,
             fb_damage_clips: None,
             fb_handle: None,
+            hotspot_x: None,
+            hotspot_y: None,
+            size_hints: Vec::new(),
         };
         (handle, plane)
     }
@@ -18552,6 +18756,31 @@ mod crtc_assignment_tests {
         assert_eq!(selected[0].crtc_id(), 42);
         assert_eq!(selected[0].primary_plane().0.handle, p2);
         assert_eq!(selected[0].cursor_plane().map(|p| p.handle), Some(c2));
+    }
+
+    #[test]
+    fn append_cursor_hotspot_properties_writes_signed_hotspot_and_zero_when_hidden() {
+        let (_, mut plane) = test_typed_plane(200, PlaneType::Cursor, DrmFourcc::Argb8888, None);
+        plane.hotspot_x = Some(prop(950));
+        plane.hotspot_y = Some(prop(951));
+
+        let mut shown = TaggedAtomicModeReq::new();
+        append_cursor_hotspot_properties(&mut shown, &plane, Some((12, 18)));
+        assert_eq!(shown.objects, vec![200]);
+        assert_eq!(shown.count_props_per_object, vec![2]);
+        assert_eq!(shown.props, vec![950, 951]);
+        assert_eq!(shown.values, vec![12, 18]);
+
+        let mut signed = TaggedAtomicModeReq::new();
+        append_cursor_hotspot_properties(&mut signed, &plane, Some((-3, 7)));
+        assert_eq!(signed.values, vec![(-3i64) as u64, 7]);
+
+        let mut hidden = TaggedAtomicModeReq::new();
+        append_cursor_hotspot_properties(&mut hidden, &plane, None);
+        assert_eq!(hidden.objects, vec![200]);
+        assert_eq!(hidden.count_props_per_object, vec![2]);
+        assert_eq!(hidden.props, vec![950, 951]);
+        assert_eq!(hidden.values, vec![0, 0]);
     }
 }
 
