@@ -3,14 +3,14 @@
 
 use crate::{
     capture::{self, CaptureTarget},
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         ext_image_copy_capture_manager_v1, wl_display, Constants, ExtImageCaptureSourceV1Id,
         ExtImageCopyCaptureManagerV1Id, NewId, WaylandId, WlPointerId,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         ext_image_copy_capture_cursor_session_v1::ExtImageCopyCaptureCursorSessionV1,
         ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, wl_display::WlDisplay,
@@ -58,7 +58,7 @@ impl ExtImageCopyCaptureManagerV1 {
     }
 
     fn live_source(
-        &self,
+        id: Resolved<ExtImageCopyCaptureManagerV1Id>,
         client: &mut Client,
         state: &State,
         dispatcher: &mut ClientDispatcher,
@@ -67,7 +67,7 @@ impl ExtImageCopyCaptureManagerV1 {
         let Some(source) = client.resolve(source, state) else {
             client.protocol_violation_disconnect(
                 dispatcher,
-                self.id.into(),
+                id.wayland_id().into(),
                 wl_display::Error::InvalidObject as u32,
                 "ext_image_copy_capture requires a live image capture source",
             );
@@ -77,7 +77,7 @@ impl ExtImageCopyCaptureManagerV1 {
         if !capture::target_is_live(state, target) {
             client.protocol_violation_disconnect(
                 dispatcher,
-                self.id.into(),
+                id.wayland_id().into(),
                 wl_display::Error::InvalidObject as u32,
                 "ext_image_copy_capture source is no longer available",
             );
@@ -87,13 +87,13 @@ impl ExtImageCopyCaptureManagerV1 {
     }
 }
 
-impl Object for ExtImageCopyCaptureManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ExtImageCopyCaptureManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -102,20 +102,26 @@ impl Object for ExtImageCopyCaptureManagerV1 {
         use ext_image_copy_capture_manager_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             CreateSession { session, source, options } => {
                 let paint = ext_image_copy_capture_manager_v1::Options::PaintCursors as u32;
                 if options & !paint != 0 {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         ext_image_copy_capture_manager_v1::Error::InvalidOption as u32,
                         "ext_image_copy_capture_manager_v1.create_session options are invalid",
                     );
                     return Ok(());
                 }
-                let Some(target) = self.live_source(client, state, dispatcher, source) else {
+                let Some(target) = Self::live_source(this, client, state, dispatcher, source)
+                else {
                     return Ok(());
                 };
                 let (resolved, _) = client.insert_object(
@@ -131,13 +137,14 @@ impl Object for ExtImageCopyCaptureManagerV1 {
                 }
             }
             CreatePointerCursorSession { session, source, pointer } => {
-                let Some(target) = self.live_source(client, state, dispatcher, source) else {
+                let Some(target) = Self::live_source(this, client, state, dispatcher, source)
+                else {
                     return Ok(());
                 };
                 let Some(pointer) = client.resolve::<WlPointerId>(pointer, state) else {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidObject as u32,
                         "pointer cursor capture requires a live wl_pointer",
                     );
@@ -146,7 +153,7 @@ impl Object for ExtImageCopyCaptureManagerV1 {
                 if pointer.try_ref(state).is_none() {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidObject as u32,
                         "pointer cursor capture requires a live wl_pointer",
                     );
@@ -161,3 +168,5 @@ impl Object for ExtImageCopyCaptureManagerV1 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ExtImageCopyCaptureManagerV1);

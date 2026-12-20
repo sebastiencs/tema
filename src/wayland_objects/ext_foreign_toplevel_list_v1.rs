@@ -4,12 +4,12 @@
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         ext_foreign_toplevel_list_v1, Constants, ExtForeignToplevelHandleV1Id,
         ExtForeignToplevelListV1Id, NewId, WaylandId,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -76,25 +76,23 @@ impl ExtForeignToplevelListV1 {
     }
 
     fn delete_self(
-        &self,
+        id: Resolved<ExtForeignToplevelListV1Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        if let Some(list) = client.resolve(self.id, state) {
-            state.capture.forget_list(list);
-        }
-        client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+        state.capture.forget_list(id);
+        client.delete_id(&WlDisplay::default(), state, dispatcher, id.wayland_id().into());
     }
 }
 
-impl Object for ExtForeignToplevelListV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ExtForeignToplevelListV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -103,24 +101,25 @@ impl Object for ExtForeignToplevelListV1 {
         use ext_foreign_toplevel_list_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
             Stop => {
-                if !self.finished {
-                    self.finished = true;
-                    self.send_event(ext_foreign_toplevel_list_v1::Event::Finished, dispatcher);
+                let list = this.ref_mut(state);
+                if !list.finished {
+                    list.finished = true;
+                    list.send_event(ext_foreign_toplevel_list_v1::Event::Finished, dispatcher);
                 }
             }
-            Destroy => self.delete_self(client, state, dispatcher),
+            Destroy => Self::delete_self(this, client, state, dispatcher),
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        id: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        if let Some(list) = client.resolve(self.id, state) {
-            state.capture.forget_list(list);
-        }
+        state.capture.forget_list(id);
     }
 }
+
+crate::object::impl_object_for_wayland!(ExtForeignToplevelListV1);

@@ -4,11 +4,11 @@
 use crate::{
     capture::{self, CaptureCursor, CaptureQueueError, CaptureSample},
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_display, zwlr_screencopy_frame_v1, WaylandId, WlBufferId, ZwlrScreencopyFrameV1Id,
     },
-    state::{GrabbedObject, OutputId, State},
+    state::{OutputId, State},
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -137,38 +137,48 @@ impl ZwlrScreencopyFrameV1 {
     }
 
     fn delete_self(
-        &self,
+        id: Resolved<ZwlrScreencopyFrameV1Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        if let Some(frame) = client.resolve(self.id, state) {
-            state.capture.forget_screencopy(frame);
-        }
-        client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+        state.capture.forget_screencopy(id);
+        client.delete_id(&WlDisplay::default(), state, dispatcher, id.wayland_id().into());
     }
 
     fn copy(
-        &mut self,
+        id: Resolved<ZwlrScreencopyFrameV1Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         buffer: WlBufferId,
         with_damage: bool,
     ) {
-        if with_damage && self.version < zwlr_screencopy_frame_v1::COPY_WITH_DAMAGE_SINCE {
+        let (version, used, finished, output_id, region, advertised_dmabuf, overlay_cursor) = {
+            let frame = id.rref(state);
+            (
+                frame.version,
+                frame.used,
+                frame.finished,
+                frame.output_id,
+                frame.region,
+                frame.advertised_dmabuf,
+                frame.overlay_cursor,
+            )
+        };
+        if with_damage && version < zwlr_screencopy_frame_v1::COPY_WITH_DAMAGE_SINCE {
             client.protocol_violation_disconnect(
                 dispatcher,
-                self.id.into(),
+                id.wayland_id().into(),
                 wl_display::Error::InvalidMethod as u32,
                 "zwlr_screencopy_frame_v1.copy_with_damage requires version 2",
             );
             return;
         }
-        if self.used || self.finished {
+        if used || finished {
             client.protocol_violation_disconnect(
                 dispatcher,
-                self.id.into(),
+                id.wayland_id().into(),
                 zwlr_screencopy_frame_v1::Error::AlreadyUsed as u32,
                 "zwlr_screencopy_frame_v1 copy was already requested",
             );
@@ -177,30 +187,31 @@ impl ZwlrScreencopyFrameV1 {
         let Some(buffer) = client.resolve::<WlBufferId>(buffer, state) else {
             client.protocol_violation_disconnect(
                 dispatcher,
-                self.id.into(),
+                id.wayland_id().into(),
                 wl_display::Error::InvalidObject as u32,
                 "zwlr_screencopy_frame_v1 copy requires a live wl_buffer",
             );
             return;
         };
-        let rect = state.outputs.try_get(self.output_id).and_then(|output| {
+        let rect = state.outputs.try_get(output_id).and_then(|output| {
             capture::output_capture_rect(
                 output.current_mode.width,
                 output.current_mode.height,
                 output.scale,
                 output.transform,
-                self.region,
+                region,
             )
         });
         let Some(rect) = rect else {
-            self.used = true;
-            self.fail(dispatcher);
+            let frame = id.ref_mut(state);
+            frame.used = true;
+            frame.fail(dispatcher);
             return;
         };
         let Some(buffer_ref) = buffer.try_ref(state) else {
             client.protocol_violation_disconnect(
                 dispatcher,
-                self.id.into(),
+                id.wayland_id().into(),
                 zwlr_screencopy_frame_v1::Error::InvalidBuffer as u32,
                 "zwlr_screencopy_frame_v1 copy buffer has the wrong size, format, or stride",
             );
@@ -208,8 +219,9 @@ impl ZwlrScreencopyFrameV1 {
         };
         let content = buffer_ref.content().clone();
         if content.dmabuf().is_some() && content.import_rejected() {
-            self.used = true;
-            self.fail(dispatcher);
+            let frame = id.ref_mut(state);
+            frame.used = true;
+            frame.fail(dispatcher);
             return;
         }
         let dmabuf_constraints = content
@@ -218,26 +230,27 @@ impl ZwlrScreencopyFrameV1 {
             .then(|| {
                 crate::capture_dmabuf::dmabuf_constraints(
                     state,
-                    capture::CaptureTarget::Output(self.output_id),
+                    capture::CaptureTarget::Output(output_id),
                 )
             })
             .flatten();
         let content_size_matches = content
             .dmabuf()
             .is_some_and(|dmabuf| dmabuf.width == rect.width && dmabuf.height == rect.height);
-        if self.advertised_dmabuf
+        if advertised_dmabuf
             && content.dmabuf().is_some()
             && content_size_matches
-            && (crate::capture_dmabuf::screencopy_dmabuf_format(state, self.output_id).is_none()
+            && (crate::capture_dmabuf::screencopy_dmabuf_format(state, output_id).is_none()
                 || dmabuf_constraints.is_none())
         {
             // The output stopped offering dma-buf after the frame was advertised; not the client's fault.
-            self.used = true;
-            self.fail(dispatcher);
+            let frame = id.ref_mut(state);
+            frame.used = true;
+            frame.fail(dispatcher);
             return;
         }
         let buffer_matches = if content.dmabuf().is_some() {
-            crate::capture_dmabuf::screencopy_dmabuf_format(state, self.output_id).is_some()
+            crate::capture_dmabuf::screencopy_dmabuf_format(state, output_id).is_some()
                 && dmabuf_constraints.is_some_and(|constraints| {
                     crate::capture_dmabuf::validate_capture_dmabuf(
                         &content,
@@ -257,32 +270,35 @@ impl ZwlrScreencopyFrameV1 {
         if !buffer_matches {
             client.protocol_violation_disconnect(
                 dispatcher,
-                self.id.into(),
+                id.wayland_id().into(),
                 zwlr_screencopy_frame_v1::Error::InvalidBuffer as u32,
                 "zwlr_screencopy_frame_v1 copy buffer has the wrong size, format, or stride",
             );
             return;
         }
-        let cursor =
-            if self.overlay_cursor { CaptureCursor::Painted } else { CaptureCursor::Hidden };
+        let cursor = if overlay_cursor { CaptureCursor::Painted } else { CaptureCursor::Hidden };
         match capture::submit_output_capture(
             state,
             dispatcher,
-            self.output_id,
+            output_id,
             buffer,
             cursor,
-            self.region,
+            region,
             with_damage,
         ) {
             Ok(job) => {
-                self.used = true;
-                self.buffer = Some(buffer);
-                state.capture.bind_screencopy_job(self.id, job);
+                {
+                    let frame = id.ref_mut(state);
+                    frame.used = true;
+                    frame.buffer = Some(buffer);
+                }
+                state.capture.bind_screencopy_job(id.wayland_id(), job);
             }
             // Defensive: `copy` checked the constraints above, in this same request.
             Err(CaptureQueueError::Dmabuf(crate::capture_dmabuf::CaptureDmabufError::NoDevice)) => {
-                self.used = true;
-                self.fail(dispatcher);
+                let frame = id.ref_mut(state);
+                frame.used = true;
+                frame.fail(dispatcher);
             }
             Err(
                 CaptureQueueError::Buffer(_)
@@ -291,7 +307,7 @@ impl ZwlrScreencopyFrameV1 {
             ) => {
                 client.protocol_violation_disconnect(
                     dispatcher,
-                    self.id.into(),
+                    id.wayland_id().into(),
                     zwlr_screencopy_frame_v1::Error::InvalidBuffer as u32,
                     "zwlr_screencopy_frame_v1 copy buffer has the wrong size, format, or stride",
                 );
@@ -302,20 +318,21 @@ impl ZwlrScreencopyFrameV1 {
                 | CaptureQueueError::BufferBusy
                 | CaptureQueueError::Protected,
             ) => {
-                self.used = true;
-                self.fail(dispatcher);
+                let frame = id.ref_mut(state);
+                frame.used = true;
+                frame.fail(dispatcher);
             }
         }
     }
 }
 
-impl Object for ZwlrScreencopyFrameV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwlrScreencopyFrameV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -323,21 +340,21 @@ impl Object for ZwlrScreencopyFrameV1 {
     ) -> RequestResult {
         use zwlr_screencopy_frame_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
-            Destroy => self.delete_self(client, state, dispatcher),
-            Copy { buffer } => self.copy(client, state, dispatcher, buffer, false),
-            CopyWithDamage { buffer } => self.copy(client, state, dispatcher, buffer, true),
+            Destroy => Self::delete_self(this, client, state, dispatcher),
+            Copy { buffer } => Self::copy(this, client, state, dispatcher, buffer, false),
+            CopyWithDamage { buffer } => Self::copy(this, client, state, dispatcher, buffer, true),
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        id: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        if let Some(frame) = client.resolve(self.id, state) {
-            state.capture.forget_screencopy(frame);
-        }
+        state.capture.forget_screencopy(id);
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwlrScreencopyFrameV1);

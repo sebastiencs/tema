@@ -10,14 +10,14 @@ use crate::{
     capture::ToplevelKey,
     clients::{Client, ClientDispatcher, ClientManagerAction, EventWriter, RawRequest, Resolved},
     drm::{request_active_output, request_outputs, request_outputs_for_rect},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         zwlr_foreign_toplevel_handle_v1, WaylandId, WlOutputId, WlSurfaceId,
         ZwlrForeignToplevelHandleV1Id, ZwlrForeignToplevelManagerV1Id,
     },
     seat::{resolve_activation_target, set_keyboard_focus_from_surface},
     seats::SeatId,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
     window::Toplevel,
 };
@@ -131,23 +131,26 @@ impl ZwlrForeignToplevelHandleV1 {
     }
 
     fn delete_self(
-        &self,
+        id: Resolved<ZwlrForeignToplevelHandleV1Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        if let Some(handle) = client.resolve(self.id, state) {
-            state.capture.forget_wlr_handle(handle);
-        }
-        client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+        state.capture.forget_wlr_handle(id);
+        client.delete_id(&WlDisplay::default(), state, dispatcher, id.wayland_id().into());
     }
 
-    fn activate(&self, state: &mut State, dispatcher: &mut ClientDispatcher, seat: SeatId) {
+    fn activate(
+        key: ToplevelKey,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+        seat: SeatId,
+    ) {
         // A dead seat activates nothing.
         if !state.seats.contains(seat) {
             return;
         }
-        let Some(root) = crate::capture::root_surface_for_toplevel_key(state, self.key) else {
+        let Some(root) = crate::capture::root_surface_for_toplevel_key(state, key) else {
             return;
         };
         if let Some(workspace_id) = state.root_surface_workspace(root) {
@@ -179,8 +182,8 @@ impl ZwlrForeignToplevelHandleV1 {
         }
     }
 
-    fn close(&self, state: &mut State, dispatcher: &mut ClientDispatcher) {
-        let Some(root) = crate::capture::root_surface_for_toplevel_key(state, self.key) else {
+    fn close(key: ToplevelKey, state: &mut State, dispatcher: &mut ClientDispatcher) {
+        let Some(root) = crate::capture::root_surface_for_toplevel_key(state, key) else {
             return;
         };
         if let Some(window) = state.window_for_root(root) {
@@ -188,8 +191,13 @@ impl ZwlrForeignToplevelHandleV1 {
         }
     }
 
-    fn fullscreen(&self, state: &mut State, dispatcher: &mut ClientDispatcher, fullscreen: bool) {
-        let Some(root) = crate::capture::root_surface_for_toplevel_key(state, self.key) else {
+    fn fullscreen(
+        key: ToplevelKey,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+        fullscreen: bool,
+    ) {
+        let Some(root) = crate::capture::root_surface_for_toplevel_key(state, key) else {
             return;
         };
         let Some(window) = state.window_for_root(root) else {
@@ -218,7 +226,7 @@ impl ZwlrForeignToplevelHandleV1 {
     }
 
     fn validate_rectangle(
-        &self,
+        id: Resolved<ZwlrForeignToplevelHandleV1Id>,
         client: &mut Client,
         state: &State,
         dispatcher: &mut ClientDispatcher,
@@ -229,7 +237,7 @@ impl ZwlrForeignToplevelHandleV1 {
         if width < 0 || height < 0 {
             client.protocol_violation_disconnect(
                 dispatcher,
-                self.id.into(),
+                id.wayland_id().into(),
                 zwlr_foreign_toplevel_handle_v1::Error::InvalidRectangle as u32,
                 "set_rectangle width and height must be non-negative",
             );
@@ -241,13 +249,13 @@ impl ZwlrForeignToplevelHandleV1 {
     }
 }
 
-impl Object for ZwlrForeignToplevelHandleV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwlrForeignToplevelHandleV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -255,11 +263,15 @@ impl Object for ZwlrForeignToplevelHandleV1 {
     ) -> RequestResult {
         use zwlr_foreign_toplevel_handle_v1::Request::*;
         let request = client.parse::<Self>(req, dispatcher)?;
-        if self.closed && !matches!(request, Destroy) {
+        let (closed, key) = {
+            let handle = this.rref(state);
+            (handle.closed, handle.key)
+        };
+        if closed && !matches!(request, Destroy) {
             return Ok(());
         }
         match request {
-            Destroy => self.delete_self(client, state, dispatcher),
+            Destroy => Self::delete_self(this, client, state, dispatcher),
             // Sway ignores foreign maximize. Minimize has no compositor state.
             // set_rectangle is checked and then discarded.
             SetMaximized | UnsetMaximized | SetMinimized | UnsetMinimized => {}
@@ -271,11 +283,13 @@ impl Object for ZwlrForeignToplevelHandleV1 {
                     .try_ref(state)
                     .map(|seat| seat.seat())
                     .unwrap_or(SeatId::TOMBSTONE);
-                self.activate(state, dispatcher, seat);
+                Self::activate(key, state, dispatcher, seat);
             }
-            Close => self.close(state, dispatcher),
+            Close => Self::close(key, state, dispatcher),
             SetRectangle { surface, x: _, y: _, width, height } => {
-                if !self.validate_rectangle(client, state, dispatcher, surface, width, height) {
+                if !Self::validate_rectangle(
+                    this, client, state, dispatcher, surface, width, height,
+                ) {
                     return Ok(());
                 }
             }
@@ -288,21 +302,21 @@ impl Object for ZwlrForeignToplevelHandleV1 {
                 {
                     return Ok(());
                 }
-                self.fullscreen(state, dispatcher, true);
+                Self::fullscreen(key, state, dispatcher, true);
             }
-            UnsetFullscreen => self.fullscreen(state, dispatcher, false),
+            UnsetFullscreen => Self::fullscreen(key, state, dispatcher, false),
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        id: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        if let Some(handle) = client.resolve(self.id, state) {
-            state.capture.forget_wlr_handle(handle);
-        }
+        state.capture.forget_wlr_handle(id);
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwlrForeignToplevelHandleV1);

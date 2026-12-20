@@ -4,13 +4,13 @@
 use crate::{
     capture::{self, CaptureTarget},
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         ext_image_copy_capture_cursor_session_v1, ExtImageCopyCaptureCursorSessionV1Id,
         ExtImageCopyCaptureSessionV1Id, WaylandId, WlPointerId,
     },
     seats::SeatId,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, wl_display::WlDisplay,
     },
@@ -85,13 +85,13 @@ impl ExtImageCopyCaptureCursorSessionV1 {
     }
 }
 
-impl Object for ExtImageCopyCaptureCursorSessionV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ExtImageCopyCaptureCursorSessionV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -100,50 +100,55 @@ impl Object for ExtImageCopyCaptureCursorSessionV1 {
         use ext_image_copy_capture_cursor_session_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetCaptureSession { session } => {
-                if self.session.is_some() {
+                let (has_session, target, pointer) = {
+                    let obj = this.rref(state);
+                    (obj.session.is_some(), obj.target, obj.pointer)
+                };
+                if has_session {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         ext_image_copy_capture_cursor_session_v1::Error::DuplicateSession as u32,
                         "ext_image_copy_capture_cursor_session_v1.get_capture_session sent twice",
                     );
                     return Ok(());
                 }
-                if self.pointer.try_ref(state).is_none() {
+                if pointer.try_ref(state).is_none() {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         crate::protocol_generated::wl_display::Error::InvalidObject as u32,
                         "pointer cursor capture session pointer is gone",
                     );
                     return Ok(());
                 }
-                let target = self.target;
-                let pointer = self.pointer;
                 let (resolved, _) = client.insert_object(
                     state,
                     ExtImageCopyCaptureSessionV1::new(session, target, false, Some(pointer)),
                 );
-                self.session = Some(resolved);
+                this.ref_mut(state).session = Some(resolved);
                 state.capture.track_session(resolved, target, Some(pointer));
-                let cursor_session = client.resolve_this(&self, state);
-                let seat = self
-                    .pointer
+                let seat = pointer
                     .try_ref(state)
                     .map(|pointer| pointer.seat())
                     .unwrap_or(SeatId::TOMBSTONE);
                 let size = capture::image_copy_buffer_size(state, target, Some(seat));
                 let placement = capture::cursor_placement(state, seat, target);
                 if let Some(session) = resolved.try_ref_mut(state) {
-                    session.set_cursor_session(cursor_session);
+                    session.set_cursor_session(this);
                     session.send_constraints(size, None, dispatcher);
                 }
                 if let Some(placement) = placement {
                     if placement.inside {
-                        self.note_cursor(
+                        this.ref_mut(state).note_cursor(
                             placement.position,
                             (placement.image.hotspot_x, placement.image.hotspot_y),
                             dispatcher,
@@ -155,3 +160,5 @@ impl Object for ExtImageCopyCaptureCursorSessionV1 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ExtImageCopyCaptureCursorSessionV1);

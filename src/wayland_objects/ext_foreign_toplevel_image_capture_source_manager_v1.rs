@@ -3,14 +3,14 @@
 
 use crate::{
     capture::{self, CaptureTarget},
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         ext_foreign_toplevel_image_capture_source_manager_v1, wl_display, Constants,
         ExtForeignToplevelImageCaptureSourceManagerV1Id, NewId, WaylandId,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         ext_image_capture_source_v1::ExtImageCaptureSourceV1, wl_display::WlDisplay,
     },
@@ -57,13 +57,13 @@ impl ExtForeignToplevelImageCaptureSourceManagerV1 {
     }
 }
 
-impl Object for ExtForeignToplevelImageCaptureSourceManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ExtForeignToplevelImageCaptureSourceManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -72,13 +72,18 @@ impl Object for ExtForeignToplevelImageCaptureSourceManagerV1 {
         use ext_foreign_toplevel_image_capture_source_manager_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             CreateSource { source, toplevel_handle } => {
                 let Some(handle) = client.resolve(toplevel_handle, state) else {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidObject as u32,
                         "toplevel capture source requires a live foreign toplevel handle",
                     );
@@ -89,7 +94,7 @@ impl Object for ExtForeignToplevelImageCaptureSourceManagerV1 {
                     if handle.is_closed() {
                         client.protocol_violation_disconnect(
                             dispatcher,
-                            self.id.into(),
+                            this.wayland_id().into(),
                             wl_display::Error::InvalidObject as u32,
                             "toplevel capture source handle is closed",
                         );
@@ -100,7 +105,7 @@ impl Object for ExtForeignToplevelImageCaptureSourceManagerV1 {
                 if !capture::target_is_live(state, CaptureTarget::Toplevel(key)) {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidObject as u32,
                         "toplevel capture source is no longer mapped",
                     );
@@ -115,3 +120,5 @@ impl Object for ExtForeignToplevelImageCaptureSourceManagerV1 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ExtForeignToplevelImageCaptureSourceManagerV1);
