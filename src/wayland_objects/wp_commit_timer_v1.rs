@@ -229,7 +229,7 @@ mod tests {
         let mut state = state_for_tests();
         let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-        let mut global = WpCommitTimingManagerV1Global;
+        let global = WpCommitTimingManagerV1Global;
         global.bind(&mut client, &mut state, NewId::from(6), 1, &mut client_dispatcher);
         assert!(client.contains_object(WpCommitTimingManagerV1Id::from(6), &state));
         assert_eq!(WpCommitTimingManagerV1Global.interface(), ("wp_commit_timing_manager_v1", 1));

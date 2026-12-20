@@ -26,7 +26,7 @@ impl Global for WlOutputGlobal {
         (WlOutput::INTERFACE_NAME, WlOutput::INTERFACE_VERSION)
     }
     fn bind(
-        &mut self,
+        &self,
         client: &mut Client,
         state: &mut State,
         id: NewId,
@@ -272,7 +272,7 @@ mod tests {
         let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut global = WlOutputGlobal { output_id };
+            let global = WlOutputGlobal { output_id };
             global.bind(
                 &mut client,
                 &mut state,

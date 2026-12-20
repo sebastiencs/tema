@@ -30,7 +30,7 @@ impl Global for WpColorRepresentationManagerV1Global {
     }
 
     fn bind(
-        &mut self,
+        &self,
         client: &mut Client,
         state: &mut State,
         id: NewId,
@@ -271,7 +271,7 @@ mod tests {
         let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            let mut global = WpColorRepresentationManagerV1Global;
+            let global = WpColorRepresentationManagerV1Global;
             global.bind(&mut client, &mut state, NewId::from(8), 1, &mut client_dispatcher);
         }
         let sent = events(&dispatcher, 8);

@@ -70,7 +70,7 @@ impl Object for WlRegistry {
     ) -> RequestResult {
         match client.parse::<Self>(req, dispatcher)? {
             wl_registry::Request::Bind { name, id, requested_version } => {
-                let Some(mut global) = state.globals.try_grab_global(name) else {
+                let Some(global) = state.globals.get(name) else {
                     client.protocol_violation_disconnect(
                         dispatcher,
                         self.id.into(),
@@ -79,8 +79,7 @@ impl Object for WlRegistry {
                     );
                     return Ok(());
                 };
-                if !client.global_class().may_see(&**global) {
-                    drop(global);
+                if !client.global_class().may_see(&*global) {
                     client.protocol_violation_disconnect(
                         dispatcher,
                         self.id.into(),
@@ -137,7 +136,7 @@ mod tests {
         }
 
         fn bind(
-            &mut self,
+            &self,
             _client: &mut Client,
             _state: &mut State,
             _id: NewId,
@@ -232,7 +231,7 @@ mod tests {
         assert!(dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
             matches!(action, ClientManagerAction::Close { id } if *id == normal.client_id())
         }));
-        assert!(state.globals.try_grab_global(name.as_u32()).is_some());
+        assert!(state.globals.get(name.as_u32()).is_some());
 
         let mut xwayland = Client::new_xwayland_for_tests(ClientId::from_raw(2));
         let mut xwayland_dispatcher = Dispatcher::default();
@@ -297,7 +296,7 @@ mod tests {
         }
 
         fn bind(
-            &mut self,
+            &self,
             _client: &mut Client,
             _state: &mut State,
             _id: NewId,
@@ -315,7 +314,7 @@ mod tests {
         }
 
         fn bind(
-            &mut self,
+            &self,
             _client: &mut Client,
             _state: &mut State,
             _id: NewId,
@@ -378,10 +377,7 @@ mod tests {
         assert!(dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
             matches!(action, ClientManagerAction::Close { id } if *id == sandboxed.client_id())
         }));
-        assert!(state
-            .globals
-            .try_grab_global(layer_shell.as_u32())
-            .is_some());
+        assert!(state.globals.get(layer_shell.as_u32()).is_some());
     }
 
     #[test]
@@ -675,5 +671,59 @@ mod tests {
         assert!(sandboxed_dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
             matches!(action, ClientManagerAction::Close { id } if *id == sandboxed.client_id())
         }));
+    }
+
+    #[test]
+    fn binding_a_global_keeps_globals_table_readable_during_bind() {
+        use std::{cell::Cell, rc::Rc};
+
+        struct ReentrantLookupGlobal {
+            expected_name: Rc<Cell<Option<u32>>>,
+            saw_during_bind: Rc<Cell<bool>>,
+        }
+
+        impl Global for ReentrantLookupGlobal {
+            fn interface(&self) -> (&'static str, u32) {
+                ("reentrant-lookup", 1)
+            }
+
+            fn bind(
+                &self,
+                _client: &mut Client,
+                state: &mut State,
+                _id: NewId,
+                _version: u32,
+                _dispatcher: &mut ClientDispatcher,
+            ) {
+                let raw_name = self.expected_name.get().expect("global name recorded");
+                let looked_up = state.globals.get(raw_name);
+                assert!(looked_up.is_some());
+                assert_eq!(looked_up.unwrap().interface(), ("reentrant-lookup", 1));
+                self.saw_during_bind.set(true);
+            }
+        }
+
+        let mut state = state_for_tests();
+        let expected_name = Rc::new(Cell::new(None));
+        let saw_during_bind = Rc::new(Cell::new(false));
+        let name = state.insert_global(Box::new(ReentrantLookupGlobal {
+            expected_name: Rc::clone(&expected_name),
+            saw_during_bind: Rc::clone(&saw_during_bind),
+        }));
+        expected_name.set(Some(name.as_u32()));
+
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+        let registry_id = registry(&mut client, &mut state, &mut dispatcher);
+
+        let mut bind = request(u32::from(registry_id), 0);
+        bind.uint(name.as_u32());
+        bind.string("reentrant-lookup");
+        bind.uint(1);
+        bind.id(9u32);
+        dispatch_request(&mut client, &mut state, &mut dispatcher, registry_id, bind);
+
+        assert!(saw_during_bind.get());
+        assert!(state.globals.get(name.as_u32()).is_some());
     }
 }

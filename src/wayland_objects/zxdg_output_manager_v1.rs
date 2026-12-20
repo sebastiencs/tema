@@ -23,7 +23,7 @@ impl Global for ZxdgOutputManagerV1Global {
         (ZxdgOutputManagerV1::INTERFACE_NAME, ZxdgOutputManagerV1::INTERFACE_VERSION)
     }
     fn bind(
-        &mut self,
+        &self,
         client: &mut Client,
         state: &mut State,
         id: NewId,

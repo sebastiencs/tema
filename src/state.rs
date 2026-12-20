@@ -5313,7 +5313,7 @@ impl State {
         self.globals.insert(global)
     }
 
-    pub fn remove_global(&mut self, name: GlobalName) -> Option<Box<dyn Global>> {
+    pub fn remove_global(&mut self, name: GlobalName) -> Option<Rc<dyn Global>> {
         self.globals.withdraw(name)
     }
 

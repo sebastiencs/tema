@@ -30,7 +30,7 @@ impl Global for XdgToplevelDragManagerV1Global {
     }
 
     fn bind(
-        &mut self,
+        &self,
         client: &mut Client,
         state: &mut State,
         id: NewId,

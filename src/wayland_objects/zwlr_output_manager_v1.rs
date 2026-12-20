@@ -36,7 +36,7 @@ impl Global for ZwlrOutputManagerV1Global {
     }
 
     fn bind(
-        &mut self,
+        &self,
         client: &mut Client,
         state: &mut State,
         id: NewId,
@@ -293,7 +293,7 @@ mod tests {
 
     fn bind(fixture: &mut Fixture, version: u32) {
         let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
-        let mut global = ZwlrOutputManagerV1Global;
+        let global = ZwlrOutputManagerV1Global;
         global.bind(
             &mut fixture.client,
             &mut fixture.state,

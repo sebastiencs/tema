@@ -32,7 +32,7 @@ impl Global for ZwlrLayerShellV1Global {
     }
 
     fn bind(
-        &mut self,
+        &self,
         client: &mut Client,
         state: &mut State,
         id: NewId,

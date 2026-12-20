@@ -24,7 +24,7 @@ impl Global for WlFixesGlobal {
     }
 
     fn bind(
-        &mut self,
+        &self,
         client: &mut Client,
         state: &mut State,
         id: NewId,
@@ -141,7 +141,7 @@ mod tests {
         }
 
         fn bind(
-            &mut self,
+            &self,
             _client: &mut Client,
             _state: &mut State,
             _id: NewId,
@@ -224,7 +224,7 @@ mod tests {
         );
 
         assert!(state.remove_global(name).is_none());
-        assert!(state.globals.try_grab_global(name.as_u32()).is_some());
+        assert!(state.globals.get(name.as_u32()).is_some());
         let registries = state.globals.offered_registries(name);
         client
             .process(
@@ -239,13 +239,13 @@ mod tests {
         ack.id(first);
         ack.uint(name.as_u32());
         dispatch_request(&mut client, &mut state, &mut dispatcher, WlFixesId::from(8u32), ack);
-        assert!(state.globals.try_grab_global(name.as_u32()).is_some());
+        assert!(state.globals.get(name.as_u32()).is_some());
 
         let mut ack = request(8, 2, 2);
         ack.id(WlRegistryId::from(3));
         ack.uint(name.as_u32());
         dispatch_request(&mut client, &mut state, &mut dispatcher, WlFixesId::from(8u32), ack);
-        assert!(state.globals.try_grab_global(name.as_u32()).is_none());
+        assert!(state.globals.get(name.as_u32()).is_none());
     }
 
     #[test]
@@ -264,7 +264,7 @@ mod tests {
         assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
             matches!(action, ClientManagerAction::Close { id } if *id == client.client_id())
         }));
-        assert!(state.globals.try_grab_global(name.as_u32()).is_some());
+        assert!(state.globals.get(name.as_u32()).is_some());
 
         let mut state = state_for_tests();
         let mut client = Client::new_for_tests(ClientId::from_raw(6));
@@ -283,7 +283,7 @@ mod tests {
             destroy_registry,
         );
         assert!(!client.contains_object(registry_id, &state));
-        assert!(state.globals.try_grab_global(name.as_u32()).is_none());
+        assert!(state.globals.get(name.as_u32()).is_none());
     }
 
     #[test]
