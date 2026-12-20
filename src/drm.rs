@@ -42,7 +42,7 @@ use crate::{
         BackendOutputRef, ColorTransformMatrix, DrmId, ObjectId, OutputId, OutputMode,
         RootSurfaceClip, State, WorkspaceId,
     },
-    sync::{DeferredRelease, RetiredBufferCandidate},
+    sync::BufferReleaseToken,
     transform::{self, OutputPresentationTransform},
     visual_animation::{FrozenClosingBlur, RetainedClosingSnapshot, WorkspaceMotion},
     wayland_objects::{
@@ -1039,6 +1039,24 @@ struct SceneItem {
     /// Geometric direct-scanout match. The buffer format may still be wrong.
     scanout_candidate: bool,
     presentation_feedbacks: Vec<SurfacePresentationFeedback>,
+    release_token: Option<BufferReleaseToken>,
+}
+
+#[derive(Debug)]
+struct ExternalScanoutFb {
+    framebuffer: DrmFrameBuffer,
+    release_token: Option<BufferReleaseToken>,
+}
+
+#[cfg(test)]
+impl ExternalScanoutFb {
+    fn test_dummy(release_token: Option<BufferReleaseToken>) -> Self {
+        let (read_fd, _write_fd) = nix::unistd::pipe().expect("pipe");
+        let drm = DrmFd::from_owned(read_fd);
+        let handle =
+            control::framebuffer::Handle::from(std::num::NonZeroU32::new(1).expect("non-zero"));
+        Self { framebuffer: DrmFrameBuffer { drm, handle }, release_token }
+    }
 }
 
 #[derive(Debug)]
@@ -1046,6 +1064,7 @@ struct DirectScanoutCandidate {
     bounds: RectI,
     sync: crate::sync::SurfaceSyncState,
     framebuffer: DrmFrameBuffer,
+    release_token: Option<BufferReleaseToken>,
 }
 
 /// Cursor scanout buffer. Drop deletes the GPU target, then the DRM framebuffer,
@@ -1973,7 +1992,6 @@ struct OutputRenderPlan {
     output_id: Option<OutputId>,
     global_bounds: RectI,
     local_origin: (i32, i32),
-    deferred_releases: Vec<DeferredRelease>,
     cursor_animation_delay_msec: Option<u32>,
     frame: FramePlan,
 }
@@ -2012,11 +2030,13 @@ enum SubmittedFrame {
         submission: OutputSubmission,
         damage_blob: Option<u64>,
         cursor_slot: Option<usize>,
+        release_tokens: Vec<BufferReleaseToken>,
     },
     DirectScanout {
         submission: OutputSubmission,
-        framebuffer: DrmFrameBuffer,
+        scanout: ExternalScanoutFb,
         cursor_slot: Option<usize>,
+        cursor_release_tokens: Vec<BufferReleaseToken>,
     },
 }
 
@@ -3553,6 +3573,7 @@ impl Drm {
             output.crtc_powered = false;
             output.in_use.crtc.active = false;
             output.committed_primary_geometry = None;
+            output.pipeline.clear_external_scanout_fbs();
         }
         Ok(())
     }
@@ -3573,6 +3594,7 @@ impl Drm {
                 .ok_or_else(|| "missing DRM output".to_string())?;
             output.crtc_powered = false;
             output.in_use.crtc.active = false;
+            output.pipeline.clear_external_scanout_fbs();
             let pending = output
                 .pending_modeset
                 .take()
@@ -3600,13 +3622,8 @@ impl Drm {
     /// Failed CRTCs are returned so the caller can remove only those outputs.
     pub(crate) fn restore_outputs_in_place(
         &mut self,
-    ) -> Vec<(
-        u32,
-        Result<
-            (Vec<DeferredRelease>, Vec<SubmissionPresentationFeedback>, Option<u64>),
-            OutputRestoreError,
-        >,
-    )> {
+    ) -> Vec<(u32, Result<(Vec<SubmissionPresentationFeedback>, Option<u64>), OutputRestoreError>)>
+    {
         let crtc_ids: Vec<u32> = self
             .outputs
             .iter()
@@ -3622,10 +3639,7 @@ impl Drm {
     fn restore_output(
         &mut self,
         drm_crtc_id: u32,
-    ) -> Result<
-        (Vec<DeferredRelease>, Vec<SubmissionPresentationFeedback>, Option<u64>),
-        OutputRestoreError,
-    > {
+    ) -> Result<(Vec<SubmissionPresentationFeedback>, Option<u64>), OutputRestoreError> {
         self.refresh_retained_output(drm_crtc_id)
             .map_err(OutputRestoreError::Refresh)?;
         self.arm_crtc_restore(drm_crtc_id)
@@ -3635,10 +3649,7 @@ impl Drm {
     fn arm_crtc_restore(
         &mut self,
         drm_crtc_id: u32,
-    ) -> Result<
-        (Vec<DeferredRelease>, Vec<SubmissionPresentationFeedback>, Option<u64>),
-        OutputRestoreError,
-    > {
+    ) -> Result<(Vec<SubmissionPresentationFeedback>, Option<u64>), OutputRestoreError> {
         let mode_blob_id = self.test_crtc_restore(drm_crtc_id)?;
         self.arm_tested_crtc_restore(drm_crtc_id, mode_blob_id)
     }
@@ -3917,10 +3928,7 @@ impl Drm {
         &mut self,
         drm_crtc_id: u32,
         mode_blob_id: u64,
-    ) -> Result<
-        (Vec<DeferredRelease>, Vec<SubmissionPresentationFeedback>, Option<u64>),
-        OutputRestoreError,
-    > {
+    ) -> Result<(Vec<SubmissionPresentationFeedback>, Option<u64>), OutputRestoreError> {
         let configured_mode = self
             .output(drm_crtc_id)
             .map(|output| output.drm_mode)
@@ -4670,6 +4678,7 @@ impl Drm {
         frame_callback_surfaces: Vec<SurfaceKey>,
         presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
         mut cursor_plane: Option<CursorPlaneCandidate>,
+        release_tokens: Vec<BufferReleaseToken>,
         had_effects: bool,
         scene_build_duration: Duration,
         render_started_at: Instant,
@@ -4796,6 +4805,7 @@ impl Drm {
                                 submission,
                                 damage_blob,
                                 cursor_slot: cursor_plane.map(|cursor| cursor.slot),
+                                release_tokens,
                             },
                         );
                         return Ok(SubmittedFrameRegistration {
@@ -5053,6 +5063,7 @@ impl Drm {
                             submission,
                             damage_blob,
                             cursor_slot: cursor_plane.map(|cursor| cursor.slot),
+                            release_tokens,
                         },
                     );
                     return Ok(SubmittedFrameRegistration {
@@ -5113,6 +5124,7 @@ impl Drm {
         frame_callback_surfaces: Vec<SurfaceKey>,
         presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
         mut cursor_plane: Option<CursorPlaneCandidate>,
+        cursor_release_tokens: Vec<BufferReleaseToken>,
         scene_build_duration: Duration,
         _render_started_at: Instant,
         async_flip: bool,
@@ -5189,8 +5201,12 @@ impl Drm {
                     self.output_mut(drm_crtc_id).unwrap().mark_frame_submitted(
                         SubmittedFrame::DirectScanout {
                             submission,
-                            framebuffer: candidate.framebuffer,
+                            scanout: ExternalScanoutFb {
+                                framebuffer: candidate.framebuffer,
+                                release_token: candidate.release_token,
+                            },
                             cursor_slot: cursor_plane.map(|cursor| cursor.slot),
+                            cursor_release_tokens,
                         },
                     );
                     return Ok(SubmittedFrameRegistration {
@@ -5316,8 +5332,12 @@ impl Drm {
             .unwrap()
             .mark_frame_submitted(SubmittedFrame::DirectScanout {
                 submission,
-                framebuffer: candidate.framebuffer,
+                scanout: ExternalScanoutFb {
+                    framebuffer: candidate.framebuffer,
+                    release_token: candidate.release_token,
+                },
                 cursor_slot: cursor_plane.map(|cursor| cursor.slot),
+                cursor_release_tokens,
             });
         Ok(SubmittedFrameRegistration {
             callback_surfaces,
@@ -7487,15 +7507,13 @@ pub fn discard_backend_presentation_feedbacks(
     drm_id: DrmId,
     dispatcher: &mut Dispatcher,
 ) {
-    let (discarded_damage_blobs, in_flight_releases) = {
+    let discarded_damage_blobs = {
         let drm = state.drm.get_mut(drm_id);
         let mut blobs = Vec::with_capacity(drm.outputs.len());
-        let mut releases = Vec::new();
         for output in drm.outputs.values_mut() {
-            releases.extend(output.pipeline.take_in_flight_releases());
             blobs.push(output.take_in_flight_presentation_feedbacks_for_discard().1);
         }
-        (blobs, releases)
+        blobs
     };
     let output_ids = state.output_ids_for_backend(BackendOutputRef::new(drm_id));
     let mut discarded_feedbacks = Vec::new();
@@ -7508,12 +7526,10 @@ pub fn discard_backend_presentation_feedbacks(
             let _ = drm.fd.destroy_property_blob(blob);
         }
     }
-    for release in in_flight_releases {
-        release.resolve(state, dispatcher);
-    }
     if !discarded_feedbacks.is_empty() {
         PresentationSubsystem::dispatch_discarded(dispatcher, &discarded_feedbacks);
     }
+    state.drain_pending_buffer_releases(dispatcher);
 }
 
 impl Model for VisualAnimationPump {
@@ -8192,25 +8208,20 @@ impl DrmOutputModel {
         for out_id in &output_ids {
             dispatcher.dispatch_to(output_scheduler_id(*out_id), OutputSchedulerAction::Disarm);
         }
-        let (already_lost, releases, damage_blobs, drm_fd) =
+        let (already_lost, damage_blobs, drm_fd) =
             if let Some(drm) = state.drm.try_get_mut(self.drm_id) {
                 let already_lost = std::mem::replace(&mut drm.device_lost, true);
-                let mut releases = Vec::new();
                 let mut damage_blobs = Vec::with_capacity(drm.outputs.len());
                 for output in drm.outputs.values_mut() {
-                    let (r, _, b) = output.pipeline.quiesce();
-                    releases.extend(r);
+                    let (_, b) = output.pipeline.quiesce();
                     if let Some(blob) = b {
                         damage_blobs.push(blob);
                     }
                 }
-                (already_lost, releases, damage_blobs, Some(drm.fd.clone()))
+                (already_lost, damage_blobs, Some(drm.fd.clone()))
             } else {
-                (true, Vec::new(), Vec::new(), None)
+                (true, Vec::new(), None)
             };
-        for release in releases {
-            release.resolve(state, dispatcher);
-        }
         if let Some(drm_fd) = drm_fd {
             for blob in damage_blobs {
                 let _ = drm_fd.destroy_property_blob(blob);
@@ -8226,6 +8237,7 @@ impl DrmOutputModel {
         if !already_lost {
             dispatcher.dispatch(crate::udev::UdevAction::DrmDeviceLost { drm_id: self.drm_id });
         }
+        state.drain_pending_buffer_releases(dispatcher);
     }
 
     fn render_frame(
@@ -8279,7 +8291,7 @@ impl DrmOutputModel {
             }
             ready
         };
-        let (failed_releases, rolled_back) = {
+        let rolled_back = {
             if !ready {
                 let waiting_for_flip = state
                     .drm
@@ -8344,7 +8356,6 @@ impl DrmOutputModel {
                 output_id,
                 global_bounds: _,
                 local_origin: _,
-                deferred_releases,
                 cursor_animation_delay_msec,
                 frame,
             } = output_render_plan;
@@ -8419,14 +8430,14 @@ impl DrmOutputModel {
             }
             drm.output_mut(drm_crtc_id)
                 .unwrap()
-                .pipeline
-                .extend_in_flight_releases(deferred_releases);
-            drm.output_mut(drm_crtc_id)
-                .unwrap()
                 .cursor_animation_delay_msec = cursor_animation_delay_msec;
 
             if let Some(candidate) = direct_scanout {
                 let submitted_cursor = cursor_plane.is_some();
+                let cursor_release_tokens = software_cursor_items
+                    .iter()
+                    .filter_map(|item| item.release_token.clone())
+                    .collect();
                 let scanout_geometry = primary_plane_geometry(
                     candidate.bounds.width as u64,
                     candidate.bounds.height as u64,
@@ -8446,6 +8457,7 @@ impl DrmOutputModel {
                     frame_callback_surfaces.clone(),
                     presentation_feedbacks.clone(),
                     cursor_plane.take(),
+                    cursor_release_tokens,
                     scene_build_duration,
                     Instant::now(),
                     tearing_eligible,
@@ -8514,6 +8526,9 @@ impl DrmOutputModel {
                         if !crate::capture::dmabuf_jobs_pending(&state.capture, self.drm_id) {
                             state.drm.get_mut(self.drm_id).prune_capture_targets();
                         }
+                        drop(items);
+                        drop(software_cursor_items);
+                        state.drain_pending_buffer_releases(dispatcher);
                         return;
                     }
                     Err(error) => {
@@ -8554,11 +8569,6 @@ impl DrmOutputModel {
                 && !drm.output(drm_crtc_id).unwrap().has_displayed_cursor_slot()
             {
                 drm.output_mut(drm_crtc_id).unwrap().mark_frame_idle();
-                let releases = drm
-                    .output_mut(drm_crtc_id)
-                    .unwrap()
-                    .pipeline
-                    .take_in_flight_releases();
                 dispatch_submission_frame_callbacks(
                     &frame_callback_surfaces,
                     frame_time_msec,
@@ -8591,7 +8601,7 @@ impl DrmOutputModel {
                         },
                     );
                 }
-                (Some(releases), false)
+                false
             } else {
                 wait_scene_acquires(drm, &items);
                 let recipe = build_output_frame_recipe(&items, &frame_elements, effect_color);
@@ -8640,6 +8650,9 @@ impl DrmOutputModel {
                                         );
                                     },
                                 );
+                                drop(items);
+                                drop(software_cursor_items);
+                                state.drain_pending_buffer_releases(dispatcher);
                                 return;
                             }
                         }
@@ -8731,6 +8744,11 @@ impl DrmOutputModel {
                     cursor_plane.as_ref(),
                     Instant::now(),
                 );
+                let release_tokens = items
+                    .iter()
+                    .chain(software_cursor_items.iter())
+                    .filter_map(|item| item.release_token.clone())
+                    .collect();
                 let submit_result = kms_submit::submit_render_buffer(
                     drm,
                     drm_crtc_id,
@@ -8741,6 +8759,7 @@ impl DrmOutputModel {
                     frame_callback_surfaces,
                     presentation_feedbacks.clone(),
                     cursor_plane,
+                    release_tokens,
                     recipe.has_effects(),
                     scene_build_duration,
                     render_started_at,
@@ -8811,6 +8830,9 @@ impl DrmOutputModel {
                                                     );
                                                 },
                                             );
+                                            drop(fallback_plan.items);
+                                            drop(fallback_plan.software_cursor_items);
+                                            state.drain_pending_buffer_releases(dispatcher);
                                             return;
                                         }
                                     }
@@ -8823,6 +8845,12 @@ impl DrmOutputModel {
                                 None,
                                 Instant::now(),
                             );
+                            let fallback_release_tokens = fallback_plan
+                                .items
+                                .iter()
+                                .chain(fallback_plan.software_cursor_items.iter())
+                                .filter_map(|item| item.release_token.clone())
+                                .collect();
                             match kms_submit::submit_render_buffer(
                                 drm,
                                 drm_crtc_id,
@@ -8833,6 +8861,7 @@ impl DrmOutputModel {
                                 fallback_plan.frame_callback_surfaces,
                                 fallback_plan.presentation_feedbacks.clone(),
                                 None,
+                                fallback_release_tokens,
                                 fallback_recipe.has_effects(),
                                 scene_build_duration,
                                 render_started_at,
@@ -8888,7 +8917,7 @@ impl DrmOutputModel {
                                             watchdog_deadline,
                                         },
                                     );
-                                    (None, false)
+                                    false
                                 }
                                 Err(fallback_error) => {
                                     dispatch_gamma_control_failed_if_pending(
@@ -8955,7 +8984,7 @@ impl DrmOutputModel {
                                         "Could not submit DRM frame after software cursor fallback: {:?}",
                                         fallback_error
                                     );
-                                    (None, rolled_back)
+                                    rolled_back
                                 }
                             }
                         } else {
@@ -9014,7 +9043,7 @@ impl DrmOutputModel {
                                 },
                             );
                             log::error!("Could not submit DRM frame: {:?}", error);
-                            (None, rolled_back)
+                            rolled_back
                         }
                     } else {
                         dispatch_gamma_control_failed_if_pending(
@@ -9066,7 +9095,7 @@ impl DrmOutputModel {
                             },
                         );
                         log::error!("Could not submit DRM frame: {:?}", error);
-                        (None, rolled_back)
+                        rolled_back
                     }
                 } else {
                     let registration = submit_result.expect("submit result already checked");
@@ -9117,16 +9146,11 @@ impl DrmOutputModel {
                         output_scheduler_id(self.output_id),
                         OutputSchedulerAction::PipelineBlocked { watchdog_deadline },
                     );
-                    (None, false)
+                    false
                 }
             }
         };
 
-        if let Some(releases) = failed_releases {
-            for release in releases {
-                release.resolve(state, dispatcher);
-            }
-        }
         if rolled_back {
             log::warn!("rolled back failed modeset on output {:?}", self.output_id);
             let changed_outputs = sync_output_nodes_for_backend(state, self.drm_id);
@@ -9142,6 +9166,7 @@ impl DrmOutputModel {
         if !crate::capture::dmabuf_jobs_pending(&state.capture, self.drm_id) {
             state.drm.get_mut(self.drm_id).prune_capture_targets();
         }
+        state.drain_pending_buffer_releases(dispatcher);
     }
 
     fn handle_flip_complete(
@@ -9176,21 +9201,12 @@ impl DrmOutputModel {
             );
             return;
         }
-        let (releases, cursor_animation_delay_msec) = {
-            let drm = state.drm.get_mut(self.drm_id);
-            let releases = drm
-                .output_mut(drm_crtc_id)
-                .unwrap()
-                .pipeline
-                .take_in_flight_releases();
-            let cursor_animation_delay_msec =
-                drm.output(drm_crtc_id).unwrap().cursor_animation_delay_msec;
-            (releases, cursor_animation_delay_msec)
-        };
-
-        for release in releases {
-            release.resolve(state, dispatcher);
-        }
+        let cursor_animation_delay_msec = state
+            .drm
+            .get(self.drm_id)
+            .output(drm_crtc_id)
+            .unwrap()
+            .cursor_animation_delay_msec;
         let refresh_is_constant = state
             .outputs
             .try_get(self.output_id)
@@ -9273,6 +9289,7 @@ impl DrmOutputModel {
             OutputSchedulerAction::ScheduleAnimation { delay_msec: cursor_animation_delay_msec },
         );
         resync_power_after_flip(state, dispatcher, self.drm_id, self.output_id);
+        state.drain_pending_buffer_releases(dispatcher);
     }
 
     fn handle_flip_watchdog(&mut self, state: &mut State, dispatcher: &mut Dispatcher) {
@@ -9339,13 +9356,12 @@ impl DrmOutputModel {
             crate::output_power::PowerStep::TurnOn => {
                 let result = state.drm.get_mut(self.drm_id).arm_crtc_restore(drm_crtc_id);
                 match result {
-                    Ok((releases, feedbacks, damage_blob)) => {
+                    Ok((feedbacks, damage_blob)) => {
                         settle_pipeline_reset(
                             state,
                             dispatcher,
                             self.drm_id,
                             self.output_id,
-                            releases,
                             feedbacks,
                             damage_blob,
                         );
@@ -9368,7 +9384,10 @@ impl DrmOutputModel {
                 );
                 let result = state.drm.get_mut(self.drm_id).power_off_output(drm_crtc_id);
                 match result {
-                    Ok(()) => log::info!("output {:?}: CRTC powered off", self.output_id),
+                    Ok(()) => {
+                        state.drain_pending_buffer_releases(dispatcher);
+                        log::info!("output {:?}: CRTC powered off", self.output_id);
+                    }
                     Err(error) => {
                         log::warn!("output {:?}: power off failed: {error}", self.output_id);
                         crate::output_power::set_output_power(
@@ -9442,19 +9461,11 @@ pub(crate) fn resume_drm_backend(
     let mut failed = Vec::new();
     for (crtc_id, result) in results {
         match result {
-            Ok((releases, feedbacks, damage_blob)) => {
+            Ok((feedbacks, damage_blob)) => {
                 let Some(output_id) = state.output_id_for_drm_crtc(drm_id, crtc_id) else {
                     continue;
                 };
-                settle_pipeline_reset(
-                    state,
-                    dispatcher,
-                    drm_id,
-                    output_id,
-                    releases,
-                    feedbacks,
-                    damage_blob,
-                );
+                settle_pipeline_reset(state, dispatcher, drm_id, output_id, feedbacks, damage_blob);
                 // The restore above already armed this CRTC, so the output is lit.
                 // Set the wanted state directly: a SyncPower here could resume the
                 // frame clock before the DRM fd is confirmed. confirm_ready_outputs
@@ -9488,13 +9499,13 @@ pub(crate) fn quiesce_output(
     let Some(drm_crtc_id) = state.output_crtc_id(output_id) else {
         return;
     };
-    let (releases, feedbacks, damage_blob) = {
+    let (feedbacks, damage_blob) = {
         let Some(output) = state.drm.get_mut(drm_id).output_mut(drm_crtc_id) else {
             return;
         };
         output.pipeline.quiesce()
     };
-    settle_pipeline_reset(state, dispatcher, drm_id, output_id, releases, feedbacks, damage_blob);
+    settle_pipeline_reset(state, dispatcher, drm_id, output_id, feedbacks, damage_blob);
 }
 
 /// The user wants this output on and its CRTC is on (or turns on with the next commit).
@@ -9637,7 +9648,7 @@ pub(crate) fn reactivate_output(
         discard_reactivation(state, output_id, mode_blob_id);
         return Err("backend disappeared".to_string());
     }
-    let (releases, feedbacks, damage_blob) = {
+    let (feedbacks, damage_blob) = {
         // `arm_tested_crtc_restore` destroys the blob itself on its own errors.
         let drm = state
             .drm
@@ -9651,7 +9662,7 @@ pub(crate) fn reactivate_output(
         }
         reset
     };
-    settle_pipeline_reset(state, dispatcher, drm_id, output_id, releases, feedbacks, damage_blob);
+    settle_pipeline_reset(state, dispatcher, drm_id, output_id, feedbacks, damage_blob);
     dispatcher.dispatch_to(output_scheduler_id(output_id), OutputSchedulerAction::Restored);
     Ok(())
 }
@@ -9673,7 +9684,9 @@ pub(crate) fn deactivate_output(
         .drm
         .try_get_mut(drm_id)
         .ok_or_else(|| "backend disappeared".to_string())?
-        .deactivate_output_crtc(drm_crtc_id)
+        .deactivate_output_crtc(drm_crtc_id)?;
+    state.drain_pending_buffer_releases(dispatcher);
+    Ok(())
 }
 
 /// Rollback of a disable (the output is still enabled in `State`): relight it now,
@@ -9706,13 +9719,10 @@ fn settle_pipeline_reset(
     dispatcher: &mut Dispatcher,
     drm_id: DrmId,
     output_id: OutputId,
-    releases: Vec<DeferredRelease>,
     feedbacks: Vec<SubmissionPresentationFeedback>,
     damage_blob: Option<u64>,
 ) {
-    for release in releases {
-        release.resolve(state, dispatcher);
-    }
+    state.drain_pending_buffer_releases(dispatcher);
     if feedbacks.is_empty() && damage_blob.is_none() {
         return;
     }
@@ -9740,14 +9750,13 @@ fn collect_protected_scene(
     drm_crtc_id: u32,
     output_id: OutputId,
     global_bounds: RectI,
-) -> (Vec<SceneItem>, Vec<RecordedFrameElement>, Vec<DeferredRelease>) {
+) -> (Vec<SceneItem>, Vec<RecordedFrameElement>) {
     let red = matches!(state.session_lock.blank(), Some(crate::session_lock::LockBlank::Red));
     let blank = {
         let drm = state.drm.get_mut(drm_id);
         lock_blank_item(drm, global_bounds, red)
     };
     let mut snapshots = Vec::new();
-    let mut retired_candidates = Vec::new();
     if state.session_lock.shows_lock_surface(output_id) {
         if let Some(root) = state
             .session_lock
@@ -9760,7 +9769,6 @@ fn collect_protected_scene(
                 root,
                 global_bounds.x,
                 global_bounds.y,
-                &mut retired_candidates,
                 &mut snapshots,
             );
         }
@@ -9798,11 +9806,7 @@ fn collect_protected_scene(
         );
     }
     push_scene_item_frame_elements(&mut frame_elements, surface_start..items.len());
-    let deferred_releases = retired_candidates
-        .into_iter()
-        .map(|retired| DeferredRelease::from_candidate(retired))
-        .collect();
-    (items, frame_elements, deferred_releases)
+    (items, frame_elements)
 }
 
 fn lock_blank_item(drm: &mut Drm, bounds: RectI, red: bool) -> Option<SceneItem> {
@@ -9836,6 +9840,7 @@ fn lock_blank_item(drm: &mut Drm, bounds: RectI, red: bool) -> Option<SceneItem>
         color: None,
         scanout_candidate: false,
         presentation_feedbacks: Vec::new(),
+        release_token: None,
     })
 }
 
@@ -9844,18 +9849,9 @@ fn collect_lock_surface_snapshots(
     surface: Resolved<WlSurfaceId>,
     base_x: i32,
     base_y: i32,
-    retired_candidates: &mut Vec<RetiredBufferCandidate>,
     snapshots: &mut Vec<crate::wayland_objects::wl_surface::SurfaceRenderState>,
 ) {
-    collect_lock_surface_snapshots_bounded(
-        state,
-        surface,
-        base_x,
-        base_y,
-        retired_candidates,
-        snapshots,
-        0,
-    );
+    collect_lock_surface_snapshots_bounded(state, surface, base_x, base_y, snapshots, 0);
 }
 
 fn collect_lock_surface_snapshots_bounded(
@@ -9863,7 +9859,6 @@ fn collect_lock_surface_snapshots_bounded(
     surface: Resolved<WlSurfaceId>,
     base_x: i32,
     base_y: i32,
-    retired_candidates: &mut Vec<RetiredBufferCandidate>,
     snapshots: &mut Vec<crate::wayland_objects::wl_surface::SurfaceRenderState>,
     depth: usize,
 ) {
@@ -9876,7 +9871,6 @@ fn collect_lock_surface_snapshots_bounded(
     }
     let (stack, mut surface_state) = {
         let surface_obj = surface.ref_mut(state);
-        retired_candidates.extend(surface_obj.take_retired_buffers());
         let Some(surface_state) = surface_obj.take_render_state_at(surface, base_x, base_y) else {
             return;
         };
@@ -9897,7 +9891,6 @@ fn collect_lock_surface_snapshots_bounded(
                 child_surface_id,
                 child_base.0,
                 child_base.1,
-                retired_candidates,
                 snapshots,
                 depth + 1,
             );
@@ -9913,7 +9906,6 @@ fn collect_surface_snapshots(
     base_x: i32,
     base_y: i32,
     inherit_root_clip: bool,
-    retired_candidates: &mut Vec<RetiredBufferCandidate>,
     snapshots: &mut Vec<crate::wayland_objects::wl_surface::SurfaceRenderState>,
 ) {
     collect_surface_snapshots_bounded(
@@ -9922,7 +9914,6 @@ fn collect_surface_snapshots(
         base_x,
         base_y,
         inherit_root_clip,
-        retired_candidates,
         snapshots,
         0,
     );
@@ -9934,7 +9925,6 @@ fn collect_surface_snapshots_bounded(
     base_x: i32,
     base_y: i32,
     inherit_root_clip: bool,
-    retired_candidates: &mut Vec<RetiredBufferCandidate>,
     snapshots: &mut Vec<crate::wayland_objects::wl_surface::SurfaceRenderState>,
     depth: usize,
 ) {
@@ -9947,7 +9937,6 @@ fn collect_surface_snapshots_bounded(
     }
     let (stack, mut surface_state) = {
         let surface_obj = surface.ref_mut(state);
-        retired_candidates.extend(surface_obj.take_retired_buffers());
         let Some(surface_state) = surface_obj.take_render_state_at(surface, base_x, base_y) else {
             return;
         };
@@ -9970,7 +9959,6 @@ fn collect_surface_snapshots_bounded(
                 child_base.0,
                 child_base.1,
                 inherit_root_clip,
-                retired_candidates,
                 snapshots,
                 depth + 1,
             );
@@ -9988,7 +9976,6 @@ fn collect_surface_snapshots_bounded(
             popup_x,
             popup_y,
             false,
-            retired_candidates,
             snapshots,
             depth + 1,
         );
@@ -10207,6 +10194,7 @@ fn collect_named_cursor_render_item(
                     color: None,
                     scanout_candidate: false,
                     presentation_feedbacks: Vec::new(),
+                    release_token: None,
                 },
                 next_frame_in_msec,
             ))
@@ -10330,7 +10318,6 @@ fn append_secondary_seat_cursors(
     output_color: &ImageDescription,
     items: &mut Vec<SceneItem>,
     frame_elements: &mut Vec<RecordedFrameElement>,
-    retired_candidates: &mut Vec<RetiredBufferCandidate>,
 ) -> Option<u32> {
     let mut next_frame_in_msec: Option<u32> = None;
     for seat in secondary_cursor_seats(state) {
@@ -10343,7 +10330,6 @@ fn append_secondary_seat_cursors(
             frame_time_msec,
             output_scale,
             output_color,
-            retired_candidates,
         );
         // Every item of another seat's cursor gets that seat's key: a named
         // cursor (key `Cursor`) and a client cursor surface (key
@@ -10667,6 +10653,7 @@ fn push_scene_items_from_snapshots(
             color,
             scanout_candidate,
             presentation_feedbacks: surface_state.presentation_feedbacks,
+            release_token: surface_state.release_token,
         });
     }
 }
@@ -10849,7 +10836,6 @@ fn append_overlay_items(
 fn collect_cursor_surface_snapshots(
     state: &mut crate::state::State,
     seat: crate::seats::SeatId,
-    retired_candidates: &mut Vec<RetiredBufferCandidate>,
 ) -> Vec<crate::wayland_objects::wl_surface::SurfaceRenderState> {
     let (pointer_x, pointer_y) = state.seats[seat].pointer_position();
     let Some(CursorSourceRef::Surface { cursor, .. }) = state.seats[seat].visible_cursor_source()
@@ -10866,15 +10852,7 @@ fn collect_cursor_surface_snapshots(
     let base_x = pointer_x.round() as i32 - cursor.hotspot_x - root_x;
     let base_y = pointer_y.round() as i32 - cursor.hotspot_y - root_y;
     let mut snapshots = Vec::new();
-    collect_surface_snapshots(
-        state,
-        cursor.surface,
-        base_x,
-        base_y,
-        true,
-        retired_candidates,
-        &mut snapshots,
-    );
+    collect_surface_snapshots(state, cursor.surface, base_x, base_y, true, &mut snapshots);
     snapshots
 }
 
@@ -10887,7 +10865,6 @@ fn collect_software_cursor_items(
     frame_time_msec: u32,
     output_scale: crate::state::FractionalScale,
     output_color: &ImageDescription,
-    retired_candidates: &mut Vec<RetiredBufferCandidate>,
 ) -> (Vec<SceneItem>, Option<u32>) {
     if let Some((item, next_frame_in_msec)) = collect_named_cursor_render_item(
         state,
@@ -10902,7 +10879,7 @@ fn collect_software_cursor_items(
     if !matches!(state.seats[seat].visible_cursor_source(), Some(CursorSourceRef::Surface { .. })) {
         return (Vec::new(), None);
     }
-    let cursor_snapshots = collect_cursor_surface_snapshots(state, seat, retired_candidates);
+    let cursor_snapshots = collect_cursor_surface_snapshots(state, seat);
     let (objects, drm_map) = (&mut state.objects, &mut state.drm);
     let drm = drm_map.get_mut(drm_id);
     let drm_fd = drm.fd();
@@ -11765,6 +11742,7 @@ fn append_closing_snapshots(
             color: None,
             scanout_candidate: false,
             presentation_feedbacks: Vec::new(),
+            release_token: None,
         });
         frame_elements
             .push(RecordedFrameElement::Texture { phase: FramePhase::Content, item_index });
@@ -11806,14 +11784,11 @@ fn collect_render_items_for_output_view(
     Vec<SceneItem>,
     Vec<SceneItem>,
     Vec<RecordedFrameElement>,
-    Vec<DeferredRelease>,
     Option<CursorPlaneCandidate>,
     Option<u32>,
 ) {
     let mut items = Vec::new();
     let mut frame_elements = Vec::new();
-    let mut deferred_releases = Vec::new();
-    let mut retired_candidates = Vec::new();
     let mut cursor_animation_delay_msec = None;
     let mut content_entries = Vec::new();
     let mut rendered_content = false;
@@ -11837,7 +11812,6 @@ fn collect_render_items_for_output_view(
                 &content_entries,
                 &mut items,
                 &mut frame_elements,
-                &mut retired_candidates,
             );
             rendered_content = true;
             content_entries.clear();
@@ -11853,7 +11827,6 @@ fn collect_render_items_for_output_view(
             &output_color,
             &mut items,
             &mut frame_elements,
-            &mut retired_candidates,
         );
     }
     if !rendered_content {
@@ -11867,7 +11840,6 @@ fn collect_render_items_for_output_view(
             &content_entries,
             &mut items,
             &mut frame_elements,
-            &mut retired_candidates,
         );
     }
     collect_overlay_render_items(
@@ -11878,7 +11850,6 @@ fn collect_render_items_for_output_view(
         output_bounds,
         &mut items,
         &mut frame_elements,
-        &mut retired_candidates,
     );
     let secondary_cursor_delay_msec = append_secondary_seat_cursors(
         state,
@@ -11890,7 +11861,6 @@ fn collect_render_items_for_output_view(
         &output_color,
         &mut items,
         &mut frame_elements,
-        &mut retired_candidates,
     );
 
     // seat0 draws its cursor only while it has a pointer (see `seat0_draws_cursor`).
@@ -11928,7 +11898,6 @@ fn collect_render_items_for_output_view(
             frame_time_msec,
             output_scale,
             &output_color,
-            &mut retired_candidates,
         )
     } else {
         (Vec::new(), None)
@@ -11941,18 +11910,7 @@ fn collect_render_items_for_output_view(
         (current, delay) => current.or(delay),
     };
 
-    for retired in retired_candidates {
-        deferred_releases.push(DeferredRelease::from_candidate(retired));
-    }
-
-    (
-        items,
-        software_cursor_items,
-        frame_elements,
-        deferred_releases,
-        cursor_plane,
-        cursor_animation_delay_msec,
-    )
+    (items, software_cursor_items, frame_elements, cursor_plane, cursor_animation_delay_msec)
 }
 
 /// Everything drawn above windows and layers and below the software
@@ -11967,7 +11925,6 @@ fn collect_overlay_render_items(
     output_bounds: RectI,
     items: &mut Vec<SceneItem>,
     frame_elements: &mut Vec<RecordedFrameElement>,
-    retired_candidates: &mut Vec<RetiredBufferCandidate>,
 ) {
     // While locking/locked the desktop is hidden; no overlay may show.
     if state.session_lock.input_gated() {
@@ -11981,7 +11938,6 @@ fn collect_overlay_render_items(
             output_id,
             output_bounds,
             items,
-            retired_candidates,
         );
         for seat in state.seats.ids() {
             collect_dnd_render_items(
@@ -11992,7 +11948,6 @@ fn collect_overlay_render_items(
                 output_id,
                 output_bounds,
                 items,
-                retired_candidates,
             );
         }
     });
@@ -12005,7 +11960,6 @@ fn collect_input_popup_render_items(
     output_id: OutputId,
     output_bounds: RectI,
     items: &mut Vec<SceneItem>,
-    retired_candidates: &mut Vec<RetiredBufferCandidate>,
 ) {
     let popups: Vec<_> = state
         .seats
@@ -12033,15 +11987,7 @@ fn collect_input_popup_render_items(
             continue;
         }
         let mut snapshots = Vec::new();
-        collect_surface_snapshots(
-            state,
-            popup.surface,
-            base_x,
-            base_y,
-            true,
-            retired_candidates,
-            &mut snapshots,
-        );
+        collect_surface_snapshots(state, popup.surface, base_x, base_y, true, &mut snapshots);
         let output_scale = output_fractional_scale(state, output_id);
         let (objects, drm_map) = (&mut state.objects, &mut state.drm);
         let drm = drm_map.get_mut(drm_id);
@@ -12073,7 +12019,6 @@ fn collect_dnd_render_items(
     output_id: OutputId,
     output_bounds: RectI,
     items: &mut Vec<SceneItem>,
-    retired_candidates: &mut Vec<RetiredBufferCandidate>,
 ) {
     let Some(drag) = state.seats[seat].active_drag() else {
         return;
@@ -12104,15 +12049,7 @@ fn collect_dnd_render_items(
         return;
     }
     let mut snapshots = Vec::new();
-    collect_surface_snapshots(
-        state,
-        root_surface,
-        base_x,
-        base_y,
-        true,
-        retired_candidates,
-        &mut snapshots,
-    );
+    collect_surface_snapshots(state, root_surface, base_x, base_y, true, &mut snapshots);
     let output_scale = output_fractional_scale(state, output_id);
     let output_color = output_color_description(state, output_id);
     let (objects, drm_map) = (&mut state.objects, &mut state.drm);
@@ -12437,7 +12374,6 @@ fn render_workspace_content(
     entries: &[&ComposedEntry],
     items: &mut Vec<SceneItem>,
     frame_elements: &mut Vec<RecordedFrameElement>,
-    retired_candidates: &mut Vec<RetiredBufferCandidate>,
 ) {
     let output_scale = output_fractional_scale(state, output_id);
     let workspace_order = crate::scene::visibility::output_workspace_ids(
@@ -12468,7 +12404,6 @@ fn render_workspace_content(
                 output_color,
                 items,
                 frame_elements,
-                retired_candidates,
             );
         }
         append_closing_snapshots(
@@ -12504,7 +12439,6 @@ fn render_workspace_content(
             output_color,
             items,
             frame_elements,
-            retired_candidates,
         );
     }
     append_closing_snapshots(
@@ -12529,7 +12463,6 @@ fn render_composed_entry(
     output_color: &ImageDescription,
     items: &mut Vec<SceneItem>,
     frame_elements: &mut Vec<RecordedFrameElement>,
-    retired_candidates: &mut Vec<RetiredBufferCandidate>,
 ) {
     if !entry.participates_in_render || motion.alpha == 0 {
         return;
@@ -12571,7 +12504,7 @@ fn render_composed_entry(
         push_root_surface_effect_elements(frame_elements, visual_state, FramePhase::UnderWindow);
     }
     let mut snapshots = Vec::new();
-    collect_surface_snapshots(state, root_surface, 0, 0, true, retired_candidates, &mut snapshots);
+    collect_surface_snapshots(state, root_surface, 0, 0, true, &mut snapshots);
     let client_blur = client_blur_for_snapshots(state, &snapshots, visual_state);
     let (objects, drm_map) = (&mut state.objects, &mut state.drm);
     let drm = drm_map.get_mut(drm_id);
@@ -13913,6 +13846,7 @@ mod window_animation_tests {
             color: None,
             scanout_candidate: false,
             presentation_feedbacks: Vec::new(),
+            release_token: None,
         }];
         let mut elements = vec![super::RecordedFrameElement::Effect {
             phase: super::FramePhase::Overlay,
@@ -14364,7 +14298,6 @@ mod closing_capture_tests {
             &[],
             &mut items,
             &mut elements,
-            &mut Vec::new(),
         );
 
         assert!(
@@ -14443,7 +14376,6 @@ mod closing_capture_tests {
             &[],
             &mut items,
             &mut elements,
-            &mut Vec::new(),
         );
         let drawn = items
             .iter()
@@ -14681,6 +14613,7 @@ mod render_recipe_tests {
             color: None,
             scanout_candidate: false,
             presentation_feedbacks: Vec::new(),
+            release_token: None,
         }];
 
         let render_item = scene_item_to_texture_element(&items[0]);
@@ -14735,6 +14668,7 @@ mod render_recipe_tests {
             color: None,
             scanout_candidate: false,
             presentation_feedbacks: Vec::new(),
+            release_token: None,
         }];
 
         let render_item = scene_item_to_texture_element(&items[0]);
@@ -14829,6 +14763,7 @@ mod render_recipe_tests {
             color: None,
             scanout_candidate: false,
             presentation_feedbacks: Vec::new(),
+            release_token: None,
         }];
 
         let render_item = scene_item_to_texture_element(&items[0]);
@@ -14984,6 +14919,7 @@ mod render_recipe_tests {
             color: None,
             scanout_candidate: false,
             presentation_feedbacks: Vec::new(),
+            release_token: None,
         }];
         let mut frame_elements = Vec::new();
         super::push_scene_items_with_client_blur(
@@ -15055,6 +14991,7 @@ mod render_recipe_tests {
             color: None,
             scanout_candidate: false,
             presentation_feedbacks: Vec::new(),
+            release_token: None,
         }
     }
 
@@ -15220,6 +15157,7 @@ mod render_recipe_tests {
                 color: None,
                 scanout_candidate: false,
                 presentation_feedbacks: Vec::new(),
+                release_token: None,
             },
             SceneItem {
                 state: SceneItemState {
@@ -15255,6 +15193,7 @@ mod render_recipe_tests {
                 color: None,
                 scanout_candidate: false,
                 presentation_feedbacks: Vec::new(),
+                release_token: None,
             },
         ];
         let frame_elements = vec![
@@ -15441,6 +15380,7 @@ mod render_recipe_tests {
             color: None,
             scanout_candidate: false,
             presentation_feedbacks: Vec::new(),
+            release_token: None,
         }];
         let mut frame_elements = vec![
             RecordedFrameElement::Effect {
@@ -15612,6 +15552,7 @@ mod presentation_timing_tests {
             color: None,
             scanout_candidate: false,
             presentation_feedbacks: feedbacks,
+            release_token: None,
         }
     }
 
@@ -16937,18 +16878,9 @@ mod surface_tree_render_tests {
             assert!(root_surface.apply_pending_tree_state(&mut state));
         }
 
-        let mut retired = Vec::new();
         let mut snapshots = Vec::new();
         let root_resolved = root(&state, root_object_id);
-        collect_surface_snapshots(
-            &mut state,
-            root_resolved,
-            0,
-            0,
-            true,
-            &mut retired,
-            &mut snapshots,
-        );
+        collect_surface_snapshots(&mut state, root_resolved, 0, 0, true, &mut snapshots);
 
         let ids: Vec<_> = snapshots
             .iter()
@@ -16999,18 +16931,9 @@ mod surface_tree_render_tests {
             assert!(root_surface.apply_pending_tree_state(&mut state));
         }
 
-        let mut retired = Vec::new();
         let mut snapshots = Vec::new();
         let root_resolved = root(&state, root_object_id);
-        collect_surface_snapshots(
-            &mut state,
-            root_resolved,
-            0,
-            0,
-            true,
-            &mut retired,
-            &mut snapshots,
-        );
+        collect_surface_snapshots(&mut state, root_resolved, 0, 0, true, &mut snapshots);
         let ids: Vec<_> = snapshots
             .iter()
             .map(|snapshot| snapshot.buffer.object.object_id())
@@ -17071,18 +16994,9 @@ mod surface_tree_render_tests {
             assert!(child_surface.apply_pending_tree_state(&mut state));
         }
 
-        let mut retired = Vec::new();
         let mut snapshots = Vec::new();
         let root_resolved = root(&state, root_object_id);
-        collect_surface_snapshots(
-            &mut state,
-            root_resolved,
-            0,
-            0,
-            true,
-            &mut retired,
-            &mut snapshots,
-        );
+        collect_surface_snapshots(&mut state, root_resolved, 0, 0, true, &mut snapshots);
 
         let positions: Vec<_> = snapshots
             .iter()
@@ -17135,11 +17049,7 @@ mod surface_tree_render_tests {
             3,
             4,
         );
-        let snapshots = collect_cursor_surface_snapshots(
-            &mut state,
-            crate::seats::SeatId::SEAT0,
-            &mut Vec::new(),
-        );
+        let snapshots = collect_cursor_surface_snapshots(&mut state, crate::seats::SeatId::SEAT0);
 
         let ids: Vec<_> = snapshots
             .iter()
@@ -17278,9 +17188,8 @@ mod surface_tree_render_tests {
             .unwrap()
             .add_popup_child(nested_popup);
 
-        let mut retired = Vec::new();
         let mut snapshots = Vec::new();
-        collect_surface_snapshots(&mut state, parent_wl, 0, 0, true, &mut retired, &mut snapshots);
+        collect_surface_snapshots(&mut state, parent_wl, 0, 0, true, &mut snapshots);
 
         let positions: Vec<_> = snapshots
             .iter()
@@ -17340,17 +17249,8 @@ mod surface_tree_render_tests {
         }
 
         let root_resolved = root(&state, object_ids[0]);
-        let mut retired = Vec::new();
         let mut snapshots = Vec::new();
-        collect_surface_snapshots(
-            &mut state,
-            root_resolved,
-            0,
-            0,
-            true,
-            &mut retired,
-            &mut snapshots,
-        );
+        collect_surface_snapshots(&mut state, root_resolved, 0, 0, true, &mut snapshots);
         assert_eq!(snapshots.len(), MAX_SURFACE_TREE_DEPTH + 1);
 
         let first_child = root(&state, object_ids[1]);
@@ -18063,6 +17963,7 @@ mod overlay_tests {
             color: None,
             scanout_candidate: false,
             presentation_feedbacks: Vec::new(),
+            release_token: None,
         }
     }
 
@@ -18165,7 +18066,6 @@ mod overlay_tests {
             .set_phase_for_tests(crate::session_lock::SessionLockPhase::Locked);
         let mut items = Vec::new();
         let mut frame_elements = Vec::new();
-        let mut retired_candidates = Vec::new();
         let bounds = RectI::new(0, 0, 100, 100).unwrap();
 
         super::collect_overlay_render_items(
@@ -18176,7 +18076,6 @@ mod overlay_tests {
             bounds,
             &mut items,
             &mut frame_elements,
-            &mut retired_candidates,
         );
 
         assert!(items.is_empty());

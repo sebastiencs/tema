@@ -4203,6 +4203,7 @@ impl<'a> ClientDispatcher<'a> {
         while let Some(action) = self.post_actions.pop_front() {
             action.execute(client, state, self);
         }
+        state.drain_pending_buffer_releases(self.dispatcher);
     }
 
     /// `wl_display` singleton id is always `1` in this compositor.
@@ -4556,7 +4557,7 @@ impl Model for Client {
                 use crate::wayland_objects::wl_display::WlDisplay;
                 let display = WlDisplay::default();
                 for callback in callbacks {
-                    if !self.contains_object(callback.wayland_id(), state) {
+                    if !callback.exists(state) {
                         continue;
                     }
                     callback.rref(state).done(0, &mut dispatcher);
@@ -4924,6 +4925,7 @@ impl Model for Client {
             }
         };
 
+        state.drain_pending_buffer_releases(&mut dispatcher);
         Ok(())
     }
 }

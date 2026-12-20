@@ -1,8 +1,8 @@
 use std::{collections::VecDeque, time::Instant};
 
 use super::{
-    CompletedSubmission, DamageRegion, DeferredRelease, DrmFrameBuffer, OutputSubmission, RectI,
-    RenderBuffer, SceneItemState, SubmissionPresentationFeedback, SubmittedFrame, SurfaceKey,
+    CompletedSubmission, DamageRegion, ExternalScanoutFb, OutputSubmission, RectI, RenderBuffer,
+    SceneItemState, SubmissionPresentationFeedback, SubmittedFrame, SurfaceKey,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -29,7 +29,6 @@ struct OutputPipelineCore {
     phase: PipelinePhase,
     displayed_buffer_index: usize,
     render_buffer_index: usize,
-    in_flight_releases: Vec<DeferredRelease>,
     present_count: u64,
     damage_history: VecDeque<DamageRegion>,
     last_scene: Vec<SceneItemState>,
@@ -38,8 +37,8 @@ struct OutputPipelineCore {
     commits_stopped: bool,
     rendered_buffer_present_id: [Option<u64>; 2],
     in_flight_frame: Option<SubmittedFrame>,
-    displayed_external_fb: Option<DrmFrameBuffer>,
-    retiring_external_fb: Option<DrmFrameBuffer>,
+    displayed_external_fb: Option<ExternalScanoutFb>,
+    retiring_external_fb: Option<ExternalScanoutFb>,
     displayed_cursor_slot: Option<usize>,
     retiring_cursor_slot: Option<usize>,
     next_submission_id: u64,
@@ -86,7 +85,6 @@ impl OutputPipeline {
                 phase: PipelinePhase::Idle,
                 displayed_buffer_index: 0,
                 render_buffer_index: 1,
-                in_flight_releases: Vec::new(),
                 present_count: 0,
                 damage_history: VecDeque::new(),
                 last_scene: Vec::new(),
@@ -197,12 +195,8 @@ impl OutputPipeline {
         self.core.waiting_for_flip_since
     }
 
-    pub(super) fn extend_in_flight_releases(&mut self, releases: Vec<DeferredRelease>) {
-        self.core.extend_in_flight_releases(releases);
-    }
-
-    pub(super) fn take_in_flight_releases(&mut self) -> Vec<DeferredRelease> {
-        self.core.take_in_flight_releases()
+    pub(super) fn clear_external_scanout_fbs(&mut self) {
+        self.core.clear_external_scanout_fbs();
     }
 
     pub(super) fn allocate_submission_id(&mut self) -> u64 {
@@ -266,17 +260,14 @@ impl OutputPipeline {
 
     pub(super) fn reset_after_session_resume(
         &mut self,
-    ) -> (Vec<DeferredRelease>, Vec<SubmissionPresentationFeedback>, Option<u64>) {
-        let releases = self.take_in_flight_releases();
+    ) -> (Vec<SubmissionPresentationFeedback>, Option<u64>) {
         let (feedbacks, damage_blob) = self.take_in_flight_presentation_feedbacks_for_discard();
         self.mark_render_failed();
-        (releases, feedbacks, damage_blob)
+        (feedbacks, damage_blob)
     }
 
     /// Stop new commits, drop in-flight bookkeeping, and keep the next frame full.
-    pub(super) fn quiesce(
-        &mut self,
-    ) -> (Vec<DeferredRelease>, Vec<SubmissionPresentationFeedback>, Option<u64>) {
+    pub(super) fn quiesce(&mut self) -> (Vec<SubmissionPresentationFeedback>, Option<u64>) {
         self.core.commits_stopped = true;
         self.reset_after_session_resume()
     }
@@ -301,8 +292,8 @@ impl OutputPipelineCore {
 
     fn mark_render_failed(&mut self) {
         match self.in_flight_frame.take() {
-            Some(SubmittedFrame::DirectScanout { framebuffer, cursor_slot, .. }) => {
-                self.displayed_external_fb = Some(framebuffer);
+            Some(SubmittedFrame::DirectScanout { scanout, cursor_slot, .. }) => {
+                self.displayed_external_fb = Some(scanout);
                 if self.displayed_cursor_slot.is_none() {
                     self.displayed_cursor_slot =
                         cursor_slot.or_else(|| self.retiring_cursor_slot.take());
@@ -419,12 +410,9 @@ impl OutputPipelineCore {
         &self.last_scene
     }
 
-    fn extend_in_flight_releases(&mut self, releases: Vec<DeferredRelease>) {
-        self.in_flight_releases.extend(releases);
-    }
-
-    fn take_in_flight_releases(&mut self) -> Vec<DeferredRelease> {
-        std::mem::take(&mut self.in_flight_releases)
+    fn clear_external_scanout_fbs(&mut self) {
+        self.displayed_external_fb = None;
+        self.retiring_external_fb = None;
     }
 
     fn is_waiting_for_flip(&self) -> bool {
@@ -474,6 +462,7 @@ impl OutputPipelineCore {
                 submission,
                 damage_blob,
                 cursor_slot,
+                release_tokens: _,
             }) => {
                 self.displayed_buffer_index = buffer_index;
                 self.render_buffer_index = if buffer_index == 0 { 1 } else { 0 };
@@ -490,12 +479,17 @@ impl OutputPipelineCore {
                 self.retire_submitted_pending_damage();
                 Some(CompletedSubmission { submission, damage_blob })
             }
-            Some(SubmittedFrame::DirectScanout { submission, framebuffer, cursor_slot }) => {
+            Some(SubmittedFrame::DirectScanout {
+                submission,
+                scanout,
+                cursor_slot,
+                cursor_release_tokens: _,
+            }) => {
                 self.force_full_redraw = true;
                 self.retire_submitted_pending_damage();
                 self.last_scene = submission.scene.clone();
                 self.last_submission_had_effects = false;
-                self.displayed_external_fb = Some(framebuffer);
+                self.displayed_external_fb = Some(scanout);
                 self.displayed_cursor_slot = cursor_slot;
                 self.rendered_buffer_present_id = [None, None];
                 self.damage_history.clear();
@@ -533,10 +527,10 @@ impl OutputPipelineCore {
                 }
                 (submission.presentation_feedbacks, damage_blob)
             }
-            SubmittedFrame::DirectScanout { submission, framebuffer, cursor_slot } => {
+            SubmittedFrame::DirectScanout { submission, scanout, cursor_slot, .. } => {
                 // Park the in-flight scanout fb so we never RMFB a framebuffer KMS may
                 // still be scanning out across VT quiesce or resume.
-                self.displayed_external_fb = Some(framebuffer);
+                self.displayed_external_fb = Some(scanout);
                 if self.displayed_cursor_slot.is_none() {
                     self.displayed_cursor_slot =
                         cursor_slot.or_else(|| self.retiring_cursor_slot.take());
@@ -585,6 +579,7 @@ mod tests {
             submission: test_submission(1),
             damage_blob: None,
             cursor_slot: None,
+            release_tokens: Vec::new(),
         });
         assert_eq!(core.phase(), PipelinePhase::WaitingForFlip);
         assert!(!core.begin_render());
@@ -632,6 +627,7 @@ mod tests {
             submission: test_submission(1),
             damage_blob: None,
             cursor_slot: None,
+            release_tokens: Vec::new(),
         });
     }
 
@@ -760,6 +756,7 @@ mod tests {
             submission: test_submission(7),
             damage_blob: None,
             cursor_slot: None,
+            release_tokens: Vec::new(),
         });
         assert!(core.finish_page_flip(6).is_none());
         assert_eq!(core.phase(), PipelinePhase::WaitingForFlip);
@@ -777,18 +774,6 @@ mod tests {
         assert_eq!(core.in_flight_submission_id(), None);
     }
 
-    fn test_release(buffer_id: u32) -> DeferredRelease {
-        DeferredRelease {
-            buffer: crate::clients::Resolved::new(
-                crate::clients::ClientId::from_raw(1),
-                crate::protocol_generated::WlBufferId::from(buffer_id),
-                crate::state::ObjectId::from(buffer_id as usize),
-            ),
-            release: crate::sync::ReleasePoint::None,
-            release_callbacks: Vec::new(),
-        }
-    }
-
     #[test]
     fn discard_in_flight_preserves_displayed_cursor_slot_from_in_flight_and_retiring() {
         let mut with_in_flight_slot =
@@ -799,6 +784,7 @@ mod tests {
             submission: test_submission(1),
             damage_blob: Some(99),
             cursor_slot: Some(1),
+            release_tokens: Vec::new(),
         });
         assert_eq!(with_in_flight_slot.displayed_cursor_slot, None);
         assert_eq!(with_in_flight_slot.retiring_cursor_slot, Some(0));
@@ -815,6 +801,7 @@ mod tests {
             submission: test_submission(2),
             damage_blob: None,
             cursor_slot: None,
+            release_tokens: Vec::new(),
         });
         assert_eq!(with_retiring_slot.displayed_cursor_slot, None);
         assert_eq!(with_retiring_slot.retiring_cursor_slot, Some(0));
@@ -825,17 +812,106 @@ mod tests {
     }
 
     #[test]
-    fn extend_in_flight_releases_accumulates_across_failed_attempts() {
-        let mut core = OutputPipelineCore::default();
-        core.extend_in_flight_releases(vec![test_release(10)]);
-        core.extend_in_flight_releases(vec![test_release(20), test_release(30)]);
+    fn composited_and_direct_scanout_tokens_release_only_after_kms_leaves_buffer() {
+        let queue = crate::sync::BufferReleaseQueue::default();
+        let make_token = |buffer_id: u32| {
+            let buffer = crate::clients::Resolved::new(
+                crate::clients::ClientId::from_raw(1),
+                crate::protocol_generated::WlBufferId::from(buffer_id),
+                crate::state::ObjectId::from(buffer_id as usize),
+            );
+            (
+                buffer,
+                crate::sync::BufferReleaseToken::new(
+                    buffer,
+                    crate::sync::ReleasePoint::None,
+                    Vec::new(),
+                    queue.clone(),
+                ),
+            )
+        };
 
-        let taken = core.take_in_flight_releases();
-        assert_eq!(taken.len(), 3);
-        assert_eq!(taken[0].buffer.wayland_id(), crate::protocol_generated::WlBufferId::from(10));
-        assert_eq!(taken[1].buffer.wayland_id(), crate::protocol_generated::WlBufferId::from(20));
-        assert_eq!(taken[2].buffer.wayland_id(), crate::protocol_generated::WlBufferId::from(30));
-        assert!(core.take_in_flight_releases().is_empty());
+        let mut core = OutputPipelineCore::default();
+
+        // Composited frame pins its tokens until finish_page_flip.
+        let (comp_buf, comp_token) = make_token(10);
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 0,
+            damage: DamageRegion::new(),
+            submission: test_submission(1),
+            damage_blob: None,
+            cursor_slot: None,
+            release_tokens: vec![comp_token],
+        });
+        assert!(queue.is_empty());
+        assert!(core.finish_page_flip(1).is_some());
+        assert!(!queue.is_empty());
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        queue.drain_into(&mut dispatcher);
+        let actions = dispatcher.test_take_queued_actions::<crate::clients::ClientAction>();
+        assert!(matches!(
+            actions.as_slice(),
+            [crate::clients::ClientAction::ReleaseBuffer { buffer }] if *buffer == comp_buf
+        ));
+
+        // Direct scanout pins scanout token in displayed_external_fb across its own
+        // flip and in retiring_external_fb across the next submit, releasing only once
+        // the next frame finishes flipping. Cursor surface tokens release on its own flip.
+        let (scanout_buf, scanout_token) = make_token(20);
+        let (cursor_buf, cursor_token) = make_token(21);
+        core.mark_frame_submitted(SubmittedFrame::DirectScanout {
+            submission: test_submission(2),
+            scanout: ExternalScanoutFb::test_dummy(Some(scanout_token)),
+            cursor_slot: None,
+            cursor_release_tokens: vec![cursor_token],
+        });
+        assert!(queue.is_empty());
+        assert!(core.finish_page_flip(2).is_some());
+        assert!(!queue.is_empty());
+        queue.drain_into(&mut dispatcher);
+        let actions = dispatcher.test_take_queued_actions::<crate::clients::ClientAction>();
+        assert!(matches!(
+            actions.as_slice(),
+            [crate::clients::ClientAction::ReleaseBuffer { buffer }] if *buffer == cursor_buf
+        ));
+
+        // Next composited submit moves scanout fb into retiring_external_fb; still pinned.
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 1,
+            damage: DamageRegion::new(),
+            submission: test_submission(3),
+            damage_blob: None,
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+        });
+        assert!(queue.is_empty());
+        assert!(core.finish_page_flip(3).is_some());
+        assert!(!queue.is_empty());
+        queue.drain_into(&mut dispatcher);
+        let actions = dispatcher.test_take_queued_actions::<crate::clients::ClientAction>();
+        assert!(matches!(
+            actions.as_slice(),
+            [crate::clients::ClientAction::ReleaseBuffer { buffer }] if *buffer == scanout_buf
+        ));
+
+        // Clearing external scanout fbs (e.g., monitor power-off / disable) releases immediately.
+        let (scanout_buf2, scanout_token2) = make_token(22);
+        core.mark_frame_submitted(SubmittedFrame::DirectScanout {
+            submission: test_submission(4),
+            scanout: ExternalScanoutFb::test_dummy(Some(scanout_token2)),
+            cursor_slot: None,
+            cursor_release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(4).is_some());
+        assert!(queue.is_empty());
+        core.clear_external_scanout_fbs();
+        assert!(!queue.is_empty());
+        queue.drain_into(&mut dispatcher);
+        let actions = dispatcher.test_take_queued_actions::<crate::clients::ClientAction>();
+        assert!(matches!(
+            actions.as_slice(),
+            [crate::clients::ClientAction::ReleaseBuffer { buffer }] if *buffer == scanout_buf2
+        ));
     }
 
     #[test]
@@ -859,6 +935,7 @@ mod tests {
             submission: test_submission(3),
             damage_blob: None,
             cursor_slot: Some(1),
+            release_tokens: Vec::new(),
         });
         submitted.mark_render_failed();
         assert_eq!(submitted.displayed_cursor_slot, Some(1));

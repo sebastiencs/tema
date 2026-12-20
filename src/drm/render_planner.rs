@@ -49,7 +49,6 @@ pub(super) fn collect_output_render_plan(
         mut items,
         mut software_cursor_items,
         mut frame_elements,
-        deferred_releases,
         cursor_plane,
         cursor_animation_delay_msec,
     ) = super::collect_render_items_for_output_view(
@@ -95,7 +94,6 @@ pub(super) fn collect_output_render_plan(
         output_id: Some(logical_output_id),
         global_bounds,
         local_origin: (global_bounds.x, global_bounds.y),
-        deferred_releases,
         cursor_animation_delay_msec,
         frame,
     }
@@ -195,10 +193,16 @@ pub(super) fn build_frame_plan(
     let direct_scanout = if scanout_candidate.is_some() && !output.pipeline.is_waiting_for_flip() {
         let bounds = items[0].state.bounds;
         let sync = items[0].sync.clone();
+        let release_token = items[0].release_token.clone();
         items[0]
             .direct_scanout
             .take()
-            .map(|framebuffer| super::DirectScanoutCandidate { bounds, sync, framebuffer })
+            .map(|framebuffer| super::DirectScanoutCandidate {
+                bounds,
+                sync,
+                framebuffer,
+                release_token,
+            })
     } else {
         None
     };
@@ -250,7 +254,7 @@ fn collect_protected_output_render_plan(
     global_bounds: RectI,
     output_scale: crate::state::FractionalScale,
 ) -> super::OutputRenderPlan {
-    let (mut items, mut frame_elements, deferred_releases) = super::collect_protected_scene(
+    let (mut items, mut frame_elements) = super::collect_protected_scene(
         state,
         drm_id,
         drm_crtc_id,
@@ -281,7 +285,6 @@ fn collect_protected_output_render_plan(
         output_id: Some(logical_output_id),
         global_bounds,
         local_origin: (global_bounds.x, global_bounds.y),
-        deferred_releases,
         cursor_animation_delay_msec: None,
         frame,
     }
@@ -495,6 +498,7 @@ mod tests {
             color: None,
             scanout_candidate: false,
             presentation_feedbacks: Vec::new(),
+            release_token: None,
         }
     }
 

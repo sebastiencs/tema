@@ -32,7 +32,10 @@ use crate::{
     region::{DamageRegion, RectI, RegionValue},
     scene::visibility::root_participates_in_input,
     state::{FractionalScale, GrabbedObject, IndexMapKey, ObjectId, OutputId, State},
-    sync::{self, RetiredBufferCandidate, SurfaceSyncState},
+    sync::{
+        self, BufferReleaseQueue, BufferReleaseToken, ReleasePoint, RetiredBufferCandidate,
+        SurfaceSyncState,
+    },
     transform::{self, BufferTransform, SizeI, SurfaceViewport},
     wayland_objects::{
         pointer_constraint::SurfacePointerConstraint,
@@ -472,7 +475,6 @@ pub struct WlSurface {
     /// compositor's `ColorManager`; tests use the thread-local default.
     untagged_description: Rc<ImageDescription>,
     viewport_object: Option<Resolved<WpViewportId>>,
-    retired_buffers: Vec<RetiredBufferCandidate>,
     /// `wl_surface.frame` callbacks to complete on the next `commit`.
     pending_frame_callbacks: Vec<Resolved<WlCallbackId>>,
     pending_release_callbacks: Vec<Resolved<WlCallbackId>>,
@@ -703,7 +705,7 @@ struct OnScreen {
     presentation_feedbacks: Vec<SurfacePresentationFeedback>,
     input_region: RegionValue,
     opaque_region: RegionValue,
-    release_callbacks: Vec<Resolved<WlCallbackId>>,
+    release_token: Option<BufferReleaseToken>,
     /// Raw wire inputs of the last wire-scaled commit; `None` for normal clients.
     wire_inputs: Option<WireInputs>,
 }
@@ -731,7 +733,7 @@ impl Default for OnScreen {
             presentation_feedbacks: Vec::new(),
             input_region: RegionValue::infinite(),
             opaque_region: RegionValue::empty(),
-            release_callbacks: Vec::new(),
+            release_token: None,
             wire_inputs: None,
         }
     }
@@ -759,6 +761,7 @@ pub struct SurfaceRenderState {
     pub render_intent: RenderIntent,
     /// Unset fields use the phase 15 defaults.
     pub representation: ColorRepresentation,
+    pub release_token: Option<BufferReleaseToken>,
 }
 
 #[derive(Clone, Debug)]
@@ -957,7 +960,6 @@ impl WlSurface {
             preferred_description_sent: None,
             untagged_description: crate::color::ColorManager::untagged_srgb_gamma22(),
             viewport_object: None,
-            retired_buffers: Vec::new(),
             pending_frame_callbacks: Vec::new(),
             pending_release_callbacks: Vec::new(),
             pending_presentation_feedbacks: Vec::new(),
@@ -2393,7 +2395,7 @@ impl WlSurface {
             presentation_feedbacks: Vec::new(),
             input_region: self.on_screen.input_region.clone(),
             opaque_region: self.on_screen.opaque_region.clone(),
-            release_callbacks: Vec::new(),
+            release_token: None,
             wire_inputs: self.on_screen.wire_inputs.clone(),
         };
         self.latest.buffer = None;
@@ -2547,15 +2549,21 @@ impl WlSurface {
 
     /// Captures the commit into the synchronized cache. A cached update takes
     /// the newer commit's state on top of its own; the returned feedback is the
-    /// superseded one, which the caller discards.
-    fn merge_cached_update(&mut self, update: ContentUpdate) -> Vec<SurfacePresentationFeedback> {
-        match self.cached_update.as_mut() {
-            Some(cached) => cached.merge(update, &mut self.retired_buffers),
+    /// superseded one, which the caller discards, and the returned candidates
+    /// are any superseded buffers that were never displayed.
+    fn merge_cached_update(
+        &mut self,
+        update: ContentUpdate,
+    ) -> (Vec<SurfacePresentationFeedback>, Vec<RetiredBufferCandidate>) {
+        let mut retired = Vec::new();
+        let discarded = match self.cached_update.as_mut() {
+            Some(cached) => cached.merge(update, &mut retired),
             None => {
                 self.cached_update = Some(update);
                 Vec::new()
             }
-        }
+        };
+        (discarded, retired)
     }
 
     fn clear_failed_surface_commit(&mut self) {
@@ -2636,7 +2644,6 @@ impl WlSurface {
         dispatcher: &mut ClientDispatcher,
     ) {
         let mut callbacks = std::mem::take(&mut self.pending_release_callbacks);
-        callbacks.extend(std::mem::take(&mut self.on_screen.release_callbacks));
         if let Some(cached) = self.cached_update.as_mut() {
             callbacks.extend(std::mem::take(&mut cached.payload.release_callbacks));
         }
@@ -3160,7 +3167,7 @@ impl WlSurface {
                     presentation_feedbacks: Vec::new(),
                     input_region: payload.input_region.clone(),
                     opaque_region: payload.opaque_region.clone(),
-                    release_callbacks: Vec::new(),
+                    release_token: None,
                     wire_inputs: payload.wire_inputs.clone(),
                 };
                 if let Some(resolved) = resolved {
@@ -3193,7 +3200,7 @@ impl WlSurface {
                     return false;
                 };
 
-                self.activate_mapped_state(next);
+                self.activate_mapped_state(next, state.pending_buffer_releases.clone());
             }
         }
 
@@ -3477,14 +3484,21 @@ impl WlSurface {
             // The constraint is ignored while the commit is synchronized; it
             // stays cleared if the child later applies the cache on its own.
             update.fifo_wait_barrier = false;
-            let discarded = this.merge_cached_update(update);
+            let (discarded, retired) = this.merge_cached_update(update);
             Self::discard_feedbacks(client, state, dispatcher, discarded);
+            for candidate in retired {
+                crate::sync::resolve_unused_candidate_immediately(state, dispatcher, candidate);
+            }
             return;
         }
         let update = match this.cached_update.take() {
             Some(mut cached) => {
-                let discarded = cached.merge(update, &mut this.retired_buffers);
+                let mut retired = Vec::new();
+                let discarded = cached.merge(update, &mut retired);
                 Self::discard_feedbacks(client, state, dispatcher, discarded);
+                for candidate in retired {
+                    crate::sync::resolve_unused_candidate_immediately(state, dispatcher, candidate);
+                }
                 cached
             }
             None => update,
@@ -4227,6 +4241,7 @@ impl WlSurface {
                 .map(|(_, intent)| *intent)
                 .unwrap_or(RenderIntent::Perceptual),
             representation: self.on_screen.representation,
+            release_token: self.on_screen.release_token.clone(),
         })
     }
 
@@ -4318,10 +4333,6 @@ impl WlSurface {
         dispatcher
             .dispatch_to(client.client_id(), crate::clients::ClientAction::RefreshSurfaceOutputs);
         self.latest.buffer = None;
-    }
-
-    pub fn take_retired_buffers(&mut self) -> Vec<RetiredBufferCandidate> {
-        std::mem::take(&mut self.retired_buffers)
     }
 
     #[cfg(test)]
@@ -4416,7 +4427,7 @@ impl WlSurface {
             presentation_feedbacks: Vec::new(),
             input_region: RegionValue::infinite(),
             opaque_region: RegionValue::empty(),
-            release_callbacks: Vec::new(),
+            release_token: None,
             wire_inputs: None,
         };
     }
@@ -4464,16 +4475,26 @@ impl WlSurface {
         }
     }
 
-    fn activate_mapped_state(&mut self, next: MappedBufferState) {
+    fn activate_mapped_state(
+        &mut self,
+        next: MappedBufferState,
+        release_queue: BufferReleaseQueue,
+    ) {
         let mut frame_callbacks = std::mem::take(&mut self.on_screen.frame_callbacks);
         frame_callbacks.extend(next.frame_callbacks.iter().copied());
         self.retire_current();
+        let release_token = Some(BufferReleaseToken::new(
+            next.buffer.object,
+            next.sync.release.clone(),
+            next.release_callbacks,
+            release_queue,
+        ));
         self.on_screen = OnScreen {
             buffer: Some(next.buffer),
             content_revision: self.next_content_revision(),
             x: next.x,
             y: next.y,
-            sync: next.sync,
+            sync: SurfaceSyncState { acquire: next.sync.acquire, release: ReleasePoint::None },
             buffer_transform: next.buffer_transform,
             buffer_scale: next.buffer_scale,
             viewport: next.viewport,
@@ -4492,19 +4513,14 @@ impl WlSurface {
             presentation_feedbacks: next.presentation_feedbacks,
             input_region: next.input_region,
             opaque_region: next.opaque_region,
-            release_callbacks: next.release_callbacks,
+            release_token,
             wire_inputs: next.wire_inputs,
         };
     }
 
     fn retire_current(&mut self) {
-        if let Some(attached) = self.on_screen.buffer.take() {
-            self.retired_buffers.push(RetiredBufferCandidate {
-                buffer: attached.object,
-                sync: self.on_screen.sync.clone(),
-                release_callbacks: std::mem::take(&mut self.on_screen.release_callbacks),
-            });
-        }
+        self.on_screen.buffer = None;
+        self.on_screen.release_token = None;
         self.on_screen.sync = SurfaceSyncState::default();
         self.on_screen.logical_size = None;
         self.on_screen.sample_transform = transform::Mat3::identity();
@@ -4652,6 +4668,7 @@ impl WlSurface {
             }
         }
         self.drop_queued_updates(client, state, dispatcher);
+        self.retire_current();
         state.commit_gate.forget_surface(object);
         self.cleanup_extension_objects();
         self.detach_timing_objects(state);
@@ -4968,7 +4985,7 @@ mod tests {
                 BackendOutputRef, DrmId, FractionalScale, ObjectId, Output, OutputId, OutputMode,
                 State,
             },
-            sync::SurfaceSyncState,
+            sync::{BufferReleaseQueue, BufferReleaseToken, ReleasePoint, SurfaceSyncState},
             test_support::{
                 focus_for_surface, get_toplevel_request, insert_test_shm_buffer,
                 raw_request_from_event, resolved_wl_surface as root, state_for_tests,
@@ -5023,7 +5040,7 @@ mod tests {
             presentation_feedbacks: Vec::new(),
             input_region: RegionValue::infinite(),
             opaque_region: RegionValue::empty(),
-            release_callbacks: Vec::new(),
+            release_token: None,
             wire_inputs: None,
         };
         surface.latest.buffer = surface.on_screen.buffer.clone();
@@ -9392,12 +9409,13 @@ mod tests {
             crate::color::RenderIntent::Relative,
         )));
         first.damage_surface = vec![DamageRect { x: 0, y: 0, width: 10, height: 10 }];
-        let discarded = surface.merge_cached_update(ContentUpdate::test_new(
+        let (discarded, retired) = surface.merge_cached_update(ContentUpdate::test_new(
             first,
             vec![resolved_callback(7)],
             vec![feedback(17, 2)],
         ));
         assert!(discarded.is_empty());
+        assert!(retired.is_empty());
 
         let mut second = WlSurface::test_payload(Some(Some(fake_buffer(ObjectId::from(2usize)))));
         second.offset = (30, 40);
@@ -9408,7 +9426,7 @@ mod tests {
         second.damage_surface = vec![DamageRect { x: 5, y: 6, width: 7, height: 8 }];
         second.input_region = RegionValue::empty();
         second.opaque_region = RegionValue::infinite();
-        let discarded = surface.merge_cached_update(ContentUpdate::new(
+        let (discarded, retired) = surface.merge_cached_update(ContentUpdate::new(
             2,
             0,
             second,
@@ -9416,6 +9434,7 @@ mod tests {
             vec![feedback(18, 2)],
         ));
         assert_eq!(discarded, vec![feedback(17, 2)]);
+        assert_eq!(retired.len(), 1);
 
         let cached = surface.cached_update.as_ref().unwrap();
         assert_eq!(cached.payload.buffer, Some(Some(fake_buffer(ObjectId::from(2usize)))));
@@ -9788,7 +9807,7 @@ mod tests {
         assert!(surface.on_screen.color.is_none());
         assert_eq!(surface.on_screen.representation, crate::color::ColorRepresentation::default());
 
-        surface.activate_mapped_state(mapped);
+        surface.activate_mapped_state(mapped, BufferReleaseQueue::default());
         assert_eq!(surface.on_screen.alpha_multiplier, 9);
         assert_eq!(surface.on_screen.color.as_ref().unwrap().0.id(), description.id());
         assert_eq!(surface.on_screen.representation, representation);
@@ -10090,11 +10109,8 @@ mod tests {
 
         /// Deliver releases for buffers this surface just retired, the way a frame would.
         fn release_retired(&mut self) {
-            let retired = self.surface.grab(&mut self.state).take_retired_buffers();
-            for candidate in retired {
-                crate::sync::DeferredRelease::from_candidate(candidate)
-                    .resolve(&mut self.state, &mut self.dispatcher);
-            }
+            self.state
+                .drain_pending_buffer_releases(&mut self.dispatcher);
             for action in self.dispatcher.test_take_queued_actions::<ClientAction>() {
                 self.client
                     .process(&mut self.state, action, &mut self.dispatcher)
@@ -10250,16 +10266,18 @@ mod tests {
     fn reused_buffer_id_gets_its_own_release() {
         let mut life = BufferLifetime::new();
         let first = life.insert_buffer(20);
-        let deferred =
-            crate::sync::DeferredRelease::from_candidate(crate::sync::RetiredBufferCandidate {
-                buffer: first,
-                sync: SurfaceSyncState::default(),
-                release_callbacks: Vec::new(),
-            });
+        let token = Some(BufferReleaseToken::new(
+            first,
+            ReleasePoint::None,
+            Vec::new(),
+            life.state.pending_buffer_releases.clone(),
+        ));
         life.destroy_buffer(first);
         assert!(!life.state.objects.contains(first.object_id()));
         let second = life.insert_buffer(20);
-        deferred.resolve(&mut life.state, &mut life.dispatcher);
+        drop(token);
+        life.state
+            .drain_pending_buffer_releases(&mut life.dispatcher);
         for action in life.dispatcher.test_take_queued_actions::<ClientAction>() {
             life.client
                 .process(&mut life.state, action, &mut life.dispatcher)
@@ -10384,6 +10402,52 @@ mod tests {
         life.release_retired();
         assert!(release_signaled(1));
         assert!(!release_signaled(2));
+    }
+
+    #[test]
+    fn hidden_surface_buffer_replacement_and_destroy_release_without_output_render() {
+        let mut life = BufferLifetime::new();
+        let first = life.insert_buffer(20);
+        life.commit_buffer(first);
+        assert!(!life
+            .dispatcher
+            .test_has_queued_action_for::<ClientAction, _>(life.client.client_id(), |a| matches!(
+                a,
+                ClientAction::ReleaseBuffer { .. }
+            ),));
+
+        let second = life.insert_buffer(21);
+        life.commit_buffer(second);
+        assert!(life
+            .dispatcher
+            .test_has_queued_action_for::<ClientAction, _>(
+                life.client.client_id(),
+                |a| matches!(a, ClientAction::ReleaseBuffer { buffer } if *buffer == first),
+            ));
+        assert!(!life
+            .dispatcher
+            .test_has_queued_action_for::<ClientAction, _>(
+                life.client.client_id(),
+                |a| matches!(a, ClientAction::ReleaseBuffer { buffer } if *buffer == second),
+            ));
+
+        {
+            let mut client_dispatcher = life.client.test_dispatcher(&mut life.dispatcher);
+            let mut surface = life.surface.grab(&mut life.state);
+            surface.delete_self(&mut life.client, &mut life.state, &mut client_dispatcher);
+            drop(surface);
+            client_dispatcher.drain_post_actions(&mut life.client, &mut life.state);
+        }
+        assert!(life
+            .dispatcher
+            .test_has_queued_action_for::<ClientAction, _>(
+                life.client.client_id(),
+                |a| matches!(a, ClientAction::ReleaseBuffer { buffer } if *buffer == second),
+            ));
+
+        life.release_retired();
+        assert!(buffer_release_was_sent(&life.dispatcher, 20));
+        assert!(buffer_release_was_sent(&life.dispatcher, 21));
     }
 
     fn insert_request_buffer(client: &mut Client, state: &mut State, id: u32) {
@@ -11660,10 +11724,13 @@ mod tests {
         flush_queued_commits(&mut client, &mut state, &mut dispatcher);
         assert_eq!(surface.rref(&state).test_queue_len(), 0);
         assert_eq!(surface.rref(&state).test_applied_update_seq(), 2);
-        let retired = surface.grab(&mut state).take_retired_buffers();
-        assert!(retired
-            .iter()
-            .any(|c| c.buffer.wayland_id() == WlBufferId::from(90)));
+        assert!(dispatcher.test_has_queued_action_for::<ClientAction, _>(
+            client.client_id(),
+            |a| matches!(
+                a,
+                ClientAction::ReleaseBuffer { buffer } if buffer.wayland_id() == WlBufferId::from(90)
+            ),
+        ));
     }
 
     /// Sends one request with `u32` arguments to `object` as a client would.

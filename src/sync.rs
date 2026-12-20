@@ -225,6 +225,70 @@ impl ReleasePoint {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct BufferReleaseQueue {
+    pending: Rc<std::cell::RefCell<Vec<DeferredRelease>>>,
+}
+
+impl BufferReleaseQueue {
+    pub fn push(&self, release: DeferredRelease) {
+        self.pending.borrow_mut().push(release);
+    }
+
+    pub fn drain_into(&self, dispatcher: &mut Dispatcher) {
+        let releases = std::mem::take(&mut *self.pending.borrow_mut());
+        for release in releases {
+            release.dispatch_client_events(dispatcher);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.pending.borrow().is_empty()
+    }
+}
+
+#[derive(Debug)]
+struct BufferReleaseInner {
+    buffer: Resolved<WlBufferId>,
+    release: ReleasePoint,
+    release_callbacks: Vec<Resolved<crate::protocol_generated::WlCallbackId>>,
+    queue: BufferReleaseQueue,
+}
+
+impl Drop for BufferReleaseInner {
+    fn drop(&mut self) {
+        // Explicit-sync timeline signal runs immediately on drop (even during
+        // teardown/unplug), before client Wayland release events are queued.
+        self.release.signal();
+        let release_callbacks = std::mem::take(&mut self.release_callbacks);
+        self.queue.push(DeferredRelease {
+            buffer: self.buffer,
+            release: ReleasePoint::None,
+            release_callbacks,
+        });
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BufferReleaseToken(Rc<BufferReleaseInner>);
+
+impl BufferReleaseToken {
+    pub fn new(
+        buffer: Resolved<WlBufferId>,
+        release: ReleasePoint,
+        release_callbacks: Vec<Resolved<crate::protocol_generated::WlCallbackId>>,
+        queue: BufferReleaseQueue,
+    ) -> Self {
+        Self(Rc::new(BufferReleaseInner { buffer, release, release_callbacks, queue }))
+    }
+
+    #[cfg(test)]
+    pub fn strong_count(&self) -> usize {
+        Rc::strong_count(&self.0)
+    }
+}
+
 impl DeferredRelease {
     pub fn from_candidate(candidate: RetiredBufferCandidate) -> Self {
         Self {
@@ -234,9 +298,7 @@ impl DeferredRelease {
         }
     }
 
-    pub fn resolve(self, _state: &mut State, dispatcher: &mut Dispatcher) {
-        self.release.signal();
-
+    pub fn dispatch_client_events(self, dispatcher: &mut Dispatcher) {
         // A destroyed buffer is already gone. ReleaseBuffer skips a stale handle,
         // so a reused wayland id does not receive this buffer's release.
         dispatcher.dispatch_to(
@@ -251,6 +313,11 @@ impl DeferredRelease {
                 },
             );
         }
+    }
+
+    pub fn resolve(self, _state: &mut State, dispatcher: &mut Dispatcher) {
+        self.release.signal();
+        self.dispatch_client_events(dispatcher);
     }
 }
 
@@ -574,5 +641,50 @@ mod tests {
         let (read, _write) = pipe_read_end();
         let err = wait_sync_file_cpu_timeout(read.as_fd(), std::time::Duration::ZERO).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn buffer_release_token_queues_release_only_when_last_clone_drops() {
+        let client_id = ClientId::from_raw(3);
+        let buffer = Resolved::new(client_id, WlBufferId::from(11), ObjectId::from(11usize));
+        let callback = Resolved::new(
+            client_id,
+            crate::protocol_generated::WlCallbackId::from(12),
+            ObjectId::from(12usize),
+        );
+        let queue = BufferReleaseQueue::default();
+
+        let surface_token =
+            BufferReleaseToken::new(buffer, ReleasePoint::None, vec![callback], queue.clone());
+        let output_a_token = surface_token.clone();
+        let output_b_token = surface_token.clone();
+        assert_eq!(surface_token.strong_count(), 3);
+        assert!(queue.is_empty());
+
+        drop(surface_token);
+        assert!(queue.is_empty());
+        assert_eq!(output_a_token.strong_count(), 2);
+
+        drop(output_a_token);
+        assert!(queue.is_empty());
+        assert_eq!(output_b_token.strong_count(), 1);
+
+        drop(output_b_token);
+        assert!(!queue.is_empty());
+
+        let mut d = Dispatcher::default();
+        queue.drain_into(&mut d);
+        assert!(queue.is_empty());
+
+        let actions = d.test_take_queued_actions::<ClientAction>();
+        assert_eq!(actions.len(), 2);
+        assert!(matches!(
+            actions[0],
+            ClientAction::ReleaseBuffer { buffer: b } if b == buffer
+        ));
+        assert!(matches!(
+            &actions[1],
+            ClientAction::CompleteBufferReleaseCallbacks { callbacks } if callbacks == &[callback]
+        ));
     }
 }

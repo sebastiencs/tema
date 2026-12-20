@@ -1,4 +1,4 @@
-use crate::{region::DamageRegion, state::OutputId};
+use crate::{region::DamageRegion, state::OutputId, sync::BufferReleaseToken};
 
 use super::{
     CursorPlaneCandidate, DirectScanoutCandidate, Drm, SceneItemState,
@@ -15,6 +15,7 @@ pub(super) fn submit_render_buffer(
     frame_callback_surfaces: Vec<SurfaceKey>,
     presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
     cursor_plane: Option<CursorPlaneCandidate>,
+    release_tokens: Vec<BufferReleaseToken>,
     had_effects: bool,
     scene_build_duration: std::time::Duration,
     render_started_at: std::time::Instant,
@@ -30,6 +31,7 @@ pub(super) fn submit_render_buffer(
         frame_callback_surfaces,
         presentation_feedbacks,
         cursor_plane,
+        release_tokens,
         had_effects,
         scene_build_duration,
         render_started_at,
@@ -47,6 +49,7 @@ pub(super) fn submit_direct_scanout(
     frame_callback_surfaces: Vec<SurfaceKey>,
     presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
     cursor_plane: Option<CursorPlaneCandidate>,
+    cursor_release_tokens: Vec<BufferReleaseToken>,
     scene_build_duration: std::time::Duration,
     render_started_at: std::time::Instant,
     async_flip: bool,
@@ -59,6 +62,7 @@ pub(super) fn submit_direct_scanout(
         frame_callback_surfaces,
         presentation_feedbacks,
         cursor_plane,
+        cursor_release_tokens,
         scene_build_duration,
         render_started_at,
         async_flip,

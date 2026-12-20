@@ -1262,6 +1262,7 @@ pub struct State {
     /// Fifo barriers and timed commit waits, see `commit_gate`.
     pub(crate) commit_gate: crate::commit_gate::CommitGate,
     pub presentation: PresentationSubsystem,
+    pub pending_buffer_releases: crate::sync::BufferReleaseQueue,
     pub globals: Globals,
     pub activation_tokens: ActivationTokenStore,
     /// xdg-foreign v1/v2 exports and imports, shared by both versions.
@@ -1420,6 +1421,7 @@ impl State {
             commit_queues: Default::default(),
             commit_gate: Default::default(),
             presentation: Default::default(),
+            pending_buffer_releases: Default::default(),
             globals,
             activation_tokens: Default::default(),
             xdg_foreign: Default::default(),
@@ -1439,6 +1441,10 @@ impl State {
             edid_fallback_logged: BTreeSet::new(),
             hdr_rejected_logged: BTreeSet::new(),
         }
+    }
+
+    pub fn drain_pending_buffer_releases(&self, dispatcher: &mut crate::runner::Dispatcher) {
+        self.pending_buffer_releases.drain_into(dispatcher);
     }
 
     fn next_workspace_stable_id(&mut self) -> String {
