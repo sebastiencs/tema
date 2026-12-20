@@ -360,7 +360,6 @@ mod tests {
         super::*,
         crate::{
             clients::{Arguments, Client, ClientId, RawRequest},
-            io_uring::model::IoUringAction,
             render::mock::{MockDmabufImporter, MockRenderer},
             runner::Dispatcher,
             test_support::state_for_tests,
@@ -406,10 +405,8 @@ mod tests {
 
     fn error_codes(dispatcher: &Dispatcher) -> Vec<u32> {
         let mut codes = Vec::new();
-        dispatcher.test_for_each_queued_action(|action: &IoUringAction| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             if buffer.len() < 16 {
                 return;
             }
@@ -544,10 +541,8 @@ mod tests {
 
     fn params_opcodes(dispatcher: &Dispatcher) -> Vec<u16> {
         let mut opcodes = Vec::new();
-        dispatcher.test_for_each_queued_action(|action: &IoUringAction| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             if buffer.len() < 8 {
                 return;
             }

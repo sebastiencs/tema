@@ -127,7 +127,6 @@ mod tests {
         super::{XdgActivationV1, XdgActivationV1Global},
         crate::{
             clients::{Client, ClientId, ClientManagerAction, RawEvent},
-            io_uring::model::IoUringAction,
             object::{Object, RequestResult},
             protocol_generated::{
                 ext_workspace_handle_v1, Constants, ExtWorkspaceManagerV1Id, WlSeatId, WlSurfaceId,
@@ -328,10 +327,8 @@ mod tests {
 
     fn workspace_state_values(dispatcher: &Dispatcher, object: u32) -> Vec<u32> {
         let mut values = Vec::new();
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             let mut offset = 0;
             while offset + 8 <= buffer.len() {
                 let id = u32::from_ne_bytes(buffer[offset..offset + 4].try_into().unwrap());

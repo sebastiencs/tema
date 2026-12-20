@@ -263,7 +263,6 @@ mod tests {
     use crate::{
         clients::{Arguments, Client, ClientId, RawRequest},
         globals::Global,
-        io_uring::model::IoUringAction,
         protocol_generated::{wl_seat, NewId, WlPointerId, WlSeatId, WlTouchId},
         runner::Dispatcher,
         seats::SeatId,
@@ -276,10 +275,8 @@ mod tests {
     /// Strings of every `name` event (opcode 1) sent to `object`.
     fn name_events(dispatcher: &Dispatcher, object: u32) -> Vec<String> {
         let mut names = Vec::new();
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             let mut offset = 0;
             while offset + 8 <= buffer.len() {
                 let id = u32::from_ne_bytes(buffer[offset..offset + 4].try_into().unwrap());

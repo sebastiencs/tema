@@ -854,18 +854,15 @@ mod tests {
             matches!(action, crate::clients::ClientManagerAction::Close { id } if *id == ClientId::from_raw(1))
         }));
         let mut code = None;
-        fixture
-            .dispatcher
-            .test_for_each_queued_action::<crate::io_uring::model::IoUringAction>(|action| {
-                if let crate::io_uring::model::IoUringAction::Sendmsg { buffer, .. } = action {
-                    if buffer.len() >= 16
-                        && u32::from_ne_bytes(buffer[0..4].try_into().unwrap()) == 1
-                        && u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff == 0
-                    {
-                        code = Some(u32::from_ne_bytes(buffer[12..16].try_into().unwrap()));
-                    }
-                }
-            });
+        fixture.dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
+            if buffer.len() >= 16
+                && u32::from_ne_bytes(buffer[0..4].try_into().unwrap()) == 1
+                && u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff == 0
+            {
+                code = Some(u32::from_ne_bytes(buffer[12..16].try_into().unwrap()));
+            }
+        });
         assert_eq!(code, Some(crate::protocol_generated::wl_display::Error::InvalidMethod as u32));
     }
 

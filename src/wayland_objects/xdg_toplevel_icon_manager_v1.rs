@@ -331,10 +331,8 @@ mod tests {
 
     fn sent_events(dispatcher: &crate::runner::Dispatcher) -> Vec<(u32, u32, u32, u32)> {
         let mut sent = Vec::new();
-        dispatcher.test_for_each_queued_action::<crate::io_uring::model::IoUringAction>(|action| {
-            let crate::io_uring::model::IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             if buffer.len() < 8 {
                 return;
             }

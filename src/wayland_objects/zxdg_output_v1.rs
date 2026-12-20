@@ -133,7 +133,6 @@ mod tests {
         super::*,
         crate::{
             clients::ClientAction,
-            io_uring::model::IoUringAction,
             runner::{Dispatcher, Model},
             state::{BackendOutputRef, DrmId, FractionalScale, OutputId},
             test_support::{state_for_tests, test_client_and_dispatcher, test_output},
@@ -174,15 +173,14 @@ mod tests {
     /// Argument words of the first queued event with the given object/opcode.
     fn event_args(dispatcher: &Dispatcher, object: u32, opcode: u32) -> Vec<u32> {
         let mut args = Vec::new();
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            if let IoUringAction::Sendmsg { buffer, .. } = action {
-                let words: Vec<u32> = buffer
-                    .chunks_exact(4)
-                    .map(|chunk| u32::from_ne_bytes(chunk.try_into().unwrap()))
-                    .collect();
-                if words.len() >= 2 && words[0] == object && (words[1] & 0xffff) == opcode {
-                    args = words[2..].to_vec();
-                }
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
+            let words: Vec<u32> = buffer
+                .chunks_exact(4)
+                .map(|chunk| u32::from_ne_bytes(chunk.try_into().unwrap()))
+                .collect();
+            if words.len() >= 2 && words[0] == object && (words[1] & 0xffff) == opcode {
+                args = words[2..].to_vec();
             }
         });
         args

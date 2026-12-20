@@ -1505,7 +1505,6 @@ mod tests {
         super::*,
         crate::{
             clients::{Client, ClientId, ClientManagerAction, RawEvent},
-            io_uring::model::IoUringAction,
             object::Object,
             runner::Dispatcher,
             state::{GrabbedObject, State},
@@ -2360,10 +2359,7 @@ mod tests {
         assert!(dispatcher.test_has_queued_action::<crate::clients::ClientManagerAction>(|action| {
             matches!(action, crate::clients::ClientManagerAction::Close { id } if *id == client.client_id())
         }));
-        assert!(dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(
-            action,
-            IoUringAction::Sendmsg { .. }
-        )));
+        assert!(dispatcher.test_has_sent_event(|_| true));
     }
 
     #[test]
@@ -2395,10 +2391,7 @@ mod tests {
         assert!(dispatcher.test_has_queued_action::<crate::clients::ClientManagerAction>(|action| {
             matches!(action, crate::clients::ClientManagerAction::Close { id } if *id == client.client_id())
         }));
-        assert!(dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(
-            action,
-            IoUringAction::Sendmsg { .. }
-        )));
+        assert!(dispatcher.test_has_sent_event(|_| true));
     }
 
     #[test]
@@ -2430,10 +2423,7 @@ mod tests {
         assert!(dispatcher.test_has_queued_action::<crate::clients::ClientManagerAction>(|action| {
             matches!(action, crate::clients::ClientManagerAction::Close { id } if *id == client.client_id())
         }));
-        assert!(dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(
-            action,
-            IoUringAction::Sendmsg { .. }
-        )));
+        assert!(dispatcher.test_has_sent_event(|_| true));
     }
 
     fn set_exclusive_edge_request(
@@ -2481,10 +2471,7 @@ mod tests {
         assert!(dispatcher.test_has_queued_action::<crate::clients::ClientManagerAction>(|action| {
             matches!(action, crate::clients::ClientManagerAction::Close { id } if *id == client.client_id())
         }));
-        assert!(dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(
-            action,
-            IoUringAction::Sendmsg { .. }
-        )));
+        assert!(dispatcher.test_has_sent_event(|_| true));
     }
 
     #[test]
@@ -2537,10 +2524,7 @@ mod tests {
         assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
             matches!(action, ClientManagerAction::Close { id } if *id == client.client_id())
         }));
-        assert!(dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(
-            action,
-            IoUringAction::Sendmsg { .. }
-        )));
+        assert!(dispatcher.test_has_sent_event(|_| true));
     }
 
     #[test]
@@ -2568,10 +2552,7 @@ mod tests {
 
         assert_eq!(layer_surface.current, before);
         assert_eq!(layer_surface.committed, before);
-        assert!(dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(
-            action,
-            IoUringAction::Sendmsg { .. }
-        )));
+        assert!(dispatcher.test_has_sent_event(|_| true));
     }
 
     #[test]

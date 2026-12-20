@@ -4046,9 +4046,16 @@ impl<'a> ClientDispatcher<'a> {
 
     pub fn send_event(&mut self, mut event: RawEvent) {
         let fds = event.take_fds();
+        let buffer = event.into_bytes();
+        #[cfg(test)]
+        self.dispatcher
+            .test_record_sent_event(crate::runner::SentClientEvent {
+                buffer: buffer.clone(),
+                fd_count: fds.len(),
+            });
         let action = IoUringAction::Sendmsg {
             fd: self.client_fd,
-            buffer: event.into_bytes(),
+            buffer,
             fds,
             dispatch_to: Redispatcher::None,
         };
@@ -5573,7 +5580,6 @@ mod clients_wire_tests {
 mod surface_output_refresh_tests {
     use crate::{
         clients::{Client, ClientId, Resolved},
-        io_uring::model::IoUringAction,
         runner::Dispatcher,
         state::{BackendOutputRef, DrmId, FractionalScale, ObjectId},
         test_support::{state_for_tests, test_output_drm1},
@@ -5615,10 +5621,7 @@ mod surface_output_refresh_tests {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             client.refresh_surface_outputs(&mut state, &mut client_dispatcher);
         }
-        assert!(dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(
-            action,
-            IoUringAction::Sendmsg { .. }
-        )));
+        assert!(dispatcher.test_has_sent_event(|_| true));
 
         state.outputs.try_get_mut(output_id).unwrap().scale = FractionalScale::ONE_POINT_FIVE;
         let mut dispatcher = Dispatcher::default();
@@ -5626,20 +5629,14 @@ mod surface_output_refresh_tests {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             client.refresh_surface_outputs(&mut state, &mut client_dispatcher);
         }
-        assert!(dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(
-            action,
-            IoUringAction::Sendmsg { .. }
-        )));
+        assert!(dispatcher.test_has_sent_event(|_| true));
 
         let mut dispatcher = Dispatcher::default();
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             client.refresh_surface_outputs(&mut state, &mut client_dispatcher);
         }
-        assert!(!dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(
-            action,
-            IoUringAction::Sendmsg { .. }
-        )));
+        assert!(!dispatcher.test_has_sent_event(|_| true));
     }
 
     fn mapped_root(
@@ -5704,9 +5701,7 @@ mod surface_output_refresh_tests {
             );
         }
         assert!(!surface.rref(&state).contains_output(output_id));
-        assert!(!dispatcher.test_has_queued_action::<IoUringAction>(|action| {
-            matches!(action, IoUringAction::Sendmsg { .. })
-        }));
+        assert!(!dispatcher.test_has_sent_event(|_| true));
     }
 
     #[test]
@@ -7044,7 +7039,6 @@ mod wire_scale_tests {
 mod pointer_wire_scale_tests {
     use crate::{
         clients::{Client, ClientAction, Resolved},
-        io_uring::model::IoUringAction,
         protocol_generated::{WlPointerId, WlSurfaceId, ZwpRelativePointerV1Id},
         runner::{Dispatcher, Model},
         seat::{
@@ -7062,15 +7056,14 @@ mod pointer_wire_scale_tests {
 
     fn args(dispatcher: &Dispatcher, object: u32, opcode: u32) -> Vec<Vec<u32>> {
         let mut found = Vec::new();
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            if let IoUringAction::Sendmsg { buffer, .. } = action {
-                let words: Vec<u32> = buffer
-                    .chunks_exact(4)
-                    .map(|chunk| u32::from_ne_bytes(chunk.try_into().unwrap()))
-                    .collect();
-                if words.len() >= 2 && words[0] == object && (words[1] & 0xffff) == opcode {
-                    found.push(words[2..].to_vec());
-                }
+        dispatcher.test_for_each_sent_event(|event| {
+            let words: Vec<u32> = event
+                .buffer
+                .chunks_exact(4)
+                .map(|chunk| u32::from_ne_bytes(chunk.try_into().unwrap()))
+                .collect();
+            if words.len() >= 2 && words[0] == object && (words[1] & 0xffff) == opcode {
+                found.push(words[2..].to_vec());
             }
         });
         found
@@ -7530,7 +7523,6 @@ mod drag_offer_lifetime_tests {
 mod seat_event_tests {
     use crate::{
         clients::ClientAction,
-        io_uring::model::IoUringAction,
         runner::Model,
         seat::SeatClientEvent,
         seats::SeatId,
@@ -7551,10 +7543,7 @@ mod seat_event_tests {
                 &mut dispatcher,
             )
             .unwrap();
-        assert!(!dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(
-            action,
-            IoUringAction::Sendmsg { .. }
-        )));
+        assert!(!dispatcher.test_has_sent_event(|_| true));
     }
 }
 
@@ -7687,12 +7676,11 @@ mod type_index_tests {
 
     /// Whether `client` was sent `wl_display.error` and queued for disconnection.
     fn was_disconnected(dispatcher: &crate::runner::Dispatcher) -> bool {
-        use crate::{clients::ClientManagerAction, io_uring::model::IoUringAction};
-        dispatcher.test_has_queued_action(|action: &IoUringAction| {
-            matches!(action, IoUringAction::Sendmsg { .. })
-        }) && dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
-            matches!(action, ClientManagerAction::Close { .. })
-        })
+        use crate::clients::ClientManagerAction;
+        dispatcher.test_has_sent_event(|_| true)
+            && dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
+                matches!(action, ClientManagerAction::Close { .. })
+            })
     }
 
     fn sync_request(callback: u32) -> super::RawRequest<'static> {
@@ -7913,23 +7901,22 @@ mod type_index_tests {
     }
 
     fn has_wl_display_invalid_object_error(dispatcher: &crate::runner::Dispatcher) -> bool {
-        use crate::{io_uring::model::IoUringAction, protocol_generated::wl_display};
+        use crate::protocol_generated::wl_display;
         let expected_code = wl_display::Error::InvalidObject as u32;
         let mut found = false;
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            if let IoUringAction::Sendmsg { buffer, .. } = action {
-                let words: Vec<u32> = buffer
-                    .chunks_exact(4)
-                    .map(|chunk| u32::from_ne_bytes(chunk.try_into().unwrap()))
-                    .collect();
-                if words.len() >= 4
-                    && words[0] == 1
-                    && (words[1] & 0xffff) == 0
-                    && words[2] == 1
-                    && words[3] == expected_code
-                {
-                    found = true;
-                }
+        dispatcher.test_for_each_sent_event(|event| {
+            let words: Vec<u32> = event
+                .buffer
+                .chunks_exact(4)
+                .map(|chunk| u32::from_ne_bytes(chunk.try_into().unwrap()))
+                .collect();
+            if words.len() >= 4
+                && words[0] == 1
+                && (words[1] & 0xffff) == 0
+                && words[2] == 1
+                && words[3] == expected_code
+            {
+                found = true;
             }
         });
         found

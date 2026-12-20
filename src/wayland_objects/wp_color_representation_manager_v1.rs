@@ -130,7 +130,6 @@ mod tests {
     use crate::{
         clients::{Client, RawEvent},
         globals::Globals,
-        io_uring::model::IoUringAction,
         object::{IdToObject, Object, RequestResult},
         protocol_generated::{
             wp_color_representation_manager_v1, wp_color_representation_surface_v1, NewId,
@@ -182,10 +181,8 @@ mod tests {
 
     fn display_error(dispatcher: &Dispatcher) -> Option<(u32, u32)> {
         let mut found = None;
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             if buffer.len() < 16 {
                 return;
             }
@@ -202,10 +199,8 @@ mod tests {
 
     fn events(dispatcher: &Dispatcher, object: u32) -> Vec<(u16, Vec<u32>)> {
         let mut found = Vec::new();
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             if buffer.len() < 8 {
                 return;
             }

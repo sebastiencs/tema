@@ -91,7 +91,6 @@ mod tests {
         clients::{Client, ClientId, RawEvent, Resolved},
         drm::ARGB8888,
         globals::Globals,
-        io_uring::model::IoUringAction,
         object::{IdToObject, Object, RequestResult},
         protocol_generated::{
             wp_alpha_modifier_surface_v1, NewId, WaylandId, WlBufferId, WlSubsurfaceId,
@@ -143,10 +142,8 @@ mod tests {
 
     fn display_error(dispatcher: &Dispatcher) -> Option<(u32, u32)> {
         let mut found = None;
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             if buffer.len() < 16 {
                 return;
             }

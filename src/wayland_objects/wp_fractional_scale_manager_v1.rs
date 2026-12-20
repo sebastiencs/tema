@@ -104,7 +104,6 @@ impl Object for WpFractionalScaleManagerV1 {
 mod tests {
     use crate::{
         clients::{Client, ClientManagerAction, EventWriter},
-        io_uring::model::IoUringAction,
         protocol_generated::{WlRegionId, WpFractionalScaleManagerV1Id},
         runner::Dispatcher,
         state::State,
@@ -154,10 +153,7 @@ mod tests {
         assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
             matches!(action, ClientManagerAction::Close { id } if *id == client.client_id())
         }));
-        assert!(dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(
-            action,
-            IoUringAction::Sendmsg { .. }
-        )));
+        assert!(dispatcher.test_has_sent_event(|_| true));
     }
 
     #[test]

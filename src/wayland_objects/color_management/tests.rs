@@ -125,31 +125,27 @@ impl Session {
 
     fn events(&self) -> Vec<Wire> {
         let mut events = Vec::new();
-        self.dispatcher
-            .test_for_each_queued_action::<IoUringAction>(|action| {
-                let IoUringAction::Sendmsg { buffer, .. } = action else {
-                    return;
-                };
-                let mut offset = 0;
-                while offset + 8 <= buffer.len() {
-                    let object = u32::from_ne_bytes(buffer[offset..offset + 4].try_into().unwrap());
-                    let header =
-                        u32::from_ne_bytes(buffer[offset + 4..offset + 8].try_into().unwrap());
-                    let size = (header >> 16) as usize;
-                    let opcode = header as u16;
-                    if size < 8 || offset + size > buffer.len() {
-                        break;
-                    }
-                    let mut args = Vec::new();
-                    let mut word = offset + 8;
-                    while word + 4 <= offset + size {
-                        args.push(u32::from_ne_bytes(buffer[word..word + 4].try_into().unwrap()));
-                        word += 4;
-                    }
-                    events.push(Wire { object, opcode, args });
-                    offset += size;
+        self.dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
+            let mut offset = 0;
+            while offset + 8 <= buffer.len() {
+                let object = u32::from_ne_bytes(buffer[offset..offset + 4].try_into().unwrap());
+                let header = u32::from_ne_bytes(buffer[offset + 4..offset + 8].try_into().unwrap());
+                let size = (header >> 16) as usize;
+                let opcode = header as u16;
+                if size < 8 || offset + size > buffer.len() {
+                    break;
                 }
-            });
+                let mut args = Vec::new();
+                let mut word = offset + 8;
+                while word + 4 <= offset + size {
+                    args.push(u32::from_ne_bytes(buffer[word..word + 4].try_into().unwrap()));
+                    word += 4;
+                }
+                events.push(Wire { object, opcode, args });
+                offset += size;
+            }
+        });
         events
     }
 

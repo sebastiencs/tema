@@ -102,7 +102,6 @@ mod tests {
         crate::{
             clients::{Client, ClientId, ClientManagerAction, RawEvent},
             globals::GlobalName,
-            io_uring::model::IoUringAction,
             protocol_generated::{
                 WaylandId, WlDisplayId, WlRegistryId, WlSurfaceId, XwaylandSurfaceV1Id,
             },
@@ -192,14 +191,13 @@ mod tests {
 
     fn sent(dispatcher: &Dispatcher, text: &str) -> bool {
         let mut found = false;
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            if let IoUringAction::Sendmsg { buffer, .. } = action {
-                if buffer
-                    .windows(text.len())
-                    .any(|window| window == text.as_bytes())
-                {
-                    found = true;
-                }
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
+            if buffer
+                .windows(text.len())
+                .any(|window| window == text.as_bytes())
+            {
+                found = true;
             }
         });
         found

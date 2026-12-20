@@ -94,7 +94,6 @@ impl Object for ZwpInputTimestampsV1 {
 mod tests {
     use crate::{
         clients::{Client, ClientAction, ClientId, Resolved},
-        io_uring::model::IoUringAction,
         protocol_generated::{WlKeyboardId, WlPointerId, WlSurfaceId, ZwpInputTimestampsV1Id},
         runner::{Dispatcher, Model},
         seat::{
@@ -109,15 +108,14 @@ mod tests {
 
     pub(super) fn messages(dispatcher: &Dispatcher) -> Vec<Vec<u32>> {
         let mut found = Vec::new();
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            if let IoUringAction::Sendmsg { buffer, .. } = action {
-                found.push(
-                    buffer
-                        .chunks_exact(4)
-                        .map(|chunk| u32::from_ne_bytes(chunk.try_into().unwrap()))
-                        .collect(),
-                );
-            }
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
+            found.push(
+                buffer
+                    .chunks_exact(4)
+                    .map(|chunk| u32::from_ne_bytes(chunk.try_into().unwrap()))
+                    .collect(),
+            );
         });
         found
     }

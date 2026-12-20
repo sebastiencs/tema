@@ -116,7 +116,6 @@ mod tests {
     use crate::{
         clients::{Client, RawEvent, Resolved},
         globals::Globals,
-        io_uring::model::IoUringAction,
         object::{IdToObject, Object, RequestResult},
         protocol_generated::{
             ext_background_effect_surface_v1, ExtBackgroundEffectManagerV1Id,
@@ -162,10 +161,8 @@ mod tests {
 
     fn display_errors(dispatcher: &crate::runner::Dispatcher) -> Vec<(u32, u32)> {
         let mut found = Vec::new();
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             let mut offset = 0;
             while offset + 16 <= buffer.len() {
                 let object = u32::from_ne_bytes(buffer[offset..offset + 4].try_into().unwrap());
@@ -198,10 +195,8 @@ mod tests {
 
     fn capability_flags(dispatcher: &crate::runner::Dispatcher, manager: u32) -> Vec<u32> {
         let mut flags = Vec::new();
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             let mut offset = 0;
             while offset + 12 <= buffer.len() {
                 let object = u32::from_ne_bytes(buffer[offset..offset + 4].try_into().unwrap());

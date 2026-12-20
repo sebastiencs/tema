@@ -533,7 +533,6 @@ pub(crate) mod tests {
                 Client, ClientAction, ClientId, ClientManagerAction, DataSourceClientEvent,
                 RawEvent, Resolved,
             },
-            io_uring::model::IoUringAction,
             object::{Object, RequestResult},
             protocol_generated::{
                 wl_data_device_manager, WaylandId, WlDataOfferId, WlDataSourceId, WlSurfaceId,
@@ -1640,10 +1639,8 @@ pub(crate) mod tests {
     fn queued_offer_actions(dispatcher: &Dispatcher, offer_id: WlDataOfferId) -> Vec<u32> {
         let object: u32 = WaylandId::from(offer_id).into();
         let mut actions = Vec::new();
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             if buffer.len() < 12 {
                 return;
             }

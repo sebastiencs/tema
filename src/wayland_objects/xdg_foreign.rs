@@ -426,7 +426,6 @@ pub(crate) mod testing {
                 Client, ClientAction, ClientDispatcher, ClientId, ClientManagerAction, RawEvent,
                 RawRequest, Resolved,
             },
-            io_uring::model::IoUringAction,
             object::{Object, RequestResult},
             protocol_generated::{
                 WaylandId, WlSurfaceId, XdgSurfaceId, XdgToplevelId, XdgWmBaseId, ZxdgExportedV1Id,
@@ -782,10 +781,8 @@ pub(crate) mod testing {
     /// Queued events `(object, opcode)` whose first argument is a string, decoded.
     pub(crate) fn sent_strings(dispatcher: &Dispatcher, object: u32, opcode: u32) -> Vec<String> {
         let mut strings = Vec::new();
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             if buffer.len() < 12 {
                 return;
             }
@@ -803,10 +800,8 @@ pub(crate) mod testing {
     /// `wl_display.error` events queued to the client, as `(object id, code)`.
     pub(crate) fn wl_display_errors(dispatcher: &Dispatcher) -> Vec<(u32, u32)> {
         let mut errors = Vec::new();
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             if buffer.len() < 16 {
                 return;
             }
@@ -830,10 +825,8 @@ pub(crate) mod testing {
     /// Number of queued events `(object, opcode)`.
     pub(crate) fn sent_count(dispatcher: &Dispatcher, object: u32, opcode: u32) -> usize {
         let mut count = 0;
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             if buffer.len() >= 8
                 && u32::from_ne_bytes(buffer[0..4].try_into().unwrap()) == object
                 && u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff == opcode

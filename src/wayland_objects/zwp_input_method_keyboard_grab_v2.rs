@@ -172,7 +172,6 @@ mod tests {
         clients::{Arguments, Client, ClientAction, ClientId, RawRequest},
         config::{Binding, CompositorAction, KeyBinding},
         input::SurfaceFocus,
-        io_uring::model::IoUringAction,
         object::{Object, RequestResult},
         protocol_generated::{wl_display, WlSeatId, WlSurfaceId, ZwpInputMethodManagerV2Id},
         runner::{Dispatcher, Model},
@@ -282,22 +281,17 @@ mod tests {
 
     fn events(dispatcher: &Dispatcher, object: u32) -> Vec<(u32, Vec<u32>)> {
         let mut events = Vec::new();
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            if let IoUringAction::Sendmsg { buffer, .. } = action {
-                if buffer.len() >= 8
-                    && u32::from_ne_bytes(buffer[0..4].try_into().unwrap()) == object
-                {
-                    let opcode = u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff;
-                    let mut args = Vec::new();
-                    let mut offset = 8;
-                    while offset + 4 <= buffer.len() {
-                        args.push(u32::from_ne_bytes(
-                            buffer[offset..offset + 4].try_into().unwrap(),
-                        ));
-                        offset += 4;
-                    }
-                    events.push((opcode, args));
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
+            if buffer.len() >= 8 && u32::from_ne_bytes(buffer[0..4].try_into().unwrap()) == object {
+                let opcode = u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff;
+                let mut args = Vec::new();
+                let mut offset = 8;
+                while offset + 4 <= buffer.len() {
+                    args.push(u32::from_ne_bytes(buffer[offset..offset + 4].try_into().unwrap()));
+                    offset += 4;
                 }
+                events.push((opcode, args));
             }
         });
         events

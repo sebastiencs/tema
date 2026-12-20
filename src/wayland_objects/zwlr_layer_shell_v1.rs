@@ -183,7 +183,6 @@ impl Object for ZwlrLayerShellV1 {
 mod tests {
     use crate::{
         clients::{Client, ClientId, ClientManagerAction, RawEvent},
-        io_uring::model::IoUringAction,
         runner::Dispatcher,
         test_support::state_for_tests,
     };
@@ -227,10 +226,7 @@ mod tests {
         assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
             matches!(action, ClientManagerAction::Close { id } if *id == client.client_id())
         }));
-        assert!(dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(
-            action,
-            IoUringAction::Sendmsg { .. }
-        )));
+        assert!(dispatcher.test_has_sent_event(|_| true));
     }
 
     #[test]
@@ -259,9 +255,6 @@ mod tests {
         assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
             matches!(action, ClientManagerAction::Close { id } if *id == client.client_id())
         }));
-        assert!(dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(
-            action,
-            IoUringAction::Sendmsg { .. }
-        )));
+        assert!(dispatcher.test_has_sent_event(|_| true));
     }
 }

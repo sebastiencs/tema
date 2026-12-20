@@ -82,7 +82,6 @@ impl Object for ZwpRelativePointerV1 {
 mod tests {
     use crate::{
         clients::{Client, ClientAction, ClientId},
-        io_uring::model::IoUringAction,
         protocol_generated::{WlPointerId, ZwpRelativePointerV1Id},
         runner::Model,
         seat::SeatClientEvent,
@@ -150,10 +149,9 @@ mod tests {
                 ]
         };
         assert_eq!(
-            dispatcher.test_count_queued_action::<IoUringAction>(|action| matches!(
-                action,
-                IoUringAction::Sendmsg { buffer, .. } if expected(7, buffer) || expected(8, buffer)
-            )),
+            dispatcher.test_count_sent_events(|event| {
+                expected(7, &event.buffer) || expected(8, &event.buffer)
+            }),
             2
         );
 
@@ -185,19 +183,7 @@ mod tests {
                 &mut dispatcher,
             )
             .unwrap();
-        assert_eq!(
-            dispatcher.test_count_queued_action::<IoUringAction>(|action| matches!(
-                action,
-                IoUringAction::Sendmsg { buffer, .. } if expected(8, buffer)
-            )),
-            1
-        );
-        assert_eq!(
-            dispatcher.test_count_queued_action::<IoUringAction>(|action| matches!(
-                action,
-                IoUringAction::Sendmsg { buffer, .. } if expected(7, buffer)
-            )),
-            0
-        );
+        assert_eq!(dispatcher.test_count_sent_events(|event| expected(8, &event.buffer)), 1);
+        assert_eq!(dispatcher.test_count_sent_events(|event| expected(7, &event.buffer)), 0);
     }
 }

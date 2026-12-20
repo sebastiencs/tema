@@ -174,7 +174,6 @@ mod tests {
         super::*,
         crate::{
             clients::{Client, ClientId, RawEvent},
-            io_uring::model::IoUringAction,
             protocol_generated::{WlDisplayId, WlRegistryId},
             runner::Dispatcher,
             test_support::state_for_tests,
@@ -208,10 +207,8 @@ mod tests {
     fn advertised_version(dispatcher: &Dispatcher) -> Option<u32> {
         let name = b"zwp_linux_dmabuf_v1";
         let mut found = None;
-        dispatcher.test_for_each_queued_action(|action: &IoUringAction| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             let Some(at) = buffer.windows(name.len()).position(|window| window == name) else {
                 return;
             };
@@ -227,10 +224,8 @@ mod tests {
 
     fn messages_for(dispatcher: &Dispatcher, object_id: u32) -> usize {
         let mut count = 0;
-        dispatcher.test_for_each_queued_action(|action: &IoUringAction| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             if buffer.len() >= 4
                 && u32::from_ne_bytes(buffer[0..4].try_into().unwrap()) == object_id
             {

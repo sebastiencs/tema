@@ -318,7 +318,6 @@ mod tests {
         super::ExtWorkspaceManagerV1,
         crate::{
             clients::{Arguments, Client, ClientId, ClientManagerAction, RawEvent, Resolved},
-            io_uring::model::IoUringAction,
             object::Object,
             protocol_generated::{
                 ExtWorkspaceGroupHandleV1Id, ExtWorkspaceHandleV1Id, ExtWorkspaceManagerV1Id,
@@ -402,10 +401,8 @@ mod tests {
 
     fn stopped(dispatcher: &Dispatcher, manager_id: ExtWorkspaceManagerV1Id) -> bool {
         let mut found = false;
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             if buffer.len() < 8 {
                 return;
             }
@@ -557,10 +554,8 @@ mod tests {
 
     fn queued_events(dispatcher: &Dispatcher) -> Vec<Wire> {
         let mut events = Vec::new();
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             let mut offset = 0;
             while offset + 8 <= buffer.len() {
                 let object = u32::from_ne_bytes(buffer[offset..offset + 4].try_into().unwrap());

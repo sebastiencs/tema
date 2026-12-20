@@ -3843,10 +3843,8 @@ mod xdg_seat_tests {
         assert!(state.seats.seat0.keyboard_focus.is_none());
         // xdg_popup.popup_done (opcode 1) on the popup.
         let mut popup_done = 0;
-        dispatcher.test_for_each_queued_action::<crate::io_uring::model::IoUringAction>(|action| {
-            let crate::io_uring::model::IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             if buffer.len() >= 8
                 && u32::from_ne_bytes(buffer[0..4].try_into().unwrap()) == 40
                 && u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff == 1

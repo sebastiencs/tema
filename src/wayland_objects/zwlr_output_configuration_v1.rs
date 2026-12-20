@@ -213,7 +213,6 @@ mod tests {
         crate::{
             clients::{Arguments, Client, ClientId, ClientManagerAction, RawRequest},
             globals::Global,
-            io_uring::model::IoUringAction,
             object::{IdToObject, RequestResult},
             protocol_generated::{
                 NewId, ZwlrOutputConfigurationHeadV1Id, ZwlrOutputConfigurationV1Id,
@@ -229,23 +228,22 @@ mod tests {
 
     fn events(dispatcher: &Dispatcher) -> Vec<(u32, u32, Vec<u32>)> {
         let mut out = Vec::new();
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            if let IoUringAction::Sendmsg { buffer, .. } = action {
-                let words: Vec<u32> = buffer
-                    .chunks_exact(4)
-                    .map(|chunk| u32::from_ne_bytes(chunk.try_into().unwrap()))
-                    .collect();
-                let mut at = 0;
-                while at + 2 <= words.len() {
-                    let object = words[at];
-                    let opcode = words[at + 1] & 0xffff;
-                    let len_words = ((words[at + 1] >> 16) as usize) / 4;
-                    if len_words < 2 || at + len_words > words.len() {
-                        break;
-                    }
-                    out.push((object, opcode, words[at + 2..at + len_words].to_vec()));
-                    at += len_words;
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
+            let words: Vec<u32> = buffer
+                .chunks_exact(4)
+                .map(|chunk| u32::from_ne_bytes(chunk.try_into().unwrap()))
+                .collect();
+            let mut at = 0;
+            while at + 2 <= words.len() {
+                let object = words[at];
+                let opcode = words[at + 1] & 0xffff;
+                let len_words = ((words[at + 1] >> 16) as usize) / 4;
+                if len_words < 2 || at + len_words > words.len() {
+                    break;
                 }
+                out.push((object, opcode, words[at + 2..at + len_words].to_vec()));
+                at += len_words;
             }
         });
         out

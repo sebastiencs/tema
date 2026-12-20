@@ -2965,15 +2965,11 @@ pub mod xdg_toplevel {
                 let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
                 toplevel.send_close(&mut client_dispatcher);
             }
-            assert!(dispatcher.test_has_queued_action::<crate::io_uring::model::IoUringAction>(
-                |action| match action {
-                    crate::io_uring::model::IoUringAction::Sendmsg { buffer, .. } => {
-                        buffer.len() == 8
-                            && u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff == 1
-                    }
-                    _ => false,
-                },
-            ));
+            assert!(dispatcher.test_has_sent_event(|event| {
+                let buffer = &event.buffer;
+                buffer.len() == 8
+                    && u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff == 1
+            }));
         }
 
         #[test]
@@ -4208,9 +4204,7 @@ mod tests {
         assert!(dispatcher.test_has_queued_action::<crate::clients::ClientManagerAction>(
             |action| matches!(action, crate::clients::ClientManagerAction::Close { id } if *id == client.client_id())
         ));
-        assert!(dispatcher.test_has_queued_action::<crate::io_uring::model::IoUringAction>(
-            |action| matches!(action, crate::io_uring::model::IoUringAction::Sendmsg { .. })
-        ));
+        assert!(dispatcher.test_has_sent_event(|_| true));
     }
 
     #[test]
@@ -4958,12 +4952,9 @@ mod tests {
 
     /// The `(object, code)` of every `wl_display.error` queued for the client.
     fn queued_protocol_errors(dispatcher: &Dispatcher) -> Vec<(u32, u32)> {
-        use crate::io_uring::model::IoUringAction;
         let mut errors = Vec::new();
-        dispatcher.test_for_each_queued_action(|action: &IoUringAction| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             let word = |index: usize| {
                 u32::from_ne_bytes(buffer[index * 4..index * 4 + 4].try_into().unwrap())
             };

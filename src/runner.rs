@@ -181,6 +181,12 @@ pub trait ModelInstanceId: Copy + 'static {
     fn into_raw(self) -> u64;
 }
 
+#[cfg(test)]
+pub(crate) struct SentClientEvent {
+    pub(crate) buffer: Box<[u8]>,
+    pub(crate) fd_count: usize,
+}
+
 pub struct Dispatcher {
     /// Actions to dispatch
     queue: VecDeque<AnyAction>,
@@ -189,6 +195,8 @@ pub struct Dispatcher {
     /// Models to remove
     pending_remove: VecDeque<ActionId>,
     shutdown: Option<ShutdownState>,
+    #[cfg(test)]
+    sent_events: Vec<SentClientEvent>,
 }
 
 impl Default for Dispatcher {
@@ -198,6 +206,8 @@ impl Default for Dispatcher {
             pending_add: VecDeque::with_capacity(1024),
             pending_remove: VecDeque::with_capacity(1024),
             shutdown: None,
+            #[cfg(test)]
+            sent_events: Vec::new(),
         }
     }
 }
@@ -439,6 +449,34 @@ impl Dispatcher {
         }
         self.queue = kept;
         taken
+    }
+
+    pub(crate) fn test_record_sent_event(&mut self, event: SentClientEvent) {
+        self.sent_events.push(event);
+    }
+
+    pub(crate) fn test_for_each_sent_event(&self, mut visit: impl FnMut(&SentClientEvent)) {
+        for event in &self.sent_events {
+            visit(event);
+        }
+    }
+
+    pub(crate) fn test_has_sent_event(&self, predicate: impl Fn(&SentClientEvent) -> bool) -> bool {
+        self.sent_events.iter().any(predicate)
+    }
+
+    pub(crate) fn test_count_sent_events(
+        &self,
+        predicate: impl Fn(&SentClientEvent) -> bool,
+    ) -> usize {
+        self.sent_events
+            .iter()
+            .filter(|event| predicate(event))
+            .count()
+    }
+
+    pub(crate) fn test_clear_sent_events(&mut self) {
+        self.sent_events.clear();
     }
 }
 

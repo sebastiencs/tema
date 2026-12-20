@@ -66,7 +66,6 @@ mod tests {
         capture,
         clients::{Client, ClientAction, ClientId, DataSourceClientEvent, RawEvent, Resolved},
         input::{set_keyboard_focus_from_surface, SurfaceFocus},
-        io_uring::model::IoUringAction,
         object::Object,
         protocol_generated::{
             WlDataDeviceId, WlDataSourceId, WlSeatId, WlSurfaceId, ZwlrDataControlDeviceV1Id,
@@ -122,11 +121,10 @@ mod tests {
 
     fn sent_contains(dispatcher: &Dispatcher, needle: &[u8]) -> bool {
         let mut found = false;
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            if let IoUringAction::Sendmsg { buffer, .. } = action {
-                if buffer.windows(needle.len()).any(|window| window == needle) {
-                    found = true;
-                }
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
+            if buffer.windows(needle.len()).any(|window| window == needle) {
+                found = true;
             }
         });
         found

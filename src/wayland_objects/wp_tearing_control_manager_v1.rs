@@ -91,7 +91,6 @@ mod tests {
     use crate::{
         clients::{Client, ClientId, RawEvent, Resolved},
         globals::Globals,
-        io_uring::model::IoUringAction,
         object::{IdToObject, Object, RequestResult},
         protocol_generated::{
             wl_display, wp_tearing_control_v1, NewId, WaylandId, WlRegionId, WlSubsurfaceId,
@@ -141,10 +140,8 @@ mod tests {
 
     fn display_error(dispatcher: &Dispatcher) -> Option<(u32, u32)> {
         let mut found = None;
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             if buffer.len() < 16 {
                 return;
             }

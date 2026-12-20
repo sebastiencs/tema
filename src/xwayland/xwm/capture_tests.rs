@@ -1346,12 +1346,9 @@ fn opcodes_after(dispatcher: &Dispatcher, object: u32, already_sent: usize) -> V
 }
 
 fn sent_state_arrays(dispatcher: &Dispatcher, object: u32) -> Vec<Vec<u32>> {
-    use crate::io_uring::model::IoUringAction;
     let mut arrays = Vec::new();
-    dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-        let IoUringAction::Sendmsg { buffer, .. } = action else {
-            return;
-        };
+    dispatcher.test_for_each_sent_event(|event| {
+        let buffer = &event.buffer;
         if buffer.len() < 12
             || u32::from_ne_bytes(buffer[0..4].try_into().unwrap()) != object
             || u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff != 4

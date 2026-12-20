@@ -117,7 +117,6 @@ mod tests {
         crate::{
             clients::{Client, ClientAction, ClientId, ClientManagerAction, RawEvent},
             globals::{Global, GlobalName},
-            io_uring::model::IoUringAction,
             protocol_generated::{NewId, WaylandId, WlDisplayId, WlRegistryId},
             runner::{Dispatcher, Model},
             state::State,
@@ -184,18 +183,12 @@ mod tests {
     }
 
     fn sent(dispatcher: &Dispatcher, text: &str) -> bool {
-        let mut found = false;
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            if let IoUringAction::Sendmsg { buffer, .. } = action {
-                if buffer
-                    .windows(text.len())
-                    .any(|window| window == text.as_bytes())
-                {
-                    found = true;
-                }
-            }
-        });
-        found
+        dispatcher.test_has_sent_event(|event| {
+            event
+                .buffer
+                .windows(text.len())
+                .any(|window| window == text.as_bytes())
+        })
     }
 
     fn offered(client: &Client, state: &State, name: GlobalName) -> bool {
@@ -479,13 +472,7 @@ mod tests {
     }
 
     fn sendmsg_count(dispatcher: &Dispatcher) -> usize {
-        let mut count = 0;
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            if matches!(action, IoUringAction::Sendmsg { .. }) {
-                count += 1;
-            }
-        });
-        count
+        dispatcher.test_count_sent_events(|_| true)
     }
 
     #[test]
@@ -533,13 +520,12 @@ mod tests {
 
     fn sent_count(dispatcher: &Dispatcher, text: &str) -> usize {
         let mut count = 0;
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            if let IoUringAction::Sendmsg { buffer, .. } = action {
-                count += buffer
-                    .windows(text.len())
-                    .filter(|window| *window == text.as_bytes())
-                    .count();
-            }
+        dispatcher.test_for_each_sent_event(|event| {
+            count += event
+                .buffer
+                .windows(text.len())
+                .filter(|window| *window == text.as_bytes())
+                .count();
         });
         count
     }

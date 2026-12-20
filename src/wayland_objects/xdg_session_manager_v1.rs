@@ -142,7 +142,6 @@ mod tests {
 
     use crate::{
         clients::{Client, ClientAction, ClientId, ClientManagerAction, RawEvent, RawRequest},
-        io_uring::model::IoUringAction,
         object::{Object, RequestResult},
         protocol_generated::{
             WaylandId, WlSurfaceId, XdgSessionManagerV1Id, XdgSessionV1Id, XdgSurfaceId,
@@ -313,10 +312,8 @@ mod tests {
 
     fn messages(dispatcher: &Dispatcher) -> Vec<(u32, u32, Vec<u8>)> {
         let mut sent = Vec::new();
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             if buffer.len() < 8 {
                 return;
             }

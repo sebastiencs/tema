@@ -234,7 +234,6 @@ mod tests {
             Client, ClientAction, ClientId, ClientManagerAction, DataSourceClientEvent, RawEvent,
             RawRequest, Resolved,
         },
-        io_uring::model::IoUringAction,
         object::{Object, RequestResult},
         protocol_generated::{
             WaylandId, WlDataDeviceId, WlDataSourceId, WlSeatId, WlSurfaceId, XdgSurfaceId,
@@ -680,10 +679,8 @@ mod tests {
 
     fn errors(dispatcher: &Dispatcher) -> Vec<(u32, u32)> {
         let mut sent = Vec::new();
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             if buffer.len() < 16 {
                 return;
             }

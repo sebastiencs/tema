@@ -309,7 +309,6 @@ mod tests {
     use crate::{
         clients::{Arguments, Client, ClientAction, ClientId, RawRequest, Resolved},
         input::SurfaceFocus,
-        io_uring::model::IoUringAction,
         object::{Object, RequestResult},
         protocol_generated::{
             WlSeatId, WlSurfaceId, ZwpInputMethodManagerV2Id, ZwpInputMethodV2Id,
@@ -486,13 +485,10 @@ mod tests {
 
     fn opcodes(dispatcher: &Dispatcher, object: u32) -> Vec<u32> {
         let mut opcodes = Vec::new();
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            if let IoUringAction::Sendmsg { buffer, .. } = action {
-                if buffer.len() >= 8
-                    && u32::from_ne_bytes(buffer[0..4].try_into().unwrap()) == object
-                {
-                    opcodes.push(u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff);
-                }
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
+            if buffer.len() >= 8 && u32::from_ne_bytes(buffer[0..4].try_into().unwrap()) == object {
+                opcodes.push(u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff);
             }
         });
         opcodes
@@ -500,14 +496,13 @@ mod tests {
 
     fn first_args(dispatcher: &Dispatcher, object: u32, opcode: u32) -> Vec<u32> {
         let mut args = Vec::new();
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            if let IoUringAction::Sendmsg { buffer, .. } = action {
-                if buffer.len() >= 12
-                    && u32::from_ne_bytes(buffer[0..4].try_into().unwrap()) == object
-                    && u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff == opcode
-                {
-                    args.push(u32::from_ne_bytes(buffer[8..12].try_into().unwrap()));
-                }
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
+            if buffer.len() >= 12
+                && u32::from_ne_bytes(buffer[0..4].try_into().unwrap()) == object
+                && u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff == opcode
+            {
+                args.push(u32::from_ne_bytes(buffer[8..12].try_into().unwrap()));
             }
         });
         args

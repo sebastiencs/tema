@@ -130,7 +130,6 @@ mod tests {
             Arguments, Client, ClientAction, ClientId, ClientManagerAction, RawRequest, Resolved,
         },
         globals::{Global, Globals},
-        io_uring::model::IoUringAction,
         object::{Object, RequestResult},
         protocol_generated::{
             Constants, NewId, WlSeatId, WlSurfaceId, ZwpKeyboardShortcutsInhibitManagerV1Id,
@@ -212,10 +211,8 @@ mod tests {
     /// Wire events queued for sending: `(object, opcode, arg0, arg1)`, missing args are 0.
     fn sent(dispatcher: &Dispatcher) -> Vec<(u32, u32, u32, u32)> {
         let mut sent = Vec::new();
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             if buffer.len() < 8 {
                 return;
             }
@@ -519,9 +516,7 @@ mod tests {
             .client
             .resolve(ZwpKeyboardShortcutsInhibitorV1Id::from(7), &fixture.state)
             .unwrap();
-        fixture
-            .dispatcher
-            .test_take_queued_actions::<IoUringAction>();
+        fixture.dispatcher.test_clear_sent_events();
 
         for active in [false, true] {
             fixture
@@ -546,9 +541,7 @@ mod tests {
             .unwrap();
         let object = inhibitor.object_id();
         dispatch(&mut fixture, object, 7, 0, &[]).unwrap();
-        fixture
-            .dispatcher
-            .test_take_queued_actions::<IoUringAction>();
+        fixture.dispatcher.test_clear_sent_events();
 
         fixture
             .client

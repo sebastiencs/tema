@@ -431,7 +431,6 @@ mod tests {
         crate::{
             clients::{Arguments, Client, ClientAction, ClientId, RawRequest},
             dmabuf_feedback::{FeedbackDevice, ScanoutFormats},
-            io_uring::model::IoUringAction,
             protocol_generated::ZwpLinuxDmabufV1Id,
             runner::{Dispatcher, Model},
             state::{DrmId, OutputId},
@@ -448,10 +447,8 @@ mod tests {
 
     fn sent(dispatcher: &Dispatcher) -> Vec<Sent> {
         let mut events = Vec::new();
-        dispatcher.test_for_each_queued_action(|action: &IoUringAction| {
-            let IoUringAction::Sendmsg { buffer, fds, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             if buffer.len() < 8 {
                 return;
             }
@@ -460,7 +457,7 @@ mod tests {
                 .chunks_exact(4)
                 .map(|chunk| u32::from_ne_bytes(chunk.try_into().unwrap()))
                 .collect();
-            events.push(Sent { opcode, words, fds: fds.len() });
+            events.push(Sent { opcode, words, fds: event.fd_count });
         });
         events
     }

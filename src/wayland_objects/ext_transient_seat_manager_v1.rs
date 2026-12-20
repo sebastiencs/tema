@@ -113,7 +113,6 @@ mod tests {
     use crate::{
         clients::{Arguments, Client, ClientAction, ClientId, ClientManagerAction, RawRequest},
         globals::{Global, Globals},
-        io_uring::model::IoUringAction,
         object::{Object, RequestResult},
         protocol_generated::{
             ExtTransientSeatManagerV1Id, ExtTransientSeatV1Id, WlRegistryId, WlSeatId,
@@ -179,25 +178,24 @@ mod tests {
     /// Every message written to the client, in order: (object, opcode, argument words).
     fn messages(dispatcher: &Dispatcher) -> Vec<(u32, u16, Vec<u32>)> {
         let mut out = Vec::new();
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            if let IoUringAction::Sendmsg { buffer, .. } = action {
-                let word = |at: usize| u32::from_ne_bytes(buffer[at..at + 4].try_into().unwrap());
-                let mut offset = 0;
-                while offset + 8 <= buffer.len() {
-                    let object = word(offset);
-                    let header = word(offset + 4);
-                    let size = (header >> 16) as usize;
-                    let opcode = (header & 0xffff) as u16;
-                    if size < 8 || offset + size > buffer.len() {
-                        break;
-                    }
-                    let args = (offset + 8..offset + size)
-                        .step_by(4)
-                        .map(|at| word(at))
-                        .collect();
-                    out.push((object, opcode, args));
-                    offset += size;
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
+            let word = |at: usize| u32::from_ne_bytes(buffer[at..at + 4].try_into().unwrap());
+            let mut offset = 0;
+            while offset + 8 <= buffer.len() {
+                let object = word(offset);
+                let header = word(offset + 4);
+                let size = (header >> 16) as usize;
+                let opcode = (header & 0xffff) as u16;
+                if size < 8 || offset + size > buffer.len() {
+                    break;
                 }
+                let args = (offset + 8..offset + size)
+                    .step_by(4)
+                    .map(|at| word(at))
+                    .collect();
+                out.push((object, opcode, args));
+                offset += size;
             }
         });
         out

@@ -142,7 +142,6 @@ mod tests {
 
     use crate::{
         clients::{Arguments, Client, ClientManagerAction, RawRequest},
-        io_uring::model::IoUringAction,
         object::Object,
         protocol_generated::{wl_shm, WlBufferId, WlShmId, WlShmPoolId},
         runner::Dispatcher,
@@ -186,25 +185,21 @@ mod tests {
     /// `(object, code)` of every `wl_display.error` queued for the client.
     fn errors(fixture: &Fixture) -> Vec<(u32, u32)> {
         let mut errors = Vec::new();
-        fixture
-            .dispatcher
-            .test_for_each_queued_action::<IoUringAction>(|action| {
-                let IoUringAction::Sendmsg { buffer, .. } = action else {
-                    return;
-                };
-                let word = |at: usize| u32::from_ne_bytes(buffer[at..at + 4].try_into().unwrap());
-                let mut offset = 0;
-                while offset + 8 <= buffer.len() {
-                    let size = (word(offset + 4) >> 16) as usize;
-                    if size < 8 || offset + size > buffer.len() {
-                        break;
-                    }
-                    if word(offset) == 1 && word(offset + 4) as u16 == 0 && size >= 16 {
-                        errors.push((word(offset + 8), word(offset + 12)));
-                    }
-                    offset += size;
+        fixture.dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
+            let word = |at: usize| u32::from_ne_bytes(buffer[at..at + 4].try_into().unwrap());
+            let mut offset = 0;
+            while offset + 8 <= buffer.len() {
+                let size = (word(offset + 4) >> 16) as usize;
+                if size < 8 || offset + size > buffer.len() {
+                    break;
                 }
-            });
+                if word(offset) == 1 && word(offset + 4) as u16 == 0 && size >= 16 {
+                    errors.push((word(offset + 8), word(offset + 12)));
+                }
+                offset += size;
+            }
+        });
         errors
     }
 

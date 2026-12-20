@@ -130,7 +130,6 @@ mod tests {
         super::*,
         crate::{
             clients::{Client, ClientId, RawEvent},
-            io_uring::model::IoUringAction,
             protocol_generated::{WlBufferId, WlSurfaceId, XdgSurfaceId, XdgWmBaseId},
             runner::Dispatcher,
             state::{GrabbedObject, ObjectId, State},
@@ -219,10 +218,7 @@ mod tests {
         drop(client_dispatcher);
 
         assert!(!client.contains_object(decoration_id, &state));
-        assert!(dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(
-            action,
-            IoUringAction::Sendmsg { .. }
-        )));
+        assert!(dispatcher.test_has_sent_event(|_| true));
     }
 
     #[test]

@@ -145,7 +145,6 @@ mod tests {
         crate::{
             clients::ClientAction,
             input::gesture::PointerGestureKind,
-            io_uring::model::IoUringAction,
             protocol_generated::WlSurfaceId,
             runner::{Dispatcher, Model},
             seat::SeatClientEvent,
@@ -460,9 +459,7 @@ mod tests {
     fn count_sent(fixture: &mut WriterFixture, pred: impl Fn(&[u32]) -> bool) -> usize {
         fixture
             .dispatcher
-            .test_count_queued_action::<IoUringAction>(|action| {
-                matches!(action, IoUringAction::Sendmsg { buffer, .. } if pred(&words(buffer)))
-            })
+            .test_count_sent_events(|event| pred(&words(&event.buffer)))
     }
 
     fn destroy_swipe_seven(fixture: &mut WriterFixture) {

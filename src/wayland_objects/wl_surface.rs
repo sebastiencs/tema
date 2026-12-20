@@ -4823,7 +4823,6 @@ mod tests {
             cursor::CursorSourceRef,
             drm::VisualAnimationPumpAction,
             input::{focus::set_keyboard_focus, SurfaceFocus, SurfaceFocusPick, SurfaceRect},
-            io_uring::model::IoUringAction,
             object::{Object, RequestResult},
             protocol_generated::{
                 xdg_wm_base, ExtSessionLockSurfaceV1Id, ExtSessionLockV1Id, WaylandId, WlBufferId,
@@ -7193,10 +7192,8 @@ mod tests {
 
     fn sent_events(dispatcher: &Dispatcher) -> Vec<(u32, u32, u32, u32)> {
         let mut sent = Vec::new();
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             if buffer.len() < 8 {
                 return;
             }
@@ -8215,10 +8212,7 @@ mod tests {
 
         assert_eq!(surface.preferred_buffer_scale_sent, Some(2));
         assert_eq!(surface.preferred_buffer_transform_sent, Some(3));
-        assert!(dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(
-            action,
-            IoUringAction::Sendmsg { .. }
-        )));
+        assert!(dispatcher.test_has_sent_event(|_| true));
 
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
@@ -8231,10 +8225,7 @@ mod tests {
         );
         drop(client_dispatcher);
 
-        assert!(!dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(
-            action,
-            IoUringAction::Sendmsg { .. }
-        )));
+        assert!(!dispatcher.test_has_sent_event(|_| true));
     }
 
     #[test]
@@ -8280,10 +8271,7 @@ mod tests {
             surface.preferred_fractional_scale_sent,
             Some(FractionalScale::ONE_POINT_FIVE.as_v120())
         );
-        assert!(dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(
-            action,
-            IoUringAction::Sendmsg { .. }
-        )));
+        assert!(dispatcher.test_has_sent_event(|_| true));
 
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
@@ -8296,10 +8284,7 @@ mod tests {
         );
         drop(client_dispatcher);
 
-        assert!(!dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(
-            action,
-            IoUringAction::Sendmsg { .. }
-        )));
+        assert!(!dispatcher.test_has_sent_event(|_| true));
     }
 
     #[test]
@@ -8363,10 +8348,7 @@ mod tests {
         drop(client_dispatcher);
 
         assert_eq!(surface.preferred_fractional_scale_sent, Some(FractionalScale::TWO.as_v120()));
-        assert!(dispatcher.test_has_queued_action::<IoUringAction>(|action| matches!(
-            action,
-            IoUringAction::Sendmsg { .. }
-        )));
+        assert!(dispatcher.test_has_sent_event(|_| true));
     }
 
     const SURFACE_ID: u32 = 9;
@@ -9991,40 +9973,28 @@ mod tests {
     }
 
     fn delete_id_was_sent(dispatcher: &Dispatcher, id: u32) -> bool {
-        let mut found = false;
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_has_sent_event(|event| {
+            let buffer = &event.buffer;
             if buffer.len() < 12 {
-                return;
+                return false;
             }
             let object = u32::from_ne_bytes(buffer[0..4].try_into().unwrap());
             let opcode = u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff;
             let arg = u32::from_ne_bytes(buffer[8..12].try_into().unwrap());
-            if object == 1 && opcode == 1 && arg == id {
-                found = true;
-            }
-        });
-        found
+            object == 1 && opcode == 1 && arg == id
+        })
     }
 
     fn buffer_release_was_sent(dispatcher: &Dispatcher, id: u32) -> bool {
-        let mut found = false;
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_has_sent_event(|event| {
+            let buffer = &event.buffer;
             if buffer.len() < 8 {
-                return;
+                return false;
             }
             let object = u32::from_ne_bytes(buffer[0..4].try_into().unwrap());
             let opcode = u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff;
-            if object == id && opcode == 0 {
-                found = true;
-            }
-        });
-        found
+            object == id && opcode == 0
+        })
     }
 
     /// A DRM render node for syncobj tests. `None` when the machine has none.
@@ -10051,21 +10021,15 @@ mod tests {
     }
 
     fn done_event_was_sent(dispatcher: &Dispatcher, id: u32) -> bool {
-        let mut found = false;
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_has_sent_event(|event| {
+            let buffer = &event.buffer;
             if buffer.len() < 8 {
-                return;
+                return false;
             }
             let object = u32::from_ne_bytes(buffer[0..4].try_into().unwrap());
             let opcode = u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff;
-            if object == id && opcode == 0 {
-                found = true;
-            }
-        });
-        found
+            object == id && opcode == 0
+        })
     }
 
     #[test]
@@ -10170,21 +10134,15 @@ mod tests {
                 .process(&mut life.state, action, &mut life.dispatcher)
                 .unwrap();
         }
-        let mut released = false;
-        life.dispatcher
-            .test_for_each_queued_action::<IoUringAction>(|action| {
-                let IoUringAction::Sendmsg { buffer, .. } = action else {
-                    return;
-                };
-                if buffer.len() < 8 {
-                    return;
-                }
-                let object = u32::from_ne_bytes(buffer[0..4].try_into().unwrap());
-                let opcode = u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff;
-                if object == 20 && opcode == 0 {
-                    released = true;
-                }
-            });
+        let released = life.dispatcher.test_has_sent_event(|event| {
+            let buffer = &event.buffer;
+            if buffer.len() < 8 {
+                return false;
+            }
+            let object = u32::from_ne_bytes(buffer[0..4].try_into().unwrap());
+            let opcode = u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff;
+            object == 20 && opcode == 0
+        });
         assert!(!released);
         assert!(life.state.objects.contains(second.object_id()));
         assert!(life

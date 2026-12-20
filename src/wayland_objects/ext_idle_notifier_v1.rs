@@ -579,10 +579,6 @@ mod tests {
                 &mut fixture.dispatcher,
             )
             .unwrap();
-        assert!(fixture.dispatcher.test_has_queued_action(
-            |action: &crate::io_uring::model::IoUringAction| {
-                matches!(action, crate::io_uring::model::IoUringAction::Sendmsg { .. })
-            }
-        ));
+        assert!(fixture.dispatcher.test_has_sent_event(|_| true));
     }
 }

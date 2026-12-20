@@ -3746,13 +3746,11 @@ pub(crate) fn test_dispatch<K>(
 
 #[cfg(test)]
 pub(crate) fn test_sent_opcodes(dispatcher: &Dispatcher, object: u32) -> Vec<u32> {
-    use crate::io_uring::model::IoUringAction;
     let mut opcodes = Vec::new();
-    dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-        if let IoUringAction::Sendmsg { buffer, .. } = action {
-            if buffer.len() >= 8 && u32::from_ne_bytes(buffer[0..4].try_into().unwrap()) == object {
-                opcodes.push(u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff);
-            }
+    dispatcher.test_for_each_sent_event(|event| {
+        let buffer = &event.buffer;
+        if buffer.len() >= 8 && u32::from_ne_bytes(buffer[0..4].try_into().unwrap()) == object {
+            opcodes.push(u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff);
         }
     });
     opcodes
@@ -3760,28 +3758,22 @@ pub(crate) fn test_sent_opcodes(dispatcher: &Dispatcher, object: u32) -> Vec<u32
 
 #[cfg(test)]
 pub(crate) fn test_sent(dispatcher: &Dispatcher, object: u32, opcode: u32) -> bool {
-    use crate::io_uring::model::IoUringAction;
-    dispatcher.test_has_queued_action::<IoUringAction>(|action| match action {
-        IoUringAction::Sendmsg { buffer, .. } => {
-            buffer.len() >= 8
-                && u32::from_ne_bytes(buffer[0..4].try_into().unwrap()) == object
-                && u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff == opcode
-        }
-        _ => false,
+    dispatcher.test_has_sent_event(|event| {
+        let buffer = &event.buffer;
+        buffer.len() >= 8
+            && u32::from_ne_bytes(buffer[0..4].try_into().unwrap()) == object
+            && u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff == opcode
     })
 }
 
 #[cfg(test)]
 pub(crate) fn test_sent_arg(dispatcher: &Dispatcher, object: u32, opcode: u32, value: u32) -> bool {
-    use crate::io_uring::model::IoUringAction;
-    dispatcher.test_has_queued_action::<IoUringAction>(|action| match action {
-        IoUringAction::Sendmsg { buffer, .. } => {
-            buffer.len() >= 12
-                && u32::from_ne_bytes(buffer[0..4].try_into().unwrap()) == object
-                && u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff == opcode
-                && u32::from_ne_bytes(buffer[8..12].try_into().unwrap()) == value
-        }
-        _ => false,
+    dispatcher.test_has_sent_event(|event| {
+        let buffer = &event.buffer;
+        buffer.len() >= 12
+            && u32::from_ne_bytes(buffer[0..4].try_into().unwrap()) == object
+            && u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff == opcode
+            && u32::from_ne_bytes(buffer[8..12].try_into().unwrap()) == value
     })
 }
 
@@ -4142,12 +4134,9 @@ mod tests {
     }
 
     fn sent_args(dispatcher: &Dispatcher, object: u32, opcode: u32) -> Vec<Vec<u32>> {
-        use crate::io_uring::model::IoUringAction;
         let mut found = Vec::new();
-        dispatcher.test_for_each_queued_action::<IoUringAction>(|action| {
-            let IoUringAction::Sendmsg { buffer, .. } = action else {
-                return;
-            };
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
             if buffer.len() < 8 {
                 return;
             }
