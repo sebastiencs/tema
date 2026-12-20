@@ -3182,6 +3182,7 @@ struct Crtc {
     possible_planes: HashSet<plane::Handle>,
     active: bool,
     active_prop: Option<control::property::Handle>,
+    current_mode: Option<control::Mode>,
     /// MODE_ID blob created by this compositor. The blob inherited at startup is not ours.
     owned_mode_blob_id: Option<u64>,
     mode_id_prop: Option<control::property::Handle>,
@@ -3350,7 +3351,13 @@ impl ConnectorInUse {
     /// The connector was already lit on this CRTC when it was probed, so the first
     /// frame only has to replace the primary plane. Anything else needs a full modeset.
     fn inherits_live_crtc(&self) -> bool {
-        self.crtc.active && self.connector.current_crtc == Some(self.crtc.handle)
+        self.crtc.active
+            && self.connector.current_crtc == Some(self.crtc.handle)
+            && self
+                .crtc
+                .current_mode
+                .zip(self.connector.preferred_mode)
+                .is_some_and(|(current, preferred)| same_drm_mode(&current, &preferred))
     }
 }
 
@@ -3419,21 +3426,157 @@ fn assign_crtcs<H: Copy + Ord>(choices: &[CrtcChoice<H>]) -> Vec<Option<H>> {
     assigned
 }
 
-/// CRTCs to switch off before the selected outputs are programmed: the CRTC of every
-/// output that needs a full modeset, and the CRTC a moved connector leaves behind.
-/// A CRTC whose live pipeline an output inherits is never in the set.
-fn crtcs_to_reset(selected: &[ConnectorInUse]) -> BTreeSet<crtc::Handle> {
+/// CRTCs outside `keep` that are still active, have a connector routed to them, or still
+/// have a plane attached.
+fn active_or_routed_crtcs_excluding(
+    crtcs: &BTreeMap<crtc::Handle, Crtc>,
+    connectors: &BTreeMap<connector::Handle, Connector>,
+    planes: &BTreeMap<plane::Handle, Plane>,
+    keep: &BTreeSet<crtc::Handle>,
+) -> BTreeSet<crtc::Handle> {
+    crtcs
+        .iter()
+        .filter(|(handle, crtc)| {
+            !keep.contains(handle)
+                && (crtc.active
+                    || connectors
+                        .values()
+                        .any(|connector| connector.current_crtc == Some(**handle))
+                    || planes
+                        .values()
+                        .any(|plane| plane.crtc_handle == Some(**handle)))
+        })
+        .map(|(handle, _)| *handle)
+        .collect()
+}
+
+/// CRTCs to switch off before the selected outputs are programmed: unused active/routed
+/// CRTCs, the CRTC of every output that needs a full modeset, and the CRTC a moved
+/// connector leaves behind. A CRTC whose live pipeline an output inherits, or that belongs
+/// to an existing output outside `free_crtcs`, is never in the set.
+fn crtcs_to_reset(
+    selected: &[ConnectorInUse],
+    free_crtcs: &BTreeMap<crtc::Handle, Crtc>,
+    connectors: &BTreeMap<connector::Handle, Connector>,
+    planes: &BTreeMap<plane::Handle, Plane>,
+) -> BTreeSet<crtc::Handle> {
     let inherited: BTreeSet<_> = selected
         .iter()
         .filter(|in_use| in_use.inherits_live_crtc())
         .map(|in_use| in_use.crtc.handle)
         .collect();
-    selected
+    let selected_crtcs: BTreeSet<_> = selected.iter().map(|in_use| in_use.crtc.handle).collect();
+    let mut reset =
+        active_or_routed_crtcs_excluding(free_crtcs, connectors, planes, &selected_crtcs);
+    for in_use in selected
         .iter()
         .filter(|in_use| !in_use.inherits_live_crtc())
-        .flat_map(|in_use| [Some(in_use.crtc.handle), in_use.connector.current_crtc])
-        .flatten()
-        .filter(|crtc| !inherited.contains(crtc))
+    {
+        if !inherited.contains(&in_use.crtc.handle) {
+            reset.insert(in_use.crtc.handle);
+        }
+        if let Some(current) = in_use.connector.current_crtc {
+            if !inherited.contains(&current) {
+                reset.insert(current);
+            }
+        }
+    }
+    reset.retain(|crtc| free_crtcs.contains_key(crtc));
+    reset
+}
+
+/// Build an atomic commit request that disables every CRTC in `reset`, unroutes
+/// connectors pointing at them, and detaches planes bound to them.
+fn build_crtc_reset_request(
+    reset: &BTreeSet<crtc::Handle>,
+    crtcs: &BTreeMap<crtc::Handle, Crtc>,
+    connectors: &BTreeMap<connector::Handle, Connector>,
+    planes: &BTreeMap<plane::Handle, Plane>,
+) -> TaggedAtomicModeReq {
+    let mut changes = TaggedAtomicModeReq::new();
+    for handle in reset {
+        let Some(crtc) = crtcs.get(handle) else {
+            continue;
+        };
+        if let Some(active_prop) = crtc.active_prop {
+            changes.add_property(
+                crtc.handle,
+                active_prop,
+                control::property::Value::UnsignedRange(0),
+            );
+        }
+        if let Some(mode_id_prop) = crtc.mode_id_prop {
+            changes.add_property(crtc.handle, mode_id_prop, control::property::Value::Blob(0));
+        }
+    }
+    for connector in connectors.values() {
+        let routed = connector
+            .current_crtc
+            .is_some_and(|crtc| reset.contains(&crtc));
+        if let (true, Some(crtc_id_prop)) = (routed, connector.crtc_id_prop) {
+            changes.add_property(
+                connector.handler,
+                crtc_id_prop,
+                control::property::Value::CRTC(None),
+            );
+        }
+    }
+    for plane in planes.values() {
+        if plane.crtc_handle.is_some_and(|crtc| reset.contains(&crtc)) {
+            detach_plane(&mut changes, plane.handle, plane.fb_id, plane.crtc_id);
+        }
+    }
+    changes
+}
+
+/// Update cached `DrmResources` maps after a successful CRTC-disable atomic commit so
+/// subsequent output initialization does not see stale active/routed/plane state.
+fn mark_crtcs_disabled_in_resources(
+    crtcs: &mut BTreeMap<crtc::Handle, Crtc>,
+    connectors: &mut BTreeMap<connector::Handle, Connector>,
+    planes: &mut BTreeMap<plane::Handle, Plane>,
+    disabled: &BTreeSet<crtc::Handle>,
+) {
+    for handle in disabled {
+        if let Some(crtc) = crtcs.get_mut(handle) {
+            crtc.active = false;
+            crtc.current_mode = None;
+        }
+    }
+    for connector in connectors.values_mut() {
+        if connector
+            .current_crtc
+            .is_some_and(|crtc| disabled.contains(&crtc))
+        {
+            connector.current_crtc = None;
+        }
+    }
+    for plane in planes.values_mut() {
+        if plane
+            .crtc_handle
+            .is_some_and(|crtc| disabled.contains(&crtc))
+        {
+            plane.crtc_handle = None;
+        }
+    }
+}
+
+/// Return `(handle, fb_id, crtc_id)` for every non-primary plane in `in_use.planes`,
+/// optionally including the claimed cursor plane.
+fn stale_non_primary_planes(
+    in_use: &ConnectorInUse,
+    include_cursor: bool,
+) -> Vec<(plane::Handle, control::property::Handle, control::property::Handle)> {
+    let primary_handle = in_use.planes[in_use.primary_plane_index].handle;
+    let cursor_handle = in_use.cursor_plane().map(|plane| plane.handle);
+    in_use
+        .planes
+        .iter()
+        .filter(|plane| {
+            plane.handle != primary_handle
+                && (include_cursor || Some(plane.handle) != cursor_handle)
+        })
+        .map(|plane| (plane.handle, plane.fb_id, plane.crtc_id))
         .collect()
 }
 
@@ -4188,7 +4331,7 @@ impl Drm {
             driver.name,
             driver.desc
         );
-        let resources = Self::list_resources(&drm)?;
+        let mut resources = Self::list_resources(&drm)?;
         if !resources_support_display(&resources.crtcs, &resources.connectors) {
             return Err("DRM device has no display CRTCs or connectors".into());
         }
@@ -4205,7 +4348,7 @@ impl Drm {
             &drm,
             renderer.as_mut(),
             &gbm,
-            &resources,
+            &mut resources,
             &BTreeMap::new(),
             &color,
         );
@@ -4375,7 +4518,7 @@ impl Drm {
             &self.fd,
             self.renderer.as_mut(),
             &self.gbm,
-            &self.resources,
+            &mut self.resources,
             &self.outputs,
             &color,
         );
@@ -4494,12 +4637,13 @@ impl Drm {
         self.disable_output(drm_crtc_id)?;
         // `staged_mode` stays: `drm_mode` already names it, and the re-enable's
         // `test_crtc_restore` installs its buffers first.
-        let (blobs, tested, retired, retiring) = {
+        let (crtc_handle, blobs, tested, retired, retiring) = {
             let output = self
                 .output_mut(drm_crtc_id)
                 .ok_or_else(|| "missing DRM output".to_string())?;
             output.crtc_powered = false;
             output.in_use.crtc.active = false;
+            output.in_use.crtc.current_mode = None;
             output.committed_vrr_enabled = None;
             output.programmed_hdr = None;
             output
@@ -4515,8 +4659,14 @@ impl Drm {
             let tested = output.tested_mode.take();
             let retired = output.retired_mode.take();
             let retiring = output.retiring_mode_buffers.take();
-            ([pending, owned], tested, retired, retiring)
+            (output.in_use.crtc.handle, [pending, owned], tested, retired, retiring)
         };
+        mark_crtcs_disabled_in_resources(
+            &mut self.resources.crtcs,
+            &mut self.resources.connectors,
+            &mut self.resources.planes,
+            &BTreeSet::from([crtc_handle]),
+        );
         for blob in blobs.into_iter().flatten() {
             let _ = self.fd.destroy_property_blob(blob);
         }
@@ -5773,14 +5923,8 @@ impl Drm {
                     connector_crtc_prop: output.in_use.connector.crtc_id_prop,
                     mode_blob_id: crtc_state.mode_blob_id,
                 });
-            let detached_planes = if crtc_commit.is_some() {
-                output
-                    .in_use
-                    .planes
-                    .iter()
-                    .filter(|plane| plane.handle != primary_plane.handle)
-                    .map(|plane| (plane.handle, plane.fb_id, plane.crtc_id))
-                    .collect::<Vec<_>>()
+            let detached_planes = if pending_modeset.is_some() {
+                stale_non_primary_planes(&output.in_use, crtc_commit.is_some())
             } else {
                 Vec::new()
             };
@@ -5949,10 +6093,10 @@ impl Drm {
                 {
                     if let Some(commit) = crtc_commit {
                         append_pending_crtc_properties(&mut changes, commit);
-                        for (handle, fb_id, crtc_id) in &detached_planes {
-                            detach_plane(&mut changes, *handle, *fb_id, *crtc_id);
-                        }
                     }
+                }
+                for (handle, fb_id, crtc_id) in &detached_planes {
+                    detach_plane(&mut changes, *handle, *fb_id, *crtc_id);
                 }
             }
             self.append_cursor_plane_changes(drm_crtc_id, &mut changes, cursor_plane.as_ref());
@@ -6924,7 +7068,7 @@ impl Drm {
         drm: &DrmFd,
         renderer: &mut dyn Renderer,
         gbm: &GbmDevice,
-        drm_resources: &DrmResources,
+        drm_resources: &mut DrmResources,
         existing: &BTreeMap<u32, DrmOutput>,
         color_for: &impl Fn(&str) -> crate::config::OutputColorConfig,
     ) -> BTreeMap<u32, DrmOutput> {
@@ -6958,21 +7102,51 @@ impl Drm {
             }
         }
         let mut outputs = BTreeMap::new();
-        let selected = Self::find_valid_connectors(
+        let mut selected = Self::find_valid_connectors(
             &connectors,
             &crtcs,
             &drm_resources.planes,
             &claimed_planes,
         );
-        Self::reset_stale_pipelines(drm, drm_resources, &crtcs, &selected);
+        Self::reset_stale_pipelines(drm, drm_resources, &crtcs, &mut selected);
         for in_use in selected {
             let drm_crtc_id = in_use.crtc_id();
             let name = in_use.connector.interface_name.clone();
+            let crtc_handle = in_use.crtc.handle;
+            let inherited = in_use.inherits_live_crtc();
             match Self::init_drm_output(drm, renderer, gbm, in_use, color_for) {
                 Ok(output) => {
                     outputs.insert(drm_crtc_id, output);
                 }
-                Err(error) => log::error!("skipping connector {name}: {error}"),
+                Err(error) => {
+                    log::error!("skipping connector {name}: {error}");
+                    if inherited {
+                        let reset = BTreeSet::from([crtc_handle]);
+                        let changes = build_crtc_reset_request(
+                            &reset,
+                            &drm_resources.crtcs,
+                            &drm_resources.connectors,
+                            &drm_resources.planes,
+                        );
+                        match drm.atomic_commit_tagged(
+                            control::AtomicCommitFlags::ALLOW_MODESET,
+                            changes,
+                            0,
+                        ) {
+                            Ok(()) => mark_crtcs_disabled_in_resources(
+                                &mut drm_resources.crtcs,
+                                &mut drm_resources.connectors,
+                                &mut drm_resources.planes,
+                                &reset,
+                            ),
+                            Err(reset_err) => {
+                                log::warn!(
+                                    "could not switch off failed inherited CRTC {reset:?}: {reset_err}"
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
         outputs
@@ -7229,11 +7403,9 @@ impl Drm {
                         mode_blob_id,
                     },
                 );
-                for extra in &in_use.planes {
-                    if extra.handle != primary_plane.handle {
-                        detach_plane(&mut changes, extra.handle, extra.fb_id, extra.crtc_id);
-                    }
-                }
+            }
+            for (handle, fb_id, crtc_id) in stale_non_primary_planes(in_use, true) {
+                detach_plane(&mut changes, handle, fb_id, crtc_id);
             }
             if let Some(setting) = max_bpc {
                 changes.add_property(
@@ -7618,52 +7790,39 @@ impl Drm {
     /// whatever order the outputs commit in.
     fn reset_stale_pipelines(
         drm: &DrmFd,
-        drm_resources: &DrmResources,
+        drm_resources: &mut DrmResources,
         free_crtcs: &BTreeMap<crtc::Handle, Crtc>,
-        selected: &[ConnectorInUse],
+        selected: &mut [ConnectorInUse],
     ) {
-        let mut reset = crtcs_to_reset(selected);
-        reset.retain(|crtc| free_crtcs.contains_key(crtc));
+        let reset =
+            crtcs_to_reset(selected, free_crtcs, &drm_resources.connectors, &drm_resources.planes);
         if reset.is_empty() {
             return;
         }
-        let mut changes = TaggedAtomicModeReq::new();
-        for handle in &reset {
-            let Some(crtc) = drm_resources.crtcs.get(handle) else {
-                continue;
-            };
-            if let Some(active_prop) = crtc.active_prop {
-                changes.add_property(
-                    crtc.handle,
-                    active_prop,
-                    control::property::Value::UnsignedRange(0),
+        let changes = build_crtc_reset_request(
+            &reset,
+            &drm_resources.crtcs,
+            &drm_resources.connectors,
+            &drm_resources.planes,
+        );
+        match drm.atomic_commit_tagged(control::AtomicCommitFlags::ALLOW_MODESET, changes, 0) {
+            Ok(()) => {
+                mark_crtcs_disabled_in_resources(
+                    &mut drm_resources.crtcs,
+                    &mut drm_resources.connectors,
+                    &mut drm_resources.planes,
+                    &reset,
                 );
+                for in_use in selected {
+                    if reset.contains(&in_use.crtc.handle) {
+                        in_use.crtc.active = false;
+                        in_use.crtc.current_mode = None;
+                    }
+                }
             }
-            if let Some(mode_id_prop) = crtc.mode_id_prop {
-                changes.add_property(crtc.handle, mode_id_prop, control::property::Value::Blob(0));
+            Err(error) => {
+                log::warn!("could not switch off stale CRTCs {reset:?}: {error}");
             }
-        }
-        for connector in drm_resources.connectors.values() {
-            let routed = connector
-                .current_crtc
-                .is_some_and(|crtc| reset.contains(&crtc));
-            if let (true, Some(crtc_id_prop)) = (routed, connector.crtc_id_prop) {
-                changes.add_property(
-                    connector.handler,
-                    crtc_id_prop,
-                    control::property::Value::CRTC(None),
-                );
-            }
-        }
-        for plane in drm_resources.planes.values() {
-            if plane.crtc_handle.is_some_and(|crtc| reset.contains(&crtc)) {
-                detach_plane(&mut changes, plane.handle, plane.fb_id, plane.crtc_id);
-            }
-        }
-        if let Err(error) =
-            drm.atomic_commit_tagged(control::AtomicCommitFlags::ALLOW_MODESET, changes, 0)
-        {
-            log::warn!("could not switch off stale CRTCs {reset:?}: {error}");
         }
     }
 
@@ -7687,6 +7846,7 @@ impl Drm {
             }
         };
 
+        let current_mode = drm.get_crtc(crtc).ok().and_then(|info| info.mode());
         let handle = crtc;
         let crtc = Crtc {
             handle,
@@ -7694,6 +7854,7 @@ impl Drm {
             possible_planes,
             active: props.get("ACTIVE").map(|(v, _)| *v != 0).unwrap_or(false),
             active_prop: props.get("ACTIVE").map(|(_, info)| info.handle()),
+            current_mode,
             owned_mode_blob_id: None,
             mode_id_prop: props.get("MODE_ID").map(|(_, info)| info.handle()),
             color: CrtcColorProperties {
@@ -20316,8 +20477,8 @@ mod crtc_assignment_tests {
     use super::{
         append_cursor_hotspot_properties, assign_crtcs, crtcs_to_reset,
         filter_supported_connector_modes, intersect_scanout_modifiers, known_format,
-        output_disable_request, output_pause_reset_plan, scanout_max_bpc, Connector,
-        ConnectorHdrProperties, ConnectorInUse, ConnectorMaxBpc, Crtc, CrtcChoice,
+        output_disable_request, output_pause_reset_plan, scanout_max_bpc, stale_non_primary_planes,
+        Connector, ConnectorHdrProperties, ConnectorInUse, ConnectorMaxBpc, Crtc, CrtcChoice,
         CrtcColorProperties, Drm, DrmFourcc, Geometry, Modifier, Plane, PlaneFormat, PlaneType,
         Property, TaggedAtomicModeReq,
     };
@@ -20342,6 +20503,7 @@ mod crtc_assignment_tests {
             possible_planes: HashSet::from([plane::Handle::from(raw(primary))]),
             active,
             active_prop: Some(prop(900)),
+            current_mode: None,
             owned_mode_blob_id: None,
             mode_id_prop: Some(prop(901)),
             color: CrtcColorProperties {
@@ -20459,7 +20621,10 @@ mod crtc_assignment_tests {
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].crtc_id(), 40);
         assert!(!selected[0].inherits_live_crtc());
-        assert_eq!(crtcs_to_reset(&selected), BTreeSet::from([crtc_handle(40)]));
+        assert_eq!(
+            crtcs_to_reset(&selected, &crtcs, &connectors, &planes),
+            BTreeSet::from([crtc_handle(40)])
+        );
 
         // Routed nowhere and every CRTC off: still selected.
         let connectors: BTreeMap<_, _> = [test_connector(7, Connected, &[40], None)]
@@ -20478,17 +20643,20 @@ mod crtc_assignment_tests {
         let planes: BTreeMap<_, _> = [test_primary_plane(140), test_primary_plane(141)]
             .into_iter()
             .collect();
-        let crtcs: BTreeMap<_, _> = [test_crtc(40, 0, true, 140), test_crtc(41, 1, true, 141)]
+        let (_, crtc40) = test_crtc(40, 0, false, 140);
+        let (_, mut crtc41) = test_crtc(41, 1, true, 141);
+        crtc41.current_mode = Some(test_mode(1920, 1080));
+        let crtcs: BTreeMap<_, _> = [(crtc40.handle, crtc40), (crtc41.handle, crtc41)]
             .into_iter()
             .collect();
         // The connector can use both CRTCs and is lit on the second one.
-        let connectors: BTreeMap<_, _> = [test_connector(7, Connected, &[40, 41], Some(41))]
-            .into_iter()
-            .collect();
+        let (conn_handle, mut conn) = test_connector(7, Connected, &[40, 41], Some(41));
+        conn.preferred_mode = Some(test_mode(1920, 1080));
+        let connectors: BTreeMap<_, _> = [(conn_handle, conn)].into_iter().collect();
         let selected = Drm::find_valid_connectors(&connectors, &crtcs, &planes, &HashSet::new());
         assert_eq!(selected[0].crtc_id(), 41);
         assert!(selected[0].inherits_live_crtc());
-        assert!(crtcs_to_reset(&selected).is_empty());
+        assert!(crtcs_to_reset(&selected, &crtcs, &connectors, &planes).is_empty());
     }
 
     #[test]
@@ -20533,7 +20701,10 @@ mod crtc_assignment_tests {
         .into_iter()
         .collect();
         let selected = Drm::find_valid_connectors(&connectors, &crtcs, &planes, &HashSet::new());
-        assert_eq!(crtcs_to_reset(&selected), BTreeSet::from([crtc_handle(40), crtc_handle(41)]));
+        assert_eq!(
+            crtcs_to_reset(&selected, &crtcs, &connectors, &planes),
+            BTreeSet::from([crtc_handle(40), crtc_handle(41)])
+        );
     }
 
     fn test_mode(width: u16, height: u16) -> drm::control::Mode {
@@ -21147,6 +21318,141 @@ mod crtc_assignment_tests {
         assert!(!super::resources_support_display(&crtcs, &BTreeMap::new()));
         assert!(!super::resources_support_display(&BTreeMap::new(), &connectors));
         assert!(super::resources_support_display(&crtcs, &connectors));
+    }
+
+    #[test]
+    fn inherits_live_crtc_requires_matching_current_mode_timings() {
+        let mode_with = |width: u16, height: u16, clock: u32, flags: u32| -> drm::control::Mode {
+            let mut raw: drm_ffi::drm_sys::drm_mode_modeinfo = unsafe { std::mem::zeroed() };
+            raw.clock = clock;
+            raw.hdisplay = width;
+            raw.vdisplay = height;
+            raw.flags = flags;
+            unsafe { std::mem::transmute::<_, drm::control::Mode>(raw) }
+        };
+
+        let preferred = mode_with(1920, 1080, 148_500, drm::control::ModeFlags::PHSYNC.bits());
+        let (_, plane) = test_primary_plane(140);
+        let (_, mut crtc) = test_crtc(40, 0, true, 140);
+        crtc.current_mode = Some(preferred);
+        let (_, mut connector) = test_connector(7, connector::State::Connected, &[40], Some(40));
+        connector.preferred_mode = Some(preferred);
+
+        let mut in_use = ConnectorInUse {
+            crtc,
+            connector,
+            planes: vec![plane],
+            primary_plane_index: 0,
+            cursor_plane_index: None,
+        };
+        assert!(in_use.inherits_live_crtc());
+
+        in_use.crtc.current_mode = None;
+        assert!(!in_use.inherits_live_crtc());
+
+        in_use.crtc.current_mode =
+            Some(mode_with(1280, 720, 148_500, drm::control::ModeFlags::PHSYNC.bits()));
+        assert!(!in_use.inherits_live_crtc());
+
+        in_use.crtc.current_mode =
+            Some(mode_with(1920, 1080, 148_350, drm::control::ModeFlags::NHSYNC.bits()));
+        assert!(!in_use.inherits_live_crtc());
+    }
+
+    #[test]
+    fn crtcs_to_reset_includes_unused_active_and_routed_free_crtcs_without_touching_inherited() {
+        use connector::State::{Connected, Disconnected};
+
+        let mode = test_mode(1920, 1080);
+
+        // CRTC 40: inherited by selected connector 7.
+        // CRTC 41: unused active CRTC in free_crtcs.
+        // CRTC 42: unused inactive CRTC in free_crtcs with a disconnected connector still routed.
+        // CRTC 43: unused inactive CRTC in free_crtcs with a plane still attached.
+        // CRTC 44: active CRTC with a routed connector and attached plane, NOT in free_crtcs (existing live output).
+        let (_, p40) = test_primary_plane(140);
+        let (_, p41) = test_primary_plane(141);
+        let (_, p42) = test_primary_plane(142);
+        let (_, mut p43) = test_primary_plane(143);
+        p43.crtc_handle = Some(crtc_handle(43));
+        let (_, mut p44) = test_primary_plane(144);
+        p44.crtc_handle = Some(crtc_handle(44));
+        let planes: BTreeMap<_, _> = [
+            (p40.handle, p40),
+            (p41.handle, p41),
+            (p42.handle, p42),
+            (p43.handle, p43),
+            (p44.handle, p44),
+        ]
+        .into_iter()
+        .collect();
+
+        let (_, mut c40) = test_crtc(40, 0, true, 140);
+        c40.current_mode = Some(mode);
+        let (_, c41) = test_crtc(41, 1, true, 141);
+        let (_, c42) = test_crtc(42, 2, false, 142);
+        let (_, c43) = test_crtc(43, 3, false, 143);
+        let (_, mut c44) = test_crtc(44, 4, true, 144);
+        c44.current_mode = Some(mode);
+
+        let free_crtcs: BTreeMap<_, _> =
+            [(c40.handle, c40), (c41.handle, c41), (c42.handle, c42), (c43.handle, c43)]
+                .into_iter()
+                .collect();
+
+        let (h7, mut conn7) = test_connector(7, Connected, &[40], Some(40));
+        conn7.preferred_mode = Some(mode);
+        let (h8, conn8) = test_connector(8, Disconnected, &[42], Some(42));
+        let (h9, conn9) = test_connector(9, Connected, &[44], Some(44));
+        let connectors: BTreeMap<_, _> = [(h7, conn7.clone()), (h8, conn8), (h9, conn9)]
+            .into_iter()
+            .collect();
+
+        let free_connectors: BTreeMap<_, _> = [(h7, conn7)].into_iter().collect();
+        let selected =
+            Drm::find_valid_connectors(&free_connectors, &free_crtcs, &planes, &HashSet::new());
+        assert_eq!(selected.len(), 1);
+        assert!(selected[0].inherits_live_crtc());
+
+        assert_eq!(
+            crtcs_to_reset(&selected, &free_crtcs, &connectors, &planes),
+            BTreeSet::from([crtc_handle(41), crtc_handle(42), crtc_handle(43)])
+        );
+    }
+
+    #[test]
+    fn stale_non_primary_planes_selects_overlays_on_inherited_crtcs_without_touching_primary_or_cursor(
+    ) {
+        let (primary_handle, primary) = test_primary_plane(140);
+        let (cursor_handle, cursor) =
+            test_typed_plane(240, PlaneType::Cursor, DrmFourcc::Argb8888, Some(crtc_handle(40)));
+        let (overlay_handle, overlay) =
+            test_typed_plane(340, PlaneType::Overlay, DrmFourcc::Xrgb8888, Some(crtc_handle(40)));
+
+        let (_, crtc) = test_crtc(40, 0, true, 140);
+        let (_, connector) = test_connector(7, connector::State::Connected, &[40], Some(40));
+        let in_use = ConnectorInUse {
+            crtc,
+            connector,
+            planes: vec![primary, cursor, overlay],
+            primary_plane_index: 0,
+            cursor_plane_index: Some(1),
+        };
+
+        let overlays_only: Vec<_> = stale_non_primary_planes(&in_use, false)
+            .into_iter()
+            .map(|(handle, _, _)| handle)
+            .collect();
+        assert_eq!(overlays_only, vec![overlay_handle]);
+        assert!(!overlays_only.contains(&primary_handle));
+        assert!(!overlays_only.contains(&cursor_handle));
+
+        let with_cursor: Vec<_> = stale_non_primary_planes(&in_use, true)
+            .into_iter()
+            .map(|(handle, _, _)| handle)
+            .collect();
+        assert_eq!(with_cursor, vec![cursor_handle, overlay_handle]);
+        assert!(!with_cursor.contains(&primary_handle));
     }
 }
 
