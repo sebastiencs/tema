@@ -55,12 +55,24 @@ pub struct WorkspaceGroupTransition {
     direction: WorkspaceTransitionDirection,
     outgoing: UnitValue,
     incoming: UnitValue,
+    from_offset_at_zero: f64,
+    from_offset_at_one: f64,
+    from_alpha_at_zero: f64,
+    from_alpha_at_one: f64,
+    from_swipe: bool,
     outgoing_track: RetargetableTrack,
     incoming_track: RetargetableTrack,
     outgoing_duration: Duration,
     incoming_duration: Duration,
     goal: UnitValue,
     phase: TransitionPhase,
+}
+
+fn direction_sign(direction: WorkspaceTransitionDirection) -> f64 {
+    match direction {
+        WorkspaceTransitionDirection::Next => 1.0,
+        WorkspaceTransitionDirection::Previous => -1.0,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,12 +95,68 @@ impl WorkspaceGroupTransition {
             direction,
             outgoing: UnitValue::ZERO,
             incoming: UnitValue::ZERO,
+            from_offset_at_zero: 0.0,
+            from_offset_at_one: -direction_sign(direction),
+            from_alpha_at_zero: 1.0,
+            from_alpha_at_one: 0.0,
+            from_swipe: false,
             outgoing_track: RetargetableTrack::settled(UnitValue::ZERO),
             incoming_track: RetargetableTrack::settled(UnitValue::ZERO),
             outgoing_duration: Duration::ZERO,
             incoming_duration: Duration::ZERO,
             goal: UnitValue::ONE,
             phase: TransitionPhase::Pending { goal: UnitValue::ONE },
+        }
+    }
+
+    pub fn from_swipe(self) -> bool {
+        self.from_swipe
+    }
+
+    pub fn interrupted(
+        from: WorkspaceId,
+        to: WorkspaceId,
+        direction: WorkspaceTransitionDirection,
+        from_start_offset: f64,
+        from_start_alpha: UnitValue,
+    ) -> Self {
+        let mut transition = Self::pending(from, to, direction);
+        transition.from_offset_at_zero = from_start_offset.clamp(-1.0, 1.0);
+        transition.from_alpha_at_zero = from_start_alpha.as_f64();
+        transition
+    }
+
+    pub fn tracking_interrupted(
+        from: WorkspaceId,
+        to: WorkspaceId,
+        direction: WorkspaceTransitionDirection,
+        from_start_offset: f64,
+        from_start_alpha: UnitValue,
+    ) -> Self {
+        let mut transition =
+            Self::interrupted(from, to, direction, from_start_offset, from_start_alpha);
+        transition.from_swipe = true;
+        transition.phase = TransitionPhase::Tracking;
+        transition
+    }
+
+    /// Current signed normalized horizontal offset in `[-1.0, 1.0]` and alpha in `[0.0, 1.0]`.
+    pub fn normalized_offset_and_alpha(self, workspace_id: WorkspaceId) -> (f64, UnitValue) {
+        if workspace_id == self.from {
+            let t = self.outgoing.as_f64();
+            let offset = (self.from_offset_at_zero
+                + (self.from_offset_at_one - self.from_offset_at_zero) * t)
+                .clamp(-1.0, 1.0);
+            let alpha = UnitValue::saturating_from_f64(
+                self.from_alpha_at_zero + (self.from_alpha_at_one - self.from_alpha_at_zero) * t,
+            );
+            (offset, alpha)
+        } else if workspace_id == self.to {
+            let sign = direction_sign(self.direction);
+            let offset = (sign * (1.0 - self.incoming.as_f64())).clamp(-1.0, 1.0);
+            (offset, self.incoming)
+        } else {
+            (0.0, UnitValue::ONE)
         }
     }
 
@@ -132,6 +200,7 @@ impl WorkspaceGroupTransition {
         direction: WorkspaceTransitionDirection,
     ) -> Self {
         let mut transition = Self::pending(from, to, direction);
+        transition.from_swipe = true;
         transition.phase = TransitionPhase::Tracking;
         transition
     }
@@ -158,6 +227,28 @@ impl WorkspaceGroupTransition {
     ///
     /// `true` means both workspaces already show that goal and the caller can drop the transition.
     pub fn request_goal(&mut self, goal: UnitValue) -> bool {
+        if goal == UnitValue::ZERO
+            && (self.from_offset_at_zero != 0.0 || self.from_alpha_at_zero != 1.0)
+        {
+            let (cur_offset, cur_alpha) = self.normalized_offset_and_alpha(self.from);
+            self.from_offset_at_zero = 0.0;
+            self.from_offset_at_one = cur_offset;
+            self.from_alpha_at_zero = 1.0;
+            self.from_alpha_at_one = cur_alpha.as_f64();
+            self.outgoing = UnitValue::ONE;
+            self.outgoing_track = RetargetableTrack::settled(UnitValue::ONE);
+        } else if goal == UnitValue::ONE {
+            let sign = direction_sign(self.direction);
+            if self.from_offset_at_one != -sign || self.from_alpha_at_one != 0.0 {
+                let (cur_offset, cur_alpha) = self.normalized_offset_and_alpha(self.from);
+                self.from_offset_at_zero = cur_offset;
+                self.from_offset_at_one = -sign;
+                self.from_alpha_at_zero = cur_alpha.as_f64();
+                self.from_alpha_at_one = 0.0;
+                self.outgoing = UnitValue::ZERO;
+                self.outgoing_track = RetargetableTrack::settled(UnitValue::ZERO);
+            }
+        }
         self.goal = goal;
         self.phase = TransitionPhase::Pending { goal };
         self.outgoing == goal && self.incoming == goal
@@ -183,11 +274,10 @@ impl WorkspaceGroupTransition {
             WorkspaceTransitionDirection::Previous => -1,
         };
         if workspace_id == self.from {
+            let (offset, alpha) = self.normalized_offset_and_alpha(self.from);
             return WorkspaceMotion {
-                translation_x: -sign * self.outgoing.scale_i32(width),
-                alpha: UnitValue::ONE
-                    .saturating_sub(self.outgoing)
-                    .lerp_u8(0, u8::MAX),
+                translation_x: (offset * f64::from(width)).round() as i32,
+                alpha: alpha.lerp_u8(0, u8::MAX),
             };
         }
         if workspace_id == self.to {
@@ -613,5 +703,75 @@ mod tests {
         let mut transition = pending(WorkspaceTransitionDirection::Next);
         assert!(!transition.set_tracked_progress(UnitValue::saturating_from_ratio(1, 2)));
         assert_eq!(transition.progress(), UnitValue::ZERO);
+    }
+
+    #[test]
+    fn interrupted_transition_preserves_outgoing_offset_and_reverses_without_jump() {
+        let a = WorkspaceId::from(1usize);
+        let b = WorkspaceId::from(2usize);
+        let c = WorkspaceId::from(3usize);
+        let duration = Duration::from_millis(200);
+        let now = Instant::now();
+
+        let mut first = WorkspaceGroupTransition::pending(a, b, WorkspaceTransitionDirection::Next);
+        assert_eq!(first.advance(now, duration), WorkspaceTransitionAdvance::Started);
+        assert_eq!(
+            first.advance(now + Duration::from_millis(100), duration),
+            WorkspaceTransitionAdvance::Progressed
+        );
+        let (b_start_offset, b_start_alpha) = first.normalized_offset_and_alpha(b);
+        assert!((b_start_offset - 0.5).abs() < 1e-4);
+        assert!((b_start_alpha.as_f64() - 0.5).abs() < 1e-4);
+
+        let mut second = WorkspaceGroupTransition::interrupted(
+            b,
+            c,
+            WorkspaceTransitionDirection::Next,
+            b_start_offset,
+            b_start_alpha,
+        );
+        let (offset0, alpha0) = second.normalized_offset_and_alpha(b);
+        assert!((offset0 - 0.5).abs() < 1e-4);
+        assert!((alpha0.as_f64() - 0.5).abs() < 1e-4);
+
+        let t1 = now + Duration::from_millis(100);
+        assert_eq!(second.advance(t1, duration), WorkspaceTransitionAdvance::Started);
+        assert_eq!(
+            second.advance(t1 + Duration::from_millis(100), duration),
+            WorkspaceTransitionAdvance::Progressed
+        );
+        let (mid_offset, mid_alpha) = second.normalized_offset_and_alpha(b);
+        assert!((mid_offset - (-0.25)).abs() < 1e-4);
+        assert!((mid_alpha.as_f64() - 0.25).abs() < 1e-4);
+
+        // Reverse B -> C -> B: zero jump from (mid_offset, mid_alpha) back to (0.0, 1.0).
+        assert!(!second.request_goal(UnitValue::ZERO));
+        let (rev_start_offset, rev_start_alpha) = second.normalized_offset_and_alpha(b);
+        assert!((rev_start_offset - mid_offset).abs() < 1e-4);
+        assert_eq!(rev_start_alpha, mid_alpha);
+
+        let t2 = t1 + Duration::from_millis(100);
+        assert_eq!(second.advance(t2, duration), WorkspaceTransitionAdvance::Started);
+        assert_eq!(
+            second.advance(t2 + Duration::from_millis(100), duration),
+            WorkspaceTransitionAdvance::Progressed
+        );
+        let (rev_mid_offset, rev_mid_alpha) = second.normalized_offset_and_alpha(b);
+        assert!(rev_mid_offset > mid_offset && rev_mid_offset < 0.0);
+        assert!(rev_mid_alpha > mid_alpha && rev_mid_alpha < UnitValue::ONE);
+
+        // Double reverse B -> C: zero jump from (rev_mid_offset, rev_mid_alpha) to (-1.0, 0.0).
+        assert!(!second.request_goal(UnitValue::ONE));
+        let (dbl_start_offset, dbl_start_alpha) = second.normalized_offset_and_alpha(b);
+        assert!((dbl_start_offset - rev_mid_offset).abs() < 1e-4);
+        assert_eq!(dbl_start_alpha, rev_mid_alpha);
+
+        let t3 = t2 + Duration::from_millis(100);
+        assert_eq!(second.advance(t3, duration), WorkspaceTransitionAdvance::Started);
+        assert_eq!(second.advance(t3 + duration, duration), WorkspaceTransitionAdvance::Finished);
+        let (end_offset, end_alpha) = second.normalized_offset_and_alpha(b);
+        assert!((end_offset - (-1.0)).abs() < 1e-6);
+        assert_eq!(end_alpha, UnitValue::ZERO);
+        assert_eq!(second.motion_for(c, 800), WorkspaceMotion { translation_x: 0, alpha: 255 });
     }
 }

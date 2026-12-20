@@ -54,7 +54,10 @@ pub(crate) fn scene_pick_at_excluding(
         .filter(|entry| {
             entry.participates_in_input
                 || (entry.participates_in_render
-                    && state.root_surface_is_mapped(entry.root_surface))
+                    && state.root_surface_is_mapped(entry.root_surface)
+                    && state
+                        .root_surface_workspace(entry.root_surface)
+                        .is_none_or(|ws| state.workspace_is_active(ws)))
         })
         .filter(|entry| Some(entry.root_surface) != excluded)
         .map(|entry| PickRoot { root: entry.root_surface, tier: Some(entry.tier) })
@@ -148,9 +151,12 @@ fn active_split_handle_zone(
 ) -> Option<CompositorZone> {
     let workspace = state.active_workspace_for_output(output_id)?;
     let handles = &state.workspaces.try_get(workspace)?.layout.split_handles;
+    let tx = state
+        .workspace_motion_for_output(output_id, Some(workspace))
+        .translation_x;
     let (splits, cursor_edges) = crate::tiling::split_handles_at(
         handles,
-        pointer_pos,
+        (pointer_pos.0 - f64::from(tx), pointer_pos.1),
         f64::from(corner_len(
             state.config.decorations.rounding,
             state.config.decorations.border.size,
@@ -1462,5 +1468,182 @@ mod tests {
             .unwrap()
             .test_clear_committed_buffer();
         assert!(scene_pick_at(&state, (30.5, 40.5)).surface_focus.is_none());
+    }
+
+    #[test]
+    fn workspace_transition_picks_incoming_workspace_at_visual_offset_and_ignores_outgoing() {
+        let mut state = state_for_tests();
+        state.config.animations.set_workspace_duration_msec(200);
+        state
+            .config
+            .animations
+            .set_workspace_style(crate::animation_config::AnimationStyle::SlideFade);
+        for node in [
+            crate::animation_config::AnimationNode::Workspaces,
+            crate::animation_config::AnimationNode::WorkspacesIn,
+            crate::animation_config::AnimationNode::WorkspacesOut,
+        ] {
+            state.config.animations.set_linear(node);
+        }
+
+        let backend = crate::state::BackendOutputRef::new(crate::state::DrmId::from(0usize));
+        let output = state.insert_output(crate::test_support::test_output_with_crtc_name(
+            backend, 1, 0, 0, 800, 600,
+        ));
+        let group_id = state.workspace_group_for_output(output).unwrap();
+        let ws_a = state.active_workspace_for_output(output).unwrap();
+        let ws_b = state.create_workspace(Some(group_id), Some("B".to_string()));
+
+        // Outgoing workspace A has a floating window whose visual rect at -480px lies at (40..160).
+        let surface_a = insert_pick_root(&mut state, 201);
+        state.assign_root_surface_to_workspace(surface_a, ws_a);
+        let win_a = state.window_for_root(surface_a).unwrap();
+        state
+            .workspaces
+            .try_get_mut(ws_a)
+            .unwrap()
+            .layout
+            .floating
+            .stack = vec![win_a];
+        state.managed_window_mut(surface_a).unwrap().mapped = true;
+        {
+            let wl = state
+                .objects
+                .get_mut(surface_a.object_id())
+                .downcast_mut::<WlSurface>()
+                .unwrap();
+            wl.test_map(ObjectId::from(2010usize), 0, 0, 120, 120);
+            wl.set_root_position(520, 40);
+        }
+        state.mark_root_geometry_dirty(surface_a);
+
+        // Incoming workspace B has two tiled windows side-by-side (split handle at x ~ 400).
+        let client = crate::clients::Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = crate::Dispatcher::default();
+        let mut insert_tiled_window = |raw: u32, buf_id: usize| {
+            let client_id = ClientId::from_raw(1);
+            let (wl_surface, xdg_surface) = insert_test_xdg_surface(
+                &mut state,
+                client_id,
+                WlSurfaceId::from(raw),
+                XdgSurfaceId::from(raw),
+            );
+            let window = state.allocate_window_id();
+            let (_, toplevel_object) = state.insert_object(
+                crate::wayland_objects::xdg_surface::xdg_toplevel::XdgToplevel::new(
+                    crate::protocol_generated::XdgToplevelId::from(raw),
+                    xdg_surface,
+                    7,
+                    window,
+                ),
+            );
+            state.insert_window(window, wl_surface, toplevel_object);
+            state.assign_root_surface_to_workspace(wl_surface, ws_b);
+            state.managed_window_mut(wl_surface).unwrap().mapped = true;
+            state.managed_window_mut(wl_surface).unwrap().mode =
+                crate::state::ManagedWindowMode::Tiled;
+            let wl = state
+                .objects
+                .get_mut(wl_surface.object_id())
+                .downcast_mut::<WlSurface>()
+                .unwrap();
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            wl.set_role(
+                crate::wayland_objects::wl_surface::Role::XdgSurface,
+                &mut client_dispatcher,
+            )
+            .unwrap();
+            wl.test_map(ObjectId::from(buf_id), 0, 0, 390, 580);
+            state.mark_root_geometry_dirty(wl_surface);
+            wl_surface
+        };
+        let surface_b1 = insert_tiled_window(202, 2020);
+        let surface_b2 = insert_tiled_window(203, 2030);
+
+        assert!(state.activate_workspace(ws_b));
+        crate::tiling::relayout_dirty_workspaces_with_motion(
+            &mut state,
+            crate::visual_animation::WindowGeometryMotion::Warp,
+        );
+        for surface in [surface_b1, surface_b2] {
+            if let Some(geom) = state.committed_root_geometry(surface) {
+                let wl = state
+                    .objects
+                    .get_mut(surface.object_id())
+                    .downcast_mut::<WlSurface>()
+                    .unwrap();
+                wl.test_map(
+                    ObjectId::from(2100usize + usize::from(surface == surface_b2)),
+                    0,
+                    0,
+                    geom.layout_rect_global.width,
+                    geom.layout_rect_global.height,
+                );
+                wl.set_root_position(geom.layout_rect_global.x, geom.layout_rect_global.y);
+            }
+            state.mark_root_geometry_dirty(surface);
+            if let Some(managed) = state.managed_window_mut(surface) {
+                managed.lifecycle_animation.settle_idle();
+            }
+        }
+        state
+            .managed_window_mut(surface_a)
+            .unwrap()
+            .lifecycle_animation
+            .settle_idle();
+
+        let now = std::time::Instant::now();
+        state.advance_visual_animations(now);
+        // 120ms / 200ms = 60% -> outgoing tx = -480, incoming tx = +320.
+        state.advance_visual_animations(now + std::time::Duration::from_millis(120));
+        let tx_a = state
+            .workspace_motion_for_output(output, Some(ws_a))
+            .translation_x;
+        let tx_b = state
+            .workspace_motion_for_output(output, Some(ws_b))
+            .translation_x;
+        assert!(tx_a < 0, "expected outgoing tx < 0, got {tx_a}");
+        assert!(tx_b > 0, "expected incoming tx > 0, got {tx_b}");
+
+        // Outgoing A's window (visually at 520 + tx_a = 40..160) is ignored (Option B1).
+        let outgoing_visual_pt = (520.0 + f64::from(tx_a) + 40.0, 80.0);
+        let outgoing_pick = scene_pick_at(&state, outgoing_visual_pt);
+        assert!(
+            outgoing_pick.surface_focus.is_none(),
+            "outgoing workspace should be non-interactive, got {outgoing_pick:?}"
+        );
+
+        // Incoming B's window b1 is hit at its visually translated position, and logical/visual round-trip.
+        let b1_geom = state
+            .committed_root_geometry(surface_b1)
+            .unwrap()
+            .layout_rect_global;
+        let b1_logical_pt = (f64::from(b1_geom.x) + 40.0, f64::from(b1_geom.y) + 80.0);
+        let b1_visual_pt = state.visual_pointer_for_surface(surface_b1, b1_logical_pt);
+        assert_eq!(b1_visual_pt, (b1_logical_pt.0 + f64::from(tx_b), b1_logical_pt.1));
+        assert_eq!(state.logical_pointer_for_surface(surface_b1, b1_visual_pt), b1_logical_pt);
+        let incoming_pick = scene_pick_at(&state, b1_visual_pt);
+        assert_eq!(
+            incoming_pick
+                .surface_focus
+                .map(|focus| focus.target.surface),
+            Some(surface_b1)
+        );
+
+        // Split handle on B is hit at its visually translated position, not its untranslated logical one.
+        let handle = state.workspaces.try_get(ws_b).unwrap().layout.split_handles[0];
+        let handle_logical_pt = (handle.center, f64::from(handle.rect.y + handle.rect.height / 2));
+        let handle_visual_pt = (handle_logical_pt.0 + f64::from(tx_b), handle_logical_pt.1);
+        assert!(
+            matches!(
+                super::active_split_handle_zone(&state, output, handle_visual_pt),
+                Some(super::CompositorZone::SplitResize { workspace, .. }) if workspace == ws_b
+            ),
+            "expected split handle hit at visual position {handle_visual_pt:?}"
+        );
+        assert!(
+            super::active_split_handle_zone(&state, output, handle_logical_pt).is_none(),
+            "untranslated logical split handle position should not hit during transition"
+        );
     }
 }

@@ -1329,6 +1329,41 @@ fn workspace_transition_direction(
     }
 }
 
+fn transition_side_animation(
+    animations: &crate::animation_config::AnimationsConfig,
+    transition: WorkspaceGroupTransition,
+    workspace_id: WorkspaceId,
+) -> crate::animation_config::ResolvedAnimation {
+    let showing_incoming = transition.goal() == crate::visual_animation::UnitValue::ONE;
+    if workspace_id == transition.from_workspace() {
+        if showing_incoming {
+            animations.workspace_out()
+        } else {
+            animations.workspace_in()
+        }
+    } else if showing_incoming {
+        animations.workspace_in()
+    } else {
+        animations.workspace_out()
+    }
+}
+
+fn transition_workspace_pose(
+    animations: &crate::animation_config::AnimationsConfig,
+    transition: WorkspaceGroupTransition,
+    workspace_id: WorkspaceId,
+) -> (f64, crate::visual_animation::UnitValue) {
+    let (mut offset, mut alpha) = transition.normalized_offset_and_alpha(workspace_id);
+    let side_anim = transition_side_animation(animations, transition, workspace_id);
+    if !side_anim.slides() && !transition.from_swipe() {
+        offset = 0.0;
+    }
+    if !side_anim.fades() {
+        alpha = crate::visual_animation::UnitValue::ONE;
+    }
+    (offset, alpha)
+}
+
 /// Why [`State::output_tearing_candidate`] found no window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TearingCandidateDenial {
@@ -2040,7 +2075,7 @@ impl State {
 
     /// Install a tracking slide from the active workspace of the active output's
     /// group to its neighbor in `direction` (wrapping like `activate_adjacent_workspace`).
-    /// A running non-tracking slide is snapped to its end first.
+    /// A running non-tracking transition hands off its current pose to the swipe.
     pub(crate) fn begin_workspace_swipe(
         &mut self,
         seat: crate::seats::SeatId,
@@ -2064,13 +2099,10 @@ impl State {
         if len <= 1 {
             return None;
         }
-        if let Some(transition) = group.transition {
-            if transition.is_tracking() {
-                return None;
-            }
-            // `active_workspace` already is the running slide's destination.
-            group.transition = None;
-        }
+        let existing_transition = match group.transition {
+            Some(transition) if transition.is_tracking() => return None,
+            other => other,
+        };
         let index = group
             .workspaces
             .iter()
@@ -2079,7 +2111,20 @@ impl State {
             WorkspaceTransitionDirection::Next => (index + 1) % len,
             WorkspaceTransitionDirection::Previous => (index + len - 1) % len,
         }];
-        group.transition = Some(WorkspaceGroupTransition::tracking(from, to, direction));
+        group.transition = Some(match existing_transition {
+            Some(existing) => {
+                let (start_offset, start_alpha) =
+                    transition_workspace_pose(&self.config.animations, existing, from);
+                WorkspaceGroupTransition::tracking_interrupted(
+                    from,
+                    to,
+                    direction,
+                    start_offset,
+                    start_alpha,
+                )
+            }
+            None => WorkspaceGroupTransition::tracking(from, to, direction),
+        });
         Some(WorkspaceSwipeStart { group_id, from, to })
     }
 
@@ -2204,20 +2249,13 @@ impl State {
             .map(|bounds| bounds.width)
             .unwrap_or(0);
         let mut motion = transition.motion_for(workspace_id, width);
-        let showing_incoming = transition.goal() == crate::visual_animation::UnitValue::ONE;
-        let fades = if workspace_id == transition.from_workspace() {
-            if showing_incoming {
-                self.config.animations.workspace_out().fades()
-            } else {
-                self.config.animations.workspace_in().fades()
-            }
-        } else if showing_incoming {
-            self.config.animations.workspace_in().fades()
-        } else {
-            self.config.animations.workspace_out().fades()
-        };
-        if !fades {
+        let side_anim =
+            transition_side_animation(&self.config.animations, transition, workspace_id);
+        if !side_anim.fades() {
             motion.alpha = u8::MAX;
+        }
+        if !side_anim.slides() && !transition.from_swipe() {
+            motion.translation_x = 0;
         }
         motion
     }
@@ -2260,7 +2298,20 @@ impl State {
             }
         }
         let direction = workspace_transition_direction(group, previous, next);
-        group.transition = Some(WorkspaceGroupTransition::pending(previous, next, direction));
+        group.transition = Some(match group.transition {
+            Some(existing) => {
+                let (start_offset, start_alpha) =
+                    transition_workspace_pose(&self.config.animations, existing, previous);
+                WorkspaceGroupTransition::interrupted(
+                    previous,
+                    next,
+                    direction,
+                    start_offset,
+                    start_alpha,
+                )
+            }
+            None => WorkspaceGroupTransition::pending(previous, next, direction),
+        });
     }
 
     fn clear_invalid_workspace_transition(&mut self, group_id: WorkspaceGroupId) {
@@ -3437,6 +3488,32 @@ impl State {
         xdg_surface.size_request_pending(committed)
     }
 
+    pub(crate) fn workspace_translation_x_for_root(
+        &self,
+        root: Resolved<WlSurfaceId>,
+        reference_point: Option<(f64, f64)>,
+    ) -> i32 {
+        let Some(workspace_id) = self.root_surface_workspace(root) else {
+            return 0;
+        };
+        let Some(group_id) = self
+            .workspaces
+            .try_get(workspace_id)
+            .and_then(|workspace| workspace.group)
+        else {
+            return 0;
+        };
+        let Some(output_id) = reference_point
+            .and_then(|(x, y)| self.output_at_point(x.round() as i32, y.round() as i32))
+            .filter(|id| self.workspace_group_for_output(*id) == Some(group_id))
+            .or_else(|| self.workspace_output_id(workspace_id))
+        else {
+            return 0;
+        };
+        self.workspace_motion_for_output(output_id, Some(workspace_id))
+            .translation_x
+    }
+
     /// Pointer position in the root's logical layout space.
     ///
     /// The animated box is what the user sees. Surface-local coordinates stay in the logical
@@ -3450,10 +3527,11 @@ impl State {
             return pointer;
         }
         let root = self.root_surface_for_surface(surface).unwrap_or(surface);
-        let Some(content) = self.window_render_mapping(root).content else {
-            return pointer;
-        };
-        content.unmap_point(pointer)
+        let tx = self.workspace_translation_x_for_root(root, Some(pointer));
+        let workspace_local = (pointer.0 - f64::from(tx), pointer.1);
+        self.window_render_mapping(root)
+            .content
+            .map_or(workspace_local, |content| content.unmap_point(workspace_local))
     }
 
     /// Global cursor position for a point already expressed in logical layout space.
@@ -3466,10 +3544,12 @@ impl State {
             return logical_pointer;
         }
         let root = self.root_surface_for_surface(surface).unwrap_or(surface);
-        let Some(content) = self.window_render_mapping(root).content else {
-            return logical_pointer;
-        };
-        content.map_point(logical_pointer)
+        let mapped = self
+            .window_render_mapping(root)
+            .content
+            .map_or(logical_pointer, |content| content.map_point(logical_pointer));
+        let tx = self.workspace_translation_x_for_root(root, Some(mapped));
+        (mapped.0 + f64::from(tx), mapped.1)
     }
 
     pub fn root_surface_visual_damage_rect(&self, surface: Resolved<WlSurfaceId>) -> Option<RectI> {

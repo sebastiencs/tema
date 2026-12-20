@@ -168,7 +168,7 @@ bezier = "almostLinear"
 enabled = true
 speed = 1.94
 bezier = "almostLinear"
-# fade keeps the horizontal slide and also fades workspace opacity. slide leaves that side opaque.
+# fade crossfades in place without sliding; slide slides horizontally without fading; slidefade slides and fades.
 style = "fade"
 
 [animations.workspacesIn]

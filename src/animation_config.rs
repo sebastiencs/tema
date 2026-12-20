@@ -163,6 +163,10 @@ impl ResolvedAnimation {
     pub fn fades(self) -> bool {
         matches!(self.style, AnimationStyle::Fade | AnimationStyle::SlideFade)
     }
+
+    pub fn slides(self) -> bool {
+        !matches!(self.style, AnimationStyle::Fade)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -250,8 +254,7 @@ impl AnimationsConfig {
         self.nodes.get_mut(&node).expect("animation node").style = style;
     }
 
-    pub fn set_workspace_fade(&mut self, fade: bool) {
-        let style = if fade { AnimationStyle::Fade } else { AnimationStyle::Slide { edge: None } };
+    pub fn set_workspace_style(&mut self, style: AnimationStyle) {
         for node in
             [AnimationNode::Workspaces, AnimationNode::WorkspacesIn, AnimationNode::WorkspacesOut]
         {
@@ -260,6 +263,11 @@ impl AnimationsConfig {
                 .expect("workspace animation")
                 .style = style;
         }
+    }
+
+    pub fn set_workspace_fade(&mut self, fade: bool) {
+        let style = if fade { AnimationStyle::Fade } else { AnimationStyle::Slide { edge: None } };
+        self.set_workspace_style(style);
     }
 }
 

@@ -15339,6 +15339,10 @@ mod window_animation_tests {
     fn workspace_switch_reverses_restarts_and_settles_on_zero_duration() {
         let mut state = state_for_tests();
         state.config.animations.set_workspace_duration_msec(200);
+        state
+            .config
+            .animations
+            .set_workspace_style(crate::animation_config::AnimationStyle::SlideFade);
         let (output_id, group_id, first, second) = live_group(&mut state, 800, 600, 1);
         let third = state.create_workspace(Some(group_id), Some("3".to_string()));
         assert!(state.activate_workspace(second));
@@ -15367,6 +15371,8 @@ mod window_animation_tests {
         assert_eq!(reversed.to_workspace(), second);
         assert_eq!(reversed.progress(), progress);
         assert!(state.activate_workspace(second));
+        let prior_second_motion = state.workspace_motion_for_output(output_id, Some(second));
+        assert!(prior_second_motion.translation_x > 0);
         assert!(state.activate_workspace(third));
         let restarted = state
             .workspace_groups
@@ -15377,6 +15383,7 @@ mod window_animation_tests {
         assert_eq!(restarted.from_workspace(), second);
         assert_eq!(restarted.to_workspace(), third);
         assert_eq!(restarted.progress(), crate::visual_animation::UnitValue::ZERO);
+        assert_eq!(state.workspace_motion_for_output(output_id, Some(second)), prior_second_motion);
 
         state.config.animations.set_workspace_duration_msec(0);
         let result = state.advance_visual_animations(now + Duration::from_millis(90));
@@ -15460,6 +15467,10 @@ mod window_animation_tests {
     fn shared_progress_uses_each_output_width_and_pauses_without_presentation() {
         let mut state = state_for_tests();
         state.config.animations.set_workspace_duration_msec(200);
+        state
+            .config
+            .animations
+            .set_workspace_style(crate::animation_config::AnimationStyle::SlideFade);
         let (wide, group_id, from, to) = live_group(&mut state, 800, 600, 1);
         let narrow = state.insert_output(test_output_with_crtc_name(
             BackendOutputRef::new(DrmId::from(0usize)),
@@ -15592,6 +15603,10 @@ mod window_animation_tests {
             .config
             .animations
             .set_linear(crate::animation_config::AnimationNode::WorkspacesOut);
+        state.config.animations.set_style(
+            crate::animation_config::AnimationNode::WorkspacesOut,
+            crate::animation_config::AnimationStyle::SlideFade,
+        );
         let (output_id, group_id, from, to) = live_group(&mut state, 800, 600, 1);
         assert!(state.activate_workspace(to));
         let now = Instant::now();
@@ -15603,6 +15618,13 @@ mod window_animation_tests {
         assert_eq!(incoming.alpha, 255);
         assert!(outgoing.translation_x < 0);
         assert!(outgoing.alpha > 0 && outgoing.alpha < 255);
+        state.config.animations.set_style(
+            crate::animation_config::AnimationNode::WorkspacesOut,
+            crate::animation_config::AnimationStyle::Fade,
+        );
+        let fade_outgoing = state.workspace_motion_for_output(output_id, Some(from));
+        assert_eq!(fade_outgoing.translation_x, 0);
+        assert!(fade_outgoing.alpha > 0 && fade_outgoing.alpha < 255);
         assert!(state
             .workspace_groups
             .try_get(group_id)
@@ -15617,6 +15639,91 @@ mod window_animation_tests {
             .unwrap()
             .transition
             .is_none());
+    }
+
+    #[test]
+    fn workspace_fade_style_crossfades_without_horizontal_slide() {
+        let mut state = state_for_tests();
+        state.config.animations.set_workspace_duration_msec(200);
+        state
+            .config
+            .animations
+            .set_linear(crate::animation_config::AnimationNode::WorkspacesIn);
+        state
+            .config
+            .animations
+            .set_linear(crate::animation_config::AnimationNode::WorkspacesOut);
+        let (output_id, group_id, from, to) = live_group(&mut state, 800, 600, 1);
+
+        // Default AnimationStyle::Fade crossfades in place without sliding.
+        assert!(state.activate_workspace(to));
+        let now = Instant::now();
+        state.advance_visual_animations(now);
+        state.advance_visual_animations(now + Duration::from_millis(100));
+        let outgoing = state.workspace_motion_for_output(output_id, Some(from));
+        let incoming = state.workspace_motion_for_output(output_id, Some(to));
+        assert_eq!(outgoing.translation_x, 0);
+        assert_eq!(incoming.translation_x, 0);
+        assert!(outgoing.alpha > 0 && outgoing.alpha < 255);
+        assert!(incoming.alpha > 0 && incoming.alpha < 255);
+        state.advance_visual_animations(now + Duration::from_millis(200));
+
+        // Touchpad swipes still slide smoothly under default Fade both while tracking and settling.
+        let swipe = state
+            .begin_workspace_swipe(
+                crate::seats::SeatId::SEAT0,
+                crate::visual_animation::WorkspaceTransitionDirection::Previous,
+            )
+            .unwrap();
+        let transition = state
+            .workspace_groups
+            .try_get(group_id)
+            .unwrap()
+            .transition
+            .unwrap();
+        assert!(transition.from_swipe());
+        state.set_workspace_swipe_progress(
+            swipe,
+            crate::visual_animation::UnitValue::saturating_from_ratio(1, 2),
+        );
+        let tracked_out = state.workspace_motion_for_output(output_id, Some(swipe.from));
+        let tracked_in = state.workspace_motion_for_output(output_id, Some(swipe.to));
+        assert!(tracked_out.translation_x > 0);
+        assert!(tracked_in.translation_x < 0);
+
+        state.settle_workspace_swipe(swipe, true);
+        let t1 = now + Duration::from_millis(200);
+        state.advance_visual_animations(t1);
+        state.advance_visual_animations(t1 + Duration::from_millis(50));
+        let settling_out = state.workspace_motion_for_output(output_id, Some(swipe.from));
+        let settling_in = state.workspace_motion_for_output(output_id, Some(swipe.to));
+        assert!(settling_out.translation_x > tracked_out.translation_x);
+        assert!(
+            settling_in.translation_x > tracked_in.translation_x && settling_in.translation_x < 0
+        );
+        state.advance_visual_animations(t1 + Duration::from_millis(100));
+        assert!(state
+            .workspace_groups
+            .try_get(group_id)
+            .unwrap()
+            .transition
+            .is_none());
+
+        // AnimationStyle::SlideFade still slides and fades.
+        state
+            .config
+            .animations
+            .set_workspace_style(crate::animation_config::AnimationStyle::SlideFade);
+        assert!(state.activate_workspace(to));
+        let t2 = t1 + Duration::from_millis(100);
+        state.advance_visual_animations(t2);
+        state.advance_visual_animations(t2 + Duration::from_millis(100));
+        let sf_out = state.workspace_motion_for_output(output_id, Some(swipe.to));
+        let sf_in = state.workspace_motion_for_output(output_id, Some(to));
+        assert!(sf_out.translation_x != 0);
+        assert!(sf_in.translation_x != 0);
+        assert!(sf_out.alpha > 0 && sf_out.alpha < 255);
+        assert!(sf_in.alpha > 0 && sf_in.alpha < 255);
     }
 
     #[test]
@@ -16429,6 +16536,10 @@ mod closing_capture_tests {
     fn closing_snapshots_follow_their_workspace_under_incoming_content() {
         let mut state = state_for_tests();
         state.config.animations.set_workspace_duration_msec(200);
+        state
+            .config
+            .animations
+            .set_workspace_style(crate::animation_config::AnimationStyle::SlideFade);
         let output_id = state.insert_output(test_output_drm0_wh(800, 600));
         let group_id = state.workspace_group_for_output(output_id).unwrap();
         let outgoing = state.active_workspace_for_output(output_id).unwrap();
@@ -16501,6 +16612,10 @@ mod closing_capture_tests {
     fn closing_pose_is_translated_with_the_workspace_and_then_released() {
         let mut state = state_for_tests();
         state.config.animations.set_workspace_duration_msec(200);
+        state
+            .config
+            .animations
+            .set_workspace_style(crate::animation_config::AnimationStyle::SlideFade);
         state.config.animations.set_close_duration_msec(100);
         state
             .config
