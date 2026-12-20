@@ -1,8 +1,9 @@
 use crate::{region::DamageRegion, state::OutputId, sync::BufferReleaseToken};
 
 use super::{
-    CursorPlaneCandidate, DirectScanoutCandidate, Drm, RecordedEffectState, SceneItemState,
-    SubmissionPresentationFeedback, SubmittedFrameRegistration, SurfaceKey,
+    CursorPlaneCandidate, DirectScanoutCandidate, DirectScanoutSubmitError, Drm,
+    RecordedEffectState, SceneItemState, SubmissionPresentationFeedback,
+    SubmittedFrameRegistration, SurfaceKey,
 };
 
 pub(super) fn submit_render_buffer(
@@ -53,12 +54,12 @@ pub(super) fn submit_direct_scanout(
     in_frame_surfaces: Vec<SurfaceKey>,
     surface_revisions: Vec<(SurfaceKey, u64)>,
     presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
-    cursor_plane: Option<CursorPlaneCandidate>,
+    cursor_plane: &mut Option<CursorPlaneCandidate>,
     cursor_release_tokens: Vec<BufferReleaseToken>,
     scene_build_duration: std::time::Duration,
     render_started_at: std::time::Instant,
     async_flip: bool,
-) -> std::io::Result<SubmittedFrameRegistration> {
+) -> Result<SubmittedFrameRegistration, DirectScanoutSubmitError> {
     drm.submit_direct_scanout(
         drm_crtc_id,
         candidate,

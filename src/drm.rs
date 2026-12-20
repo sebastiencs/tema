@@ -615,6 +615,8 @@ pub struct Drm {
         BTreeMap<(u32, u32), (crate::cursor::CursorImageContentKey, Rc<dyn Texture>)>,
     /// Client capture dma-bufs imported as render targets. Dropped before `renderer`.
     capture_targets: crate::capture_dmabuf::CaptureTargetCache,
+    /// Cached client dma-buf KMS framebuffers for direct scanout.
+    scanout_fb_cache: ScanoutFbCache,
     renderer: Box<dyn Renderer>,
     gbm: GbmDevice,
     driver: Driver,
@@ -666,6 +668,7 @@ impl Drop for Drm {
         self.renderer.make_current();
         self.capture_targets.clear_blocking();
         self.outputs.clear();
+        self.scanout_fb_cache.clear();
     }
 }
 
@@ -709,6 +712,7 @@ pub struct DrmOutput {
     /// Render buffer or client buffer. Logged when it changes; not an async gate.
     committed_fb_kind: Option<CommittedFramebufferKind>,
     async_flip_rejections: u64,
+    scanout_backoff: ScanoutRejectionBackoff,
     /// Programmed with the modeset when the scanout buffer is 10-bit.
     scanout_max_bpc: Option<ScanoutMaxBpc>,
     /// PQ infoframe the output should be showing. `None` is SDR and sends no infoframe.
@@ -1032,7 +1036,7 @@ struct SceneItem {
     opaque_region: DamageRegion,
     opaque: bool,
     sync: crate::sync::SurfaceSyncState,
-    direct_scanout: Option<DrmFrameBuffer>,
+    scanout_buffer: Option<Rc<crate::buffer_content::BufferContent>>,
     /// `None` keeps the identity shader, including an untagged surface on the
     /// default output. `Some` is the surface-to-output color transform.
     color: Option<Rc<ColorTransform>>,
@@ -1045,7 +1049,7 @@ struct SceneItem {
 
 #[derive(Debug)]
 struct ExternalScanoutFb {
-    framebuffer: DrmFrameBuffer,
+    framebuffer: Rc<DrmFrameBuffer>,
     release_token: Option<BufferReleaseToken>,
 }
 
@@ -1056,15 +1060,27 @@ impl ExternalScanoutFb {
         let drm = DrmFd::from_owned(read_fd);
         let handle =
             control::framebuffer::Handle::from(std::num::NonZeroU32::new(1).expect("non-zero"));
-        Self { framebuffer: DrmFrameBuffer { drm, handle }, release_token }
+        Self {
+            framebuffer: Rc::new(DrmFrameBuffer { drm, handle }),
+            release_token,
+        }
     }
+}
+
+/// Sole fullscreen candidate selected by the render planner before lazy KMS FB lookup.
+#[derive(Debug)]
+struct PendingDirectScanout {
+    bounds: RectI,
+    sync: crate::sync::SurfaceSyncState,
+    buffer: Rc<crate::buffer_content::BufferContent>,
+    release_token: Option<BufferReleaseToken>,
 }
 
 #[derive(Debug)]
 struct DirectScanoutCandidate {
     bounds: RectI,
     sync: crate::sync::SurfaceSyncState,
-    framebuffer: DrmFrameBuffer,
+    framebuffer: Rc<DrmFrameBuffer>,
     release_token: Option<BufferReleaseToken>,
 }
 
@@ -1475,22 +1491,198 @@ fn primary_plane_geometry(width: u64, height: u64) -> PrimaryPlaneGeometry {
     }
 }
 
+/// Copyable primary-plane property handles used during atomic commit construction,
+/// avoiding cloning `Plane.formats` and `Plane.size_hints` on every frame.
+#[derive(Clone, Copy, Debug)]
+struct PrimaryPlaneProps {
+    handle: plane::Handle,
+    fb_id: control::property::Handle,
+    crtc_id: control::property::Handle,
+    in_fence_fd: Option<control::property::Handle>,
+    fb_damage_clips: Option<control::property::Handle>,
+    geometry_props: [control::property::Handle; 8],
+}
+
+impl Plane {
+    fn commit_props(&self) -> PrimaryPlaneProps {
+        PrimaryPlaneProps {
+            handle: self.handle,
+            fb_id: self.fb_id,
+            crtc_id: self.crtc_id,
+            in_fence_fd: self.in_fence_fd,
+            fb_damage_clips: self.fb_damage_clips,
+            geometry_props: [
+                self.crtc.x.handle,
+                self.crtc.y.handle,
+                self.crtc.width.handle,
+                self.crtc.height.handle,
+                self.src.x.handle,
+                self.src.y.handle,
+                self.src.width.handle,
+                self.src.height.handle,
+            ],
+        }
+    }
+}
+
+fn primary_plane_supports_dmabuf(plane: &Plane, dmabuf: &crate::dmabuf::DmaBuf) -> bool {
+    plane
+        .formats
+        .get(&dmabuf.format.drm)
+        .is_some_and(|plane_format| {
+            plane_format.modifiers.contains(&dmabuf.modifier)
+                || plane_format.modifiers.contains(&Modifier::INVALID)
+        })
+}
+
+/// Bounded LRU cache of imported KMS framebuffers keyed by client `DmaBufId`.
+/// Entries hold a `Weak<BufferContent>` so dead buffers are pruned automatically,
+/// while live scanout frames hold `Rc<DrmFrameBuffer>` clones so cache eviction
+/// never issues `RMFB` on a framebuffer still being scanned out.
+#[derive(Debug, Default)]
+struct ScanoutFbCache {
+    entries: Vec<CachedScanoutFb>,
+}
+
+#[derive(Debug)]
+struct CachedScanoutFb {
+    id: crate::dmabuf::DmaBufId,
+    content: std::rc::Weak<crate::buffer_content::BufferContent>,
+    framebuffer: Rc<DrmFrameBuffer>,
+}
+
+impl ScanoutFbCache {
+    const MAX_ENTRIES: usize = 64;
+
+    fn prune(&mut self) {
+        self.entries
+            .retain(|entry| entry.content.strong_count() > 0);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn get_or_insert_with(
+        &mut self,
+        id: crate::dmabuf::DmaBufId,
+        content: &Rc<crate::buffer_content::BufferContent>,
+        create: impl FnOnce() -> std::io::Result<DrmFrameBuffer>,
+    ) -> std::io::Result<Rc<DrmFrameBuffer>> {
+        self.prune();
+        if let Some(pos) = self.entries.iter().position(|entry| entry.id == id) {
+            let entry = self.entries.remove(pos);
+            let fb = Rc::clone(&entry.framebuffer);
+            self.entries.push(entry);
+            return Ok(fb);
+        }
+        let fb = Rc::new(create()?);
+        if self.entries.len() >= Self::MAX_ENTRIES {
+            self.entries.remove(0);
+        }
+        self.entries.push(CachedScanoutFb {
+            id,
+            content: Rc::downgrade(content),
+            framebuffer: Rc::clone(&fb),
+        });
+        Ok(fb)
+    }
+}
+
+/// Per-output exponential frame backoff for client dma-bufs rejected by direct scanout.
+#[derive(Debug, Default)]
+struct ScanoutRejectionBackoff {
+    frame_counter: u64,
+    entries: Vec<RejectedScanoutBuffer>,
+}
+
+#[derive(Debug)]
+struct RejectedScanoutBuffer {
+    id: crate::dmabuf::DmaBufId,
+    content: std::rc::Weak<crate::buffer_content::BufferContent>,
+    failures: u32,
+    retry_after_frame: u64,
+}
+
+impl ScanoutRejectionBackoff {
+    const MAX_ENTRIES: usize = 64;
+    const BASE_BACKOFF_FRAMES: u64 = 4;
+    const MAX_BACKOFF_FRAMES: u64 = 64;
+
+    fn advance_frame(&mut self) {
+        self.frame_counter = self.frame_counter.saturating_add(1);
+        self.entries
+            .retain(|entry| entry.content.strong_count() > 0);
+    }
+
+    fn is_backed_off(&self, id: crate::dmabuf::DmaBufId) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.id == id
+                && entry.content.strong_count() > 0
+                && self.frame_counter < entry.retry_after_frame
+        })
+    }
+
+    fn record_rejection(
+        &mut self,
+        id: crate::dmabuf::DmaBufId,
+        content: &Rc<crate::buffer_content::BufferContent>,
+    ) {
+        self.entries
+            .retain(|entry| entry.content.strong_count() > 0);
+        if let Some(pos) = self.entries.iter().position(|entry| entry.id == id) {
+            let mut entry = self.entries.remove(pos);
+            entry.failures = entry.failures.saturating_add(1);
+            let delay = Self::backoff_frames(entry.failures);
+            entry.retry_after_frame = self.frame_counter.saturating_add(delay);
+            self.entries.push(entry);
+            return;
+        }
+        if self.entries.len() >= Self::MAX_ENTRIES {
+            self.entries.remove(0);
+        }
+        let delay = Self::backoff_frames(1);
+        self.entries.push(RejectedScanoutBuffer {
+            id,
+            content: Rc::downgrade(content),
+            failures: 1,
+            retry_after_frame: self.frame_counter.saturating_add(delay),
+        });
+    }
+
+    fn record_success(&mut self, id: crate::dmabuf::DmaBufId) {
+        self.entries.retain(|entry| entry.id != id);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn backoff_frames(failures: u32) -> u64 {
+        let shift = failures.saturating_sub(1).min(4);
+        (Self::BASE_BACKOFF_FRAMES << shift).min(Self::MAX_BACKOFF_FRAMES)
+    }
+}
+
+/// Errors that are transient (revoked master, pending flip) and must NOT trigger scanout rejection backoff.
+fn is_transient_scanout_error(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM | libc::EBUSY))
+}
+
+#[derive(Debug)]
+enum DirectScanoutSubmitError {
+    /// Failed to export a sync file from a timeline acquire point (e.g. unmaterialized forced commit).
+    ExportFence(std::io::Error),
+    /// Atomic KMS commit (or pre-check) failed.
+    Commit(std::io::Error),
+}
+
 fn append_primary_plane_geometry(
     changes: &mut TaggedAtomicModeReq,
-    plane: &Plane,
+    plane: PrimaryPlaneProps,
     geometry: PrimaryPlaneGeometry,
 ) {
-    let properties = [
-        plane.crtc.x.handle,
-        plane.crtc.y.handle,
-        plane.crtc.width.handle,
-        plane.crtc.height.handle,
-        plane.src.x.handle,
-        plane.src.y.handle,
-        plane.src.width.handle,
-        plane.src.height.handle,
-    ];
-    for (property, value) in properties.into_iter().zip(geometry.values()) {
+    for (property, value) in plane.geometry_props.into_iter().zip(geometry.values()) {
         changes.add_property(
             plane.handle,
             property,
@@ -1655,7 +1847,7 @@ fn log_async_flip_rejection(count: u64) -> bool {
 }
 
 fn build_async_flip_request(
-    plane: &Plane,
+    plane: PrimaryPlaneProps,
     fb: control::framebuffer::Handle,
     in_fence: Option<RawFd>,
     damage: Option<control::property::Value<'_>>,
@@ -1980,7 +2172,7 @@ struct FramePlan {
     damage: DamageRegion,
     history_damage: DamageRegion,
     effects: Vec<RecordedEffectState>,
-    direct_scanout: Option<DirectScanoutCandidate>,
+    direct_scanout: Option<PendingDirectScanout>,
     scanout_candidate: Option<Resolved<WlSurfaceId>>,
     cursor_plane: Option<CursorPlaneCandidate>,
     preserve_contents: bool,
@@ -3554,6 +3746,7 @@ impl Drm {
             single_pixel_textures: Default::default(),
             seat_cursor_textures: BTreeMap::new(),
             capture_targets: Default::default(),
+            scanout_fb_cache: ScanoutFbCache::default(),
             renderer,
             gbm,
             driver,
@@ -4074,6 +4267,7 @@ impl Drm {
             output.drm_mode = retired.drm_mode;
             output.configured_mode = retired.configured_mode;
             output.committed_primary_geometry = retired.geometry;
+            output.scanout_backoff.clear();
             let pending_blob = output
                 .pending_modeset
                 .take()
@@ -4168,6 +4362,7 @@ impl Drm {
             output.crtc_powered = true;
             output.in_use.crtc.active = false;
             output.committed_primary_geometry = None;
+            output.scanout_backoff.clear();
             let bounds = output.output_bounds();
             let reset = output.pipeline.reset_after_session_resume();
             output.pipeline.resume_commits();
@@ -4357,7 +4552,7 @@ impl Drm {
         );
         append_primary_plane_geometry(
             &mut changes,
-            plane,
+            plane.commit_props(),
             primary_plane_geometry(u64::from(width), u64::from(height)),
         );
         if let Some(property) = plane.in_fence_fd {
@@ -4463,6 +4658,19 @@ impl Drm {
         }
         self.renderer.make_current();
         self.capture_targets.prune();
+    }
+
+    fn get_or_create_scanout_fb(
+        &mut self,
+        dmabuf: &crate::dmabuf::DmaBuf,
+        content: &Rc<crate::buffer_content::BufferContent>,
+    ) -> std::io::Result<Rc<DrmFrameBuffer>> {
+        let Drm { fd, scanout_fb_cache, .. } = self;
+        scanout_fb_cache.get_or_insert_with(dmabuf.id, content, || Drm::add_framebuffer(fd, dmabuf))
+    }
+
+    pub(crate) fn prune_scanout_fb_cache(&mut self) {
+        self.scanout_fb_cache.prune();
     }
 
     fn render_output(
@@ -4811,7 +5019,7 @@ impl Drm {
     fn commit_async_primary_plane(
         &mut self,
         drm_crtc_id: u32,
-        plane: &Plane,
+        plane: PrimaryPlaneProps,
         fb: control::framebuffer::Handle,
         fence: Option<&OwnedFd>,
         damage_rects: Option<&Vec<drm_ffi::drm_mode_rect>>,
@@ -4919,7 +5127,7 @@ impl Drm {
                 .expect("missing DRM output pipeline for submit");
             let (primary_plane, _) = output.in_use.primary_plane();
             let fb = output.render_buffer().drm_fb.id();
-            (primary_plane.clone(), fb, output.in_use.crtc.handle)
+            (primary_plane.commit_props(), fb, output.in_use.crtc.handle)
         };
         let rects: Vec<drm_ffi::drm_mode_rect> = damage
             .rects()
@@ -4988,7 +5196,7 @@ impl Drm {
                 let commit_started_at = Instant::now();
                 match self.commit_async_primary_plane(
                     drm_crtc_id,
-                    &primary_plane,
+                    primary_plane,
                     fb,
                     render_completion.in_fence_fd.as_ref(),
                     damage_rects,
@@ -5097,7 +5305,7 @@ impl Drm {
                 control::property::Value::CRTC(Some(crtc)),
             );
             if let Some(pending) = pending_modeset {
-                append_primary_plane_geometry(&mut changes, &primary_plane, pending.geometry);
+                append_primary_plane_geometry(&mut changes, primary_plane, pending.geometry);
                 if let Some(setting) = self
                     .output(drm_crtc_id)
                     .and_then(|output| output.scanout_max_bpc)
@@ -5242,6 +5450,7 @@ impl Drm {
                         let prior_retiring = {
                             let output = self.output_mut(drm_crtc_id).unwrap();
                             output.pending_modeset = None;
+                            output.scanout_backoff.clear();
                             output.committed_drm_mode = output.drm_mode;
                             output.committed_configured_mode = output.configured_mode.clone();
                             if let Some(retired) = output.retired_mode.take() {
@@ -5351,12 +5560,12 @@ impl Drm {
         in_frame_surfaces: Vec<SurfaceKey>,
         surface_revisions: Vec<(SurfaceKey, u64)>,
         presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
-        mut cursor_plane: Option<CursorPlaneCandidate>,
+        cursor_plane: &mut Option<CursorPlaneCandidate>,
         cursor_release_tokens: Vec<BufferReleaseToken>,
         scene_build_duration: Duration,
         _render_started_at: Instant,
         async_flip: bool,
-    ) -> std::io::Result<SubmittedFrameRegistration> {
+    ) -> Result<SubmittedFrameRegistration, DirectScanoutSubmitError> {
         // One clock read for this scanout submission, shared by its async gate and colour changes.
         let now = Instant::now();
         let (primary_plane, crtc) = {
@@ -5364,7 +5573,7 @@ impl Drm {
                 .output(drm_crtc_id)
                 .expect("missing DRM output pipeline for scanout");
             let (primary_plane, _) = output.in_use.primary_plane();
-            (primary_plane.clone(), output.in_use.crtc.handle)
+            (primary_plane.commit_props(), output.in_use.crtc.handle)
         };
         let primary_allows_in_fence_fd = primary_plane.in_fence_fd.is_some()
             && self
@@ -5372,16 +5581,10 @@ impl Drm {
                 .is_some_and(|output| output.allow_in_fence_fd);
         let scanout_geometry =
             primary_plane_geometry(candidate.bounds.width as u64, candidate.bounds.height as u64);
-        let acquire_fence = match resolve_scanout_acquire_fence(
-            &candidate.sync.acquire,
-            primary_allows_in_fence_fd,
-        ) {
-            Ok(fence) => fence,
-            Err(error) => {
-                self.wait_cursor_render_from(cursor_plane.take());
-                return Err(error);
-            }
-        };
+        let acquire_fence =
+            resolve_scanout_acquire_fence(&candidate.sync.acquire, primary_allows_in_fence_fd)
+                .map_err(DirectScanoutSubmitError::ExportFence)?;
+        let mut cursor_plane = cursor_plane.take();
         if async_flip
             && self.async_flip_allowed(drm_crtc_id, scanout_geometry, cursor_plane.as_ref(), now)
         {
@@ -5397,7 +5600,7 @@ impl Drm {
             let commit_started_at = Instant::now();
             match self.commit_async_primary_plane(
                 drm_crtc_id,
-                &primary_plane,
+                primary_plane,
                 candidate.framebuffer.id(),
                 acquire_fence.as_fd(),
                 damage_rects,
@@ -5467,7 +5670,7 @@ impl Drm {
             control::property::Value::CRTC(Some(crtc)),
         );
         self.append_cursor_plane_changes(drm_crtc_id, &mut changes, cursor_plane.as_ref());
-        append_primary_plane_geometry(&mut changes, &primary_plane, scanout_geometry);
+        append_primary_plane_geometry(&mut changes, primary_plane, scanout_geometry);
         if let Some(property) = primary_plane.fb_damage_clips {
             changes.add_property(primary_plane.handle, property, control::property::Value::Blob(0));
         }
@@ -5495,12 +5698,12 @@ impl Drm {
                 Ok(blobs) => blobs,
                 Err(error) => {
                     self.wait_cursor_render_from(cursor_plane.take());
-                    return Err(error);
+                    return Err(DirectScanoutSubmitError::Commit(error));
                 }
             };
         if let Err(error) = self.append_output_vrr_change(drm_crtc_id, &mut changes) {
             self.wait_cursor_render_from(cursor_plane.take());
-            return Err(error);
+            return Err(DirectScanoutSubmitError::Commit(error));
         }
         let mut scanout_flags =
             control::AtomicCommitFlags::PAGE_FLIP_EVENT | control::AtomicCommitFlags::NONBLOCK;
@@ -5519,7 +5722,7 @@ impl Drm {
         if let Err(error) = commit_result {
             drop(color_blobs);
             self.wait_cursor_render_from(cursor_plane.take());
-            return Err(error);
+            return Err(DirectScanoutSubmitError::Commit(error));
         }
         self.finish_output_color_commit(drm_crtc_id, color_blobs);
         self.note_successful_commit(
@@ -6279,6 +6482,7 @@ impl Drm {
             committed_vrr_enabled: None,
             committed_fb_kind: None,
             async_flip_rejections: 0,
+            scanout_backoff: ScanoutRejectionBackoff::default(),
             scanout_max_bpc: max_bpc,
             desired_hdr: programmed_metadata,
             programmed_hdr: None,
@@ -6325,7 +6529,7 @@ impl Drm {
             control::property::Value::CRTC(Some(in_use.crtc.handle)),
         );
         let geometry = primary_plane_geometry(u64::from(hdisplay), u64::from(vdisplay));
-        append_primary_plane_geometry(&mut changes, primary_plane, geometry);
+        append_primary_plane_geometry(&mut changes, primary_plane.commit_props(), geometry);
         if let Some(mode_blob_id) = mode_blob_id {
             // The same CRTC, connector and plane writes the first frame commits.
             append_pending_crtc_properties(
@@ -8434,7 +8638,6 @@ fn render_prepared_toplevels(
     prepared: &[PreparedToplevelCapture],
 ) -> Vec<RenderedToplevelCapture> {
     drm.bind_context();
-    let drm_fd = drm.fd();
     prepared
         .iter()
         .map(|item| {
@@ -8490,7 +8693,6 @@ fn render_prepared_toplevels(
                 &mut items,
                 objects,
                 drm,
-                &drm_fd,
                 drm_crtc_id,
                 bounds,
                 item.snapshots.clone(),
@@ -8860,148 +9062,222 @@ impl DrmOutputModel {
                 .unwrap()
                 .cursor_animation_delay_msec = cursor_animation_delay_msec;
 
-            if let Some(candidate) = direct_scanout {
-                let submitted_cursor = cursor_plane.is_some();
-                let cursor_release_tokens = software_cursor_items
-                    .iter()
-                    .filter_map(|item| item.release_token.clone())
-                    .collect();
-                let scanout_geometry = primary_plane_geometry(
-                    candidate.bounds.width as u64,
-                    candidate.bounds.height as u64,
-                );
-                let scanout_block = drm.async_flip_block(
-                    drm_crtc_id,
-                    scanout_geometry,
-                    cursor_plane.as_ref(),
-                    Instant::now(),
-                );
-                match kms_submit::submit_direct_scanout(
-                    drm,
-                    drm_crtc_id,
-                    candidate,
-                    output_id,
-                    scene.clone(),
-                    in_frame_surfaces.clone(),
-                    surface_revisions.clone(),
-                    presentation_feedbacks.clone(),
-                    cursor_plane.take(),
-                    cursor_release_tokens,
-                    scene_build_duration,
-                    Instant::now(),
-                    tearing_eligible,
-                ) {
-                    Ok(registration) => {
-                        if let Some(output) = state.outputs.try_get_mut(self.output_id) {
-                            note_tearing_submission(
-                                output,
-                                registration.async_flip,
-                                sync_stop_reason(tearing_decision, scanout_block),
-                            );
+            drm.output_mut(drm_crtc_id)
+                .unwrap()
+                .scanout_backoff
+                .advance_frame();
+            if let Some(pending) = direct_scanout {
+                if let Some(dmabuf) = pending.buffer.dmabuf() {
+                    let dmabuf_id = dmabuf.id;
+                    if drm
+                        .output(drm_crtc_id)
+                        .unwrap()
+                        .scanout_backoff
+                        .is_backed_off(dmabuf_id)
+                    {
+                        log::debug!(
+                            "skipping direct scanout on {:?}: dma-buf {:?} is in rejection backoff",
+                            self.output_id,
+                            dmabuf_id
+                        );
+                    } else {
+                        match drm.get_or_create_scanout_fb(dmabuf, &pending.buffer) {
+                            Err(error) => {
+                                log::debug!(
+                                    "direct scanout add_framebuffer failed on {:?}: {error:?}",
+                                    self.output_id
+                                );
+                                if !is_transient_scanout_error(&error) {
+                                    drm.output_mut(drm_crtc_id)
+                                        .unwrap()
+                                        .scanout_backoff
+                                        .record_rejection(dmabuf_id, &pending.buffer);
+                                }
+                            }
+                            Ok(framebuffer) => {
+                                let candidate = DirectScanoutCandidate {
+                                    bounds: pending.bounds,
+                                    sync: pending.sync,
+                                    framebuffer,
+                                    release_token: pending.release_token,
+                                };
+                                let submitted_cursor = cursor_plane.is_some();
+                                let cursor_release_tokens = software_cursor_items
+                                    .iter()
+                                    .filter_map(|item| item.release_token.clone())
+                                    .collect();
+                                let scanout_geometry = primary_plane_geometry(
+                                    candidate.bounds.width as u64,
+                                    candidate.bounds.height as u64,
+                                );
+                                let scanout_block = drm.async_flip_block(
+                                    drm_crtc_id,
+                                    scanout_geometry,
+                                    cursor_plane.as_ref(),
+                                    Instant::now(),
+                                );
+                                match kms_submit::submit_direct_scanout(
+                                    drm,
+                                    drm_crtc_id,
+                                    candidate,
+                                    output_id,
+                                    scene.clone(),
+                                    in_frame_surfaces.clone(),
+                                    surface_revisions.clone(),
+                                    presentation_feedbacks.clone(),
+                                    &mut cursor_plane,
+                                    cursor_release_tokens,
+                                    scene_build_duration,
+                                    Instant::now(),
+                                    tearing_eligible,
+                                ) {
+                                    Ok(registration) => {
+                                        drm.output_mut(drm_crtc_id)
+                                            .unwrap()
+                                            .scanout_backoff
+                                            .record_success(dmabuf_id);
+                                        if let Some(output) =
+                                            state.outputs.try_get_mut(self.output_id)
+                                        {
+                                            note_tearing_submission(
+                                                output,
+                                                registration.async_flip,
+                                                sync_stop_reason(tearing_decision, scanout_block),
+                                            );
+                                        }
+                                        state.presentation.register_submission(
+                                            self.output_id,
+                                            crate::scheduler::presentation::SubmissionRecord {
+                                                submission_id: registration.submission_id,
+                                                output_id: registration.output_id,
+                                                feedbacks: registration.presentation_feedbacks,
+                                                zero_copy: registration.zero_copy,
+                                                async_flip: registration.async_flip,
+                                            },
+                                        );
+                                        if submitted_cursor {
+                                            drm.output_mut(drm_crtc_id)
+                                                .unwrap()
+                                                .note_cursor_plane_success();
+                                        }
+                                        dispatch_submission_frame_callbacks(
+                                            &captured_frame_callbacks,
+                                            frame_time_msec,
+                                            dispatcher,
+                                        );
+                                        crate::commit_gate::note_latched(
+                                            &state.commit_gate,
+                                            self.output_id,
+                                            &registration.in_frame_surfaces,
+                                            if registration.async_flip {
+                                                crate::commit_gate::LatchKind::Soft
+                                            } else {
+                                                crate::commit_gate::LatchKind::Hard
+                                            },
+                                            dispatcher,
+                                        );
+                                        let watchdog_deadline = flip_watchdog_deadline_for_output(
+                                            &state.outputs,
+                                            self.output_id,
+                                            registration.is_modeset,
+                                        );
+                                        dispatcher.dispatch_to(
+                                            output_scheduler_id(self.output_id),
+                                            OutputSchedulerAction::PipelineBlocked {
+                                                watchdog_deadline,
+                                            },
+                                        );
+                                        drm.output_mut(drm_crtc_id)
+                                            .unwrap()
+                                            .pipeline
+                                            .set_force_full_redraw(true);
+                                        sample_pending_toplevel_captures(
+                                            state,
+                                            self.drm_id,
+                                            drm_crtc_id,
+                                            self.output_id,
+                                        );
+                                        crate::capture::start_capture_fence_waiters(
+                                            state, dispatcher,
+                                        );
+                                        crate::capture::publish_screencopy(state, dispatcher);
+                                        crate::capture::publish_ext_frames(state, dispatcher);
+                                        if !crate::capture::dmabuf_jobs_pending(
+                                            &state.capture,
+                                            self.drm_id,
+                                        ) {
+                                            state.drm.get_mut(self.drm_id).prune_capture_targets();
+                                        }
+                                        drop(items);
+                                        drop(software_cursor_items);
+                                        state.drm.get_mut(self.drm_id).prune_scanout_fb_cache();
+                                        state.drain_pending_buffer_releases(dispatcher);
+                                        return;
+                                    }
+                                    Err(DirectScanoutSubmitError::ExportFence(error)) => {
+                                        log::debug!(
+                                            "direct scanout fence export failed on {:?}, falling back to compositing: {error:?}",
+                                            self.output_id
+                                        );
+                                    }
+                                    Err(DirectScanoutSubmitError::Commit(error)) => {
+                                        if !is_transient_scanout_error(&error) {
+                                            drm.output_mut(drm_crtc_id)
+                                                .unwrap()
+                                                .scanout_backoff
+                                                .record_rejection(dmabuf_id, &pending.buffer);
+                                        }
+                                        if submitted_cursor {
+                                            log::warn!(
+                                                "Hardware cursor failed (atomic submission failed: {error:?}); backing off to software cursor"
+                                            );
+                                            drm.output_mut(drm_crtc_id)
+                                                .unwrap()
+                                                .note_cursor_plane_failure();
+                                        }
+                                        if !software_cursor_items.is_empty() || submitted_cursor {
+                                            // Plan again with the held cursor so its overlay elements are recorded.
+                                            let fallback_plan = render_planner::build_frame_plan(
+                                                drm.output_mut(drm_crtc_id).unwrap(),
+                                                items,
+                                                software_cursor_items,
+                                                frame_elements.clone(),
+                                                None,
+                                                protected,
+                                                live_workspace_transition,
+                                            );
+                                            if !fallback_plan
+                                                .culled_presentation_feedbacks
+                                                .is_empty()
+                                            {
+                                                PresentationSubsystem::dispatch_discarded(
+                                                    dispatcher,
+                                                    &[crate::scheduler::presentation::DiscardedFeedback {
+                                                        feedbacks: fallback_plan
+                                                            .culled_presentation_feedbacks,
+                                                    }],
+                                                );
+                                            }
+                                            items = fallback_plan.items;
+                                            software_cursor_items =
+                                                fallback_plan.software_cursor_items;
+                                            frame_elements = fallback_plan.frame_elements;
+                                            scene = fallback_plan.scene;
+                                            in_frame_surfaces = fallback_plan.in_frame_surfaces;
+                                            surface_revisions = fallback_plan.surface_revisions;
+                                            presentation_feedbacks =
+                                                fallback_plan.presentation_feedbacks;
+                                            damage = fallback_plan.damage;
+                                            history_damage = fallback_plan.history_damage;
+                                            effects = fallback_plan.effects;
+                                            preserve_contents = fallback_plan.preserve_contents;
+                                            cursor_plane = None;
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        state.presentation.register_submission(
-                            self.output_id,
-                            crate::scheduler::presentation::SubmissionRecord {
-                                submission_id: registration.submission_id,
-                                output_id: registration.output_id,
-                                feedbacks: registration.presentation_feedbacks,
-                                zero_copy: registration.zero_copy,
-                                async_flip: registration.async_flip,
-                            },
-                        );
-                        if submitted_cursor {
-                            drm.output_mut(drm_crtc_id)
-                                .unwrap()
-                                .note_cursor_plane_success();
-                        }
-                        dispatch_submission_frame_callbacks(
-                            &captured_frame_callbacks,
-                            frame_time_msec,
-                            dispatcher,
-                        );
-                        crate::commit_gate::note_latched(
-                            &state.commit_gate,
-                            self.output_id,
-                            &registration.in_frame_surfaces,
-                            if registration.async_flip {
-                                crate::commit_gate::LatchKind::Soft
-                            } else {
-                                crate::commit_gate::LatchKind::Hard
-                            },
-                            dispatcher,
-                        );
-                        let watchdog_deadline = flip_watchdog_deadline_for_output(
-                            &state.outputs,
-                            self.output_id,
-                            registration.is_modeset,
-                        );
-                        dispatcher.dispatch_to(
-                            output_scheduler_id(self.output_id),
-                            OutputSchedulerAction::PipelineBlocked { watchdog_deadline },
-                        );
-                        drm.output_mut(drm_crtc_id)
-                            .unwrap()
-                            .pipeline
-                            .set_force_full_redraw(true);
-                        sample_pending_toplevel_captures(
-                            state,
-                            self.drm_id,
-                            drm_crtc_id,
-                            self.output_id,
-                        );
-                        crate::capture::start_capture_fence_waiters(state, dispatcher);
-                        crate::capture::publish_screencopy(state, dispatcher);
-                        crate::capture::publish_ext_frames(state, dispatcher);
-                        if !crate::capture::dmabuf_jobs_pending(&state.capture, self.drm_id) {
-                            state.drm.get_mut(self.drm_id).prune_capture_targets();
-                        }
-                        drop(items);
-                        drop(software_cursor_items);
-                        state.drain_pending_buffer_releases(dispatcher);
-                        return;
                     }
-                    Err(error) => {
-                        if submitted_cursor {
-                            log::warn!(
-                                "Hardware cursor failed (atomic submission failed: {error:?}); backing off to software cursor"
-                            );
-                            drm.output_mut(drm_crtc_id)
-                                .unwrap()
-                                .note_cursor_plane_failure();
-                        }
-                    }
-                }
-                if !software_cursor_items.is_empty() || submitted_cursor {
-                    // Plan again with the held cursor so its overlay elements are recorded.
-                    let fallback_plan = render_planner::build_frame_plan(
-                        drm.output_mut(drm_crtc_id).unwrap(),
-                        items,
-                        software_cursor_items,
-                        frame_elements.clone(),
-                        None,
-                        protected,
-                        live_workspace_transition,
-                    );
-                    if !fallback_plan.culled_presentation_feedbacks.is_empty() {
-                        PresentationSubsystem::dispatch_discarded(
-                            dispatcher,
-                            &[crate::scheduler::presentation::DiscardedFeedback {
-                                feedbacks: fallback_plan.culled_presentation_feedbacks,
-                            }],
-                        );
-                    }
-                    items = fallback_plan.items;
-                    software_cursor_items = fallback_plan.software_cursor_items;
-                    frame_elements = fallback_plan.frame_elements;
-                    scene = fallback_plan.scene;
-                    in_frame_surfaces = fallback_plan.in_frame_surfaces;
-                    surface_revisions = fallback_plan.surface_revisions;
-                    presentation_feedbacks = fallback_plan.presentation_feedbacks;
-                    damage = fallback_plan.damage;
-                    history_damage = fallback_plan.history_damage;
-                    effects = fallback_plan.effects;
-                    preserve_contents = fallback_plan.preserve_contents;
-                    cursor_plane = None;
                 }
             }
 
@@ -9647,6 +9923,7 @@ impl DrmOutputModel {
         if !crate::capture::dmabuf_jobs_pending(&state.capture, self.drm_id) {
             state.drm.get_mut(self.drm_id).prune_capture_targets();
         }
+        state.drm.get_mut(self.drm_id).prune_scanout_fb_cache();
         state.drain_pending_buffer_releases(dispatcher);
     }
 
@@ -10275,12 +10552,10 @@ fn collect_protected_scene(
     {
         let (objects, drm_map) = (&mut state.objects, &mut state.drm);
         let drm = drm_map.get_mut(drm_id);
-        let drm_fd = drm.fd();
         push_scene_items_from_snapshots(
             &mut items,
             objects,
             drm,
-            &drm_fd,
             drm_crtc_id,
             global_bounds,
             snapshots,
@@ -10331,7 +10606,7 @@ fn lock_blank_item(
         opaque_region: DamageRegion::from_rect(bounds),
         opaque: true,
         sync: crate::sync::SurfaceSyncState::default(),
-        direct_scanout: None,
+        scanout_buffer: None,
         color,
         scanout_candidate: false,
         content_revision: 0,
@@ -10691,7 +10966,7 @@ fn named_cursor_scene_item(
         opaque_region: DamageRegion::new(),
         opaque: false,
         sync: crate::sync::SurfaceSyncState::default(),
-        direct_scanout: None,
+        scanout_buffer: None,
         color,
         scanout_candidate: false,
         content_revision: 0,
@@ -11165,7 +11440,6 @@ fn push_scene_items_from_snapshots(
     items: &mut Vec<SceneItem>,
     objects: &mut Box<crate::state::IndexMap<ObjectId, Box<dyn Object>>>,
     drm: &mut Drm,
-    drm_fd: &DrmFd,
     drm_crtc_id: u32,
     output_bounds: RectI,
     snapshots: Vec<crate::wayland_objects::wl_surface::SurfaceRenderState>,
@@ -11200,14 +11474,9 @@ fn push_scene_items_from_snapshots(
         |surface| output.and_then(|output| output.pipeline.last_surface_revision(surface)),
         |buffer| import_client_texture_parts(single_pixel_textures, renderer.as_mut(), buffer),
         |dmabuf| {
-            let primary_plane = output?.in_use.primary_plane().0;
-            let plane_format = primary_plane.formats.get(&dmabuf.format.drm)?;
-            if !plane_format.modifiers.contains(&dmabuf.modifier)
-                && !plane_format.modifiers.contains(&Modifier::INVALID)
-            {
-                return None;
-            }
-            Drm::add_framebuffer(drm_fd, dmabuf).ok()
+            output.is_some_and(|output| {
+                primary_plane_supports_dmabuf(output.in_use.primary_plane().0, dmabuf)
+            })
         },
     );
 }
@@ -11228,7 +11497,7 @@ fn push_scene_items_from_snapshots_with(
     primary_allows_in_fence_fd: bool,
     mut last_surface_revision: impl FnMut(SurfaceKey) -> Option<u64>,
     mut import_texture: impl FnMut(&crate::buffer_content::BufferContent) -> Option<Rc<dyn Texture>>,
-    mut make_direct_scanout: impl FnMut(&crate::dmabuf::DmaBuf) -> Option<DrmFrameBuffer>,
+    mut supports_direct_scanout: impl FnMut(&crate::dmabuf::DmaBuf) -> bool,
 ) {
     for surface_state in snapshots {
         let buffer = &surface_state.buffer.content;
@@ -11312,8 +11581,11 @@ fn push_scene_items_from_snapshots_with(
             && destination_matches_buffer
             && tex_transform == transform::Mat3::identity()
             && scanout_sync_ok;
-        let direct_scanout = if scanout_candidate && !buffer.format().has_alpha {
-            buffer.dmabuf().and_then(&mut make_direct_scanout)
+        let scanout_buffer = if scanout_candidate
+            && !buffer.format().has_alpha
+            && buffer.dmabuf().is_some_and(&mut supports_direct_scanout)
+        {
+            Some(Rc::clone(buffer))
         } else {
             None
         };
@@ -11368,7 +11640,7 @@ fn push_scene_items_from_snapshots_with(
             opaque_region,
             opaque,
             sync: surface_state.sync,
-            direct_scanout,
+            scanout_buffer,
             color,
             scanout_candidate,
             content_revision: surface_state.content_revision,
@@ -11603,13 +11875,11 @@ fn collect_software_cursor_items(
     let cursor_snapshots = collect_cursor_surface_snapshots(state, seat);
     let (objects, drm_map) = (&mut state.objects, &mut state.drm);
     let drm = drm_map.get_mut(drm_id);
-    let drm_fd = drm.fd();
     let mut items = Vec::new();
     push_scene_items_from_snapshots(
         &mut items,
         objects,
         drm,
-        &drm_fd,
         drm_crtc_id,
         output_bounds,
         cursor_snapshots,
@@ -12512,7 +12782,7 @@ fn append_closing_snapshots(
             opaque_region: DamageRegion::new(),
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
-            direct_scanout: None,
+            scanout_buffer: None,
             color,
             scanout_candidate: false,
             content_revision: 0,
@@ -12766,12 +13036,10 @@ fn collect_input_popup_render_items(
         let output_scale = output_fractional_scale(state, output_id);
         let (objects, drm_map) = (&mut state.objects, &mut state.drm);
         let drm = drm_map.get_mut(drm_id);
-        let drm_fd = drm.fd();
         push_scene_items_from_snapshots(
             items,
             objects,
             drm,
-            &drm_fd,
             drm_crtc_id,
             output_bounds,
             snapshots,
@@ -12830,12 +13098,10 @@ fn collect_dnd_render_items(
     let output_color = output_color_description(state, output_id);
     let (objects, drm_map) = (&mut state.objects, &mut state.drm);
     let drm = drm_map.get_mut(drm_id);
-    let drm_fd = drm.fd();
     push_scene_items_from_snapshots(
         items,
         objects,
         drm,
-        &drm_fd,
         drm_crtc_id,
         output_bounds,
         snapshots,
@@ -13147,7 +13413,7 @@ fn apply_workspace_motion(
         if motion.alpha < u8::MAX {
             item.opaque = false;
             item.opaque_region.clear();
-            item.direct_scanout = None;
+            item.scanout_buffer = None;
             item.state_has_alpha = true;
         }
     }
@@ -13308,13 +13574,11 @@ fn render_composed_entry(
     let client_blur = client_blur_for_snapshots(state, &snapshots, visual_state);
     let (objects, drm_map) = (&mut state.objects, &mut state.drm);
     let drm = drm_map.get_mut(drm_id);
-    let drm_fd = drm.fd();
     let item_start = items.len();
     push_scene_items_from_snapshots(
         items,
         objects,
         drm,
-        &drm_fd,
         drm_crtc_id,
         output_bounds,
         snapshots,
@@ -13352,7 +13616,7 @@ fn scale_scene_items_into_visual_box(items: &mut [SceneItem], content: crate::re
         item.damage = DamageRegion::from_rect(item.state.bounds);
         item.opaque = false;
         item.opaque_region.clear();
-        item.direct_scanout = None;
+        item.scanout_buffer = None;
         item.sample_damage_padding = item.sample_damage_padding.max(1);
     }
 }
@@ -14643,7 +14907,7 @@ mod window_animation_tests {
             opaque_region: crate::region::DamageRegion::from_rect(bounds),
             opaque: true,
             sync: crate::sync::SurfaceSyncState::default(),
-            direct_scanout: None,
+            scanout_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -14664,7 +14928,7 @@ mod window_animation_tests {
         assert_eq!(items[0].alpha, super::scale_u8(200, 128));
         assert!(!items[0].opaque);
         assert!(items[0].opaque_region.is_empty());
-        assert!(items[0].direct_scanout.is_none());
+        assert!(items[0].scanout_buffer.is_none());
         assert!(items[0].state_has_alpha);
         match items[0].mask {
             super::SceneItemMask::RoundedClip { clip } => assert_eq!(clip.outer_rect.x, 35),
@@ -15057,7 +15321,7 @@ mod closing_capture_tests {
         assert!(matches!(items[0].state.key, SceneItemKey::ClosingSnapshot(11)));
         assert!(items[0].state.surface_key.is_none());
         assert!(items[0].presentation_feedbacks.is_empty());
-        assert!(items[0].direct_scanout.is_none());
+        assert!(items[0].scanout_buffer.is_none());
         assert!(!items[0].opaque);
         assert!(state.root_surfaces.is_empty());
     }
@@ -15731,7 +15995,7 @@ mod render_recipe_tests {
             opaque_region: DamageRegion::new(),
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
-            direct_scanout: None,
+            scanout_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -15787,7 +16051,7 @@ mod render_recipe_tests {
             opaque_region: DamageRegion::new(),
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
-            direct_scanout: None,
+            scanout_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -15885,7 +16149,7 @@ mod render_recipe_tests {
             opaque_region: DamageRegion::new(),
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
-            direct_scanout: None,
+            scanout_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -16042,7 +16306,7 @@ mod render_recipe_tests {
             opaque_region: DamageRegion::new(),
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
-            direct_scanout: None,
+            scanout_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -16115,7 +16379,7 @@ mod render_recipe_tests {
             opaque_region: DamageRegion::new(),
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
-            direct_scanout: None,
+            scanout_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -16474,7 +16738,7 @@ mod render_recipe_tests {
                 opaque_region: DamageRegion::new(),
                 opaque: false,
                 sync: crate::sync::SurfaceSyncState::default(),
-                direct_scanout: None,
+                scanout_buffer: None,
                 color: None,
                 scanout_candidate: false,
                 content_revision: 0,
@@ -16511,7 +16775,7 @@ mod render_recipe_tests {
                 opaque_region: DamageRegion::new(),
                 opaque: false,
                 sync: crate::sync::SurfaceSyncState::default(),
-                direct_scanout: None,
+                scanout_buffer: None,
                 color: None,
                 scanout_candidate: false,
                 content_revision: 0,
@@ -16699,7 +16963,7 @@ mod render_recipe_tests {
             opaque_region: DamageRegion::new(),
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
-            direct_scanout: None,
+            scanout_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -16784,10 +17048,10 @@ mod presentation_timing_tests {
             dropped_in_fence_wait, einval_counts_as_content_type_rejection,
             find_cursor_slot_index_for_key, flip_watchdog_duration, hdr_property_update,
             import_cursor_render_target, is_transient_modeset_commit_error,
-            log_async_flip_rejection, mode_blob_replaced, opacity_hides_opaque_region,
-            optional_plane_attempts, parse_plane_size_hints, pending_modeset_scope,
-            primary_plane_geometry, rejected_explicit_kms_sync, render_buffer_commit_flags,
-            render_commit_attempts, render_output_failure_decision,
+            is_transient_scanout_error, log_async_flip_rejection, mode_blob_replaced,
+            opacity_hides_opaque_region, optional_plane_attempts, parse_plane_size_hints,
+            pending_modeset_scope, primary_plane_geometry, rejected_explicit_kms_sync,
+            render_buffer_commit_flags, render_commit_attempts, render_output_failure_decision,
             render_planner::select_presentation_output_for_scene, request_active_output_for_seat,
             request_output, request_outputs_for_rects, resolve_scanout_acquire_fence,
             restore_plan_frame_callbacks, retired_mode_blob, rgba_to_drm_argb8888,
@@ -16798,11 +17062,12 @@ mod presentation_timing_tests {
             take_plan_frame_callbacks, take_retired_mode_for_rollback, AsyncFencePlan,
             AsyncFlipBlock, AsyncFlipGate, AsyncFlipStep, CommittedCursor, ContentTypeWrite,
             CursorBufferAllocation, CursorPlaneContentKey, CursorSurfaceContentKey, DrmFd,
-            Duration, Instant, Modifier, PendingModesetScope, ProgrammedHdr, RecordedCursor,
-            RenderFailureAction, RenderSyncMode, ScanoutAcquireFence, SceneItem,
-            SceneItemContentKey, SceneItemKey, SceneItemMask, SceneItemState,
-            SubmissionPresentationFeedback, ARGB8888, CONTENT_TYPE_WRITE_INTERVAL, CURSOR_CLEAR,
-            DRM_CONTENT_TYPE_NO_DATA, MODESET_FLIP_WATCHDOG_FLOOR,
+            DrmFrameBuffer, Duration, Instant, Modifier, PendingModesetScope, ProgrammedHdr,
+            RecordedCursor, RenderFailureAction, RenderSyncMode, ScanoutAcquireFence,
+            ScanoutFbCache, ScanoutRejectionBackoff, SceneItem, SceneItemContentKey, SceneItemKey,
+            SceneItemMask, SceneItemState, SubmissionPresentationFeedback, ARGB8888,
+            CONTENT_TYPE_WRITE_INTERVAL, CURSOR_CLEAR, DRM_CONTENT_TYPE_NO_DATA,
+            MODESET_FLIP_WATCHDOG_FLOOR,
         },
         crate::{
             clients::{ClientId, Resolved},
@@ -16876,7 +17141,7 @@ mod presentation_timing_tests {
             opaque_region: DamageRegion::new(),
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
-            direct_scanout: None,
+            scanout_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -18288,7 +18553,7 @@ mod presentation_timing_tests {
             opaque_region: DamageRegion::from_rect(bounds),
             opaque: true,
             sync: crate::sync::SurfaceSyncState::default(),
-            direct_scanout: None,
+            scanout_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
@@ -18354,7 +18619,7 @@ mod presentation_timing_tests {
             false,
             |_| None,
             |_| Some(crate::render::inert_texture()),
-            |_| None,
+            |_| false,
         );
         assert!(items.is_empty());
         assert_eq!(
@@ -18383,7 +18648,7 @@ mod presentation_timing_tests {
             false,
             |_| None,
             |_| None,
-            |_| None,
+            |_| false,
         );
         assert!(items.is_empty());
         assert_eq!(
@@ -18414,7 +18679,7 @@ mod presentation_timing_tests {
             false,
             |_| Some(surface_rev),
             |_| Some(crate::render::inert_texture()),
-            |_| None,
+            |_| false,
         );
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].damage.rects(), &[RectI::new(10, 20, 30, 40).unwrap()]);
@@ -18446,7 +18711,7 @@ mod presentation_timing_tests {
             false,
             |_| None,
             |_| Some(crate::render::inert_texture()),
-            |_| None,
+            |_| false,
         );
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].content_revision, surface_rev);
@@ -18519,7 +18784,7 @@ mod presentation_timing_tests {
             false,
             |_| None,
             |_| Some(crate::render::inert_texture()),
-            |_| None,
+            |_| false,
         );
         assert_eq!(items.len(), 1);
         assert!(items[0].state_has_alpha);
@@ -18583,6 +18848,136 @@ mod presentation_timing_tests {
             Ok(_) => panic!("expected InvalidInput when IN_FENCE_FD is disallowed"),
         }
         assert!(resolve_scanout_acquire_fence(&timeline_acquire, true).is_err());
+    }
+
+    #[test]
+    fn scanout_fb_cache_reuses_live_entry_prunes_dead_and_bounds_lru() {
+        let (read_fd, _write_fd) = nix::unistd::pipe().expect("pipe");
+        let drm = DrmFd::from_owned(read_fd);
+        let mut next_handle = 1u32;
+        let mut make_fb = || {
+            let handle = drm::control::framebuffer::Handle::from(
+                std::num::NonZeroU32::new(next_handle).expect("non-zero"),
+            );
+            next_handle += 1;
+            DrmFrameBuffer { drm: drm.clone(), handle }
+        };
+
+        let mut cache = ScanoutFbCache::default();
+        let buf1 = crate::buffer_content::BufferContent::new_single_pixel(0, 0, 0, u32::MAX);
+        let id1 = DmaBufId::next();
+        let mut creates = 0usize;
+
+        let fb1 = cache
+            .get_or_insert_with(id1, &buf1, || {
+                creates += 1;
+                Ok(make_fb())
+            })
+            .expect("first insert");
+        assert_eq!(creates, 1);
+
+        let fb1_hit = cache
+            .get_or_insert_with(id1, &buf1, || {
+                creates += 1;
+                Ok(make_fb())
+            })
+            .expect("cache hit");
+        assert_eq!(creates, 1);
+        assert!(std::rc::Rc::ptr_eq(&fb1, &fb1_hit));
+
+        let buf_dead = crate::buffer_content::BufferContent::new_single_pixel(1, 1, 1, u32::MAX);
+        let id_dead = DmaBufId::next();
+        let _fb_dead = cache
+            .get_or_insert_with(id_dead, &buf_dead, || {
+                creates += 1;
+                Ok(make_fb())
+            })
+            .expect("dead insert");
+        assert_eq!(creates, 2);
+        drop(buf_dead);
+        cache.prune();
+        assert!(!cache.entries.iter().any(|entry| entry.id == id_dead));
+
+        // Insert a second live entry, then refresh id1 so id2 becomes LRU.
+        let buf2 = crate::buffer_content::BufferContent::new_single_pixel(2, 2, 2, u32::MAX);
+        let id2 = DmaBufId::next();
+        let held_fb2 = cache
+            .get_or_insert_with(id2, &buf2, || {
+                creates += 1;
+                Ok(make_fb())
+            })
+            .expect("second insert");
+        drop(fb1_hit);
+        let _ = cache
+            .get_or_insert_with(id1, &buf1, || panic!("id1 should still be cached"))
+            .expect("refresh id1");
+
+        // Fill up to MAX_ENTRIES (currently 2 entries: id2, id1), then insert 1 more to evict id2.
+        let mut live_buffers = Vec::new();
+        for _ in 2..=ScanoutFbCache::MAX_ENTRIES {
+            let buf = crate::buffer_content::BufferContent::new_single_pixel(3, 3, 3, u32::MAX);
+            let id = DmaBufId::next();
+            let _ = cache
+                .get_or_insert_with(id, &buf, || {
+                    creates += 1;
+                    Ok(make_fb())
+                })
+                .expect("fill cache");
+            live_buffers.push(buf);
+        }
+
+        assert_eq!(cache.entries.len(), ScanoutFbCache::MAX_ENTRIES);
+        assert!(!cache.entries.iter().any(|entry| entry.id == id2));
+        assert!(cache.entries.iter().any(|entry| entry.id == id1));
+        assert_eq!(std::rc::Rc::strong_count(&held_fb2), 1);
+    }
+
+    #[test]
+    fn scanout_rejection_backoff_exponential_schedule_success_reset_and_clear() {
+        let mut backoff = ScanoutRejectionBackoff::default();
+        let buf = crate::buffer_content::BufferContent::new_single_pixel(0, 0, 0, u32::MAX);
+        let id = DmaBufId::next();
+
+        let expected_delays = [4u64, 8, 16, 32, 64, 64];
+        for delay in expected_delays {
+            backoff.record_rejection(id, &buf);
+            assert!(backoff.is_backed_off(id));
+            for _ in 0..(delay - 1) {
+                backoff.advance_frame();
+                assert!(backoff.is_backed_off(id));
+            }
+            backoff.advance_frame();
+            assert!(!backoff.is_backed_off(id));
+        }
+
+        backoff.record_rejection(id, &buf);
+        assert!(backoff.is_backed_off(id));
+        backoff.record_success(id);
+        assert!(!backoff.is_backed_off(id));
+
+        backoff.record_rejection(id, &buf);
+        assert!(backoff.is_backed_off(id));
+        backoff.clear();
+        assert!(!backoff.is_backed_off(id));
+
+        let dead_buf = crate::buffer_content::BufferContent::new_single_pixel(1, 2, 3, u32::MAX);
+        let dead_id = DmaBufId::next();
+        backoff.record_rejection(dead_id, &dead_buf);
+        assert!(backoff.is_backed_off(dead_id));
+        drop(dead_buf);
+        backoff.advance_frame();
+        assert!(!backoff.is_backed_off(dead_id));
+        assert!(backoff.entries.is_empty());
+    }
+
+    #[test]
+    fn is_transient_scanout_error_classifies_eacces_eperm_ebusy_only() {
+        assert!(is_transient_scanout_error(&std::io::Error::from_raw_os_error(libc::EACCES)));
+        assert!(is_transient_scanout_error(&std::io::Error::from_raw_os_error(libc::EPERM)));
+        assert!(is_transient_scanout_error(&std::io::Error::from_raw_os_error(libc::EBUSY)));
+        assert!(!is_transient_scanout_error(&std::io::Error::from_raw_os_error(libc::EINVAL)));
+        assert!(!is_transient_scanout_error(&std::io::Error::from_raw_os_error(libc::ENOSPC)));
+        assert!(!is_transient_scanout_error(&std::io::Error::from_raw_os_error(libc::ENOTSUP)));
     }
 }
 
@@ -19703,6 +20098,39 @@ mod crtc_assignment_tests {
         let req = output_pause_vrr_reset_request(&in_use).expect("VRR reset request expected");
         assert_eq!(req_prop_value(&req, 40, 963), Some(0));
     }
+
+    #[test]
+    fn primary_plane_props_matches_plane_handles() {
+        let (_, mut plane) = test_primary_plane(140);
+        plane.src = Geometry {
+            x: Property { value: 0, handle: prop(914) },
+            y: Property { value: 0, handle: prop(915) },
+            width: Property { value: 0, handle: prop(916) },
+            height: Property { value: 0, handle: prop(917) },
+        };
+        plane.in_fence_fd = Some(prop(922));
+        plane.fb_damage_clips = Some(prop(923));
+
+        let props = plane.commit_props();
+        assert_eq!(props.handle, plane.handle);
+        assert_eq!(props.fb_id, plane.fb_id);
+        assert_eq!(props.crtc_id, plane.crtc_id);
+        assert_eq!(props.in_fence_fd, Some(prop(922)));
+        assert_eq!(props.fb_damage_clips, Some(prop(923)));
+        assert_eq!(
+            props.geometry_props,
+            [
+                prop(910),
+                prop(911),
+                prop(912),
+                prop(913),
+                prop(914),
+                prop(915),
+                prop(916),
+                prop(917),
+            ]
+        );
+    }
 }
 
 #[cfg(test)]
@@ -20117,7 +20545,7 @@ mod overlay_tests {
             opaque_region: DamageRegion::new(),
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
-            direct_scanout: None,
+            scanout_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,

@@ -241,14 +241,9 @@ pub(super) fn build_frame_plan_with_core(
         let sync = items[0].sync.clone();
         let release_token = items[0].release_token.clone();
         items[0]
-            .direct_scanout
+            .scanout_buffer
             .take()
-            .map(|framebuffer| super::DirectScanoutCandidate {
-                bounds,
-                sync,
-                framebuffer,
-                release_token,
-            })
+            .map(|buffer| super::PendingDirectScanout { bounds, sync, buffer, release_token })
     } else {
         None
     };
@@ -801,7 +796,7 @@ mod tests {
             opaque_region: DamageRegion::new(),
             opaque: false,
             sync: crate::sync::SurfaceSyncState::default(),
-            direct_scanout: None,
+            scanout_buffer: None,
             color: None,
             scanout_candidate: false,
             content_revision: 0,
