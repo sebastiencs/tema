@@ -10,10 +10,10 @@ use {ash::vk, gpu_alloc::UsageFlags};
 use crate::transform::{self, Mat3, OutputPresentationTransform};
 
 use super::{
-    allocator::{AllocatedBuffer, GpuAllocation},
+    allocator::GpuAllocation,
     command,
     device::VulkanDevice,
-    pipeline::DrawState,
+    pipeline::{BlurScratchKey, DrawState, UniformArena},
     resources::{self, create_view},
 };
 
@@ -39,7 +39,6 @@ const _: () = assert!(std::mem::offset_of!(BlurUniforms, radius) == 120);
 
 struct BlurPass {
     set: vk::DescriptorSet,
-    _uniform: AllocatedBuffer,
     target_a: bool,
 }
 
@@ -63,7 +62,7 @@ impl BlurImage {
         height: u32,
         format: vk::Format,
         usage: vk::ImageUsageFlags,
-        render: bool,
+        render_pass: Option<vk::RenderPass>,
     ) -> Result<Self, String> {
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
@@ -102,22 +101,11 @@ impl BlurImage {
                     return Err("vulkan blur image view failed".to_string());
                 }
             };
-        let render = if render {
-            let render_pass = match resources::color_render_pass(&device.device, format) {
-                Ok(pass) => pass,
-                Err(error) => {
-                    unsafe {
-                        device.device.destroy_image_view(view, None);
-                        device.device.destroy_image(image, None);
-                    }
-                    return Err(error);
-                }
-            };
+        let render = if let Some(render_pass) = render_pass {
             match resources::create_framebuffer(&device.device, render_pass, view, width, height) {
                 Ok(framebuffer) => Some(BlurRender { render_pass, framebuffer }),
                 Err(_) => {
                     unsafe {
-                        device.device.destroy_render_pass(render_pass, None);
                         device.device.destroy_image_view(view, None);
                         device.device.destroy_image(image, None);
                     }
@@ -160,9 +148,6 @@ impl Drop for BlurImage {
                 self.device
                     .device
                     .destroy_framebuffer(render.framebuffer, None);
-                self.device
-                    .device
-                    .destroy_render_pass(render.render_pass, None);
             }
             self.device.device.destroy_image_view(self.view, None);
             self.device.device.destroy_image(self.image, None);
@@ -170,10 +155,15 @@ impl Drop for BlurImage {
     }
 }
 
-pub(super) struct BlurJob {
+pub(super) struct BlurScratch {
+    pub(super) key: BlurScratchKey,
     input: BlurImage,
     scratch_a: BlurImage,
     scratch_b: BlurImage,
+}
+
+pub(super) struct BlurJob {
+    scratch: Option<BlurScratch>,
     pipeline: vk::Pipeline,
     passes: Vec<BlurPass>,
     copy: vk::Rect2D,
@@ -182,9 +172,14 @@ pub(super) struct BlurJob {
 }
 
 impl BlurJob {
+    pub(super) fn take_scratch(&mut self) -> Option<BlurScratch> {
+        self.scratch.take()
+    }
+
     pub(super) fn new(
         device: &Rc<VulkanDevice>,
         draw: &mut DrawState,
+        arena: &mut UniformArena,
         width: i32,
         height: i32,
         radius: f32,
@@ -203,33 +198,46 @@ impl BlurJob {
         }
         let format = draw.active_format();
         let pipeline = draw.blur_pipeline();
-        let input = match BlurImage::new(
-            device,
-            width,
-            height,
-            format,
-            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
-            false,
-        ) {
-            Ok(image) => image,
-            Err(error) => {
-                log::error!("vulkan skipped blur: {error}");
-                return None;
-            }
-        };
-        let scratch_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED;
-        let scratch_a = match BlurImage::new(device, width, height, format, scratch_usage, true) {
-            Ok(image) => image,
-            Err(error) => {
-                log::error!("vulkan skipped blur: {error}");
-                return None;
-            }
-        };
-        let scratch_b = match BlurImage::new(device, width, height, format, scratch_usage, true) {
-            Ok(image) => image,
-            Err(error) => {
-                log::error!("vulkan skipped blur: {error}");
-                return None;
+        let key = (format, width, height);
+        let scratch = match draw.take_blur_scratch(key) {
+            Some(scratch) => scratch,
+            None => {
+                let input = match BlurImage::new(
+                    device,
+                    width,
+                    height,
+                    format,
+                    vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+                    None,
+                ) {
+                    Ok(image) => image,
+                    Err(error) => {
+                        log::error!("vulkan skipped blur: {error}");
+                        return None;
+                    }
+                };
+                let scratch_usage =
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED;
+                let render_pass = Some(draw.active_render_pass());
+                let scratch_a =
+                    match BlurImage::new(device, width, height, format, scratch_usage, render_pass)
+                    {
+                        Ok(image) => image,
+                        Err(error) => {
+                            log::error!("vulkan skipped blur: {error}");
+                            return None;
+                        }
+                    };
+                let scratch_b =
+                    match BlurImage::new(device, width, height, format, scratch_usage, render_pass)
+                    {
+                        Ok(image) => image,
+                        Err(error) => {
+                            log::error!("vulkan skipped blur: {error}");
+                            return None;
+                        }
+                    };
+                BlurScratch { key, input, scratch_a, scratch_b }
             }
         };
         // Always ping-pong top-down in scratch space. On Normal presentation,
@@ -247,7 +255,7 @@ impl BlurJob {
             OutputPresentationTransform::Normal => columns(transform::normalized_texcoord_flip_y()),
         };
         let identity_tex = columns(Mat3::identity());
-        let mut source = input.view();
+        let mut source = scratch.input.view();
         let mut recorded = Vec::new();
         for _ in 0..passes.max(1) {
             for (target_a, direction) in [(true, [1.0_f32, 0.0]), (false, [0.0, 1.0])] {
@@ -265,10 +273,10 @@ impl BlurJob {
                     radius: radius.max(1.0),
                     _pad: 0.0,
                 };
-                let uniform = match uniform_buffer(device, &uniforms) {
-                    Ok(uniform) => uniform,
+                let (buffer, offset, range) = match arena.alloc_uniform(draw, &uniforms) {
+                    Ok(alloc) => alloc,
                     Err(error) => {
-                        log::error!("vulkan skipped blur: {error}");
+                        log::error!("vulkan skipped blur: {error:?}");
                         return None;
                     }
                 };
@@ -279,22 +287,13 @@ impl BlurJob {
                         return None;
                     }
                 };
-                write_blur_set(
-                    &device.device,
-                    set,
-                    draw.sampler(),
-                    source,
-                    uniform.buffer(),
-                    std::mem::size_of::<BlurUniforms>() as u64,
-                );
-                recorded.push(BlurPass { set, _uniform: uniform, target_a });
-                source = if target_a { scratch_a.view() } else { scratch_b.view() };
+                write_blur_set(&device.device, set, draw.sampler(), source, buffer, offset, range);
+                recorded.push(BlurPass { set, target_a });
+                source = if target_a { scratch.scratch_a.view() } else { scratch.scratch_b.view() };
             }
         }
         Some(Self {
-            input,
-            scratch_a,
-            scratch_b,
+            scratch: Some(scratch),
             pipeline,
             passes: recorded,
             copy,
@@ -304,7 +303,11 @@ impl BlurJob {
     }
 
     pub(super) fn result_view(&self) -> vk::ImageView {
-        self.scratch_b.view()
+        self.scratch
+            .as_ref()
+            .expect("blur scratch still owned while recording")
+            .scratch_b
+            .view()
     }
 
     pub(super) fn record(
@@ -315,6 +318,10 @@ impl BlurJob {
         target: vk::Image,
         layout: &mut vk::ImageLayout,
     ) {
+        let scratch = self
+            .scratch
+            .as_ref()
+            .expect("blur scratch still owned while recording");
         command::image_barrier(
             vulkan,
             command,
@@ -330,7 +337,7 @@ impl BlurJob {
         command::image_barrier(
             vulkan,
             command,
-            self.input.image(),
+            scratch.input.image(),
             vk::ImageLayout::UNDEFINED,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -354,7 +361,7 @@ impl BlurJob {
                 command,
                 target,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                self.input.image(),
+                scratch.input.image(),
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 std::slice::from_ref(&region),
             );
@@ -374,7 +381,7 @@ impl BlurJob {
         command::image_barrier(
             vulkan,
             command,
-            self.input.image(),
+            scratch.input.image(),
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             vk::PipelineStageFlags::TRANSFER,
@@ -410,16 +417,16 @@ impl BlurJob {
         for pass in &self.passes {
             let (image, render_pass, framebuffer, current) = if pass.target_a {
                 (
-                    self.scratch_a.image(),
-                    self.scratch_a.render_pass(),
-                    self.scratch_a.framebuffer(),
+                    scratch.scratch_a.image(),
+                    scratch.scratch_a.render_pass(),
+                    scratch.scratch_a.framebuffer(),
                     &mut layout_a,
                 )
             } else {
                 (
-                    self.scratch_b.image(),
-                    self.scratch_b.render_pass(),
-                    self.scratch_b.framebuffer(),
+                    scratch.scratch_b.image(),
+                    scratch.scratch_b.render_pass(),
+                    scratch.scratch_b.framebuffer(),
                     &mut layout_b,
                 )
             };
@@ -483,26 +490,13 @@ fn columns(transform: Mat3) -> [[f32; 4]; 3] {
     ]
 }
 
-fn uniform_buffer<T>(device: &Rc<VulkanDevice>, value: &T) -> Result<AllocatedBuffer, String> {
-    let bytes = unsafe {
-        std::slice::from_raw_parts((value as *const T).cast::<u8>(), std::mem::size_of::<T>())
-    };
-    let buffer = AllocatedBuffer::create(
-        device,
-        bytes.len() as u64,
-        vk::BufferUsageFlags::UNIFORM_BUFFER,
-        UsageFlags::UPLOAD | UsageFlags::TRANSIENT,
-    )?;
-    buffer.write(bytes)?;
-    Ok(buffer)
-}
-
 fn write_blur_set(
     device: &ash::Device,
     set: vk::DescriptorSet,
     sampler: vk::Sampler,
     view: vk::ImageView,
     buffer: vk::Buffer,
+    offset: u64,
     range: u64,
 ) {
     let image = vk::DescriptorImageInfo {
@@ -510,7 +504,7 @@ fn write_blur_set(
         image_view: view,
         image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
     };
-    let uniform = vk::DescriptorBufferInfo { buffer, offset: 0, range };
+    let uniform = vk::DescriptorBufferInfo { buffer, offset, range };
     let writes = [
         vk::WriteDescriptorSet::default()
             .dst_set(set)

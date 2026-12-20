@@ -4,11 +4,98 @@ use std::{collections::HashMap, ffi::CString, rc::Rc};
 
 use {ash::vk, gpu_alloc::UsageFlags};
 
-use crate::render::{color_pipeline::TexturePipelineKey, Texture};
+use crate::render::{color_pipeline::TexturePipelineKey, RendererError, Texture};
 
 use super::{
-    allocator::AllocatedBuffer, compiled_shaders, device::VulkanDevice, resources, texture,
+    allocator::AllocatedBuffer, compiled_shaders, device::VulkanDevice, effects::BlurScratch,
+    resources, texture,
 };
+
+pub(super) const UBO_SLAB_BYTES: u64 = 64 * 1024;
+pub(super) const MAX_FREE_UBO_SLABS: usize = 16;
+pub(super) const MAX_BLUR_POOL_ENTRIES: usize = 16;
+
+pub(super) type BlurScratchKey = (vk::Format, u32, u32);
+
+pub(super) struct FrameRecycle {
+    pub(super) ubo_buffers: Vec<AllocatedBuffer>,
+    pub(super) blur_scratches: Vec<BlurScratch>,
+}
+
+pub(super) fn align_ubo_offset(cursor: usize, alignment: u64) -> Option<usize> {
+    let align = usize::try_from(alignment.max(1)).ok()?;
+    let rem = cursor % align;
+    if rem == 0 {
+        Some(cursor)
+    } else {
+        cursor.checked_add(align - rem)
+    }
+}
+
+pub(super) struct UniformArena {
+    alignment: u64,
+    slabs: Vec<(AllocatedBuffer, Vec<u8>)>,
+}
+
+impl UniformArena {
+    pub(super) fn new(alignment: u64) -> Self {
+        Self { alignment: alignment.max(1), slabs: Vec::new() }
+    }
+
+    pub(super) fn alloc_uniform<T>(
+        &mut self,
+        draw: &mut DrawState,
+        value: &T,
+    ) -> Result<(vk::Buffer, u64, u64), RendererError> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts((value as *const T).cast::<u8>(), std::mem::size_of::<T>())
+        };
+        self.alloc_bytes(draw, bytes)
+    }
+
+    pub(super) fn alloc_bytes(
+        &mut self,
+        draw: &mut DrawState,
+        bytes: &[u8],
+    ) -> Result<(vk::Buffer, u64, u64), RendererError> {
+        let size = bytes.len();
+        let range = u64::try_from(size).map_err(|_| RendererError::RenderFailed)?;
+        if let Some((buffer, cpu)) = self.slabs.last_mut() {
+            if let Some(aligned) = align_ubo_offset(cpu.len(), self.alignment) {
+                if let Some(end) = aligned.checked_add(size) {
+                    if (end as u64) <= buffer.size() {
+                        cpu.resize(aligned, 0);
+                        cpu.extend_from_slice(bytes);
+                        return Ok((buffer.buffer(), aligned as u64, range));
+                    }
+                }
+            }
+        }
+        let buffer = draw.take_ubo_slab(range).map_err(|error| {
+            log::error!("{error}");
+            draw.device.map_error(RendererError::RenderFailed)
+        })?;
+        let vk_buffer = buffer.buffer();
+        let capacity = usize::try_from(buffer.size()).unwrap_or(usize::MAX);
+        let mut cpu = Vec::with_capacity(capacity.min(UBO_SLAB_BYTES as usize).max(size));
+        cpu.extend_from_slice(bytes);
+        self.slabs.push((buffer, cpu));
+        Ok((vk_buffer, 0, range))
+    }
+
+    pub(super) fn flush(&self) -> Result<(), String> {
+        for (buffer, bytes) in &self.slabs {
+            if !bytes.is_empty() {
+                buffer.write(bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn into_buffers(self) -> Vec<AllocatedBuffer> {
+        self.slabs.into_iter().map(|(buffer, _)| buffer).collect()
+    }
+}
 
 pub(super) struct DrawState {
     device: Rc<VulkanDevice>,
@@ -28,6 +115,9 @@ pub(super) struct DrawState {
     active: vk::Format,
     /// Render passes other than `B8G8R8A8`. A 10-bit target needs its own pipelines.
     extra: HashMap<vk::Format, ExtraPass>,
+    free_ubo_buffers: Vec<AllocatedBuffer>,
+    blur_pool: HashMap<BlurScratchKey, Vec<BlurScratch>>,
+    blur_pool_count: usize,
 }
 
 impl DrawState {
@@ -162,6 +252,9 @@ impl DrawState {
             blend_images: HashMap::new(),
             active: vk::Format::B8G8R8A8_UNORM,
             extra: HashMap::new(),
+            free_ubo_buffers: Vec::new(),
+            blur_pool: HashMap::new(),
+            blur_pool_count: 0,
         })
     }
 
@@ -299,7 +392,10 @@ impl DrawState {
         layout: vk::DescriptorSetLayout,
     ) -> Result<vk::DescriptorSet, String> {
         if self.pools.is_empty() {
-            self.pools.push(descriptor_pool(&self.device)?);
+            let pool = self
+                .device
+                .checkout_descriptor_pool(|| descriptor_pool(&self.device))?;
+            self.pools.push(pool);
         }
         let layouts = [layout];
         let try_alloc = |pool: vk::DescriptorPool| {
@@ -311,7 +407,9 @@ impl DrawState {
         let allocated = match try_alloc(*self.pools.last().unwrap()) {
             Ok(sets) => sets,
             Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => {
-                let new_pool = descriptor_pool(&self.device)?;
+                let new_pool = self
+                    .device
+                    .checkout_descriptor_pool(|| descriptor_pool(&self.device))?;
                 self.pools.push(new_pool);
                 try_alloc(new_pool).map_err(|error| {
                     self.device.note_vk_error(error);
@@ -371,11 +469,14 @@ impl DrawState {
 
     pub(super) fn reset_descriptors(&mut self) -> Result<(), String> {
         if self.pools.is_empty() {
-            self.pools.push(descriptor_pool(&self.device)?);
+            let pool = self
+                .device
+                .checkout_descriptor_pool(|| descriptor_pool(&self.device))?;
+            self.pools.push(pool);
             return Ok(());
         }
         for pool in self.pools.drain(1..) {
-            unsafe { self.device.device.destroy_descriptor_pool(pool, None) };
+            self.device.recycle_descriptor_pool(pool);
         }
         unsafe {
             self.device
@@ -395,10 +496,82 @@ impl DrawState {
     pub(super) fn park_pools(&mut self) -> Vec<vk::DescriptorPool> {
         std::mem::take(&mut self.pools)
     }
+
+    pub(super) fn take_ubo_slab(&mut self, min_bytes: u64) -> Result<AllocatedBuffer, String> {
+        if let Some(index) = self
+            .free_ubo_buffers
+            .iter()
+            .rposition(|buf| buf.size() >= min_bytes)
+        {
+            return Ok(self.free_ubo_buffers.swap_remove(index));
+        }
+        AllocatedBuffer::create(
+            &self.device,
+            min_bytes.max(UBO_SLAB_BYTES),
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+            UsageFlags::UPLOAD | UsageFlags::TRANSIENT,
+        )
+    }
+
+    pub(super) fn take_blur_scratch(&mut self, key: BlurScratchKey) -> Option<BlurScratch> {
+        let bucket = self.blur_pool.get_mut(&key)?;
+        let scratch = bucket.pop()?;
+        if bucket.is_empty() {
+            self.blur_pool.remove(&key);
+        }
+        self.blur_pool_count = self.blur_pool_count.saturating_sub(1);
+        Some(scratch)
+    }
+
+    pub(super) fn recycle_frame(&mut self, recycle: FrameRecycle) {
+        if self.device.is_lost() {
+            return;
+        }
+        for buffer in recycle.ubo_buffers {
+            if self.free_ubo_buffers.len() >= MAX_FREE_UBO_SLABS {
+                break;
+            }
+            self.free_ubo_buffers.push(buffer);
+        }
+        for scratch in recycle.blur_scratches {
+            while self.blur_pool_count >= MAX_BLUR_POOL_ENTRIES {
+                let Some(evict_key) = self.blur_pool.keys().next().copied() else {
+                    self.blur_pool_count = 0;
+                    break;
+                };
+                if let Some(bucket) = self.blur_pool.get_mut(&evict_key) {
+                    bucket.pop();
+                    if bucket.is_empty() {
+                        self.blur_pool.remove(&evict_key);
+                    }
+                    self.blur_pool_count = self.blur_pool_count.saturating_sub(1);
+                }
+            }
+            self.blur_pool.entry(scratch.key).or_default().push(scratch);
+            self.blur_pool_count += 1;
+        }
+    }
+
+    pub(super) fn clear_pools(&mut self) {
+        self.blur_pool.clear();
+        self.blur_pool_count = 0;
+        self.free_ubo_buffers.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn free_ubo_slabs_len(&self) -> usize {
+        self.free_ubo_buffers.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn blur_pool_len(&self) -> usize {
+        self.blur_pool_count
+    }
 }
 
 impl Drop for DrawState {
     fn drop(&mut self) {
+        self.clear_pools();
         self.blend_images.clear();
         unsafe {
             for pipeline in self.texture_pipelines.values().copied() {
@@ -889,5 +1062,26 @@ fn destroy_uniform(
         device.destroy_pipeline(pipeline, None);
         device.destroy_pipeline_layout(layout, None);
         device.destroy_descriptor_set_layout(set_layout, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::align_ubo_offset;
+
+    #[test]
+    fn align_ubo_offset_rounds_up_to_device_alignment_and_rejects_overflow() {
+        assert_eq!(align_ubo_offset(0, 1), Some(0));
+        assert_eq!(align_ubo_offset(13, 1), Some(13));
+        assert_eq!(align_ubo_offset(0, 16), Some(0));
+        assert_eq!(align_ubo_offset(1, 16), Some(16));
+        assert_eq!(align_ubo_offset(16, 16), Some(16));
+        assert_eq!(align_ubo_offset(17, 64), Some(64));
+        assert_eq!(align_ubo_offset(64, 64), Some(64));
+        assert_eq!(align_ubo_offset(1, 256), Some(256));
+        assert_eq!(align_ubo_offset(256, 256), Some(256));
+        assert_eq!(align_ubo_offset(257, 256), Some(512));
+        assert_eq!(align_ubo_offset(usize::MAX - 10, 64), None);
+        assert_eq!(align_ubo_offset(usize::MAX, 256), None);
     }
 }

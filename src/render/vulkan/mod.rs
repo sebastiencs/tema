@@ -106,6 +106,8 @@ impl Drop for VulkanRenderer {
         self.pending_frames.clear();
         self.pending_acquires.clear();
         self.clear_caches();
+        self.draw.clear_pools();
+        self.device.clear_free_pools();
     }
 }
 
@@ -143,14 +145,32 @@ impl VulkanRenderer {
             self.pending_frames.clear();
             self.pending_acquires.clear();
             self.clear_caches();
+            self.draw.clear_pools();
+            self.device.clear_free_pools();
             return;
         }
-        let mut pending = std::mem::take(&mut self.pending_frames);
-        pending.retain(|frame| !frame.signaled());
+        let mut pending = Vec::with_capacity(self.pending_frames.len());
+        for mut frame in std::mem::take(&mut self.pending_frames) {
+            if frame.signaled() {
+                if !self.device.is_lost() {
+                    if let Some(recycle) = frame
+                        .take_recyclable()
+                        .and_then(|box_any| box_any.downcast::<pipeline::FrameRecycle>().ok())
+                    {
+                        self.draw.recycle_frame(*recycle);
+                    }
+                }
+                drop(frame);
+            } else {
+                pending.push(frame);
+            }
+        }
         if self.device.is_lost() {
             pending.clear();
             self.pending_acquires.clear();
             self.clear_caches();
+            self.draw.clear_pools();
+            self.device.clear_free_pools();
         }
         self.pending_frames = pending;
     }
@@ -1744,5 +1764,95 @@ mod tests {
 
         renderer.invalidate_dmabuf(dmabuf.id);
         assert!(dmabuf_weak.upgrade().is_none(), "invalidate_dmabuf drops cached texture");
+    }
+
+    #[test]
+    fn vulkan_pools_recycle_ubo_blur_descriptors_and_sync_across_frames() {
+        let Some((_drm, mut renderer)) = vulkan_device() else {
+            eprintln!("skipping vulkan pooling test: no matching DRM node");
+            return;
+        };
+        let mut target = renderer
+            .create_offscreen_target(16, 16)
+            .expect("16x16 offscreen target");
+        let recipe = OutputFrameRecipe { elements: blur_backdrop_elements(&mut renderer, 16, 16) };
+        let rect = RectI::new(0, 0, 16, 16).expect("16x16 rect");
+        let damage = DamageRegion::from_rect(rect);
+
+        let mut baseline: Option<Vec<u8>> = None;
+        for frame_idx in 0..3 {
+            let completion = renderer
+                .render(
+                    &mut *target,
+                    RenderFrame {
+                        recipe: &recipe,
+                        damage: &damage,
+                        preserve_contents: false,
+                        presentation_transform: OutputPresentationTransform::FlipY,
+                        sync_mode: RenderSyncMode::ExplicitInFence,
+                        clear_color: None,
+                        blur_reference: None,
+                        linear_blend: None,
+                    },
+                )
+                .expect("render pooled explicit frame");
+            let fence_fd = completion.in_fence_fd.expect("explicit fence");
+            renderer.wait_fence(fence_fd).expect("wait sync_fd");
+            // Explicitly wait on the pending frame's vk::Fence before reap() so
+            // vkGetFenceStatus == VK_SUCCESS without racing sync_fd POLLIN.
+            let fences: Vec<vk::Fence> = renderer
+                .pending_frames
+                .iter()
+                .map(super::device::PendingFrame::fence)
+                .collect();
+            if !fences.is_empty() {
+                unsafe {
+                    renderer.device.device.wait_for_fences(
+                        &fences,
+                        true,
+                        super::device::FENCE_WAIT_TIMEOUT_NS,
+                    )
+                }
+                .expect("wait pending vk fences");
+            }
+            renderer.reap();
+            assert!(
+                renderer.pending_frames.is_empty(),
+                "frame {frame_idx} did not reap after fence wait"
+            );
+            assert!(
+                renderer.draw.free_ubo_slabs_len() >= 1,
+                "frame {frame_idx}: expected pooled UBO slab"
+            );
+            assert_eq!(
+                renderer.draw.blur_pool_len(),
+                1,
+                "frame {frame_idx}: expected reused blur scratch pool entry"
+            );
+            assert!(
+                renderer.device.free_fences_len() >= 1,
+                "frame {frame_idx}: expected pooled fence"
+            );
+            assert!(
+                renderer.device.free_export_semaphores_len() >= 1,
+                "frame {frame_idx}: expected pooled export semaphore"
+            );
+            assert!(
+                renderer.device.free_descriptor_pools_len() >= 1,
+                "frame {frame_idx}: expected pooled descriptor pool"
+            );
+
+            let mut pixels = vec![0_u8; 16 * 16 * 4];
+            renderer
+                .readback(&*target, rect, 16 * 4, &mut pixels)
+                .expect("readback pooled frame");
+            if let Some(expected) = &baseline {
+                assert_eq!(&pixels, expected, "frame {frame_idx} pixels diverged");
+            } else {
+                baseline = Some(pixels);
+            }
+        }
+        drop(target);
+        drop(renderer);
     }
 }

@@ -24,6 +24,10 @@ use {
 };
 
 pub(super) const FENCE_WAIT_TIMEOUT_NS: u64 = 2_000_000_000;
+pub(super) const MAX_FREE_FENCES: usize = 16;
+pub(super) const MAX_FREE_WAIT_SEMAPHORES: usize = 32;
+pub(super) const MAX_FREE_EXPORT_SEMAPHORES: usize = 16;
+pub(super) const MAX_FREE_DESCRIPTOR_POOLS: usize = 16;
 
 pub(super) struct VulkanDevice {
     pub(super) device: Device,
@@ -51,11 +55,16 @@ pub(super) struct VulkanDevice {
     pub(super) external_semaphore: ash::khr::external_semaphore_fd::Device,
     pub(super) memory_properties: vk::PhysicalDeviceMemoryProperties,
     pub(super) formats: FormatSet,
+    pub(super) min_uniform_buffer_offset_alignment: u64,
     device_id: RenderDeviceId,
     /// `false` after the kernel rejects `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` or
     /// `DMA_BUF_IOCTL_IMPORT_SYNC_FILE`. Later frames poll the dma-buf instead.
     implicit_sync: Cell<bool>,
     device_lost: Cell<bool>,
+    free_fences: RefCell<Vec<vk::Fence>>,
+    free_wait_semaphores: RefCell<Vec<vk::Semaphore>>,
+    free_export_semaphores: RefCell<Vec<vk::Semaphore>>,
+    free_descriptor_pools: RefCell<Vec<vk::DescriptorPool>>,
     orphaned_fences: RefCell<Vec<vk::Fence>>,
     orphaned_semaphores: RefCell<Vec<vk::Semaphore>>,
     orphaned_descriptor_pools: RefCell<Vec<vk::DescriptorPool>>,
@@ -65,9 +74,11 @@ pub(super) struct VulkanDevice {
 pub(super) struct PendingFrame {
     device: Rc<VulkanDevice>,
     resources: Option<Box<dyn Any>>,
+    recyclable: Option<Box<dyn Any>>,
     fence: vk::Fence,
     fence_completed: Cell<bool>,
-    semaphores: Vec<vk::Semaphore>,
+    wait_semaphores: Vec<vk::Semaphore>,
+    signal_semaphore: Option<vk::Semaphore>,
     descriptor_pools: Vec<vk::DescriptorPool>,
     command: vk::CommandBuffer,
 }
@@ -79,6 +90,10 @@ impl PendingFrame {
 
     pub(super) fn mark_fence_completed(&self) {
         self.fence_completed.set(true);
+    }
+
+    pub(super) fn take_recyclable(&mut self) -> Option<Box<dyn Any>> {
+        self.recyclable.take()
     }
 
     pub(super) fn signaled(&self) -> bool {
@@ -107,20 +122,44 @@ impl PendingFrame {
 impl Drop for PendingFrame {
     fn drop(&mut self) {
         self.resources.take();
-        let completed = self.fence_completed.get()
-            || matches!(
-                unsafe { self.device.device.get_fence_status(self.fence) },
-                Ok(true) | Err(vk::Result::ERROR_DEVICE_LOST)
-            );
+        self.recyclable.take();
+        let completed = if self.fence_completed.get() {
+            true
+        } else {
+            match unsafe { self.device.device.get_fence_status(self.fence) } {
+                Ok(true) => true,
+                Err(vk::Result::ERROR_DEVICE_LOST) => {
+                    self.device.note_vk_error(vk::Result::ERROR_DEVICE_LOST);
+                    true
+                }
+                Ok(false) | Err(_) => false,
+            }
+        };
         if completed {
-            unsafe {
-                self.device.device.destroy_fence(self.fence, None);
-                for semaphore in self.semaphores.drain(..) {
-                    self.device.device.destroy_semaphore(semaphore, None);
+            if !self.device.is_lost() {
+                self.device.recycle_fence(self.fence);
+                for semaphore in self.wait_semaphores.drain(..) {
+                    self.device.recycle_wait_semaphore(semaphore);
+                }
+                if let Some(semaphore) = self.signal_semaphore.take() {
+                    self.device.recycle_export_semaphore(semaphore);
                 }
                 for pool in self.descriptor_pools.drain(..) {
-                    if pool != vk::DescriptorPool::null() {
-                        self.device.device.destroy_descriptor_pool(pool, None);
+                    self.device.recycle_descriptor_pool(pool);
+                }
+            } else {
+                unsafe {
+                    self.device.device.destroy_fence(self.fence, None);
+                    for semaphore in self.wait_semaphores.drain(..) {
+                        self.device.device.destroy_semaphore(semaphore, None);
+                    }
+                    if let Some(semaphore) = self.signal_semaphore.take() {
+                        self.device.device.destroy_semaphore(semaphore, None);
+                    }
+                    for pool in self.descriptor_pools.drain(..) {
+                        if pool != vk::DescriptorPool::null() {
+                            self.device.device.destroy_descriptor_pool(pool, None);
+                        }
                     }
                 }
             }
@@ -129,7 +168,10 @@ impl Drop for PendingFrame {
             // Fence is still unsignaled in flight (e.g. teardown timeout or manual device_lost):
             // do not destroy in-flight fence/semaphores/descriptor pools or recycle the executing command buffer.
             self.device.orphan_fence(self.fence);
-            for semaphore in self.semaphores.drain(..) {
+            for semaphore in self.wait_semaphores.drain(..) {
+                self.device.orphan_semaphore(semaphore);
+            }
+            if let Some(semaphore) = self.signal_semaphore.take() {
                 self.device.orphan_semaphore(semaphore);
             }
             for pool in self.descriptor_pools.drain(..) {
@@ -154,17 +196,19 @@ impl DetachedSubmit {
     pub(super) fn into_frame(
         self,
         device: &Rc<VulkanDevice>,
-        mut waits: Vec<vk::Semaphore>,
+        wait_semaphores: Vec<vk::Semaphore>,
         descriptor_pools: Vec<vk::DescriptorPool>,
         resources: Box<dyn Any>,
+        recyclable: Option<Box<dyn Any>>,
     ) -> (OwnedFd, PendingFrame) {
-        waits.push(self.signal);
         let frame = PendingFrame {
             device: device.clone(),
             resources: Some(resources),
+            recyclable,
             fence: self.fence,
             fence_completed: Cell::new(false),
-            semaphores: waits,
+            wait_semaphores,
+            signal_semaphore: Some(self.signal),
             descriptor_pools,
             command: self.command,
         };
@@ -194,6 +238,7 @@ impl Drop for VulkanDevice {
             for pool in self.orphaned_descriptor_pools.get_mut().drain(..) {
                 self.device.destroy_descriptor_pool(pool, None);
             }
+            self.clear_free_pools();
             self.allocator
                 .get_mut()
                 .cleanup(AshMemoryDevice::wrap(&self.device));
@@ -208,7 +253,7 @@ impl VulkanDevice {
         let instance = VulkanInstance::shared()?;
         let (node_major, node_minor) = drm_node(drm)?;
         let physical = find_physical_device(instance, node_major, node_minor)?;
-        require_api_version(instance, physical, node_major, node_minor)?;
+        let properties = require_api_version(instance, physical, node_major, node_minor)?;
         require_extensions(instance, physical)?;
         let queue_family = graphics_queue_family(instance, physical, node_major, node_minor)?;
         sync::require_sync_file(instance, physical)?;
@@ -262,9 +307,17 @@ impl VulkanDevice {
             external_semaphore,
             memory_properties,
             formats,
+            min_uniform_buffer_offset_alignment: properties
+                .limits
+                .min_uniform_buffer_offset_alignment
+                .max(1),
             device_id: RenderDeviceId::next(),
             implicit_sync: Cell::new(true),
             device_lost: Cell::new(false),
+            free_fences: RefCell::new(Vec::new()),
+            free_wait_semaphores: RefCell::new(Vec::new()),
+            free_export_semaphores: RefCell::new(Vec::new()),
+            free_descriptor_pools: RefCell::new(Vec::new()),
             orphaned_fences: RefCell::new(Vec::new()),
             orphaned_semaphores: RefCell::new(Vec::new()),
             orphaned_descriptor_pools: RefCell::new(Vec::new()),
@@ -318,6 +371,149 @@ impl VulkanDevice {
         if pool != vk::DescriptorPool::null() {
             self.orphaned_descriptor_pools.borrow_mut().push(pool);
         }
+    }
+
+    pub(super) fn checkout_fence(&self) -> Result<vk::Fence, String> {
+        if let Some(fence) = self.free_fences.borrow_mut().pop() {
+            return Ok(fence);
+        }
+        unsafe {
+            self.device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+        }
+        .map_err(|error| {
+            self.note_vk_error(error);
+            format!("failed to create a vulkan fence: {error}")
+        })
+    }
+
+    pub(super) fn recycle_fence(&self, fence: vk::Fence) {
+        if fence == vk::Fence::null() {
+            return;
+        }
+        if !self.is_lost() && self.free_fences.borrow().len() < MAX_FREE_FENCES {
+            match unsafe { self.device.reset_fences(std::slice::from_ref(&fence)) } {
+                Ok(()) => {
+                    self.free_fences.borrow_mut().push(fence);
+                    return;
+                }
+                Err(error) => {
+                    self.note_vk_error(error);
+                }
+            }
+        }
+        unsafe { self.device.destroy_fence(fence, None) };
+    }
+
+    pub(super) fn checkout_wait_semaphore(&self) -> Result<vk::Semaphore, String> {
+        if let Some(semaphore) = self.free_wait_semaphores.borrow_mut().pop() {
+            return Ok(semaphore);
+        }
+        unsafe {
+            self.device
+                .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+        }
+        .map_err(|error| {
+            self.note_vk_error(error);
+            format!("vulkan semaphore creation failed: {error}")
+        })
+    }
+
+    pub(super) fn recycle_wait_semaphore(&self, semaphore: vk::Semaphore) {
+        if semaphore == vk::Semaphore::null() {
+            return;
+        }
+        if !self.is_lost() && self.free_wait_semaphores.borrow().len() < MAX_FREE_WAIT_SEMAPHORES {
+            self.free_wait_semaphores.borrow_mut().push(semaphore);
+        } else {
+            unsafe { self.device.destroy_semaphore(semaphore, None) };
+        }
+    }
+
+    pub(super) fn checkout_export_semaphore(&self) -> Result<vk::Semaphore, String> {
+        if let Some(semaphore) = self.free_export_semaphores.borrow_mut().pop() {
+            return Ok(semaphore);
+        }
+        self.create_export_semaphore()
+    }
+
+    pub(super) fn recycle_export_semaphore(&self, semaphore: vk::Semaphore) {
+        if semaphore == vk::Semaphore::null() {
+            return;
+        }
+        if !self.is_lost()
+            && self.free_export_semaphores.borrow().len() < MAX_FREE_EXPORT_SEMAPHORES
+        {
+            self.free_export_semaphores.borrow_mut().push(semaphore);
+        } else {
+            unsafe { self.device.destroy_semaphore(semaphore, None) };
+        }
+    }
+
+    pub(super) fn checkout_descriptor_pool(
+        &self,
+        create: impl FnOnce() -> Result<vk::DescriptorPool, String>,
+    ) -> Result<vk::DescriptorPool, String> {
+        if let Some(pool) = self.free_descriptor_pools.borrow_mut().pop() {
+            return Ok(pool);
+        }
+        create()
+    }
+
+    pub(super) fn recycle_descriptor_pool(&self, pool: vk::DescriptorPool) {
+        if pool == vk::DescriptorPool::null() {
+            return;
+        }
+        if !self.is_lost() && self.free_descriptor_pools.borrow().len() < MAX_FREE_DESCRIPTOR_POOLS
+        {
+            match unsafe {
+                self.device
+                    .reset_descriptor_pool(pool, vk::DescriptorPoolResetFlags::empty())
+            } {
+                Ok(()) => {
+                    self.free_descriptor_pools.borrow_mut().push(pool);
+                    return;
+                }
+                Err(error) => {
+                    self.note_vk_error(error);
+                }
+            }
+        }
+        unsafe { self.device.destroy_descriptor_pool(pool, None) };
+    }
+
+    pub(super) fn clear_free_pools(&self) {
+        unsafe {
+            for fence in self.free_fences.borrow_mut().drain(..) {
+                self.device.destroy_fence(fence, None);
+            }
+            for semaphore in self.free_wait_semaphores.borrow_mut().drain(..) {
+                self.device.destroy_semaphore(semaphore, None);
+            }
+            for semaphore in self.free_export_semaphores.borrow_mut().drain(..) {
+                self.device.destroy_semaphore(semaphore, None);
+            }
+            for pool in self.free_descriptor_pools.borrow_mut().drain(..) {
+                if pool != vk::DescriptorPool::null() {
+                    self.device.destroy_descriptor_pool(pool, None);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn free_fences_len(&self) -> usize {
+        self.free_fences.borrow().len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn free_export_semaphores_len(&self) -> usize {
+        self.free_export_semaphores.borrow().len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn free_descriptor_pools_len(&self) -> usize {
+        self.free_descriptor_pools.borrow().len()
     }
 
     pub(super) fn implicit_sync_available(&self) -> bool {
@@ -405,19 +601,15 @@ impl VulkanDevice {
                 return Err(format!("failed to end a vulkan command buffer: {error}"));
             }
         }
-        let fence = match unsafe {
-            self.device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-        } {
+        let fence = match self.checkout_fence() {
             Ok(fence) => fence,
             Err(error) => {
-                self.note_vk_error(error);
                 self.recycle_command(command);
-                return Err(format!("failed to create a vulkan fence: {error}"));
+                return Err(error);
             }
         };
         let signal = if explicit {
-            match self.create_export_semaphore() {
+            match self.checkout_export_semaphore() {
                 Ok(semaphore) => Some(semaphore),
                 Err(error) => {
                     if self.is_lost() {
@@ -429,7 +621,7 @@ impl VulkanDevice {
                         "vulkan explicit fence export failed, falling back to a blocking finish: {error}"
                     );
                     if let Err(error) = self.queue_submit(command, waits, None, fence) {
-                        unsafe { self.device.destroy_fence(fence, None) };
+                        self.recycle_fence(fence);
                         self.recycle_command(command);
                         return Err(error);
                     }
@@ -442,11 +634,9 @@ impl VulkanDevice {
         // Creating the export semaphore can fail before anything is queued. A
         // later export failure waits for the submission that already ran.
         if let Err(error) = self.queue_submit(command, waits, signal, fence) {
-            unsafe {
-                self.device.destroy_fence(fence, None);
-                if let Some(semaphore) = signal {
-                    self.device.destroy_semaphore(semaphore, None);
-                }
+            self.recycle_fence(fence);
+            if let Some(semaphore) = signal {
+                self.recycle_export_semaphore(semaphore);
             }
             self.recycle_command(command);
             return Err(error);
@@ -505,7 +695,7 @@ impl VulkanDevice {
         };
         match waited {
             Ok(()) => {
-                unsafe { self.device.destroy_fence(fence, None) };
+                self.recycle_fence(fence);
                 self.recycle_command(command);
                 Ok(())
             }
@@ -863,10 +1053,10 @@ fn require_api_version(
     physical: vk::PhysicalDevice,
     node_major: u64,
     node_minor: u64,
-) -> Result<(), String> {
+) -> Result<vk::PhysicalDeviceProperties, String> {
     let properties = unsafe { instance.instance.get_physical_device_properties(physical) };
     if properties.api_version >= vk::API_VERSION_1_2 {
-        return Ok(());
+        return Ok(properties);
     }
     Err(format!(
         "vulkan device matching drm {node_major}:{node_minor} supports api {}.{}; vulkan 1.2 is required",
