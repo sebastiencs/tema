@@ -37,6 +37,7 @@ const PROTECTED_FENCE_SIGNAL_DWORDS: u64 = 2;
 const RING_SPACE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const DRAIN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const VM_TIMELINE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const MAX_FREE_SYNCOBJS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransportKind {
@@ -81,18 +82,20 @@ impl SubmitError {
 }
 
 pub struct PendingFrame {
-    completion: SyncObj,
+    completion: Option<SyncObj>,
     resources: Option<Box<dyn Any>>,
     skip_wait_on_drop: bool,
 }
 
 impl Drop for PendingFrame {
     fn drop(&mut self) {
-        if !self.skip_wait_on_drop
-            && matches!(self.completion.poll_status(), SyncPollStatus::Pending)
-        {
-            if let Err(err) = self.completion.wait_cpu(DRAIN_WAIT_TIMEOUT) {
-                log::warn!("PendingFrame dropped while unsignaled and wait failed: {err}");
+        if !self.skip_wait_on_drop {
+            if let Some(ref completion) = self.completion {
+                if matches!(completion.poll_status(), SyncPollStatus::Pending) {
+                    if let Err(err) = completion.wait_cpu(DRAIN_WAIT_TIMEOUT) {
+                        log::warn!("PendingFrame dropped while unsignaled and wait failed: {err}");
+                    }
+                }
             }
         }
         self.resources.take();
@@ -102,31 +105,46 @@ impl Drop for PendingFrame {
 impl PendingFrame {
     #[cfg(test)]
     pub(crate) fn from_syncobj_for_test(completion: SyncObj) -> Self {
-        Self { completion, resources: None, skip_wait_on_drop: false }
+        Self {
+            completion: Some(completion),
+            resources: None,
+            skip_wait_on_drop: false,
+        }
     }
 
     pub fn poll_status(&self) -> SyncPollStatus {
-        self.completion.poll_status()
+        self.completion
+            .as_ref()
+            .map_or(SyncPollStatus::Signaled, SyncObj::poll_status)
     }
 
     pub fn is_signaled(&self) -> bool {
-        self.completion.is_signaled()
+        self.completion.as_ref().is_none_or(SyncObj::is_signaled)
     }
 
     pub fn wait_cpu_typed(&self, timeout: Duration) -> Result<(), SyncWaitError> {
-        self.completion.wait_cpu_typed(timeout)
+        self.completion
+            .as_ref()
+            .ok_or_else(|| SyncWaitError::Other("missing completion syncobj".to_string()))?
+            .wait_cpu_typed(timeout)
     }
 
     pub fn wait_cpu(&self, timeout: Duration) -> Result<(), String> {
-        self.completion.wait_cpu(timeout)
+        self.completion
+            .as_ref()
+            .ok_or_else(|| "missing completion syncobj".to_string())?
+            .wait_cpu(timeout)
     }
 
     pub fn export_sync_file(&self) -> Result<OwnedFd, String> {
-        self.completion.export_sync_file()
+        self.completion
+            .as_ref()
+            .ok_or_else(|| "missing completion syncobj".to_string())?
+            .export_sync_file()
     }
 
     pub fn syncobj_handle(&self) -> u32 {
-        self.completion.handle()
+        self.completion.as_ref().map_or(0, SyncObj::handle)
     }
 
     /// Release retained resources immediately without blocking on a wedged/lost GPU fence.
@@ -134,10 +152,19 @@ impl PendingFrame {
         self.skip_wait_on_drop = true;
         self.resources.take();
     }
+
+    /// Consume a frame whose completion fence is ALREADY known signaled (`Signaled` or `wait_cpu_typed == Ok(())`).
+    /// Disables Drop wait and hands back `(completion, resources)` for pooling.
+    pub fn into_completed(mut self) -> (Option<SyncObj>, Option<Box<dyn Any>>) {
+        self.skip_wait_on_drop = true;
+        (self.completion.take(), self.resources.take())
+    }
 }
 
 pub struct QueueSubmitter {
+    device: Rc<AmdGpuDevice>,
     inner: SubmitterInner,
+    free_syncobjs: Vec<SyncObj>,
 }
 
 enum SubmitterInner {
@@ -149,14 +176,22 @@ impl QueueSubmitter {
     pub fn new(device: &Rc<AmdGpuDevice>) -> Result<Self, String> {
         if device.supports_gfx_userq() {
             match UserqSubmitter::new(device) {
-                Ok(userq) => Ok(Self { inner: SubmitterInner::Userq(userq) }),
+                Ok(userq) => Ok(Self {
+                    device: Rc::clone(device),
+                    inner: SubmitterInner::Userq(userq),
+                    free_syncobjs: Vec::new(),
+                }),
                 Err(err) => {
                     if device.info().available_gfx_rings != 0 {
                         log::warn!(
                             "AMDGPU USERQ initialization failed ({err}); falling back to AMDGPU_CS"
                         );
                         let cs = CsSubmitter::new(device)?;
-                        Ok(Self { inner: SubmitterInner::Cs(cs) })
+                        Ok(Self {
+                            device: Rc::clone(device),
+                            inner: SubmitterInner::Cs(cs),
+                            free_syncobjs: Vec::new(),
+                        })
                     } else {
                         Err(err)
                     }
@@ -165,7 +200,11 @@ impl QueueSubmitter {
         } else {
             log::info!("AMDGPU kernel user queues are disabled; using AMDGPU_CS transport");
             let cs = CsSubmitter::new(device)?;
-            Ok(Self { inner: SubmitterInner::Cs(cs) })
+            Ok(Self {
+                device: Rc::clone(device),
+                inner: SubmitterInner::Cs(cs),
+                free_syncobjs: Vec::new(),
+            })
         }
     }
 
@@ -177,9 +216,39 @@ impl QueueSubmitter {
     }
 
     pub fn mark_lost(&mut self) {
+        self.clear_syncobj_pool();
         if let SubmitterInner::Userq(userq) = &mut self.inner {
             userq.lost = true;
         }
+    }
+
+    fn checkout_syncobj(&mut self) -> Result<SyncObj, String> {
+        while let Some(syncobj) = self.free_syncobjs.pop() {
+            if syncobj.reset().is_ok() {
+                return Ok(syncobj);
+            }
+        }
+        SyncObj::new(&self.device, false)
+    }
+
+    pub fn recycle_syncobj(&mut self, syncobj: SyncObj) {
+        if let SubmitterInner::Userq(ref userq) = self.inner {
+            if userq.lost {
+                return;
+            }
+        }
+        if self.free_syncobjs.len() < MAX_FREE_SYNCOBJS {
+            self.free_syncobjs.push(syncobj);
+        }
+    }
+
+    pub fn clear_syncobj_pool(&mut self) {
+        self.free_syncobjs.clear();
+    }
+
+    #[cfg(test)]
+    pub fn free_syncobjs_len(&self) -> usize {
+        self.free_syncobjs.len()
     }
 
     pub fn submit_typed(
@@ -187,9 +256,15 @@ impl QueueSubmitter {
         request: &SubmitRequest<'_>,
         retained: Box<dyn Any>,
     ) -> Result<PendingFrame, SubmitError> {
+        if let SubmitterInner::Userq(ref userq) = self.inner {
+            if userq.lost {
+                return Err(SubmitError::DeviceLost("AMDGPU USERQ already lost".to_string()));
+            }
+        }
+        let completion = self.checkout_syncobj().map_err(SubmitError::Other)?;
         match &mut self.inner {
-            SubmitterInner::Userq(userq) => userq.submit_typed(request, retained),
-            SubmitterInner::Cs(cs) => cs.submit_typed(request, retained),
+            SubmitterInner::Userq(userq) => userq.submit_typed(request, completion, retained),
+            SubmitterInner::Cs(cs) => cs.submit_typed(request, completion, retained),
         }
     }
 
@@ -574,6 +649,7 @@ impl UserqSubmitter {
     fn submit_typed(
         &mut self,
         request: &SubmitRequest<'_>,
+        completion: SyncObj,
         retained: Box<dyn Any>,
     ) -> Result<PendingFrame, SubmitError> {
         if self.lost {
@@ -583,7 +659,6 @@ impl UserqSubmitter {
 
         let (read_bos, write_bos) =
             dedup_foreign_bos(request.foreign_read_bos, request.foreign_write_bos);
-        let completion = SyncObj::new(&self.device, false).map_err(SubmitError::Other)?;
 
         let tl_handles_storage = [self.device.vm_timeline_syncobj()];
         let tl_points_storage = [request.vm_timeline_point];
@@ -695,7 +770,7 @@ impl UserqSubmitter {
         }
 
         Ok(PendingFrame {
-            completion,
+            completion: Some(completion),
             resources: Some(retained),
             skip_wait_on_drop: false,
         })
@@ -724,11 +799,11 @@ impl CsSubmitter {
     fn submit_typed(
         &mut self,
         request: &SubmitRequest<'_>,
+        completion: SyncObj,
         retained: Box<dyn Any>,
     ) -> Result<PendingFrame, SubmitError> {
         validate_submit_request(request).map_err(SubmitError::Other)?;
 
-        let completion = SyncObj::new(&self.device, false).map_err(SubmitError::Other)?;
         let (read_bos, write_bos) =
             dedup_foreign_bos(request.foreign_read_bos, request.foreign_write_bos);
 
@@ -807,7 +882,7 @@ impl CsSubmitter {
         }
 
         Ok(PendingFrame {
-            completion,
+            completion: Some(completion),
             resources: Some(retained),
             skip_wait_on_drop: false,
         })
