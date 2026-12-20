@@ -17,7 +17,7 @@ use crate::{
         request_outputs, request_outputs_for_rect, request_outputs_for_rects,
     },
     input::{set_keyboard_focus_from_surface, SurfaceFocus},
-    object::{Parser, PostAction, RequestResult, WaylandObject},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_pointer, wl_surface, wp_fractional_scale_v1, wp_linux_drm_syncobj_surface_v1,
         wp_viewport, xdg_wm_base, ExtBackgroundEffectSurfaceV1Id, ExtSessionLockSurfaceV1Id,
@@ -226,88 +226,97 @@ pub(crate) fn should_focus_new_toplevel_on_map(
     true
 }
 
-enum PostWlSurface {
-    FocusNewToplevel {
-        root_surface: Resolved<WlSurfaceId>,
-    },
-    ClearFocusAfterDestroy {
-        closed_window: Option<crate::input::focus::ClosedWindowFocus>,
-        released_keyboard: Vec<(crate::seats::SeatId, crate::input::SurfaceFocus)>,
-    },
-    FocusSuccessorAfterClose(crate::input::focus::ClosedWindowFocus),
-    CancelTiledDrag {
-        root: Resolved<WlSurfaceId>,
-    },
-    DetachToplevelDrag {
-        root: Resolved<WlSurfaceId>,
-    },
-    ToplevelDragMapped {
-        root: Resolved<WlSurfaceId>,
-    },
-    PlaceDialog {
-        root: Resolved<WlSurfaceId>,
-    },
-    ContentTypeChanged {
-        surface: Resolved<WlSurfaceId>,
-    },
+#[derive(Default)]
+struct CommitTail {
+    actions: Vec<CommitTailAction>,
 }
 
-impl PostAction for PostWlSurface {
-    fn execute(
-        self: Box<Self>,
-        _client: &mut Client,
-        state: &mut State,
-        dispatcher: &mut ClientDispatcher,
-    ) {
-        match *self {
-            PostWlSurface::FocusNewToplevel { root_surface } => {
-                for seat in state.seats.ids() {
-                    if should_focus_new_toplevel_on_map(state, seat, root_surface) {
-                        set_keyboard_focus_from_surface(
-                            state,
-                            dispatcher,
-                            seat,
-                            Some(SurfaceFocus::new(root_surface)),
+enum CommitTailAction {
+    RecheckPointerLock,
+    ContentTypeChanged { surface: Resolved<WlSurfaceId> },
+    RefreshLockFocus,
+    PlaceDialog { root: Resolved<WlSurfaceId> },
+    FocusNewToplevel { root_surface: Resolved<WlSurfaceId> },
+    ToplevelDragMapped { root: Resolved<WlSurfaceId> },
+    FocusSuccessorAfterClose(crate::input::focus::ClosedWindowFocus),
+    CancelTiledDrag { root: Resolved<WlSurfaceId> },
+    DetachToplevelDrag { root: Resolved<WlSurfaceId> },
+    RepositionInputPopups,
+}
+
+impl CommitTail {
+    fn push(&mut self, action: CommitTailAction) {
+        self.actions.push(action);
+    }
+
+    fn drain(self, state: &mut State, dispatcher: &mut ClientDispatcher) {
+        for action in self.actions {
+            match action {
+                CommitTailAction::RecheckPointerLock => {
+                    for seat in state.seats.ids() {
+                        crate::input::pointer_lock::maybe_activate_pointer_lock(
+                            state, dispatcher, seat,
+                        );
+                    }
+                    for seat in state.seats.ids() {
+                        crate::input::pointer_confine::recheck_pointer_confinement(
+                            state, dispatcher, seat,
                         );
                     }
                 }
-            }
-            PostWlSurface::ClearFocusAfterDestroy { closed_window, released_keyboard } => {
-                crate::input::focus::refocus_after_surface_destroy(
-                    state,
-                    dispatcher,
-                    closed_window,
-                    released_keyboard,
-                );
-            }
-            PostWlSurface::FocusSuccessorAfterClose(close) => {
-                crate::input::focus::refocus_after_focused_window_unmap(state, dispatcher, close);
-            }
-            PostWlSurface::CancelTiledDrag { root } => {
-                for seat in state.seats.ids() {
-                    let interactive = matches!(
-                        state.seats[seat].pointer_interactive_grab,
-                        Some(crate::input::ActiveGrabState::MoveTiled(session))
-                            if session.root_surface == root
+                CommitTailAction::ContentTypeChanged { surface } => {
+                    crate::wayland_objects::wp_content_type_v1::content_type_applied(
+                        state, dispatcher, surface,
                     );
-                    if interactive {
-                        crate::input::abort_pointer_interactive_grab(state, dispatcher, seat, 0);
+                }
+                CommitTailAction::RefreshLockFocus => {
+                    for seat in state.seats.ids() {
+                        crate::input::focus::refresh_scene_focus(state, dispatcher, seat);
                     }
                 }
-            }
-            PostWlSurface::DetachToplevelDrag { root } => {
-                crate::input::toplevel_drag::detach(state, dispatcher, root);
-            }
-            PostWlSurface::ToplevelDragMapped { root } => {
-                crate::input::toplevel_drag::on_mapped(state, dispatcher, root);
-            }
-            PostWlSurface::PlaceDialog { root } => {
-                crate::wayland_objects::xdg_dialog_v1::place_on_map(state, dispatcher, root);
-            }
-            PostWlSurface::ContentTypeChanged { surface } => {
-                crate::wayland_objects::wp_content_type_v1::content_type_applied(
-                    state, dispatcher, surface,
-                );
+                CommitTailAction::PlaceDialog { root } => {
+                    crate::wayland_objects::xdg_dialog_v1::place_on_map(state, dispatcher, root);
+                }
+                CommitTailAction::FocusNewToplevel { root_surface } => {
+                    for seat in state.seats.ids() {
+                        if should_focus_new_toplevel_on_map(state, seat, root_surface) {
+                            set_keyboard_focus_from_surface(
+                                state,
+                                dispatcher,
+                                seat,
+                                Some(SurfaceFocus::new(root_surface)),
+                            );
+                        }
+                    }
+                }
+                CommitTailAction::ToplevelDragMapped { root } => {
+                    crate::input::toplevel_drag::on_mapped(state, dispatcher, root);
+                }
+                CommitTailAction::FocusSuccessorAfterClose(close) => {
+                    crate::input::focus::refocus_after_focused_window_unmap(
+                        state, dispatcher, close,
+                    );
+                }
+                CommitTailAction::CancelTiledDrag { root } => {
+                    for seat in state.seats.ids() {
+                        let interactive = matches!(
+                            state.seats[seat].pointer_interactive_grab,
+                            Some(crate::input::ActiveGrabState::MoveTiled(session))
+                                if session.root_surface == root
+                        );
+                        if interactive {
+                            crate::input::abort_pointer_interactive_grab(
+                                state, dispatcher, seat, 0,
+                            );
+                        }
+                    }
+                }
+                CommitTailAction::DetachToplevelDrag { root } => {
+                    crate::input::toplevel_drag::detach(state, dispatcher, root);
+                }
+                CommitTailAction::RepositionInputPopups => {
+                    crate::input::ime::reposition_popups(state, dispatcher);
+                }
             }
         }
     }
@@ -3193,6 +3202,7 @@ impl WlSurface {
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         payload: &SurfaceCommitPayload,
+        tail: &mut CommitTail,
     ) -> bool {
         let (
             changes,
@@ -3387,7 +3397,7 @@ impl WlSurface {
         Self::discard_feedbacks(client, state, dispatcher, previous_feedbacks);
 
         if has_pointer_constraints {
-            dispatcher.dispatch_post_action(crate::input::pointer_lock::RecheckPointerLock);
+            tail.push(CommitTailAction::RecheckPointerLock);
         }
 
         changes.buffer_changed
@@ -3403,6 +3413,7 @@ impl WlSurface {
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         children: Vec<content_update::ChildUpdate>,
+        tail: &mut CommitTail,
     ) -> bool {
         let mut changed = false;
         for child in children {
@@ -3423,7 +3434,7 @@ impl WlSurface {
                 continue;
             }
             let (child_changed, child_needs_frame) =
-                Self::apply_content(child.surface, client, state, dispatcher, *child.update);
+                Self::apply_content(child.surface, client, state, dispatcher, *child.update, tail);
             changed |= child_changed || child_needs_frame;
         }
         changed
@@ -3435,6 +3446,7 @@ impl WlSurface {
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         update: ContentUpdate,
+        tail: &mut CommitTail,
     ) -> (bool, bool) {
         let set_barrier = update.fifo_set_barrier;
         {
@@ -3442,7 +3454,7 @@ impl WlSurface {
             s.apply_xwayland_serial(client, surface, update.xwayland_serial, dispatcher);
             if update.content_type != s.committed_content_type {
                 s.committed_content_type = update.content_type;
-                dispatcher.dispatch_post_action(PostWlSurface::ContentTypeChanged { surface });
+                tail.push(CommitTailAction::ContentTypeChanged { surface });
             }
         }
         for pointer_constraint in &update.pointer_constraints {
@@ -3456,11 +3468,12 @@ impl WlSurface {
             );
         }
         if surface.rref(state).has_pointer_constraints() {
-            dispatcher.dispatch_post_action(crate::input::pointer_lock::RecheckPointerLock);
+            tail.push(CommitTailAction::RecheckPointerLock);
         }
         let last_seq = update.last_seq;
         let payload = update.payload;
-        let mut changed = Self::apply_surface_payload(surface, client, state, dispatcher, &payload);
+        let mut changed =
+            Self::apply_surface_payload(surface, client, state, dispatcher, &payload, tail);
         let mut cursor_changed = false;
         for (_, seat_state) in state.seats.iter_mut() {
             cursor_changed |=
@@ -3468,7 +3481,7 @@ impl WlSurface {
         }
         changed |= cursor_changed;
         changed |= Self::apply_tree(surface, state, &update.tree);
-        changed |= Self::apply_children(client, state, dispatcher, update.children);
+        changed |= Self::apply_children(client, state, dispatcher, update.children, tail);
         let (discarded_feedbacks, needs_presentation_frame) = surface
             .ref_mut(state)
             .route_presentation_feedbacks(update.presentation_feedbacks);
@@ -3505,11 +3518,11 @@ impl WlSurface {
             return;
         }
         let xdg_surface = surface.rref(state).xdg_surface();
-        crate::wayland_objects::zxdg_toplevel_decoration_v1::queue_deferred_decoration_revert(
-            xdg_surface,
-            state,
-            dispatcher,
-        );
+        let pending_decoration_revert =
+            crate::wayland_objects::zxdg_toplevel_decoration_v1::take_deferred_decoration_revert(
+                xdg_surface,
+                state,
+            );
         let mut pending_xdg_check = None;
         let mut pending_layer_check = None;
         let shell_surface = surface.rref(state).shell_surface;
@@ -3628,7 +3641,20 @@ impl WlSurface {
             }
             None => update,
         };
-        commit_queue::submit(surface, client, state, dispatcher, update);
+        let mut tail = CommitTail::default();
+        commit_queue::submit(surface, client, state, dispatcher, update, &mut tail);
+        // Every early return between `take_deferred_decoration_revert` and
+        // `submit` either disconnects the client on a protocol violation or is a
+        // synchronized subsurface which cannot have an `xdg_toplevel`.
+        if let Some(toplevel_id) = pending_decoration_revert {
+            crate::wayland_objects::zxdg_toplevel_decoration_v1::revert_unnegotiated_decoration(
+                toplevel_id,
+                client,
+                state,
+                dispatcher,
+            );
+        }
+        tail.drain(state, dispatcher);
     }
 
     /// Request-time half of a commit, after every check passed: moves the
@@ -3718,6 +3744,7 @@ impl WlSurface {
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
         mut update: ContentUpdate,
+        tail: &mut CommitTail,
     ) {
         // Measured before any part of the commit applies, as the commit prologue did.
         let (was_mapped, is_root, role, role_epoch, has_cursor, has_dnd_icon) = {
@@ -3786,7 +3813,7 @@ impl WlSurface {
 
         let old_blur_bounds = state.client_blur_padded_bounds(surface);
         let (changed, needs_frame) =
-            Self::apply_content(surface, client, state, dispatcher, update);
+            Self::apply_content(surface, client, state, dispatcher, update, tail);
         let new_blur_bounds = state.client_blur_padded_bounds(surface);
         if old_blur_bounds != new_blur_bounds {
             let rects = old_blur_bounds
@@ -3797,7 +3824,7 @@ impl WlSurface {
             request_outputs_for_rects(state, rects.iter().copied(), dispatcher);
         }
         if mapped {
-            dispatcher.dispatch_post_action(crate::input::focus::RefreshLockFocus);
+            tail.push(CommitTailAction::RefreshLockFocus);
         }
 
         if let Some((xdg_surface_id, role_changes, capture)) = pending_xdg_role_changes {
@@ -3959,15 +3986,10 @@ impl WlSurface {
                                 kick_visual_animation_pump(dispatcher);
                             }
                         }
-                        dispatcher
-                            .dispatch_post_action(PostWlSurface::PlaceDialog { root: surface });
-                        dispatcher.dispatch_post_action(PostWlSurface::FocusNewToplevel {
-                            root_surface: surface,
-                        });
+                        tail.push(CommitTailAction::PlaceDialog { root: surface });
+                        tail.push(CommitTailAction::FocusNewToplevel { root_surface: surface });
                         if crate::input::toplevel_drag::tracks_root(state, surface) {
-                            dispatcher.dispatch_post_action(PostWlSurface::ToplevelDragMapped {
-                                root: surface,
-                            });
+                            tail.push(CommitTailAction::ToplevelDragMapped { root: surface });
                         }
                     }
                     if let Some(window) = state.window_for_root(surface) {
@@ -3986,9 +4008,7 @@ impl WlSurface {
                     if !opened.is_empty() {
                         kick_visual_animation_pump(dispatcher);
                     }
-                    dispatcher.dispatch_post_action(PostWlSurface::FocusNewToplevel {
-                        root_surface: surface,
-                    });
+                    tail.push(CommitTailAction::FocusNewToplevel { root_surface: surface });
                 }
                 if let Some(window) = state.window_for_root(surface) {
                     if is_mapped {
@@ -4006,15 +4026,13 @@ impl WlSurface {
             }
             if !is_mapped {
                 if let Some(close) = crate::input::focus::focused_window_close(state, surface) {
-                    dispatcher.dispatch_post_action(PostWlSurface::FocusSuccessorAfterClose(close));
+                    tail.push(CommitTailAction::FocusSuccessorAfterClose(close));
                 }
                 if crate::input::tiled_drag_tracks_surface(state, surface) {
-                    dispatcher
-                        .dispatch_post_action(PostWlSurface::CancelTiledDrag { root: surface });
+                    tail.push(CommitTailAction::CancelTiledDrag { root: surface });
                 }
                 if crate::input::toplevel_drag::tracks_root(state, surface) {
-                    dispatcher
-                        .dispatch_post_action(PostWlSurface::DetachToplevelDrag { root: surface });
+                    tail.push(CommitTailAction::DetachToplevelDrag { root: surface });
                 }
             }
         }
@@ -4037,7 +4055,7 @@ impl WlSurface {
             (s.role, s.shell_surface)
         };
         if role == Role::InputPopup {
-            dispatcher.dispatch_post_action(crate::input::ime::RepositionInputPopups);
+            tail.push(CommitTailAction::RepositionInputPopups);
         } else if state.seats.iter().any(|(_, seat_state)| {
             !seat_state.ime.input_popups().is_empty()
                 && seat_state.ime.active_text_input().is_some()
@@ -4051,7 +4069,7 @@ impl WlSurface {
             // always damages and refreshes outputs, and an input method such as
             // fcitx5 keeps a popup object alive from startup, so a looser test
             // would add that work to every commit of every surface.
-            dispatcher.dispatch_post_action(crate::input::ime::RepositionInputPopups);
+            tail.push(CommitTailAction::RepositionInputPopups);
         }
 
         if matches!(shell_surface, Some(ShellSurfaceObject::LayerSurface(_))) {
@@ -4910,7 +4928,9 @@ impl WlSurface {
         let Some(update) = update else {
             return;
         };
-        commit_queue::submit(surface, client, state, dispatcher, update);
+        let mut tail = CommitTail::default();
+        commit_queue::submit(surface, client, state, dispatcher, update, &mut tail);
+        tail.drain(state, dispatcher);
     }
 
     fn detach_subsurface_tree(
@@ -5016,15 +5036,10 @@ impl WlSurface {
             crate::input::focus::focused_window_close(state, surface)
         };
         // Leave goes out while this id is still live. delete_id below retires it,
-        // and the post-action enters the next window without naming this surface.
+        // and refocus_after_surface_destroy below enters the next window without naming this surface.
         let released_keyboard =
             crate::input::focus::leave_destroyed_surface_focus(state, dispatcher, surface);
         state.unregister_root_surface(surface);
-        dispatcher.dispatch_post_action(PostWlSurface::ClearFocusAfterDestroy {
-            closed_window,
-            released_keyboard,
-        });
-        crate::idle_inhibit::queue_refresh(dispatcher);
         let output_membership = surface.rref(state).output_membership_ids();
         use crate::wayland_objects::wl_display::WlDisplay;
         client.delete_id(&WlDisplay::default(), state, dispatcher, surface.wayland_id().into());
@@ -5035,6 +5050,13 @@ impl WlSurface {
             request_outputs(state, output_membership, dispatcher);
             request_active_output(state, dispatcher);
         }
+        crate::input::focus::refocus_after_surface_destroy(
+            state,
+            dispatcher,
+            closed_window,
+            released_keyboard,
+        );
+        crate::idle_inhibit::refresh(state, dispatcher, std::time::Instant::now());
     }
 
     pub fn client_id(&self) -> ClientId {
@@ -5275,7 +5297,7 @@ pub(crate) fn test_commit_new_buffer(
 mod tests {
     use {
         super::{
-            ContentUpdate, DamageRect, OnScreen, PresentationHint, Role, RoleUpdate,
+            CommitTail, ContentUpdate, DamageRect, OnScreen, PresentationHint, Role, RoleUpdate,
             SurfaceCommitPayload, SurfacePresentationFeedback, WlSurface,
         },
         crate::{
@@ -5776,13 +5798,16 @@ mod tests {
         let surface = xwayland.surface;
         {
             let mut client_dispatcher = xwayland.client.test_dispatcher(&mut xwayland.dispatcher);
+            let mut tail = CommitTail::default();
             WlSurface::apply_content(
                 surface,
                 &mut xwayland.client,
                 &mut xwayland.state,
                 &mut client_dispatcher,
                 update,
+                &mut tail,
             );
+            tail.drain(&mut xwayland.state, &mut client_dispatcher);
         }
 
         assert_eq!(xwayland.surface.rref(&xwayland.state).xwayland_serial(), Some(7));
@@ -5957,7 +5982,9 @@ mod tests {
         update: ContentUpdate,
     ) {
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
-        WlSurface::apply_content(surface, client, state, &mut client_dispatcher, update);
+        let mut tail = CommitTail::default();
+        WlSurface::apply_content(surface, client, state, &mut client_dispatcher, update, &mut tail);
+        tail.drain(state, &mut client_dispatcher);
     }
 
     #[test]
@@ -6749,7 +6776,10 @@ mod tests {
         assert!(dispatcher.test_has_queued_action::<VisualAnimationPumpAction>(|action| {
             matches!(action, VisualAnimationPumpAction::Kick)
         }));
-        assert!(state.seats.seat0.keyboard_focus.is_none());
+        assert_eq!(
+            state.seats.seat0.keyboard_focus,
+            Some(SurfaceFocus::new(root(&state, surface_object_id)))
+        );
     }
 
     fn mapped_xdg_toplevel(
@@ -6862,13 +6892,16 @@ mod tests {
         assert_eq!(pending_toplevel_configures(&state, &client, XdgSurfaceId::from(60)), 0);
 
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        let mut tail = CommitTail::default();
         WlSurface::apply_update(
             root(&state, surface_object_id),
             &mut client,
             &mut state,
             &mut client_dispatcher,
             update,
+            &mut tail,
         );
+        tail.drain(&mut state, &mut client_dispatcher);
 
         assert_eq!(pending_toplevel_configures(&state, &client, XdgSurfaceId::from(60)), 1);
     }
@@ -6901,13 +6934,16 @@ mod tests {
         assert_eq!(pending_toplevel_configures(&state, &client, XdgSurfaceId::from(60)), 0);
 
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        let mut tail = CommitTail::default();
         WlSurface::apply_update(
             root(&state, surface_object_id),
             &mut client,
             &mut state,
             &mut client_dispatcher,
             update,
+            &mut tail,
         );
+        tail.drain(&mut state, &mut client_dispatcher);
 
         assert_eq!(pending_toplevel_configures(&state, &client, XdgSurfaceId::from(60)), 0);
     }
@@ -7002,12 +7038,13 @@ mod tests {
         let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
         let surface_object_id = mapped_xdg_toplevel(&mut state, &mut client, &mut dispatcher, 450);
         let xdg_surface_id = XdgSurfaceId::from(451);
+        let root_surface = root(&state, surface_object_id);
+        set_keyboard_focus(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, None);
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             client.test_reconfigure_mapped_toplevels(&mut state, &mut client_dispatcher);
         }
         let before = pending_toplevel_configures(&state, &client, xdg_surface_id);
-        let root_surface = root(&state, surface_object_id);
         set_keyboard_focus(
             &mut state,
             &mut dispatcher,
@@ -8186,9 +8223,10 @@ mod tests {
                 .sample(),
             WindowLifecycleAnim::Idle
         );
-        assert!(!dispatcher.test_has_queued_action::<VisualAnimationPumpAction>(|action| {
-            matches!(action, VisualAnimationPumpAction::Kick)
-        }));
+        let kicks_before_reconfigure = dispatcher
+            .test_count_queued_action::<VisualAnimationPumpAction>(|action| {
+                matches!(action, VisualAnimationPumpAction::Kick)
+            });
 
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
@@ -8211,10 +8249,13 @@ mod tests {
                 .opacity_alpha,
             0
         );
-        assert!(dispatcher.test_has_queued_action::<VisualAnimationPumpAction>(|action| {
-            matches!(action, VisualAnimationPumpAction::Kick)
-        }));
-        assert!(state.seats.seat0.keyboard_focus.is_none());
+        assert_eq!(
+            dispatcher.test_count_queued_action::<VisualAnimationPumpAction>(|action| {
+                matches!(action, VisualAnimationPumpAction::Kick)
+            }),
+            kicks_before_reconfigure + 1
+        );
+        assert_eq!(state.seats.seat0.keyboard_focus, Some(SurfaceFocus::new(surface)));
     }
 
     #[test]
@@ -12924,6 +12965,208 @@ mod tests {
 
         let evicted = surface.damage_since_at_origin(Some(initial_rev), 10, 20);
         assert_eq!(evicted.rects(), &[RectI { x: 10, y: 20, width: 200, height: 80 }]);
+    }
+
+    #[test]
+    fn on_commit_runs_decoration_revert_and_commit_tail_with_held_commit() {
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(90usize));
+        let _output_id =
+            state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        let surface_id = WlSurfaceId::from(810);
+        let xdg_surface_id = XdgSurfaceId::from(811);
+        let toplevel_id = XdgToplevelId::from(812);
+        let surface_object_id = create_root_xdg_toplevel(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            surface_id,
+            xdg_surface_id,
+            toplevel_id,
+        );
+        commit_initial_xdg_toplevel(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            surface_object_id,
+            xdg_surface_id,
+        );
+
+        let toplevel_object_id = client.object_id(toplevel_id);
+        {
+            let toplevel = state
+                .objects
+                .get_mut(toplevel_object_id)
+                .downcast_mut::<XdgToplevel>()
+                .unwrap();
+            toplevel.set_decoration_mode(ToplevelDecorationMode::ServerSide);
+            toplevel.mark_decoration_revert_on_commit();
+        }
+
+        let buffer_object_id =
+            insert_test_shm_buffer(&mut state, client.client_id(), WlBufferId::from(813), 80, 60);
+        let attached_buffer = resolved_buffer(&state, buffer_object_id);
+        let root_surface = root(&state, surface_object_id);
+        {
+            let mut surface = root_surface.ref_mut(&mut state);
+            surface.pending.buffer = Some(Some(attached_buffer));
+            surface.test_hold_next_commit();
+        }
+
+        let configures_before = pending_toplevel_configures(&state, &client, xdg_surface_id);
+        let wire_configures_before = sent_events(&dispatcher)
+            .into_iter()
+            .filter(|(obj, opcode, _, _)| *obj == u32::from(xdg_surface_id) && *opcode == 0)
+            .count();
+
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            WlSurface::on_commit(root_surface, &mut client, &mut state, &mut client_dispatcher);
+        }
+
+        assert_eq!(root_surface.rref(&state).test_queue_len(), 1);
+        assert!(root_surface.rref(&state).on_screen.buffer.is_none());
+        {
+            let toplevel = state
+                .objects
+                .try_ref_object::<XdgToplevel>(toplevel_object_id)
+                .unwrap();
+            assert!(!toplevel.decoration_revert_on_commit());
+            assert_eq!(
+                toplevel.decoration_mode_for_configure(),
+                ToplevelDecorationMode::ClientSide
+            );
+        }
+        assert_eq!(
+            pending_toplevel_configures(&state, &client, xdg_surface_id),
+            configures_before + 1
+        );
+        let wire_configures_after = sent_events(&dispatcher)
+            .into_iter()
+            .filter(|(obj, opcode, _, _)| *obj == u32::from(xdg_surface_id) && *opcode == 0)
+            .count();
+        assert_eq!(wire_configures_after, wire_configures_before + 1);
+        assert_eq!(
+            state
+                .objects
+                .try_ref_object::<XdgSurface>(client.object_id(xdg_surface_id))
+                .unwrap()
+                .test_latest_pending_decoration_mode(),
+            Some(ToplevelDecorationMode::ClientSide)
+        );
+        assert!(state.seats.seat0.keyboard_focus().is_none());
+
+        root_surface.ref_mut(&mut state).test_release_head();
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            super::flush_client(&mut client, &mut state, &mut client_dispatcher);
+        }
+
+        assert_eq!(root_surface.rref(&state).test_queue_len(), 0);
+        assert!(root_surface.rref(&state).on_screen.buffer.is_some());
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(root_surface)
+        );
+    }
+
+    #[test]
+    fn immediate_mapping_commit_runs_decoration_revert_and_commit_tail_without_post_actions() {
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(91usize));
+        let _output_id =
+            state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        let surface_id = WlSurfaceId::from(820);
+        let xdg_surface_id = XdgSurfaceId::from(821);
+        let toplevel_id = XdgToplevelId::from(822);
+        let surface_object_id = create_root_xdg_toplevel(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            surface_id,
+            xdg_surface_id,
+            toplevel_id,
+        );
+        commit_initial_xdg_toplevel(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            surface_object_id,
+            xdg_surface_id,
+        );
+
+        let toplevel_object_id = client.object_id(toplevel_id);
+        {
+            let toplevel = state
+                .objects
+                .get_mut(toplevel_object_id)
+                .downcast_mut::<XdgToplevel>()
+                .unwrap();
+            toplevel.set_decoration_mode(ToplevelDecorationMode::ServerSide);
+            toplevel.mark_decoration_revert_on_commit();
+        }
+
+        let buffer_object_id =
+            insert_test_shm_buffer(&mut state, client.client_id(), WlBufferId::from(823), 80, 60);
+        let attached_buffer = resolved_buffer(&state, buffer_object_id);
+        let root_surface = root(&state, surface_object_id);
+        root_surface.ref_mut(&mut state).pending.buffer = Some(Some(attached_buffer));
+
+        let configures_before = pending_toplevel_configures(&state, &client, xdg_surface_id);
+        let wire_configures_before = sent_events(&dispatcher)
+            .into_iter()
+            .filter(|(obj, opcode, _, _)| *obj == u32::from(xdg_surface_id) && *opcode == 0)
+            .count();
+
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            WlSurface::on_commit(root_surface, &mut client, &mut state, &mut client_dispatcher);
+        }
+
+        assert_eq!(root_surface.rref(&state).test_queue_len(), 0);
+        assert!(root_surface.rref(&state).on_screen.buffer.is_some());
+        {
+            let toplevel = state
+                .objects
+                .try_ref_object::<XdgToplevel>(toplevel_object_id)
+                .unwrap();
+            assert!(!toplevel.decoration_revert_on_commit());
+            assert_eq!(
+                toplevel.decoration_mode_for_configure(),
+                ToplevelDecorationMode::ClientSide
+            );
+        }
+        assert_eq!(
+            pending_toplevel_configures(&state, &client, xdg_surface_id),
+            configures_before + 1
+        );
+        let wire_configures_after = sent_events(&dispatcher)
+            .into_iter()
+            .filter(|(obj, opcode, _, _)| *obj == u32::from(xdg_surface_id) && *opcode == 0)
+            .count();
+        assert_eq!(wire_configures_after, wire_configures_before + 1);
+        assert_eq!(
+            state
+                .objects
+                .try_ref_object::<XdgSurface>(client.object_id(xdg_surface_id))
+                .unwrap()
+                .test_latest_pending_decoration_mode(),
+            Some(ToplevelDecorationMode::ClientSide)
+        );
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .keyboard_focus()
+                .map(|focus| focus.surface),
+            Some(root_surface)
+        );
     }
 
     mod fifo_and_timing {

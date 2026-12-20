@@ -200,6 +200,7 @@ pub(super) fn submit(
     state: &mut State,
     dispatcher: &mut ClientDispatcher,
     update: ContentUpdate,
+    tail: &mut CommitTail,
 ) {
     let is_ready = {
         let Some(this) = surface.try_ref(state) else {
@@ -213,9 +214,9 @@ pub(super) fn submit(
             )
     };
     if is_ready {
-        WlSurface::apply_update(surface, client, state, dispatcher, update);
+        WlSurface::apply_update(surface, client, state, dispatcher, update, tail);
         if state.commit_queues.has_queued(client.client_id()) {
-            flush_client(client, state, dispatcher);
+            flush_client_into(client, state, dispatcher, tail);
         }
         return;
     }
@@ -235,7 +236,7 @@ pub(super) fn submit(
     }
     surface.ref_mut(state).queue.push_back(update);
     state.commit_queues.note_enqueued(surface);
-    flush_client(client, state, dispatcher);
+    flush_client_into(client, state, dispatcher, tail);
 }
 
 /// Applies every queued update of `client` that is now ready, in order per
@@ -243,17 +244,29 @@ pub(super) fn submit(
 ///
 /// Callers release any mutable `WlSurface` borrow before calling this: it reads
 /// every queued surface and the children their updates carry, and applies
-/// ready updates ID-first. `submit` calls it only after releasing its borrow on
-/// `surface`, and client actions call it at the top of the event loop.
+/// ready updates ID-first. `submit` calls `flush_client_into` only after
+/// releasing its borrow on `surface`, and client actions call `flush_client`
+/// at the top of the event loop.
 pub(crate) fn flush_client(
     client: &mut Client,
     state: &mut State,
     dispatcher: &mut ClientDispatcher,
 ) {
+    let mut tail = CommitTail::default();
+    flush_client_into(client, state, dispatcher, &mut tail);
+    tail.drain(state, dispatcher);
+}
+
+fn flush_client_into(
+    client: &mut Client,
+    state: &mut State,
+    dispatcher: &mut ClientDispatcher,
+    tail: &mut CommitTail,
+) {
     loop {
         let mut progressed = false;
         for surface in state.commit_queues.queued_surfaces(client.client_id()) {
-            while try_apply_head(client, state, dispatcher, surface) {
+            while try_apply_head(client, state, dispatcher, surface, tail) {
                 progressed = true;
             }
         }
@@ -270,6 +283,7 @@ fn try_apply_head(
     state: &mut State,
     dispatcher: &mut ClientDispatcher,
     surface: Resolved<WlSurfaceId>,
+    tail: &mut CommitTail,
 ) -> bool {
     if !surface.exists(state) {
         state.commit_queues.forget_surface(surface, 0);
@@ -301,7 +315,7 @@ fn try_apply_head(
                 dispatcher.stop_model(waiter);
             }
             state.commit_queues.note_dequeued(surface, now_empty);
-            WlSurface::apply_update(surface, client, state, dispatcher, update);
+            WlSurface::apply_update(surface, client, state, dispatcher, update, tail);
             true
         }
         Readiness::WaitTime { at } => {
