@@ -3,13 +3,13 @@
 
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     output_management::{HeadSettings, ModeRequest},
     protocol_generated::{
         zwlr_output_configuration_head_v1, WaylandId, ZwlrOutputConfigurationHeadV1Id,
         ZwlrOutputHeadV1Id,
     },
-    state::{GrabbedObject, OutputId, State},
+    state::{OutputId, State},
 };
 
 use zwlr_output_configuration_head_v1::Error;
@@ -48,13 +48,13 @@ impl ZwlrOutputConfigurationHeadV1 {
     }
 }
 
-impl Object for ZwlrOutputConfigurationHeadV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwlrOutputConfigurationHeadV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -63,53 +63,75 @@ impl Object for ZwlrOutputConfigurationHeadV1 {
         use zwlr_output_configuration_head_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
             SetMode { mode } => {
-                if self.settings.mode.is_some() {
-                    self.fail(client, dispatcher, Error::AlreadySet, "mode already set");
-                    return Ok(());
-                }
-                let mode = client.resolve_or_disconnect(mode, state, dispatcher)?;
-                let mode = mode.rref(state);
-                if self
-                    .output_id
-                    .is_some_and(|output_id| output_id != mode.output_id())
-                    || mode.head().object_id() != self.head.object_id()
-                {
-                    self.fail(
+                if this.rref(state).settings.mode.is_some() {
+                    this.rref(state).fail(
                         client,
                         dispatcher,
-                        Error::InvalidMode,
-                        "mode belongs to another head",
+                        Error::AlreadySet,
+                        "mode already set",
                     );
                     return Ok(());
                 }
-                self.settings.mode = Some(ModeRequest::Advertised(mode.mode().clone()));
+                let mode = client.resolve_or_disconnect(mode, state, dispatcher)?;
+                let advertised = {
+                    let config_head = this.rref(state);
+                    let mode = mode.rref(state);
+                    if config_head
+                        .output_id
+                        .is_some_and(|output_id| output_id != mode.output_id())
+                        || mode.head().object_id() != config_head.head.object_id()
+                    {
+                        config_head.fail(
+                            client,
+                            dispatcher,
+                            Error::InvalidMode,
+                            "mode belongs to another head",
+                        );
+                        return Ok(());
+                    }
+                    mode.mode().clone()
+                };
+                this.ref_mut(state).settings.mode = Some(ModeRequest::Advertised(advertised));
             }
             SetCustomMode { width, height, refresh } => {
-                if self.settings.mode.is_some() {
-                    self.fail(client, dispatcher, Error::AlreadySet, "mode already set");
+                let config_head = this.ref_mut(state);
+                if config_head.settings.mode.is_some() {
+                    config_head.fail(client, dispatcher, Error::AlreadySet, "mode already set");
                     return Ok(());
                 }
                 if width <= 0 || height <= 0 || refresh < 0 {
-                    self.fail(client, dispatcher, Error::InvalidCustomMode, "invalid custom mode");
+                    config_head.fail(
+                        client,
+                        dispatcher,
+                        Error::InvalidCustomMode,
+                        "invalid custom mode",
+                    );
                     return Ok(());
                 }
-                self.settings.mode =
+                config_head.settings.mode =
                     Some(ModeRequest::Custom { width, height, refresh_millihz: refresh });
             }
             SetPosition { x, y } => {
-                if self.settings.position.is_some() {
-                    self.fail(client, dispatcher, Error::AlreadySet, "position already set");
+                let config_head = this.ref_mut(state);
+                if config_head.settings.position.is_some() {
+                    config_head.fail(client, dispatcher, Error::AlreadySet, "position already set");
                     return Ok(());
                 }
-                self.settings.position = Some((x, y));
+                config_head.settings.position = Some((x, y));
             }
             SetTransform { transform } => {
-                if self.settings.transform.is_some() {
-                    self.fail(client, dispatcher, Error::AlreadySet, "transform already set");
+                let config_head = this.ref_mut(state);
+                if config_head.settings.transform.is_some() {
+                    config_head.fail(
+                        client,
+                        dispatcher,
+                        Error::AlreadySet,
+                        "transform already set",
+                    );
                     return Ok(());
                 }
                 if !(0..=7).contains(&transform) {
-                    self.fail(
+                    config_head.fail(
                         client,
                         dispatcher,
                         Error::InvalidTransform,
@@ -117,29 +139,41 @@ impl Object for ZwlrOutputConfigurationHeadV1 {
                     );
                     return Ok(());
                 }
-                self.settings.transform = Some(transform);
+                config_head.settings.transform = Some(transform);
             }
             SetScale { scale } => {
-                if self.settings.scale.is_some() {
-                    self.fail(client, dispatcher, Error::AlreadySet, "scale already set");
+                let config_head = this.ref_mut(state);
+                if config_head.settings.scale.is_some() {
+                    config_head.fail(client, dispatcher, Error::AlreadySet, "scale already set");
                     return Ok(());
                 }
                 if !(scale > 0.0) {
-                    self.fail(client, dispatcher, Error::InvalidScale, "scale must be positive");
+                    config_head.fail(
+                        client,
+                        dispatcher,
+                        Error::InvalidScale,
+                        "scale must be positive",
+                    );
                     return Ok(());
                 }
-                self.settings.scale = Some(f64::from(scale));
+                config_head.settings.scale = Some(f64::from(scale));
             }
             SetAdaptiveSync { state: value } => {
-                if self.settings.adaptive_sync.is_some() {
-                    self.fail(client, dispatcher, Error::AlreadySet, "adaptive sync already set");
+                let config_head = this.ref_mut(state);
+                if config_head.settings.adaptive_sync.is_some() {
+                    config_head.fail(
+                        client,
+                        dispatcher,
+                        Error::AlreadySet,
+                        "adaptive sync already set",
+                    );
                     return Ok(());
                 }
                 let enabled = match value {
                     0 => false,
                     1 => true,
                     _ => {
-                        self.fail(
+                        config_head.fail(
                             client,
                             dispatcher,
                             Error::InvalidAdaptiveSyncState,
@@ -148,9 +182,11 @@ impl Object for ZwlrOutputConfigurationHeadV1 {
                         return Ok(());
                     }
                 };
-                self.settings.adaptive_sync = Some(enabled);
+                config_head.settings.adaptive_sync = Some(enabled);
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwlrOutputConfigurationHeadV1);

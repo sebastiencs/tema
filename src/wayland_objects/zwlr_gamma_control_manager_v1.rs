@@ -1,12 +1,12 @@
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         zwlr_gamma_control_manager_v1, Constants, NewId, WaylandId, WlOutputId,
         ZwlrGammaControlManagerV1Id, ZwlrGammaControlV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{wl_display::WlDisplay, zwlr_gamma_control_v1::ZwlrGammaControlV1},
 };
 
@@ -45,7 +45,7 @@ pub struct ZwlrGammaControlManagerV1 {
 
 impl ZwlrGammaControlManagerV1 {
     fn create_gamma_control(
-        &self,
+        _manager_id: Resolved<ZwlrGammaControlManagerV1Id>,
         client: &mut Client,
         state: &mut State,
         id: ZwlrGammaControlV1Id,
@@ -69,23 +69,21 @@ impl ZwlrGammaControlManagerV1 {
 
         if let Some(output_id) = valid_output_id {
             let _ = state.set_gamma_control_owner(output_id, gamma_handle);
-            let gamma_control = gamma_handle.ref_mut(state);
-            gamma_control.send_gamma_size(dispatcher);
+            gamma_handle.rref(state).send_gamma_size(dispatcher);
         } else {
-            let gamma_control = gamma_handle.ref_mut(state);
-            gamma_control.send_failed(dispatcher);
+            gamma_handle.rref(state).send_failed(dispatcher);
         }
         Ok(())
     }
 }
 
-impl Object for ZwlrGammaControlManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwlrGammaControlManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -94,12 +92,16 @@ impl Object for ZwlrGammaControlManagerV1 {
         use zwlr_gamma_control_manager_v1::Request::*;
 
         match client.parse::<Self>(req, dispatcher)? {
-            Destroy => client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into()),
+            Destroy => {
+                client.delete_id(&WlDisplay::default(), state, dispatcher, this.wayland_id().into())
+            }
             GetGammaControl { id, output } => {
-                let _ = self.version;
-                self.create_gamma_control(client, state, id, output, dispatcher)?;
+                let _ = this.rref(state).version;
+                Self::create_gamma_control(this, client, state, id, output, dispatcher)?;
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwlrGammaControlManagerV1);

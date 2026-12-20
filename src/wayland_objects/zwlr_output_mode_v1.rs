@@ -2,9 +2,9 @@
 
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{zwlr_output_mode_v1, WaylandId, ZwlrOutputHeadV1Id, ZwlrOutputModeV1Id},
-    state::{GrabbedObject, OutputId, OutputMode, State},
+    state::{OutputId, OutputMode, State},
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -64,13 +64,13 @@ impl ZwlrOutputModeV1 {
     }
 }
 
-impl Object for ZwlrOutputModeV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwlrOutputModeV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -79,12 +79,20 @@ impl Object for ZwlrOutputModeV1 {
         use zwlr_output_mode_v1::Request::*;
         match client.parse::<Self>(req, dispatcher)? {
             Release => {
-                if let Some(head) = self.head.try_ref_mut(state) {
-                    head.forget_mode(self.id);
+                let head = this.rref(state).head;
+                if let Some(head) = head.try_ref_mut(state) {
+                    head.forget_mode(this.wayland_id());
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwlrOutputModeV1);

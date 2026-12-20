@@ -1,16 +1,11 @@
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
-        ext_workspace_handle_v1, wl_display, Array, ExtWorkspaceGroupHandleV1Id,
-        ExtWorkspaceHandleV1Id, ExtWorkspaceManagerV1Id, WaylandId,
+        ext_workspace_handle_v1, Array, ExtWorkspaceHandleV1Id, ExtWorkspaceManagerV1Id, WaylandId,
     },
-    state::{GrabbedObject, State, WorkspaceGroupId, WorkspaceId},
-    wayland_objects::{
-        ext_workspace_group_handle_v1::ExtWorkspaceGroupHandleV1,
-        ext_workspace_manager_v1::{ExtWorkspaceManagerV1, PendingWorkspaceRequest},
-        wl_display::WlDisplay,
-    },
+    state::{State, WorkspaceId},
+    wayland_objects::ext_workspace_manager_v1::PendingWorkspaceRequest,
 };
 
 #[derive(Debug)]
@@ -81,72 +76,88 @@ impl ExtWorkspaceHandleV1 {
             })
     }
 
-    pub fn sync(&mut self, state: &State, dispatcher: &mut ClientDispatcher) {
-        let Some(workspace) = state.workspaces.try_get(self.workspace_id) else {
-            if !self.removed {
-                self.send_event(ext_workspace_handle_v1::Event::Removed, dispatcher);
-                self.removed = true;
+    pub(crate) fn sync(
+        id: Resolved<ExtWorkspaceHandleV1Id>,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+    ) {
+        let Some((workspace_id, removed)) = id.try_ref(state).map(|h| (h.workspace_id, h.removed))
+        else {
+            return;
+        };
+        let Some(workspace) = state.workspaces.try_get(workspace_id) else {
+            if !removed {
+                let handle = id.ref_mut(state);
+                handle.send_event(ext_workspace_handle_v1::Event::Removed, dispatcher);
+                handle.removed = true;
             }
             return;
         };
 
-        if self.removed {
+        if removed {
             return;
         }
 
-        if self.sent_id.as_ref() != Some(&workspace.stable_id) {
-            self.send_event(
-                ext_workspace_handle_v1::Event::Id { id: workspace.stable_id.clone() },
+        let stable_id = workspace.stable_id.clone();
+        let name = workspace.name.clone();
+        let coordinates = workspace.coordinates.clone();
+        let (state_bits, capabilities) = {
+            let handle = id.rref(state);
+            (handle.state_bits(state).unwrap_or(0), handle.capability_bits(state).unwrap_or(0))
+        };
+
+        let handle = id.ref_mut(state);
+        if handle.sent_id.as_ref() != Some(&stable_id) {
+            handle.send_event(
+                ext_workspace_handle_v1::Event::Id { id: stable_id.clone() },
                 dispatcher,
             );
-            self.sent_id = Some(workspace.stable_id.clone());
+            handle.sent_id = Some(stable_id);
         }
 
-        if self.sent_name.as_ref() != Some(&workspace.name) {
-            self.send_event(
-                ext_workspace_handle_v1::Event::Name { name: workspace.name.clone() },
+        if handle.sent_name.as_ref() != Some(&name) {
+            handle.send_event(
+                ext_workspace_handle_v1::Event::Name { name: name.clone() },
                 dispatcher,
             );
-            self.sent_name = Some(workspace.name.clone());
+            handle.sent_name = Some(name);
         }
 
-        if self.sent_coordinates.as_ref() != Some(&workspace.coordinates) {
-            self.send_event(
+        if handle.sent_coordinates.as_ref() != Some(&coordinates) {
+            handle.send_event(
                 ext_workspace_handle_v1::Event::Coordinates {
-                    coordinates: Array::from_u32s(&workspace.coordinates),
+                    coordinates: Array::from_u32s(&coordinates),
                 },
                 dispatcher,
             );
-            self.sent_coordinates = Some(workspace.coordinates.clone());
+            handle.sent_coordinates = Some(coordinates);
         }
 
-        let state_bits = self.state_bits(state).unwrap_or(0);
-        if self.sent_state != Some(state_bits) {
-            self.send_event(
+        if handle.sent_state != Some(state_bits) {
+            handle.send_event(
                 ext_workspace_handle_v1::Event::State { state: state_bits },
                 dispatcher,
             );
-            self.sent_state = Some(state_bits);
+            handle.sent_state = Some(state_bits);
         }
 
-        let capabilities = self.capability_bits(state).unwrap_or(0);
-        if self.sent_capabilities != Some(capabilities) {
-            self.send_event(
+        if handle.sent_capabilities != Some(capabilities) {
+            handle.send_event(
                 ext_workspace_handle_v1::Event::Capabilities { capabilities },
                 dispatcher,
             );
-            self.sent_capabilities = Some(capabilities);
+            handle.sent_capabilities = Some(capabilities);
         }
     }
 }
 
-impl Object for ExtWorkspaceHandleV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ExtWorkspaceHandleV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -156,51 +167,67 @@ impl Object for ExtWorkspaceHandleV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                if let Some(mut manager) = self.manager.try_ref_mut(state) {
-                    manager.release_workspace_handle(self.workspace_id);
+                let (manager, workspace_id) = {
+                    let handle = this.rref(state);
+                    (handle.manager, handle.workspace_id)
+                };
+                if let Some(manager) = manager.try_ref_mut(state) {
+                    manager.release_workspace_handle(workspace_id);
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &crate::wayland_objects::wl_display::WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             Activate => {
-                if self.removed {
+                let (removed, manager, workspace_id) = {
+                    let handle = this.rref(state);
+                    (handle.removed, handle.manager, handle.workspace_id)
+                };
+                if removed {
                     return Ok(());
                 }
-                let Some(mut manager) = self.manager.try_ref_mut(state) else {
+                let Some(manager) = manager.try_ref_mut(state) else {
                     return Ok(());
                 };
-                manager.queue_request(PendingWorkspaceRequest::Activate {
-                    workspace_id: self.workspace_id,
-                });
+                manager.queue_request(PendingWorkspaceRequest::Activate { workspace_id });
             }
             Deactivate => {}
             Assign { workspace_group } => {
-                if self.removed || self.manager.try_ref(state).is_none() {
+                let (removed, manager, workspace_id) = {
+                    let handle = this.rref(state);
+                    (handle.removed, handle.manager, handle.workspace_id)
+                };
+                if removed || manager.try_ref(state).is_none() {
                     return Ok(());
                 }
-                let group = client
+                let group_id = client
                     .resolve_or_disconnect(workspace_group, state, dispatcher)?
-                    .rref(state);
-                let group_id = group.group_id();
-                let Some(mut manager) = self.manager.try_ref_mut(state) else {
+                    .rref(state)
+                    .group_id();
+                let Some(manager) = manager.try_ref_mut(state) else {
                     return Ok(());
                 };
-                manager.queue_request(PendingWorkspaceRequest::Assign {
-                    workspace_id: self.workspace_id,
-                    group_id,
-                });
+                manager.queue_request(PendingWorkspaceRequest::Assign { workspace_id, group_id });
             }
             Remove => {
-                if self.removed {
+                let (removed, manager, workspace_id) = {
+                    let handle = this.rref(state);
+                    (handle.removed, handle.manager, handle.workspace_id)
+                };
+                if removed {
                     return Ok(());
                 }
-                let Some(mut manager) = self.manager.try_ref_mut(state) else {
+                let Some(manager) = manager.try_ref_mut(state) else {
                     return Ok(());
                 };
-                manager.queue_request(PendingWorkspaceRequest::Remove {
-                    workspace_id: self.workspace_id,
-                });
+                manager.queue_request(PendingWorkspaceRequest::Remove { workspace_id });
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ExtWorkspaceHandleV1);
