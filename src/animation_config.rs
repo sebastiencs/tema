@@ -106,6 +106,9 @@ pub enum AnimationStyle {
     SlideFade,
 }
 
+pub const MAX_ANIMATION_SPEED: f64 = 100.0; // 10 seconds (100 * 100ms)
+pub const MAX_ANIMATION_DURATION: Duration = Duration::from_secs(10);
+
 #[derive(Clone, Copy, Debug)]
 pub struct ResolvedAnimation {
     enabled: bool,
@@ -142,7 +145,7 @@ impl ResolvedAnimation {
         if !(1.0..u64::MAX as f64).contains(&millis) {
             return Duration::ZERO;
         }
-        Duration::from_millis(millis as u64)
+        Duration::from_millis(millis as u64).min(MAX_ANIMATION_DURATION)
     }
 
     pub fn duration_msec(self) -> u32 {
@@ -453,8 +456,11 @@ fn resolve_node(
     });
     let patch = patch.cloned().unwrap_or_default();
     if let Some(speed) = patch.speed {
-        if !speed.is_finite() || speed <= 0.0 {
-            bail!("animations.{}.speed must be greater than 0", node.name());
+        if !speed.is_finite() || speed <= 0.0 || speed > MAX_ANIMATION_SPEED {
+            bail!(
+                "animations.{}.speed must be greater than 0 and at most {MAX_ANIMATION_SPEED}",
+                node.name()
+            );
         }
     }
     let bezier = match patch.bezier {
@@ -662,5 +668,40 @@ mod tests {
 
     fn toml(input: &str) -> AnimationsConfigFile {
         toml::from_str(input).unwrap()
+    }
+
+    #[test]
+    fn speed_above_max_is_rejected_and_duration_is_clamped() {
+        let max_ok = compile(toml(
+            r#"
+            [windows]
+            speed = 100.0
+            "#,
+        ))
+        .unwrap();
+        assert_eq!(max_ok.node(AnimationNode::Windows).duration(), super::MAX_ANIMATION_DURATION);
+
+        let slightly_over = compile(toml(
+            r#"
+            [windows]
+            speed = 100.1
+            "#,
+        ));
+        assert!(slightly_over
+            .unwrap_err()
+            .to_string()
+            .contains("at most 100"));
+
+        let way_over = compile(toml(
+            r#"
+            [windows]
+            speed = 100000.0
+            "#,
+        ));
+        assert!(way_over.unwrap_err().to_string().contains("at most 100"));
+
+        let mut clamped = compile(AnimationsConfigFile::default()).unwrap();
+        clamped.set_duration_msec(AnimationNode::Windows, 1_000_000);
+        assert_eq!(clamped.node(AnimationNode::Windows).duration(), super::MAX_ANIMATION_DURATION);
     }
 }

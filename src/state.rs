@@ -2680,14 +2680,12 @@ impl State {
         else {
             return false;
         };
-        let Some(managed) = self.managed_window_state(window) else {
+        let Some(managed) = self.managed_window_state_mut(window) else {
             return false;
         };
-        if !managed.geometry_animation.settled_away_from(committed) {
-            return false;
-        }
-        self.sync_window_geometry_goal(window, WindowGeometryMotion::Warp);
-        true
+        managed
+            .geometry_animation
+            .retarget_floating_commit(committed)
     }
 
     /// Remember the frame's right and bottom edges when a floating resize drags the left or top.
@@ -3461,6 +3459,27 @@ impl State {
             .or_else(|| self.root_surface_content_rect_global(surface))
     }
 
+    pub(crate) fn has_pending_visual_animation_work(&self) -> bool {
+        !self.closing_snapshots.is_empty()
+            || self
+                .workspace_groups
+                .iter()
+                .any(|(_, group)| group.transition.is_some())
+            || self
+                .seats
+                .iter()
+                .any(|(_, seat)| !seat.tiled_resize_snap_windows.is_empty())
+            || self.managed_window_states().any(|(window, managed)| {
+                managed.focus_animation.is_active()
+                    || managed.lifecycle_animation.is_active()
+                    || managed.geometry_animation.is_active()
+                    || managed.geometry_animation.has_pending()
+                    || self.window_root_surface(window).is_some_and(|surface| {
+                        managed.focus_animation.current() != self.focus_visual_base(surface)
+                    })
+            })
+    }
+
     pub fn advance_visual_animations(&mut self, now: Instant) -> VisualAnimationAdvance {
         self.advance_visual_animations_filtered(now, |_| true, |_| true, |_| true)
     }
@@ -3470,6 +3489,9 @@ impl State {
         output_id: OutputId,
         now: Instant,
     ) -> VisualAnimationAdvance {
+        if !self.has_pending_visual_animation_work() {
+            return VisualAnimationAdvance::default();
+        }
         let Some(output_bounds) = self.output_bounds(output_id) else {
             return VisualAnimationAdvance::default();
         };
@@ -3548,7 +3570,7 @@ impl State {
                 .root_surface_workspace(surface)
                 .and_then(|workspace_id| self.workspace_output_id(workspace_id))
                 .and_then(|output_id| self.output_bounds(output_id));
-            let (style_changed, after_visual) = {
+            let (style_changed, mut after_visual, check_floating_settled) = {
                 let Some(managed) = self.managed_window_state_mut(window) else {
                     continue;
                 };
@@ -3581,6 +3603,8 @@ impl State {
                 } else {
                     None
                 };
+                let was_geometry_active = managed.geometry_animation.is_active();
+                let had_pending = managed.geometry_animation.has_pending();
                 managed.geometry_animation.advance_with_introduction(
                     now,
                     layout_motion,
@@ -3593,11 +3617,31 @@ impl State {
                 );
                 let after_visual = managed.geometry_animation.visual_rect();
                 let geometry_active = managed.geometry_animation.is_active();
+                let check_floating_settled = (was_geometry_active || had_pending)
+                    && !geometry_active
+                    && managed.mode == ManagedWindowMode::Floating
+                    && !managed.fullscreen
+                    && !managed.hold_floating_layout;
                 has_active_animations |= managed.focus_animation.is_active()
                     || managed.lifecycle_animation.is_active()
                     || geometry_active;
-                (previous != next, after_visual)
+                (previous != next, after_visual, check_floating_settled)
             };
+            if check_floating_settled {
+                if let Some(committed) = self
+                    .ensure_root_geometry_fresh(surface)
+                    .map(|geometry| geometry.layout_rect_global)
+                {
+                    if let Some(managed) = self.managed_window_state_mut(window) {
+                        if managed.geometry_animation.settled_away_from(committed) {
+                            managed
+                                .geometry_animation
+                                .set_goal(committed, WindowGeometryMotion::Warp);
+                            after_visual = managed.geometry_animation.visual_rect();
+                        }
+                    }
+                }
+            }
             if style_changed || before_visual != after_visual {
                 if let Some(rect) = before_damage {
                     damaged_rects.push(rect);
@@ -8706,5 +8750,95 @@ mod tests {
             settled.damaged_rects
         );
         assert_eq!(state.root_surface_posed_damage_rect(parent_wl, None), Some(settled_tree));
+    }
+
+    #[test]
+    fn idle_kick_output_fast_path_skips_work_when_nothing_is_animating() {
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id =
+            state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
+        let workspace_id = state.active_workspace_for_output(output_id).unwrap();
+
+        let (_, object_id) = state.insert_object(WlSurface::new(
+            WlSurfaceId::from(120u32),
+            ClientId::from_raw(13),
+            6,
+        ));
+        {
+            let mut wl = state.objects.grab_object::<WlSurface>(object_id);
+            wl.test_map(ObjectId::from(1usize), 0, 0, 160, 120);
+        }
+        let surface = root(&state, object_id);
+        state.register_root_surface(surface);
+        crate::test_support::insert_window(&mut state, surface);
+        state.assign_root_surface_to_workspace(surface, workspace_id);
+
+        state.config.effects.opacity.active_alpha = 255;
+        state.config.effects.opacity.inactive_alpha = 180;
+        state.config.animations.set_focus_duration_msec(0);
+        state.config.animations.set_open_duration_msec(0);
+        let now = Instant::now();
+        {
+            let managed = state.managed_window_mut(surface).unwrap();
+            managed
+                .geometry_animation
+                .set_goal(RectI::new(0, 0, 160, 120).unwrap(), WindowGeometryMotion::Warp);
+            managed.lifecycle_animation.settle_idle();
+        }
+        let _ = state.advance_visual_animations(now);
+        assert!(!state.has_pending_visual_animation_work());
+
+        let idle = state.advance_visual_animations_for_output(output_id, now);
+        assert!(!idle.has_active_animations);
+        assert!(idle.damaged_rects.is_empty());
+        assert!(idle.completed_transition_outputs.is_empty());
+
+        // Focus change wakes up pending work.
+        state.config.animations.set_focus_duration_msec(100);
+        state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
+        assert!(state.has_pending_visual_animation_work());
+        let _ = state.advance_visual_animations_for_output(output_id, now);
+        let _ =
+            state.advance_visual_animations_for_output(output_id, now + Duration::from_millis(100));
+        assert!(!state.has_pending_visual_animation_work());
+
+        // Queued geometry goal wakes up pending work.
+        state
+            .managed_window_mut(surface)
+            .unwrap()
+            .geometry_animation
+            .set_goal(RectI::new(20, 20, 160, 120).unwrap(), WindowGeometryMotion::Layout);
+        assert!(state.has_pending_visual_animation_work());
+        let _ =
+            state.advance_visual_animations_for_output(output_id, now + Duration::from_millis(100));
+        let _ = state
+            .advance_visual_animations_for_output(output_id, now + Duration::from_millis(1000));
+        assert!(!state.has_pending_visual_animation_work());
+
+        // Closing snapshot wakes up pending work.
+        state
+            .closing_snapshots
+            .push(crate::visual_animation::RetainedClosingSnapshot::new(
+                99,
+                surface,
+                crate::window::WindowId::for_tests(99),
+                Some(workspace_id),
+                RectI::new(0, 0, 40, 20).unwrap(),
+                None,
+                DrmId::from(0usize),
+                crate::render::inert_texture(),
+                crate::color::ColorManager::untagged_srgb_gamma22(),
+            ));
+        assert!(state.has_pending_visual_animation_work());
+        state.closing_snapshots.clear();
+        assert!(!state.has_pending_visual_animation_work());
+
+        // Workspace transition wakes up pending work.
+        let group_id = state.workspace_group_for_output(output_id).unwrap();
+        let second_ws = state.create_workspace(Some(group_id), Some("2".to_string()));
+        state.config.animations.set_workspace_duration_msec(100);
+        assert!(state.activate_workspace(second_ws));
+        assert!(state.has_pending_visual_animation_work());
     }
 }

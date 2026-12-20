@@ -12246,7 +12246,9 @@ fn push_scene_items_from_snapshots_with(
                 .map(|wl| wl.damage_since_at_origin(last_rev, surface_state.x, surface_state.y))
                 .unwrap_or_else(|| DamageRegion::from_rect(bounds));
             damage.intersect_rect(bounds);
-            damage.intersect_rect(output_bounds);
+            if content_mapping.is_none() {
+                damage.intersect_rect(output_bounds);
+            }
             let presentation_feedbacks = objects
                 .try_ref_object_mut::<WlSurface>(surface.object_id())
                 .map(|wl| wl.take_presentation_feedbacks())
@@ -12254,7 +12256,9 @@ fn push_scene_items_from_snapshots_with(
             (damage, presentation_feedbacks)
         } else {
             let mut damage = DamageRegion::from_rect(bounds);
-            damage.intersect_rect(output_bounds);
+            if content_mapping.is_none() {
+                damage.intersect_rect(output_bounds);
+            }
             (damage, Vec::new())
         };
         let mut opaque_region = if buffer.format().has_alpha {
@@ -12263,7 +12267,9 @@ fn push_scene_items_from_snapshots_with(
             DamageRegion::from_rect(bounds)
         };
         opaque_region.intersect_rect(bounds);
-        opaque_region.intersect_rect(output_bounds);
+        if content_mapping.is_none() {
+            opaque_region.intersect_rect(output_bounds);
+        }
         let tex_transform = buffer.base_tex_transform().mul(surface_state.tex_transform);
         let (buffer_width, buffer_height) = buffer.dimensions();
         let destination_matches_buffer =
@@ -12271,7 +12277,7 @@ fn push_scene_items_from_snapshots_with(
                 == Some((buffer_width, buffer_height));
         let sample_damage_padding = sample_damage_padding_for(
             surface_state.tex_transform,
-            bounds,
+            content_mapping.map_or(bounds, |m| m.map_rect(bounds)),
             output_bounds,
             buffer_width,
             buffer_height,
@@ -14325,15 +14331,35 @@ fn render_composed_entry(
         push_root_surface_effect_elements(frame_elements, visual_state, FramePhase::Overlay);
     }
     if let Some(content) = mapping.content {
-        scale_scene_items_into_visual_box(&mut items[item_start..], content);
+        scale_scene_items_into_visual_box(&mut items[item_start..], content, output_bounds);
     }
     apply_workspace_motion(&mut items[item_start..], &mut frame_elements[effect_start..], motion);
 }
 
-fn scale_scene_items_into_visual_box(items: &mut [SceneItem], content: crate::render::RectMapping) {
+fn scale_scene_items_into_visual_box(
+    items: &mut [SceneItem],
+    content: crate::render::RectMapping,
+    output_bounds: RectI,
+) {
+    if content.is_pure_translation() {
+        let (dx, dy) = content.translation();
+        for item in items {
+            item.state.bounds = item.state.bounds.translate(dx, dy);
+            item.damage.translate(dx, dy);
+            item.damage.intersect_rect(output_bounds);
+            item.opaque_region.translate(dx, dy);
+            item.opaque_region.intersect_rect(output_bounds);
+            if item.opaque {
+                item.opaque = !item.opaque_region.is_empty();
+            }
+            item.scanout_buffer = None;
+        }
+        return;
+    }
     for item in items {
         item.state.bounds = content.map_rect(item.state.bounds);
         item.damage = DamageRegion::from_rect(item.state.bounds);
+        item.damage.intersect_rect(output_bounds);
         item.opaque = false;
         item.opaque_region.clear();
         item.scanout_buffer = None;
@@ -15705,6 +15731,81 @@ mod window_animation_tests {
             .iter()
             .all(|(output_id, local)| { *output_id != right || *local != local_only }));
         super::queue_animation_damage(&mut state, &[span, local_only]);
+    }
+
+    #[test]
+    fn pure_translation_visual_box_preserves_opaque_region_and_translates_damage() {
+        let mut state = state_for_tests();
+        let object_id = crate::test_support::insert_root_surface(&mut state, 10);
+        let surface_key = crate::test_support::resolved_wl_surface(&state, object_id);
+        let buf_id = crate::protocol_generated::WlBufferId::from(100);
+        let pixels = vec![0u8; 40 * 30 * 4];
+        let (_, buf_object_id) = state.insert_object(
+            crate::wayland_objects::wl_buffer::WlBuffer::new(
+                crate::wayland_objects::wl_buffer::NewWlBufferParams {
+                    id: buf_id,
+                    offset: 0,
+                    width: 40,
+                    height: 30,
+                    stride: 40 * 4,
+                    format: &super::XRGB8888,
+                    mem: crate::wayland_objects::wl_shm_pool::shared_memory_from_bytes(&pixels),
+                },
+            )
+            .unwrap(),
+        );
+        let buf_resolved =
+            crate::clients::Resolved::new(ClientId::from_raw(1), buf_id, buf_object_id);
+        let attached =
+            crate::buffer_content::AttachedBuffer::resolve(&state, buf_resolved).unwrap();
+        {
+            let mut wl = state.objects.grab_object::<WlSurface>(object_id);
+            wl.test_map(buf_object_id, -30, 10, 40, 30);
+            wl.test_show_buffer(attached);
+        }
+
+        let mut snapshots = Vec::new();
+        super::collect_surface_snapshots(&mut state, surface_key, 0, 0, true, &mut snapshots);
+        assert_eq!(snapshots.len(), 1);
+        let scanout_buffer = std::rc::Rc::clone(&snapshots[0].buffer.content);
+
+        let logical = RectI::new(-30, 10, 40, 30).unwrap();
+        let visual = RectI::new(20, 10, 40, 30).unwrap();
+        let content_mapping = crate::render::RectMapping::between(logical, visual).unwrap();
+        assert!(content_mapping.is_pure_translation());
+
+        let output_bounds = RectI::new(0, 0, 100, 100).unwrap();
+        let output_color = state.color_manager.srgb_gamma22();
+        let mut items = Vec::new();
+        super::push_scene_items_from_snapshots_with(
+            &mut items,
+            &mut state.objects,
+            output_bounds,
+            snapshots,
+            false,
+            None,
+            false,
+            u8::MAX,
+            Some(content_mapping),
+            crate::state::FractionalScale::ONE,
+            Some(&output_color),
+            true,
+            false,
+            |_| None,
+            |_| Some(crate::render::inert_texture()),
+            |_| false,
+        );
+        assert_eq!(items.len(), 1);
+        items[0].scanout_buffer = Some(scanout_buffer);
+
+        super::scale_scene_items_into_visual_box(&mut items, content_mapping, output_bounds);
+
+        assert_eq!(items[0].state.bounds, visual);
+        assert!(items[0].opaque);
+        assert_eq!(items[0].opaque_region.rects(), &[visual]);
+        assert_eq!(items[0].damage.rects(), &[visual]);
+        assert_eq!(items[0].sample_damage_padding, 0);
+        assert!(items[0].scanout_buffer.is_none());
     }
 }
 
