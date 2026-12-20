@@ -1,7 +1,6 @@
 //! GFX1100 `AmdGpuRenderer` implementing [`crate::render::Renderer`] for linear and tiled/DCC buffers.
 
 use std::{
-    any::Any,
     collections::HashSet,
     fmt,
     os::fd::{AsFd, AsRawFd, OwnedFd, RawFd},
@@ -39,8 +38,9 @@ use super::{
     effects::{
         emit_blur_op, emit_gs_user_data_ubo, emit_ps_img_ubo_user_data, emit_ps_tex_user_data,
         make_quad_uniforms, masked_texture_ps_uniforms, prepare_effect, upload_quad_ubo_with_va,
-        upload_ubo_bytes_with_va, PreparedColorTexturedDraw, PreparedEffectDraw,
-        PreparedTexturedDraw, RenderOp,
+        upload_ubo_bytes_with_va, BlurScratchPool, BlurScratchTriple, BoundedKeyedPool,
+        PreparedColorTexturedDraw, PreparedEffectDraw, PreparedTexturedDraw, RenderOp, UboArena,
+        MAX_FREE_UBO_SLABS,
     },
     ioctl::monotonic_deadline_nsec,
     memory::{BoDomain, GpuBo},
@@ -67,6 +67,9 @@ use super::{
 const DROP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const SYNC_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const ACQUIRE_CPU_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_IB_POOL_ENTRIES: usize = 8;
+const MIN_IB_POOL_BYTES: u64 = 64 * 1024;
+const MAX_BLEND_TARGET_POOL: usize = 8;
 
 struct BlendTarget {
     bo: Rc<GpuBo>,
@@ -75,9 +78,47 @@ struct BlendTarget {
     img_rsrc: [u32; 8],
 }
 
+struct BlendTargetPool(BoundedKeyedPool<(u32, u32), BlendTarget>);
+
+impl Default for BlendTargetPool {
+    fn default() -> Self {
+        Self(BoundedKeyedPool::new(MAX_BLEND_TARGET_POOL))
+    }
+}
+
+impl BlendTargetPool {
+    fn take(&mut self, width: u32, height: u32) -> Option<BlendTarget> {
+        self.0.take(&(width, height))
+    }
+
+    fn put(&mut self, target: BlendTarget) {
+        let key = (target.surface.width, target.surface.height);
+        self.0.put(key, target);
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+struct RetainedSubmitResources {
+    ib_bo: Option<GpuBo>,
+    ubo_slabs: Vec<GpuBo>,
+    blur_scratches: Vec<BlurScratchTriple>,
+    blend_target: Option<BlendTarget>,
+    _sampled_bos: Vec<Rc<GpuBo>>,
+    _target_bo: Rc<GpuBo>,
+    _wait_objs: Vec<SyncObj>,
+}
+
 struct FrameResources {
-    ubo_bos: Vec<GpuBo>,
-    scratch_bos: Vec<GpuBo>,
+    ubo_arena: UboArena,
+    blur_scratches: Vec<BlurScratchTriple>,
     sampled_bos: Vec<Rc<GpuBo>>,
     foreign_read_bos: Vec<u32>,
     sampled_dmabuf_fds: Vec<Rc<Vec<OwnedFd>>>,
@@ -91,8 +132,8 @@ fn should_record_implicit_dmabuf_fds(explicit_sync: bool) -> bool {
 impl FrameResources {
     fn with_capacity(element_count: usize) -> Self {
         Self {
-            ubo_bos: Vec::with_capacity(element_count + 1),
-            scratch_bos: Vec::new(),
+            ubo_arena: UboArena::new(),
+            blur_scratches: Vec::new(),
             sampled_bos: Vec::with_capacity(element_count),
             foreign_read_bos: Vec::new(),
             sampled_dmabuf_fds: Vec::new(),
@@ -153,8 +194,8 @@ struct CachedAmdShm {
 }
 
 pub struct AmdGpuRenderer {
-    // Field order matters for Drop! `pending_frames` drops BEFORE `ctx`, `effect_shaders`,
-    // `color_shaders`, and `blend_target` (and we also drain in Drop::drop).
+    // Field order matters for Drop! `pending_frames` and pools drop BEFORE `ctx`, `effect_shaders`,
+    // and `color_shaders` (and we also drain/clear in Drop::drop).
     pending_frames: Vec<PendingFrame>,
     pending_acquires: Vec<SyncObj>,
     dmabuf_textures: BoundedLruCache<DmaBufId, Rc<dyn Texture>>,
@@ -162,10 +203,13 @@ pub struct AmdGpuRenderer {
     capabilities: RendererCapabilities,
     implicit_sync_supported: bool,
     device_lost: bool,
+    ubo_pool: Vec<GpuBo>,
+    ib_pool: Vec<GpuBo>,
+    blur_scratch_pool: BlurScratchPool,
+    blend_target_pool: BlendTargetPool,
     ctx: Basic3dContext,
     effect_shaders: EffectShaders,
     color_shaders: ColorShaderCache,
-    blend_target: Option<BlendTarget>,
 }
 
 impl Drop for AmdGpuRenderer {
@@ -186,6 +230,11 @@ impl Drop for AmdGpuRenderer {
         }
         self.dmabuf_textures.clear();
         self.shm_textures.clear();
+        self.ubo_pool.clear();
+        self.ib_pool.clear();
+        self.blur_scratch_pool.clear();
+        self.blend_target_pool.clear();
+        self.ctx.submitter.clear_syncobj_pool();
         if lost {
             self.ctx.submitter.mark_lost();
         }
@@ -257,10 +306,13 @@ impl AmdGpuRenderer {
             capabilities,
             implicit_sync_supported: true,
             device_lost: false,
+            ubo_pool: Vec::new(),
+            ib_pool: Vec::new(),
+            blur_scratch_pool: BlurScratchPool::default(),
+            blend_target_pool: BlendTargetPool::default(),
             ctx,
             effect_shaders,
             color_shaders,
-            blend_target: None,
         })
     }
 
@@ -273,6 +325,10 @@ impl AmdGpuRenderer {
         self.pending_acquires.clear();
         self.dmabuf_textures.clear();
         self.shm_textures.clear();
+        self.ubo_pool.clear();
+        self.ib_pool.clear();
+        self.blur_scratch_pool.clear();
+        self.blend_target_pool.clear();
         for frame in self.pending_frames.drain(..) {
             frame.abandon();
         }
@@ -286,20 +342,72 @@ impl AmdGpuRenderer {
         }
     }
 
+    fn recycle_completed_frame(&mut self, frame: PendingFrame) {
+        let (completion, resources) = frame.into_completed();
+        if self.device_lost {
+            return;
+        }
+        if let Some(syncobj) = completion {
+            self.ctx.submitter.recycle_syncobj(syncobj);
+        }
+        if let Some(boxed) = resources {
+            if let Ok(retained) = boxed.downcast::<RetainedSubmitResources>() {
+                if let Some(ib_bo) = retained.ib_bo {
+                    if self.ib_pool.len() < MAX_IB_POOL_ENTRIES {
+                        self.ib_pool.push(ib_bo);
+                    }
+                }
+                for slab in retained.ubo_slabs {
+                    if self.ubo_pool.len() >= MAX_FREE_UBO_SLABS {
+                        break;
+                    }
+                    self.ubo_pool.push(slab);
+                }
+                for triple in retained.blur_scratches {
+                    self.blur_scratch_pool.put(triple);
+                }
+                if let Some(bt) = retained.blend_target {
+                    self.blend_target_pool.put(bt);
+                }
+            }
+        }
+    }
+
     fn reap(&mut self) {
         let mut lost_errno = None;
-        self.pending_frames
-            .retain(|frame| match frame.poll_status() {
-                SyncPollStatus::Signaled => false,
-                SyncPollStatus::Pending => true,
+        let frames = std::mem::take(&mut self.pending_frames);
+        for frame in frames {
+            match frame.poll_status() {
+                SyncPollStatus::Signaled => {
+                    if lost_errno.is_none() && !self.device_lost {
+                        self.recycle_completed_frame(frame);
+                    } else {
+                        self.pending_frames.push(frame);
+                    }
+                }
+                SyncPollStatus::Pending => {
+                    self.pending_frames.push(frame);
+                }
                 SyncPollStatus::DeviceLost(errno) => {
                     lost_errno.get_or_insert(errno);
-                    true
+                    self.pending_frames.push(frame);
                 }
-            });
+            }
+        }
         if let Some(errno) = lost_errno {
             self.mark_device_lost(&format!("syncobj poll errno={errno}"));
         }
+    }
+
+    fn checkout_blend_target(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<BlendTarget, RendererError> {
+        if let Some(bt) = self.blend_target_pool.take(width, height) {
+            return Ok(bt);
+        }
+        allocate_blend_target(&self.ctx.device, width, height)
     }
 
     fn submit_pm4_with_sync(
@@ -308,7 +416,7 @@ impl AmdGpuRenderer {
         foreign_read_bos: &[u32],
         foreign_write_bos: &[u32],
         wait_syncobjs: &[u32],
-        retained: Box<dyn Any>,
+        mut retained: RetainedSubmitResources,
         err: RendererError,
     ) -> Result<PendingFrame, RendererError> {
         if pm4.is_empty() {
@@ -317,14 +425,31 @@ impl AmdGpuRenderer {
         pm4.pad_to_dwords(8);
 
         let byte_len = pm4.len().checked_mul(4).ok_or_else(|| err.clone())? as u64;
-        let mut ib_bo = self
-            .ctx
-            .device
-            .alloc_bo(BoDomain::GttWriteCombined, VaZone::Main, byte_len.max(4096), 32, true, true)
-            .map_err(|e| {
-                log::warn!("amdgpu IB BO allocation failed: {e}");
-                err.clone()
-            })?;
+        let mut best_idx: Option<usize> = None;
+        for (idx, bo) in self.ib_pool.iter().enumerate() {
+            let size = bo.size();
+            if size >= byte_len && best_idx.map_or(true, |best| size < self.ib_pool[best].size()) {
+                best_idx = Some(idx);
+            }
+        }
+        let mut ib_bo = if let Some(idx) = best_idx {
+            self.ib_pool.swap_remove(idx)
+        } else {
+            self.ctx
+                .device
+                .alloc_bo(
+                    BoDomain::GttWriteCombined,
+                    VaZone::Main,
+                    byte_len.max(MIN_IB_POOL_BYTES),
+                    32,
+                    true,
+                    true,
+                )
+                .map_err(|e| {
+                    log::warn!("amdgpu IB BO allocation failed: {e}");
+                    err.clone()
+                })?
+        };
         let ib_va = ib_bo.va().ok_or_else(|| err.clone())?;
         let dst = ib_bo.as_mut_slice().ok_or_else(|| err.clone())?;
         if dst.len() < byte_len as usize {
@@ -344,9 +469,10 @@ impl AmdGpuRenderer {
             wait_syncobjs,
             vm_timeline_point: self.ctx.device.latest_vm_timeline_point(),
         };
+        retained.ib_bo = Some(ib_bo);
         self.ctx
             .submitter
-            .submit_typed(&request, Box::new((ib_bo, retained)))
+            .submit_typed(&request, Box::new(retained))
             .map_err(|e| {
                 if e.is_terminal_loss() {
                     self.mark_device_lost(&e.to_string());
@@ -529,6 +655,7 @@ impl Renderer for AmdGpuRenderer {
         let clear_color = frame.clear_color.unwrap_or(target_view.default_clear_color);
 
         let mut resources = FrameResources::with_capacity(frame.recipe.elements.len());
+        let mut frame_blend_target: Option<BlendTarget> = None;
         let mut pm4 = Pm4Builder::new();
         emit_3d_preamble(&mut pm4, &self.ctx.attr_ring);
 
@@ -542,7 +669,7 @@ impl Renderer for AmdGpuRenderer {
             let blend_damage = intersect_damage(&regions.blend, &effective_damage);
 
             if !blend_damage.is_empty() {
-                let bt = ensure_blend_target(&self.ctx.device, &mut self.blend_target, w, h)?;
+                let bt = self.checkout_blend_target(w, h)?;
                 let blend_view = TargetView {
                     bo: Rc::clone(&bt.bo),
                     surface: bt.surface,
@@ -554,7 +681,7 @@ impl Renderer for AmdGpuRenderer {
                     is_external: false,
                 };
                 let blend_img_rsrc = bt.img_rsrc;
-                resources.sampled_bos.push(Rc::clone(&bt.bo));
+                frame_blend_target = Some(bt);
 
                 let mut blend_clipped = blend_damage.clone();
                 blend_clipped.intersect_rect(output_bounds);
@@ -587,6 +714,8 @@ impl Renderer for AmdGpuRenderer {
                     &blend_clear_scissors,
                     [0.0, 0.0, 0.0, 0.0],
                     &mut resources,
+                    &mut self.ubo_pool,
+                    &mut self.blur_scratch_pool,
                     false,
                 )?;
                 pm4.pws_cb_flush_and_wait(false, false);
@@ -612,6 +741,8 @@ impl Renderer for AmdGpuRenderer {
                     &clear_scissors,
                     clear_color,
                     &mut resources,
+                    &mut self.ubo_pool,
+                    &mut self.blur_scratch_pool,
                     true,
                 )?;
 
@@ -632,9 +763,10 @@ impl Renderer for AmdGpuRenderer {
                                 RendererError::RenderFailed
                             })?;
                     let quad_ubo_va = upload_quad_ubo_with_va(
-                        &self.ctx,
+                        &self.ctx.device,
+                        &mut resources.ubo_arena,
+                        &mut self.ubo_pool,
                         &QuadVertexUniforms::fullscreen(),
-                        &mut resources.ubo_bos,
                         "linear_blend transfer quad",
                     )?;
                     let ps_ubo = build_color_ps_uniforms(
@@ -646,9 +778,10 @@ impl Renderer for AmdGpuRenderer {
                         [0; 8],
                     );
                     let ps_ubo_va = upload_ubo_bytes_with_va(
-                        &self.ctx,
+                        &self.ctx.device,
+                        &mut resources.ubo_arena,
+                        &mut self.ubo_pool,
                         &ps_ubo.to_le_bytes(),
-                        &mut resources.ubo_bos,
                         "linear_blend transfer ps",
                     )?;
                     let attr_rsrc = self.ctx.attr_ring.buf_rsrc();
@@ -684,6 +817,8 @@ impl Renderer for AmdGpuRenderer {
                     &clear_scissors,
                     clear_color,
                     &mut resources,
+                    &mut self.ubo_pool,
+                    &mut self.blur_scratch_pool,
                     false,
                 )?;
             }
@@ -699,6 +834,8 @@ impl Renderer for AmdGpuRenderer {
                 &clear_scissors,
                 clear_color,
                 &mut resources,
+                &mut self.ubo_pool,
+                &mut self.blur_scratch_pool,
                 false,
             )?;
         }
@@ -725,13 +862,15 @@ impl Renderer for AmdGpuRenderer {
             &resources.foreign_read_bos,
             foreign_write_bos,
             &wait_handles,
-            Box::new((
-                resources.ubo_bos,
-                resources.scratch_bos,
-                resources.sampled_bos,
-                target_view.bo,
-                wait_objs,
-            )),
+            RetainedSubmitResources {
+                ib_bo: None,
+                ubo_slabs: resources.ubo_arena.into_slabs(),
+                blur_scratches: resources.blur_scratches,
+                blend_target: frame_blend_target,
+                _sampled_bos: resources.sampled_bos,
+                _target_bo: target_view.bo,
+                _wait_objs: wait_objs,
+            },
             RendererError::RenderFailed,
         )?;
 
@@ -750,6 +889,7 @@ impl Renderer for AmdGpuRenderer {
                         }
                     };
                 }
+                self.recycle_completed_frame(pending);
                 Ok(RenderCompletion::blocking_fallback())
             }
             RenderSyncMode::ExplicitInFence => match pending.export_sync_file() {
@@ -787,6 +927,7 @@ impl Renderer for AmdGpuRenderer {
                             }
                         };
                     }
+                    self.recycle_completed_frame(pending);
                     Ok(RenderCompletion::blocking_fallback())
                 }
             },
@@ -896,11 +1037,15 @@ impl Renderer for AmdGpuRenderer {
             tex_c2: [rect.x as f32 / tw as f32, rect.y as f32 / th as f32, 0.0, 0.0],
             item_size: [rect.width as f32, rect.height as f32, 0.0, 0.0],
         };
-        let ubo_bo = self.ctx.upload_quad_ubo(&ubo).map_err(|e| {
-            log::warn!("amdgpu readback UBO upload failed: {e}");
-            RendererError::ReadbackFailed
-        })?;
-        let ubo_va = ubo_bo.va().ok_or(RendererError::ReadbackFailed)?;
+        let mut readback_ubo_arena = UboArena::new();
+        let ubo_va = upload_quad_ubo_with_va(
+            &self.ctx.device,
+            &mut readback_ubo_arena,
+            &mut self.ubo_pool,
+            &ubo,
+            "readback",
+        )
+        .map_err(|_| RendererError::ReadbackFailed)?;
 
         let mut pm4 = Pm4Builder::new();
         emit_3d_preamble(&mut pm4, &self.ctx.attr_ring);
@@ -942,7 +1087,15 @@ impl Renderer for AmdGpuRenderer {
             foreign_read_bos,
             &[],
             &wait_handles,
-            Box::new((ubo_bo, Rc::clone(&target_view.bo), wait_objs)),
+            RetainedSubmitResources {
+                ib_bo: None,
+                ubo_slabs: readback_ubo_arena.into_slabs(),
+                blur_scratches: Vec::new(),
+                blend_target: None,
+                _sampled_bos: Vec::new(),
+                _target_bo: Rc::clone(&target_view.bo),
+                _wait_objs: wait_objs,
+            },
             RendererError::ReadbackFailed,
         )?;
         if let Err(err) = pending_frame.wait_cpu_typed(SYNC_WAIT_TIMEOUT) {
@@ -958,6 +1111,7 @@ impl Renderer for AmdGpuRenderer {
                 }
             };
         }
+        self.recycle_completed_frame(pending_frame);
 
         let mapped = staging_bo.as_slice().ok_or(RendererError::ReadbackFailed)?;
         let dst_stride_usize = dst_stride as usize;
@@ -1084,53 +1238,43 @@ fn wait_acquire_on_cpu(acquire: &AcquireSync) -> Result<(), RendererError> {
     }
 }
 
-fn ensure_blend_target<'a>(
+fn allocate_blend_target(
     device: &Rc<AmdGpuDevice>,
-    slot: &'a mut Option<BlendTarget>,
     width: u32,
     height: u32,
-) -> Result<&'a BlendTarget, RendererError> {
-    let needs_alloc = match slot.as_ref() {
-        Some(bt) => bt.surface.width != width || bt.surface.height != height,
-        None => true,
-    };
-    if needs_alloc {
-        if width == 0 || height == 0 || width > GFX11_MAX_DIM || height > GFX11_MAX_DIM {
-            return Err(RendererError::RenderFailed);
-        }
-        let stride_u64 = u64::from(width)
-            .checked_mul(8)
-            .ok_or(RendererError::RenderFailed)?
-            .next_multiple_of(GFX11_LINEAR_ALIGN_BYTES);
-        let stride_bytes = u32::try_from(stride_u64).map_err(|_| RendererError::RenderFailed)?;
-        let size = u64::from(stride_bytes)
-            .checked_mul(u64::from(height))
-            .ok_or(RendererError::RenderFailed)?
-            .max(4096);
-        let bo = device
-            .alloc_bo(BoDomain::Vram, VaZone::Main, size, GFX11_LINEAR_ALIGN_BYTES, false, false)
-            .map_err(|e| {
-                log::warn!("amdgpu blend target BO allocation failed: {e}");
-                RendererError::RenderFailed
-            })?;
-        let va = bo.va().ok_or(RendererError::RenderFailed)?;
-        let surface = LinearSurfaceDesc { va, width, height, stride_bytes };
-        let cb_regs =
-            build_cb_color0_linear(surface, LinearColorFormat::Abgr16161616F).map_err(|e| {
-                log::warn!("amdgpu blend target CB descriptor failed: {e}");
-                RendererError::RenderFailed
-            })?;
-        let img_rsrc = build_sq_img_rsrc_linear(
-            surface,
-            LinearTexFormat::Color(LinearColorFormat::Abgr16161616F),
-        )
+) -> Result<BlendTarget, RendererError> {
+    if width == 0 || height == 0 || width > GFX11_MAX_DIM || height > GFX11_MAX_DIM {
+        return Err(RendererError::RenderFailed);
+    }
+    let stride_u64 = u64::from(width)
+        .checked_mul(8)
+        .ok_or(RendererError::RenderFailed)?
+        .next_multiple_of(GFX11_LINEAR_ALIGN_BYTES);
+    let stride_bytes = u32::try_from(stride_u64).map_err(|_| RendererError::RenderFailed)?;
+    let size = u64::from(stride_bytes)
+        .checked_mul(u64::from(height))
+        .ok_or(RendererError::RenderFailed)?
+        .max(4096);
+    let bo = device
+        .alloc_bo(BoDomain::Vram, VaZone::Main, size, GFX11_LINEAR_ALIGN_BYTES, false, false)
         .map_err(|e| {
-            log::warn!("amdgpu blend target SQ_IMG_RSRC failed: {e}");
+            log::warn!("amdgpu blend target BO allocation failed: {e}");
             RendererError::RenderFailed
         })?;
-        *slot = Some(BlendTarget { bo: Rc::new(bo), surface, cb_regs, img_rsrc });
-    }
-    Ok(slot.as_ref().expect("blend target just initialized"))
+    let va = bo.va().ok_or(RendererError::RenderFailed)?;
+    let surface = LinearSurfaceDesc { va, width, height, stride_bytes };
+    let cb_regs =
+        build_cb_color0_linear(surface, LinearColorFormat::Abgr16161616F).map_err(|e| {
+            log::warn!("amdgpu blend target CB descriptor failed: {e}");
+            RendererError::RenderFailed
+        })?;
+    let img_rsrc =
+        build_sq_img_rsrc_linear(surface, LinearTexFormat::Color(LinearColorFormat::Abgr16161616F))
+            .map_err(|e| {
+                log::warn!("amdgpu blend target SQ_IMG_RSRC failed: {e}");
+                RendererError::RenderFailed
+            })?;
+    Ok(BlendTarget { bo: Rc::new(bo), surface, cb_regs, img_rsrc })
 }
 
 fn compute_clear_scissors(
@@ -1203,6 +1347,8 @@ fn prepare_and_emit_pass(
     clear_scissors: &[ScissorRect],
     clear_color: [f32; 4],
     resources: &mut FrameResources,
+    ubo_pool: &mut Vec<GpuBo>,
+    blur_pool: &mut BlurScratchPool,
     skip_effects: bool,
 ) -> Result<(), RendererError> {
     let device_id = ctx.device.device_id();
@@ -1265,17 +1411,23 @@ fn prepare_and_emit_pass(
                     projection,
                     element.tex_transform,
                 );
-                let quad_ubo_va =
-                    upload_quad_ubo_with_va(ctx, &ubo, &mut resources.ubo_bos, "quad")?;
+                let quad_ubo_va = upload_quad_ubo_with_va(
+                    &ctx.device,
+                    &mut resources.ubo_arena,
+                    ubo_pool,
+                    &ubo,
+                    "quad",
+                )?;
                 let alpha = effective_alpha(element.alpha, element.alpha_multiplier);
 
                 if key.selects_current_shader() {
                     let ps_ubo_va = if element.mask != TextureMask::None {
                         let mask_ubo = masked_texture_ps_uniforms(&element.mask, alpha);
                         Some(upload_ubo_bytes_with_va(
-                            ctx,
+                            &ctx.device,
+                            &mut resources.ubo_arena,
+                            ubo_pool,
                             &mask_ubo.to_le_bytes(),
-                            &mut resources.ubo_bos,
                             "masked texture",
                         )?)
                     } else {
@@ -1312,9 +1464,10 @@ fn prepare_and_emit_pass(
                         tex.chroma_img_rsrc.unwrap_or([0; 8]),
                     );
                     let ps_ubo_va = upload_ubo_bytes_with_va(
-                        ctx,
+                        &ctx.device,
+                        &mut resources.ubo_arena,
+                        ubo_pool,
                         &ps_ubo.to_le_bytes(),
-                        &mut resources.ubo_bos,
                         "color texture",
                     )?;
                     ops.push(RenderOp::ColorTextured(PreparedColorTexturedDraw {
@@ -1336,8 +1489,10 @@ fn prepare_and_emit_pass(
                     projection,
                     pass_frame,
                     element,
-                    &mut resources.ubo_bos,
-                    &mut resources.scratch_bos,
+                    &mut resources.ubo_arena,
+                    ubo_pool,
+                    blur_pool,
+                    &mut resources.blur_scratches,
                 )? {
                     ops.push(op);
                 }
@@ -1349,14 +1504,13 @@ fn prepare_and_emit_pass(
     let attr_rsrc = ctx.attr_ring.buf_rsrc();
 
     if !clear_scissors.is_empty() {
-        let clear_ubo_bo = ctx
-            .upload_quad_ubo(&QuadVertexUniforms::fullscreen())
-            .map_err(|e| {
-                log::warn!("amdgpu clear UBO upload failed: {e}");
-                RendererError::RenderFailed
-            })?;
-        let clear_ubo_va = clear_ubo_bo.va().ok_or(RendererError::RenderFailed)?;
-        resources.ubo_bos.push(clear_ubo_bo);
+        let clear_ubo_va = upload_quad_ubo_with_va(
+            &ctx.device,
+            &mut resources.ubo_arena,
+            ubo_pool,
+            &QuadVertexUniforms::fullscreen(),
+            "clear",
+        )?;
 
         emit_bind_shaders(pm4, &ctx.gs_no_param, &ctx.ps_solid_fp16);
         emit_blend_mode(pm4, BlendMode::None);
@@ -1950,11 +2104,13 @@ mod tests {
             &[],
             [0.0; 4],
             &mut res_skip,
+            &mut renderer.ubo_pool,
+            &mut renderer.blur_scratch_pool,
             true,
         )
         .expect("prepare_and_emit_pass with skip_effects=true");
-        assert!(res_skip.scratch_bos.is_empty());
-        assert!(res_skip.ubo_bos.is_empty());
+        assert!(res_skip.blur_scratches.is_empty());
+        assert!(res_skip.ubo_arena.is_empty());
 
         let mut pm4_keep = Pm4Builder::new();
         let mut res_keep = FrameResources::with_capacity(recipe.elements.len());
@@ -1968,11 +2124,13 @@ mod tests {
             &[],
             [0.0; 4],
             &mut res_keep,
+            &mut renderer.ubo_pool,
+            &mut renderer.blur_scratch_pool,
             false,
         )
         .expect("prepare_and_emit_pass with skip_effects=false");
-        assert!(!res_keep.scratch_bos.is_empty());
-        assert!(!res_keep.ubo_bos.is_empty());
+        assert!(!res_keep.blur_scratches.is_empty());
+        assert!(!res_keep.ubo_arena.is_empty());
     }
 
     #[test]
@@ -2111,5 +2269,263 @@ mod tests {
 
         renderer.invalidate_shm(key);
         assert_eq!(renderer.cached_shm_revision(key), None);
+    }
+
+    #[test]
+    fn amdgpu_pools_recycle_ubo_ib_blur_blend_targets_and_syncobjs() {
+        let Some(dev) = open_test_navi31() else {
+            return;
+        };
+        let mut renderer = AmdGpuRenderer::from_drm(&dev.fd()).expect("open AmdGpuRenderer");
+
+        let translucent_tex = renderer
+            .upload_rgba(&[64, 32, 128, 128], 1, 1)
+            .expect("upload translucent RGBA");
+
+        // 1. Two differently-sized HDR linear_blend targets back-to-back with non-empty blend_damage.
+        let mut target_a = renderer
+            .create_offscreen_target(16, 16)
+            .expect("offscreen target 16x16");
+        let mut target_b = renderer
+            .create_offscreen_target(32, 24)
+            .expect("offscreen target 32x24");
+        let rect_a = RectI::new(0, 0, 16, 16).unwrap();
+        let rect_b = RectI::new(0, 0, 32, 24).unwrap();
+        let damage_a = DamageRegion::from_rect(rect_a);
+        let damage_b = DamageRegion::from_rect(rect_b);
+
+        let make_translucent_recipe = |w: i32, h: i32, dmg: &DamageRegion| OutputFrameRecipe {
+            elements: vec![FrameElement::Texture {
+                phase: FramePhase::Content,
+                element: TextureElement {
+                    source: TextureSource::Texture,
+                    texture: Rc::clone(&translucent_tex),
+                    x: 0,
+                    y: 0,
+                    width: w,
+                    height: h,
+                    tex_transform: Mat3::identity(),
+                    damage: dmg.clone(),
+                    blend: true,
+                    alpha: 128,
+                    alpha_multiplier: u32::MAX,
+                    color: None,
+                    alpha_mode: 0,
+                    yuv: None,
+                    mask: TextureMask::None,
+                    explicit_sync: false,
+                },
+            }],
+        };
+
+        let recipe_a = make_translucent_recipe(16, 16, &damage_a);
+        let recipe_b = make_translucent_recipe(32, 24, &damage_b);
+
+        renderer
+            .render(
+                &mut *target_a,
+                RenderFrame {
+                    recipe: &recipe_a,
+                    damage: &damage_a,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    clear_color: None,
+                    blur_reference: None,
+                    linear_blend: Some(TransferFunction::Gamma22),
+                },
+            )
+            .expect("render HDR 16x16 frame 1");
+        assert_eq!(renderer.blend_target_pool.len(), 1);
+
+        let mut pixels_a1 = vec![0u8; 16 * 16 * 4];
+        renderer
+            .readback(&*target_a, rect_a, 16 * 4, &mut pixels_a1)
+            .expect("readback HDR 16x16 frame 1");
+
+        renderer
+            .render(
+                &mut *target_b,
+                RenderFrame {
+                    recipe: &recipe_b,
+                    damage: &damage_b,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    clear_color: None,
+                    blur_reference: None,
+                    linear_blend: Some(TransferFunction::Gamma22),
+                },
+            )
+            .expect("render HDR 32x24 frame 1");
+        assert_eq!(renderer.blend_target_pool.len(), 2);
+
+        // Repeat both outputs — pool stays at 2 entries with zero resize thrashing.
+        renderer
+            .render(
+                &mut *target_a,
+                RenderFrame {
+                    recipe: &recipe_a,
+                    damage: &damage_a,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    clear_color: None,
+                    blur_reference: None,
+                    linear_blend: Some(TransferFunction::Gamma22),
+                },
+            )
+            .expect("render HDR 16x16 frame 2");
+        assert_eq!(renderer.blend_target_pool.len(), 2);
+
+        let mut pixels_a2 = vec![0u8; 16 * 16 * 4];
+        renderer
+            .readback(&*target_a, rect_a, 16 * 4, &mut pixels_a2)
+            .expect("readback HDR 16x16 frame 2");
+        assert_eq!(pixels_a1, pixels_a2);
+
+        renderer
+            .render(
+                &mut *target_b,
+                RenderFrame {
+                    recipe: &recipe_b,
+                    damage: &damage_b,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    clear_color: None,
+                    blur_reference: None,
+                    linear_blend: Some(TransferFunction::Gamma22),
+                },
+            )
+            .expect("render HDR 32x24 frame 2");
+        assert_eq!(renderer.blend_target_pool.len(), 2);
+
+        // 2. Textured quads + window blur across 2 explicit-sync frames, verifying pool reuse & identical pixels.
+        let mut blur_target = renderer
+            .create_offscreen_target(32, 32)
+            .expect("offscreen target 32x32");
+        let full_rect = RectI::new(0, 0, 32, 32).unwrap();
+        let full_damage = DamageRegion::from_rect(full_rect);
+        let bg_tex = renderer
+            .upload_rgba(&[20, 80, 160, 255], 1, 1)
+            .expect("upload opaque bg RGBA");
+        let blur_ring = RoundedRing {
+            outer: RootSurfaceClip::new(
+                RectI::new(4, 4, 24, 24).unwrap(),
+                4,
+                RoundingPower::DEFAULT,
+            ),
+            inner: RootSurfaceClip::new(
+                RectI::new(8, 8, 16, 16).unwrap(),
+                2,
+                RoundingPower::DEFAULT,
+            ),
+        };
+        let blur_recipe = OutputFrameRecipe {
+            elements: vec![
+                FrameElement::Texture {
+                    phase: FramePhase::UnderWindow,
+                    element: TextureElement {
+                        source: TextureSource::Texture,
+                        texture: Rc::clone(&bg_tex),
+                        x: 0,
+                        y: 0,
+                        width: 32,
+                        height: 32,
+                        tex_transform: Mat3::identity(),
+                        damage: full_damage.clone(),
+                        blend: false,
+                        alpha: 255,
+                        alpha_multiplier: u32::MAX,
+                        color: None,
+                        alpha_mode: 0,
+                        yuv: None,
+                        mask: TextureMask::None,
+                        explicit_sync: false,
+                    },
+                },
+                FrameElement::Effect {
+                    phase: FramePhase::UnderWindow,
+                    element: EffectElement::WindowBlurBackdrop {
+                        ring: blur_ring,
+                        style: BlurVisualStyle { radius: 2, passes: 1 },
+                        alpha: 255,
+                    },
+                },
+            ],
+        };
+
+        let completion1 = renderer
+            .render(
+                &mut *blur_target,
+                RenderFrame {
+                    recipe: &blur_recipe,
+                    damage: &full_damage,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::ExplicitInFence,
+                    clear_color: None,
+                    blur_reference: None,
+                    linear_blend: None,
+                },
+            )
+            .expect("render blur frame 1");
+        if let Some(fence) = completion1.in_fence_fd {
+            renderer.wait_fence(fence).expect("wait blur frame 1 fence");
+            renderer.reap();
+        }
+        assert!(renderer.pending_frames.is_empty());
+
+        let ubo_len_1 = renderer.ubo_pool.len();
+        let ib_len_1 = renderer.ib_pool.len();
+        let blur_len_1 = renderer.blur_scratch_pool.len();
+        let syncobj_len_1 = renderer.ctx.submitter.free_syncobjs_len();
+        assert!(ubo_len_1 >= 1, "ubo_pool must be populated after reap");
+        assert!(ib_len_1 >= 1, "ib_pool must be populated after reap");
+        assert_eq!(blur_len_1, 1, "blur_scratch_pool must hold 1 triple");
+        assert!(syncobj_len_1 >= 1, "free_syncobjs must be populated after reap");
+
+        let mut blur_px_1 = vec![0u8; 32 * 32 * 4];
+        renderer
+            .readback(&*blur_target, full_rect, 32 * 4, &mut blur_px_1)
+            .expect("readback blur frame 1");
+
+        let ubo_len_before_2 = renderer.ubo_pool.len();
+        let ib_len_before_2 = renderer.ib_pool.len();
+        let blur_len_before_2 = renderer.blur_scratch_pool.len();
+        let syncobj_len_before_2 = renderer.ctx.submitter.free_syncobjs_len();
+
+        let completion2 = renderer
+            .render(
+                &mut *blur_target,
+                RenderFrame {
+                    recipe: &blur_recipe,
+                    damage: &full_damage,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::ExplicitInFence,
+                    clear_color: None,
+                    blur_reference: None,
+                    linear_blend: None,
+                },
+            )
+            .expect("render blur frame 2");
+        if let Some(fence) = completion2.in_fence_fd {
+            renderer.wait_fence(fence).expect("wait blur frame 2 fence");
+            renderer.reap();
+        }
+        assert!(renderer.pending_frames.is_empty());
+
+        assert_eq!(renderer.ubo_pool.len(), ubo_len_before_2);
+        assert_eq!(renderer.ib_pool.len(), ib_len_before_2);
+        assert_eq!(renderer.blur_scratch_pool.len(), blur_len_before_2);
+        assert_eq!(renderer.ctx.submitter.free_syncobjs_len(), syncobj_len_before_2);
+
+        let mut blur_px_2 = vec![0u8; 32 * 32 * 4];
+        renderer
+            .readback(&*blur_target, full_rect, 32 * 4, &mut blur_px_2)
+            .expect("readback blur frame 2");
+        assert_eq!(blur_px_1, blur_px_2);
     }
 }

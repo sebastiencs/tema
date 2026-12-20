@@ -26,7 +26,7 @@ pub enum SamplerFilter {
     Linear,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum LinearColorFormat {
     Argb8888,
     Xrgb8888,
