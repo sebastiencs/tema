@@ -3,12 +3,12 @@
 //! it, or disconnecting, removes the seat (`seats::remove_transient_seat`).
 
 use crate::{
-    clients::{Client, ClientDispatcher, EventWriter, RawRequest},
-    object::{Object, Parser, RequestResult},
+    clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{ext_transient_seat_v1, ExtTransientSeatV1Id, WaylandId},
     runner::Dispatcher,
     seats::SeatId,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -38,20 +38,24 @@ impl ExtTransientSeatV1 {
     }
 
     /// Remove the seat, once. A seat that is already gone leaves this object inert.
-    fn release(&mut self, state: &mut State, dispatcher: &mut Dispatcher) {
-        if let Some(seat) = self.seat.take() {
+    fn release(
+        this: Resolved<ExtTransientSeatV1Id>,
+        state: &mut State,
+        dispatcher: &mut Dispatcher,
+    ) {
+        if let Some(seat) = this.ref_mut(state).seat.take() {
             crate::seats::remove_transient_seat(state, dispatcher, seat);
         }
     }
 }
 
-impl Object for ExtTransientSeatV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ExtTransientSeatV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -59,19 +63,26 @@ impl Object for ExtTransientSeatV1 {
     ) -> RequestResult {
         match client.parse::<Self>(req, dispatcher)? {
             ext_transient_seat_v1::Request::Destroy => {
-                self.release(state, dispatcher);
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                Self::release(this, state, dispatcher);
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
+        this: Resolved<Self::Id>,
         _client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        self.release(state, dispatcher);
+        Self::release(this, state, dispatcher);
     }
 }
+
+crate::object::impl_object_for_wayland!(ExtTransientSeatV1);

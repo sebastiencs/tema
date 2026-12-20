@@ -6,15 +6,15 @@
 //! virtual pointers.
 
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_display, zwlr_virtual_pointer_manager_v1, Constants, NewId, WaylandId, WlOutputId,
         WlSeatId, ZwlrVirtualPointerManagerV1Id, ZwlrVirtualPointerV1Id,
     },
     seats::SeatId,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{wl_display::WlDisplay, zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1},
 };
 
@@ -74,7 +74,7 @@ impl ZwlrVirtualPointerManagerV1 {
     }
 
     fn create(
-        &self,
+        this: Resolved<ZwlrVirtualPointerManagerV1Id>,
         client: &mut Client,
         state: &mut State,
         seat: WlSeatId,
@@ -82,6 +82,7 @@ impl ZwlrVirtualPointerManagerV1 {
         id: ZwlrVirtualPointerV1Id,
         dispatcher: &mut ClientDispatcher,
     ) -> RequestResult {
+        let allowed = this.rref(state).allowed;
         let seat_id = match seat.to_opt() {
             Some(seat) => {
                 let seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
@@ -100,22 +101,22 @@ impl ZwlrVirtualPointerManagerV1 {
         };
         let _ = client.insert_object(
             state,
-            ZwlrVirtualPointerV1::new(id, output_id, !self.allowed).on_seat(seat_id),
+            ZwlrVirtualPointerV1::new(id, output_id, !allowed).on_seat(seat_id),
         );
-        if self.allowed {
+        if allowed {
             crate::seats::note_virtual_pointer(state, dispatcher, seat_id, true);
         }
         Ok(())
     }
 }
 
-impl Object for ZwlrVirtualPointerManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwlrVirtualPointerManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -125,29 +126,36 @@ impl Object for ZwlrVirtualPointerManagerV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             CreateVirtualPointer { seat, id } => {
-                self.create(client, state, seat, None, id, dispatcher)?;
+                Self::create(this, client, state, seat, None, id, dispatcher)?;
             }
             CreateVirtualPointerWithOutput { seat, output, id } => {
-                if self.version
+                if this.rref(state).version
                     < zwlr_virtual_pointer_manager_v1::CREATE_VIRTUAL_POINTER_WITH_OUTPUT_SINCE
                 {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidMethod as u32,
                         "zwlr_virtual_pointer_manager_v1.create_virtual_pointer_with_output requires version >= 2",
                     );
                     return Ok(());
                 }
-                self.create(client, state, seat, output.to_opt(), id, dispatcher)?;
+                Self::create(this, client, state, seat, output.to_opt(), id, dispatcher)?;
             }
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwlrVirtualPointerManagerV1);
 
 #[cfg(test)]
 mod tests {
@@ -156,9 +164,9 @@ mod tests {
     use crate::{
         clients::{Arguments, Client, ClientId, ClientManagerAction, RawRequest},
         globals::Global,
-        object::{Object, RequestResult},
+        object::RequestResult,
         protocol_generated::{
-            wl_display, Constants, NewId, WlSeatId, ZwlrVirtualPointerManagerV1Id,
+            wl_display, Constants, NewId, WaylandId, WlSeatId, ZwlrVirtualPointerManagerV1Id,
             ZwlrVirtualPointerV1Id,
         },
         runner::Dispatcher,
@@ -189,9 +197,6 @@ mod tests {
         request_id: u16,
         words: &[u32],
     ) -> RequestResult {
-        let object = client
-            .object_id_for_wayland(wire_id)
-            .unwrap_or_else(|| panic!("missing object {wire_id}"));
         let request = RawRequest {
             object_id: wire_id,
             request_id,
@@ -200,10 +205,12 @@ mod tests {
         };
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(wire_id.into());
-        state
-            .objects
-            .grab(object)
-            .on(client, state, request, &mut client_dispatcher)
+        client.dispatch_request_for_tests(
+            WaylandId::from(wire_id),
+            state,
+            request,
+            &mut client_dispatcher,
+        )
     }
 
     fn closed(dispatcher: &Dispatcher, client: ClientId) -> bool {

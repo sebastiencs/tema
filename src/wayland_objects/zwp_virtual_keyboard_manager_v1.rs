@@ -4,14 +4,14 @@
 //! the gate, and today it returns true.
 
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         zwp_virtual_keyboard_manager_v1, Constants, NewId, WaylandId, ZwpVirtualKeyboardManagerV1Id,
     },
     seats::SeatId,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
 };
 
@@ -68,13 +68,13 @@ impl ZwpVirtualKeyboardManagerV1 {
     }
 }
 
-impl Object for ZwpVirtualKeyboardManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpVirtualKeyboardManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -84,17 +84,17 @@ impl Object for ZwpVirtualKeyboardManagerV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             CreateVirtualKeyboard { seat, id } => {
+                let version = this.rref(state).version;
                 let seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
                 let seat = seat
                     .try_ref(state)
                     .map(|seat| seat.seat())
                     .unwrap_or(SeatId::TOMBSTONE);
-                client.insert_object(
-                    state,
-                    ZwpVirtualKeyboardV1::new(id, self.version).on_seat(seat),
-                );
+                client.insert_object(state, ZwpVirtualKeyboardV1::new(id, version).on_seat(seat));
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwpVirtualKeyboardManagerV1);

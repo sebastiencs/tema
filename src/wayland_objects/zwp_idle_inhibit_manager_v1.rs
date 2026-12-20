@@ -1,14 +1,14 @@
 use std::time::Instant;
 
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         zwp_idle_inhibit_manager_v1, Constants, NewId, WaylandId, WlSurfaceId,
         ZwpIdleInhibitManagerV1Id, ZwpIdleInhibitorV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{wl_display::WlDisplay, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1},
 };
 
@@ -47,13 +47,13 @@ pub struct ZwpIdleInhibitManagerV1 {
     id: ZwpIdleInhibitManagerV1Id,
 }
 
-impl Object for ZwpIdleInhibitManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpIdleInhibitManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -63,7 +63,12 @@ impl Object for ZwpIdleInhibitManagerV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             CreateInhibitor { id, surface } => {
                 let id = ZwpIdleInhibitorV1Id::from(id);
@@ -82,6 +87,8 @@ impl Object for ZwpIdleInhibitManagerV1 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwpIdleInhibitManagerV1);
 
 #[cfg(test)]
 mod tests {

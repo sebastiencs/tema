@@ -20,12 +20,12 @@ use crate::{
     clients::{
         Client, ClientAction, ClientDispatcher, ClientId, EventWriter, RawRequest, Resolved,
     },
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{ext_idle_notification_v1, ExtIdleNotificationV1Id, WaylandId, WlSeatId},
     runner::Dispatcher,
     scheduler::idle_scheduler::{IdleDeadlineId, IdleSchedulerAction},
     seats::SeatId,
-    state::{GrabbedObject, ObjectId, State},
+    state::{ObjectId, State},
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -41,7 +41,6 @@ pub enum IdleNotice {
 pub struct ExtIdleNotificationV1 {
     id: ExtIdleNotificationV1Id,
     client_id: ClientId,
-    object_id: ObjectId,
     seat: Resolved<WlSeatId>,
     seat_id: SeatId,
     timeout: Duration,
@@ -63,7 +62,6 @@ impl ExtIdleNotificationV1 {
         Self {
             id,
             client_id,
-            object_id: ObjectId::invalid(),
             seat,
             seat_id,
             timeout: Duration::from_millis(u64::from(timeout_msec)),
@@ -75,7 +73,6 @@ impl ExtIdleNotificationV1 {
     }
 
     fn attach(&mut self, object_id: ObjectId) {
-        self.object_id = object_id;
         self.deadline_id = IdleDeadlineId::from_raw(object_id.as_u64());
     }
 
@@ -188,8 +185,8 @@ impl ExtIdleNotificationV1 {
         dispatcher.dispatch(IdleSchedulerAction::ClearDeadline { id: self.deadline_id });
     }
 
-    fn unregister(&self, state: &mut State) {
-        let object_id = self.object_id;
+    fn unregister(this: Resolved<ExtIdleNotificationV1Id>, state: &mut State) {
+        let object_id = this.object_id();
         state
             .idle_notifications
             .retain(|notification| notification.object_id() != object_id);
@@ -312,13 +309,13 @@ pub(crate) fn create_notification(
     Ok(())
 }
 
-impl Object for ExtIdleNotificationV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ExtIdleNotificationV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -326,21 +323,28 @@ impl Object for ExtIdleNotificationV1 {
     ) -> RequestResult {
         match client.parse::<Self>(req, dispatcher)? {
             ext_idle_notification_v1::Request::Destroy => {
-                self.release_deadline(dispatcher);
-                self.unregister(state);
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                this.ref_mut(state).release_deadline(dispatcher);
+                Self::unregister(this, state);
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
+        this: Resolved<Self::Id>,
         _client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        self.release_deadline(dispatcher);
-        self.unregister(state);
+        this.ref_mut(state).release_deadline(dispatcher);
+        Self::unregister(this, state);
     }
 }
+
+crate::object::impl_object_for_wayland!(ExtIdleNotificationV1);

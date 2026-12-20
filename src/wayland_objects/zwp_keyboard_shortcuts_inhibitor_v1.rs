@@ -2,13 +2,13 @@
 
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         zwp_keyboard_shortcuts_inhibitor_v1, WaylandId, WlSurfaceId,
         ZwpKeyboardShortcutsInhibitorV1Id,
     },
     seats::SeatId,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -70,11 +70,12 @@ impl ZwpKeyboardShortcutsInhibitorV1 {
         self.send_event(event, dispatcher);
     }
 
-    fn detach(&mut self, client: &Client, state: &mut State) {
-        let Some(surface) = self.surface.take() else { return };
-        let Some(me) = client.resolve(self.id, state) else { return };
+    fn detach(this: Resolved<ZwpKeyboardShortcutsInhibitorV1Id>, state: &mut State) {
+        let Some(surface) = this.ref_mut(state).surface.take() else {
+            return;
+        };
         if let Some(surface) = surface.try_ref_mut(state) {
-            surface.clear_shortcuts_inhibitor(me);
+            surface.clear_shortcuts_inhibitor(this);
         }
     }
 }
@@ -140,13 +141,13 @@ pub(crate) fn toggle_focused(
     );
 }
 
-impl Object for ZwpKeyboardShortcutsInhibitorV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpKeyboardShortcutsInhibitorV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -154,19 +155,26 @@ impl Object for ZwpKeyboardShortcutsInhibitorV1 {
     ) -> RequestResult {
         match client.parse::<Self>(req, dispatcher)? {
             zwp_keyboard_shortcuts_inhibitor_v1::Request::Destroy => {
-                self.detach(client, state);
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                Self::detach(this, state);
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        this: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        self.detach(client, state);
+        Self::detach(this, state);
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwpKeyboardShortcutsInhibitorV1);

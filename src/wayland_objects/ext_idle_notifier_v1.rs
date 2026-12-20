@@ -7,13 +7,13 @@
 use std::time::Instant;
 
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         ext_idle_notifier_v1 as proto, wl_display, Constants, ExtIdleNotifierV1Id, NewId, WaylandId,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{ext_idle_notification_v1::create_notification, wl_display::WlDisplay},
 };
 
@@ -50,13 +50,13 @@ pub struct ExtIdleNotifierV1 {
     version: u32,
 }
 
-impl Object for ExtIdleNotifierV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ExtIdleNotifierV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -64,7 +64,12 @@ impl Object for ExtIdleNotifierV1 {
     ) -> RequestResult {
         match client.parse::<Self>(req, dispatcher)? {
             proto::Request::Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             proto::Request::GetIdleNotification { id, timeout, seat } => {
                 create_notification(
@@ -79,10 +84,10 @@ impl Object for ExtIdleNotifierV1 {
                 )?;
             }
             proto::Request::GetInputIdleNotification { id, timeout, seat } => {
-                if self.version < proto::GET_INPUT_IDLE_NOTIFICATION_SINCE {
+                if this.rref(state).version < proto::GET_INPUT_IDLE_NOTIFICATION_SINCE {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidMethod as u32,
                         "ext_idle_notifier_v1.get_input_idle_notification requires version >= 2",
                     );
@@ -104,6 +109,8 @@ impl Object for ExtIdleNotifierV1 {
     }
 }
 
+crate::object::impl_object_for_wayland!(ExtIdleNotifierV1);
+
 #[cfg(test)]
 mod tests {
     use std::{collections::VecDeque, time::Duration};
@@ -111,8 +118,9 @@ mod tests {
     use crate::{
         clients::{Arguments, Client, ClientAction, ClientId, ClientManagerAction, RawRequest},
         globals::Globals,
-        object::Object,
-        protocol_generated::{Constants, ExtIdleNotificationV1Id, ExtIdleNotifierV1Id, WlSeatId},
+        protocol_generated::{
+            Constants, ExtIdleNotificationV1Id, ExtIdleNotifierV1Id, WaylandId, WlSeatId,
+        },
         runner::{Dispatcher, Model},
         scheduler::idle_scheduler::{IdleScheduler, IdleSchedulerAction},
         test_support::state_for_tests,
@@ -165,10 +173,13 @@ mod tests {
         let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(object_id.into());
         fixture
-            .state
-            .objects
-            .grab(fixture.manager.object_id())
-            .on(&mut fixture.client, &mut fixture.state, request, &mut client_dispatcher)
+            .client
+            .dispatch_request_for_tests(
+                WaylandId::from(object_id),
+                &mut fixture.state,
+                request,
+                &mut client_dispatcher,
+            )
             .unwrap();
     }
 
@@ -319,10 +330,13 @@ mod tests {
         request.request_id = 2;
         let mut client_dispatcher = old.client.test_dispatcher(&mut old.dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(6.into());
-        old.state
-            .objects
-            .grab(old.manager.object_id())
-            .on(&mut old.client, &mut old.state, request, &mut client_dispatcher)
+        old.client
+            .dispatch_request_for_tests(
+                old.manager.wayland_id(),
+                &mut old.state,
+                request,
+                &mut client_dispatcher,
+            )
             .unwrap();
         assert!(!old
             .client
@@ -352,8 +366,8 @@ mod tests {
         request.request_id = 1;
         let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(6.into());
-        let result = fixture.state.objects.grab(fixture.manager.object_id()).on(
-            &mut fixture.client,
+        let result = fixture.client.dispatch_request_for_tests(
+            fixture.manager.wayland_id(),
             &mut fixture.state,
             request,
             &mut client_dispatcher,
@@ -400,10 +414,13 @@ mod tests {
         let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(7.into());
         fixture
-            .state
-            .objects
-            .grab(notification_id.object_id())
-            .on(&mut fixture.client, &mut fixture.state, request, &mut client_dispatcher)
+            .client
+            .dispatch_request_for_tests(
+                notification_id.wayland_id(),
+                &mut fixture.state,
+                request,
+                &mut client_dispatcher,
+            )
             .unwrap();
         assert!(!fixture
             .client
@@ -477,16 +494,9 @@ mod tests {
             .resolve(ExtIdleNotificationV1Id::from(7), &fixture.state)
             .unwrap();
         {
-            let mut notification = fixture
-                .state
-                .objects
-                .try_grab_object::<crate::wayland_objects::ext_idle_notification_v1::ExtIdleNotificationV1>(
-                    notification_id.object_id(),
-                )
-                .unwrap();
             let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
-            notification.on_client_disconnect(
-                &mut fixture.client,
+            fixture.client.dispatch_disconnect_for_tests(
+                notification_id.wayland_id(),
                 &mut fixture.state,
                 &mut client_dispatcher,
             );

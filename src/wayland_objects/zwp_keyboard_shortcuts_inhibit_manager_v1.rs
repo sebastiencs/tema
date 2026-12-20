@@ -1,13 +1,13 @@
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         zwp_keyboard_shortcuts_inhibit_manager_v1, Constants, NewId, WaylandId, WlSeatId,
         WlSurfaceId, ZwpKeyboardShortcutsInhibitManagerV1Id, ZwpKeyboardShortcutsInhibitorV1Id,
     },
     seats::SeatId,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         wl_display::WlDisplay, zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1,
     },
@@ -54,13 +54,13 @@ pub struct ZwpKeyboardShortcutsInhibitManagerV1 {
     id: ZwpKeyboardShortcutsInhibitManagerV1Id,
 }
 
-impl Object for ZwpKeyboardShortcutsInhibitManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpKeyboardShortcutsInhibitManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -70,7 +70,12 @@ impl Object for ZwpKeyboardShortcutsInhibitManagerV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             InhibitShortcuts { id, surface, seat } => {
                 let surface =
@@ -86,7 +91,7 @@ impl Object for ZwpKeyboardShortcutsInhibitManagerV1 {
                 {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         zwp_keyboard_shortcuts_inhibit_manager_v1::Error::AlreadyInhibited as u32,
                         "keyboard shortcuts are already inhibited for this surface and seat",
                     );
@@ -121,6 +126,8 @@ impl Object for ZwpKeyboardShortcutsInhibitManagerV1 {
     }
 }
 
+crate::object::impl_object_for_wayland!(ZwpKeyboardShortcutsInhibitManagerV1);
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -130,18 +137,15 @@ mod tests {
             Arguments, Client, ClientAction, ClientId, ClientManagerAction, RawRequest, Resolved,
         },
         globals::{Global, Globals},
-        object::{Object, RequestResult},
+        object::RequestResult,
         protocol_generated::{
-            Constants, NewId, WlSeatId, WlSurfaceId, ZwpKeyboardShortcutsInhibitManagerV1Id,
-            ZwpKeyboardShortcutsInhibitorV1Id,
+            Constants, NewId, WaylandId, WlSeatId, WlSurfaceId,
+            ZwpKeyboardShortcutsInhibitManagerV1Id, ZwpKeyboardShortcutsInhibitorV1Id,
         },
         runner::{Dispatcher, Model},
-        state::{ObjectId, State},
+        state::State,
         test_support::{state_for_tests, test_client_and_dispatcher},
-        wayland_objects::{
-            wl_seat::WlSeat, wl_surface::WlSurface,
-            zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1,
-        },
+        wayland_objects::{wl_seat::WlSeat, wl_surface::WlSurface},
     };
 
     use super::{ZwpKeyboardShortcutsInhibitManagerV1, ZwpKeyboardShortcutsInhibitManagerV1Global};
@@ -151,7 +155,6 @@ mod tests {
         client: Client,
         dispatcher: Dispatcher,
         surface: Resolved<WlSurfaceId>,
-        manager: Resolved<ZwpKeyboardShortcutsInhibitManagerV1Id>,
     }
 
     fn new_fixture() -> Fixture {
@@ -160,13 +163,13 @@ mod tests {
         let (surface, _) = client
             .insert_object(&mut state, WlSurface::new(WlSurfaceId::from(5), client.client_id(), 6));
         client.insert_object(&mut state, WlSeat::new(WlSeatId::from(3)));
-        let (manager, _) = client.insert_object(
+        client.insert_object(
             &mut state,
             ZwpKeyboardShortcutsInhibitManagerV1 {
                 id: ZwpKeyboardShortcutsInhibitManagerV1Id::from(6),
             },
         );
-        Fixture { state, client, dispatcher, surface, manager }
+        Fixture { state, client, dispatcher, surface }
     }
 
     fn request(object_id: u32, request_id: u16, words: &[u32]) -> RawRequest<'static> {
@@ -180,7 +183,6 @@ mod tests {
 
     fn dispatch(
         fixture: &mut Fixture,
-        object: ObjectId,
         wire_id: u32,
         request_id: u16,
         words: &[u32],
@@ -188,8 +190,8 @@ mod tests {
         let request = request(wire_id, request_id, words);
         let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(wire_id.into());
-        fixture.state.objects.grab(object).on(
-            &mut fixture.client,
+        fixture.client.dispatch_request_for_tests(
+            WaylandId::from(wire_id),
             &mut fixture.state,
             request,
             &mut client_dispatcher,
@@ -198,8 +200,7 @@ mod tests {
 
     /// `inhibit_shortcuts(id, surface 5, seat 3)` on the manager (object 6).
     fn inhibit(fixture: &mut Fixture, id: u32) -> RequestResult {
-        let manager = fixture.manager.object_id();
-        dispatch(fixture, manager, 6, 1, &[id, 5, 3])
+        dispatch(fixture, 6, 1, &[id, 5, 3])
     }
 
     fn closed(fixture: &Fixture) -> bool {
@@ -305,8 +306,7 @@ mod tests {
             .client
             .insert_object(&mut fixture.state, WlSeat::new_on(WlSeatId::from(4), seat1));
         inhibit(&mut fixture, 7).unwrap();
-        let manager = fixture.manager.object_id();
-        dispatch(&mut fixture, manager, 6, 1, &[8, 5, 4]).unwrap();
+        dispatch(&mut fixture, 6, 1, &[8, 5, 4]).unwrap();
         assert!(!closed(&fixture));
         let first = fixture
             .client
@@ -320,7 +320,7 @@ mod tests {
         assert_eq!(surface.shortcuts_inhibitor(crate::seats::SeatId::SEAT0), Some(first));
         assert_eq!(surface.shortcuts_inhibitor(seat1), Some(second));
         // The same seat again is already_inhibited.
-        dispatch(&mut fixture, manager, 6, 1, &[9, 5, 4]).unwrap();
+        dispatch(&mut fixture, 6, 1, &[9, 5, 4]).unwrap();
         assert!(closed(&fixture));
     }
 
@@ -333,9 +333,8 @@ mod tests {
                 WlSeat::new_on(WlSeatId::from(id), crate::seats::SeatId::TOMBSTONE),
             );
         }
-        let manager = fixture.manager.object_id();
-        dispatch(&mut fixture, manager, 6, 1, &[7, 5, 4]).unwrap();
-        dispatch(&mut fixture, manager, 6, 1, &[8, 5, 9]).unwrap();
+        dispatch(&mut fixture, 6, 1, &[7, 5, 4]).unwrap();
+        dispatch(&mut fixture, 6, 1, &[8, 5, 9]).unwrap();
         assert!(!closed(&fixture));
         assert!(fixture
             .client
@@ -346,12 +345,7 @@ mod tests {
     fn a_new_inhibitor_is_allowed_after_the_old_one_is_destroyed() {
         let mut fixture = new_fixture();
         inhibit(&mut fixture, 7).unwrap();
-        let first = fixture
-            .client
-            .resolve(ZwpKeyboardShortcutsInhibitorV1Id::from(7), &fixture.state)
-            .unwrap()
-            .object_id();
-        dispatch(&mut fixture, first, 7, 0, &[]).unwrap();
+        dispatch(&mut fixture, 7, 0, &[]).unwrap();
         inhibit(&mut fixture, 8).unwrap();
         let second = fixture
             .client
@@ -371,8 +365,7 @@ mod tests {
     #[test]
     fn an_unknown_seat_disconnects() {
         let mut fixture = new_fixture();
-        let manager = fixture.manager.object_id();
-        let result = dispatch(&mut fixture, manager, 6, 1, &[7, 5, 99]);
+        let result = dispatch(&mut fixture, 6, 1, &[7, 5, 99]);
         assert!(result.is_err());
         assert!(closed(&fixture));
         assert!(!fixture
@@ -391,8 +384,7 @@ mod tests {
     #[test]
     fn an_unknown_surface_disconnects() {
         let mut fixture = new_fixture();
-        let manager = fixture.manager.object_id();
-        let result = dispatch(&mut fixture, manager, 6, 1, &[7, 99, 3]);
+        let result = dispatch(&mut fixture, 6, 1, &[7, 99, 3]);
         assert!(result.is_err());
         assert!(closed(&fixture));
         assert!(!fixture
@@ -412,8 +404,7 @@ mod tests {
     fn destroying_the_manager_keeps_the_inhibitor() {
         let mut fixture = new_fixture();
         inhibit(&mut fixture, 7).unwrap();
-        let manager = fixture.manager.object_id();
-        dispatch(&mut fixture, manager, 6, 0, &[]).unwrap();
+        dispatch(&mut fixture, 6, 0, &[]).unwrap();
         assert!(!fixture
             .client
             .contains_object(ZwpKeyboardShortcutsInhibitManagerV1Id::from(6), &fixture.state));
@@ -449,8 +440,7 @@ mod tests {
         assert!(!sent(&fixture.dispatcher)
             .iter()
             .any(|(object, opcode, ..)| *object == 7 && *opcode == 1));
-        let object = inhibitor.object_id();
-        dispatch(&mut fixture, object, 7, 0, &[]).unwrap();
+        dispatch(&mut fixture, 7, 0, &[]).unwrap();
         assert!(!fixture
             .client
             .contains_object(ZwpKeyboardShortcutsInhibitorV1Id::from(7), &fixture.state));
@@ -466,14 +456,9 @@ mod tests {
             .resolve(ZwpKeyboardShortcutsInhibitorV1Id::from(7), &fixture.state)
             .unwrap();
         {
-            let mut inhibitor = fixture
-                .state
-                .objects
-                .try_grab_object::<ZwpKeyboardShortcutsInhibitorV1>(inhibitor.object_id())
-                .unwrap();
             let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
-            inhibitor.on_client_disconnect(
-                &mut fixture.client,
+            fixture.client.dispatch_disconnect_for_tests(
+                inhibitor.wayland_id(),
                 &mut fixture.state,
                 &mut client_dispatcher,
             );
@@ -539,8 +524,7 @@ mod tests {
             .client
             .resolve(ZwpKeyboardShortcutsInhibitorV1Id::from(7), &fixture.state)
             .unwrap();
-        let object = inhibitor.object_id();
-        dispatch(&mut fixture, object, 7, 0, &[]).unwrap();
+        dispatch(&mut fixture, 7, 0, &[]).unwrap();
         fixture.dispatcher.test_clear_sent_events();
 
         fixture

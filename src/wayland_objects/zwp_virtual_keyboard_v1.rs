@@ -7,14 +7,14 @@
 use std::{collections::BTreeSet, os::fd::AsRawFd, rc::Rc};
 
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
-    object::{Object, Parser, RequestResult},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_display, wl_keyboard, zwp_virtual_keyboard_v1, WaylandId, ZwpVirtualKeyboardV1Id,
     },
     seat,
     seats::SeatId,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
     xkb::{KeymapBlob, Xkb},
 };
@@ -24,7 +24,6 @@ const MAX_KEYMAP_BYTES: u32 = 1024 * 1024;
 #[derive(Debug)]
 pub struct ZwpVirtualKeyboardV1 {
     id: ZwpVirtualKeyboardV1Id,
-    version: u32,
     keymap: Option<Rc<KeymapBlob>>,
     pressed: BTreeSet<u32>,
     /// Seat of the `wl_seat` this virtual keyboard was created for.
@@ -32,10 +31,9 @@ pub struct ZwpVirtualKeyboardV1 {
 }
 
 impl ZwpVirtualKeyboardV1 {
-    pub(crate) fn new(id: ZwpVirtualKeyboardV1Id, version: u32) -> Self {
+    pub(crate) fn new(id: ZwpVirtualKeyboardV1Id, _version: u32) -> Self {
         Self {
             id,
-            version,
             keymap: None,
             pressed: BTreeSet::new(),
             seat: SeatId::SEAT0,
@@ -47,43 +45,61 @@ impl ZwpVirtualKeyboardV1 {
         self
     }
 
-    fn keymap_error(&self, client: &mut Client, dispatcher: &mut ClientDispatcher, message: &str) {
+    fn keymap_error(
+        this: Resolved<ZwpVirtualKeyboardV1Id>,
+        client: &mut Client,
+        dispatcher: &mut ClientDispatcher,
+        message: &str,
+    ) {
         client.protocol_violation_disconnect(
             dispatcher,
-            self.id.into(),
+            this.wayland_id().into(),
             zwp_virtual_keyboard_v1::Error::NoKeymap as u32,
             message,
         );
     }
 
-    fn invalid(&self, client: &mut Client, dispatcher: &mut ClientDispatcher, message: &str) {
+    fn invalid(
+        this: Resolved<ZwpVirtualKeyboardV1Id>,
+        client: &mut Client,
+        dispatcher: &mut ClientDispatcher,
+        message: &str,
+    ) {
         client.protocol_violation_disconnect(
             dispatcher,
-            self.id.into(),
+            this.wayland_id().into(),
             wl_display::Error::InvalidMethod as u32,
             message,
         );
     }
 
     /// Releases still held by this keyboard, under the keymap the client has.
-    fn release_pressed(&mut self, state: &mut State, dispatcher: &mut crate::runner::Dispatcher) {
-        if self.pressed.is_empty() {
+    fn release_pressed(
+        this: Resolved<ZwpVirtualKeyboardV1Id>,
+        state: &mut State,
+        dispatcher: &mut crate::runner::Dispatcher,
+    ) {
+        let (keys, seat_id) = {
+            let obj = this.ref_mut(state);
+            if obj.pressed.is_empty() {
+                return;
+            }
+            let keys: Vec<u32> = obj.pressed.iter().copied().collect();
+            obj.pressed.clear();
+            (keys, obj.seat)
+        };
+        if !state.seats.contains(seat_id) {
             return;
         }
-        let keys: Vec<u32> = self.pressed.iter().copied().collect();
-        self.pressed.clear();
-        if !state.seats.contains(self.seat) {
-            return;
-        }
-        let Some(focus) = state.seats[self.seat].keyboard_focus() else {
+        let Some(focus) = state.seats[seat_id].keyboard_focus() else {
             return;
         };
         let time = seat::InputTime::now();
         for key in keys {
-            let serial = state.seats[self.seat].next_serial();
+            let serial = state.seats[seat_id].next_serial();
             seat::dispatch_client_event(
                 dispatcher,
-                self.seat,
+                seat_id,
                 focus.client_id(),
                 seat::SeatClientEvent::KeyboardKey { serial, time, key, state: 0 },
             );
@@ -91,13 +107,13 @@ impl ZwpVirtualKeyboardV1 {
     }
 }
 
-impl Object for ZwpVirtualKeyboardV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpVirtualKeyboardV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -108,7 +124,8 @@ impl Object for ZwpVirtualKeyboardV1 {
         match client.parse::<Self>(req, dispatcher)? {
             Keymap { format, fd, size } => {
                 if format != wl_keyboard::KeymapFormat::XkbV1 as u32 {
-                    self.invalid(
+                    Self::invalid(
+                        this,
                         client,
                         dispatcher,
                         "zwp_virtual_keyboard_v1.keymap format must be xkb_v1",
@@ -116,7 +133,8 @@ impl Object for ZwpVirtualKeyboardV1 {
                     return Ok(());
                 }
                 if size == 0 || size > MAX_KEYMAP_BYTES {
-                    self.invalid(
+                    Self::invalid(
+                        this,
                         client,
                         dispatcher,
                         "zwp_virtual_keyboard_v1.keymap size must be between 1 and 1048576 bytes",
@@ -126,14 +144,15 @@ impl Object for ZwpVirtualKeyboardV1 {
                 let text = match read_keymap(fd.as_raw_fd(), size as usize) {
                     Ok(text) => text,
                     Err(message) => {
-                        self.invalid(client, dispatcher, &message);
+                        Self::invalid(this, client, dispatcher, &message);
                         return Ok(());
                     }
                 };
                 let keymap = match Xkb::compile_keymap_from_string(&text) {
                     Ok(keymap) => keymap,
                     Err(message) => {
-                        self.invalid(
+                        Self::invalid(
+                            this,
                             client,
                             dispatcher,
                             &format!("zwp_virtual_keyboard_v1.keymap: {message}"),
@@ -141,12 +160,13 @@ impl Object for ZwpVirtualKeyboardV1 {
                         return Ok(());
                     }
                 };
-                self.release_pressed(state, dispatcher);
-                self.keymap = Some(keymap);
+                Self::release_pressed(this, state, dispatcher);
+                this.ref_mut(state).keymap = Some(keymap);
             }
             Key { time, key, state: key_state } => {
-                let Some(keymap) = self.keymap.clone() else {
-                    self.keymap_error(
+                let Some(keymap) = this.rref(state).keymap.clone() else {
+                    Self::keymap_error(
+                        this,
                         client,
                         dispatcher,
                         "zwp_virtual_keyboard_v1.key requires a keymap",
@@ -155,47 +175,55 @@ impl Object for ZwpVirtualKeyboardV1 {
                 };
                 let pressed = key_state == 1;
                 if key_state > 1 {
-                    self.invalid(
+                    Self::invalid(
+                        this,
                         client,
                         dispatcher,
                         "zwp_virtual_keyboard_v1.key state must be released or pressed",
                     );
                     return Ok(());
                 }
-                let legal = if pressed {
-                    !self.pressed.contains(&key)
-                } else {
-                    self.pressed.contains(&key)
+                let seat_id = {
+                    let obj = this.rref(state);
+                    let legal = if pressed {
+                        !obj.pressed.contains(&key)
+                    } else {
+                        obj.pressed.contains(&key)
+                    };
+                    if !legal {
+                        return Ok(());
+                    }
+                    obj.seat
                 };
-                if !legal {
-                    return Ok(());
-                }
                 if pressed {
                     crate::output_power::wake_on_input(state, dispatcher);
                     // Typing is user activity on this seat (and on seat0 for a
                     // transient seat, see `seats::note_seat_activity`).
-                    seat::record_real_input(state, dispatcher, self.seat);
+                    seat::record_real_input(state, dispatcher, seat_id);
                 }
-                if !state.seats.contains(self.seat) {
+                if !state.seats.contains(seat_id) {
                     return Ok(());
                 }
-                let Some(focus) = state.seats[self.seat].keyboard_focus() else {
+                let Some(focus) = state.seats[seat_id].keyboard_focus() else {
                     return Ok(());
                 };
-                let held = state.seats[self.seat].keyboard.pressed_keys();
-                let modifiers = state.seats[self.seat].keyboard.modifiers();
+                let held = state.seats[seat_id].keyboard.pressed_keys();
+                let modifiers = state.seats[seat_id].keyboard.modifiers();
                 seat::ensure_client_keymap(
-                    state, dispatcher, self.seat, focus, keymap, held, modifiers,
+                    state, dispatcher, seat_id, focus, keymap, held, modifiers,
                 );
-                if pressed {
-                    self.pressed.insert(key);
-                } else {
-                    self.pressed.remove(&key);
+                {
+                    let obj = this.ref_mut(state);
+                    if pressed {
+                        obj.pressed.insert(key);
+                    } else {
+                        obj.pressed.remove(&key);
+                    }
                 }
-                let serial = state.seats[self.seat].next_serial();
+                let serial = state.seats[seat_id].next_serial();
                 seat::dispatch_client_event(
                     dispatcher,
-                    self.seat,
+                    seat_id,
                     focus.client_id(),
                     seat::SeatClientEvent::KeyboardKey {
                         serial,
@@ -206,25 +234,30 @@ impl Object for ZwpVirtualKeyboardV1 {
                 );
             }
             Modifiers { mods_depressed, mods_latched, mods_locked, group } => {
-                let Some(keymap) = self.keymap.clone() else {
-                    self.keymap_error(
-                        client,
-                        dispatcher,
-                        "zwp_virtual_keyboard_v1.modifiers requires a keymap",
-                    );
-                    return Ok(());
+                let (keymap, seat_id) = {
+                    let obj = this.rref(state);
+                    let Some(keymap) = obj.keymap.clone() else {
+                        Self::keymap_error(
+                            this,
+                            client,
+                            dispatcher,
+                            "zwp_virtual_keyboard_v1.modifiers requires a keymap",
+                        );
+                        return Ok(());
+                    };
+                    (keymap, obj.seat)
                 };
-                if !state.seats.contains(self.seat) {
+                if !state.seats.contains(seat_id) {
                     return Ok(());
                 }
-                let Some(focus) = state.seats[self.seat].keyboard_focus() else {
+                let Some(focus) = state.seats[seat_id].keyboard_focus() else {
                     return Ok(());
                 };
-                let held = state.seats[self.seat].keyboard.pressed_keys();
+                let held = state.seats[seat_id].keyboard.pressed_keys();
                 seat::ensure_client_keymap(
                     state,
                     dispatcher,
-                    self.seat,
+                    seat_id,
                     focus,
                     keymap,
                     held,
@@ -235,10 +268,10 @@ impl Object for ZwpVirtualKeyboardV1 {
                         group,
                     },
                 );
-                let serial = state.seats[self.seat].next_serial();
+                let serial = state.seats[seat_id].next_serial();
                 seat::dispatch_client_event(
                     dispatcher,
-                    self.seat,
+                    seat_id,
                     focus.client_id(),
                     seat::SeatClientEvent::KeyboardModifiers {
                         serial,
@@ -250,23 +283,29 @@ impl Object for ZwpVirtualKeyboardV1 {
                 );
             }
             Destroy => {
-                self.release_pressed(state, dispatcher);
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                Self::release_pressed(this, state, dispatcher);
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
-        let _ = self.version;
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
+        this: Resolved<Self::Id>,
         _client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        self.release_pressed(state, dispatcher);
+        Self::release_pressed(this, state, dispatcher);
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwpVirtualKeyboardV1);
 
 /// Reads the keymap into owned memory. The fd is never mapped: a client can
 /// shrink its file at any time, and touching a mapping past the end of the
@@ -328,12 +367,13 @@ mod tests {
     use crate::{
         clients::{Arguments, Client, ClientAction, ClientId, RawRequest},
         input::SurfaceFocus,
-        object::{Object, RequestResult},
+        object::RequestResult,
         protocol_generated::{
-            wl_display, wl_keyboard, WlSeatId, WlSurfaceId, ZwpVirtualKeyboardManagerV1Id,
+            wl_display, wl_keyboard, WaylandId, WlSeatId, WlSurfaceId,
+            ZwpVirtualKeyboardManagerV1Id,
         },
         runner::{Dispatcher, Model},
-        state::{ObjectId, State},
+        state::State,
         test_support::state_for_tests,
         wayland_objects::{
             wl_keyboard::WlKeyboard, wl_seat::WlSeat, wl_surface::WlSurface,
@@ -429,18 +469,17 @@ xkb_symbols "(unnamed)" {
         words: &[u32],
         fd: Option<OwnedFd>,
     ) -> RequestResult {
-        let object = client
-            .object_id_for_wayland(wire_id)
-            .unwrap_or_else(|| panic!("missing object {wire_id}"));
         let mut fds = fd.into_iter().collect::<VecDeque<_>>();
         let mut request = request(wire_id, request_id, words);
         request.fds = Some(&mut fds);
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(wire_id.into());
-        state
-            .objects
-            .grab(object)
-            .on(client, state, request, &mut client_dispatcher)
+        client.dispatch_request_for_tests(
+            WaylandId::from(wire_id),
+            state,
+            request,
+            &mut client_dispatcher,
+        )
     }
 
     fn drain(client: &mut Client, state: &mut State, dispatcher: &mut Dispatcher) {
