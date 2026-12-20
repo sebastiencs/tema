@@ -182,12 +182,12 @@ impl OutputPipeline {
         self.core.waiting_for_flip_since
     }
 
-    pub(super) fn set_in_flight_releases(&mut self, releases: Vec<DeferredRelease>) {
-        self.core.in_flight_releases = releases;
+    pub(super) fn extend_in_flight_releases(&mut self, releases: Vec<DeferredRelease>) {
+        self.core.extend_in_flight_releases(releases);
     }
 
     pub(super) fn take_in_flight_releases(&mut self) -> Vec<DeferredRelease> {
-        std::mem::take(&mut self.core.in_flight_releases)
+        self.core.take_in_flight_releases()
     }
 
     pub(super) fn allocate_submission_id(&mut self) -> u64 {
@@ -283,9 +283,28 @@ impl OutputPipelineCore {
     }
 
     fn mark_render_failed(&mut self) {
+        match self.in_flight_frame.take() {
+            Some(SubmittedFrame::DirectScanout { framebuffer, cursor_slot, .. }) => {
+                self.displayed_external_fb = Some(framebuffer);
+                if self.displayed_cursor_slot.is_none() {
+                    self.displayed_cursor_slot =
+                        cursor_slot.or_else(|| self.retiring_cursor_slot.take());
+                }
+            }
+            Some(SubmittedFrame::Composited { cursor_slot, .. }) => {
+                if self.displayed_cursor_slot.is_none() {
+                    self.displayed_cursor_slot =
+                        cursor_slot.or_else(|| self.retiring_cursor_slot.take());
+                }
+            }
+            None => {
+                if self.displayed_cursor_slot.is_none() {
+                    self.displayed_cursor_slot = self.retiring_cursor_slot.take();
+                }
+            }
+        }
         self.phase = PipelinePhase::Idle;
         self.force_full_redraw = true;
-        self.in_flight_frame = None;
         self.waiting_for_flip_since = None;
         self.submitted_damage_through = None;
     }
@@ -377,6 +396,14 @@ impl OutputPipelineCore {
         &self.last_scene
     }
 
+    fn extend_in_flight_releases(&mut self, releases: Vec<DeferredRelease>) {
+        self.in_flight_releases.extend(releases);
+    }
+
+    fn take_in_flight_releases(&mut self) -> Vec<DeferredRelease> {
+        std::mem::take(&mut self.in_flight_releases)
+    }
+
     fn is_waiting_for_flip(&self) -> bool {
         matches!(self.phase, PipelinePhase::WaitingForFlip)
     }
@@ -464,9 +491,30 @@ impl OutputPipelineCore {
         self.phase = PipelinePhase::Idle;
         self.waiting_for_flip_since = None;
         let Some(in_flight) = self.in_flight_frame.take() else {
+            if self.displayed_cursor_slot.is_none() {
+                self.displayed_cursor_slot = self.retiring_cursor_slot.take();
+            }
             return (Vec::new(), None);
         };
-        super::submitted_frame_feedbacks_for_discard(in_flight)
+        match in_flight {
+            SubmittedFrame::Composited { submission, damage_blob, cursor_slot, .. } => {
+                if self.displayed_cursor_slot.is_none() {
+                    self.displayed_cursor_slot =
+                        cursor_slot.or_else(|| self.retiring_cursor_slot.take());
+                }
+                (submission.presentation_feedbacks, damage_blob)
+            }
+            SubmittedFrame::DirectScanout { submission, framebuffer, cursor_slot } => {
+                // Park the in-flight scanout fb so we never RMFB a framebuffer KMS may
+                // still be scanning out across VT quiesce or resume.
+                self.displayed_external_fb = Some(framebuffer);
+                if self.displayed_cursor_slot.is_none() {
+                    self.displayed_cursor_slot =
+                        cursor_slot.or_else(|| self.retiring_cursor_slot.take());
+                }
+                (submission.presentation_feedbacks, None)
+            }
+        }
     }
 }
 
@@ -697,5 +745,93 @@ mod tests {
         assert_eq!(completed.submission.id, 7);
         assert_eq!(core.phase(), PipelinePhase::Idle);
         assert_eq!(core.in_flight_submission_id(), None);
+    }
+
+    fn test_release(buffer_id: u32) -> DeferredRelease {
+        DeferredRelease {
+            buffer: crate::clients::Resolved::new(
+                crate::clients::ClientId::from_raw(1),
+                crate::protocol_generated::WlBufferId::from(buffer_id),
+                crate::state::ObjectId::from(buffer_id as usize),
+            ),
+            release: crate::sync::ReleasePoint::None,
+            release_callbacks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn discard_in_flight_preserves_displayed_cursor_slot_from_in_flight_and_retiring() {
+        let mut with_in_flight_slot =
+            OutputPipelineCore { displayed_cursor_slot: Some(0), ..Default::default() };
+        with_in_flight_slot.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 0,
+            damage: DamageRegion::new(),
+            submission: test_submission(1),
+            damage_blob: Some(99),
+            cursor_slot: Some(1),
+        });
+        assert_eq!(with_in_flight_slot.displayed_cursor_slot, None);
+        assert_eq!(with_in_flight_slot.retiring_cursor_slot, Some(0));
+        let (_, blob) = with_in_flight_slot.take_in_flight_presentation_feedbacks_for_discard();
+        assert_eq!(blob, Some(99));
+        assert_eq!(with_in_flight_slot.displayed_cursor_slot, Some(1));
+        assert_eq!(with_in_flight_slot.phase(), PipelinePhase::Idle);
+
+        let mut with_retiring_slot =
+            OutputPipelineCore { displayed_cursor_slot: Some(0), ..Default::default() };
+        with_retiring_slot.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 0,
+            damage: DamageRegion::new(),
+            submission: test_submission(2),
+            damage_blob: None,
+            cursor_slot: None,
+        });
+        assert_eq!(with_retiring_slot.displayed_cursor_slot, None);
+        assert_eq!(with_retiring_slot.retiring_cursor_slot, Some(0));
+        let _ = with_retiring_slot.take_in_flight_presentation_feedbacks_for_discard();
+        assert_eq!(with_retiring_slot.displayed_cursor_slot, Some(0));
+        assert_eq!(with_retiring_slot.retiring_cursor_slot, None);
+        assert_eq!(with_retiring_slot.phase(), PipelinePhase::Idle);
+    }
+
+    #[test]
+    fn extend_in_flight_releases_accumulates_across_failed_attempts() {
+        let mut core = OutputPipelineCore::default();
+        core.extend_in_flight_releases(vec![test_release(10)]);
+        core.extend_in_flight_releases(vec![test_release(20), test_release(30)]);
+
+        let taken = core.take_in_flight_releases();
+        assert_eq!(taken.len(), 3);
+        assert_eq!(taken[0].buffer.wayland_id(), crate::protocol_generated::WlBufferId::from(10));
+        assert_eq!(taken[1].buffer.wayland_id(), crate::protocol_generated::WlBufferId::from(20));
+        assert_eq!(taken[2].buffer.wayland_id(), crate::protocol_generated::WlBufferId::from(30));
+        assert!(core.take_in_flight_releases().is_empty());
+    }
+
+    #[test]
+    fn mark_render_failed_restores_retiring_cursor_slot_when_displayed_is_none() {
+        let mut core = OutputPipelineCore {
+            displayed_cursor_slot: None,
+            retiring_cursor_slot: Some(0),
+            phase: PipelinePhase::WaitingForFlip,
+            ..Default::default()
+        };
+        core.mark_render_failed();
+        assert_eq!(core.displayed_cursor_slot, Some(0));
+        assert_eq!(core.retiring_cursor_slot, None);
+        assert_eq!(core.phase(), PipelinePhase::Idle);
+
+        let mut submitted =
+            OutputPipelineCore { displayed_cursor_slot: Some(0), ..Default::default() };
+        submitted.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 1,
+            damage: DamageRegion::new(),
+            submission: test_submission(3),
+            damage_blob: None,
+            cursor_slot: Some(1),
+        });
+        submitted.mark_render_failed();
+        assert_eq!(submitted.displayed_cursor_slot, Some(1));
+        assert_eq!(submitted.phase(), PipelinePhase::Idle);
     }
 }

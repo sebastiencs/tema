@@ -1912,6 +1912,7 @@ struct SubmittedFrameRegistration {
     zero_copy: bool,
     presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
     async_flip: bool,
+    is_modeset: bool,
 }
 
 impl DrmOutput {
@@ -2082,19 +2083,6 @@ impl DrmOutput {
 
     fn queue_pending_damage(&mut self, rect: RectI) {
         self.pipeline.queue_pending_damage(rect);
-    }
-}
-
-fn submitted_frame_feedbacks_for_discard(
-    in_flight: SubmittedFrame,
-) -> (Vec<SubmissionPresentationFeedback>, Option<u64>) {
-    match in_flight {
-        SubmittedFrame::Composited { submission, damage_blob, .. } => {
-            (submission.presentation_feedbacks, damage_blob)
-        }
-        SubmittedFrame::DirectScanout { submission, .. } => {
-            (submission.presentation_feedbacks, None)
-        }
     }
 }
 
@@ -4598,6 +4586,7 @@ impl Drm {
                             zero_copy: false,
                             presentation_feedbacks,
                             async_flip: true,
+                            is_modeset: false,
                         });
                     }
                     Err(error) => self.note_async_flip_rejected(drm_crtc_id, &error),
@@ -4839,6 +4828,8 @@ impl Drm {
                         zero_copy: false,
                         presentation_feedbacks,
                         async_flip: false,
+                        is_modeset: commit_flags
+                            .contains(control::AtomicCommitFlags::ALLOW_MODESET),
                     });
                 }
                 Err(error) => {
@@ -4975,6 +4966,7 @@ impl Drm {
                         zero_copy: true,
                         presentation_feedbacks,
                         async_flip: true,
+                        is_modeset: false,
                     });
                 }
                 Err(error) => self.note_async_flip_rejected(drm_crtc_id, &error),
@@ -5097,6 +5089,7 @@ impl Drm {
             zero_copy: true,
             presentation_feedbacks,
             async_flip: false,
+            is_modeset: scanout_flags.contains(control::AtomicCommitFlags::ALLOW_MODESET),
         })
     }
 
@@ -7237,12 +7230,15 @@ pub fn discard_backend_presentation_feedbacks(
     drm_id: DrmId,
     dispatcher: &mut Dispatcher,
 ) {
-    let discarded_damage_blobs = {
+    let (discarded_damage_blobs, in_flight_releases) = {
         let drm = state.drm.get_mut(drm_id);
-        drm.outputs
-            .values_mut()
-            .map(|output| output.take_in_flight_presentation_feedbacks_for_discard().1)
-            .collect::<Vec<_>>()
+        let mut blobs = Vec::with_capacity(drm.outputs.len());
+        let mut releases = Vec::new();
+        for output in drm.outputs.values_mut() {
+            releases.extend(output.pipeline.take_in_flight_releases());
+            blobs.push(output.take_in_flight_presentation_feedbacks_for_discard().1);
+        }
+        (blobs, releases)
     };
     let output_ids = state.output_ids_for_backend(BackendOutputRef::new(drm_id));
     let mut discarded_feedbacks = Vec::new();
@@ -7255,10 +7251,12 @@ pub fn discard_backend_presentation_feedbacks(
             let _ = drm.fd.destroy_property_blob(blob);
         }
     }
-    if discarded_feedbacks.is_empty() {
-        return;
+    for release in in_flight_releases {
+        release.resolve(state, dispatcher);
     }
-    PresentationSubsystem::dispatch_discarded(dispatcher, &discarded_feedbacks);
+    if !discarded_feedbacks.is_empty() {
+        PresentationSubsystem::dispatch_discarded(dispatcher, &discarded_feedbacks);
+    }
 }
 
 impl Model for VisualAnimationPump {
@@ -7965,7 +7963,6 @@ impl DrmOutputModel {
                 OutputSchedulerAction::RenderAttempted { started: true },
             );
             let planner_started_at = Instant::now();
-            let watchdog_deadline = flip_watchdog_deadline_for_output(state, self.output_id);
             if crate::capture::output_capture_pending(state, self.output_id) {
                 let drm = state.drm.get_mut(self.drm_id);
                 if let Some(output) = drm.output_mut(drm_crtc_id) {
@@ -8085,7 +8082,7 @@ impl DrmOutputModel {
             drm.output_mut(drm_crtc_id)
                 .unwrap()
                 .pipeline
-                .set_in_flight_releases(deferred_releases);
+                .extend_in_flight_releases(deferred_releases);
             drm.output_mut(drm_crtc_id)
                 .unwrap()
                 .cursor_animation_delay_msec = cursor_animation_delay_msec;
@@ -8151,6 +8148,11 @@ impl DrmOutputModel {
                                 crate::commit_gate::LatchKind::Hard
                             },
                             dispatcher,
+                        );
+                        let watchdog_deadline = flip_watchdog_deadline_for_output(
+                            &state.outputs,
+                            self.output_id,
+                            registration.is_modeset,
                         );
                         dispatcher.dispatch_to(
                             output_scheduler_id(self.output_id),
@@ -8441,6 +8443,11 @@ impl DrmOutputModel {
                                         },
                                         dispatcher,
                                     );
+                                    let watchdog_deadline = flip_watchdog_deadline_for_output(
+                                        &state.outputs,
+                                        self.output_id,
+                                        registration.is_modeset,
+                                    );
                                     dispatcher.dispatch_to(
                                         output_scheduler_id(self.output_id),
                                         OutputSchedulerAction::PipelineBlocked {
@@ -8458,11 +8465,6 @@ impl DrmOutputModel {
                                     );
                                     drm.clear_cursor_plane_slots(drm_crtc_id);
                                     drm.output_mut(drm_crtc_id).unwrap().mark_render_failed();
-                                    let failed_releases = drm
-                                        .output_mut(drm_crtc_id)
-                                        .unwrap()
-                                        .pipeline
-                                        .take_in_flight_releases();
                                     discard_frame_for_timeline(
                                         dispatcher,
                                         &[crate::scheduler::presentation::DiscardedFeedback {
@@ -8495,7 +8497,7 @@ impl DrmOutputModel {
                                         "Could not submit DRM frame after software cursor fallback: {:?}",
                                         fallback_error
                                     );
-                                    Some(failed_releases)
+                                    None
                                 }
                             }
                         } else {
@@ -8513,11 +8515,6 @@ impl DrmOutputModel {
                                 .unwrap()
                                 .note_cursor_plane_failure();
                             drm.output_mut(drm_crtc_id).unwrap().mark_render_failed();
-                            let failed_releases = drm
-                                .output_mut(drm_crtc_id)
-                                .unwrap()
-                                .pipeline
-                                .take_in_flight_releases();
                             discard_frame_for_timeline(
                                 dispatcher,
                                 &[crate::scheduler::presentation::DiscardedFeedback {
@@ -8543,7 +8540,7 @@ impl DrmOutputModel {
                                 }
                             }
                             log::error!("Could not submit DRM frame: {:?}", error);
-                            Some(failed_releases)
+                            None
                         }
                     } else {
                         dispatch_gamma_control_failed_if_pending(
@@ -8553,11 +8550,6 @@ impl DrmOutputModel {
                             dispatcher,
                         );
                         drm.output_mut(drm_crtc_id).unwrap().mark_render_failed();
-                        let failed_releases = drm
-                            .output_mut(drm_crtc_id)
-                            .unwrap()
-                            .pipeline
-                            .take_in_flight_releases();
                         discard_frame_for_timeline(
                             dispatcher,
                             &[crate::scheduler::presentation::DiscardedFeedback {
@@ -8583,7 +8575,7 @@ impl DrmOutputModel {
                             }
                         }
                         log::error!("Could not submit DRM frame: {:?}", error);
-                        Some(failed_releases)
+                        None
                     }
                 } else {
                     let registration = submit_result.expect("submit result already checked");
@@ -8624,6 +8616,11 @@ impl DrmOutputModel {
                             crate::commit_gate::LatchKind::Hard
                         },
                         dispatcher,
+                    );
+                    let watchdog_deadline = flip_watchdog_deadline_for_output(
+                        &state.outputs,
+                        self.output_id,
+                        registration.is_modeset,
                     );
                     dispatcher.dispatch_to(
                         output_scheduler_id(self.output_id),
@@ -8772,37 +8769,33 @@ impl DrmOutputModel {
         let Some(drm_crtc_id) = state.output_crtc_id(self.output_id) else {
             return;
         };
-        let (releases, damage_blob) = {
-            let drm = state.drm.get_mut(self.drm_id);
-            let output = drm.output_mut(drm_crtc_id).unwrap();
-            let releases = output.pipeline.take_in_flight_releases();
-            let (_, damage_blob) = output.take_in_flight_presentation_feedbacks_for_discard();
-            (releases, damage_blob)
+        let Some(output) = state
+            .drm
+            .try_get(self.drm_id)
+            .and_then(|drm| drm.output(drm_crtc_id))
+        else {
+            return;
         };
-        for release in releases {
-            release.resolve(state, dispatcher);
+        if !output.pipeline.is_waiting_for_flip() {
+            return;
         }
-        let discarded = state.presentation.discard_timeline(self.output_id);
+        let submission_id = output.in_flight_submission_id();
+        let elapsed = output
+            .pipeline
+            .waiting_for_flip_since()
+            .map(|t| t.elapsed());
         log::warn!(
-            "flip watchdog fired for output {:?}; discarding in-flight submission and retrying",
-            self.output_id
+            "flip watchdog fired for output {:?} (submission {:?}, elapsed {:?}); flip still pending, keeping pipeline blocked waiting for KMS completion",
+            self.output_id,
+            submission_id,
+            elapsed,
         );
-        discard_frame_for_timeline(
-            dispatcher,
-            &discarded,
-            damage_blob,
-            |blob| {
-                let drm = state.drm.get(self.drm_id);
-                let _ = drm.fd.destroy_property_blob(blob);
-            },
-            |dispatcher, completion| {
-                dispatcher.dispatch_to(
-                    output_scheduler_id(self.output_id),
-                    OutputSchedulerAction::FrameCompleted(completion),
-                );
+        dispatcher.dispatch_to(
+            output_scheduler_id(self.output_id),
+            OutputSchedulerAction::PipelineBlocked {
+                watchdog_deadline: Instant::now() + MODESET_FLIP_WATCHDOG_FLOOR,
             },
         );
-        resync_power_after_flip(state, dispatcher, self.drm_id, self.output_id);
     }
 
     /// Make the CRTC match `Output::powered`. See `output_power::power_step`.
@@ -9496,17 +9489,29 @@ fn scene_order(scene: &[SceneItemState]) -> Vec<SceneItemKey> {
     scene.iter().map(|item| item.key).collect()
 }
 
-fn flip_watchdog_deadline_for_output(state: &State, output_id: OutputId) -> Instant {
-    let refresh_millihz = state
-        .outputs
+const MODESET_FLIP_WATCHDOG_FLOOR: Duration = Duration::from_millis(2_000);
+
+fn flip_watchdog_duration(refresh_millihz: u64, is_modeset: bool) -> Duration {
+    let interval_ns =
+        if refresh_millihz == 0 { 16_666_667 } else { 1_000_000_000_000u64 / refresh_millihz };
+    let base = Duration::from_nanos(interval_ns.saturating_mul(4)).max(Duration::from_millis(50));
+    if is_modeset {
+        base.max(MODESET_FLIP_WATCHDOG_FLOOR)
+    } else {
+        base
+    }
+}
+
+fn flip_watchdog_deadline_for_output(
+    outputs: &crate::indexmap::IndexMap<OutputId, crate::state::Output>,
+    output_id: OutputId,
+    is_modeset: bool,
+) -> Instant {
+    let refresh_millihz = outputs
         .try_get(output_id)
         .map(|output| output.current_mode.refresh_millihz.max(0) as u64)
         .unwrap_or(60_000);
-    let interval_ns =
-        if refresh_millihz == 0 { 16_666_667 } else { 1_000_000_000_000u64 / refresh_millihz };
-    let watchdog =
-        Duration::from_nanos(interval_ns.saturating_mul(4)).max(Duration::from_millis(50));
-    Instant::now() + watchdog
+    Instant::now() + flip_watchdog_duration(refresh_millihz, is_modeset)
 }
 
 fn classify_cursor_output_visibility(
@@ -14952,20 +14957,20 @@ mod presentation_timing_tests {
             cursor_theme_pixels, cursor_upload_reuses_cached, direct_scanout_blocked,
             dropped_in_fence_wait, effect_transition_requires_full_redraw,
             einval_counts_as_content_type_rejection, find_cursor_slot_index_for_key,
-            hdr_property_update, import_cursor_render_target, log_async_flip_rejection,
-            mode_blob_replaced, multiplier_hides_opaque_region, optional_plane_attempts,
-            pending_modeset_scope, primary_plane_geometry, rejected_explicit_kms_sync,
-            render_buffer_commit_flags, render_commit_attempts,
+            flip_watchdog_duration, hdr_property_update, import_cursor_render_target,
+            log_async_flip_rejection, mode_blob_replaced, multiplier_hides_opaque_region,
+            optional_plane_attempts, pending_modeset_scope, primary_plane_geometry,
+            rejected_explicit_kms_sync, render_buffer_commit_flags, render_commit_attempts,
             render_planner::select_presentation_output_for_scene, request_active_output_for_seat,
             request_output, request_outputs_for_rects, retired_mode_blob, rgba_to_drm_argb8888,
             scene_item_requires_compositor_compositing, select_cursor_upload_slot,
-            submitted_frame_feedbacks_for_discard, surface_allows_direct_scanout, AsyncFencePlan,
-            AsyncFlipBlock, AsyncFlipGate, AsyncFlipStep, CommittedCursor, ContentTypeWrite,
-            CursorBufferAllocation, CursorPlaneContentKey, CursorSurfaceContentKey, Duration,
-            Instant, Modifier, OutputSubmission, PendingModesetScope, ProgrammedHdr,
-            RecordedCursor, RenderSyncMode, SceneItem, SceneItemContentKey, SceneItemKey,
-            SceneItemMask, SceneItemState, SubmissionPresentationFeedback, SubmittedFrame,
-            ARGB8888, CONTENT_TYPE_WRITE_INTERVAL, CURSOR_CLEAR, DRM_CONTENT_TYPE_NO_DATA,
+            surface_allows_direct_scanout, AsyncFencePlan, AsyncFlipBlock, AsyncFlipGate,
+            AsyncFlipStep, CommittedCursor, ContentTypeWrite, CursorBufferAllocation,
+            CursorPlaneContentKey, CursorSurfaceContentKey, Duration, Instant, Modifier,
+            PendingModesetScope, ProgrammedHdr, RecordedCursor, RenderSyncMode, SceneItem,
+            SceneItemContentKey, SceneItemKey, SceneItemMask, SceneItemState,
+            SubmissionPresentationFeedback, ARGB8888, CONTENT_TYPE_WRITE_INTERVAL, CURSOR_CLEAR,
+            DRM_CONTENT_TYPE_NO_DATA, MODESET_FLIP_WATCHDOG_FLOOR,
         },
         crate::{
             clients::{ClientId, Resolved},
@@ -14977,7 +14982,7 @@ mod presentation_timing_tests {
             render::{mock::MockRenderer, FrameElement, RenderCompletion},
             runner::Dispatcher,
             scheduler::{output_scheduler_id, OutputSchedulerAction, RequestFrameReason},
-            state::{BackendOutputRef, DrmId, FractionalScale, ObjectId, OutputId},
+            state::{BackendOutputRef, DrmId, FractionalScale, ObjectId},
             test_support::{state_for_tests, test_output},
             transform::{self, OutputPresentationTransform},
             wayland_objects::{
@@ -14987,18 +14992,6 @@ mod presentation_timing_tests {
         },
         std::{collections::BTreeSet, os::fd::OwnedFd},
     };
-
-    fn submission_feedback(id: u32, version: u32) -> SubmissionPresentationFeedback {
-        SubmissionPresentationFeedback {
-            feedback: crate::clients::Resolved::new(
-                ClientId::from_raw(1),
-                WpPresentationFeedbackId::from(id),
-                crate::state::ObjectId::from(id as usize),
-            ),
-            version,
-            surface: None,
-        }
-    }
 
     fn surface_feedback(id: u32, version: u32) -> SurfacePresentationFeedback {
         SurfacePresentationFeedback {
@@ -15076,32 +15069,14 @@ mod presentation_timing_tests {
     }
 
     #[test]
-    fn submitted_frame_discard_helper_returns_feedbacks() {
-        let frame = SubmittedFrame::Composited {
-            buffer_index: 0,
-            damage: DamageRegion::new(),
-            submission: OutputSubmission {
-                id: 7,
-                output_id: Some(OutputId::from(0usize)),
-                scene: Vec::new(),
-                frame_callback_surfaces: Vec::new(),
-                presentation_feedbacks: vec![submission_feedback(4, 2)],
-                zero_copy: false,
-                had_effects: false,
-                scene_build_duration: std::time::Duration::ZERO,
-                render_submit_duration: std::time::Duration::ZERO,
-                submitted_at: std::time::Instant::now(),
-                protected: false,
-                async_flip: false,
-            },
-            damage_blob: None,
-            cursor_slot: None,
-        };
+    fn flip_watchdog_duration_respects_modeset_floor() {
+        let normal_60hz = flip_watchdog_duration(60_000, false);
+        assert!(normal_60hz >= Duration::from_millis(50));
+        assert!(normal_60hz < Duration::from_millis(100));
 
-        let (feedbacks, blob) = submitted_frame_feedbacks_for_discard(frame);
-
-        assert_eq!(feedbacks, vec![submission_feedback(4, 2)]);
-        assert!(blob.is_none());
+        let modeset_60hz = flip_watchdog_duration(60_000, true);
+        assert!(modeset_60hz >= MODESET_FLIP_WATCHDOG_FLOOR);
+        assert_eq!(modeset_60hz, Duration::from_millis(2_000));
     }
 
     #[test]
