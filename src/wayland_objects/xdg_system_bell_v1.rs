@@ -3,13 +3,13 @@
 use std::time::Instant;
 
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, RequestResult},
+    object::{RequestResult, WaylandObject},
     protocol_generated::{
         xdg_system_bell_v1, Constants, NewId, WaylandId, WlSurfaceId, XdgSystemBellV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -45,13 +45,13 @@ pub struct XdgSystemBellV1 {
     id: XdgSystemBellV1Id,
 }
 
-impl Object for XdgSystemBellV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for XdgSystemBellV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -61,7 +61,12 @@ impl Object for XdgSystemBellV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             Ring { surface } => {
                 let window = match surface.to_opt() {
@@ -79,6 +84,8 @@ impl Object for XdgSystemBellV1 {
     }
 }
 
+crate::object::impl_object_for_wayland!(XdgSystemBellV1);
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -87,9 +94,10 @@ mod tests {
         clients::{Arguments, Client, ClientId, ClientManagerAction, RawRequest, Resolved},
         globals::{Global, Globals},
         ipc::IpcServerAction,
-        object::{Object, RequestResult},
-        protocol_generated::{Constants, NewId, WlSubsurfaceId, WlSurfaceId, XdgSystemBellV1Id},
-        state::ObjectId,
+        object::RequestResult,
+        protocol_generated::{
+            Constants, NewId, WaylandId, WlSubsurfaceId, WlSurfaceId, XdgSystemBellV1Id,
+        },
         test_support::{
             insert_window, insert_wl_subsurface_client1, state_for_tests,
             test_client_and_dispatcher,
@@ -167,16 +175,15 @@ mod tests {
 
     fn dispatch(
         fixture: &mut Fixture,
-        object: ObjectId,
-        wire_id: u32,
+        wire_id: WaylandId,
         request_id: u16,
         words: &[u32],
     ) -> RequestResult {
-        let request = request(wire_id, request_id, words);
+        let request = request(u32::from(wire_id), request_id, words);
         let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
-        client_dispatcher.set_requester_object_id_for_tests(wire_id.into());
-        fixture.state.objects.grab(object).on(
-            &mut fixture.client,
+        client_dispatcher.set_requester_object_id_for_tests(wire_id);
+        fixture.client.dispatch_request_for_tests(
+            wire_id,
             &mut fixture.state,
             request,
             &mut client_dispatcher,
@@ -184,8 +191,8 @@ mod tests {
     }
 
     fn ring(fixture: &mut Fixture, surface: u32) -> RequestResult {
-        let bell = fixture.bell.object_id();
-        dispatch(fixture, bell, 6, 1, &[surface])
+        let bell = fixture.bell.wayland_id().into();
+        dispatch(fixture, bell, 1, &[surface])
     }
 
     fn bells(fixture: &mut Fixture) -> Vec<Option<u64>> {

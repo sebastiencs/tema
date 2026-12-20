@@ -1,12 +1,12 @@
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{RequestResult, WaylandObject},
     protocol_generated::{
-        wl_display, xdg_activation_token_v1, Constants, WaylandId, WlSeatId, WlSurfaceId,
+        xdg_activation_token_v1, Constants, WaylandId, WlSeatId, WlSurfaceId,
         XdgActivationTokenV1Id,
     },
     seat::validate_activation_serial,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -45,13 +45,13 @@ impl XdgActivationTokenV1 {
     }
 }
 
-impl Object for XdgActivationTokenV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for XdgActivationTokenV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -61,39 +61,47 @@ impl Object for XdgActivationTokenV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             SetSerial { serial, seat } => {
-                if self.committed {
-                    self.already_used(dispatcher);
+                if this.rref(state).committed {
+                    this.rref(state).already_used(dispatcher);
                     return Ok(());
                 }
                 let seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
-                self.serial = Some(serial);
-                self.seat = Some(seat);
+                let token = this.ref_mut(state);
+                token.serial = Some(serial);
+                token.seat = Some(seat);
             }
             SetAppId { app_id } => {
-                if self.committed {
-                    self.already_used(dispatcher);
+                if this.rref(state).committed {
+                    this.rref(state).already_used(dispatcher);
                     return Ok(());
                 }
-                self.app_id = Some(app_id);
+                this.ref_mut(state).app_id = Some(app_id);
             }
             SetSurface { surface } => {
-                if self.committed {
-                    self.already_used(dispatcher);
+                if this.rref(state).committed {
+                    this.rref(state).already_used(dispatcher);
                     return Ok(());
                 }
                 let surface = client.resolve_or_disconnect(surface, state, dispatcher)?;
-                self.surface = Some(surface);
+                this.ref_mut(state).surface = Some(surface);
             }
             Commit => {
-                if self.committed {
-                    self.already_used(dispatcher);
-                    return Ok(());
+                {
+                    let token = this.ref_mut(state);
+                    if token.committed {
+                        token.already_used(dispatcher);
+                        return Ok(());
+                    }
+                    token.committed = true;
                 }
-                self.committed = true;
 
-                let tracked = match (&self.seat, &self.serial, &self.surface) {
+                let (seat, serial, surface, app_id) = {
+                    let token = this.rref(state);
+                    (token.seat, token.serial, token.surface, token.app_id.clone())
+                };
+                let tracked = match (seat, serial, surface) {
                     (Some(seat), Some(serial), Some(surface)) => {
-                        validate_activation_serial(state, client, *seat, *surface, *serial)
+                        validate_activation_serial(state, client, seat, surface, serial)
                     }
                     _ => false,
                 };
@@ -101,28 +109,34 @@ impl Object for XdgActivationTokenV1 {
                 let token = if tracked {
                     state.activation_tokens.issue_tracked(
                         client.client_id(),
-                        self.seat
-                            .and_then(|seat| crate::seats::seat_of_wl_seat(state, seat)),
-                        self.serial,
-                        self.surface,
-                        self.app_id.clone(),
+                        seat.and_then(|seat| crate::seats::seat_of_wl_seat(state, seat)),
+                        serial,
+                        surface,
+                        app_id,
                     )
                 } else {
                     log::debug!(
                         "rejecting activation token commit client={:?} seat={:?} serial={:?} surface={:?}",
                         client.client_id(),
-                        self.seat,
-                        self.serial,
-                        self.surface
+                        seat,
+                        serial,
+                        surface
                     );
                     state.activation_tokens.issue_untracked()
                 };
-                self.send_done(token, dispatcher);
+                this.rref(state).send_done(token, dispatcher);
             }
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(XdgActivationTokenV1);

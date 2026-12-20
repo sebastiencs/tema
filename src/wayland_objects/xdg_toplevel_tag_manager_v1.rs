@@ -1,14 +1,14 @@
 //! `xdg_toplevel_tag_manager_v1`. Tag and description are stored on the toplevel immediately.
 
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, RequestResult},
+    object::{RequestResult, WaylandObject},
     protocol_generated::{
         xdg_toplevel_tag_manager_v1, Constants, NewId, WaylandId, XdgToplevelId,
         XdgToplevelTagManagerV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -47,13 +47,13 @@ pub struct XdgToplevelTagManagerV1 {
     id: XdgToplevelTagManagerV1Id,
 }
 
-impl Object for XdgToplevelTagManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for XdgToplevelTagManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -63,7 +63,12 @@ impl Object for XdgToplevelTagManagerV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             SetToplevelTag { toplevel, tag } => {
                 let toplevel = client.resolve_or_disconnect(toplevel, state, dispatcher)?;
@@ -112,6 +117,8 @@ impl Object for XdgToplevelTagManagerV1 {
     }
 }
 
+crate::object::impl_object_for_wayland!(XdgToplevelTagManagerV1);
+
 #[cfg(test)]
 mod tests {
     use crate::{
@@ -119,7 +126,7 @@ mod tests {
         globals::{Global, Globals},
         input::SurfaceFocus,
         ipc::{snapshot, IpcServerAction},
-        object::{Object, RequestResult},
+        object::RequestResult,
         protocol_generated::{
             Constants, NewId, WaylandId, XdgSurfaceId, XdgToplevelId, XdgToplevelTagManagerV1Id,
             XdgWmBaseId,
@@ -187,11 +194,9 @@ mod tests {
                 .objects
                 .grab_object::<WlSurface>(root.object_id())
                 .set_xdg_surface_impl(xdg_surface);
-            state
-                .objects
-                .grab_object::<XdgSurface>(xdg_surface.object_id())
-                .on(
-                    &mut client,
+            client
+                .dispatch_request_for_tests(
+                    xdg_surface_id,
                     &mut state,
                     get_toplevel_request(xdg_surface_id, XdgToplevelId::from(TOPLEVEL)),
                     &mut client_dispatcher,
@@ -214,11 +219,11 @@ mod tests {
     }
 
     fn dispatch(fixture: &mut Fixture, request: RawRequest<'static>) -> RequestResult {
-        let manager = fixture.manager.object_id();
+        let manager = fixture.manager.wayland_id();
         let mut client_dispatcher = fixture.client.test_dispatcher(&mut fixture.dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(WaylandId::from(MANAGER));
-        fixture.state.objects.grab(manager).on(
-            &mut fixture.client,
+        fixture.client.dispatch_request_for_tests(
+            manager,
             &mut fixture.state,
             request,
             &mut client_dispatcher,

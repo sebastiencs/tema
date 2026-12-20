@@ -1,14 +1,14 @@
 //! `xdg_toplevel_drag_manager_v1`. One drag object per unused `wl_data_source`.
 
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, RequestResult},
+    object::{RequestResult, WaylandObject},
     protocol_generated::{
         xdg_toplevel_drag_manager_v1, Constants, NewId, WaylandId, WlDataSourceId,
         XdgToplevelDragManagerV1Id, XdgToplevelDragV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         wl_data_source::SourceUse, wl_display::WlDisplay, xdg_toplevel_drag_v1::XdgToplevelDragV1,
     },
@@ -55,13 +55,13 @@ impl XdgToplevelDragManagerV1 {
     }
 }
 
-impl Object for XdgToplevelDragManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for XdgToplevelDragManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -71,10 +71,15 @@ impl Object for XdgToplevelDragManagerV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetXdgToplevelDrag { id, data_source } => {
-                if !get_drag(self.id, client, state, dispatcher, id, data_source) {
+                if !get_drag(this.wayland_id(), client, state, dispatcher, id, data_source) {
                     return Ok(());
                 }
             }
@@ -82,6 +87,8 @@ impl Object for XdgToplevelDragManagerV1 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(XdgToplevelDragManagerV1);
 
 fn get_drag(
     manager: XdgToplevelDragManagerV1Id,

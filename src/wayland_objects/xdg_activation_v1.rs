@@ -1,13 +1,13 @@
 use crate::{
-    clients::{Client, ClientDispatcher, ClientManagerAction, RawRequest},
+    clients::{Client, ClientDispatcher, ClientManagerAction, RawRequest, Resolved},
     drm::{request_active_output, request_outputs_for_rect},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{RequestResult, WaylandObject},
     protocol_generated::{
         wl_display, xdg_activation_v1, Constants, NewId, WaylandId, XdgActivationV1Id,
     },
     seat::{resolve_activation_target, set_keyboard_focus_from_surface},
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{wl_display::WlDisplay, xdg_activation_token_v1::XdgActivationTokenV1},
 };
 
@@ -48,13 +48,13 @@ impl XdgActivationV1 {
     }
 }
 
-impl Object for XdgActivationV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for XdgActivationV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -64,7 +64,12 @@ impl Object for XdgActivationV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetActivationToken { id } => {
                 client.insert_object(state, XdgActivationTokenV1::new(id));
@@ -121,20 +126,22 @@ impl Object for XdgActivationV1 {
     }
 }
 
+crate::object::impl_object_for_wayland!(XdgActivationV1);
+
 #[cfg(test)]
 mod tests {
     use {
         super::{XdgActivationV1, XdgActivationV1Global},
         crate::{
             clients::{Client, ClientId, ClientManagerAction, RawEvent},
-            object::{Object, RequestResult},
+            object::RequestResult,
             protocol_generated::{
                 ext_workspace_handle_v1, Constants, ExtWorkspaceManagerV1Id, WlSeatId, WlSurfaceId,
                 XdgActivationTokenV1Id, XdgActivationV1Id,
             },
             runner::Dispatcher,
             seat::{handle_keyboard_key, set_keyboard_focus_from_surface},
-            state::{BackendOutputRef, DrmId, GrabbedObject, ObjectId, State, WorkspaceId},
+            state::{BackendOutputRef, DrmId, ObjectId, State, WorkspaceId},
             test_support::{
                 focus_for_surface, state_for_tests, test_client_and_dispatcher,
                 test_output_with_crtc_name,
@@ -266,13 +273,10 @@ mod tests {
         serial: u32,
     ) -> String {
         {
-            let mut manager = state
-                .objects
-                .grab_object::<XdgActivationV1>(client.object_id(manager_id));
             let mut client_dispatcher = client.test_dispatcher(dispatcher);
-            manager
-                .on(
-                    client,
+            client
+                .dispatch_request_for_tests(
+                    manager_id,
                     state,
                     get_activation_token_request(manager_id, token_id),
                     &mut client_dispatcher,
@@ -284,12 +288,9 @@ mod tests {
             set_serial_request(token_id, serial, seat_id),
             commit_request(token_id),
         ] {
-            let token = state.objects.grab_object::<
-                crate::wayland_objects::xdg_activation_token_v1::XdgActivationTokenV1,
-            >(client.object_id(token_id));
             let mut client_dispatcher = client.test_dispatcher(dispatcher);
-            token
-                .on(client, state, request, &mut client_dispatcher)
+            client
+                .dispatch_request_for_tests(token_id, state, request, &mut client_dispatcher)
                 .unwrap();
         }
         state.activation_tokens.first_token().unwrap()
@@ -303,12 +304,14 @@ mod tests {
         token: &str,
         target: WlSurfaceId,
     ) {
-        let mut manager = state
-            .objects
-            .grab_object::<XdgActivationV1>(client.object_id(manager_id));
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
-        manager
-            .on(client, state, activate_request(manager_id, token, target), &mut client_dispatcher)
+        client
+            .dispatch_request_for_tests(
+                manager_id,
+                state,
+                activate_request(manager_id, token, target),
+                &mut client_dispatcher,
+            )
             .unwrap();
     }
 
@@ -393,63 +396,47 @@ mod tests {
         let serial = state.seats.seat0.last_keyboard_trigger_serial().unwrap();
 
         {
-            let mut manager = state
-                .objects
-                .grab_object::<XdgActivationV1>(client.object_id(manager_id));
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            manager.on(
-                &mut client,
+            let _ = client.dispatch_request_for_tests(
+                manager_id,
                 &mut state,
                 get_activation_token_request(manager_id, token_id),
                 &mut client_dispatcher,
             );
         }
         {
-            let token = state
-                .objects
-                .grab_object::<crate::wayland_objects::xdg_activation_token_v1::XdgActivationTokenV1>(
-                    client.object_id(token_id),
-                );
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            token.on(
-                &mut client,
+            let _ = client.dispatch_request_for_tests(
+                token_id,
                 &mut state,
                 set_surface_request(token_id, requester_surface_id),
                 &mut client_dispatcher,
             );
         }
         {
-            let token = state
-                .objects
-                .grab_object::<crate::wayland_objects::xdg_activation_token_v1::XdgActivationTokenV1>(
-                    client.object_id(token_id),
-                );
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            token.on(
-                &mut client,
+            let _ = client.dispatch_request_for_tests(
+                token_id,
                 &mut state,
                 set_serial_request(token_id, serial, seat_id),
                 &mut client_dispatcher,
             );
         }
         {
-            let token = state
-                .objects
-                .grab_object::<crate::wayland_objects::xdg_activation_token_v1::XdgActivationTokenV1>(
-                    client.object_id(token_id),
-                );
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            token.on(&mut client, &mut state, commit_request(token_id), &mut client_dispatcher);
+            let _ = client.dispatch_request_for_tests(
+                token_id,
+                &mut state,
+                commit_request(token_id),
+                &mut client_dispatcher,
+            );
         }
 
         let token = state.activation_tokens.first_token().unwrap();
         {
-            let mut manager = state
-                .objects
-                .grab_object::<XdgActivationV1>(client.object_id(manager_id));
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            manager.on(
-                &mut client,
+            let _ = client.dispatch_request_for_tests(
+                manager_id,
                 &mut state,
                 activate_request(manager_id, &token, target_surface_id),
                 &mut client_dispatcher,
@@ -484,53 +471,40 @@ mod tests {
         insert_manager(&mut state, &mut client, manager_id);
         insert_seat(&mut state, &mut client, seat_id);
         {
-            let mut manager = state
-                .objects
-                .grab_object::<XdgActivationV1>(client.object_id(manager_id));
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            manager.on(
-                &mut client,
+            let _ = client.dispatch_request_for_tests(
+                manager_id,
                 &mut state,
                 get_activation_token_request(manager_id, token_id),
                 &mut client_dispatcher,
             );
         }
         {
-            let token = state
-                .objects
-                .grab_object::<crate::wayland_objects::xdg_activation_token_v1::XdgActivationTokenV1>(
-                    client.object_id(token_id),
-                );
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            token.on(
-                &mut client,
+            let _ = client.dispatch_request_for_tests(
+                token_id,
                 &mut state,
                 set_surface_request(token_id, surface_id),
                 &mut client_dispatcher,
             );
         }
         {
-            let token = state
-                .objects
-                .grab_object::<crate::wayland_objects::xdg_activation_token_v1::XdgActivationTokenV1>(
-                    client.object_id(token_id),
-                );
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            token.on(
-                &mut client,
+            let _ = client.dispatch_request_for_tests(
+                token_id,
                 &mut state,
                 set_serial_request(token_id, 9999, seat_id),
                 &mut client_dispatcher,
             );
         }
         {
-            let token = state
-                .objects
-                .grab_object::<crate::wayland_objects::xdg_activation_token_v1::XdgActivationTokenV1>(
-                    client.object_id(token_id),
-                );
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            token.on(&mut client, &mut state, commit_request(token_id), &mut client_dispatcher);
+            let _ = client.dispatch_request_for_tests(
+                token_id,
+                &mut state,
+                commit_request(token_id),
+                &mut client_dispatcher,
+            );
         }
 
         assert_eq!(state.activation_tokens.tracked_count(), 0);
@@ -572,62 +546,49 @@ mod tests {
         let serial = state.seats.seat0.last_keyboard_trigger_serial().unwrap();
 
         {
-            let mut manager = state
-                .objects
-                .grab_object::<XdgActivationV1>(client.object_id(manager_id));
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            manager.on(
-                &mut client,
+            let _ = client.dispatch_request_for_tests(
+                manager_id,
                 &mut state,
                 get_activation_token_request(manager_id, token_id),
                 &mut client_dispatcher,
             );
         }
         {
-            let token = state
-                .objects
-                .grab_object::<crate::wayland_objects::xdg_activation_token_v1::XdgActivationTokenV1>(
-                    client.object_id(token_id),
-                );
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            token.on(
-                &mut client,
+            let _ = client.dispatch_request_for_tests(
+                token_id,
                 &mut state,
                 set_surface_request(token_id, surface_id),
                 &mut client_dispatcher,
             );
         }
         {
-            let token = state
-                .objects
-                .grab_object::<crate::wayland_objects::xdg_activation_token_v1::XdgActivationTokenV1>(
-                    client.object_id(token_id),
-                );
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            token.on(
-                &mut client,
+            let _ = client.dispatch_request_for_tests(
+                token_id,
                 &mut state,
                 set_serial_request(token_id, serial, seat_id),
                 &mut client_dispatcher,
             );
         }
         {
-            let token = state
-                .objects
-                .grab_object::<crate::wayland_objects::xdg_activation_token_v1::XdgActivationTokenV1>(
-                    client.object_id(token_id),
-                );
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            token.on(&mut client, &mut state, commit_request(token_id), &mut client_dispatcher);
+            let _ = client.dispatch_request_for_tests(
+                token_id,
+                &mut state,
+                commit_request(token_id),
+                &mut client_dispatcher,
+            );
         }
         {
-            let token = state
-                .objects
-                .grab_object::<crate::wayland_objects::xdg_activation_token_v1::XdgActivationTokenV1>(
-                    client.object_id(token_id),
-                );
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            token.on(&mut client, &mut state, commit_request(token_id), &mut client_dispatcher);
+            let _ = client.dispatch_request_for_tests(
+                token_id,
+                &mut state,
+                commit_request(token_id),
+                &mut client_dispatcher,
+            );
         }
 
         assert_eq!(state.activation_tokens.tracked_count(), 1);
@@ -673,64 +634,48 @@ mod tests {
         let serial = state.seats.seat0.last_keyboard_trigger_serial().unwrap();
 
         {
-            let mut manager = state
-                .objects
-                .grab_object::<XdgActivationV1>(client.object_id(manager_id));
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            manager.on(
-                &mut client,
+            let _ = client.dispatch_request_for_tests(
+                manager_id,
                 &mut state,
                 get_activation_token_request(manager_id, token_id),
                 &mut client_dispatcher,
             );
         }
         {
-            let token = state
-                .objects
-                .grab_object::<crate::wayland_objects::xdg_activation_token_v1::XdgActivationTokenV1>(
-                    client.object_id(token_id),
-                );
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            token.on(
-                &mut client,
+            let _ = client.dispatch_request_for_tests(
+                token_id,
                 &mut state,
                 set_surface_request(token_id, requester_surface_id),
                 &mut client_dispatcher,
             );
         }
         {
-            let token = state
-                .objects
-                .grab_object::<crate::wayland_objects::xdg_activation_token_v1::XdgActivationTokenV1>(
-                    client.object_id(token_id),
-                );
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            token.on(
-                &mut client,
+            let _ = client.dispatch_request_for_tests(
+                token_id,
                 &mut state,
                 set_serial_request(token_id, serial, seat_id),
                 &mut client_dispatcher,
             );
         }
         {
-            let token = state
-                .objects
-                .grab_object::<crate::wayland_objects::xdg_activation_token_v1::XdgActivationTokenV1>(
-                    client.object_id(token_id),
-                );
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            token.on(&mut client, &mut state, commit_request(token_id), &mut client_dispatcher);
+            let _ = client.dispatch_request_for_tests(
+                token_id,
+                &mut state,
+                commit_request(token_id),
+                &mut client_dispatcher,
+            );
         }
 
         let token = state.activation_tokens.first_token().unwrap();
         assert!(state.activation_tokens.expire_now(&token));
         {
-            let mut manager = state
-                .objects
-                .grab_object::<XdgActivationV1>(client.object_id(manager_id));
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            manager.on(
-                &mut client,
+            let _ = client.dispatch_request_for_tests(
+                manager_id,
                 &mut state,
                 activate_request(manager_id, &token, target_surface_id),
                 &mut client_dispatcher,
@@ -778,12 +723,9 @@ mod tests {
             );
         }
         {
-            let mut manager = state
-                .objects
-                .grab_object::<XdgActivationV1>(client.object_id(manager_id));
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            manager.on(
-                &mut client,
+            let _ = client.dispatch_request_for_tests(
+                manager_id,
                 &mut state,
                 activate_request(manager_id, "does-not-exist", target_surface_id),
                 &mut client_dispatcher,
