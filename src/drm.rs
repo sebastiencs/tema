@@ -1988,6 +1988,7 @@ pub(crate) struct OutputSubmission {
     had_effects: bool,
     scene_build_duration: Duration,
     render_submit_duration: Duration,
+    pub commit_duration: Duration,
     submitted_at: Instant,
     /// Queuing this frame is not presentation. The flip completion is.
     protected: bool,
@@ -2097,6 +2098,7 @@ impl DrmOutput {
         had_effects: bool,
         scene_build_duration: Duration,
         render_submit_duration: Duration,
+        commit_duration: Duration,
         submitted_at: Instant,
         protected: bool,
         async_flip: bool,
@@ -2111,6 +2113,7 @@ impl DrmOutput {
             had_effects,
             scene_build_duration,
             render_submit_duration,
+            commit_duration,
             submitted_at,
             protected,
             async_flip,
@@ -4734,6 +4737,7 @@ impl Drm {
                     .output_mut(drm_crtc_id)
                     .unwrap()
                     .allocate_submission_id();
+                let commit_started_at = Instant::now();
                 match self.commit_async_primary_plane(
                     drm_crtc_id,
                     &primary_plane,
@@ -4751,7 +4755,9 @@ impl Drm {
                         );
                         let submitted_at = Instant::now();
                         let render_submit_duration =
-                            submitted_at.saturating_duration_since(render_started_at);
+                            commit_started_at.saturating_duration_since(render_started_at);
+                        let commit_duration =
+                            submitted_at.saturating_duration_since(commit_started_at);
                         let buffer_index = self.output(drm_crtc_id).unwrap().render_buffer_index();
                         let submission = self.output(drm_crtc_id).unwrap().build_submission(
                             submission_id,
@@ -4763,6 +4769,7 @@ impl Drm {
                             had_effects,
                             scene_build_duration,
                             render_submit_duration,
+                            commit_duration,
                             submitted_at,
                             protected,
                             true,
@@ -4934,6 +4941,7 @@ impl Drm {
                 .output_mut(drm_crtc_id)
                 .unwrap()
                 .allocate_submission_id();
+            let commit_started_at = Instant::now();
             let commit_result = self
                 .fd
                 .atomic_commit_tagged(commit_flags, changes, submission_id);
@@ -4944,7 +4952,8 @@ impl Drm {
                         .and_then(PropertyBlobGuard::disarm);
                     let submitted_at = Instant::now();
                     let render_submit_duration =
-                        submitted_at.saturating_duration_since(render_started_at);
+                        commit_started_at.saturating_duration_since(render_started_at);
+                    let commit_duration = submitted_at.saturating_duration_since(commit_started_at);
                     let content_type_landed = content_type_was_rejected(
                         content_type_einval,
                         (use_damage_clips, use_in_fence, use_content_type),
@@ -5017,6 +5026,7 @@ impl Drm {
                         had_effects,
                         scene_build_duration,
                         render_submit_duration,
+                        commit_duration,
                         submitted_at,
                         protected,
                         false,
@@ -5090,7 +5100,7 @@ impl Drm {
         presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
         mut cursor_plane: Option<CursorPlaneCandidate>,
         scene_build_duration: Duration,
-        render_started_at: Instant,
+        _render_started_at: Instant,
         async_flip: bool,
     ) -> std::io::Result<SubmittedFrameRegistration> {
         // One clock read for this scanout submission, shared by its async gate and colour changes.
@@ -5127,6 +5137,7 @@ impl Drm {
                 .output_mut(drm_crtc_id)
                 .unwrap()
                 .allocate_submission_id();
+            let commit_started_at = Instant::now();
             match self.commit_async_primary_plane(
                 drm_crtc_id,
                 &primary_plane,
@@ -5143,8 +5154,8 @@ impl Drm {
                         CommittedFramebufferKind::DirectScanout,
                     );
                     let submitted_at = Instant::now();
-                    let render_submit_duration =
-                        submitted_at.saturating_duration_since(render_started_at);
+                    let render_submit_duration = Duration::ZERO;
+                    let commit_duration = submitted_at.saturating_duration_since(commit_started_at);
                     let submission = self.output(drm_crtc_id).unwrap().build_submission(
                         submission_id,
                         output_id,
@@ -5155,6 +5166,7 @@ impl Drm {
                         false,
                         scene_build_duration,
                         render_submit_duration,
+                        commit_duration,
                         submitted_at,
                         false,
                         true,
@@ -5251,6 +5263,7 @@ impl Drm {
             .output_mut(drm_crtc_id)
             .unwrap()
             .allocate_submission_id();
+        let commit_started_at = Instant::now();
         if let Err(error) = self
             .fd
             .atomic_commit_tagged(scanout_flags, changes, submission_id)
@@ -5267,7 +5280,8 @@ impl Drm {
             CommittedFramebufferKind::DirectScanout,
         );
         let submitted_at = Instant::now();
-        let render_submit_duration = submitted_at.saturating_duration_since(render_started_at);
+        let render_submit_duration = Duration::ZERO;
+        let commit_duration = submitted_at.saturating_duration_since(commit_started_at);
         let submission = self.output(drm_crtc_id).unwrap().build_submission(
             submission_id,
             output_id,
@@ -5278,6 +5292,7 @@ impl Drm {
             false,
             scene_build_duration,
             render_submit_duration,
+            commit_duration,
             submitted_at,
             false,
             false,
@@ -9166,6 +9181,7 @@ impl DrmOutputModel {
                             render_submit_duration: completed_submission
                                 .submission
                                 .render_submit_duration,
+                            commit_duration: completed_submission.submission.commit_duration,
                             submitted_at: completed_submission.submission.submitted_at,
                         }
                     })

@@ -35,6 +35,7 @@ pub struct TimelineCompletedSubmission {
     pub damage_blob: Option<u64>,
     pub scene_build_duration: std::time::Duration,
     pub render_submit_duration: std::time::Duration,
+    pub commit_duration: std::time::Duration,
     pub submitted_at: std::time::Instant,
 }
 
@@ -121,6 +122,7 @@ where
             },
             scene_build_duration: completed_submission.scene_build_duration,
             render_submit_duration: completed_submission.render_submit_duration,
+            commit_duration: completed_submission.commit_duration,
             submit_to_present: Some(
                 presented
                     .as_ref()
@@ -209,6 +211,7 @@ mod tests {
                     damage_blob: None,
                     scene_build_duration: Duration::ZERO,
                     render_submit_duration: Duration::ZERO,
+                    commit_duration: Duration::ZERO,
                     submitted_at,
                 })
             },

@@ -20,6 +20,17 @@ use super::{
     FrameCompletionOutcome,
 };
 
+const MIN_TIMER_ARM_DURATION: Duration = Duration::from_nanos(1);
+
+fn one_shot_expiration(deadline: Instant, now: Instant) -> Expiration {
+    Expiration::OneShot(
+        deadline
+            .saturating_duration_since(now)
+            .max(MIN_TIMER_ARM_DURATION)
+            .into(),
+    )
+}
+
 #[derive(Clone, Debug)]
 pub struct OutputSchedulerSnapshot {
     pub clock: FrameClockStateSnapshot,
@@ -266,30 +277,23 @@ impl OutputScheduler {
         }
         let expiration = if self.blocked_on_pipeline {
             match self.flip_watchdog_deadline {
-                Some(deadline) => {
-                    let now = Instant::now();
-                    if deadline <= now {
-                        Expiration::OneShot(Duration::ZERO.into())
-                    } else {
-                        Expiration::OneShot(deadline.duration_since(now).into())
-                    }
-                }
+                Some(deadline) => one_shot_expiration(deadline, Instant::now()),
                 None => {
                     let _ = self.set_expiration(None);
                     return;
                 }
             }
         } else {
+            if !self.session_active {
+                let _ = self.set_expiration(None);
+                return;
+            }
             match self.clock.next_deadline() {
-                Some(deadline) => {
-                    let now = Instant::now();
-                    if deadline <= now {
-                        Expiration::OneShot(Duration::ZERO.into())
-                    } else {
-                        Expiration::OneShot(deadline.duration_since(now).into())
-                    }
+                Some(deadline) => one_shot_expiration(deadline, Instant::now()),
+                None => {
+                    let _ = self.set_expiration(None);
+                    return;
                 }
-                None => Expiration::OneShot(Duration::ZERO.into()),
             }
         };
         if let Err(error) = self.timer_fd.set(expiration, TimerSetTimeFlags::empty()) {
@@ -1151,5 +1155,60 @@ mod tests {
             )
         }));
         assert_eq!(scheduler.clock.mode(), FrameClockMode::Fixed);
+    }
+
+    #[test]
+    fn past_due_deadline_arms_timerfd_with_one_ns_floor() {
+        let now = Instant::now();
+        assert_eq!(
+            one_shot_expiration(now - Duration::from_millis(10), now),
+            Expiration::OneShot(MIN_TIMER_ARM_DURATION.into())
+        );
+
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output(
+            BackendOutputRef::new(DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "test-output",
+        ));
+        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut dispatcher = Dispatcher::default();
+        scheduler.blocked_on_pipeline = true;
+        scheduler.flip_watchdog_deadline = Some(Instant::now() - Duration::from_millis(10));
+        scheduler.arm_from_clock(&mut dispatcher);
+
+        let mut polls =
+            [nix::poll::PollFd::new(scheduler.timer_fd.as_fd(), nix::poll::PollFlags::POLLIN)];
+        assert!(nix::poll::poll(&mut polls, 50u16).expect("poll timerfd") > 0);
+
+        let mut buf = [0u8; 8];
+        let bytes = nix::unistd::read(&scheduler.timer_fd, &mut buf).expect("read timerfd");
+        assert_eq!(bytes, 8);
+        assert!(u64::from_ne_bytes(buf) >= 1);
+    }
+
+    #[test]
+    fn inactive_session_disarms_timerfd_even_with_immediate_pending_work() {
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output(
+            BackendOutputRef::new(DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "test-output",
+        ));
+        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut dispatcher = Dispatcher::default();
+        scheduler.session_active = false;
+        scheduler.clock.request_frame(RequestFrameReason::Explicit);
+        scheduler.arm_from_clock(&mut dispatcher);
+
+        assert!(scheduler.timer_fd.get().ok().flatten().is_none());
     }
 }

@@ -8,8 +8,6 @@ const DEFAULT_RENDER_BUDGET: Duration = Duration::from_millis(3);
 const DEFAULT_SUBMIT_BUDGET: Duration = Duration::from_millis(1);
 const DEFAULT_SAFETY_MARGIN: Duration = Duration::from_millis(1);
 const PRESENT_HISTORY_LIMIT: usize = 8;
-const SHORT_BUDGET_WINDOW: usize = 8;
-const LONG_BUDGET_WINDOW: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameClockMode {
@@ -65,6 +63,7 @@ pub struct PresentTiming {
     pub path: PresentPath,
     pub scene_build_duration: Duration,
     pub render_submit_duration: Duration,
+    pub commit_duration: Duration,
     pub submit_to_present: Option<Duration>,
 }
 
@@ -245,18 +244,15 @@ impl FrameClock {
                         .push(timing.scene_build_duration);
                     self.composited_render_submit_history
                         .push(timing.render_submit_duration);
-                    if let Some(submit_to_present) = timing.submit_to_present {
-                        self.composited_submit_history.push(submit_to_present);
-                    }
+                    self.composited_submit_history.push(timing.commit_duration);
                 }
                 PresentPath::DirectScanout => {
                     self.direct_scanout_scene_build_history
                         .push(timing.scene_build_duration);
                     self.direct_scanout_render_submit_history
                         .push(timing.render_submit_duration);
-                    if let Some(submit_to_present) = timing.submit_to_present {
-                        self.direct_scanout_submit_history.push(submit_to_present);
-                    }
+                    self.direct_scanout_submit_history
+                        .push(timing.commit_duration);
                 }
             }
             self.refresh_budgets_from_measurements();
@@ -443,15 +439,30 @@ impl FrameClock {
                 target_present = target_present.clamp(lower_bound, upper_bound);
             }
         }
-        let latest_submit_or_commit = target_present
-            .checked_sub(self.submit_budget + self.safety_margin)
-            .unwrap_or(now);
-        let latest_render_start = target_present
-            .checked_sub(self.render_budget + self.submit_budget + self.safety_margin)
-            .unwrap_or(now);
+        let submit_lead = self.clamped_submit_lead(cadence);
+        let render_lead = self.clamped_render_lead(cadence);
+        let latest_submit_or_commit = target_present.checked_sub(submit_lead).unwrap_or(now);
+        let latest_render_start = target_present.checked_sub(render_lead).unwrap_or(now);
         self.next_target_present = Some(target_present);
         self.latest_submit_or_commit = Some(latest_submit_or_commit);
         self.latest_render_start = Some(latest_render_start);
+    }
+
+    fn max_lead_for_cadence(cadence: Duration) -> Duration {
+        if cadence > Duration::from_millis(2) {
+            cadence.saturating_sub(Duration::from_millis(1))
+        } else {
+            Duration::from_nanos((cadence.as_nanos() * 3 / 4) as u64)
+        }
+    }
+
+    fn clamped_submit_lead(&self, cadence: Duration) -> Duration {
+        (self.submit_budget + self.safety_margin).min(Self::max_lead_for_cadence(cadence))
+    }
+
+    fn clamped_render_lead(&self, cadence: Duration) -> Duration {
+        (self.render_budget + self.submit_budget + self.safety_margin)
+            .min(Self::max_lead_for_cadence(cadence))
     }
 
     fn nominal_interval(&self) -> Duration {
@@ -507,33 +518,32 @@ impl FrameClock {
 
 #[derive(Clone, Debug)]
 struct RollingDurationHistory {
-    short: VecDeque<Duration>,
-    long: VecDeque<Duration>,
+    envelope: Option<Duration>,
 }
 
 impl RollingDurationHistory {
     fn new() -> Self {
-        Self {
-            short: VecDeque::with_capacity(SHORT_BUDGET_WINDOW),
-            long: VecDeque::with_capacity(LONG_BUDGET_WINDOW),
-        }
+        Self { envelope: None }
     }
 
     fn push(&mut self, duration: Duration) {
-        if self.short.len() == SHORT_BUDGET_WINDOW {
-            self.short.pop_front();
-        }
-        if self.long.len() == LONG_BUDGET_WINDOW {
-            self.long.pop_front();
-        }
-        self.short.push_back(duration);
-        self.long.push_back(duration);
+        self.envelope = Some(match self.envelope {
+            None => duration,
+            Some(current) if duration >= current => duration,
+            Some(current) => {
+                // Slow 1/16th decay toward the lower sample so one-off spikes subside.
+                let decayed_ns = (current
+                    .as_nanos()
+                    .saturating_mul(15)
+                    .saturating_add(duration.as_nanos()))
+                    / 16;
+                Duration::from_nanos(u64::try_from(decayed_ns).unwrap_or(u64::MAX))
+            }
+        });
     }
 
     fn budget(&self, default: Duration) -> Duration {
-        let short = self.short.iter().copied().max().unwrap_or(default);
-        let long = self.long.iter().copied().max().unwrap_or(default);
-        short.max(long)
+        self.envelope.unwrap_or(default)
     }
 }
 
@@ -711,14 +721,15 @@ mod tests {
                 path: PresentPath::Composited,
                 scene_build_duration: Duration::from_millis(2),
                 render_submit_duration: Duration::from_millis(5),
-                submit_to_present: Some(Duration::from_millis(3)),
+                commit_duration: Duration::from_millis(3),
+                submit_to_present: Some(Duration::from_millis(15)),
             }),
         });
 
         assert!(clock.render_budget >= Duration::from_millis(7));
         assert!(clock.scene_build_budget >= Duration::from_millis(2));
         assert!(clock.render_submit_budget >= Duration::from_millis(5));
-        assert!(clock.submit_budget >= Duration::from_millis(3));
+        assert_eq!(clock.submit_budget, Duration::from_millis(3));
     }
 
     #[test]
@@ -927,5 +938,54 @@ mod tests {
         let after = clock.snapshot();
         assert!(after.render_budget >= before);
         assert!(after.last_deadline_miss_ns.is_some());
+    }
+
+    #[test]
+    fn budget_envelope_decays_after_one_off_spike() {
+        let base = Instant::now();
+        let mut clock = FrameClock::new();
+        let push_sample = |clock: &mut FrameClock, seq: u64, commit_duration: Duration| {
+            clock.notify_presented(PresentSample {
+                present_time: base + Duration::from_millis(seq * 16),
+                sequence: seq,
+                flags: PresentFlags {
+                    zero_copy: false,
+                    refresh_is_constant: true,
+                    async_flip: false,
+                    kernel_timestamp: true,
+                },
+                timing: Some(PresentTiming {
+                    path: PresentPath::Composited,
+                    scene_build_duration: Duration::from_millis(1),
+                    render_submit_duration: Duration::from_millis(1),
+                    commit_duration,
+                    submit_to_present: Some(Duration::from_millis(12)),
+                }),
+            });
+        };
+
+        push_sample(&mut clock, 1, Duration::from_millis(10));
+        assert_eq!(clock.snapshot().submit_budget, Duration::from_millis(10));
+
+        for seq in 2..=33 {
+            push_sample(&mut clock, seq, Duration::from_millis(1));
+        }
+        assert!(clock.snapshot().submit_budget < Duration::from_millis(3));
+    }
+
+    #[test]
+    fn high_refresh_240hz_lead_time_clamps_below_interval() {
+        let base = Instant::now();
+        let mut clock = FrameClock::new();
+        clock.update_mode(FrameClockMode::Fixed, 240_000);
+        clock.notify_presented(presented_at(base));
+        clock.request_frame(RequestFrameReason::Damage);
+
+        let decision = clock.decide(base);
+        assert!(
+            matches!(decision.disposition, ClockDisposition::WaitUntil(deadline) if deadline > base),
+            "expected WaitUntil(> base) for 240Hz, got {:?}",
+            decision.disposition
+        );
     }
 }
