@@ -1,8 +1,8 @@
 use crate::{
-    clients::{Client, ClientDispatcher, EventWriter, RawRequest},
-    object::{Object, Parser, RequestResult},
+    clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{zwlr_output_power_v1, WaylandId, ZwlrOutputPowerV1Id},
-    state::{GrabbedObject, OutputId, State},
+    state::{OutputId, State},
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -44,7 +44,7 @@ impl ZwlrOutputPowerV1 {
     }
 
     fn set_mode(
-        &self,
+        this: Resolved<ZwlrOutputPowerV1Id>,
         client: &mut Client,
         state: &mut State,
         mode: u32,
@@ -57,31 +57,32 @@ impl ZwlrOutputPowerV1 {
         } else {
             client.protocol_violation_disconnect(
                 dispatcher,
-                self.id.into(),
+                this.wayland_id().into(),
                 zwlr_output_power_v1::Error::InvalidMode as u32,
                 format!("zwlr_output_power_v1.set_mode: invalid mode {mode}"),
             );
             return;
         };
-        let Some(output_id) = self.output_id else {
+        let Some(output_id) = this.rref(state).output_id else {
             return;
         };
         if state.outputs.try_get(output_id).is_none() {
             return;
         }
         if !crate::output_power::set_output_power(state, dispatcher, output_id, on) {
-            self.send_mode(state.output_powered(output_id), dispatcher);
+            this.rref(state)
+                .send_mode(state.output_powered(output_id), dispatcher);
         }
     }
 }
 
-impl Object for ZwlrOutputPowerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwlrOutputPowerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -90,9 +91,18 @@ impl Object for ZwlrOutputPowerV1 {
         use zwlr_output_power_v1::Request::*;
 
         match client.parse::<Self>(req, dispatcher)? {
-            SetMode { mode } => self.set_mode(client, state, mode, dispatcher),
-            Destroy => client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into()),
+            SetMode { mode } => Self::set_mode(this, client, state, mode, dispatcher),
+            Destroy => {
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
+            }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwlrOutputPowerV1);

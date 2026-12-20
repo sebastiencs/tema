@@ -1,15 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    clients::{Client, ClientDispatcher, EventWriter, RawRequest},
+    clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     drm::request_outputs,
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         hyprland_ctm_control_manager_v1, wl_display, Constants, HyprlandCtmControlManagerV1Id,
         NewId, WaylandId,
     },
-    state::{ColorTransformMatrix, GrabbedObject, OutputId, State},
+    state::{ColorTransformMatrix, OutputId, State},
     wayland_objects::{wl_display::WlDisplay, wl_output::WlOutput},
 };
 
@@ -93,7 +93,7 @@ impl HyprlandCtmControlManagerV1 {
     }
 
     fn validate_matrix(
-        &self,
+        this: Resolved<HyprlandCtmControlManagerV1Id>,
         client: &mut Client,
         dispatcher: &mut ClientDispatcher,
         values: [f32; 9],
@@ -106,7 +106,7 @@ impl HyprlandCtmControlManagerV1 {
         }
         client.protocol_violation_disconnect(
             dispatcher,
-            self.id.into(),
+            this.wayland_id().into(),
             hyprland_ctm_control_manager_v1::Error::InvalidMatrix as u32,
             "CTM entries must be finite and non-negative",
         );
@@ -114,7 +114,7 @@ impl HyprlandCtmControlManagerV1 {
     }
 
     fn resolve_output_id(
-        &self,
+        this: Resolved<HyprlandCtmControlManagerV1Id>,
         client: &mut Client,
         state: &State,
         output: crate::protocol_generated::WlOutputId,
@@ -125,7 +125,7 @@ impl HyprlandCtmControlManagerV1 {
         let Some(output_id) = wl_output.output_id() else {
             client.protocol_violation_disconnect(
                 dispatcher,
-                self.id.into(),
+                this.wayland_id().into(),
                 wl_display::Error::InvalidObject as u32,
                 "CTM target output has been removed",
             );
@@ -134,7 +134,7 @@ impl HyprlandCtmControlManagerV1 {
         if !state.output_supports_ctm_control(output_id) {
             client.protocol_violation_disconnect(
                 dispatcher,
-                self.id.into(),
+                this.wayland_id().into(),
                 wl_display::Error::InvalidObject as u32,
                 "target output does not support CTM",
             );
@@ -143,13 +143,20 @@ impl HyprlandCtmControlManagerV1 {
         Ok(output_id)
     }
 
-    fn apply_pending(&mut self, state: &mut State, dispatcher: &mut ClientDispatcher) {
-        if self.blocked {
-            return;
+    fn apply_pending(
+        this: Resolved<HyprlandCtmControlManagerV1Id>,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+    ) {
+        {
+            let mgr = this.ref_mut(state);
+            if mgr.blocked {
+                return;
+            }
+            // Match Hyprland's commit semantics: each commit replaces the whole
+            // active CTM set, so outputs omitted from the pending state reset.
+            mgr.current_ctms = std::mem::take(&mut mgr.pending_ctms);
         }
-        // Match Hyprland's commit semantics: each commit replaces the whole
-        // active CTM set, so outputs omitted from the pending state reset.
-        self.current_ctms = std::mem::take(&mut self.pending_ctms);
 
         let supported_outputs = state
             .outputs
@@ -159,28 +166,36 @@ impl HyprlandCtmControlManagerV1 {
             .collect::<Vec<_>>();
 
         for output_id in &supported_outputs {
-            let desired = self.current_ctms.get(output_id).copied();
+            let desired = this.rref(state).current_ctms.get(output_id).copied();
             let _ = state.set_output_ctm(*output_id, desired);
         }
         request_outputs(state, supported_outputs.iter().copied(), dispatcher);
-        self.applied_outputs = supported_outputs.into_iter().collect();
+        this.ref_mut(state).applied_outputs = supported_outputs.into_iter().collect();
     }
 
-    fn reset_applied_outputs(&mut self, state: &mut State, dispatcher: &mut ClientDispatcher) {
-        if self.blocked {
-            self.pending_ctms.clear();
-            self.current_ctms.clear();
-            self.applied_outputs.clear();
-            return;
-        }
-        let output_ids = self.applied_outputs.iter().copied().collect::<Vec<_>>();
+    fn reset_applied_outputs(
+        this: Resolved<HyprlandCtmControlManagerV1Id>,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+    ) {
+        let output_ids = {
+            let mgr = this.ref_mut(state);
+            if mgr.blocked {
+                mgr.pending_ctms.clear();
+                mgr.current_ctms.clear();
+                mgr.applied_outputs.clear();
+                return;
+            }
+            mgr.applied_outputs.iter().copied().collect::<Vec<_>>()
+        };
         for output_id in &output_ids {
             let _ = state.set_output_ctm(*output_id, None);
         }
         request_outputs(state, output_ids, dispatcher);
-        self.applied_outputs.clear();
-        self.pending_ctms.clear();
-        self.current_ctms.clear();
+        let mgr = this.ref_mut(state);
+        mgr.applied_outputs.clear();
+        mgr.pending_ctms.clear();
+        mgr.current_ctms.clear();
     }
 
     pub fn forget_output(&mut self, output_id: OutputId) {
@@ -190,13 +205,13 @@ impl HyprlandCtmControlManagerV1 {
     }
 }
 
-impl Object for HyprlandCtmControlManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for HyprlandCtmControlManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -206,40 +221,46 @@ impl Object for HyprlandCtmControlManagerV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                self.reset_applied_outputs(state, dispatcher);
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                Self::reset_applied_outputs(this, state, dispatcher);
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
-            Commit => self.apply_pending(state, dispatcher),
+            Commit => Self::apply_pending(this, state, dispatcher),
             SetCtmForOutput { output, mat0, mat1, mat2, mat3, mat4, mat5, mat6, mat7, mat8 } => {
-                if self.blocked {
+                if this.rref(state).blocked {
                     return Ok(());
                 }
-                let output_id = self.resolve_output_id(client, state, output, dispatcher)?;
-                let Some(matrix) = self.validate_matrix(
+                let output_id = Self::resolve_output_id(this, client, state, output, dispatcher)?;
+                let Some(matrix) = Self::validate_matrix(
+                    this,
                     client,
                     dispatcher,
                     [mat0, mat1, mat2, mat3, mat4, mat5, mat6, mat7, mat8],
                 ) else {
                     return Ok(());
                 };
-                self.pending_ctms.insert(output_id, matrix);
+                this.ref_mut(state).pending_ctms.insert(output_id, matrix);
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        id: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        self.reset_applied_outputs(state, dispatcher);
-        if let Some(resolved) = client.resolve(self.id, state) {
-            state.clear_ctm_control_owner_if_matches(resolved);
-        }
+        Self::reset_applied_outputs(id, state, dispatcher);
+        state.clear_ctm_control_owner_if_matches(id);
     }
 }
+
+crate::object::impl_object_for_wayland!(HyprlandCtmControlManagerV1);
 
 #[cfg(test)]
 mod tests {
