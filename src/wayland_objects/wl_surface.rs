@@ -708,6 +708,7 @@ struct OnScreen {
     presentation_feedbacks: Vec<SurfacePresentationFeedback>,
     input_region: RegionValue,
     opaque_region: RegionValue,
+    opaque_region_clipped: DamageRegion,
     release_token: Option<BufferReleaseToken>,
     /// Raw wire inputs of the last wire-scaled commit; `None` for normal clients.
     wire_inputs: Option<WireInputs>,
@@ -738,6 +739,7 @@ impl Default for OnScreen {
             presentation_feedbacks: Vec::new(),
             input_region: RegionValue::infinite(),
             opaque_region: RegionValue::empty(),
+            opaque_region_clipped: DamageRegion::new(),
             release_token: None,
             wire_inputs: None,
         }
@@ -2404,6 +2406,7 @@ impl WlSurface {
             presentation_feedbacks: Vec::new(),
             input_region: self.on_screen.input_region.clone(),
             opaque_region: self.on_screen.opaque_region.clone(),
+            opaque_region_clipped: DamageRegion::new(),
             release_token: None,
             wire_inputs: self.on_screen.wire_inputs.clone(),
         };
@@ -2548,6 +2551,7 @@ impl WlSurface {
         self.on_screen.viewport = viewport;
         self.on_screen.input_region = input_region;
         self.on_screen.opaque_region = opaque_region;
+        self.refresh_cached_opaque_region();
         if scale.is_one() {
             self.on_screen.wire_inputs = None;
         } else {
@@ -2961,14 +2965,14 @@ impl WlSurface {
         let mut damage = DamageRegion::new();
         for rect in &payload.damage_surface {
             if let Some(rect) = RectI::new(rect.x, rect.y, rect.width, rect.height) {
-                damage.add_rect(rect);
+                damage.add_rect_capped(rect, crate::region::MAX_DAMAGE_RECTS);
             }
         }
         if let Some(scaffold) = self.pending_damage_scaffold(state, attached, logical_size, payload)
         {
             for rect in scaffold.buffer_to_surface {
                 if let Some(rect) = RectI::from_f32_bounds(rect) {
-                    damage.add_rect(rect);
+                    damage.add_rect_capped(rect, crate::region::MAX_DAMAGE_RECTS);
                 }
             }
         }
@@ -3179,6 +3183,7 @@ impl WlSurface {
                     presentation_feedbacks: Vec::new(),
                     input_region: payload.input_region.clone(),
                     opaque_region: payload.opaque_region.clone(),
+                    opaque_region_clipped: DamageRegion::new(),
                     release_token: None,
                     wire_inputs: payload.wire_inputs.clone(),
                 };
@@ -3263,6 +3268,7 @@ impl WlSurface {
         self.on_screen.representation = next_representation;
         self.on_screen.input_region = payload.input_region.clone();
         self.on_screen.opaque_region = payload.opaque_region.clone();
+        self.refresh_cached_opaque_region();
         self.on_screen.wire_inputs = payload.wire_inputs.clone();
         committed_damage = self.committed_damage_region(
             state,
@@ -4244,7 +4250,7 @@ impl WlSurface {
         let logical_size = self.on_screen.logical_size?;
         let x = base_x + self.on_screen.x;
         let y = base_y + self.on_screen.y;
-        let local_bounds = RectI::new(0, 0, logical_size.width, logical_size.height)?;
+        let _ = RectI::new(0, 0, logical_size.width, logical_size.height)?;
         Some(SurfaceRenderState {
             surface: None,
             content_revision: self.on_screen.content_revision,
@@ -4255,11 +4261,7 @@ impl WlSurface {
             height: logical_size.height,
             tex_transform: self.on_screen.sample_transform,
             damage: self.on_screen.damage.translated(x, y),
-            opaque_region: self
-                .on_screen
-                .opaque_region
-                .to_region_clipped(local_bounds)
-                .translated(x, y),
+            opaque_region: self.on_screen.opaque_region_clipped.translated(x, y),
             sync: self.on_screen.sync.clone(),
             presentation_feedbacks: Vec::new(),
             inherit_root_clip: true,
@@ -4318,7 +4320,7 @@ impl WlSurface {
                 let mut region = DamageRegion::new();
                 for (rev, entry) in &self.on_screen.damage_history {
                     if *rev > last {
-                        region.add_region(entry);
+                        region.add_region_capped(entry, crate::region::MAX_DAMAGE_RECTS);
                     }
                 }
                 return region.translated(origin_x, origin_y);
@@ -4506,6 +4508,7 @@ impl WlSurface {
             presentation_feedbacks: Vec::new(),
             input_region: RegionValue::infinite(),
             opaque_region: RegionValue::empty(),
+            opaque_region_clipped: DamageRegion::new(),
             release_token: None,
             wire_inputs: None,
         };
@@ -4523,6 +4526,7 @@ impl WlSurface {
         self.latest.buffer = None;
         self.on_screen.buffer = None;
         self.on_screen.logical_size = None;
+        self.on_screen.opaque_region_clipped.clear();
     }
 
     #[cfg(test)]
@@ -4571,6 +4575,12 @@ impl WlSurface {
         let rev = self.next_content_revision();
         let initial_damage =
             Self::full_damage_for_logical_size(SizeI { width: next.width, height: next.height });
+        let opaque_region_clipped = RectI::new(0, 0, next.width, next.height)
+            .map(|local_bounds| {
+                next.opaque_region
+                    .to_opaque_region_clipped(local_bounds, crate::region::MAX_DAMAGE_RECTS)
+            })
+            .unwrap_or_default();
         self.on_screen = OnScreen {
             buffer: Some(next.buffer),
             content_revision: rev,
@@ -4594,9 +4604,25 @@ impl WlSurface {
             presentation_feedbacks: next.presentation_feedbacks,
             input_region: next.input_region,
             opaque_region: next.opaque_region,
+            opaque_region_clipped,
             release_token,
             wire_inputs: next.wire_inputs,
         };
+    }
+
+    fn refresh_cached_opaque_region(&mut self) {
+        if let Some(local_bounds) = self
+            .on_screen
+            .logical_size
+            .and_then(|size| RectI::new(0, 0, size.width, size.height))
+        {
+            self.on_screen.opaque_region_clipped = self
+                .on_screen
+                .opaque_region
+                .to_opaque_region_clipped(local_bounds, crate::region::MAX_DAMAGE_RECTS);
+        } else {
+            self.on_screen.opaque_region_clipped.clear();
+        }
     }
 
     fn retire_current(&mut self) {
@@ -4608,6 +4634,7 @@ impl WlSurface {
         self.on_screen.damage.clear();
         self.on_screen.damage_history.clear();
         self.on_screen.damage_history_evicted_revision = self.on_screen.content_revision;
+        self.on_screen.opaque_region_clipped.clear();
     }
 
     fn next_content_revision(&self) -> u64 {
@@ -5125,6 +5152,7 @@ mod tests {
             presentation_feedbacks: Vec::new(),
             input_region: RegionValue::infinite(),
             opaque_region: RegionValue::empty(),
+            opaque_region_clipped: DamageRegion::new(),
             release_token: None,
             wire_inputs: None,
         };
@@ -9055,6 +9083,55 @@ mod tests {
 
         assert!(surface.accepts_input_at(50.0, 50.0));
         assert_eq!(surface.on_screen.opaque_region, RegionValue::empty());
+    }
+
+    #[test]
+    fn commit_caches_clipped_opaque_region_and_updates_on_remap_and_unmap() {
+        let mut commit = WireScaledCommit::new(WireScale::ONE);
+        commit.attach_buffer(9100, 100, 80);
+        commit.with_surface(|surface| {
+            surface.pending.opaque_region = Some(region_value(10, 20, 120, 100));
+        });
+        commit.commit();
+        let state_1 = commit
+            .surface
+            .rref(&commit.state)
+            .render_state_at(5, 7)
+            .unwrap();
+        assert_eq!(state_1.opaque_region.rects(), &[RectI::new(15, 27, 90, 60).unwrap()]);
+
+        // Remapping via viewport destination re-clips the cached opaque region.
+        commit.with_surface(|surface| {
+            surface.pending.viewport.dst = Some(SizeI { width: 50, height: 40 });
+        });
+        commit.commit();
+        let state_2 = commit
+            .surface
+            .rref(&commit.state)
+            .render_state_at(5, 7)
+            .unwrap();
+        assert_eq!(state_2.opaque_region.rects(), &[RectI::new(15, 27, 40, 20).unwrap()]);
+
+        // Updating opaque_region on commit refreshes the cache.
+        commit.with_surface(|surface| {
+            surface.pending.opaque_region = Some(region_value(0, 0, 50, 40));
+        });
+        commit.commit();
+        let state_3 = commit
+            .surface
+            .rref(&commit.state)
+            .render_state_at(5, 7)
+            .unwrap();
+        assert_eq!(state_3.opaque_region.rects(), &[RectI::new(5, 7, 50, 40).unwrap()]);
+
+        // Unmapping clears the cached opaque region.
+        commit.with_surface(|surface| {
+            surface.pending.buffer = Some(None);
+        });
+        commit.commit();
+        let surface_ref = commit.surface.rref(&commit.state);
+        assert!(surface_ref.render_state_at(5, 7).is_none());
+        assert!(surface_ref.on_screen.opaque_region_clipped.is_empty());
     }
 
     #[test]

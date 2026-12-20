@@ -378,7 +378,8 @@ impl OutputPipelineCore {
         }
         if let Some(open) = self.pending_damage.last_mut() {
             if open.generation == self.open_damage_generation {
-                open.region.add_rect(rect);
+                open.region
+                    .add_rect_capped(rect, crate::region::MAX_DAMAGE_RECTS);
                 return;
             }
         }
@@ -393,7 +394,7 @@ impl OutputPipelineCore {
         let mut region = DamageRegion::new();
         for entry in &self.pending_damage {
             if entry.generation <= through {
-                region.add_region(&entry.region);
+                region.add_region_capped(&entry.region, crate::region::MAX_DAMAGE_RECTS);
             }
         }
         self.open_damage_generation = self.open_damage_generation.saturating_add(1);
@@ -422,24 +423,25 @@ impl OutputPipelineCore {
         output_bounds: RectI,
     ) -> DamageRegion {
         if !super::ENABLE_DAMAGE {
-            damage.add_rect(output_bounds);
+            damage.add_rect_capped(output_bounds, crate::region::MAX_DAMAGE_RECTS);
             return damage;
         }
         let Some(age) = self.buffer_age() else {
-            damage.add_rect(output_bounds);
+            damage.add_rect_capped(output_bounds, crate::region::MAX_DAMAGE_RECTS);
             return damage;
         };
         if age == 0 || self.force_full_redraw() {
-            damage.add_rect(output_bounds);
+            damage.add_rect_capped(output_bounds, crate::region::MAX_DAMAGE_RECTS);
             return damage;
         }
         if age.saturating_sub(1) > self.damage_history.len() {
-            damage.add_rect(output_bounds);
+            damage.add_rect_capped(output_bounds, crate::region::MAX_DAMAGE_RECTS);
             return damage;
         }
         for previous in self.damage_history.iter().take(age.saturating_sub(1)) {
-            damage.add_region(previous);
+            damage.add_region_capped(previous, crate::region::MAX_DAMAGE_RECTS);
         }
+        damage.coalesce_extents(crate::region::MAX_DAMAGE_RECTS);
         damage
     }
 

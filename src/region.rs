@@ -82,6 +82,9 @@ impl RectI {
     }
 }
 
+/// Maximum rectangles retained in any damage or clipped opaque region.
+pub const MAX_DAMAGE_RECTS: usize = 16;
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DamageRegion {
     rects: Vec<RectI>,
@@ -147,6 +150,53 @@ impl DamageRegion {
     pub fn add_region(&mut self, other: &Self) {
         for rect in &other.rects {
             self.add_rect(*rect);
+        }
+    }
+
+    /// Collapse to a single bounding-box rect if `self.rects.len() > max_rects`.
+    /// Only valid for over-approximable regions (damage), NEVER for opaque/confinement regions.
+    pub fn coalesce_extents(&mut self, max_rects: usize) {
+        if self.rects.len() > max_rects {
+            if let Some(extents) = self.extents() {
+                self.rects.clear();
+                self.rects.push(extents);
+            }
+        }
+    }
+
+    /// Add `rect` while bounding rect count to `max_rects`.
+    /// When already at or above `max_rects`, folds directly into `extents ∪ rect` in O(N)
+    /// without running the pairwise subtraction loop.
+    pub fn add_rect_capped(&mut self, rect: RectI, max_rects: usize) {
+        if rect.is_empty() {
+            return;
+        }
+        if max_rects == 0 {
+            return;
+        }
+        if self.rects.len() >= max_rects {
+            let merged = self
+                .extents()
+                .and_then(|ext| {
+                    RectI::from_extents(
+                        ext.x.min(rect.x),
+                        ext.y.min(rect.y),
+                        ext.x2().max(rect.x2()),
+                        ext.y2().max(rect.y2()),
+                    )
+                })
+                .unwrap_or(rect);
+            self.rects.clear();
+            self.rects.push(merged);
+            return;
+        }
+        self.add_rect(rect);
+        self.coalesce_extents(max_rects);
+    }
+
+    pub fn add_region_capped(&mut self, other: &Self, max_rects: usize) {
+        for rect in &other.rects {
+            self.add_rect_capped(*rect, max_rects);
         }
     }
 
@@ -485,6 +535,40 @@ impl RegionValue {
             Self::Spec(spec) => {
                 let mut region = spec.to_region();
                 region.intersect_rect(clip);
+                region
+            }
+        }
+    }
+
+    /// Under-approximating opaque region clipped to `clip`.
+    /// If replaying ops exceeds `max_rects`, safely returns an empty region rather than
+    /// over-approximating translucent pixels as opaque.
+    pub fn to_opaque_region_clipped(&self, clip: RectI, max_rects: usize) -> DamageRegion {
+        if clip.is_empty() {
+            return DamageRegion::new();
+        }
+        match self {
+            Self::Empty => DamageRegion::new(),
+            Self::Infinite => DamageRegion::from_rect(clip),
+            Self::Spec(spec) => {
+                let mut region = DamageRegion::new();
+                for op in &spec.ops {
+                    match op {
+                        RegionOp::Add(rect) => {
+                            if let Some(clipped) = rect.intersection(clip) {
+                                region.add_rect(clipped);
+                            }
+                        }
+                        RegionOp::Subtract(rect) => {
+                            if let Some(clipped) = rect.intersection(clip) {
+                                region.subtract_rect(clipped);
+                            }
+                        }
+                    }
+                    if region.rects().len() > max_rects {
+                        return DamageRegion::new();
+                    }
+                }
                 region
             }
         }
@@ -850,5 +934,40 @@ mod tests {
 
         let empty = RectI::new(0, 0, 0, 0).unwrap();
         assert!(!full.covers_rect(empty));
+    }
+
+    #[test]
+    fn add_rect_capped_coalesces_past_limit_without_quadratic_blowup() {
+        let mut region = DamageRegion::new();
+        for i in 0..1000 {
+            region
+                .add_rect_capped(RectI::new(i * 2, i * 2, 1, 1).unwrap(), super::MAX_DAMAGE_RECTS);
+            assert!(region.rects().len() <= super::MAX_DAMAGE_RECTS);
+        }
+        assert_eq!(region.extents(), RectI::from_extents(0, 0, 1999, 1999));
+    }
+
+    #[test]
+    fn to_opaque_region_clipped_under_approximates_to_empty_past_limit() {
+        let clip = RectI::new(0, 0, 100, 100).unwrap();
+
+        let mut simple_spec = RegionSpec::default();
+        simple_spec.add_rect(RectI::new(0, 0, 50, 50).unwrap());
+        simple_spec.subtract_rect(RectI::new(10, 10, 10, 10).unwrap());
+        let simple = RegionValue::from_spec(simple_spec)
+            .to_opaque_region_clipped(clip, super::MAX_DAMAGE_RECTS);
+        assert!(!simple.is_empty());
+        assert!(simple.rects().len() <= super::MAX_DAMAGE_RECTS);
+        assert!(simple.intersects_rect(RectI::new(0, 0, 5, 5).unwrap()));
+        assert!(!simple.intersects_rect(RectI::new(12, 12, 5, 5).unwrap()));
+
+        let mut checkerboard = RegionSpec::default();
+        for i in 0..=super::MAX_DAMAGE_RECTS {
+            let x = (i as i32) * 2;
+            checkerboard.add_rect(RectI::new(x, 0, 1, 10).unwrap());
+        }
+        let clipped = RegionValue::from_spec(checkerboard)
+            .to_opaque_region_clipped(clip, super::MAX_DAMAGE_RECTS);
+        assert!(clipped.is_empty());
     }
 }

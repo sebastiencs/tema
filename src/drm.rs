@@ -627,9 +627,9 @@ pub struct Drm {
     /// 1x1 textures of single-pixel buffers. Declared before `renderer` so the
     /// textures drop first, while `Drm::drop` keeps the context current.
     single_pixel_textures: crate::render::single_pixel::SinglePixelTextures,
-    /// Named-cursor textures of seats other than seat0, by (seat id, output
-    /// scale in 1/120). The scale is in the key so two outputs of one GPU with
-    /// different scales do not re-upload every frame.
+    /// Named-cursor textures of all seats, by (seat id, output scale in 1/120).
+    /// The scale is in the key so two outputs of one GPU with different scales
+    /// do not re-upload every frame.
     seat_cursor_textures:
         BTreeMap<(u32, u32), (crate::cursor::CursorImageContentKey, Rc<dyn Texture>)>,
     /// Client capture dma-bufs imported as render targets. Dropped before `renderer`.
@@ -11918,7 +11918,14 @@ fn collect_protected_scene(
         .map(Rc::new);
     let blank = {
         let drm = state.drm.get_mut(drm_id);
-        lock_blank_item(drm.renderer.as_mut(), global_bounds, red, srgb_id, blank_color)
+        lock_blank_item(
+            &mut drm.single_pixel_textures,
+            drm.renderer.as_mut(),
+            global_bounds,
+            red,
+            srgb_id,
+            blank_color,
+        )
     };
     let mut snapshots = Vec::new();
     if state.session_lock.shows_lock_surface(output_id) {
@@ -11972,14 +11979,15 @@ fn collect_protected_scene(
 }
 
 fn lock_blank_item(
+    single_pixel_textures: &mut crate::render::single_pixel::SinglePixelTextures,
     renderer: &mut dyn Renderer,
     bounds: RectI,
     red: bool,
     color_description_id: u64,
     color: Option<Rc<ColorTransform>>,
 ) -> Option<SceneItem> {
-    let pixels: [u8; 4] = if red { [255, 0, 0, 255] } else { [0, 0, 0, 255] };
-    let texture = renderer.upload_rgba(&pixels, 1, 1).ok()?;
+    let bgra: [u8; 4] = if red { [0, 0, 255, 255] } else { [0, 0, 0, 255] };
+    let texture = single_pixel_textures.get_or_upload(renderer, bgra).ok()?;
     Some(SceneItem {
         state: SceneItemState {
             key: SceneItemKey::LockBlank,
@@ -11996,7 +12004,7 @@ fn lock_blank_item(
         },
         mask: SceneItemMask::None,
         texture,
-        damage: DamageRegion::from_rect(bounds),
+        damage: DamageRegion::new(),
         sample_damage_padding: 0,
         state_has_alpha: false,
         alpha: u8::MAX,
@@ -12408,8 +12416,9 @@ fn collect_named_cursor_render_item(
             let content_key = image.content_key();
             let drm = state.drm.get_mut(drm_id);
             let cache_key = seat_cursor_cache_key(seat, output_scale);
-            let cached = cache_key
-                .and_then(|key| drm.seat_cursor_textures.get(&key))
+            let cached = drm
+                .seat_cursor_textures
+                .get(&cache_key)
                 .filter(|(key, _)| *key == content_key)
                 .map(|(_, texture)| Rc::clone(texture));
             let texture = match cached {
@@ -12419,10 +12428,8 @@ fn collect_named_cursor_render_item(
                         .renderer
                         .upload_rgba(&image.pixels_rgba, image.width, image.height)
                         .ok()?;
-                    if let Some(key) = cache_key {
-                        drm.seat_cursor_textures
-                            .insert(key, (content_key, Rc::clone(&texture)));
-                    }
+                    drm.seat_cursor_textures
+                        .insert(cache_key, (content_key, Rc::clone(&texture)));
                     texture
                 }
             };
@@ -12509,10 +12516,9 @@ fn assign_seat_cursor_keys(seat: SeatId, items: &mut [SceneItem]) {
     }
 }
 
-/// Cache key of a secondary seat's named-cursor texture, or `None` for seat0,
-/// which bypasses the cache.
-fn seat_cursor_cache_key(seat: SeatId, scale: crate::state::FractionalScale) -> Option<(u32, u32)> {
-    (seat != SeatId::SEAT0).then(|| (seat.as_u32(), scale.as_v120()))
+/// Cache key of a seat's named-cursor texture.
+fn seat_cursor_cache_key(seat: SeatId, scale: crate::state::FractionalScale) -> (u32, u32) {
+    (seat.as_u32(), scale.as_v120())
 }
 
 /// Whether the cache holds any entry of `seat`.
@@ -18829,7 +18835,9 @@ mod render_recipe_tests {
             .transform()
             .unwrap();
         let mut renderer = MockRenderer::default();
+        let mut single_pixel = crate::render::single_pixel::SinglePixelTextures::default();
         let item = super::lock_blank_item(
+            &mut single_pixel,
             &mut renderer,
             RectI::new(0, 0, 800, 600).unwrap(),
             false,
@@ -18847,6 +18855,81 @@ mod render_recipe_tests {
         assert!((pq_clear[0] - OUTPUT_BACKGROUND[0]).abs() > 1e-2);
         assert!((pq_clear[1] - OUTPUT_BACKGROUND[1]).abs() > 1e-2);
         assert!((pq_clear[2] - OUTPUT_BACKGROUND[2]).abs() > 1e-2);
+    }
+
+    #[test]
+    fn lock_blank_item_reuses_single_pixel_texture_and_emits_transition_only_damage() {
+        use {
+            crate::render::{mock::MockRenderer, single_pixel::SinglePixelTextures},
+            std::rc::Rc,
+        };
+
+        let bounds = RectI::new(0, 0, 800, 600).unwrap();
+        let resized = RectI::new(0, 0, 1024, 768).unwrap();
+        let output_bounds = RectI::new(0, 0, 1920, 1080).unwrap();
+        let mut renderer = MockRenderer::default();
+        let mut single_pixel = SinglePixelTextures::default();
+
+        let black_1 =
+            super::lock_blank_item(&mut single_pixel, &mut renderer, bounds, false, 1, None)
+                .expect("black lock blank 1");
+        let black_2 =
+            super::lock_blank_item(&mut single_pixel, &mut renderer, bounds, false, 1, None)
+                .expect("black lock blank 2");
+        assert!(Rc::ptr_eq(&black_1.texture, &black_2.texture));
+        assert_eq!(renderer.shm_import_count(), 1);
+        assert!(black_1.damage.is_empty());
+        assert!(black_2.damage.is_empty());
+
+        let red = super::lock_blank_item(&mut single_pixel, &mut renderer, bounds, true, 1, None)
+            .expect("red lock blank");
+        assert!(!Rc::ptr_eq(&black_1.texture, &red.texture));
+        assert_eq!(renderer.shm_import_count(), 2);
+        assert!(red.damage.is_empty());
+
+        let enter_damage = super::render_planner::scene_change_damage(
+            output_bounds,
+            std::slice::from_ref(&black_1),
+            &[],
+            &[],
+            &[],
+            false,
+        );
+        assert_eq!(enter_damage, DamageRegion::from_rect(output_bounds));
+
+        let steady_damage = super::render_planner::scene_change_damage(
+            output_bounds,
+            std::slice::from_ref(&black_2),
+            std::slice::from_ref(&black_1.state),
+            &[],
+            &[],
+            false,
+        );
+        assert!(steady_damage.is_empty());
+
+        let red_damage = super::render_planner::scene_change_damage(
+            output_bounds,
+            std::slice::from_ref(&red),
+            std::slice::from_ref(&black_1.state),
+            &[],
+            &[],
+            false,
+        );
+        assert_eq!(red_damage, DamageRegion::from_rect(bounds));
+
+        let resized_blank =
+            super::lock_blank_item(&mut single_pixel, &mut renderer, resized, false, 1, None)
+                .expect("resized lock blank");
+        let resize_damage = super::render_planner::scene_change_damage(
+            output_bounds,
+            std::slice::from_ref(&resized_blank),
+            std::slice::from_ref(&black_1.state),
+            &[],
+            &[],
+            false,
+        );
+        assert!(resize_damage.covers_rect(resized));
+        assert_eq!(resize_damage.extents(), Some(resized));
     }
 
     #[test]
@@ -23310,14 +23393,11 @@ mod overlay_tests {
     }
 
     #[test]
-    fn seat_cursor_cache_bypasses_seat0_and_keys_by_seat_and_scale() {
+    fn seat_cursor_cache_keys_every_seat_including_seat0_by_seat_and_scale() {
         use crate::{seats::SeatId, state::FractionalScale};
         let scale = FractionalScale::from_v120(180);
-        assert_eq!(super::seat_cursor_cache_key(SeatId::SEAT0, scale), None);
-        assert_eq!(
-            super::seat_cursor_cache_key(SeatId::from_raw(2), scale),
-            Some((2, scale.as_v120()))
-        );
+        assert_eq!(super::seat_cursor_cache_key(SeatId::SEAT0, scale), (0, scale.as_v120()));
+        assert_eq!(super::seat_cursor_cache_key(SeatId::from_raw(2), scale), (2, scale.as_v120()));
     }
 
     #[test]

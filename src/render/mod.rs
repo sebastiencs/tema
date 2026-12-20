@@ -53,6 +53,7 @@ pub(crate) fn effective_frame_damage(
     }
     let mut clipped = damage.clone();
     clipped.intersect_rect(target_bounds);
+    clipped.coalesce_extents(crate::region::MAX_DAMAGE_RECTS);
     clipped
 }
 
@@ -79,12 +80,22 @@ pub(crate) fn clipped_element_damage(
     if frame_damage.is_empty() || item_damage.is_empty() || item_bounds.is_empty() {
         return crate::region::DamageRegion::new();
     }
-    let mut clipped = frame_damage.clone();
+    let mut base = frame_damage.clone();
     if let Some(bounds) = target_bounds {
-        clipped.intersect_rect(bounds);
+        base.intersect_rect(bounds);
     }
-    clipped.intersect_rect(item_bounds);
+    base.intersect_rect(item_bounds);
+    if base.is_empty() {
+        return crate::region::DamageRegion::new();
+    }
+    let mut clipped = base.clone();
     clipped.intersect_region(item_damage);
+    if clipped.is_empty() {
+        return crate::region::DamageRegion::new();
+    }
+    if clipped.rects().len() > crate::region::MAX_DAMAGE_RECTS {
+        return base;
+    }
     clipped
 }
 

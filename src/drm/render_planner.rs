@@ -1,5 +1,5 @@
 use crate::{
-    region::{DamageRegion, RectI},
+    region::{DamageRegion, RectI, MAX_DAMAGE_RECTS},
     scene::SceneModel,
     state::{DrmId, OutputId, State},
 };
@@ -168,7 +168,7 @@ pub(super) fn build_frame_plan_with_core(
     );
     // Animation invalidation is snapshotted before buffer-age accumulation so a later
     // queue during this frame stays in the next generation.
-    history_damage.add_region(&core.snapshot_pending_damage());
+    history_damage.add_region_capped(&core.snapshot_pending_damage(), MAX_DAMAGE_RECTS);
     damage_live_workspace_transition(&mut history_damage, live_workspace_transition, output_bounds);
     history_damage.intersect_rect(output_bounds);
     expand_damage_for_padding_and_blurs(&mut history_damage, &items, &blurs, output_bounds, false);
@@ -189,7 +189,7 @@ pub(super) fn build_frame_plan_with_core(
             && !scene.is_empty()
             && render_damage.is_empty()
         {
-            render_damage.add_rect(output_bounds);
+            render_damage.add_rect_capped(output_bounds, MAX_DAMAGE_RECTS);
         }
         expand_damage_for_padding_and_blurs(
             &mut render_damage,
@@ -198,6 +198,7 @@ pub(super) fn build_frame_plan_with_core(
             output_bounds,
             true,
         );
+        render_damage.coalesce_extents(MAX_DAMAGE_RECTS);
         render_damage
     };
 
@@ -206,10 +207,15 @@ pub(super) fn build_frame_plan_with_core(
         match element {
             super::RecordedFrameElement::Texture { item_index, .. } => {
                 let item = &mut items[*item_index];
-                let mut visible_damage = render_damage.clone();
-                visible_damage.intersect_rect(item.state.bounds);
-                visible_damage.subtract_region(&occluded);
-                item.damage = visible_damage;
+                if !render_damage.intersects_rect(item.state.bounds) {
+                    item.damage = DamageRegion::new();
+                } else {
+                    let mut visible_damage = render_damage.clone();
+                    visible_damage.intersect_rect(item.state.bounds);
+                    visible_damage.subtract_region(&occluded);
+                    visible_damage.coalesce_extents(MAX_DAMAGE_RECTS);
+                    item.damage = visible_damage;
+                }
                 if item.opaque {
                     occluded.add_region(&item.opaque_region);
                 }
@@ -592,13 +598,13 @@ fn effect_change_damage(
         {
             matched[index] = true;
         } else if let Some(bounds) = effect_damage_bounds(&current_effect.element) {
-            damage.add_rect(bounds);
+            damage.add_rect_capped(bounds, MAX_DAMAGE_RECTS);
         }
     }
     for (index, previous_effect) in previous.iter().enumerate() {
         if !matched[index] {
             if let Some(bounds) = effect_damage_bounds(&previous_effect.element) {
-                damage.add_rect(bounds);
+                damage.add_rect_capped(bounds, MAX_DAMAGE_RECTS);
             }
         }
     }
@@ -623,7 +629,7 @@ fn expand_sample_padding_for(
         hit.expand(item.sample_damage_padding);
         hit.intersect_rect(item.state.bounds);
         hit.intersect_rect(output_bounds);
-        padded.add_region(&hit);
+        padded.add_region_capped(&hit, MAX_DAMAGE_RECTS);
     }
     padded
 }
@@ -644,8 +650,9 @@ fn expand_damage_for_padding_and_blurs(
         return;
     }
     let initial_pad = expand_sample_padding_for(region, items, output_bounds);
-    region.add_region(&initial_pad);
+    region.add_region_capped(&initial_pad, MAX_DAMAGE_RECTS);
     if blurs.is_empty() {
+        region.coalesce_extents(MAX_DAMAGE_RECTS);
         return;
     }
     let mut active = vec![false; blurs.len()];
@@ -656,16 +663,20 @@ fn expand_damage_for_padding_and_blurs(
                 continue;
             }
             active[index] = true;
-            added.add_rect(if expand_to_padded { padded_rect } else { effect_rect });
+            added.add_rect_capped(
+                if expand_to_padded { padded_rect } else { effect_rect },
+                MAX_DAMAGE_RECTS,
+            );
         }
         if added.is_empty() {
             break;
         }
-        region.add_region(&added);
+        region.add_region_capped(&added, MAX_DAMAGE_RECTS);
         let newly_padded = expand_sample_padding_for(&added, items, output_bounds);
-        region.add_region(&newly_padded);
+        region.add_region_capped(&newly_padded, MAX_DAMAGE_RECTS);
     }
     region.intersect_rect(output_bounds);
+    region.coalesce_extents(MAX_DAMAGE_RECTS);
 }
 
 pub(super) fn scene_change_damage(
@@ -684,12 +695,12 @@ pub(super) fn scene_change_damage(
         || current_order != previous_order
         || items.len() != last_scene.len()
     {
-        base_damage.add_rect(output_bounds);
+        base_damage.add_rect_capped(output_bounds, MAX_DAMAGE_RECTS);
         return base_damage;
     }
     for (current, previous) in items.iter().zip(last_scene.iter()) {
         if current.state.key != previous.key {
-            base_damage.add_rect(output_bounds);
+            base_damage.add_rect_capped(output_bounds, MAX_DAMAGE_RECTS);
             break;
         }
         if current.state.bounds != previous.bounds
@@ -702,13 +713,15 @@ pub(super) fn scene_change_damage(
             || current.state.render_intent != previous.render_intent
             || current.state.representation != previous.representation
         {
-            base_damage.add_rect(previous.bounds);
-            base_damage.add_rect(current.state.bounds);
+            base_damage.add_rect_capped(previous.bounds, MAX_DAMAGE_RECTS);
+            base_damage.add_rect_capped(current.state.bounds, MAX_DAMAGE_RECTS);
         } else {
-            base_damage.add_region(&current.damage);
+            base_damage.add_region_capped(&current.damage, MAX_DAMAGE_RECTS);
         }
     }
-    base_damage.add_region(&effect_change_damage(current_effects, last_effects));
+    base_damage
+        .add_region_capped(&effect_change_damage(current_effects, last_effects), MAX_DAMAGE_RECTS);
+    base_damage.coalesce_extents(MAX_DAMAGE_RECTS);
     base_damage
 }
 
@@ -718,7 +731,7 @@ pub(super) fn damage_live_workspace_transition(
     output_bounds: RectI,
 ) {
     if live {
-        damage.add_rect(output_bounds);
+        damage.add_rect_capped(output_bounds, MAX_DAMAGE_RECTS);
     }
 }
 
