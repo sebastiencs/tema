@@ -59,9 +59,20 @@ struct PendingDamage {
 impl OutputPipeline {
     /// Use buffers of a new mode. Only while idle with no frame in flight.
     pub(super) fn replace_buffers(&mut self, buffers: [RenderBuffer; 2]) -> [RenderBuffer; 2] {
+        self.restore_buffers(buffers, 0)
+    }
+
+    /// Restore previously retired buffers and their displayed front-buffer index.
+    /// Only while idle with no frame in flight.
+    pub(super) fn restore_buffers(
+        &mut self,
+        buffers: [RenderBuffer; 2],
+        displayed_buffer_index: usize,
+    ) -> [RenderBuffer; 2] {
         let old = std::mem::replace(&mut self.buffers, buffers);
-        self.core.displayed_buffer_index = 0;
-        self.core.render_buffer_index = 1;
+        let displayed = displayed_buffer_index % 2;
+        self.core.displayed_buffer_index = displayed;
+        self.core.render_buffer_index = 1 - displayed;
         self.core.rendered_buffer_present_id = [None, None];
         self.core.damage_history.clear();
         self.core.force_full_redraw = true;
@@ -120,6 +131,10 @@ impl OutputPipeline {
 
     pub(super) fn render_buffer_mut(&mut self) -> &mut RenderBuffer {
         &mut self.buffers[self.core.render_buffer_index]
+    }
+
+    pub(super) fn displayed_buffer_index(&self) -> usize {
+        self.core.displayed_buffer_index
     }
 
     pub(super) fn render_buffer_index(&self) -> usize {

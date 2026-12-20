@@ -862,6 +862,7 @@ pub(crate) struct PreparedOutputMode {
 #[derive(Debug)]
 struct RetiredOutputMode {
     buffers: [RenderBuffer; 2],
+    displayed_buffer_index: usize,
     drm_mode: control::Mode,
     configured_mode: OutputMode,
     geometry: Option<PrimaryPlaneGeometry>,
@@ -3550,6 +3551,8 @@ impl Drm {
             .map_err(|error| format!("{error:?}"))?;
         if let Some(output) = self.output_mut(drm_crtc_id) {
             output.crtc_powered = false;
+            output.in_use.crtc.active = false;
+            output.committed_primary_geometry = None;
         }
         Ok(())
     }
@@ -3795,6 +3798,7 @@ impl Drm {
                 return;
             };
             let PreparedOutputMode { buffers, mode_blob_id, geometry, .. } = staged;
+            let displayed_buffer_index = output.pipeline.displayed_buffer_index();
             let old = output.pipeline.replace_buffers(buffers);
             let previous_blob = output
                 .pending_modeset
@@ -3809,6 +3813,7 @@ impl Drm {
                 select_retired_mode_on_install(&mut output.retired_mode, old, |buffers| {
                     RetiredOutputMode {
                         buffers,
+                        displayed_buffer_index,
                         drm_mode: committed_drm_mode,
                         configured_mode: committed_configured_mode,
                         geometry: committed_geometry,
@@ -3842,7 +3847,9 @@ impl Drm {
             ) else {
                 return false;
             };
-            let failed_buffers = output.pipeline.replace_buffers(retired.buffers);
+            let failed_buffers = output
+                .pipeline
+                .restore_buffers(retired.buffers, retired.displayed_buffer_index);
             output.drm_mode = retired.drm_mode;
             output.configured_mode = retired.configured_mode;
             output.committed_primary_geometry = retired.geometry;
@@ -3941,6 +3948,8 @@ impl Drm {
                 crtc: Some(PendingCrtc { mode_blob_id }),
             });
             output.crtc_powered = true;
+            output.in_use.crtc.active = false;
+            output.committed_primary_geometry = None;
             let bounds = output.output_bounds();
             let reset = output.pipeline.reset_after_session_resume();
             output.pipeline.resume_commits();
@@ -9121,6 +9130,9 @@ impl DrmOutputModel {
         if rolled_back {
             log::warn!("rolled back failed modeset on output {:?}", self.output_id);
             let changed_outputs = sync_output_nodes_for_backend(state, self.drm_id);
+            for output_id in &changed_outputs {
+                crate::capture::output_removed(state, dispatcher, *output_id);
+            }
             crate::output_management::publish_output_changes(state, dispatcher, &changed_outputs);
         }
         sample_pending_toplevel_captures(state, self.drm_id, drm_crtc_id, self.output_id);
