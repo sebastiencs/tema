@@ -3396,24 +3396,44 @@ impl State {
         {
             return false;
         }
-        if root
-            .try_ref(self)
-            .is_some_and(|surface| surface.has_xwayland_role())
-        {
+        let xdg_id = if !self.objects.is_grabbed(root.object_id()) {
+            let Some(surface) = root.try_ref(self) else {
+                return false;
+            };
+            if surface.has_xwayland_role() {
+                return false;
+            }
+            surface.xdg_surface()
+        } else {
+            let Some(role) = self
+                .window_for_root(root)
+                .and_then(|window| self.window_role_object(window))
+            else {
+                return false;
+            };
+            if self.objects.is_grabbed(role) {
+                return false;
+            }
+            self.objects
+                .try_ref_object::<crate::wayland_objects::xdg_surface::xdg_toplevel::XdgToplevel>(
+                    role,
+                )
+                .map(|toplevel| toplevel.xdg_surface())
+        };
+        let Some(xdg_id) = xdg_id else {
+            return false;
+        };
+        if self.objects.is_grabbed(xdg_id.object_id()) {
             return false;
         }
+        let Some(xdg_surface) = xdg_id.try_ref(self) else {
+            return false;
+        };
         let committed = self
             .geometry_for_mapping(root)
             .and_then(|geometry| geometry.logical_window_local)
             .map(|rect| (rect.width, rect.height))
             .unwrap_or((0, 0));
-        let xdg_id = root.try_ref(self).and_then(|surface| surface.xdg_surface());
-        let Some(xdg_id) = xdg_id else {
-            return false;
-        };
-        let Some(xdg_surface) = xdg_id.try_ref(self) else {
-            return false;
-        };
         xdg_surface.size_request_pending(committed)
     }
 
@@ -3711,8 +3731,17 @@ impl State {
                     .workspace_id()
                     .and_then(|workspace_id| self.workspace_output_id(workspace_id))
                     .and_then(|output_id| self.output_bounds(output_id));
-                let pose = lifecycle_pose(close_style, snapshot.bounds(), output);
-                (pose != snapshot.bounds()).then_some(pose)
+                let frame = snapshot.frame_rect();
+                let target_frame = lifecycle_pose(close_style, frame, output);
+                if target_frame == frame {
+                    None
+                } else {
+                    Some(crate::render::visual::map_layout_rect(
+                        frame,
+                        target_frame,
+                        snapshot.bounds(),
+                    ))
+                }
             })
             .collect::<Vec<_>>();
         let snapshot_render_eligible = self
@@ -8533,12 +8562,14 @@ mod tests {
     fn release_closing_snapshots_for_drm_removes_only_matching_device_and_preserves_order() {
         let mut state = state_for_tests();
         let make_snapshot = |id: u64, drm_raw: usize| {
+            let bounds = RectI::new(0, 0, 40, 20).unwrap();
             crate::visual_animation::RetainedClosingSnapshot::new(
                 id,
                 crate::test_support::test_resolved_wl_surface_client1(id as usize),
                 crate::window::WindowId::for_tests(id),
                 None,
-                RectI::new(0, 0, 40, 20).unwrap(),
+                bounds,
+                bounds,
                 None,
                 DrmId::from(drm_raw),
                 crate::render::inert_texture(),
@@ -8903,6 +8934,7 @@ mod tests {
         assert!(!state.has_pending_visual_animation_work());
 
         // Closing snapshot wakes up pending work.
+        let closing_bounds = RectI::new(0, 0, 40, 20).unwrap();
         state
             .closing_snapshots
             .push(crate::visual_animation::RetainedClosingSnapshot::new(
@@ -8910,7 +8942,8 @@ mod tests {
                 surface,
                 crate::window::WindowId::for_tests(99),
                 Some(workspace_id),
-                RectI::new(0, 0, 40, 20).unwrap(),
+                closing_bounds,
+                closing_bounds,
                 None,
                 DrmId::from(0usize),
                 crate::render::inert_texture(),

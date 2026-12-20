@@ -33,6 +33,7 @@ struct ClosingSnapshotAnimation {
     window: WindowId,
     workspace_id: Option<WorkspaceId>,
     bounds: RectI,
+    frame_rect: RectI,
     pose: Option<RectI>,
     pose_progress: UnitValue,
     pose_track: RetargetableTrack,
@@ -52,6 +53,7 @@ impl ClosingSnapshotAnimation {
         window: WindowId,
         workspace_id: Option<WorkspaceId>,
         bounds: RectI,
+        frame_rect: RectI,
         blur: Option<FrozenClosingBlur>,
     ) -> Self {
         Self {
@@ -60,6 +62,7 @@ impl ClosingSnapshotAnimation {
             window,
             workspace_id,
             bounds,
+            frame_rect,
             pose: None,
             pose_progress: UnitValue::ZERO,
             pose_track: RetargetableTrack::settled(UnitValue::ZERO),
@@ -87,6 +90,7 @@ impl ClosingSnapshotAnimation {
         let pose_duration = if self.pose.is_some() { pose_duration } else { Duration::ZERO };
         if self.pending && alpha_duration.is_zero() && pose_duration.is_zero() {
             self.pose_progress = UnitValue::ONE;
+            self.alpha_settled = true;
             self.finish();
             return true;
         }
@@ -95,6 +99,8 @@ impl ClosingSnapshotAnimation {
             if alpha_duration.is_zero() {
                 self.cached_alpha = 0;
                 self.alpha_settled = true;
+                self.finish();
+                return true;
             } else {
                 self.track = RetargetableTrack::start_timed(
                     UnitValue::ONE,
@@ -142,6 +148,10 @@ impl ClosingSnapshotAnimation {
                 self.cached_alpha = sample.value.lerp_u8(0, u8::MAX);
                 self.alpha_settled = sample.status == TrackStatus::Settled;
             }
+        }
+        if self.alpha_settled && self.cached_alpha == 0 {
+            self.finish();
+            return true;
         }
         if !self.pose_settled {
             if pose_duration.is_zero() {
@@ -201,6 +211,7 @@ impl RetainedClosingSnapshot {
         window: WindowId,
         workspace_id: Option<WorkspaceId>,
         bounds: RectI,
+        frame_rect: RectI,
         blur: Option<FrozenClosingBlur>,
         drm_id: DrmId,
         texture: Rc<dyn Texture>,
@@ -213,6 +224,7 @@ impl RetainedClosingSnapshot {
                 window,
                 workspace_id,
                 bounds,
+                frame_rect,
                 blur,
             ),
             drm_id,
@@ -242,6 +254,10 @@ impl RetainedClosingSnapshot {
 
     pub(crate) fn bounds(&self) -> RectI {
         self.animation.bounds
+    }
+
+    pub(crate) fn frame_rect(&self) -> RectI {
+        self.animation.frame_rect
     }
 
     /// Captured rectangle while the close clock is at the start, then the `windowsOut` pose.
@@ -313,8 +329,8 @@ impl RetainedClosingSnapshot {
 
     /// `fadeOut` fades the image. `windowsOut` moves it toward the close pose.
     ///
-    /// The snapshot is released only after both tracks have settled. A zero duration snaps that
-    /// track and leaves the other one running.
+    /// The snapshot is released as soon as `fadeOut` settles at zero alpha, or after both tracks
+    /// have settled.
     pub(crate) fn advance_split(
         &mut self,
         now: Instant,
@@ -379,6 +395,7 @@ impl RetainedClosingSnapshot {
                 source,
                 WindowId::for_tests(id),
                 None,
+                bounds,
                 bounds,
                 None,
             ),
@@ -533,6 +550,18 @@ mod tests {
             linear,
         ));
         assert!(!snapshot.advance_split(
+            now + Duration::from_millis(20),
+            Duration::from_millis(40),
+            linear,
+            Duration::from_millis(200),
+            linear,
+        ));
+        assert!(snapshot.alpha() > 0);
+        assert!(snapshot.is_active());
+        let mid = snapshot.visual_bounds();
+        assert_ne!(mid, bounds());
+        assert_ne!(mid, pose);
+        assert!(snapshot.advance_split(
             now + Duration::from_millis(40),
             Duration::from_millis(40),
             linear,
@@ -540,23 +569,14 @@ mod tests {
             linear,
         ));
         assert_eq!(snapshot.alpha(), 0);
-        assert!(snapshot.is_active());
-        let mid = snapshot.visual_bounds();
-        assert_ne!(mid, bounds());
-        assert_ne!(mid, pose);
-        assert!(snapshot.advance_split(
-            now + Duration::from_millis(200),
-            Duration::from_millis(40),
-            linear,
-            Duration::from_millis(200),
-            linear,
-        ));
+        assert!(!snapshot.is_active());
+        assert_eq!(snapshot.visual_bounds(), mid);
         drop(snapshot);
         assert_eq!(probe.get(), 1);
     }
 
     #[test]
-    fn zero_fade_snaps_alpha_and_leaves_the_pose_running() {
+    fn zero_fade_finishes_immediately_on_first_tick() {
         let (mut snapshot, probe) =
             RetainedClosingSnapshot::test_pending(9, source(), bounds(), DrmId::from(0usize));
         let pose = crate::visual_animation::lifecycle_pose(
@@ -567,7 +587,7 @@ mod tests {
         snapshot.arm_close_pose(pose);
         let now = Instant::now();
         let linear = crate::visual_animation::Easing::Linear;
-        assert!(!snapshot.advance_split(
+        assert!(snapshot.advance_split(
             now,
             Duration::ZERO,
             linear,
@@ -575,15 +595,8 @@ mod tests {
             linear,
         ));
         assert_eq!(snapshot.alpha(), 0);
-        assert!(snapshot.is_active());
+        assert!(!snapshot.is_active());
         assert_eq!(snapshot.visual_bounds(), bounds());
-        assert!(snapshot.advance_split(
-            now + Duration::from_millis(100),
-            Duration::ZERO,
-            linear,
-            Duration::from_millis(100),
-            linear,
-        ));
         drop(snapshot);
         assert_eq!(probe.get(), 1);
     }

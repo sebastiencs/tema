@@ -12860,6 +12860,8 @@ pub(crate) struct ClosingCapturePlan {
     pub output_id: OutputId,
     pub crtc_id: u32,
     pub bounds: RectI,
+    pub frame_rect: RectI,
+    pub output_origin: (i32, i32),
     pub presentation_transform: OutputPresentationTransform,
     pub surfaces: Vec<PlannedClosingSurface>,
     pub effects: Vec<PlannedClosingEffect>,
@@ -12867,6 +12869,17 @@ pub(crate) struct ClosingCapturePlan {
     pub content_alpha: u8,
     pub root_clip: Option<WindowClip>,
     pub root_clip_under_border: bool,
+}
+
+impl ClosingCapturePlan {
+    /// Physical capture rect in output-local physical pixels, matching live `scale_scene_items`
+    /// edge-based fractional rounding so the captured texture never mismatches by 1px.
+    fn capture_pixel_bounds(&self, scale: crate::state::FractionalScale) -> Option<RectI> {
+        self.bounds
+            .translate(self.output_origin.0.saturating_neg(), self.output_origin.1.saturating_neg())
+            .scaled(scale)
+            .filter(|rect| !rect.is_empty())
+    }
 }
 
 pub(crate) fn begin_managed_toplevel_close_surface(
@@ -12929,8 +12942,8 @@ fn closing_snapshot_eligible(
         return false;
     }
     if !state.session_active
-        || (state.config.animations.closing().duration().is_zero()
-            && state.config.animations.fade_out().duration().is_zero())
+        || state.session_lock.blank().is_some()
+        || state.config.animations.fade_out().duration().is_zero()
     {
         return false;
     }
@@ -12994,7 +13007,30 @@ fn plan_closing_from_peek(
     if renders.is_empty() {
         return None;
     }
-    let visual = state.root_surface_visual_state(surface_id);
+    let mapping = state.window_render_mapping(surface_id);
+    let mut visual = state.root_surface_visual_state(surface_id);
+    if let (Some(visual), Some(frame)) = (visual.as_mut(), mapping.frame) {
+        crate::render::place_visual_frame(visual, frame.logical, frame.visual);
+    }
+    if let Some(content) = mapping.content {
+        renders.retain_mut(|render| {
+            let Some(rect) = RectI::new(render.x, render.y, render.width, render.height) else {
+                return false;
+            };
+            let mapped = content.map_rect(rect);
+            if mapped.width <= 0 || mapped.height <= 0 {
+                return false;
+            }
+            render.x = mapped.x;
+            render.y = mapped.y;
+            render.width = mapped.width;
+            render.height = mapped.height;
+            true
+        });
+        if renders.is_empty() {
+            return None;
+        }
+    }
     let mut rects = Vec::new();
     if let Some(influence) = visual.as_ref().map(|visual| visual.influence_bounds()) {
         rects.push(influence);
@@ -13006,6 +13042,11 @@ fn plan_closing_from_peek(
     if bounds.is_empty() {
         return None;
     }
+    let frame_rect = visual
+        .map(|v| v.frame_clip.outer_rect)
+        .filter(|r| !r.is_empty())
+        .or_else(|| mapping.frame.map(|f| f.visual).filter(|r| !r.is_empty()))
+        .unwrap_or(bounds);
     let outputs = state.outputs_intersecting_rect(bounds);
     if outputs.is_empty() {
         return None;
@@ -13037,16 +13078,28 @@ fn plan_closing_from_peek(
         .map(|output| output.presentation_transform)
         .unwrap_or(OutputPresentationTransform::FlipY);
     let (blur, mut effects) = split_closing_effects(visual);
+    let content_alpha = visual
+        .map(|visual| visual.effects.opacity_alpha)
+        .unwrap_or(u8::MAX);
+    if content_alpha == 0
+        && blur.as_ref().is_none_or(|b| b.alpha == 0)
+        && effects
+            .iter()
+            .all(|e| effect_element_alpha(&e.element) == 0)
+    {
+        return None;
+    }
     let dx = bounds.x.saturating_neg();
     let dy = bounds.y.saturating_neg();
     for effect in &mut effects {
         translate_effect_element(&mut effect.element, dx, dy);
     }
-    let content_alpha = visual
-        .map(|visual| visual.effects.opacity_alpha)
-        .unwrap_or(u8::MAX);
     let root_clip = visual.and_then(|visual| visual.clip);
     let root_clip_under_border = visual.is_some_and(|visual| visual.border_covers_clip_edge());
+    let output_origin = state
+        .output_bounds(output_id)
+        .map(|b| (b.x, b.y))
+        .unwrap_or((bounds.x, bounds.y));
     let surfaces = renders
         .into_iter()
         .map(|render| PlannedClosingSurface {
@@ -13070,6 +13123,8 @@ fn plan_closing_from_peek(
         output_id,
         crtc_id,
         bounds,
+        frame_rect,
+        output_origin,
         presentation_transform,
         surfaces,
         effects,
@@ -13078,6 +13133,16 @@ fn plan_closing_from_peek(
         root_clip,
         root_clip_under_border,
     })
+}
+
+fn effect_element_alpha(element: &EffectElement) -> u8 {
+    match *element {
+        EffectElement::WindowBorder { alpha, .. }
+        | EffectElement::WindowShadow { alpha, .. }
+        | EffectElement::WindowBlurBackdrop { alpha, .. }
+        | EffectElement::SurfaceBlurBackdrop { alpha, .. }
+        | EffectElement::DimOverlay { alpha, .. } => alpha,
+    }
 }
 
 fn collect_peeked_root(state: &State, peek: &ClosingRootPeek, out: &mut Vec<SurfaceRenderState>) {
@@ -13288,6 +13353,7 @@ fn realize_closing_capture(
         window,
         workspace_id,
         plan.bounds,
+        plan.frame_rect,
         plan.blur,
         plan.drm_id,
         texture,
@@ -13305,7 +13371,8 @@ fn realize_closing_texture(
         .try_get(plan.output_id)
         .map(|output| output.scale)
         .unwrap_or(crate::state::FractionalScale::ONE);
-    let (width, height) = plan.bounds.capture_pixel_size(scale)?;
+    let phys_capture = plan.capture_pixel_bounds(scale)?;
+    let (width, height) = (phys_capture.width, phys_capture.height);
     let drm = state.drm.try_get_mut(plan.drm_id)?;
     drm.bind_context();
     let mut uploaded = Vec::new();
@@ -13338,10 +13405,21 @@ fn closing_capture_elements(
     scale: crate::state::FractionalScale,
     srgb_gamma22: &ImageDescription,
 ) -> Vec<FrameElement> {
+    let Some(phys_capture) = plan.capture_pixel_bounds(scale) else {
+        return Vec::new();
+    };
+    let local_offset_x = plan.bounds.x.saturating_sub(plan.output_origin.0);
+    let local_offset_y = plan.bounds.y.saturating_sub(plan.output_origin.1);
     let mut elements = Vec::new();
     let push_effect = |elements: &mut Vec<FrameElement>, effect: &PlannedClosingEffect| {
         let mut element = effect.element.clone();
+        translate_effect_element(&mut element, local_offset_x, local_offset_y);
         scale_effect_element(&mut element, scale);
+        translate_effect_element(
+            &mut element,
+            phys_capture.x.saturating_neg(),
+            phys_capture.y.saturating_neg(),
+        );
         elements.push(FrameElement::Effect { phase: effect.phase, element });
     };
     for effect in &plan.effects {
@@ -13353,21 +13431,32 @@ fn closing_capture_elements(
         let Some(logical) = RectI::new(surface.x, surface.y, surface.width, surface.height) else {
             continue;
         };
-        let Some(bounds) = logical.scaled(scale) else {
+        let output_local = logical.translate(local_offset_x, local_offset_y);
+        let Some(scaled) = output_local.scaled(scale) else {
             continue;
         };
+        let bounds =
+            scaled.translate(phys_capture.x.saturating_neg(), phys_capture.y.saturating_neg());
         let mask = if surface.inherit_root_clip {
             plan.root_clip
                 .and_then(|window_clip| {
-                    let clip = RootSurfaceClip::new(
+                    let scaled_clip = RootSurfaceClip::new(
                         window_clip.clip().outer_rect.translate(
-                            plan.bounds.x.saturating_neg(),
-                            plan.bounds.y.saturating_neg(),
+                            plan.output_origin.0.saturating_neg(),
+                            plan.output_origin.1.saturating_neg(),
                         ),
                         window_clip.clip().corner_radius,
                         window_clip.clip().rounding_power,
                     )
                     .scaled(scale)?;
+                    let clip = RootSurfaceClip::new(
+                        scaled_clip.outer_rect.translate(
+                            phys_capture.x.saturating_neg(),
+                            phys_capture.y.saturating_neg(),
+                        ),
+                        scaled_clip.corner_radius,
+                        scaled_clip.rounding_power,
+                    );
                     Some(match window_clip {
                         WindowClip::Frame(_) if plan.root_clip_under_border => {
                             TextureMask::RoundedClipUnderBorder {
@@ -15917,6 +16006,7 @@ mod window_animation_tests {
         let ws2 = state.create_workspace(Some(left_group), Some("ws2".to_string()));
         state.config.animations.set_workspace_duration_msec(0);
         assert!(state.activate_workspace(ws2));
+        let off_ws_bounds = RectI::new(20, 20, 80, 60).unwrap();
         state
             .closing_snapshots
             .push(crate::visual_animation::RetainedClosingSnapshot::new(
@@ -15924,7 +16014,8 @@ mod window_animation_tests {
                 crate::test_support::test_resolved_wl_surface_client1(11),
                 crate::window::WindowId::for_tests(11),
                 Some(ws1),
-                RectI::new(20, 20, 80, 60).unwrap(),
+                off_ws_bounds,
+                off_ws_bounds,
                 None,
                 DrmId::from(0usize),
                 crate::render::inert_texture(),
@@ -16287,12 +16378,14 @@ mod closing_capture_tests {
             0,
             crate::config::RoundingPower::DEFAULT,
         );
+        let snap_bounds = RectI::new(5, 6, 40, 20).unwrap();
         let snapshot = crate::visual_animation::RetainedClosingSnapshot::new(
             11,
             test_resolved_wl_surface_client1(3),
             crate::window::WindowId::for_tests(11),
             None,
-            RectI::new(5, 6, 40, 20).unwrap(),
+            snap_bounds,
+            snap_bounds,
             Some(crate::visual_animation::FrozenClosingBlur {
                 ring: RoundedRing { outer: clip, inner: clip },
                 style: BlurVisualStyle { radius: 4, passes: 1 },
@@ -16346,6 +16439,7 @@ mod closing_capture_tests {
         state.advance_visual_animations(now + std::time::Duration::from_millis(100));
         let outgoing_motion = state.workspace_motion_for_output(output_id, Some(outgoing));
         let incoming_motion = state.workspace_motion_for_output(output_id, Some(incoming));
+        let snap_bounds = RectI::new(200, 8, 400, 16).unwrap();
         for (id, workspace_id) in [(21u64, Some(outgoing)), (22, Some(incoming)), (23, None)] {
             state
                 .closing_snapshots
@@ -16354,7 +16448,8 @@ mod closing_capture_tests {
                     test_resolved_wl_surface_client1(id as usize),
                     crate::window::WindowId::for_tests(id),
                     workspace_id,
-                    RectI::new(200, 8, 400, 16).unwrap(),
+                    snap_bounds,
+                    snap_bounds,
                     None,
                     DrmId::from(0usize),
                     crate::render::inert_texture(),
@@ -16427,6 +16522,7 @@ mod closing_capture_tests {
                 crate::window::WindowId::for_tests(31),
                 Some(outgoing),
                 captured,
+                captured,
                 None,
                 DrmId::from(0usize),
                 crate::render::inert_texture(),
@@ -16491,6 +16587,7 @@ mod closing_capture_tests {
         let mut state = state_for_tests();
         let output_id = state.insert_output(test_output_drm0_wh(800, 600));
         let workspace_id = state.active_workspace_for_output(output_id).unwrap();
+        let snap_bounds = RectI::new(10, 10, 50, 40).unwrap();
         for (id, drm_raw) in [(31u64, 0usize), (32, 1usize)] {
             state
                 .closing_snapshots
@@ -16499,7 +16596,8 @@ mod closing_capture_tests {
                     test_resolved_wl_surface_client1(id as usize),
                     crate::window::WindowId::for_tests(id),
                     Some(workspace_id),
-                    RectI::new(10, 10, 50, 40).unwrap(),
+                    snap_bounds,
+                    snap_bounds,
                     None,
                     DrmId::from(drm_raw),
                     crate::render::inert_texture(),
@@ -16567,12 +16665,15 @@ mod closing_capture_tests {
             80,
             60,
         );
+        let plan_bounds = RectI::new(10, 20, 80, 60).unwrap();
         let plan = super::ClosingCapturePlan {
             source: test_resolved_wl_surface_client1(90),
             drm_id: DrmId::from(0usize),
             output_id,
             crtc_id: 1,
-            bounds: RectI::new(10, 20, 80, 60).unwrap(),
+            bounds: plan_bounds,
+            frame_rect: plan_bounds,
+            output_origin: (0, 0),
             presentation_transform: OutputPresentationTransform::Normal,
             surfaces: vec![super::PlannedClosingSurface {
                 buffer,
@@ -16631,12 +16732,14 @@ mod closing_capture_tests {
             output_image_description(&state.color_manager, hdr_config, None, Some(&volume));
         assert!(!hdr_fell_back);
 
+        let snap_bounds = RectI::new(10, 20, 80, 60).unwrap();
         state.closing_snapshots.push(RetainedClosingSnapshot::new(
             41,
             test_resolved_wl_surface_client1(41),
             crate::window::WindowId::for_tests(41),
             None,
-            RectI::new(10, 20, 80, 60).unwrap(),
+            snap_bounds,
+            snap_bounds,
             None,
             DrmId::from(0usize),
             crate::render::inert_texture(),
@@ -16752,6 +16855,7 @@ mod closing_capture_tests {
         state.managed_window_mut(fs_surf).unwrap().mapped = true;
 
         let sibling_surf = test_resolved_wl_surface_client1(55);
+        let sibling_bounds = RectI::new(10, 10, 50, 40).unwrap();
         state
             .closing_snapshots
             .push(crate::visual_animation::RetainedClosingSnapshot::new(
@@ -16759,7 +16863,8 @@ mod closing_capture_tests {
                 sibling_surf,
                 crate::window::WindowId::for_tests(55),
                 Some(workspace_id),
-                RectI::new(10, 10, 50, 40).unwrap(),
+                sibling_bounds,
+                sibling_bounds,
                 None,
                 DrmId::from(0usize),
                 crate::render::inert_texture(),
@@ -16790,6 +16895,7 @@ mod closing_capture_tests {
 
         // When no window is fullscreen, or when the snapshot's own source is the fullscreen window,
         // the closing snapshot is emitted.
+        let fs_snap_bounds = RectI::new(10, 10, 50, 40).unwrap();
         state
             .closing_snapshots
             .push(crate::visual_animation::RetainedClosingSnapshot::new(
@@ -16797,7 +16903,8 @@ mod closing_capture_tests {
                 fs_surf,
                 fs_win,
                 Some(workspace_id),
-                RectI::new(10, 10, 50, 40).unwrap(),
+                fs_snap_bounds,
+                fs_snap_bounds,
                 None,
                 DrmId::from(0usize),
                 crate::render::inert_texture(),
@@ -16835,6 +16942,255 @@ mod closing_capture_tests {
             &mut elements,
         );
         assert_eq!(items.len(), 2);
+    }
+
+    #[test]
+    fn closing_snapshot_eligible_skips_locked_session_and_zero_fade_out() {
+        let mut state = state_for_tests();
+        state.config.animations.set_close_duration_msec(150);
+        let output_id = state.insert_output(test_output_drm0_wh(800, 600));
+        let active_ws = state.active_workspace_for_output(output_id).unwrap();
+
+        let (_, oid) =
+            state.insert_object(WlSurface::new(WlSurfaceId::from(310), ClientId::from_raw(1), 6));
+        let buffer = insert_test_shm_buffer(
+            &mut state,
+            ClientId::from_raw(1),
+            WlBufferId::from(410),
+            20,
+            10,
+        );
+        let surface = crate::test_support::resolved_wl_surface(&state, oid);
+        state.register_root_surface(surface);
+        let (_, xdg_oid) = state.insert_object(XdgSurface::new(
+            XdgSurfaceId::from(510),
+            crate::clients::Resolved::new(
+                ClientId::from_raw(1),
+                crate::protocol_generated::XdgWmBaseId::from(1),
+                ObjectId::from(1usize),
+            ),
+            surface,
+            7,
+        ));
+        let xdg_resolved =
+            crate::clients::Resolved::new(ClientId::from_raw(1), XdgSurfaceId::from(510), xdg_oid);
+        let client = crate::clients::Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        {
+            let mut wl = state.objects.grab_object::<WlSurface>(oid);
+            wl.set_role(
+                crate::wayland_objects::wl_surface::Role::XdgSurface,
+                &mut client_dispatcher,
+            )
+            .unwrap();
+            wl.set_xdg_surface_impl(xdg_resolved);
+            wl.test_map(buffer, 0, 0, 80, 60);
+        }
+        let window = crate::test_support::insert_window(&mut state, surface);
+        let _ = state.assign_root_surface_to_workspace(surface, active_ws);
+        state.managed_window_mut(surface).unwrap().mapped = true;
+        let peek = super::ClosingRootPeek::from_surface(
+            state.objects.try_ref_object::<WlSurface>(oid).unwrap(),
+        )
+        .unwrap();
+
+        assert!(super::closing_snapshot_eligible(&state, window, surface, &peek));
+
+        state
+            .session_lock
+            .set_phase_for_tests(crate::session_lock::SessionLockPhase::Locked);
+        assert!(state.session_lock.blank().is_some());
+        assert!(!super::closing_snapshot_eligible(&state, window, surface, &peek));
+
+        state
+            .session_lock
+            .set_phase_for_tests(crate::session_lock::SessionLockPhase::Unlocked);
+        assert!(super::closing_snapshot_eligible(&state, window, surface, &peek));
+
+        // Zero fade_out makes the snapshot invisible even if windowsOut is non-zero.
+        state
+            .config
+            .animations
+            .set_duration_msec(crate::animation_config::AnimationNode::FadeOut, 0);
+        assert!(!super::closing_snapshot_eligible(&state, window, surface, &peek));
+    }
+
+    #[test]
+    fn plan_closing_from_peek_uses_in_flight_pose_and_skips_invisible_alpha() {
+        use std::time::{Duration, Instant};
+
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output_drm0_wh(800, 600));
+        state.config.decorations.border.size = 4;
+        let parent = mapped_root(&mut state, 100, 80);
+        let (_, xdg_object) = state.insert_object(XdgSurface::new(
+            XdgSurfaceId::from(350),
+            crate::clients::Resolved::new(
+                ClientId::from_raw(1),
+                crate::protocol_generated::XdgWmBaseId::from(1),
+                ObjectId::from(1usize),
+            ),
+            parent,
+            7,
+        ));
+        let xdg_resolved = crate::clients::Resolved::new(
+            ClientId::from_raw(1),
+            XdgSurfaceId::from(350),
+            xdg_object,
+        );
+        state
+            .objects
+            .get_mut(parent.object_id())
+            .downcast_mut::<WlSurface>()
+            .unwrap()
+            .set_xdg_surface_impl(xdg_resolved);
+        let window = state.allocate_window_id();
+        let (_, toplevel_object) = state.insert_object(
+            crate::wayland_objects::xdg_surface::xdg_toplevel::XdgToplevel::new(
+                crate::protocol_generated::XdgToplevelId::from(351),
+                xdg_resolved,
+                7,
+                window,
+            ),
+        );
+        state.insert_window(window, parent, toplevel_object);
+        state
+            .objects
+            .get_mut(toplevel_object)
+            .downcast_mut::<crate::wayland_objects::xdg_surface::xdg_toplevel::XdgToplevel>()
+            .unwrap()
+            .set_decoration_mode(ToplevelDecorationMode::ServerSide);
+        let workspace = state.active_workspace_for_output(output_id).unwrap();
+        state.assign_root_surface_to_workspace(parent, workspace);
+        {
+            let managed = state.managed_window_mut(parent).unwrap();
+            managed.mapped = true;
+            managed.lifecycle_animation.settle_idle();
+        }
+        state.mark_root_geometry_dirty(parent);
+        let logical_frame = state
+            .ensure_root_geometry_fresh(parent)
+            .unwrap()
+            .layout_rect_global;
+
+        // Drive an in-flight move/popin geometry animation so visual_rect != logical_frame.
+        state
+            .config
+            .animations
+            .set_duration_msec(crate::animation_config::AnimationNode::Windows, 200);
+        state
+            .config
+            .animations
+            .set_linear(crate::animation_config::AnimationNode::Windows);
+        let start_pose = RectI::new(300, 220, 160, 120).unwrap();
+        let now = Instant::now();
+        state
+            .managed_window_mut(parent)
+            .unwrap()
+            .geometry_animation
+            .set_goal(start_pose, crate::visual_animation::WindowGeometryMotion::Warp);
+        state
+            .managed_window_mut(parent)
+            .unwrap()
+            .geometry_animation
+            .set_goal(logical_frame, crate::visual_animation::WindowGeometryMotion::Layout);
+        state.advance_visual_animations(now);
+        state.advance_visual_animations(now + Duration::from_millis(100));
+        let in_flight_visual = state
+            .managed_window(parent)
+            .unwrap()
+            .geometry_animation
+            .visual_rect()
+            .unwrap();
+        assert_ne!(in_flight_visual, logical_frame);
+
+        let plan = plan_closing_capture(&state, parent).expect("in-flight close plan");
+        assert_eq!(plan.frame_rect, in_flight_visual);
+        assert_eq!(plan.bounds, in_flight_visual);
+        assert_eq!(plan.surfaces.len(), 1);
+        assert_eq!(plan.surfaces[0].width, in_flight_visual.width - 8);
+        assert_eq!(plan.surfaces[0].height, in_flight_visual.height - 8);
+
+        // Starting an opening fade sets progress == 0 (all alphas == 0) -> skipped.
+        state
+            .managed_window_mut(parent)
+            .unwrap()
+            .lifecycle_animation
+            .start_opening();
+        assert!(plan_closing_capture(&state, parent).is_none());
+    }
+
+    #[test]
+    fn closing_capture_pixel_bounds_matches_output_local_fractional_scaling() {
+        use {
+            crate::{
+                buffer_content::AttachedBuffer,
+                clients::Resolved,
+                color::{ColorRepresentation, RenderIntent},
+                render::{FrameElement, Texture},
+                state::{FractionalScale, ObjectId},
+                transform::{self, OutputPresentationTransform},
+            },
+            std::rc::Rc,
+        };
+
+        #[derive(Debug)]
+        struct DummyTexture;
+        impl Texture for DummyTexture {}
+
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output_drm0_wh(800, 600));
+        let srgb_gamma22 = state.color_manager.srgb_gamma22();
+        let bounds = RectI::new(1, 0, 3, 3).unwrap();
+        let scale = FractionalScale::from_v120(180);
+        assert_eq!(bounds.capture_pixel_size(scale), Some((5, 5)));
+
+        let buffer = AttachedBuffer::placeholder(
+            Resolved::new(ClientId::from_raw(1), WlBufferId::from(199), ObjectId::from(199usize)),
+            3,
+            3,
+        );
+        let plan = super::ClosingCapturePlan {
+            source: test_resolved_wl_surface_client1(190),
+            drm_id: DrmId::from(0usize),
+            output_id,
+            crtc_id: 1,
+            bounds,
+            frame_rect: bounds,
+            output_origin: (0, 0),
+            presentation_transform: OutputPresentationTransform::Normal,
+            surfaces: vec![super::PlannedClosingSurface {
+                buffer,
+                x: 0,
+                y: 0,
+                width: 3,
+                height: 3,
+                tex_transform: transform::Mat3::identity(),
+                sync: crate::sync::SurfaceSyncState::default(),
+                inherit_root_clip: false,
+                alpha_multiplier: u32::MAX,
+                color_description: Rc::clone(&srgb_gamma22),
+                render_intent: RenderIntent::Perceptual,
+                representation: ColorRepresentation::default(),
+            }],
+            effects: Vec::new(),
+            blur: None,
+            content_alpha: u8::MAX,
+            root_clip: None,
+            root_clip_under_border: false,
+        };
+        let phys_capture = plan.capture_pixel_bounds(scale).unwrap();
+        assert_eq!(phys_capture, RectI::new(2, 0, 4, 5).unwrap());
+
+        let uploaded: Vec<(Rc<dyn Texture>, transform::Mat3)> =
+            vec![(Rc::new(DummyTexture), transform::Mat3::identity())];
+        let elements = super::closing_capture_elements(&plan, &uploaded, scale, &srgb_gamma22);
+        assert_eq!(elements.len(), 1);
+        let FrameElement::Texture { element, .. } = &elements[0] else {
+            panic!("expected texture element");
+        };
+        assert_eq!((element.x, element.y, element.width, element.height), (0, 0, 4, 5));
     }
 }
 
