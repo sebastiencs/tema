@@ -14,7 +14,7 @@ use crate::{
         EffectElement, RenderFrame, RendererError, TextureMask,
     },
     state::RootSurfaceClip,
-    transform::{output_projection, project_box, Mat3},
+    transform::{output_projection, project_box, Mat3, OutputPresentationTransform},
 };
 
 use super::{
@@ -203,6 +203,22 @@ pub(super) fn effect_scissors(
     }
 }
 
+pub(super) fn blur_snapshot_bounds_for_rect(
+    target_w: i32,
+    target_h: i32,
+    reference: Option<(i32, i32)>,
+    rect: RectI,
+    style: BlurVisualStyle,
+) -> Option<RectI> {
+    let (reference_width, reference_height) = reference.unwrap_or((target_w, target_h));
+    let reference_bounds = RectI::new(0, 0, reference_width, reference_height)?;
+    let target_bounds = RectI::new(0, 0, target_w, target_h)?;
+    let padded = padded_blur_rect(rect, style)?;
+    padded
+        .intersection(reference_bounds)?
+        .intersection(target_bounds)
+}
+
 pub(super) fn blur_snapshot_bounds(
     target_w: i32,
     target_h: i32,
@@ -210,13 +226,7 @@ pub(super) fn blur_snapshot_bounds(
     clip: RootSurfaceClip,
     style: BlurVisualStyle,
 ) -> Option<RectI> {
-    let (reference_width, reference_height) = reference.unwrap_or((target_w, target_h));
-    let reference_bounds = RectI::new(0, 0, reference_width, reference_height)?;
-    let target_bounds = RectI::new(0, 0, target_w, target_h)?;
-    let padded = padded_blur_rect(clip.outer_rect, style)?;
-    padded
-        .intersection(reference_bounds)?
-        .intersection(target_bounds)
+    blur_snapshot_bounds_for_rect(target_w, target_h, reference, clip.outer_rect, style)
 }
 
 pub(super) fn upload_ubo_bytes_with_va(
@@ -439,18 +449,27 @@ fn prepare_blur_common(
         allocate_blur_scratch(&ctx.device, bw, bh, target_view.format)?;
     let target_sample_rsrc = target_view.sample_img_rsrc;
 
+    let (tex_c1_y, tex_c2_y) = match frame.presentation_transform {
+        OutputPresentationTransform::FlipY => {
+            (copy_rect.height as f32 / th as f32, copy_rect.y as f32 / th as f32)
+        }
+        OutputPresentationTransform::Normal => (
+            -(copy_rect.height as f32) / th as f32,
+            (copy_rect.y + copy_rect.height) as f32 / th as f32,
+        ),
+    };
     let copy_quad_ubo = QuadVertexUniforms {
         transform_c0: [2.0, 0.0, 0.0, 0.0],
         transform_c1: [0.0, 2.0, 0.0, 0.0],
         transform_c2: [-1.0, -1.0, 0.0, 0.0],
         tex_c0: [copy_rect.width as f32 / tw as f32, 0.0, 0.0, 0.0],
-        tex_c1: [0.0, copy_rect.height as f32 / th as f32, 0.0, 0.0],
-        tex_c2: [copy_rect.x as f32 / tw as f32, copy_rect.y as f32 / th as f32, 0.0, 0.0],
+        tex_c1: [0.0, tex_c1_y, 0.0, 0.0],
+        tex_c2: [copy_rect.x as f32 / tw as f32, tex_c2_y, 0.0, 0.0],
         item_size: [copy_rect.width as f32, copy_rect.height as f32, 0.0, 0.0],
     };
     let copy_quad_ubo_va = upload_quad_ubo_with_va(ctx, &copy_quad_ubo, ubo_bos, "blur copy quad")?;
 
-    let blur_proj = output_projection(bw as f32, bh as f32, frame.presentation_transform);
+    let blur_proj = output_projection(bw as f32, bh as f32, OutputPresentationTransform::FlipY);
     let pass_quad_ubo =
         make_quad_uniforms(0.0, 0.0, bw as f32, bh as f32, blur_proj, Mat3::identity());
     let pass_quad_ubo_va = upload_quad_ubo_with_va(ctx, &pass_quad_ubo, ubo_bos, "blur pass quad")?;
@@ -569,12 +588,23 @@ fn surviving_surface_blur_rects(
     target_h: i32,
     frame: &RenderFrame<'_>,
     region: &BlurRegion,
+    style: BlurVisualStyle,
 ) -> Option<(RectI, Vec<(RectI, Vec<ScissorRect>)>)> {
-    let output_bounds = RectI::new(0, 0, target_w, target_h)?;
-    let bounds = region.bounds.intersection(output_bounds)?;
+    let Some(bounds) = blur_snapshot_bounds_for_rect(
+        target_w,
+        target_h,
+        frame.blur_reference,
+        region.bounds,
+        style,
+    ) else {
+        return None;
+    };
     let mut surviving = Vec::new();
     for rect in region.rects.iter().copied() {
-        let Some(rect) = rect.intersection(bounds) else {
+        let Some(rect) = rect
+            .intersection(region.bounds)
+            .and_then(|r| r.intersection(bounds))
+        else {
             continue;
         };
         let Some(scissors) = effect_scissors(target_w, target_h, frame, rect) else {
@@ -602,7 +632,8 @@ fn prepare_surface_blur(
 ) -> Result<Option<RenderOp>, RendererError> {
     let tw = target_view.surface.width as i32;
     let th = target_view.surface.height as i32;
-    let Some((bounds, surviving)) = surviving_surface_blur_rects(tw, th, frame, region) else {
+    let Some((bounds, surviving)) = surviving_surface_blur_rects(tw, th, frame, region, style)
+    else {
         return Ok(None);
     };
 
@@ -810,7 +841,6 @@ mod tests {
                 },
                 OutputFrameRecipe, RenderSyncMode,
             },
-            transform::OutputPresentationTransform,
         },
     };
 
@@ -891,7 +921,39 @@ mod tests {
             blur_reference: None,
             linear_blend: None,
         };
-        assert!(surviving_surface_blur_rects(64, 64, &frame, &region).is_none());
+        assert!(surviving_surface_blur_rects(64, 64, &frame, &region, style).is_none());
+
+        // surviving_surface_blur_rects pads region.bounds by blur radius and clamps to blur_reference & target bounds:
+        let padded_region = BlurRegion {
+            bounds: RectI::new(10, 10, 30, 30).expect("padded region bounds"),
+            rects: Rc::from(vec![
+                RectI::new(10, 10, 10, 10).expect("r1"),
+                RectI::new(25, 25, 10, 10).expect("r2"),
+            ]),
+        };
+        let full_damage = DamageRegion::from_rect(RectI::new(0, 0, 100, 100).expect("full"));
+        let ref_frame = RenderFrame {
+            recipe: &empty_recipe,
+            damage: &full_damage,
+            preserve_contents: true,
+            presentation_transform: OutputPresentationTransform::FlipY,
+            sync_mode: RenderSyncMode::BlockingFinishFallback,
+            clear_color: None,
+            blur_reference: Some((55, 50)),
+            linear_blend: None,
+        };
+        let (surface_bounds, surviving) =
+            surviving_surface_blur_rects(100, 100, &ref_frame, &padded_region, style)
+                .expect("padded surface bounds");
+        assert_eq!(surface_bounds, RectI::new(0, 0, 55, 50).expect("clamped surface bounds"));
+        assert_eq!(surviving.len(), 2);
+        let (target_clamped_bounds, _) =
+            surviving_surface_blur_rects(45, 35, &ref_frame, &padded_region, style)
+                .expect("target-clamped surface bounds");
+        assert_eq!(
+            target_clamped_bounds,
+            RectI::new(0, 0, 45, 35).expect("clamped to target bounds")
+        );
 
         if let Some(dev) = open_test_navi31() {
             let ctx = Basic3dContext::new(Rc::clone(&dev)).expect("Basic3dContext");
