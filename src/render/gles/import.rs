@@ -1,6 +1,7 @@
 use std::{
     any::Any,
     collections::{BTreeMap, BTreeSet},
+    rc::Rc,
 };
 
 use {
@@ -9,7 +10,7 @@ use {
 };
 
 use {
-    super::loader::ImageKHR,
+    super::{context::EglContextHandle, loader::ImageKHR},
     crate::{
         drm::{client_format, Format, FormatKind, Modifier},
         render::{RenderDeviceId, Texture},
@@ -39,7 +40,7 @@ pub struct OpenGlFormat {
 
 #[derive(Debug)]
 pub struct EglImage {
-    pub(super) display: egl::EGLDisplay,
+    pub(super) context: Rc<EglContextHandle>,
     pub(super) image: ImageKHR,
     pub(super) external_only: bool,
     pub(super) destroyed: bool,
@@ -50,8 +51,10 @@ impl Drop for EglImage {
         if self.destroyed || self.image.ptr.is_null() {
             return;
         }
-        unsafe {
-            let _ = egl::DestroyImageKHR(self.display, self.image.ptr);
+        if self.context.is_alive() {
+            unsafe {
+                let _ = egl::DestroyImageKHR(self.context.display, self.image.ptr);
+            }
         }
         self.image.ptr = std::ptr::null_mut();
         self.destroyed = true;
@@ -76,6 +79,7 @@ pub(super) struct GlChromaPlane {
 
 #[derive(Debug)]
 pub struct GlTexture {
+    pub(super) context: Option<Rc<EglContextHandle>>,
     pub(super) image: Option<EglImage>,
     pub(super) texture: gl::Uint,
     pub(super) target: gl::Enum,
@@ -91,26 +95,38 @@ pub struct GlTexture {
 
 impl Drop for GlTexture {
     fn drop(&mut self) {
-        if self.delete_on_drop && self.texture != 0 {
-            unsafe {
-                gl::DeleteTextures(1, &self.texture);
-            }
-            self.texture = 0;
-        }
-        if let Some(chroma) = self.chroma.take() {
-            if chroma.texture != 0 {
-                unsafe {
-                    gl::DeleteTextures(1, &chroma.texture);
+        if self.delete_on_drop {
+            let texture = self.texture;
+            let chroma_texture = self
+                .chroma
+                .as_ref()
+                .map(|chroma| chroma.texture)
+                .unwrap_or(0);
+            if texture != 0 || chroma_texture != 0 {
+                if let Some(ctx) = &self.context {
+                    ctx.with_current(|| unsafe {
+                        if texture != 0 {
+                            gl::DeleteTextures(1, &texture);
+                        }
+                        if chroma_texture != 0 {
+                            gl::DeleteTextures(1, &chroma_texture);
+                        }
+                    });
                 }
             }
+            self.texture = 0;
+            if let Some(chroma) = &mut self.chroma {
+                chroma.texture = 0;
+            }
         }
+        self.chroma.take();
         self.image.take();
     }
 }
 
 impl Texture for GlTexture {
     fn requires_device_context_on_drop(&self) -> bool {
-        self.delete_on_drop && self.texture != 0
+        false
     }
 
     fn samples_as_opaque(&self) -> bool {
@@ -270,7 +286,9 @@ impl GlTexture {
             }
             texture
         };
+        let context = Rc::clone(&image.context);
         Ok(GlTexture {
+            context: Some(context),
             image: Some(image),
             texture,
             target,
@@ -303,7 +321,9 @@ impl GlTexture {
                 return Err(());
             }
         };
+        let context = Rc::clone(&luma.context);
         Ok(GlTexture {
+            context: Some(context),
             image: Some(luma),
             texture,
             target: gl::TEXTURE_2D as _,
@@ -316,7 +336,7 @@ impl GlTexture {
         })
     }
 
-    pub fn import_shm(
+    pub(super) fn import_shm(
         mem: SliceSharedMemory,
         width: usize,
         height: usize,
@@ -324,6 +344,7 @@ impl GlTexture {
         format: &Format,
         allow_es3: bool,
         device_id: RenderDeviceId,
+        context: Rc<EglContextHandle>,
     ) -> Result<GlTexture, ()> {
         let Some(upload) = shm_upload(format, allow_es3) else {
             return Err(());
@@ -340,9 +361,11 @@ impl GlTexture {
             upload,
             !format.has_alpha,
             device_id,
+            context,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn import_shm_bytes(
         bytes: &[u8],
         width: i32,
@@ -352,6 +375,7 @@ impl GlTexture {
         allow_es3: bool,
         supports_unpack_row_length: bool,
         device_id: RenderDeviceId,
+        context: Rc<EglContextHandle>,
     ) -> Result<GlTexture, ()> {
         if width <= 0 || height <= 0 {
             return Err(());
@@ -389,6 +413,7 @@ impl GlTexture {
                 upload,
                 !format.has_alpha,
                 device_id,
+                context,
             )
         } else if supports_unpack_row_length && stride % bpp == 0 {
             let row_pixels = stride / bpp;
@@ -401,6 +426,7 @@ impl GlTexture {
                 upload,
                 !format.has_alpha,
                 device_id,
+                context,
             )
         } else {
             let height_usize = height as usize;
@@ -417,10 +443,12 @@ impl GlTexture {
                 upload,
                 !format.has_alpha,
                 device_id,
+                context,
             )
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn upload_pixels(
         pixels: *const u8,
         width: i32,
@@ -429,6 +457,7 @@ impl GlTexture {
         upload: GlPixelUpload,
         opaque_alpha: bool,
         device_id: RenderDeviceId,
+        context: Rc<EglContextHandle>,
     ) -> Result<Self, ()> {
         let target = gl::TEXTURE_2D as gl::Enum;
         let texture = unsafe {
@@ -474,6 +503,7 @@ impl GlTexture {
             texture
         };
         Ok(Self {
+            context: Some(context),
             image: None,
             texture,
             target,
@@ -486,11 +516,12 @@ impl GlTexture {
         })
     }
 
-    pub fn from_rgba(
+    pub(super) fn from_rgba(
         pixels: &[u8],
         width: i32,
         height: i32,
         device_id: RenderDeviceId,
+        context: Rc<EglContextHandle>,
     ) -> Result<GlTexture, ()> {
         if width <= 0 || height <= 0 {
             return Err(());
@@ -533,6 +564,7 @@ impl GlTexture {
             texture
         };
         Ok(Self {
+            context: Some(context),
             image: None,
             texture,
             target,

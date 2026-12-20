@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     os::fd::{AsRawFd, IntoRawFd, OwnedFd},
     rc::Rc,
@@ -28,12 +29,109 @@ use {
 };
 
 #[derive(Debug)]
+pub(super) struct EglContextHandle {
+    pub(super) egl: EGL,
+    pub(super) display: egl::EGLDisplay,
+    pub(super) context: egl::EGLContext,
+    pub(super) alive: Cell<bool>,
+    pub(super) lost: Cell<bool>,
+}
+
+impl EglContextHandle {
+    pub(super) fn is_alive(&self) -> bool {
+        self.alive.get()
+    }
+
+    pub(super) fn is_lost(&self) -> bool {
+        self.lost.get()
+    }
+
+    pub(super) fn mark_lost(&self, reason: &str) {
+        if !self.lost.replace(true) {
+            log::error!("gles renderer device lost: {reason}");
+        }
+    }
+
+    pub(super) fn note_egl_error(&self, error: &egl::Error) -> bool {
+        if matches!(error, egl::Error::ContextLost) {
+            self.mark_lost("EGL_CONTEXT_LOST");
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn bind(&self) -> Result<(), egl::Error> {
+        if !self.alive.get() || self.lost.get() {
+            return Err(egl::Error::ContextLost);
+        }
+        self.egl
+            .make_current(self.display, None, None, Some(self.context))
+            .map_err(|error| {
+                self.note_egl_error(&error);
+                error
+            })
+    }
+
+    /// Run `f` with this EGL context current, saving and restoring any other current context.
+    /// Safe no-op if the context has already been terminated or lost.
+    pub(super) fn with_current(&self, f: impl FnOnce()) {
+        if !self.alive.get() || self.lost.get() {
+            return;
+        }
+        let prev_ctx = unsafe { egl::GetCurrentContext() };
+        let prev_display = unsafe { egl::GetCurrentDisplay() };
+        if prev_ctx == self.context && prev_display == self.display {
+            f();
+            return;
+        }
+        let prev_draw = if prev_ctx != egl::NO_CONTEXT {
+            unsafe { egl::GetCurrentSurface(egl::DRAW) }
+        } else {
+            egl::NO_SURFACE
+        };
+        let prev_read = if prev_ctx != egl::NO_CONTEXT {
+            unsafe { egl::GetCurrentSurface(egl::READ) }
+        } else {
+            egl::NO_SURFACE
+        };
+        if self.bind().is_ok() {
+            f();
+            unsafe {
+                if prev_display != egl::NO_DISPLAY && prev_ctx != egl::NO_CONTEXT {
+                    let _ = egl::MakeCurrent(prev_display, prev_draw, prev_read, prev_ctx);
+                } else {
+                    let _ = egl::MakeCurrent(
+                        self.display,
+                        egl::NO_SURFACE,
+                        egl::NO_SURFACE,
+                        egl::NO_CONTEXT,
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn dummy_for_tests() -> Rc<Self> {
+        Rc::new(Self {
+            egl: EGL {},
+            display: egl::NO_DISPLAY,
+            context: egl::NO_CONTEXT,
+            alive: Cell::new(false),
+            lost: Cell::new(false),
+        })
+    }
+}
+
+#[derive(Debug)]
 pub struct EglContext {
     egl: EGL,
     display: egl::EGLDisplay,
     extensions: BTreeSet<String>,
     config: egl::EGLConfig,
     context: egl::EGLContext,
+    handle: Rc<EglContextHandle>,
     formats: HashMap<DrmFourcc, EglFormat>,
     pub opengl_formats: HashMap<DrmFourcc, OpenGlFormat>,
     opengl_extensions: BTreeSet<String>,
@@ -50,10 +148,12 @@ impl EglContext {
         self.device_id
     }
 
-    pub fn bind(&self) {
-        let _ = self
-            .egl
-            .make_current(self.display, None, None, Some(self.context));
+    pub(super) fn handle(&self) -> Rc<EglContextHandle> {
+        Rc::clone(&self.handle)
+    }
+
+    pub fn bind(&self) -> Result<(), egl::Error> {
+        self.handle.bind()
     }
 
     pub fn make(egl: &EGL, gbm: &GbmDevice) -> Result<Self, String> {
@@ -179,12 +279,21 @@ impl EglContext {
             && extensions.contains("EGL_ANDROID_native_fence_sync");
         log::info!("EGL native render fence support: {}", supports_native_render_fence);
 
+        let handle = Rc::new(EglContextHandle {
+            egl: egl.clone(),
+            display,
+            context,
+            alive: Cell::new(true),
+            lost: Cell::new(false),
+        });
+
         Ok(Self {
             egl: egl.clone(),
             display,
             extensions,
             config,
             context,
+            handle,
             formats,
             opengl_formats,
             opengl_extensions,
@@ -261,10 +370,16 @@ impl EglContext {
         let image = self
             .egl
             .create_image_khr(self.display, egl::LINUX_DMA_BUF_EXT as _, &attribs)
-            .map_err(|_| RendererError::ImportFailed)?;
+            .map_err(|error| {
+                if self.handle.note_egl_error(&error) {
+                    RendererError::DeviceLost
+                } else {
+                    RendererError::ImportFailed
+                }
+            })?;
 
         Ok(EglImage {
-            display: self.display,
+            context: Rc::clone(&self.handle),
             image,
             external_only: egl_modifier.external_only,
             destroyed: false,
@@ -331,9 +446,15 @@ impl EglContext {
         let image = self
             .egl
             .create_image_khr(self.display, egl::LINUX_DMA_BUF_EXT as _, &attribs)
-            .map_err(|_| RendererError::ImportFailed)?;
+            .map_err(|error| {
+                if self.handle.note_egl_error(&error) {
+                    RendererError::DeviceLost
+                } else {
+                    RendererError::ImportFailed
+                }
+            })?;
         Ok(EglImage {
-            display: self.display,
+            context: Rc::clone(&self.handle),
             image,
             external_only: false,
             destroyed: false,
@@ -362,15 +483,25 @@ impl EglContext {
                 let _ = fence_fd.into_raw_fd();
                 sync
             }
-            Err(error) => return Err((error, Some(fence_fd))),
+            Err(error) => {
+                self.handle.note_egl_error(&error);
+                return Err((error, Some(fence_fd)));
+            }
         };
         let wait_result = self.egl.wait_sync_khr(self.display, sync, 0);
         let destroy_result = self.egl.destroy_sync_khr(self.display, sync);
         if let Err(error) = wait_result {
-            let _ = destroy_result;
+            self.handle.note_egl_error(&error);
+            if let Err(destroy_error) = destroy_result {
+                self.handle.note_egl_error(&destroy_error);
+            }
             return Err((error, None));
         }
-        destroy_result.map_err(|error| (error, None))
+        if let Err(error) = destroy_result {
+            self.handle.note_egl_error(&error);
+            return Err((error, None));
+        }
+        Ok(())
     }
 
     pub fn make_render_buffer_from_image(
@@ -390,17 +521,26 @@ impl EglContext {
             gl::BindRenderbuffer(gl::RENDERBUFFER as _, 0);
             (storage, gl_error)
         };
-        if storage.is_err() || gl_error != gl::NO_ERROR as gl::Enum {
+        if let Err(error) = storage {
             log::warn!(
-                "GLES renderbuffer storage from an imported buffer failed: egl={storage:?} gl={gl_error:#x}"
+                "GLES renderbuffer storage from an imported buffer failed: egl={error:?} gl={gl_error:#x}"
+            );
+            unsafe { gl::DeleteRenderbuffers(1, &renderbuffer_object) };
+            if self.handle.note_egl_error(&error) {
+                return Err(RendererError::DeviceLost);
+            }
+            return Err(RendererError::TargetFailed);
+        }
+        if gl_error != gl::NO_ERROR as gl::Enum {
+            log::warn!(
+                "GLES renderbuffer storage from an imported buffer failed: egl=Ok(()) gl={gl_error:#x}"
             );
             unsafe { gl::DeleteRenderbuffers(1, &renderbuffer_object) };
             return Err(RendererError::TargetFailed);
         }
 
         Ok(EglRenderBuffer {
-            egl: self.egl.clone(),
-            display: self.display,
+            context: Rc::clone(&self.handle),
             width: dmabuf.width,
             height: dmabuf.height,
             format: dmabuf.format,
@@ -508,26 +648,54 @@ impl Drop for EglContext {
     fn drop(&mut self) {
         // Context and display go away after the caller has dropped textures,
         // images, and framebuffers. Shared programs are deleted while this
-        // context is still current. The GBM device that created the display
+        // context is still current. Any other thread-current context is saved
+        // and restored across teardown. The GBM device that created the display
         // outlives this context and is destroyed by its owner afterward.
-        if self.display != egl::NO_DISPLAY && self.context != egl::NO_CONTEXT {
-            let _ = self
-                .egl
-                .make_current(self.display, None, None, Some(self.context));
-            if let Some(programs) = Rc::get_mut(&mut self.programs) {
-                programs.destroy_gl();
+        let own_display = self.display;
+        let prev_ctx = unsafe { egl::GetCurrentContext() };
+        let prev_display = unsafe { egl::GetCurrentDisplay() };
+        let prev_draw = if prev_ctx != egl::NO_CONTEXT {
+            unsafe { egl::GetCurrentSurface(egl::DRAW) }
+        } else {
+            egl::NO_SURFACE
+        };
+        let prev_read = if prev_ctx != egl::NO_CONTEXT {
+            unsafe { egl::GetCurrentSurface(egl::READ) }
+        } else {
+            egl::NO_SURFACE
+        };
+
+        let bound_self = own_display != egl::NO_DISPLAY
+            && self.context != egl::NO_CONTEXT
+            && !self.handle.is_lost()
+            && self.bind().is_ok();
+        if bound_self {
+            self.programs.destroy_gl();
+        }
+        self.handle.alive.set(false);
+
+        if own_display != egl::NO_DISPLAY {
+            if bound_self || prev_display == own_display {
+                let _ = unsafe {
+                    egl::MakeCurrent(own_display, egl::NO_SURFACE, egl::NO_SURFACE, egl::NO_CONTEXT)
+                };
             }
-        }
-        if self.display != egl::NO_DISPLAY {
-            let _ = self.egl.make_current(self.display, None, None, None);
-        }
-        if self.context != egl::NO_CONTEXT && self.display != egl::NO_DISPLAY {
-            unsafe { egl::DestroyContext(self.display, self.context) };
+            if self.context != egl::NO_CONTEXT {
+                unsafe { egl::DestroyContext(own_display, self.context) };
+                self.context = egl::NO_CONTEXT;
+            }
+            unsafe { egl::Terminate(own_display) };
+            self.display = egl::NO_DISPLAY;
+        } else {
             self.context = egl::NO_CONTEXT;
         }
-        if self.display != egl::NO_DISPLAY {
-            unsafe { egl::Terminate(self.display) };
-            self.display = egl::NO_DISPLAY;
+
+        if bound_self
+            && prev_display != own_display
+            && prev_display != egl::NO_DISPLAY
+            && prev_ctx != egl::NO_CONTEXT
+        {
+            let _ = unsafe { egl::MakeCurrent(prev_display, prev_draw, prev_read, prev_ctx) };
         }
     }
 }

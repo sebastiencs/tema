@@ -1,15 +1,11 @@
-use std::{
-    cell::{OnceCell, RefCell},
-    collections::HashMap,
-    rc::Rc,
-};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-use khronos_types::{egl, gl};
+use khronos_types::gl;
 
 use {
     super::{
+        context::EglContextHandle,
         import::{EglImage, GlTexture},
-        loader::EGL,
     },
     crate::{
         drm::Format,
@@ -19,8 +15,7 @@ use {
 
 #[derive(Debug)]
 pub struct EglRenderBuffer {
-    pub(super) egl: EGL,
-    pub(super) display: egl::EGLDisplay,
+    pub(super) context: Rc<EglContextHandle>,
     pub(super) width: i32,
     pub(super) height: i32,
     pub(super) format: &'static Format,
@@ -30,7 +25,13 @@ pub struct EglRenderBuffer {
 
 impl Drop for EglRenderBuffer {
     fn drop(&mut self) {
-        unsafe { gl::DeleteRenderbuffers(1, &self.renderbuffer_object) }
+        let renderbuffer_object = self.renderbuffer_object;
+        if renderbuffer_object != 0 {
+            self.context.with_current(|| unsafe {
+                gl::DeleteRenderbuffers(1, &renderbuffer_object);
+            });
+            self.renderbuffer_object = 0;
+        }
     }
 }
 
@@ -61,8 +62,7 @@ impl EglRenderBuffer {
         }
 
         Ok(EglFrameBuffer {
-            egl: self.egl.clone(),
-            display: self.display,
+            context: Rc::clone(&self.context),
             width: self.width,
             height: self.height,
             device_id: self.device_id,
@@ -77,8 +77,7 @@ impl EglRenderBuffer {
 
 #[derive(Debug)]
 pub struct EglFrameBuffer {
-    pub(super) egl: EGL,
-    pub(super) display: egl::EGLDisplay,
+    pub(super) context: Rc<EglContextHandle>,
     pub width: i32,
     pub height: i32,
     pub(super) device_id: RenderDeviceId,
@@ -95,8 +94,12 @@ pub struct EglFrameBuffer {
 
 impl Drop for EglFrameBuffer {
     fn drop(&mut self) {
-        unsafe {
-            gl::DeleteFramebuffers(1, &self.framebuffer_object);
+        let framebuffer_object = self.framebuffer_object;
+        if framebuffer_object != 0 {
+            self.context.with_current(|| unsafe {
+                gl::DeleteFramebuffers(1, &framebuffer_object);
+            });
+            self.framebuffer_object = 0;
         }
     }
 }
@@ -115,6 +118,7 @@ pub(super) enum LinearBlendSlot {
 /// RGBA16F color buffer. Sampling is nearest: ES 3.0 does not filter this format.
 #[derive(Debug)]
 pub(super) struct LinearBlendTarget {
+    pub(super) context: Rc<EglContextHandle>,
     pub(super) width: i32,
     pub(super) height: i32,
     pub(super) framebuffer_object: gl::GLuint,
@@ -122,7 +126,7 @@ pub(super) struct LinearBlendTarget {
 }
 
 impl LinearBlendTarget {
-    pub(super) fn new(width: i32, height: i32) -> Option<Self> {
+    pub(super) fn new(context: Rc<EglContextHandle>, width: i32, height: i32) -> Option<Self> {
         if width <= 0 || height <= 0 {
             return None;
         }
@@ -172,19 +176,25 @@ impl LinearBlendTarget {
                 return None;
             }
         }
-        Some(Self { width, height, framebuffer_object, texture })
+        Some(Self { context, width, height, framebuffer_object, texture })
     }
 }
 
 impl Drop for LinearBlendTarget {
     fn drop(&mut self) {
-        unsafe {
-            if self.framebuffer_object != 0 {
-                gl::DeleteFramebuffers(1, &self.framebuffer_object);
-            }
-            if self.texture != 0 {
-                gl::DeleteTextures(1, &self.texture);
-            }
+        let framebuffer_object = self.framebuffer_object;
+        let texture = self.texture;
+        if framebuffer_object != 0 || texture != 0 {
+            self.context.with_current(|| unsafe {
+                if framebuffer_object != 0 {
+                    gl::DeleteFramebuffers(1, &framebuffer_object);
+                }
+                if texture != 0 {
+                    gl::DeleteTextures(1, &texture);
+                }
+            });
+            self.framebuffer_object = 0;
+            self.texture = 0;
         }
     }
 }
@@ -232,7 +242,7 @@ pub(super) struct TextureProgram {
     pub(super) tonemap_from_lms_2: gl::Int,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct BlurProgram {
     pub(super) program: gl::Uint,
     pub(super) position_location: gl::Uint,
@@ -246,7 +256,7 @@ pub(super) struct BlurProgram {
     pub(super) item_size_location: gl::Int,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct BorderProgram {
     pub(super) program: gl::Uint,
     pub(super) position_location: gl::Uint,
@@ -264,7 +274,7 @@ pub(super) struct BorderProgram {
     pub(super) alpha_location: gl::Int,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct ShadowProgram {
     pub(super) program: gl::Uint,
     pub(super) position_location: gl::Uint,
@@ -288,40 +298,40 @@ pub(super) struct GlesTextureProgramKey {
 #[derive(Debug)]
 pub(super) struct GlesPrograms {
     pub(super) texture: RefCell<HashMap<GlesTextureProgramKey, Result<TextureProgram, String>>>,
-    pub(super) blur: OnceCell<Result<BlurProgram, String>>,
-    pub(super) border: OnceCell<Result<BorderProgram, String>>,
-    pub(super) shadow: OnceCell<Result<ShadowProgram, String>>,
-    pub(super) dim: OnceCell<Rc<GlTexture>>,
+    pub(super) blur: RefCell<Option<Result<BlurProgram, String>>>,
+    pub(super) border: RefCell<Option<Result<BorderProgram, String>>>,
+    pub(super) shadow: RefCell<Option<Result<ShadowProgram, String>>>,
+    pub(super) dim: RefCell<Option<Rc<GlTexture>>>,
 }
 
 impl GlesPrograms {
     pub(super) fn new() -> Self {
         Self {
             texture: RefCell::new(HashMap::new()),
-            blur: OnceCell::new(),
-            border: OnceCell::new(),
-            shadow: OnceCell::new(),
-            dim: OnceCell::new(),
+            blur: RefCell::new(None),
+            border: RefCell::new(None),
+            shadow: RefCell::new(None),
+            dim: RefCell::new(None),
         }
     }
 
     /// Delete GL objects while this device's context is current.
-    pub(super) fn destroy_gl(&mut self) {
+    pub(super) fn destroy_gl(&self) {
         for program in self.texture.borrow_mut().drain() {
             if let (_, Ok(program)) = program {
                 unsafe { gl::DeleteProgram(program.program) };
             }
         }
-        if let Some(Ok(program)) = self.blur.take() {
+        if let Some(Ok(program)) = self.blur.borrow_mut().take() {
             unsafe { gl::DeleteProgram(program.program) };
         }
-        if let Some(Ok(program)) = self.border.take() {
+        if let Some(Ok(program)) = self.border.borrow_mut().take() {
             unsafe { gl::DeleteProgram(program.program) };
         }
-        if let Some(Ok(program)) = self.shadow.take() {
+        if let Some(Ok(program)) = self.shadow.borrow_mut().take() {
             unsafe { gl::DeleteProgram(program.program) };
         }
-        self.dim.take();
+        self.dim.borrow_mut().take();
     }
 }
 

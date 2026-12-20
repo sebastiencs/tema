@@ -5,7 +5,10 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use {drm::control::Device as _, khronos_types::gl};
+use {
+    drm::control::Device as _,
+    khronos_types::{egl, gl},
+};
 
 use crate::{
     dmabuf::{DmaBuf, DmaBufId},
@@ -54,6 +57,7 @@ impl GlesRenderer {
 
     fn draw(&self, width: i32, height: i32) -> GlesDraw<'_> {
         GlesDraw {
+            context: self.context.handle(),
             programs: &self.context.programs,
             device_id: self.context.device_id(),
             width,
@@ -62,6 +66,32 @@ impl GlesRenderer {
             blur_format: TextureBufferFormat::Rgba8,
             skip_effects: false,
         }
+    }
+
+    fn check_and_bind(&mut self, fallback: RendererError) -> Result<(), RendererError> {
+        if self.context.handle().is_lost() {
+            self.dmabuf_textures.clear();
+            return Err(RendererError::DeviceLost);
+        }
+        if let Err(error) = self.context.bind() {
+            if self.context.handle().is_lost() || matches!(error, egl::Error::ContextLost) {
+                self.dmabuf_textures.clear();
+                return Err(RendererError::DeviceLost);
+            }
+            log::warn!("gles context bind failed: {error:?}");
+            return Err(fallback);
+        }
+        Ok(())
+    }
+
+    fn clear_cache_on_device_lost<T>(
+        &mut self,
+        result: Result<T, RendererError>,
+    ) -> Result<T, RendererError> {
+        if matches!(result, Err(RendererError::DeviceLost)) {
+            self.dmabuf_textures.clear();
+        }
+        result
     }
 }
 
@@ -185,14 +215,15 @@ impl Renderer for GlesRenderer {
     }
 
     fn import_dmabuf(&mut self, source: &DmaBuf) -> Result<Rc<dyn Texture>, RendererError> {
+        self.check_and_bind(RendererError::ImportFailed)?;
         self.dmabuf_textures
             .retain(|_, texture| texture.strong_count() > 0);
         if let Some(texture) = self.dmabuf_textures.get(&source.id).and_then(Weak::upgrade) {
             return Ok(texture);
         }
-        self.context.bind();
         let texture = if matches!(source.format.kind, FormatKind::Yuv { .. }) {
-            let (luma, chroma) = self.context.import_yuv_dmabuf(source)?;
+            let planes = self.context.import_yuv_dmabuf(source);
+            let (luma, chroma) = self.clear_cache_on_device_lost(planes)?;
             let mode = match source.format.drm {
                 drm::buffer::DrmFourcc::P010 => crate::render::color_pipeline::YUV_BT709_LIMITED_10,
                 _ => crate::render::color_pipeline::YUV_BT709_LIMITED_8,
@@ -208,7 +239,8 @@ impl Renderer for GlesRenderer {
             .map(|texture| Rc::new(texture) as Rc<dyn Texture>)
             .map_err(|_| RendererError::ImportFailed)?
         } else {
-            let image = self.context.import_dmabuf(source)?;
+            let image = self.context.import_dmabuf(source);
+            let image = self.clear_cache_on_device_lost(image)?;
             image
                 .into_texture(self.context.device_id(), !source.format.has_alpha)
                 .map(|texture| Rc::new(texture) as Rc<dyn Texture>)
@@ -220,18 +252,20 @@ impl Renderer for GlesRenderer {
     }
 
     fn test_import_dmabuf(&mut self, source: &DmaBuf) -> Result<(), RendererError> {
-        self.context.bind();
+        self.check_and_bind(RendererError::ImportFailed)?;
         if matches!(source.format.kind, FormatKind::Yuv { .. }) {
-            let _planes = self.context.import_yuv_dmabuf(source)?;
+            let planes = self.context.import_yuv_dmabuf(source);
+            let _planes = self.clear_cache_on_device_lost(planes)?;
             Ok(())
         } else {
-            let _image = self.context.import_dmabuf(source)?;
+            let image = self.context.import_dmabuf(source);
+            let _image = self.clear_cache_on_device_lost(image)?;
             Ok(())
         }
     }
 
     fn import_shm(&mut self, image: ShmImage<'_>) -> Result<Rc<dyn Texture>, RendererError> {
-        self.context.bind();
+        self.check_and_bind(RendererError::UploadFailed)?;
         GlTexture::import_shm_bytes(
             image.bytes,
             image.width,
@@ -241,6 +275,7 @@ impl Renderer for GlesRenderer {
             self.context.client_version >= 3,
             self.context.supports_unpack_row_length(),
             self.context.device_id(),
+            self.context.handle(),
         )
         .map(|texture| Rc::new(texture) as Rc<dyn Texture>)
         .map_err(|_| RendererError::ImportFailed)
@@ -252,8 +287,8 @@ impl Renderer for GlesRenderer {
         width: i32,
         height: i32,
     ) -> Result<Rc<dyn Texture>, RendererError> {
-        self.context.bind();
-        GlTexture::from_rgba(pixels, width, height, self.context.device_id())
+        self.check_and_bind(RendererError::UploadFailed)?;
+        GlTexture::from_rgba(pixels, width, height, self.context.device_id(), self.context.handle())
             .map(|texture| Rc::new(texture) as Rc<dyn Texture>)
             .map_err(|_| RendererError::UploadFailed)
     }
@@ -262,6 +297,7 @@ impl Renderer for GlesRenderer {
         &mut self,
         source: &DmaBuf,
     ) -> Result<Box<dyn RenderTarget>, RendererError> {
+        self.check_and_bind(RendererError::TargetFailed)?;
         let gpu_diagnostics = std::env::var_os("TEMA_GPU_DIAGNOSTICS").is_some();
         log::debug!(
             "GLES output import begin: id={:?} size={}x{} format={} modifier={:?} planes={:?}",
@@ -276,10 +312,11 @@ impl Renderer for GlesRenderer {
                 .map(|plane| (plane.offset, plane.stride))
                 .collect::<Vec<_>>()
         );
-        self.context.bind();
-        let image = self.context.import_dmabuf(source)?;
+        let image = self.context.import_dmabuf(source);
+        let image = self.clear_cache_on_device_lost(image)?;
         log::debug!("GLES output import created EGL image: id={:?}", source.id);
-        let mut framebuffer = self.context.make_fb_from_image(&image, source)?;
+        let framebuffer = self.context.make_fb_from_image(&image, source);
+        let mut framebuffer = self.clear_cache_on_device_lost(framebuffer)?;
         log::debug!("GLES output import created framebuffer: id={:?}", source.id);
         // The renderbuffer already refers to this image. Holding the image keeps
         // that storage alive without also binding it as a texture.
@@ -305,8 +342,8 @@ impl Renderer for GlesRenderer {
         width: i32,
         height: i32,
     ) -> Result<Box<dyn OffscreenTarget>, RendererError> {
-        self.context.bind();
-        OffscreenColorTarget::new(width, height)
+        self.check_and_bind(RendererError::TargetFailed)?;
+        OffscreenColorTarget::new(self.context.handle(), width, height)
             .map(|target| Box::new(target) as Box<dyn OffscreenTarget>)
             .ok_or(RendererError::TargetFailed)
     }
@@ -316,14 +353,14 @@ impl Renderer for GlesRenderer {
         target: &mut dyn RenderTarget,
         frame: RenderFrame<'_>,
     ) -> Result<RenderCompletion, RendererError> {
-        self.context.bind();
+        self.check_and_bind(RendererError::RenderFailed)?;
         if let Some(framebuffer) = target.as_any_mut().downcast_mut::<EglFrameBuffer>() {
             let projection = crate::transform::output_projection(
                 framebuffer.width as f32,
                 framebuffer.height as f32,
                 frame.presentation_transform,
             );
-            return Ok(framebuffer.render(
+            let result = framebuffer.render(
                 frame.recipe,
                 projection,
                 frame.sync_mode,
@@ -333,7 +370,8 @@ impl Renderer for GlesRenderer {
                 frame.clear_color,
                 frame.linear_blend,
                 frame.blur_reference,
-            ));
+            );
+            return self.clear_cache_on_device_lost(result);
         }
         let Some(offscreen) = target.as_any().downcast_ref::<OffscreenColorTarget>() else {
             return Err(RendererError::RenderFailed);
@@ -356,6 +394,7 @@ impl Renderer for GlesRenderer {
                 frame.presentation_transform,
             );
             if super::pipeline::render_linear_blend(
+                &draw.context,
                 draw.programs,
                 draw.device_id,
                 offscreen.linear_blend(),
@@ -384,7 +423,7 @@ impl Renderer for GlesRenderer {
         stride: usize,
         dst: &mut [u8],
     ) -> Result<(), RendererError> {
-        self.context.bind();
+        self.check_and_bind(RendererError::ReadbackFailed)?;
         let supports_read_format_bgra = self.context.supports_read_format_bgra();
         let read = if let Some(framebuffer) = target.as_any().downcast_ref::<EglFrameBuffer>() {
             framebuffer.read_top_left(
@@ -424,7 +463,7 @@ impl Renderer for GlesRenderer {
         blur_reference: (i32, i32),
         presentation_transform: OutputPresentationTransform,
     ) -> Result<Rc<dyn Texture>, RendererError> {
-        self.context.bind();
+        self.check_and_bind(RendererError::RenderFailed)?;
         self.draw(blur_reference.0, blur_reference.1)
             .capture_transparent(elements, width, height, presentation_transform)
             .map(|texture| Rc::new(texture) as Rc<dyn Texture>)
@@ -432,10 +471,14 @@ impl Renderer for GlesRenderer {
     }
 
     fn make_current(&self) {
-        self.context.bind();
+        let _ = self.context.bind();
     }
 
     fn wait_fence(&mut self, fence: OwnedFd) -> Result<(), RendererError> {
+        if self.context.handle().is_lost() {
+            self.dmabuf_textures.clear();
+            return Err(RendererError::DeviceLost);
+        }
         crate::sync::wait_sync_file_cpu(fence.as_fd()).map_err(|error| {
             log::warn!("gles fence wait failed: {error}");
             RendererError::FenceWaitFailed
@@ -443,6 +486,10 @@ impl Renderer for GlesRenderer {
     }
 
     fn wait_acquire(&mut self, acquire: &AcquireSync) -> Result<(), RendererError> {
+        if self.context.handle().is_lost() {
+            self.dmabuf_textures.clear();
+            return Err(RendererError::DeviceLost);
+        }
         let sync_file = match acquire.prepare_wait_fd() {
             Ok(None) => return Ok(()),
             Ok(Some(sync_file)) => sync_file,
@@ -459,8 +506,24 @@ impl Renderer for GlesRenderer {
                 RendererError::FenceWaitFailed
             });
         }
-        self.context.bind();
+        if let Err(error) = self.context.bind() {
+            if self.context.handle().is_lost() {
+                self.dmabuf_textures.clear();
+                return Err(RendererError::DeviceLost);
+            }
+            log::warn!(
+                "gles context bind failed before native acquire wait, falling back to CPU wait: {error:?}"
+            );
+            return crate::sync::wait_sync_file_cpu(sync_file.as_fd()).map_err(|wait_error| {
+                log::warn!("gles acquire CPU wait failed: {wait_error}");
+                RendererError::FenceWaitFailed
+            });
+        }
         if let Err((error, leftover_fd)) = self.context.wait_on_native_fence(sync_file) {
+            if self.context.handle().is_lost() {
+                self.dmabuf_textures.clear();
+                return Err(RendererError::DeviceLost);
+            }
             log::warn!(
                 "renderer explicit acquire wait failed, falling back to CPU wait: {error:?}"
             );

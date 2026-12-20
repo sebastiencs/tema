@@ -1,11 +1,11 @@
-use std::ptr;
+use std::{ptr, rc::Rc};
 
 use khronos_types::gl;
 
 use {
     super::{
-        import::GlTexture, pipeline::GlesDraw, readback::read_flip_y_framebuffer,
-        resources::EglFrameBuffer,
+        context::EglContextHandle, import::GlTexture, pipeline::GlesDraw,
+        readback::read_flip_y_framebuffer, resources::EglFrameBuffer,
     },
     crate::{
         render::{FrameElement, OutputFrameRecipe, RenderDeviceId},
@@ -22,6 +22,7 @@ pub(super) enum TextureBufferFormat {
 
 #[derive(Debug)]
 pub(super) struct TextureFrameBuffer {
+    pub(super) context: Rc<EglContextHandle>,
     pub(super) width: i32,
     pub(super) height: i32,
     pub(super) framebuffer_object: gl::GLuint,
@@ -29,11 +30,12 @@ pub(super) struct TextureFrameBuffer {
 }
 
 impl TextureFrameBuffer {
-    pub(super) fn new(width: i32, height: i32) -> Option<Self> {
-        Self::new_with_format(width, height, TextureBufferFormat::Rgba8)
+    pub(super) fn new(context: Rc<EglContextHandle>, width: i32, height: i32) -> Option<Self> {
+        Self::new_with_format(context, width, height, TextureBufferFormat::Rgba8)
     }
 
     pub(super) fn new_with_format(
+        context: Rc<EglContextHandle>,
         width: i32,
         height: i32,
         format: TextureBufferFormat,
@@ -100,7 +102,7 @@ impl TextureFrameBuffer {
                 return None;
             }
         }
-        Some(Self { width, height, framebuffer_object, texture })
+        Some(Self { context, width, height, framebuffer_object, texture })
     }
 
     pub(super) fn into_texture(mut self, device_id: RenderDeviceId) -> GlTexture {
@@ -108,13 +110,14 @@ impl TextureFrameBuffer {
         let framebuffer_object = self.framebuffer_object;
         self.texture = 0;
         self.framebuffer_object = 0;
-        unsafe {
+        self.context.with_current(|| unsafe {
             gl::BindFramebuffer(gl::FRAMEBUFFER as _, 0);
             if framebuffer_object != 0 {
                 gl::DeleteFramebuffers(1, &framebuffer_object);
             }
-        }
+        });
         GlTexture {
+            context: Some(Rc::clone(&self.context)),
             image: None,
             texture,
             target: gl::TEXTURE_2D as _,
@@ -138,8 +141,8 @@ pub(crate) struct OffscreenColorTarget {
 }
 
 impl OffscreenColorTarget {
-    pub(crate) fn new(width: i32, height: i32) -> Option<Self> {
-        TextureFrameBuffer::new(width, height).map(|framebuffer| Self {
+    pub(super) fn new(context: Rc<EglContextHandle>, width: i32, height: i32) -> Option<Self> {
+        TextureFrameBuffer::new(context, width, height).map(|framebuffer| Self {
             framebuffer,
             linear_blend: std::cell::RefCell::new(super::resources::LinearBlendSlot::Empty),
         })
@@ -222,13 +225,19 @@ impl OffscreenColorTarget {
 
 impl Drop for TextureFrameBuffer {
     fn drop(&mut self) {
-        unsafe {
-            if self.framebuffer_object != 0 {
-                gl::DeleteFramebuffers(1, &self.framebuffer_object);
-            }
-            if self.texture != 0 {
-                gl::DeleteTextures(1, &self.texture);
-            }
+        let framebuffer_object = self.framebuffer_object;
+        let texture = self.texture;
+        if framebuffer_object != 0 || texture != 0 {
+            self.context.with_current(|| unsafe {
+                if framebuffer_object != 0 {
+                    gl::DeleteFramebuffers(1, &framebuffer_object);
+                }
+                if texture != 0 {
+                    gl::DeleteTextures(1, &texture);
+                }
+            });
+            self.framebuffer_object = 0;
+            self.texture = 0;
         }
     }
 }

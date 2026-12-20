@@ -7,6 +7,7 @@ use khronos_types::{egl, gl};
 
 use {
     super::{
+        context::EglContextHandle,
         import::{gl_chroma_name, gl_texture_binding, GlTexture},
         offscreen::{TextureBufferFormat, TextureFrameBuffer},
         readback::read_flip_y_framebuffer,
@@ -22,7 +23,7 @@ use {
         region::{DamageRegion, RectI},
         render::{
             shadow_geometry, BlurVisualStyle, EffectElement, FrameElement, OutputFrameRecipe,
-            RenderCompletion, RenderDeviceId, Texture, TextureSource,
+            RenderCompletion, RenderDeviceId, RendererError, Texture, TextureSource,
         },
         state::RootSurfaceClip,
         transform::{Mat3, OutputPresentationTransform},
@@ -33,6 +34,7 @@ const TEXTURE_ATTR_POSITION: gl::Uint = 0;
 const TEXTURE_ATTR_TEXCOORD: gl::Uint = 1;
 
 pub(super) struct GlesDraw<'a> {
+    pub(super) context: Rc<EglContextHandle>,
     pub(super) programs: &'a GlesPrograms,
     pub(super) device_id: RenderDeviceId,
     pub(super) width: i32,
@@ -54,6 +56,7 @@ impl EglFrameBuffer {
 
     fn draw(&self) -> GlesDraw<'_> {
         GlesDraw {
+            context: Rc::clone(&self.context),
             programs: &self.programs,
             device_id: self.device_id,
             width: self.width,
@@ -134,7 +137,10 @@ impl EglFrameBuffer {
         // self.render(ops, Some(&Color { r, g, b, a }));
     }
 
-    fn finish_render(&self, render_sync_mode: RenderSyncMode) -> RenderCompletion {
+    fn finish_render(
+        &self,
+        render_sync_mode: RenderSyncMode,
+    ) -> Result<RenderCompletion, RendererError> {
         match render_sync_mode {
             RenderSyncMode::ExplicitInFence => match self.export_native_render_fence() {
                 Ok(in_fence_fd) => {
@@ -144,37 +150,55 @@ impl EglFrameBuffer {
                             in_fence_fd.as_raw_fd()
                         );
                     }
-                    RenderCompletion::explicit(in_fence_fd)
+                    Ok(RenderCompletion::explicit(in_fence_fd))
                 }
                 Err(error) => {
+                    if self.context.note_egl_error(&error) {
+                        return Err(RendererError::DeviceLost);
+                    }
                     log::warn!(
                         "egl finish_render: explicit fence export failed, falling back to glFinish: {:?}",
                         error
                     );
                     unsafe { gl::Finish() };
-                    RenderCompletion::blocking_fallback()
+                    Ok(RenderCompletion::blocking_fallback())
                 }
             },
             RenderSyncMode::BlockingFinishFallback => {
                 unsafe { gl::Finish() };
-                RenderCompletion::blocking_fallback()
+                Ok(RenderCompletion::blocking_fallback())
             }
         }
     }
 
     fn export_native_render_fence(&self) -> Result<OwnedFd, egl::Error> {
-        let sync =
-            self.egl
-                .create_sync_khr(self.display, EGL_SYNC_NATIVE_FENCE_ANDROID, &[egl::NONE])?;
+        let sync = self.context.egl.create_sync_khr(
+            self.context.display,
+            EGL_SYNC_NATIVE_FENCE_ANDROID,
+            &[egl::NONE],
+        )?;
         unsafe { gl::Flush() };
-        let fence_fd = self.egl.dup_native_fence_fd_android(self.display, sync);
-        let destroy_result = self.egl.destroy_sync_khr(self.display, sync);
-        if let Err(error) = destroy_result {
-            log::warn!("egl destroy_sync_khr failed after fence export: {:?}", error);
+        let fence_fd = self
+            .context
+            .egl
+            .dup_native_fence_fd_android(self.context.display, sync);
+        let destroy_result = self
+            .context
+            .egl
+            .destroy_sync_khr(self.context.display, sync);
+        if let Err(destroy_error) = destroy_result {
+            if self.context.note_egl_error(&destroy_error) {
+                if let Err(dup_error) = &fence_fd {
+                    self.context.note_egl_error(dup_error);
+                }
+                return Err(destroy_error);
+            }
+            log::warn!("egl destroy_sync_khr failed after fence export: {:?}", destroy_error);
         }
         fence_fd
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &self,
         recipe: &OutputFrameRecipe,
@@ -186,7 +210,7 @@ impl EglFrameBuffer {
         clear_color: Option<[f32; 4]>,
         linear_blend: Option<crate::color::TransferFunction>,
         blur_reference: Option<(i32, i32)>,
-    ) -> RenderCompletion {
+    ) -> Result<RenderCompletion, RendererError> {
         let effective_damage = self
             .output_bounds()
             .map(|bounds| crate::render::effective_frame_damage(damage, bounds, preserve_contents))
@@ -199,6 +223,7 @@ impl EglFrameBuffer {
 
         if let Some(output_tf) = linear_blend {
             if render_linear_blend(
+                &self.context,
                 &self.programs,
                 self.device_id,
                 &self.linear_blend,
@@ -239,7 +264,9 @@ impl EglFrameBuffer {
 /// Draw translucent pixels into an FP16 linear buffer, then encode them onto
 /// `framebuffer`. Returns false when the intermediate is unused or cannot be
 /// created, so the caller draws the frame in the output encoding instead.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_linear_blend(
+    context: &Rc<EglContextHandle>,
     programs: &GlesPrograms,
     device_id: RenderDeviceId,
     blend_slot: &std::cell::RefCell<LinearBlendSlot>,
@@ -262,11 +289,13 @@ pub(super) fn render_linear_blend(
     if blend_damage.is_empty() {
         return false;
     }
-    let Some((blend_fbo, blend_texture)) = linear_blend_target(blend_slot, width, height) else {
+    let Some((blend_fbo, blend_texture)) = linear_blend_target(context, blend_slot, width, height)
+    else {
         return false;
     };
     let (ref_width, ref_height) = blur_reference.unwrap_or((width, height));
     let draw = |linear_blend, blur_format, skip_effects| GlesDraw {
+        context: Rc::clone(context),
         programs,
         device_id,
         width: ref_width,
@@ -344,6 +373,7 @@ pub(super) fn render_linear_blend(
 }
 
 fn linear_blend_target(
+    context: &Rc<EglContextHandle>,
     blend_slot: &std::cell::RefCell<LinearBlendSlot>,
     width: i32,
     height: i32,
@@ -358,7 +388,7 @@ fn linear_blend_target(
         }
         _ => {}
     }
-    match LinearBlendTarget::new(width, height) {
+    match LinearBlendTarget::new(Rc::clone(context), width, height) {
         Some(target) => {
             let ids = (target.framebuffer_object, target.texture);
             *slot = LinearBlendSlot::Ready(target);
@@ -405,43 +435,53 @@ impl GlesDraw<'_> {
         compiled
     }
 
-    fn blur_program(&self) -> Result<&BlurProgram, &str> {
-        self.programs
-            .blur
-            .get_or_init(create_blur_program)
-            .as_ref()
-            .map_err(String::as_str)
+    fn blur_program(&self) -> Result<BlurProgram, String> {
+        if let Some(cached) = self.programs.blur.borrow().as_ref() {
+            return cached.clone();
+        }
+        let compiled = create_blur_program();
+        *self.programs.blur.borrow_mut() = Some(compiled.clone());
+        compiled
     }
 
-    fn border_program(&self) -> Result<&BorderProgram, &str> {
-        self.programs
-            .border
-            .get_or_init(create_border_program)
-            .as_ref()
-            .map_err(String::as_str)
+    fn border_program(&self) -> Result<BorderProgram, String> {
+        if let Some(cached) = self.programs.border.borrow().as_ref() {
+            return cached.clone();
+        }
+        let compiled = create_border_program();
+        *self.programs.border.borrow_mut() = Some(compiled.clone());
+        compiled
     }
 
-    fn shadow_program(&self) -> Result<&ShadowProgram, &str> {
-        self.programs
-            .shadow
-            .get_or_init(create_shadow_program)
-            .as_ref()
-            .map_err(String::as_str)
+    fn shadow_program(&self) -> Result<ShadowProgram, String> {
+        if let Some(cached) = self.programs.shadow.borrow().as_ref() {
+            return cached.clone();
+        }
+        let compiled = create_shadow_program();
+        *self.programs.shadow.borrow_mut() = Some(compiled.clone());
+        compiled
     }
 
     fn dim_texture(&self) -> Option<Rc<dyn Texture>> {
-        if let Some(texture) = self.programs.dim.get() {
+        if let Some(texture) = self.programs.dim.borrow().as_ref() {
             return Some(Rc::clone(texture) as Rc<dyn Texture>);
         }
-        let texture = GlTexture::from_rgba(&[0, 0, 0, u8::MAX], 1, 1, self.device_id)
-            .ok()
-            .map(Rc::new)?;
-        let _ = self.programs.dim.set(Rc::clone(&texture));
+        let texture = GlTexture::from_rgba(
+            &[0, 0, 0, u8::MAX],
+            1,
+            1,
+            self.device_id,
+            Rc::clone(&self.context),
+        )
+        .ok()
+        .map(Rc::new)?;
+        *self.programs.dim.borrow_mut() = Some(Rc::clone(&texture));
         Some(texture)
     }
 
     fn borrowed_texture(&self, name: gl::Uint) -> Rc<dyn Texture> {
         Rc::new(GlTexture {
+            context: None,
             image: None,
             texture: name,
             target: gl::TEXTURE_2D as _,
@@ -809,9 +849,20 @@ impl GlesDraw<'_> {
     }
 
     fn allocate_blur_buffer(&self, width: i32, height: i32) -> Option<TextureFrameBuffer> {
-        TextureFrameBuffer::new_with_format(width, height, self.blur_format).or_else(|| {
+        TextureFrameBuffer::new_with_format(
+            Rc::clone(&self.context),
+            width,
+            height,
+            self.blur_format,
+        )
+        .or_else(|| {
             if self.blur_format == TextureBufferFormat::Rgb10A2 {
-                TextureFrameBuffer::new_with_format(width, height, TextureBufferFormat::Rgba8)
+                TextureFrameBuffer::new_with_format(
+                    Rc::clone(&self.context),
+                    width,
+                    height,
+                    TextureBufferFormat::Rgba8,
+                )
             } else {
                 None
             }
@@ -1088,7 +1139,7 @@ impl GlesDraw<'_> {
         height: i32,
         presentation_transform: OutputPresentationTransform,
     ) -> Option<GlTexture> {
-        let framebuffer = TextureFrameBuffer::new(width, height)?;
+        let framebuffer = TextureFrameBuffer::new(Rc::clone(&self.context), width, height)?;
         let damage = DamageRegion::from_rect(RectI::new(0, 0, width, height)?);
         let projection = crate::transform::output_projection(
             width as f32,
@@ -2084,6 +2135,7 @@ mod tests {
     fn gl_texture_name_rejects_another_backend_and_another_drm_device() {
         let device_id = crate::render::RenderDeviceId::next();
         let texture = super::super::import::GlTexture {
+            context: None,
             image: None,
             texture: 7,
             target: khronos_types::gl::TEXTURE_2D as _,
@@ -2140,6 +2192,7 @@ mod tests {
     fn blur_snapshot_bounds_clamps_to_target_when_target_smaller_than_reference() {
         let programs = super::GlesPrograms::new();
         let draw = super::GlesDraw {
+            context: super::super::context::EglContextHandle::dummy_for_tests(),
             programs: &programs,
             device_id: crate::render::RenderDeviceId::next(),
             width: 200,
