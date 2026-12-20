@@ -249,8 +249,7 @@ impl CursorState {
 
         if let Some((owner, name)) = restore_name {
             if let Some(animation) = self.load_icon(&name) {
-                let leaked_name: &'static str = Box::leak(name.into_boxed_str());
-                let _ = self.install_named_cursor(owner, leaked_name, animation);
+                let _ = self.install_named_cursor(owner, &name, animation);
             }
         }
 
@@ -415,7 +414,7 @@ impl CursorState {
     fn install_named_cursor(
         &mut self,
         owner: CursorOwner,
-        resolved_name: &'static str,
+        resolved_name: &str,
         animation: NamedCursorAnimation,
     ) -> bool {
         let changed = !matches!(

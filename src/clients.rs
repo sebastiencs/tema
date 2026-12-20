@@ -4845,6 +4845,7 @@ impl Model for Client {
                 self.outbox.borrow_mut().closing = true;
                 state.commit_queues.remove_client(self.id);
                 state.commit_gate.remove_client(self.id);
+                state.presentation.remove_client(self.id);
                 log::info!("client_id={:?} closed", self.id);
                 state.capture.drop_client(self.id);
                 if let Some(id) = self.reader_id.take() {

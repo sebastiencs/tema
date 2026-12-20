@@ -192,6 +192,36 @@ impl PresentationSubsystem {
         }
     }
 
+    pub(crate) fn remove_surface(&mut self, surface: crate::clients::Resolved<WlSurfaceId>) {
+        self.surface_sequences.remove(&surface);
+        for timeline in self.timelines.values_mut() {
+            for submission in timeline.submissions.values_mut() {
+                for feedback in &mut submission.feedbacks {
+                    if feedback.surface == Some(surface) {
+                        feedback.surface = None;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn remove_client(&mut self, client_id: ClientId) {
+        self.surface_sequences
+            .retain(|surface, _| surface.client_id() != client_id);
+        for timeline in self.timelines.values_mut() {
+            for submission in timeline.submissions.values_mut() {
+                for feedback in &mut submission.feedbacks {
+                    if feedback
+                        .surface
+                        .is_some_and(|surface| surface.client_id() == client_id)
+                    {
+                        feedback.surface = None;
+                    }
+                }
+            }
+        }
+    }
+
     fn normalize_sequence(
         &mut self,
         raw_sequence: u32,
@@ -232,20 +262,29 @@ mod tests {
         },
     };
 
-    fn feedback(id: u32, version: u32, surface_id: u32) -> SubmissionPresentationFeedback {
+    fn feedback_for_client(
+        client_id: ClientId,
+        id: u32,
+        version: u32,
+        surface_id: u32,
+    ) -> SubmissionPresentationFeedback {
         SubmissionPresentationFeedback {
             feedback: Resolved::new(
-                ClientId::from_raw(1),
+                client_id,
                 WpPresentationFeedbackId::from(id),
                 crate::state::ObjectId::from(id as usize),
             ),
             version,
             surface: Some(Resolved::new(
-                ClientId::from_raw(1),
+                client_id,
                 WlSurfaceId::from(surface_id),
                 crate::state::ObjectId::from(surface_id as usize),
             )),
         }
+    }
+
+    fn feedback(id: u32, version: u32, surface_id: u32) -> SubmissionPresentationFeedback {
+        feedback_for_client(ClientId::from_raw(1), id, version, surface_id)
     }
 
     #[test]
@@ -432,6 +471,100 @@ mod tests {
         let after = Instant::now();
         assert!(at >= before + FAR_FUTURE - Duration::from_secs(1));
         assert!(at <= after + FAR_FUTURE);
+    }
+
+    #[test]
+    fn remove_surface_and_client_prune_surface_sequences_and_prevent_reinsertion() {
+        let mut presentation = PresentationSubsystem::default();
+        let timeline = OutputId::from(1usize);
+        let client_1 = ClientId::from_raw(1);
+        let client_2 = ClientId::from_raw(2);
+        let fb_s1_completed = feedback_for_client(client_1, 1, 1, 10);
+        let fb_s1_inflight = feedback_for_client(client_1, 2, 1, 10);
+        let fb_s2_completed = feedback_for_client(client_2, 3, 1, 20);
+        let surface_1 = fb_s1_completed.surface.unwrap();
+        let surface_2 = fb_s2_completed.surface.unwrap();
+
+        presentation.register_submission(
+            timeline,
+            SubmissionRecord {
+                submission_id: 1,
+                output_id: Some(timeline),
+                feedbacks: vec![fb_s1_completed],
+                zero_copy: false,
+                async_flip: false,
+            },
+        );
+        presentation
+            .complete(
+                timeline,
+                1,
+                PresentEvent {
+                    tv_sec: 10,
+                    tv_usec: 100,
+                    sequence: 5,
+                    refresh_is_constant: true,
+                },
+            )
+            .expect("first submission presented");
+
+        presentation.register_submission(
+            timeline,
+            SubmissionRecord {
+                submission_id: 2,
+                output_id: Some(timeline),
+                feedbacks: vec![fb_s2_completed],
+                zero_copy: false,
+                async_flip: false,
+            },
+        );
+        presentation
+            .complete(
+                timeline,
+                2,
+                PresentEvent {
+                    tv_sec: 10,
+                    tv_usec: 200,
+                    sequence: 6,
+                    refresh_is_constant: true,
+                },
+            )
+            .expect("second submission presented");
+
+        assert!(presentation.surface_sequences.contains_key(&surface_1));
+        assert!(presentation.surface_sequences.contains_key(&surface_2));
+
+        presentation.register_submission(
+            timeline,
+            SubmissionRecord {
+                submission_id: 3,
+                output_id: Some(timeline),
+                feedbacks: vec![fb_s1_inflight],
+                zero_copy: false,
+                async_flip: false,
+            },
+        );
+
+        presentation.remove_surface(surface_1);
+        assert!(!presentation.surface_sequences.contains_key(&surface_1));
+        assert!(presentation.surface_sequences.contains_key(&surface_2));
+
+        presentation
+            .complete(
+                timeline,
+                3,
+                PresentEvent {
+                    tv_sec: 10,
+                    tv_usec: 300,
+                    sequence: 7,
+                    refresh_is_constant: true,
+                },
+            )
+            .expect("in-flight submission presented");
+        assert!(!presentation.surface_sequences.contains_key(&surface_1));
+
+        presentation.remove_client(client_2);
+        assert!(presentation.surface_sequences.is_empty());
     }
 }
 

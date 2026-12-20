@@ -52,6 +52,7 @@ pub struct IdleScheduler {
     deadlines: BTreeMap<IdleDeadlineId, Instant>,
     armed_deadline: Option<Instant>,
     /// Deadlines reported by [`IdleScheduler::expire`], in (time, id) order.
+    #[cfg(test)]
     fired: Vec<IdleDeadlineId>,
 }
 
@@ -88,6 +89,7 @@ impl IdleScheduler {
             read_op_id: None,
             deadlines: BTreeMap::new(),
             armed_deadline: None,
+            #[cfg(test)]
             fired: Vec::new(),
         }
     }
@@ -96,6 +98,7 @@ impl IdleScheduler {
         self.armed_deadline
     }
 
+    #[cfg(test)]
     pub fn fired(&self) -> &[IdleDeadlineId] {
         &self.fired
     }
@@ -109,20 +112,25 @@ impl IdleScheduler {
     }
 
     fn expire(&mut self, now: Instant) {
-        let mut due: Vec<(Instant, IdleDeadlineId)> = self
-            .deadlines
-            .iter()
-            .filter(|(_, at)| **at <= now)
-            .map(|(id, at)| (*at, *id))
-            .collect();
-        if due.is_empty() {
-            return;
+        #[cfg(test)]
+        {
+            let mut due: Vec<(Instant, IdleDeadlineId)> = self
+                .deadlines
+                .iter()
+                .filter(|(_, at)| **at <= now)
+                .map(|(id, at)| (*at, *id))
+                .collect();
+            if due.is_empty() {
+                return;
+            }
+            due.sort_unstable();
+            for (_, id) in &due {
+                self.deadlines.remove(id);
+            }
+            self.fired.extend(due.into_iter().map(|(_, id)| id));
         }
-        due.sort_unstable();
-        for (_, id) in &due {
-            self.deadlines.remove(id);
-        }
-        self.fired.extend(due.into_iter().map(|(_, id)| id));
+        #[cfg(not(test))]
+        self.deadlines.retain(|_, at| *at > now);
     }
 
     /// Arm the soonest remaining deadline. A zero `it_value` disarms a
