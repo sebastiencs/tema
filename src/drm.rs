@@ -11880,6 +11880,13 @@ fn closing_snapshot_eligible(
     if !managed.mapped || !peek.has_buffer || peek.role != Role::XdgSurface {
         return false;
     }
+    if !crate::scene::visibility::workspace_root_visible_for_closing(
+        state,
+        managed.workspace_id,
+        surface_id,
+    ) {
+        return false;
+    }
     peek.xdg_surface.is_some()
 }
 
@@ -12383,6 +12390,11 @@ fn append_closing_snapshots(
     for snapshot in &state.closing_snapshots {
         if snapshot.drm_id() != drm_id || snapshot.workspace_id() != workspace_id {
             continue;
+        }
+        if let Some(ws) = workspace_id {
+            if !crate::scene::visibility::fullscreen_allows_root(state, ws, snapshot.source()) {
+                continue;
+            }
         }
         let alpha = scale_u8(snapshot.alpha(), motion.alpha);
         let bounds = snapshot.visual_bounds().translate(motion.translation_x, 0);
@@ -15312,6 +15324,184 @@ mod closing_capture_tests {
         assert_eq!(items.len(), 1);
         assert!(items[0].color.is_some());
         assert_eq!(items[0].state.color_description_id, srgb_gamma22.id());
+    }
+
+    #[test]
+    fn closing_snapshot_eligible_rejects_window_hidden_behind_fullscreen_or_inactive_workspace() {
+        let mut state = state_for_tests();
+        state.config.animations.set_close_duration_msec(150);
+        let output_id = state.insert_output(test_output_drm0_wh(800, 600));
+        let group_id = state.workspace_group_for_output(output_id).unwrap();
+        let active_ws = state.active_workspace_for_output(output_id).unwrap();
+        let inactive_ws = state.create_workspace(Some(group_id), Some("2".to_string()));
+
+        let make_xdg_window =
+            |state: &mut crate::state::State, raw: u32, ws: crate::state::WorkspaceId| {
+                let (_, oid) = state.insert_object(WlSurface::new(
+                    WlSurfaceId::from(raw),
+                    ClientId::from_raw(1),
+                    6,
+                ));
+                let buffer = insert_test_shm_buffer(
+                    state,
+                    ClientId::from_raw(1),
+                    WlBufferId::from(raw + 100),
+                    20,
+                    10,
+                );
+                let surface = crate::test_support::resolved_wl_surface(state, oid);
+                state.register_root_surface(surface);
+                let (_, xdg_oid) = state.insert_object(XdgSurface::new(
+                    XdgSurfaceId::from(raw + 200),
+                    crate::clients::Resolved::new(
+                        ClientId::from_raw(1),
+                        crate::protocol_generated::XdgWmBaseId::from(1),
+                        ObjectId::from(1usize),
+                    ),
+                    surface,
+                    7,
+                ));
+                let xdg_resolved = crate::clients::Resolved::new(
+                    ClientId::from_raw(1),
+                    XdgSurfaceId::from(raw + 200),
+                    xdg_oid,
+                );
+                let client = crate::clients::Client::new_for_tests(ClientId::from_raw(1));
+                let mut dispatcher = crate::runner::Dispatcher::default();
+                let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+                {
+                    let mut wl = state.objects.grab_object::<WlSurface>(oid);
+                    wl.set_role(
+                        crate::wayland_objects::wl_surface::Role::XdgSurface,
+                        &mut client_dispatcher,
+                    )
+                    .unwrap();
+                    wl.set_xdg_surface_impl(xdg_resolved);
+                    wl.test_map(buffer, 0, 0, 80, 60);
+                }
+                let window = crate::test_support::insert_window(state, surface);
+                let _ = state.assign_root_surface_to_workspace(surface, ws);
+                assert_eq!(state.root_surface_workspace(surface), Some(ws));
+                state.managed_window_mut(surface).unwrap().mapped = true;
+                let peek = super::ClosingRootPeek::from_surface(
+                    state.objects.try_ref_object::<WlSurface>(oid).unwrap(),
+                )
+                .unwrap();
+                (window, surface, peek)
+            };
+
+        let (fs_win, fs_surf, fs_peek) = make_xdg_window(&mut state, 301, active_ws);
+        let (sib_win, sib_surf, sib_peek) = make_xdg_window(&mut state, 302, active_ws);
+        let (inact_win, inact_surf, inact_peek) = make_xdg_window(&mut state, 303, inactive_ws);
+
+        state
+            .workspaces
+            .try_get_mut(active_ws)
+            .unwrap()
+            .layout
+            .fullscreen = Some(crate::tiling::FullscreenState { window: fs_win });
+
+        assert!(super::closing_snapshot_eligible(&state, fs_win, fs_surf, &fs_peek));
+        assert!(!super::closing_snapshot_eligible(&state, sib_win, sib_surf, &sib_peek));
+        assert!(!super::closing_snapshot_eligible(&state, inact_win, inact_surf, &inact_peek));
+    }
+
+    #[test]
+    fn append_closing_snapshots_skips_snapshot_hidden_by_active_fullscreen() {
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output_drm0_wh(800, 600));
+        let workspace_id = state.active_workspace_for_output(output_id).unwrap();
+
+        let fs_surf = mapped_root(&mut state, 0, 0);
+        let fs_win = crate::test_support::insert_window(&mut state, fs_surf);
+        let _ = state.assign_root_surface_to_workspace(fs_surf, workspace_id);
+        assert_eq!(state.root_surface_workspace(fs_surf), Some(workspace_id));
+        state.managed_window_mut(fs_surf).unwrap().mapped = true;
+
+        let sibling_surf = test_resolved_wl_surface_client1(55);
+        state
+            .closing_snapshots
+            .push(crate::visual_animation::RetainedClosingSnapshot::new(
+                55,
+                sibling_surf,
+                crate::window::WindowId::for_tests(55),
+                Some(workspace_id),
+                RectI::new(10, 10, 50, 40).unwrap(),
+                None,
+                DrmId::from(0usize),
+                crate::render::inert_texture(),
+                state.color_manager.srgb_gamma22(),
+            ));
+
+        state
+            .workspaces
+            .try_get_mut(workspace_id)
+            .unwrap()
+            .layout
+            .fullscreen = Some(crate::tiling::FullscreenState { window: fs_win });
+
+        let output_color = super::output_color_description(&state, output_id);
+        let mut items = Vec::new();
+        let mut elements = Vec::new();
+        append_closing_snapshots(
+            &state,
+            DrmId::from(0usize),
+            RectI::new(0, 0, 800, 600).unwrap(),
+            &output_color,
+            Some(workspace_id),
+            crate::visual_animation::WorkspaceMotion::IDENTITY,
+            &mut items,
+            &mut elements,
+        );
+        assert!(items.is_empty());
+
+        // When no window is fullscreen, or when the snapshot's own source is the fullscreen window,
+        // the closing snapshot is emitted.
+        state
+            .closing_snapshots
+            .push(crate::visual_animation::RetainedClosingSnapshot::new(
+                56,
+                fs_surf,
+                fs_win,
+                Some(workspace_id),
+                RectI::new(10, 10, 50, 40).unwrap(),
+                None,
+                DrmId::from(0usize),
+                crate::render::inert_texture(),
+                state.color_manager.srgb_gamma22(),
+            ));
+        append_closing_snapshots(
+            &state,
+            DrmId::from(0usize),
+            RectI::new(0, 0, 800, 600).unwrap(),
+            &output_color,
+            Some(workspace_id),
+            crate::visual_animation::WorkspaceMotion::IDENTITY,
+            &mut items,
+            &mut elements,
+        );
+        assert_eq!(items.len(), 1);
+        assert!(matches!(items[0].state.key, SceneItemKey::ClosingSnapshot(56)));
+
+        items.clear();
+        elements.clear();
+        state
+            .workspaces
+            .try_get_mut(workspace_id)
+            .unwrap()
+            .layout
+            .fullscreen = None;
+        append_closing_snapshots(
+            &state,
+            DrmId::from(0usize),
+            RectI::new(0, 0, 800, 600).unwrap(),
+            &output_color,
+            Some(workspace_id),
+            crate::visual_animation::WorkspaceMotion::IDENTITY,
+            &mut items,
+            &mut elements,
+        );
+        assert_eq!(items.len(), 2);
     }
 }
 

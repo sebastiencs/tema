@@ -1727,6 +1727,7 @@ mod tests {
         }
         state.register_layer_surface_object(layer_surface_resolved);
 
+        assert!(state.config.general.fullscreen_hides_top_layer);
         let geometry = crate::tiling::initial_root_geometry_for_surface(
             &mut state,
             root_surface,
@@ -1739,7 +1740,25 @@ mod tests {
         .expect("initial fullscreen geometry should resolve");
 
         assert!(geometry.fullscreen);
-        assert_eq!(geometry.layout_rect_global, RectI { x: 0, y: 10, width: 100, height: 70 });
+        assert_eq!(geometry.layout_rect_global, RectI { x: 0, y: 0, width: 100, height: 80 });
+
+        state.config.general.fullscreen_hides_top_layer = false;
+        let opted_out_geometry = crate::tiling::initial_root_geometry_for_surface(
+            &mut state,
+            root_surface,
+            crate::config::DecorationInsets::default(),
+            crate::wayland_objects::xdg_surface::xdg_toplevel::ToplevelDecorationMode::ClientSide,
+            None,
+            None,
+            None,
+        )
+        .expect("opted-out fullscreen geometry should resolve");
+
+        assert!(opted_out_geometry.fullscreen);
+        assert_eq!(
+            opted_out_geometry.layout_rect_global,
+            RectI { x: 0, y: 10, width: 100, height: 70 }
+        );
     }
 
     #[test]

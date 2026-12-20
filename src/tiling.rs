@@ -1223,11 +1223,18 @@ pub fn initial_root_geometry_for_surface(
             .is_some_and(|managed| managed.fullscreen && candidate_set.contains(object_id))
             .then_some(*object_id)
     });
-    let fullscreen_bounds = workspace_usable_bounds(state, workspace_id, None).map(|bounds| {
-        let (width, height) = configure_bounds.unwrap_or((bounds.width, bounds.height));
-        RectI { x: bounds.x, y: bounds.y, width, height }
-    })?;
-    let tiling_bounds = workspace_tiling_bounds(state, workspace_id, fullscreen_bounds);
+    let usable_bounds = workspace_usable_bounds(state, workspace_id, None)?;
+    let tiling_base = {
+        let (width, height) =
+            configure_bounds.unwrap_or((usable_bounds.width, usable_bounds.height));
+        RectI { x: usable_bounds.x, y: usable_bounds.y, width, height }
+    };
+    let fullscreen_bounds = if state.config.general.fullscreen_hides_top_layer {
+        workspace_fullscreen_bounds(state, workspace_id, None)?
+    } else {
+        tiling_base
+    };
+    let tiling_bounds = workspace_tiling_bounds(state, workspace_id, tiling_base);
     let min_sizes = state
         .managed_windows()
         .filter_map(|(surface, managed)| {
@@ -1311,7 +1318,7 @@ pub fn layout_allocation_for_surface(
         .fullscreen
         .as_ref()
         .is_some_and(|fullscreen| fullscreen.window == window)
-        .then(|| workspace_usable_bounds(state, workspace_id, Some(snapshot)))
+        .then(|| workspace_fullscreen_bounds(state, workspace_id, Some(snapshot)))
         .flatten()
     {
         return Some(LayoutAllocation {
@@ -1451,10 +1458,13 @@ pub fn relayout_dirty_workspaces_with_motion(
                 (managed.workspace_id == workspace_id).then_some(surface)
             })
             .collect::<Vec<_>>();
-        let Some(fullscreen_bounds) = workspace_usable_bounds(state, workspace_id, None) else {
+        let Some(usable_bounds) = workspace_usable_bounds(state, workspace_id, None) else {
             continue;
         };
-        let tiling_bounds = workspace_tiling_bounds(state, workspace_id, fullscreen_bounds);
+        let Some(fullscreen_bounds) = workspace_fullscreen_bounds(state, workspace_id, None) else {
+            continue;
+        };
+        let tiling_bounds = workspace_tiling_bounds(state, workspace_id, usable_bounds);
         let min_sizes = workspace_minimum_sizes(state, workspace_id);
         let gap_policy = workspace_gap_policy(state, workspace_id);
         let decoration_insets = decoration_insets_for_surfaces(
@@ -1591,6 +1601,21 @@ fn workspace_usable_bounds(
     let output_id = state.workspace_output_id(workspace_id)?;
     output_usable_bounds_with_snapshot(state, output_id, snapshot)
         .or_else(|| state.output_bounds(output_id))
+}
+
+fn workspace_fullscreen_bounds(
+    state: &State,
+    workspace_id: WorkspaceId,
+    snapshot: Option<LayerLayoutObjectSnapshot<'_>>,
+) -> Option<RectI> {
+    if state.config.general.fullscreen_hides_top_layer {
+        let output_id = state.workspace_output_id(workspace_id)?;
+        state
+            .output_bounds(output_id)
+            .or_else(|| workspace_usable_bounds(state, workspace_id, snapshot))
+    } else {
+        workspace_usable_bounds(state, workspace_id, snapshot)
+    }
 }
 
 fn workspace_gap_policy(state: &State, _workspace_id: WorkspaceId) -> GapPolicy {

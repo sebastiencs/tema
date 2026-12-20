@@ -36,7 +36,9 @@ use crate::{
     protocol_generated::WlSurfaceId,
     region::RectI,
     state::{OutputId, State, WorkspaceGroupId, WorkspaceId},
-    wayland_objects::zwlr_layer_surface_v1::{LayerLayoutObjectSnapshot, SceneLayerPlacement},
+    wayland_objects::zwlr_layer_surface_v1::{
+        LayerLayoutObjectSnapshot, LayerShellLayer, SceneLayerPlacement,
+    },
 };
 
 use super::{
@@ -118,7 +120,9 @@ pub fn render_participates(
                 }
             }
         }
-        CompositionSource::LayerRoot { placement, .. } => placement.output_id == ctx.output_id,
+        CompositionSource::LayerRoot { placement, .. } => {
+            placement.output_id == ctx.output_id && !layer_suppressed_by_fullscreen(ctx, placement)
+        }
     }
 }
 
@@ -156,7 +160,9 @@ pub fn input_participates(ctx: &CompositionEvalContext<'_>, source: CompositionS
                 SceneRole::UnmanagedRoot => true,
             }
         }
-        CompositionSource::LayerRoot { placement, .. } => placement.output_id == ctx.output_id,
+        CompositionSource::LayerRoot { placement, .. } => {
+            placement.output_id == ctx.output_id && !layer_suppressed_by_fullscreen(ctx, placement)
+        }
     }
 }
 
@@ -336,7 +342,7 @@ fn stored_transition_contains(state: &State, workspace_id: WorkspaceId) -> bool 
         .is_some_and(|transition| transition.involves(workspace_id))
 }
 
-fn fullscreen_allows_root(
+pub(crate) fn fullscreen_allows_root(
     state: &State,
     workspace_id: WorkspaceId,
     root_surface: Resolved<WlSurfaceId>,
@@ -354,6 +360,61 @@ fn fullscreen_allows_root(
         return true;
     }
     fullscreen_root == root_surface
+}
+
+pub(crate) fn output_has_mapped_fullscreen(state: &State, output_id: OutputId) -> bool {
+    let Some(workspace_id) = state.active_workspace_for_output(output_id) else {
+        return false;
+    };
+    let Some(workspace) = state.workspaces.try_get(workspace_id) else {
+        return false;
+    };
+    let Some(fullscreen) = workspace.layout.fullscreen.as_ref() else {
+        return false;
+    };
+    let Some(fullscreen_root) = state.window_root_surface(fullscreen.window) else {
+        return false;
+    };
+    state.root_surface_is_mapped(fullscreen_root)
+}
+
+fn layer_suppressed_by_fullscreen(
+    ctx: &CompositionEvalContext<'_>,
+    placement: &SceneLayerPlacement,
+) -> bool {
+    placement.layer == LayerShellLayer::Top
+        && ctx.state.config.general.fullscreen_hides_top_layer
+        && output_has_mapped_fullscreen(ctx.state, ctx.output_id)
+}
+
+pub(crate) fn layer_root_suppressed_by_fullscreen_with_snapshot(
+    state: &State,
+    root_surface: Resolved<WlSurfaceId>,
+    snapshot: Option<LayerLayoutObjectSnapshot<'_>>,
+) -> bool {
+    if !state.config.general.fullscreen_hides_top_layer {
+        return false;
+    }
+    let layer_layout =
+        crate::wayland_objects::zwlr_layer_surface_v1::scene_layer_layout(state, snapshot);
+    let Some(placement) = layer_layout.placements_by_root.get(&root_surface) else {
+        return false;
+    };
+    placement.layer == LayerShellLayer::Top
+        && output_has_mapped_fullscreen(state, placement.output_id)
+}
+
+pub(crate) fn workspace_root_visible_for_closing(
+    state: &State,
+    workspace_id: WorkspaceId,
+    root_surface: Resolved<WlSurfaceId>,
+) -> bool {
+    workspace_eligible_for_axis(
+        state,
+        workspace_id,
+        WorkspaceParticipationPolicy::Steady,
+        ParticipationAxis::Render,
+    ) && fullscreen_allows_root(state, workspace_id, root_surface)
 }
 
 fn normalize_participation_policy(
@@ -759,5 +820,106 @@ mod tests {
             policy: WorkspaceParticipationPolicy::Steady,
         };
         assert!(!render_participates(&ctx, CompositionSource::SceneEntry(&entry)));
+    }
+
+    #[test]
+    fn fullscreen_suppresses_top_layer_when_enabled_but_keeps_overlay_and_protocol_visibility() {
+        use crate::wayland_objects::zwlr_layer_surface_v1::{LayerShellLayer, ZwlrLayerSurfaceV1};
+
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 100, 100));
+        let workspace_id = state.active_workspace_for_output(output_id).unwrap();
+        let fullscreen = insert_root(&mut state, 99);
+        let _ = state.assign_root_surface_to_workspace(fullscreen, workspace_id);
+        assert_eq!(state.root_surface_workspace(fullscreen), Some(workspace_id));
+        state.managed_window_mut(fullscreen).unwrap().mapped = true;
+        let fullscreen_window = state.window_for_root(fullscreen).unwrap();
+        state
+            .workspaces
+            .try_get_mut(workspace_id)
+            .unwrap()
+            .layout
+            .fullscreen = Some(crate::tiling::FullscreenState { window: fullscreen_window });
+
+        let insert_layer = |state: &mut crate::state::State,
+                            surface_raw: u32,
+                            layer_raw: u32,
+                            layer: LayerShellLayer| {
+            let (_, oid) = state.insert_object(WlSurface::new(
+                WlSurfaceId::from(surface_raw),
+                ClientId::from_raw(1),
+                6,
+            ));
+            let root = crate::clients::Resolved::new(
+                ClientId::from_raw(1),
+                WlSurfaceId::from(surface_raw),
+                oid,
+            );
+            state.register_root_surface(root);
+            let mut layer_obj = ZwlrLayerSurfaceV1::new(
+                crate::protocol_generated::ZwlrLayerSurfaceV1Id::from(layer_raw),
+                crate::clients::Resolved::new(
+                    ClientId::from_raw(1),
+                    crate::protocol_generated::ZwlrLayerShellV1Id::from(96u32),
+                    crate::state::ObjectId::from(96usize),
+                ),
+                4,
+                root,
+                Some(output_id),
+                layer,
+                "panel".to_string(),
+            );
+            layer_obj.test_set_mapped(true);
+            let (_, layer_oid) = state.insert_object(layer_obj);
+            let layer_resolved = crate::clients::Resolved::new(
+                ClientId::from_raw(1),
+                crate::protocol_generated::ZwlrLayerSurfaceV1Id::from(layer_raw),
+                layer_oid,
+            );
+            state
+                .objects
+                .get_mut(root.object_id())
+                .downcast_mut::<WlSurface>()
+                .unwrap()
+                .set_layer_surface_impl(layer_resolved);
+            state.register_layer_surface_object(layer_resolved);
+            root
+        };
+
+        let top_root = insert_layer(&mut state, 100, 200, LayerShellLayer::Top);
+        let overlay_root = insert_layer(&mut state, 101, 201, LayerShellLayer::Overlay);
+
+        let entry_for = |state: &crate::state::State, root| {
+            let scene = crate::scene::build_scene_model(state);
+            super::compose_output(state, &scene, output_id, None)
+                .entries
+                .into_iter()
+                .find(|entry| entry.root_surface == root)
+                .expect("layer entry composed")
+        };
+
+        let top_entry = entry_for(&state, top_root);
+        assert!(!top_entry.participates_in_render);
+        assert!(!top_entry.participates_in_input);
+        assert!(top_entry.participates_in_protocol_visibility);
+
+        let overlay_entry = entry_for(&state, overlay_root);
+        assert!(overlay_entry.participates_in_render);
+        assert!(overlay_entry.participates_in_input);
+        assert!(overlay_entry.participates_in_protocol_visibility);
+
+        state.managed_window_mut(fullscreen).unwrap().mapped = false;
+        let top_entry = entry_for(&state, top_root);
+        assert!(top_entry.participates_in_render);
+        assert!(top_entry.participates_in_input);
+        assert!(top_entry.participates_in_protocol_visibility);
+
+        state.managed_window_mut(fullscreen).unwrap().mapped = true;
+        state.config.general.fullscreen_hides_top_layer = false;
+        let top_entry = entry_for(&state, top_root);
+        assert!(top_entry.participates_in_render);
+        assert!(top_entry.participates_in_input);
+        assert!(top_entry.participates_in_protocol_visibility);
     }
 }
