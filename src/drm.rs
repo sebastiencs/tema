@@ -640,12 +640,27 @@ impl Drop for Drm {
             "dropping DRM backend after the primary session device; allocator {} closes after the renderer",
             self.gbm.describe_node()
         );
-        let hdr_blobs: Vec<u64> = self
+        let owned_blobs: Vec<u64> = self
             .outputs
             .values()
-            .filter_map(|output| output.held_hdr_blob)
+            .flat_map(|output| {
+                [
+                    output.held_hdr_blob,
+                    output.color_state.gamma_blob_id,
+                    output.color_state.ctm_blob_id,
+                    output.in_use.crtc.owned_mode_blob_id,
+                    output
+                        .pending_modeset
+                        .and_then(|pending| pending.crtc)
+                        .map(|crtc| crtc.mode_blob_id),
+                    output.staged_mode.as_ref().map(|mode| mode.mode_blob_id),
+                    output.tested_mode.as_ref().map(|mode| mode.mode_blob_id),
+                ]
+                .into_iter()
+                .flatten()
+            })
             .collect();
-        for blob_id in hdr_blobs {
+        for blob_id in owned_blobs {
             let _ = self.fd.destroy_property_blob(blob_id);
         }
         self.renderer.make_current();
@@ -662,6 +677,7 @@ pub struct DrmOutput {
     render_sync_mode: RenderSyncMode,
     pipeline: output_pipeline::OutputPipeline,
     cursor_slots: [Option<CachedCursorPlaneSlot>; 2],
+    cursor_plane_supported: bool,
     cursor_plane_state: CursorPlaneState,
     cursor_animation_delay_msec: Option<u32>,
     allow_in_fence_fd: bool,
@@ -866,6 +882,35 @@ struct CrtcColorProperties {
     ctm: Option<control::property::Handle>,
 }
 
+#[derive(Debug)]
+struct PropertyBlobGuard {
+    fd: DrmFd,
+    id: Option<u64>,
+}
+
+impl PropertyBlobGuard {
+    fn new(fd: DrmFd, id: u64) -> Self {
+        Self { fd, id: Some(id) }
+    }
+
+    #[cfg(test)]
+    fn id(&self) -> Option<u64> {
+        self.id
+    }
+
+    fn disarm(&mut self) -> Option<u64> {
+        self.id.take()
+    }
+}
+
+impl Drop for PropertyBlobGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            let _ = self.fd.destroy_property_blob(id);
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct OutputColorState {
     gamma_lut: Option<Vec<u16>>,
@@ -876,12 +921,34 @@ struct OutputColorState {
     ctm_blob_id: Option<u64>,
 }
 
+impl OutputColorState {
+    fn apply_committed_color_blobs(
+        &mut self,
+        new_gamma_blob: Option<u64>,
+        new_ctm_blob: Option<u64>,
+    ) -> (Option<u64>, Option<u64>) {
+        let old_gamma = if self.gamma_dirty || new_gamma_blob.is_some() {
+            self.gamma_dirty = false;
+            std::mem::replace(&mut self.gamma_blob_id, new_gamma_blob)
+        } else {
+            None
+        };
+        let old_ctm = if self.ctm_dirty || new_ctm_blob.is_some() {
+            self.ctm_dirty = false;
+            std::mem::replace(&mut self.ctm_blob_id, new_ctm_blob)
+        } else {
+            None
+        };
+        (old_gamma, old_ctm)
+    }
+}
+
 #[derive(Debug, Default)]
 struct PendingColorBlobs {
-    gamma_blob_id: Option<u64>,
-    ctm_blob_id: Option<u64>,
-    /// Created for this commit. Destroyed if the commit fails. A reused blob stays out.
-    new_hdr_blob: Option<u64>,
+    gamma_blob: Option<PropertyBlobGuard>,
+    ctm_blob: Option<PropertyBlobGuard>,
+    /// Created for this commit. Destroyed automatically on drop if the commit fails.
+    new_hdr_blob: Option<PropertyBlobGuard>,
     hdr_applied: Option<ProgrammedHdr>,
     /// The `content type` value this commit writes, if any.
     content_type_applied: Option<u64>,
@@ -2936,7 +3003,10 @@ impl Drm {
                         })
                         .collect::<Vec<_>>();
                     let blob = self.fd.create_property_blob(&lut)?;
-                    pending.gamma_blob_id = blob.as_blob();
+                    let blob_id = blob
+                        .as_blob()
+                        .ok_or_else(|| std::io::Error::other("gamma LUT blob has no id"))?;
+                    pending.gamma_blob = Some(PropertyBlobGuard::new(self.fd.clone(), blob_id));
                     changes.add_property(crtc_handle, property, blob);
                 }
                 None => {
@@ -2960,7 +3030,10 @@ impl Drm {
                             raw.matrix[index] = color_matrix_fixed_point(value);
                         }
                         let blob = self.fd.create_property_blob(&raw)?;
-                        pending.ctm_blob_id = blob.as_blob();
+                        let blob_id = blob
+                            .as_blob()
+                            .ok_or_else(|| std::io::Error::other("CTM blob has no id"))?;
+                        pending.ctm_blob = Some(PropertyBlobGuard::new(self.fd.clone(), blob_id));
                         changes.add_property(crtc_handle, property, blob);
                     } else {
                         changes.add_property(
@@ -3045,7 +3118,7 @@ impl Drm {
                     let blob_id = blob
                         .as_blob()
                         .ok_or_else(|| std::io::Error::other("HDR metadata blob has no id"))?;
-                    pending.new_hdr_blob = Some(blob_id);
+                    pending.new_hdr_blob = Some(PropertyBlobGuard::new(self.fd.clone(), blob_id));
                     blob_id
                 };
                 changes.add_property(
@@ -3083,47 +3156,32 @@ impl Drm {
         Ok(())
     }
 
-    fn destroy_pending_color_blobs(&self, blobs: PendingColorBlobs) {
-        if let Some(blob_id) = blobs.gamma_blob_id {
-            let _ = self.fd.destroy_property_blob(blob_id);
-        }
-        if let Some(blob_id) = blobs.ctm_blob_id {
-            let _ = self.fd.destroy_property_blob(blob_id);
-        }
-        if let Some(blob_id) = blobs.new_hdr_blob {
-            let _ = self.fd.destroy_property_blob(blob_id);
-        }
-    }
-
-    fn finish_output_color_commit(&mut self, drm_crtc_id: u32, blobs: PendingColorBlobs) {
-        let Some(_) = self.output(drm_crtc_id) else {
-            if let Some(blob_id) = blobs.new_hdr_blob {
-                let _ = self.fd.destroy_property_blob(blob_id);
-            }
+    fn finish_output_color_commit(&mut self, drm_crtc_id: u32, mut blobs: PendingColorBlobs) {
+        if self.output(drm_crtc_id).is_none() {
             return;
-        };
+        }
+        let new_gamma_blob = blobs
+            .gamma_blob
+            .as_mut()
+            .and_then(PropertyBlobGuard::disarm);
+        let new_ctm_blob = blobs.ctm_blob.as_mut().and_then(PropertyBlobGuard::disarm);
         let (old_gamma_blob, old_ctm_blob, old_hdr_blob) = {
             let output = self.output_mut(drm_crtc_id).unwrap();
-            let old_gamma_blob = if output.color_state.gamma_dirty {
-                output.color_state.gamma_dirty = false;
-                std::mem::replace(&mut output.color_state.gamma_blob_id, blobs.gamma_blob_id)
-            } else {
-                None
-            };
-            let old_ctm_blob = if output.color_state.ctm_dirty {
-                output.color_state.ctm_dirty = false;
-                std::mem::replace(&mut output.color_state.ctm_blob_id, blobs.ctm_blob_id)
-            } else {
-                None
-            };
+            let (old_gamma_blob, old_ctm_blob) = output
+                .color_state
+                .apply_committed_color_blobs(new_gamma_blob, new_ctm_blob);
             let old_hdr_blob = match blobs.hdr_applied {
                 Some(applied) => {
                     output.programmed_hdr = Some(applied);
                     match applied {
                         ProgrammedHdr::Off => output.held_hdr_blob.take(),
-                        ProgrammedHdr::On(_) => blobs.new_hdr_blob.and_then(|blob_id| {
-                            std::mem::replace(&mut output.held_hdr_blob, Some(blob_id))
-                        }),
+                        ProgrammedHdr::On(_) => blobs
+                            .new_hdr_blob
+                            .as_mut()
+                            .and_then(PropertyBlobGuard::disarm)
+                            .and_then(|blob_id| {
+                                std::mem::replace(&mut output.held_hdr_blob, Some(blob_id))
+                            }),
                     }
                 }
                 None => None,
@@ -3326,11 +3384,15 @@ impl Drm {
         {
             return;
         }
-        let staged = self
-            .output_mut(drm_crtc_id)
-            .and_then(|output| output.staged_mode.take());
+        let (staged, tested) = match self.output_mut(drm_crtc_id) {
+            Some(output) => (output.staged_mode.take(), output.tested_mode.take()),
+            None => (None, None),
+        };
         if let Some(staged) = staged {
             self.discard_prepared_mode(staged);
+        }
+        if let Some(tested) = tested {
+            self.discard_prepared_mode(tested);
         }
         self.renderer.make_current();
         let Some(output) = self.outputs.remove(&drm_crtc_id) else {
@@ -3340,6 +3402,11 @@ impl Drm {
             output.held_hdr_blob,
             output.color_state.gamma_blob_id,
             output.color_state.ctm_blob_id,
+            output.in_use.crtc.owned_mode_blob_id,
+            output
+                .pending_modeset
+                .and_then(|pending| pending.crtc)
+                .map(|crtc| crtc.mode_blob_id),
         ];
         for blob in blobs.into_iter().flatten() {
             let _ = self.fd.destroy_property_blob(blob);
@@ -4112,6 +4179,26 @@ impl Drm {
         {
             return None;
         }
+        if self.output(drm_crtc_id)?.cursor_plane_supported
+            && self
+                .output(drm_crtc_id)?
+                .cursor_slots
+                .iter()
+                .all(Option::is_none)
+        {
+            self.initialize_cursor_plane_slots(drm_crtc_id);
+            if self
+                .output(drm_crtc_id)?
+                .cursor_slots
+                .iter()
+                .all(Option::is_none)
+            {
+                self.output_mut(drm_crtc_id)
+                    .unwrap()
+                    .note_cursor_plane_failure();
+                return None;
+            }
+        }
         let (fb_width, fb_height) = self.fixed_cursor_plane_size();
         let (slot, completion) = if let Some(slot) = self
             .output(drm_crtc_id)?
@@ -4387,13 +4474,18 @@ impl Drm {
             AsyncFencePlan::Program => fence.map(|fence| fence.as_raw_fd()),
             AsyncFencePlan::None | AsyncFencePlan::CpuWait => None,
         };
-        let (damage, damage_blob) = match damage_rects {
+        let (damage, mut damage_blob_guard) = match damage_rects {
             None => (None, None),
             Some(rects) if rects.is_empty() || plane.fb_damage_clips.is_none() => {
                 (Some(control::property::Value::Blob(0)), None)
             }
             Some(rects) => match self.fd.create_property_blob(rects) {
-                Ok(blob) => (Some(blob), blob.as_blob()),
+                Ok(blob) => {
+                    let guard = blob
+                        .as_blob()
+                        .map(|id| PropertyBlobGuard::new(self.fd.clone(), id));
+                    (Some(blob), guard)
+                }
                 Err(error) => {
                     log::debug!("async page flip omitted FB_DAMAGE_CLIPS: {error}");
                     (None, None)
@@ -4401,16 +4493,11 @@ impl Drm {
             },
         };
         let changes = build_async_flip_request(plane, fb, programmed_fence, damage);
-        if let Err(error) =
-            self.fd
-                .atomic_commit_tagged(async_page_flip_flags(), changes, submission_id)
-        {
-            if let Some(blob) = damage_blob {
-                let _ = self.fd.destroy_property_blob(blob);
-            }
-            return Err(error);
-        }
-        Ok(damage_blob)
+        self.fd
+            .atomic_commit_tagged(async_page_flip_flags(), changes, submission_id)?;
+        Ok(damage_blob_guard
+            .as_mut()
+            .and_then(PropertyBlobGuard::disarm))
     }
 
     fn note_async_flip_rejected(&mut self, drm_crtc_id: u32, error: &std::io::Error) {
@@ -4686,12 +4773,14 @@ impl Drm {
                 );
             }
 
-            let mut damage_blob = None;
+            let mut damage_blob_guard = None;
             if let Some(property) = primary_plane.fb_damage_clips {
                 if use_damage_clips {
                     if let Ok(blob) = self.fd.create_property_blob(&rects) {
                         changes.add_property(primary_plane.handle, property, blob);
-                        damage_blob = blob.as_blob();
+                        damage_blob_guard = blob
+                            .as_blob()
+                            .map(|id| PropertyBlobGuard::new(self.fd.clone(), id));
                     } else {
                         log::warn!(
                             "drm submit_render_buffer: failed to create FB_DAMAGE_CLIPS blob, falling back to Blob(0)"
@@ -4742,6 +4831,9 @@ impl Drm {
                 .atomic_commit_tagged(commit_flags, changes, submission_id);
             match commit_result {
                 Ok(()) => {
+                    let damage_blob = damage_blob_guard
+                        .as_mut()
+                        .and_then(PropertyBlobGuard::disarm);
                     let submitted_at = Instant::now();
                     let render_submit_duration =
                         submitted_at.saturating_duration_since(render_started_at);
@@ -4837,10 +4929,8 @@ impl Drm {
                 }
                 Err(error) => {
                     let content_type_written = color_blobs.content_type_applied.is_some();
-                    self.destroy_pending_color_blobs(color_blobs);
-                    if let Some(blob) = damage_blob {
-                        let _ = self.fd.destroy_property_blob(blob);
-                    }
+                    drop(color_blobs);
+                    drop(damage_blob_guard);
                     let einval = error.raw_os_error() == Some(libc::EINVAL);
                     if einval && content_type_written {
                         content_type_einval = Some((use_damage_clips, use_in_fence));
@@ -5050,7 +5140,7 @@ impl Drm {
             .fd
             .atomic_commit_tagged(scanout_flags, changes, submission_id)
         {
-            self.destroy_pending_color_blobs(color_blobs);
+            drop(color_blobs);
             self.wait_cursor_render_from(cursor_plane.take());
             return Err(error);
         }
@@ -5098,6 +5188,9 @@ impl Drm {
 
     fn initialize_cursor_plane_slots(&mut self, drm_crtc_id: u32) {
         let Some(plane_format) = self.cursor_plane_format(drm_crtc_id) else {
+            if let Some(output) = self.output_mut(drm_crtc_id) {
+                output.cursor_plane_supported = false;
+            }
             return;
         };
         if self
@@ -5131,9 +5224,7 @@ impl Drm {
         let committed = commit_cursor_slot_results([first, second]);
         let [Some(first), Some(second)] = committed else {
             if let Some(reason) = failure {
-                log::warn!(
-                    "Disabling hardware cursor: {reason}; falling back to software cursor composition"
-                );
+                log::warn!("Hardware cursor failed ({reason}); backing off to software cursor");
             }
             self.clear_cursor_plane_slots(drm_crtc_id);
             return;
@@ -5208,15 +5299,23 @@ impl Drm {
         let (fb_width, fb_height) = self.fixed_cursor_plane_size();
         let sync_mode = self.cursor_plane_sync_mode(drm_crtc_id);
         let Some(damage) = cursor_target_damage(fb_width, fb_height) else {
-            log::warn!("Disabling hardware cursor: cursor target has no positive size");
-            self.clear_cursor_plane_slots(drm_crtc_id);
+            log::warn!(
+                "Hardware cursor failed (cursor target has no positive size); backing off to software cursor"
+            );
+            self.output_mut(drm_crtc_id)
+                .unwrap()
+                .note_cursor_plane_failure();
             return None;
         };
         let texture = match self.import_cursor_texture(request) {
             Ok(texture) => texture,
             Err(error) => {
-                log::warn!("Disabling hardware cursor: cursor texture import failed: {error}");
-                self.clear_cursor_plane_slots(drm_crtc_id);
+                log::warn!(
+                    "Hardware cursor failed (cursor texture import failed: {error}); backing off to software cursor"
+                );
+                self.output_mut(drm_crtc_id)
+                    .unwrap()
+                    .note_cursor_plane_failure();
                 return None;
             }
         };
@@ -5266,8 +5365,15 @@ impl Drm {
                 Some(completion)
             }
             Err(error) => {
-                log::warn!("Disabling hardware cursor: cursor render failed: {error}");
-                self.clear_cursor_plane_slots(drm_crtc_id);
+                log::warn!(
+                    "Hardware cursor failed (cursor render failed: {error}); backing off to software cursor"
+                );
+                if let Some(output) = self.output_mut(drm_crtc_id) {
+                    if let Some(cached) = output.cursor_slots[slot].as_mut() {
+                        cached.content_key = None;
+                    }
+                    output.note_cursor_plane_failure();
+                }
                 None
             }
         }
@@ -5700,6 +5806,7 @@ impl Drm {
             render_sync_mode,
             pipeline: output_pipeline::OutputPipeline::new(buffers),
             cursor_slots: [None, None],
+            cursor_plane_supported: true,
             cursor_plane_state: CursorPlaneState::Ready,
             cursor_animation_delay_msec: None,
             allow_in_fence_fd: true,
@@ -8244,9 +8351,8 @@ impl DrmOutputModel {
                     Err(error) => {
                         if submitted_cursor {
                             log::warn!(
-                                "Disabling hardware cursor: atomic submission failed ({error:?}); retrying with software cursor"
+                                "Hardware cursor failed (atomic submission failed: {error:?}); backing off to software cursor"
                             );
-                            drm.clear_cursor_plane_slots(drm_crtc_id);
                             drm.output_mut(drm_crtc_id)
                                 .unwrap()
                                 .note_cursor_plane_failure();
@@ -8461,7 +8567,7 @@ impl DrmOutputModel {
                     if submit_had_cursor_plane {
                         if !software_cursor_items.is_empty() {
                             log::warn!(
-                                "Disabling hardware cursor: atomic submission failed ({error:?}); retrying with software cursor"
+                                "Hardware cursor failed (atomic submission failed: {error:?}); backing off to software cursor"
                             );
                             let fallback_plan = render_planner::build_frame_plan(
                                 drm.output_mut(drm_crtc_id).unwrap(),
@@ -8568,7 +8674,6 @@ impl DrmOutputModel {
                                             async_flip: registration.async_flip,
                                         },
                                     );
-                                    drm.clear_cursor_plane_slots(drm_crtc_id);
                                     drm.output_mut(drm_crtc_id)
                                         .unwrap()
                                         .note_cursor_plane_failure();
@@ -8608,7 +8713,9 @@ impl DrmOutputModel {
                                         output_id,
                                         dispatcher,
                                     );
-                                    drm.clear_cursor_plane_slots(drm_crtc_id);
+                                    drm.output_mut(drm_crtc_id)
+                                        .unwrap()
+                                        .note_cursor_plane_failure();
                                     drm.output_mut(drm_crtc_id).unwrap().mark_render_failed();
                                     if !fallback_render_completion.used_blocking_fallback {
                                         if let Some(in_fence_fd) =
@@ -8672,9 +8779,8 @@ impl DrmOutputModel {
                                 dispatcher,
                             );
                             log::warn!(
-                                "Disabling hardware cursor: atomic submission failed ({error:?})"
+                                "Hardware cursor failed (atomic submission failed: {error:?}); backing off to software cursor"
                             );
-                            drm.clear_cursor_plane_slots(drm_crtc_id);
                             drm.output_mut(drm_crtc_id)
                                 .unwrap()
                                 .note_cursor_plane_failure();
@@ -9740,7 +9846,9 @@ fn advance_cursor_plane_state(state: CursorPlaneState) -> (CursorPlaneState, boo
                 false,
             )
         }
-        CursorPlaneState::Backoff { .. } => (CursorPlaneState::Ready, true),
+        CursorPlaneState::Backoff { consecutive_failures, .. } => {
+            (CursorPlaneState::Backoff { remaining_frames: 0, consecutive_failures }, true)
+        }
     }
 }
 
@@ -14241,7 +14349,57 @@ mod cursor_policy_tests {
 
         let (state, available) = advance_cursor_plane_state(state);
         assert!(available);
-        assert_eq!(state, CursorPlaneState::Ready);
+        assert_eq!(
+            state,
+            CursorPlaneState::Backoff { remaining_frames: 0, consecutive_failures: 1 }
+        );
+
+        let state = next_cursor_plane_backoff_state(state);
+        assert_eq!(
+            state,
+            CursorPlaneState::Backoff { remaining_frames: 2, consecutive_failures: 2 }
+        );
+    }
+
+    #[test]
+    fn cursor_plane_backoff_grows_across_retry_cycles() {
+        let state = next_cursor_plane_backoff_state(CursorPlaneState::Ready);
+        let (state, available) = advance_cursor_plane_state(state);
+        assert!(!available);
+        let (state, available) = advance_cursor_plane_state(state);
+        assert!(available);
+        assert_eq!(
+            state,
+            CursorPlaneState::Backoff { remaining_frames: 0, consecutive_failures: 1 }
+        );
+
+        let state = next_cursor_plane_backoff_state(state);
+        assert_eq!(
+            state,
+            CursorPlaneState::Backoff { remaining_frames: 2, consecutive_failures: 2 }
+        );
+
+        let (state, available) = advance_cursor_plane_state(state);
+        assert!(!available);
+        let (state, available) = advance_cursor_plane_state(state);
+        assert!(!available);
+        let (state, available) = advance_cursor_plane_state(state);
+        assert!(available);
+        assert_eq!(
+            state,
+            CursorPlaneState::Backoff { remaining_frames: 0, consecutive_failures: 2 }
+        );
+
+        let state = next_cursor_plane_backoff_state(state);
+        assert_eq!(
+            state,
+            CursorPlaneState::Backoff { remaining_frames: 4, consecutive_failures: 3 }
+        );
+
+        assert_eq!(
+            advance_cursor_plane_state(CursorPlaneState::Ready),
+            (CursorPlaneState::Ready, true)
+        );
     }
 
     #[test]
@@ -17936,5 +18094,37 @@ mod overlay_tests {
         ];
         let recipe = super::build_output_frame_recipe(&items, &frame_elements, None);
         assert_eq!(recipe.elements.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod property_blob_tests {
+    use super::{DrmFd, OutputColorState, PropertyBlobGuard};
+
+    #[test]
+    fn property_blob_guard_disarm_clears_id_without_double_drop() {
+        let (read_fd, _write_fd) = nix::unistd::pipe().expect("pipe");
+        let mut guard = PropertyBlobGuard::new(DrmFd::from_owned(read_fd), 123);
+        assert_eq!(guard.id(), Some(123));
+        assert_eq!(guard.disarm(), Some(123));
+        assert_eq!(guard.id(), None);
+        assert_eq!(guard.disarm(), None);
+    }
+
+    #[test]
+    fn output_color_state_apply_committed_blobs_stores_ctm_even_when_not_dirty() {
+        let mut color_state = OutputColorState::default();
+        assert!(!color_state.ctm_dirty);
+        assert_eq!(color_state.ctm_blob_id, None);
+
+        let (old_gamma, old_ctm) = color_state.apply_committed_color_blobs(None, Some(42));
+        assert_eq!(old_gamma, None);
+        assert_eq!(old_ctm, None);
+        assert_eq!(color_state.ctm_blob_id, Some(42));
+
+        let (old_gamma, old_ctm) = color_state.apply_committed_color_blobs(None, Some(43));
+        assert_eq!(old_gamma, None);
+        assert_eq!(old_ctm, Some(42));
+        assert_eq!(color_state.ctm_blob_id, Some(43));
     }
 }
