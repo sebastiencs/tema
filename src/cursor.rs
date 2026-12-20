@@ -435,7 +435,7 @@ impl CursorState {
         changed
     }
 
-    fn owner_client_id(&self) -> Option<ClientId> {
+    pub fn owner_client_id(&self) -> Option<ClientId> {
         match self.source.as_ref()? {
             CursorSource::Named(cursor) => cursor.owner.client_id(),
             CursorSource::Surface { cursor } => Some(cursor.surface.client_id()),

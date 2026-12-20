@@ -139,16 +139,20 @@ impl Object for ExtSessionLockV1 {
         let owns_session = state
             .session_lock
             .lock()
-            .is_some_and(|lock| lock.wayland_id() == self.id);
+            .is_some_and(|lock| lock.wayland_id() == self.id && lock.client_id() == self.client_id);
         if !owns_session && !self.locked_notified {
             return;
         }
+        let saved_focus = state.session_lock.pre_lock_focus();
         let outputs = state.session_lock.covered_outputs();
         inert_surfaces(state, surfaces);
         if self.locked_notified {
             state.session_lock.abandon();
         } else {
             state.session_lock.cancel_pending();
+            if state.session_lock.phase() == SessionLockPhase::Unlocked {
+                restore_seats_after_unlock(state, dispatcher, saved_focus.keyboard);
+            }
         }
         publish_locked_hint(state, dispatcher);
         crate::drm::request_outputs(state, outputs, dispatcher);
@@ -204,6 +208,36 @@ pub(crate) fn on_output_powered_off(
     dispatcher.dispatch_to(client_id, crate::clients::ClientAction::SendSessionLockLocked);
 }
 
+fn restore_seats_after_unlock(
+    state: &mut State,
+    dispatcher: &mut ClientDispatcher,
+    saved_seat0_keyboard: Option<crate::input::types::SurfaceFocus>,
+) {
+    for seat in state.seats.ids() {
+        let previous_cursor_owner = state.seats[seat].cursor_owner_client_id();
+        let changed = state.seats[seat].reset_default_cursor();
+        if changed {
+            if let Some(prev_owner) = previous_cursor_owner {
+                dispatcher
+                    .dispatch_to(prev_owner, crate::clients::ClientAction::RefreshSurfaceOutputs);
+            }
+        }
+    }
+    crate::input::focus::restore_keyboard_focus_after_unlock(
+        state,
+        dispatcher,
+        SeatId::SEAT0,
+        saved_seat0_keyboard,
+    );
+    for seat in state.seats.ids() {
+        if seat == SeatId::SEAT0 {
+            continue;
+        }
+        let saved = state.seats[seat].pre_lock_keyboard_focus.take();
+        crate::input::focus::restore_keyboard_focus_after_unlock(state, dispatcher, seat, saved);
+    }
+}
+
 fn release_lock(
     client: &mut Client,
     state: &mut State,
@@ -224,23 +258,12 @@ fn release_lock(
     inert_surfaces(state, surfaces);
     if unlock {
         state.session_lock.unlock();
-        crate::input::focus::restore_keyboard_focus_after_unlock(
-            state,
-            dispatcher,
-            SeatId::SEAT0,
-            saved_focus.keyboard,
-        );
-        for seat in state.seats.ids() {
-            if seat == SeatId::SEAT0 {
-                continue;
-            }
-            let saved = state.seats[seat].pre_lock_keyboard_focus.take();
-            crate::input::focus::restore_keyboard_focus_after_unlock(
-                state, dispatcher, seat, saved,
-            );
-        }
+        restore_seats_after_unlock(state, dispatcher, saved_focus.keyboard);
     } else {
         state.session_lock.cancel_pending();
+        if state.session_lock.phase() == SessionLockPhase::Unlocked {
+            restore_seats_after_unlock(state, dispatcher, saved_focus.keyboard);
+        }
     }
     publish_locked_hint(state, dispatcher);
     crate::drm::request_outputs(state, outputs, dispatcher);
@@ -460,4 +483,196 @@ pub(crate) fn accept_lock(
         state.session_lock.release_unpowered_output(output_id);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::{
+            clients::{Client, ClientAction, ClientId, RawEvent},
+            cursor::{CursorImage, CursorSourceRef},
+            input::types::SurfaceFocus,
+            object::IdToObject,
+            protocol_generated::{ExtSessionLockManagerV1Id, ExtSessionLockV1Id, WlSurfaceId},
+            runner::{Dispatcher, Model},
+            test_support::state_for_tests,
+            wayland_objects::ext_session_lock_manager_v1::ExtSessionLockManagerV1,
+        },
+    };
+
+    const MANAGER_ID: u32 = 8;
+    const LOCK_ID: u32 = 9;
+    const REPLACEMENT_LOCK_ID: u32 = 10;
+
+    fn request(object: u32, opcode: u16, words: u16) -> RawEvent {
+        RawEvent::new(WaylandId::from(object), opcode, words.into())
+    }
+
+    fn dispatch<K>(
+        client: &mut Client,
+        state: &mut State,
+        dispatcher: &mut Dispatcher,
+        object: K,
+        event: RawEvent,
+    ) where
+        K: IdToObject + Into<WaylandId> + Copy,
+    {
+        let mut client_dispatcher = client.test_dispatcher(dispatcher);
+        client_dispatcher.set_requester_object_id_for_tests(object.into());
+        client.grab_object(object, state).on(
+            client,
+            state,
+            (&*event.into_bytes()).try_into().unwrap(),
+            &mut client_dispatcher,
+        );
+    }
+
+    fn seed_default_cursor(state: &mut State) {
+        state.seats.seat0.test_cache_cursor_icon(
+            "default",
+            CursorImage::new("default".to_string(), 16, 16, 1, 1, 16, vec![0xff; 16 * 16 * 4]),
+        );
+    }
+
+    fn start_lock(client: &mut Client, state: &mut State, dispatcher: &mut Dispatcher, id: u32) {
+        if client
+            .resolve(ExtSessionLockManagerV1Id::from(MANAGER_ID), state)
+            .is_none()
+        {
+            client.insert_object(
+                state,
+                ExtSessionLockManagerV1::new(ExtSessionLockManagerV1Id::from(MANAGER_ID)),
+            );
+        }
+        let mut event = request(MANAGER_ID, 1, 1);
+        event.id(ExtSessionLockV1Id::from(id));
+        dispatch(client, state, dispatcher, ExtSessionLockManagerV1Id::from(MANAGER_ID), event);
+    }
+
+    #[test]
+    fn unlock_after_lock_client_hid_cursor_restores_default_cursor() {
+        // 1. Confirmed lock: client hides cursor, then unlocks via unlock_and_destroy.
+        let mut state = state_for_tests();
+        seed_default_cursor(&mut state);
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+        start_lock(&mut client, &mut state, &mut dispatcher, LOCK_ID);
+        state.session_lock.mark_locked_for_tests();
+        client
+            .resolve(ExtSessionLockV1Id::from(LOCK_ID), &state)
+            .unwrap()
+            .ref_mut(&mut state)
+            .mark_locked_sent();
+        assert!(state.seats.seat0.clear_cursor());
+        assert!(!state.seats.seat0.cursor_is_visible());
+
+        dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ExtSessionLockV1Id::from(LOCK_ID),
+            request(LOCK_ID, 2, 0),
+        );
+        assert_eq!(state.session_lock.phase(), SessionLockPhase::Unlocked);
+        assert!(state.seats.seat0.cursor_is_visible());
+        assert!(matches!(
+            state.seats.seat0.visible_cursor_source(),
+            Some(CursorSourceRef::Named { owner_client_id: None, name: "default", .. })
+        ));
+
+        // 2. (a) Pending lock destroyed before locked returns to Unlocked and restores default cursor.
+        let mut state = state_for_tests();
+        seed_default_cursor(&mut state);
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+        start_lock(&mut client, &mut state, &mut dispatcher, LOCK_ID);
+        assert_eq!(state.session_lock.phase(), SessionLockPhase::Locking);
+        assert!(state.seats.seat0.clear_cursor());
+        assert!(!state.seats.seat0.cursor_is_visible());
+
+        dispatch(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            ExtSessionLockV1Id::from(LOCK_ID),
+            request(LOCK_ID, 0, 0),
+        );
+        assert_eq!(state.session_lock.phase(), SessionLockPhase::Unlocked);
+        assert!(state.seats.seat0.cursor_is_visible());
+        assert!(matches!(
+            state.seats.seat0.visible_cursor_source(),
+            Some(CursorSourceRef::Named { owner_client_id: None, name: "default", .. })
+        ));
+
+        // 3. (b) Pending lock client disconnect before locked returns to Unlocked and restores default cursor.
+        let mut state = state_for_tests();
+        seed_default_cursor(&mut state);
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+        start_lock(&mut client, &mut state, &mut dispatcher, LOCK_ID);
+        assert_eq!(state.session_lock.phase(), SessionLockPhase::Locking);
+        assert!(state.seats.seat0.clear_cursor());
+        assert!(!state.seats.seat0.cursor_is_visible());
+
+        client
+            .process(&mut state, ClientAction::Close, &mut dispatcher)
+            .unwrap();
+        assert_eq!(state.session_lock.phase(), SessionLockPhase::Unlocked);
+        assert!(state.seats.seat0.cursor_is_visible());
+        assert!(matches!(
+            state.seats.seat0.visible_cursor_source(),
+            Some(CursorSourceRef::Named { owner_client_id: None, name: "default", .. })
+        ));
+
+        // 4. Abandoned replacement destroyed/disconnected before locked returns to Abandoned and does NOT restore cursor or desktop focus.
+        let mut state = state_for_tests();
+        seed_default_cursor(&mut state);
+        let mut desktop_client = Client::new_for_tests(ClientId::from_raw(2));
+        let (desktop_surface, _) = desktop_client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(20), desktop_client.client_id(), 6),
+        );
+        state.register_root_surface(desktop_surface);
+        desktop_surface.ref_mut(&mut state).test_map(
+            crate::state::ObjectId::from(100usize),
+            0,
+            0,
+            100,
+            100,
+        );
+        let saved_desktop_focus = SurfaceFocus::new(desktop_surface);
+        state.seats.seat0.keyboard_focus = Some(saved_desktop_focus);
+
+        let mut locker1 = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+        start_lock(&mut locker1, &mut state, &mut dispatcher, LOCK_ID);
+        state.session_lock.mark_locked_for_tests();
+        locker1
+            .resolve(ExtSessionLockV1Id::from(LOCK_ID), &state)
+            .unwrap()
+            .ref_mut(&mut state)
+            .mark_locked_sent();
+        locker1
+            .process(&mut state, ClientAction::Close, &mut dispatcher)
+            .unwrap();
+        assert_eq!(state.session_lock.phase(), SessionLockPhase::Abandoned);
+
+        let mut locker2 = Client::new_for_tests(ClientId::from_raw(3));
+        start_lock(&mut locker2, &mut state, &mut dispatcher, REPLACEMENT_LOCK_ID);
+        assert_eq!(state.session_lock.phase(), SessionLockPhase::Locking);
+        assert!(state.seats.seat0.clear_cursor());
+        assert!(!state.seats.seat0.cursor_is_visible());
+
+        dispatch(
+            &mut locker2,
+            &mut state,
+            &mut dispatcher,
+            ExtSessionLockV1Id::from(REPLACEMENT_LOCK_ID),
+            request(REPLACEMENT_LOCK_ID, 0, 0),
+        );
+        assert_eq!(state.session_lock.phase(), SessionLockPhase::Abandoned);
+        assert!(!state.seats.seat0.cursor_is_visible());
+        assert!(state.seats.seat0.keyboard_focus().is_none());
+    }
 }

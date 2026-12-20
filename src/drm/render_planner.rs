@@ -41,6 +41,7 @@ pub(super) fn collect_output_render_plan(
             drm_crtc_id,
             logical_output_id,
             global_bounds,
+            frame_time_msec,
             output_scale,
         );
     }
@@ -255,6 +256,7 @@ fn collect_protected_output_render_plan(
     drm_crtc_id: u32,
     logical_output_id: OutputId,
     global_bounds: RectI,
+    frame_time_msec: u32,
     output_scale: crate::state::FractionalScale,
 ) -> super::OutputRenderPlan {
     let (mut items, mut frame_elements) = super::collect_protected_scene(
@@ -264,13 +266,29 @@ fn collect_protected_output_render_plan(
         logical_output_id,
         global_bounds,
     );
+    let (mut software_cursor_items, cursor_plane, cursor_animation_delay_msec) =
+        if super::seat0_lock_cursor_allowed(state, logical_output_id) {
+            super::collect_seat0_lock_cursor(
+                state,
+                drm_id,
+                drm_crtc_id,
+                logical_output_id,
+                global_bounds,
+                frame_time_msec,
+                output_scale,
+            )
+        } else {
+            (Vec::new(), None, None)
+        };
     super::translate_scene_items(&mut items, -global_bounds.x, -global_bounds.y);
+    super::translate_scene_items(&mut software_cursor_items, -global_bounds.x, -global_bounds.y);
     super::translate_recorded_frame_elements(
         &mut frame_elements,
         -global_bounds.x,
         -global_bounds.y,
     );
     super::scale_scene_items(&mut items, output_scale);
+    super::scale_scene_items(&mut software_cursor_items, output_scale);
     super::scale_recorded_frame_elements(&mut frame_elements, output_scale);
     let frame = {
         let drm = state.drm.get_mut(drm_id);
@@ -278,9 +296,9 @@ fn collect_protected_output_render_plan(
             drm.output_mut(drm_crtc_id)
                 .expect("missing DRM output pipeline for frame plan"),
             items,
-            Vec::new(),
+            software_cursor_items,
             frame_elements,
-            None,
+            cursor_plane,
             true,
         )
     };
@@ -290,7 +308,7 @@ fn collect_protected_output_render_plan(
         output_id: Some(logical_output_id),
         global_bounds,
         local_origin: (global_bounds.x, global_bounds.y),
-        cursor_animation_delay_msec: None,
+        cursor_animation_delay_msec,
         captured_frame_callbacks,
         frame,
     }

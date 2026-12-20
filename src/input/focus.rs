@@ -331,7 +331,7 @@ pub(crate) fn restore_keyboard_focus_after_unlock(
     seat: crate::seats::SeatId,
     saved: Option<SurfaceFocus>,
 ) {
-    refresh_pointer_focus_at(state, dispatcher, seat, InputTime::now(), false);
+    crate::seat::refresh_pointer_focus_at(state, dispatcher, seat, InputTime::now(), false);
     if let Some(focus) = saved.filter(|focus| keyboard_focus_is_restorable(state, *focus)) {
         set_keyboard_focus(state, dispatcher, seat, Some(focus));
         return;

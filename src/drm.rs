@@ -10372,6 +10372,94 @@ fn seat0_cursor_plane_request(
     build_cursor_plane_request(state, SeatId::SEAT0, output_id, frame_time_msec)
 }
 
+fn lock_cursor_allowed_for_seat(
+    lock_owner: Option<ClientId>,
+    shows_lock_surface: bool,
+    pointer_focus_client: Option<ClientId>,
+    cursor_is_visible: bool,
+    cursor_owner: Option<ClientId>,
+) -> bool {
+    let Some(lock_owner) = lock_owner else {
+        return false;
+    };
+    if !shows_lock_surface || pointer_focus_client != Some(lock_owner) {
+        return false;
+    }
+    cursor_is_visible && (cursor_owner == Some(lock_owner) || cursor_owner.is_none())
+}
+
+fn seat0_lock_cursor_allowed(state: &State, output_id: OutputId) -> bool {
+    let lock_owner = state.session_lock.owner();
+    let shows_lock_surface = state.session_lock.shows_lock_surface(output_id);
+    let seat0 = &state.seats[SeatId::SEAT0];
+    let pointer_focus_client = seat0
+        .pointer_focus
+        .map(|focus| focus.target.surface.client_id());
+    let cursor_is_visible = seat0.cursor_is_visible();
+    let cursor_owner = seat0.cursor_owner_client_id();
+    lock_cursor_allowed_for_seat(
+        lock_owner,
+        shows_lock_surface,
+        pointer_focus_client,
+        cursor_is_visible,
+        cursor_owner,
+    )
+}
+
+fn collect_seat0_lock_cursor(
+    state: &mut State,
+    drm_id: DrmId,
+    drm_crtc_id: u32,
+    output_id: OutputId,
+    output_bounds: RectI,
+    frame_time_msec: u32,
+    output_scale: crate::state::FractionalScale,
+) -> (Vec<SceneItem>, Option<CursorPlaneCandidate>, Option<u32>) {
+    if !seat0_draws_cursor(state) {
+        return (Vec::new(), None, None);
+    }
+    let output_color = output_color_description(state, output_id);
+    let mut cursor_animation_delay_msec = None;
+    let cursor_plane = {
+        let cursor_request = seat0_cursor_plane_request(state, output_id, frame_time_msec);
+        let allow_cursor_plane = {
+            let drm = state.drm.get_mut(drm_id);
+            cursor_request.is_some()
+                && drm
+                    .output_mut(drm_crtc_id)
+                    .is_some_and(DrmOutput::cursor_plane_available)
+        };
+        if allow_cursor_plane {
+            let request = cursor_request.as_ref().unwrap();
+            let cursor_plane = state
+                .drm
+                .get_mut(drm_id)
+                .collect_cursor_plane_candidate(drm_crtc_id, request);
+            if cursor_plane.is_some() {
+                cursor_animation_delay_msec = request.next_frame_in_msec;
+            }
+            cursor_plane
+        } else {
+            None
+        }
+    };
+    let (software_cursor_items, software_cursor_animation_delay_msec) =
+        collect_software_cursor_items(
+            state,
+            SeatId::SEAT0,
+            drm_id,
+            drm_crtc_id,
+            output_bounds,
+            frame_time_msec,
+            output_scale,
+            &output_color,
+        );
+    if cursor_animation_delay_msec.is_none() {
+        cursor_animation_delay_msec = software_cursor_animation_delay_msec;
+    }
+    (software_cursor_items, cursor_plane, cursor_animation_delay_msec)
+}
+
 /// Cursors of seats other than seat0, composited as overlay items.
 ///
 /// Consequences: on an output showing another seat's cursor, tearing is off
@@ -18387,6 +18475,92 @@ mod overlay_tests {
 
         state.seats.seat0.virtual_pointers = 1;
         assert!(super::capture_cursor_overlay(&mut state, output_id).is_some());
+    }
+
+    #[test]
+    fn lock_cursor_allowed_for_option_b_cases() {
+        use crate::{
+            clients::{Client, ClientId},
+            input::types::{SurfaceFocus, SurfaceFocusPick, SurfaceRect},
+            protocol_generated::{ExtSessionLockSurfaceV1Id, ExtSessionLockV1Id, WlSurfaceId},
+            wayland_objects::{
+                ext_session_lock_surface_v1::ExtSessionLockSurfaceV1,
+                ext_session_lock_v1::ExtSessionLockV1, wl_surface::WlSurface,
+            },
+        };
+
+        let lock_client = Some(ClientId::from_raw(1));
+        let other_client = Some(ClientId::from_raw(2));
+
+        // 1. Unlocked / Abandoned (`lock_owner == None`) -> false
+        assert!(!super::lock_cursor_allowed_for_seat(None, true, lock_client, true, None));
+        // 2. Unmapped black-blank output (`shows_lock_surface == false`) -> false
+        assert!(!super::lock_cursor_allowed_for_seat(lock_client, false, lock_client, true, None));
+        // 3. Pointer not on a mapped lock surface (`pointer_focus == None`) -> false
+        assert!(!super::lock_cursor_allowed_for_seat(lock_client, true, None, true, None));
+        // 4. Pointer on desktop client (`pointer_focus == Some(2)`) -> false
+        assert!(!super::lock_cursor_allowed_for_seat(lock_client, true, other_client, true, None));
+        // 5. Cursor explicitly hidden (`cursor_is_visible == false`) -> false
+        assert!(!super::lock_cursor_allowed_for_seat(lock_client, true, lock_client, false, None));
+        // 6. Stale desktop client cursor (`cursor_owner == Some(2)`) -> false
+        assert!(!super::lock_cursor_allowed_for_seat(
+            lock_client,
+            true,
+            lock_client,
+            true,
+            other_client
+        ));
+        // 7. Compositor default cursor over mapped lock surface -> true
+        assert!(super::lock_cursor_allowed_for_seat(lock_client, true, lock_client, true, None));
+        // 8. Lock client's own cursor over mapped lock surface -> true
+        assert!(super::lock_cursor_allowed_for_seat(
+            lock_client,
+            true,
+            lock_client,
+            true,
+            lock_client
+        ));
+
+        // State-level check with mapped vs unmapped output.
+        let mut state = crate::test_support::state_for_tests();
+        let mapped_output = state.insert_output(crate::test_support::test_output_drm0_wh(800, 600));
+        let unmapped_output =
+            state.insert_output(crate::test_support::test_output_drm0_wh(800, 600));
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let (lock, _) = client.insert_object(
+            &mut state,
+            ExtSessionLockV1::new(ExtSessionLockV1Id::from(1), client.client_id()),
+        );
+        let (wl_surface, _) = client
+            .insert_object(&mut state, WlSurface::new(WlSurfaceId::from(2), client.client_id(), 6));
+        let (lock_surface, _) = client.insert_object(
+            &mut state,
+            ExtSessionLockSurfaceV1::new(
+                ExtSessionLockSurfaceV1Id::from(3),
+                lock,
+                wl_surface,
+                mapped_output,
+            ),
+        );
+        state.session_lock.install(
+            client.client_id(),
+            lock,
+            false,
+            crate::session_lock::PreLockFocus::default(),
+            [mapped_output, unmapped_output],
+        );
+        assert!(state
+            .session_lock
+            .assign_surface(mapped_output, lock_surface));
+        assert!(state.session_lock.note_mapped(mapped_output));
+        state.seats.seat0.pointer_focus = Some(SurfaceFocusPick {
+            target: SurfaceFocus::new(wl_surface),
+            rect: SurfaceRect { x: 0, y: 0, width: 800, height: 600 },
+        });
+        assert!(state.seats.seat0.test_install_default_cursor());
+
+        assert!(super::seat0_lock_cursor_allowed(&state, mapped_output));
+        assert!(!super::seat0_lock_cursor_allowed(&state, unmapped_output));
     }
 
     #[test]

@@ -192,8 +192,9 @@ impl Object for WlPointer {
                 {
                     return Ok(());
                 }
+                let previous_cursor_owner = state.seats[self.seat].cursor_owner_client_id();
                 let cursor_changed = match surface {
-                    None => state.seats[self.seat].clear_cursor_for_client(client.client_id()),
+                    None => state.seats[self.seat].clear_cursor(),
                     Some(surface) => {
                         {
                             let mut surface_object = surface.ref_mut(state);
@@ -213,6 +214,14 @@ impl Object for WlPointer {
                     }
                 };
                 if cursor_changed {
+                    if let Some(prev_owner) = previous_cursor_owner {
+                        if prev_owner != client.client_id() {
+                            dispatcher.dispatch_to(
+                                prev_owner,
+                                crate::clients::ClientAction::RefreshSurfaceOutputs,
+                            );
+                        }
+                    }
                     dispatcher.dispatch_to(
                         client.client_id(),
                         crate::clients::ClientAction::RefreshSurfaceOutputs,
@@ -305,5 +314,104 @@ mod tests {
     #[test]
     fn wire_scale_one_leaves_the_hotspot_unchanged() {
         assert_eq!(set_cursor(WireScale::ONE), (9, 9));
+    }
+
+    #[test]
+    fn set_cursor_none_hides_compositor_default_cursor() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(1);
+        assert!(state.seats.seat0.test_install_default_cursor());
+        let (surface, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(4), ClientId::from_raw(1), 6),
+        );
+        let (pointer, _) =
+            client.insert_object(&mut state, WlPointer::new(WlPointerId::from(5), 9));
+        state.seats.seat0.pointer_focus = Some(SurfaceFocusPick {
+            target: SurfaceFocus::new(surface),
+            rect: SurfaceRect { x: 0, y: 0, width: 10, height: 10 },
+        });
+        state
+            .seats
+            .seat0
+            .record_pointer_enter(client.client_id(), 7);
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        client_dispatcher.set_requester_object_id_for_tests(pointer.wayland_id().into());
+        state
+            .objects
+            .grab(pointer.object_id())
+            .on(
+                &mut client,
+                &mut state,
+                RawRequest {
+                    object_id: 5,
+                    request_id: 0,
+                    arguments: Arguments::from_words(std::collections::VecDeque::from(vec![
+                        7, 0, 0, 0,
+                    ])),
+                    fds: None,
+                },
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        drop(client_dispatcher);
+        assert!(state.seats.seat0.visible_cursor_source().is_none());
+        assert!(!state.seats.seat0.cursor_is_visible());
+    }
+
+    #[test]
+    fn set_cursor_none_dispatches_refresh_to_previous_cursor_owner() {
+        let mut state = state_for_tests();
+        let (mut client1, mut dispatcher) = test_client_and_dispatcher(1);
+        let mut client2 = Client::new_for_tests(ClientId::from_raw(2));
+        let (cursor_surface, _) = client1.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(4), client1.client_id(), 6),
+        );
+        assert!(state.seats.seat0.set_cursor_surface(cursor_surface, 0, 0));
+
+        let (focus_surface, _) = client2.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(14), client2.client_id(), 6),
+        );
+        let (pointer, _) =
+            client2.insert_object(&mut state, WlPointer::new(WlPointerId::from(15), 9));
+        state.seats.seat0.pointer_focus = Some(SurfaceFocusPick {
+            target: SurfaceFocus::new(focus_surface),
+            rect: SurfaceRect { x: 0, y: 0, width: 10, height: 10 },
+        });
+        state
+            .seats
+            .seat0
+            .record_pointer_enter(client2.client_id(), 11);
+        let mut client_dispatcher = client2.test_dispatcher(&mut dispatcher);
+        client_dispatcher.set_requester_object_id_for_tests(pointer.wayland_id().into());
+        state
+            .objects
+            .grab(pointer.object_id())
+            .on(
+                &mut client2,
+                &mut state,
+                RawRequest {
+                    object_id: 15,
+                    request_id: 0,
+                    arguments: Arguments::from_words(std::collections::VecDeque::from(vec![
+                        11, 0, 0, 0,
+                    ])),
+                    fds: None,
+                },
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        drop(client_dispatcher);
+        assert!(state.seats.seat0.visible_cursor_source().is_none());
+        assert!(dispatcher.test_has_queued_action_for::<crate::clients::ClientAction, _>(
+            client1.client_id(),
+            |action| matches!(action, crate::clients::ClientAction::RefreshSurfaceOutputs),
+        ));
+        assert!(dispatcher.test_has_queued_action_for::<crate::clients::ClientAction, _>(
+            client2.client_id(),
+            |action| matches!(action, crate::clients::ClientAction::RefreshSurfaceOutputs),
+        ));
     }
 }

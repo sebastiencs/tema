@@ -1589,6 +1589,12 @@ impl SeatState {
         self.cursor.ensure_default_named_cursor()
     }
 
+    /// Unconditionally resets the seat cursor to the compositor default icon
+    /// (replacing any client cursor or compositor resize/decoration icon).
+    pub fn reset_default_cursor(&mut self) -> bool {
+        self.cursor.set_default_named_cursor()
+    }
+
     pub(crate) fn invalidate_implicit_grabs(&mut self) {
         self.pointer_button_count = 0;
         self.pressed_buttons.clear();
@@ -1663,6 +1669,10 @@ impl SeatState {
 
     pub fn cursor_is_visible(&self) -> bool {
         self.cursor.is_visible()
+    }
+
+    pub fn cursor_owner_client_id(&self) -> Option<ClientId> {
+        self.cursor.owner_client_id()
     }
 
     pub fn clear_cursor(&mut self) -> bool {
@@ -2313,7 +2323,13 @@ pub(crate) fn release_seat_input(
     crate::input::pointer_lock::release_pointer_capture(state, dispatcher, seat);
     set_keyboard_focus(state, dispatcher, seat, None);
     clear_pointer_focus(state, dispatcher, seat);
-    state.seats[seat].set_default_cursor();
+    let previous_cursor_owner = state.seats[seat].cursor_owner_client_id();
+    let changed = state.seats[seat].reset_default_cursor();
+    if changed {
+        if let Some(prev_owner) = previous_cursor_owner {
+            dispatch_client_action(dispatcher, prev_owner, ClientAction::RefreshSurfaceOutputs);
+        }
+    }
     state.seats[seat].invalidate_implicit_grabs();
 }
 
@@ -9859,6 +9875,42 @@ mod xdg_seat_tests {
             seat.visible_cursor_source(),
             Some(CursorSourceRef::Named { owner_client_id: None, .. })
         ));
+    }
+
+    #[test]
+    fn reset_default_cursor_replaces_compositor_resize_icon_with_default() {
+        let mut seat = SeatState::default();
+        seat.test_cache_cursor_icon(
+            "default",
+            crate::cursor::CursorImage::new(
+                "default".to_string(),
+                16,
+                16,
+                1,
+                1,
+                16,
+                vec![0xff; 16 * 16 * 4],
+            ),
+        );
+        seat.test_cache_cursor_icon(
+            "ew-resize",
+            crate::cursor::CursorImage::new(
+                "ew-resize".to_string(),
+                16,
+                16,
+                8,
+                8,
+                16,
+                vec![0xaa; 16 * 16 * 4],
+            ),
+        );
+        assert!(seat.set_compositor_named_cursor(&["ew-resize"]));
+        assert!(seat.reset_default_cursor());
+        assert!(matches!(
+            seat.visible_cursor_source(),
+            Some(CursorSourceRef::Named { owner_client_id: None, name: "default", .. })
+        ));
+        assert_eq!(seat.cursor_owner_client_id(), None);
     }
 
     #[test]
