@@ -6,7 +6,7 @@
 
 use {ash::vk, gpu_alloc::UsageFlags};
 
-use std::{os::fd::AsRawFd, rc::Rc};
+use std::{collections::HashMap, os::fd::AsRawFd, rc::Rc};
 
 use crate::{
     color::ColorTransform,
@@ -320,6 +320,32 @@ fn prepare_blend_copy(
     )
 }
 
+pub(super) fn record_foreign_texture_sync(
+    device_id: crate::render::RenderDeviceId,
+    texture: &Rc<dyn Texture>,
+    explicit_sync: bool,
+    foreign_images: &mut Vec<vk::Image>,
+    foreign_textures: &mut Vec<Rc<dyn Texture>>,
+) {
+    let Some(sampled) = texture::sampled_texture(texture.as_ref(), device_id) else {
+        return;
+    };
+    if !sampled.foreign() {
+        return;
+    }
+    if !foreign_images.contains(&sampled.image()) {
+        foreign_images.push(sampled.image());
+    }
+    if !explicit_sync
+        && !foreign_textures.iter().any(|existing| {
+            texture::sampled_texture(existing.as_ref(), device_id)
+                .is_some_and(|t| t.image() == sampled.image())
+        })
+    {
+        foreign_textures.push(Rc::clone(texture));
+    }
+}
+
 fn append_elements(
     device: &Rc<VulkanDevice>,
     draw: &mut DrawState,
@@ -335,14 +361,13 @@ fn append_elements(
         match element {
             FrameElement::Texture { element, .. } => {
                 if let Some(quad) = prepare_texture(device, draw, target, element, frame)? {
-                    if let Some(texture) =
-                        texture::sampled_texture(element.texture.as_ref(), device.device_id())
-                    {
-                        if texture.foreign() && !foreign_images.contains(&texture.image()) {
-                            foreign_images.push(texture.image());
-                            foreign_textures.push(Rc::clone(&element.texture));
-                        }
-                    }
+                    record_foreign_texture_sync(
+                        device.device_id(),
+                        &element.texture,
+                        element.explicit_sync,
+                        foreign_images,
+                        foreign_textures,
+                    );
                     kept_textures.push(Rc::clone(&element.texture));
                     ops.push(FrameOp::Quad(quad));
                 }
@@ -455,6 +480,7 @@ pub(super) fn paint(
     target: &dyn PaintedTarget,
     frame: RenderFrame<'_>,
     pending: &mut Vec<PendingFrame>,
+    pending_shm_uploads: &mut Vec<texture::PendingShmUpload>,
     acquires: Vec<super::sync::StashedSemaphore>,
 ) -> Result<RenderCompletion, RendererError> {
     if target.width() <= 0 || target.height() <= 0 {
@@ -515,9 +541,72 @@ pub(super) fn paint(
     let mut acquires = acquires;
     acquires.extend(implicit);
     let waits = OwnedSemaphores::from_stashed(device, acquires);
+    let mut flushed: Vec<(Rc<texture::VulkanTexture>, texture::PendingShmUpload)> = Vec::new();
+    for upload in std::mem::take(pending_shm_uploads) {
+        if let Some(tex) = upload.texture.upgrade() {
+            flushed.push((tex, upload));
+        }
+    }
     let external = target.external();
     let graphics_family = device.graphics_queue_family;
-    let submitted = device.submit_rendered(explicit, waits.as_slice(), |vulkan, command| {
+    let submitted = match device.submit_rendered(explicit, waits.as_slice(), |vulkan, command| {
+        if !flushed.is_empty() {
+            let mut image_layouts: HashMap<vk::Image, vk::ImageLayout> = HashMap::new();
+            for (tex, upload) in &flushed {
+                if upload.regions.is_empty() {
+                    continue;
+                }
+                let old_layout = *image_layouts
+                    .get(&tex.image())
+                    .unwrap_or(&tex.layout().get());
+                let (src_stage, src_access) = match old_layout {
+                    vk::ImageLayout::UNDEFINED => {
+                        (vk::PipelineStageFlags::TOP_OF_PIPE, vk::AccessFlags::empty())
+                    }
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => {
+                        (vk::PipelineStageFlags::FRAGMENT_SHADER, vk::AccessFlags::SHADER_READ)
+                    }
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL => {
+                        (vk::PipelineStageFlags::TRANSFER, vk::AccessFlags::TRANSFER_WRITE)
+                    }
+                    _ => (vk::PipelineStageFlags::ALL_COMMANDS, vk::AccessFlags::MEMORY_WRITE),
+                };
+                command::image_barrier(
+                    vulkan,
+                    command,
+                    tex.image(),
+                    old_layout,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    src_stage,
+                    vk::PipelineStageFlags::TRANSFER,
+                    src_access,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                );
+                unsafe {
+                    vulkan.cmd_copy_buffer_to_image(
+                        command,
+                        upload.staging.buffer(),
+                        tex.image(),
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &upload.regions,
+                    );
+                }
+                image_layouts.insert(tex.image(), vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            }
+            for &image in image_layouts.keys() {
+                command::image_barrier(
+                    vulkan,
+                    command,
+                    image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::SHADER_READ,
+                );
+            }
+        }
         let old_layout = target.layout().get();
         if external {
             command::record_barrier(
@@ -654,7 +743,21 @@ pub(super) fn paint(
             );
         }
         Ok(())
-    })?;
+    }) {
+        Ok(submitted) => submitted,
+        Err(err) => {
+            if !device.is_lost() && !flushed.is_empty() {
+                let mut restored: Vec<texture::PendingShmUpload> =
+                    flushed.into_iter().map(|(_, upload)| upload).collect();
+                restored.append(pending_shm_uploads);
+                *pending_shm_uploads = restored;
+            }
+            return Err(err);
+        }
+    };
+    for (tex, _) in &flushed {
+        tex.layout().set(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    }
     target.layout().set(if external {
         vk::ImageLayout::GENERAL
     } else {
@@ -675,7 +778,7 @@ pub(super) fn paint(
                 device,
                 waits.into_handles(),
                 pools,
-                Box::new((ops, blend_pass, kept_textures, target_keep_alive)),
+                Box::new((ops, blend_pass, kept_textures, target_keep_alive, flushed)),
             );
             if crate::logger::ENABLE_NOISY_LOG {
                 log::debug!("vulkan exported explicit render fence fd={}", sync_fd.as_raw_fd());

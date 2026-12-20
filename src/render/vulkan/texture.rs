@@ -1,13 +1,20 @@
 //! Sampled images. Shared memory is copied through a host-visible staging buffer.
 //! dma-buf planes stay on dedicated imported memory.
 
-use std::{any::Any, fmt::Debug, os::fd::OwnedFd, rc::Rc};
+use std::{
+    any::Any,
+    cell::Cell,
+    fmt::Debug,
+    os::fd::OwnedFd,
+    rc::{Rc, Weak},
+};
 
 use {ash::vk, gpu_alloc::UsageFlags};
 
 use crate::{
     dmabuf::DmaBuf,
     drm::{client_format, FormatKind},
+    region::RectI,
     render::{RenderDeviceId, RendererError, ShmImage, Texture},
 };
 
@@ -19,6 +26,14 @@ use super::{
     resources::{self, create_view},
 };
 
+pub(super) struct PendingShmUpload {
+    pub(super) texture: Weak<VulkanTexture>,
+    pub(super) image: vk::Image,
+    pub(super) staging: super::allocator::AllocatedBuffer,
+    pub(super) regions: Vec<vk::BufferImageCopy>,
+    pub(super) full_upload: bool,
+}
+
 pub(super) struct VulkanTexture {
     device: Rc<VulkanDevice>,
     device_id: RenderDeviceId,
@@ -28,6 +43,7 @@ pub(super) struct VulkanTexture {
     uv_view: vk::ImageView,
     yuv_mode: u32,
     yuv_size: [f32; 2],
+    layout: Cell<vk::ImageLayout>,
     memory: TextureMemory,
     /// One dup of each distinct dma-buf plane. Empty for uploaded textures.
     planes: Vec<OwnedFd>,
@@ -86,6 +102,10 @@ impl VulkanTexture {
 
     pub(super) fn image(&self) -> vk::Image {
         self.image
+    }
+
+    pub(super) fn layout(&self) -> &Cell<vk::ImageLayout> {
+        &self.layout
     }
 
     /// A client dma-buf. Each frame acquires it from the foreign queue.
@@ -279,55 +299,94 @@ impl VulkanTexture {
             uv_view,
             yuv_mode,
             yuv_size: [source.width as f32, source.height as f32],
+            layout: Cell::new(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
             memory: TextureMemory::Imported(memories),
             planes,
         })
     }
 
-    pub(super) fn import_shm(
+    /// Create a `VulkanTexture` (`layout = UNDEFINED`) + staging `PendingShmUpload`
+    /// without calling `device.submit`.
+    pub(super) fn create_deferred_shm(
         device: &Rc<VulkanDevice>,
         image: ShmImage<'_>,
-    ) -> Result<Self, RendererError> {
-        let Some(described) = client_format(image.fourcc) else {
-            log::warn!("vulkan shared-memory import does not support {:?}", image.fourcc);
-            return Err(RendererError::UnsupportedFormat);
-        };
-        if !matches!(described.kind, FormatKind::Rgb8 | FormatKind::Rgb10 | FormatKind::Fp16) {
-            log::warn!("vulkan shared-memory import does not support {:?}", image.fourcc);
-            return Err(RendererError::UnsupportedFormat);
-        }
-        let format = vk_format(image.fourcc);
-        if format == vk::Format::UNDEFINED {
-            log::warn!("vulkan shared-memory import does not support {:?}", image.fourcc);
-            return Err(RendererError::UnsupportedFormat);
-        }
-        let Some(max) = device.formats.shm_max.get(&format) else {
-            log::warn!("vulkan SHM format {format:?} is not supported");
-            return Err(RendererError::UnsupportedFormat);
-        };
-        let bpp = described.bpp as usize;
-        checked_rows(image.bytes, image.width, image.height, image.stride, bpp)?;
-        if (image.width as u32) > max.width || (image.height as u32) > max.height {
-            log::warn!(
-                "vulkan SHM image {}x{} exceeds max {}x{}",
-                image.width,
-                image.height,
-                max.width,
-                max.height
-            );
-            return Err(RendererError::UploadFailed);
-        }
-        upload_sampled(
+    ) -> Result<(Rc<Self>, PendingShmUpload), RendererError> {
+        let (format, components, bpp) = validate_shm_image(device, &image)?;
+        let (vk_image, allocation, view) = create_sampled_image(
             device,
-            image.bytes,
             image.width,
             image.height,
-            image.stride,
-            bpp,
             format,
-            resources::component_mapping(!described.has_alpha),
+            components,
             RendererError::ImportFailed,
+        )?;
+        let staging_res = stage_full_shm(device, image, bpp);
+        let (staging, regions) = match staging_res {
+            Ok(staged) => staged,
+            Err(error) => {
+                unsafe {
+                    device.device.destroy_image_view(view, None);
+                    device.device.destroy_image(vk_image, None);
+                }
+                return Err(error);
+            }
+        };
+        let tex = Rc::new(Self {
+            device: device.clone(),
+            device_id: device.device_id(),
+            image: vk_image,
+            view,
+            uv_view: vk::ImageView::null(),
+            yuv_mode: 0,
+            yuv_size: [0.0, 0.0],
+            layout: Cell::new(vk::ImageLayout::UNDEFINED),
+            memory: TextureMemory::Gpu(allocation),
+            planes: Vec::new(),
+        });
+        let upload = PendingShmUpload {
+            texture: Rc::downgrade(&tex),
+            image: tex.image,
+            staging,
+            regions,
+            full_upload: true,
+        };
+        Ok((tex, upload))
+    }
+
+    /// Pack damaged sub-rects into a tightly-packed staging buffer and return a `PendingShmUpload`
+    /// targeting `self` (no `device.submit`). Returns `Ok(None)` if clamped damage is empty.
+    pub(super) fn stage_shm_subrects(
+        self: &Rc<Self>,
+        device: &Rc<VulkanDevice>,
+        image: ShmImage<'_>,
+        rects: &[RectI],
+    ) -> Result<Option<PendingShmUpload>, RendererError> {
+        let (_format, _components, bpp) = validate_shm_image(device, &image)?;
+        let (packed, regions) = pack_shm_subrects(image, rects, bpp)?;
+        if regions.is_empty() {
+            return Ok(None);
+        }
+        let staging = super::allocator::AllocatedBuffer::create(
+            device,
+            packed.len() as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            UsageFlags::UPLOAD | UsageFlags::TRANSIENT,
         )
+        .map_err(|error| {
+            log::error!("{error}");
+            RendererError::UploadFailed
+        })?;
+        staging.write(&packed).map_err(|error| {
+            log::error!("{error}");
+            RendererError::UploadFailed
+        })?;
+        Ok(Some(PendingShmUpload {
+            texture: Rc::downgrade(self),
+            image: self.image,
+            staging,
+            regions,
+            full_upload: false,
+        }))
     }
 
     pub(super) fn upload_rgba(
@@ -421,6 +480,198 @@ fn checked_rows(
     Ok(())
 }
 
+fn validate_shm_image(
+    device: &VulkanDevice,
+    image: &ShmImage<'_>,
+) -> Result<(vk::Format, vk::ComponentMapping, usize), RendererError> {
+    let Some(described) = client_format(image.fourcc) else {
+        log::warn!("vulkan shared-memory import does not support {:?}", image.fourcc);
+        return Err(RendererError::UnsupportedFormat);
+    };
+    if !matches!(described.kind, FormatKind::Rgb8 | FormatKind::Rgb10 | FormatKind::Fp16) {
+        log::warn!("vulkan shared-memory import does not support {:?}", image.fourcc);
+        return Err(RendererError::UnsupportedFormat);
+    }
+    let format = vk_format(image.fourcc);
+    if format == vk::Format::UNDEFINED {
+        log::warn!("vulkan shared-memory import does not support {:?}", image.fourcc);
+        return Err(RendererError::UnsupportedFormat);
+    }
+    let Some(max) = device.formats.shm_max.get(&format) else {
+        log::warn!("vulkan SHM format {format:?} is not supported");
+        return Err(RendererError::UnsupportedFormat);
+    };
+    let bpp = described.bpp as usize;
+    checked_rows(image.bytes, image.width, image.height, image.stride, bpp)?;
+    if (image.width as u32) > max.width || (image.height as u32) > max.height {
+        log::warn!(
+            "vulkan SHM image {}x{} exceeds max {}x{}",
+            image.width,
+            image.height,
+            max.width,
+            max.height
+        );
+        return Err(RendererError::UploadFailed);
+    }
+    Ok((format, resources::component_mapping(!described.has_alpha), bpp))
+}
+
+pub(super) fn pack_shm_subrects(
+    image: ShmImage<'_>,
+    rects: &[RectI],
+    bpp: usize,
+) -> Result<(Vec<u8>, Vec<vk::BufferImageCopy>), RendererError> {
+    checked_rows(image.bytes, image.width, image.height, image.stride, bpp)?;
+    let full = RectI::new(0, 0, image.width, image.height).ok_or(RendererError::UploadFailed)?;
+    let mut packed = Vec::new();
+    let mut regions = Vec::new();
+    for raw in rects {
+        let Some(rect) = raw.intersection(full) else {
+            continue;
+        };
+        if rect.is_empty() {
+            continue;
+        }
+        let rect_row_bytes = (rect.width as usize)
+            .checked_mul(bpp)
+            .ok_or(RendererError::UploadFailed)?;
+        let x_offset = (rect.x as usize)
+            .checked_mul(bpp)
+            .ok_or(RendererError::UploadFailed)?;
+        let buffer_offset = packed.len().next_multiple_of(16);
+        packed.resize(buffer_offset, 0);
+        for row in 0..(rect.height as usize) {
+            let start = (rect.y as usize + row) * image.stride + x_offset;
+            packed.extend_from_slice(&image.bytes[start..start + rect_row_bytes]);
+        }
+        regions.push(
+            vk::BufferImageCopy::default()
+                .buffer_offset(buffer_offset as u64)
+                .buffer_row_length(0)
+                .buffer_image_height(0)
+                .image_subresource(color_layers())
+                .image_offset(vk::Offset3D { x: rect.x, y: rect.y, z: 0 })
+                .image_extent(vk::Extent3D {
+                    width: rect.width as u32,
+                    height: rect.height as u32,
+                    depth: 1,
+                }),
+        );
+    }
+    Ok((packed, regions))
+}
+
+fn create_sampled_image(
+    device: &Rc<VulkanDevice>,
+    width: i32,
+    height: i32,
+    format: vk::Format,
+    components: vk::ComponentMapping,
+    failed: RendererError,
+) -> Result<(vk::Image, GpuAllocation, vk::ImageView), RendererError> {
+    let info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(format)
+        .extent(vk::Extent3D { width: width as u32, height: height as u32, depth: 1 })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    let image = unsafe { device.device.create_image(&info, None) }.map_err(|error| {
+        log::error!("vulkan sampled image creation failed: {error}");
+        failed.clone()
+    })?;
+    let requirements = unsafe { device.device.get_image_memory_requirements(image) };
+    let allocation = match device.allocate(requirements, UsageFlags::FAST_DEVICE_ACCESS) {
+        Ok(allocation) => allocation,
+        Err(error) => {
+            log::error!("{error}");
+            unsafe { device.device.destroy_image(image, None) };
+            return Err(failed);
+        }
+    };
+    if let Err(error) = unsafe {
+        device
+            .device
+            .bind_image_memory(image, allocation.memory(), allocation.offset())
+    } {
+        log::error!("vulkan sampled image bind failed: {error}");
+        unsafe { device.device.destroy_image(image, None) };
+        return Err(failed);
+    }
+    let view = match create_view(&device.device, image, format, components) {
+        Ok(view) => view,
+        Err(error) => {
+            unsafe { device.device.destroy_image(image, None) };
+            return Err(error);
+        }
+    };
+    Ok((image, allocation, view))
+}
+
+fn stage_full_shm(
+    device: &Rc<VulkanDevice>,
+    image: ShmImage<'_>,
+    bpp: usize,
+) -> Result<(super::allocator::AllocatedBuffer, Vec<vk::BufferImageCopy>), RendererError> {
+    let direct_row_texels = (image.stride % bpp == 0)
+        .then(|| u32::try_from(image.stride / bpp).ok())
+        .flatten();
+    if let Some(row_texels) = direct_row_texels {
+        let copy_bytes = image
+            .stride
+            .checked_mul(image.height as usize)
+            .ok_or(RendererError::ImportFailed)?;
+        let staging = super::allocator::AllocatedBuffer::create(
+            device,
+            copy_bytes as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            UsageFlags::UPLOAD | UsageFlags::TRANSIENT,
+        )
+        .map_err(|error| {
+            log::error!("{error}");
+            RendererError::ImportFailed
+        })?;
+        staging.write(&image.bytes[..copy_bytes]).map_err(|error| {
+            log::error!("{error}");
+            RendererError::ImportFailed
+        })?;
+        let region = vk::BufferImageCopy::default()
+            .buffer_offset(0)
+            .buffer_row_length(row_texels)
+            .buffer_image_height(0)
+            .image_subresource(color_layers())
+            .image_extent(vk::Extent3D {
+                width: image.width as u32,
+                height: image.height as u32,
+                depth: 1,
+            });
+        Ok((staging, vec![region]))
+    } else {
+        let full =
+            RectI::new(0, 0, image.width, image.height).ok_or(RendererError::ImportFailed)?;
+        let (packed, regions) = pack_shm_subrects(image, &[full], bpp)?;
+        let staging = super::allocator::AllocatedBuffer::create(
+            device,
+            packed.len() as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            UsageFlags::UPLOAD | UsageFlags::TRANSIENT,
+        )
+        .map_err(|error| {
+            log::error!("{error}");
+            RendererError::ImportFailed
+        })?;
+        staging.write(&packed).map_err(|error| {
+            log::error!("{error}");
+            RendererError::ImportFailed
+        })?;
+        Ok((staging, regions))
+    }
+}
+
 fn upload_sampled(
     device: &Rc<VulkanDevice>,
     bytes: &[u8],
@@ -462,46 +713,8 @@ fn upload_sampled(
         Some(packed) => packed.as_slice(),
         None => &bytes[..copy_bytes],
     };
-    let info = vk::ImageCreateInfo::default()
-        .image_type(vk::ImageType::TYPE_2D)
-        .format(format)
-        .extent(vk::Extent3D { width: width as u32, height: height as u32, depth: 1 })
-        .mip_levels(1)
-        .array_layers(1)
-        .samples(vk::SampleCountFlags::TYPE_1)
-        .tiling(vk::ImageTiling::OPTIMAL)
-        .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
-        .sharing_mode(vk::SharingMode::EXCLUSIVE)
-        .initial_layout(vk::ImageLayout::UNDEFINED);
-    let image = unsafe { device.device.create_image(&info, None) }.map_err(|error| {
-        log::error!("vulkan sampled image creation failed: {error}");
-        failed.clone()
-    })?;
-    let requirements = unsafe { device.device.get_image_memory_requirements(image) };
-    let allocation = match device.allocate(requirements, UsageFlags::FAST_DEVICE_ACCESS) {
-        Ok(allocation) => allocation,
-        Err(error) => {
-            log::error!("{error}");
-            unsafe { device.device.destroy_image(image, None) };
-            return Err(failed);
-        }
-    };
-    if let Err(error) = unsafe {
-        device
-            .device
-            .bind_image_memory(image, allocation.memory(), allocation.offset())
-    } {
-        log::error!("vulkan sampled image bind failed: {error}");
-        unsafe { device.device.destroy_image(image, None) };
-        return Err(failed);
-    }
-    let view = match create_view(&device.device, image, format, components) {
-        Ok(view) => view,
-        Err(error) => {
-            unsafe { device.device.destroy_image(image, None) };
-            return Err(error);
-        }
-    };
+    let (image, allocation, view) =
+        create_sampled_image(device, width, height, format, components, failed.clone())?;
     let staging = match super::allocator::AllocatedBuffer::create(
         device,
         copy_bytes as u64,
@@ -581,6 +794,7 @@ fn upload_sampled(
         uv_view: vk::ImageView::null(),
         yuv_mode: 0,
         yuv_size: [0.0, 0.0],
+        layout: Cell::new(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
         memory: TextureMemory::Gpu(allocation),
         planes: Vec::new(),
     })
@@ -763,6 +977,7 @@ impl VulkanTexture {
             uv_view: vk::ImageView::null(),
             yuv_mode: 0,
             yuv_size: [0.0, 0.0],
+            layout: Cell::new(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
             memory: TextureMemory::Gpu(allocation),
             planes: Vec::new(),
         })
@@ -812,7 +1027,14 @@ fn color_layers() -> vk::ImageSubresourceLayers {
 
 #[cfg(test)]
 mod tests {
-    use super::checked_rows;
+    use {
+        super::{checked_rows, pack_shm_subrects},
+        crate::{
+            region::RectI,
+            render::{RendererError, ShmImage},
+        },
+        drm::buffer::DrmFourcc,
+    };
 
     #[test]
     fn checked_rows_accepts_non_bpp_aligned_stride_and_rejects_short_buffer() {
@@ -823,5 +1045,86 @@ mod tests {
         assert!(checked_rows(&short, 3, 2, 14, 4).is_err());
 
         assert!(checked_rows(&full, 3, 2, 10, 4).is_err());
+    }
+
+    #[test]
+    fn pack_shm_subrects_clamps_aligns_offsets_and_copies_exact_subrect_rows() {
+        // 5x4 ARGB8888 image with non-bpp-aligned 22-byte stride (20 pixel bytes + 2 padding bytes).
+        let width = 5;
+        let height = 4;
+        let stride = 22;
+        let mut bytes = vec![0xAAu8; stride * height as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let off = (y as usize) * stride + (x as usize) * 4;
+                bytes[off] = x as u8 + 1;
+                bytes[off + 1] = y as u8 + 10;
+                bytes[off + 2] = 0x77;
+                bytes[off + 3] = 0xFF;
+            }
+        }
+        let image = ShmImage {
+            bytes: &bytes,
+            width,
+            height,
+            stride,
+            fourcc: DrmFourcc::Argb8888,
+        };
+
+        let rects = [
+            // Completely out-of-bounds: skipped.
+            RectI::new(10, 10, 2, 2).unwrap(),
+            // Empty: skipped.
+            RectI::new(0, 0, 0, 2).unwrap(),
+            // 1x1 at (0, 0) -> 4 bytes at offset 0.
+            RectI::new(0, 0, 1, 1).unwrap(),
+            // Clamped from (-1, 1, 3, 2) -> (0, 1, 2, 2) at offset 16 (aligned to 16).
+            RectI::new(-1, 1, 3, 2).unwrap(),
+            // Clamped from (3, 2, 5, 5) -> (3, 2, 2, 2) at offset 32 (16 + 16 = 32).
+            RectI::new(3, 2, 5, 5).unwrap(),
+        ];
+        let (packed, regions) = pack_shm_subrects(image, &rects, 4).expect("pack subrects");
+        assert_eq!(regions.len(), 3);
+
+        assert_eq!(regions[0].buffer_offset, 0);
+        assert_eq!(regions[0].buffer_row_length, 0);
+        assert_eq!(regions[0].buffer_image_height, 0);
+        assert_eq!(regions[0].image_offset, ash::vk::Offset3D { x: 0, y: 0, z: 0 });
+        assert_eq!(regions[0].image_extent, ash::vk::Extent3D { width: 1, height: 1, depth: 1 });
+        assert_eq!(&packed[0..4], &[1, 10, 0x77, 0xFF]);
+
+        assert_eq!(regions[1].buffer_offset, 16);
+        assert_eq!(regions[1].buffer_offset % 16, 0);
+        assert_eq!(regions[1].image_offset, ash::vk::Offset3D { x: 0, y: 1, z: 0 });
+        assert_eq!(regions[1].image_extent, ash::vk::Extent3D { width: 2, height: 2, depth: 1 });
+        assert_eq!(
+            &packed[16..32],
+            &[
+                1, 11, 0x77, 0xFF, 2, 11, 0x77, 0xFF, // row y=1, x=0..2
+                1, 12, 0x77, 0xFF, 2, 12, 0x77, 0xFF, // row y=2, x=0..2
+            ]
+        );
+
+        assert_eq!(regions[2].buffer_offset, 32);
+        assert_eq!(regions[2].buffer_offset % 16, 0);
+        assert_eq!(regions[2].image_offset, ash::vk::Offset3D { x: 3, y: 2, z: 0 });
+        assert_eq!(regions[2].image_extent, ash::vk::Extent3D { width: 2, height: 2, depth: 1 });
+        assert_eq!(
+            &packed[32..48],
+            &[
+                4, 12, 0x77, 0xFF, 5, 12, 0x77, 0xFF, // row y=2, x=3..5
+                4, 13, 0x77, 0xFF, 5, 13, 0x77, 0xFF, // row y=3, x=3..5
+            ]
+        );
+
+        // Short buffer validation must return Err instead of panicking.
+        let bad = ShmImage {
+            bytes: &bytes[..10],
+            width,
+            height,
+            stride,
+            fourcc: DrmFourcc::Argb8888,
+        };
+        assert_eq!(pack_shm_subrects(bad, &rects, 4).unwrap_err(), RendererError::UploadFailed);
     }
 }

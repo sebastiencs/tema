@@ -13,12 +13,7 @@ mod resources;
 mod sync;
 mod texture;
 
-use std::{
-    collections::HashMap,
-    fmt,
-    os::fd::AsFd,
-    rc::{Rc, Weak},
-};
+use std::{fmt, os::fd::AsFd, rc::Rc};
 
 use {
     ash::vk,
@@ -29,9 +24,10 @@ use crate::{
     dmabuf::{DmaBuf, DmaBufId},
     region::{DamageRegion, RectI},
     render::{
-        FrameElement, GraphicsApi, OffscreenTarget, OutputFrameRecipe, RenderCompletion,
-        RenderFrame, RenderSyncMode, RenderTarget, Renderer, RendererCapabilities, RendererError,
-        ShmImage, Texture,
+        BoundedLruCache, FrameElement, GraphicsApi, OffscreenTarget, OutputFrameRecipe,
+        RenderCompletion, RenderFrame, RenderSyncMode, RenderTarget, Renderer,
+        RendererCapabilities, RendererError, ShmImage, ShmTextureKey, ShmUploadDamage, Texture,
+        MAX_DMABUF_CACHE_ENTRIES, MAX_SHM_CACHE_ENTRIES,
     },
     sync::AcquireSync,
     transform::OutputPresentationTransform,
@@ -42,18 +38,28 @@ use {
     pipeline::DrawState,
     resources::{OffscreenImage, OutputTarget},
     sync::StashedSemaphore,
-    texture::VulkanTexture,
+    texture::{PendingShmUpload, VulkanTexture},
 };
 
 pub(super) mod compiled_shaders {
     include!(concat!(env!("OUT_DIR"), "/vulkan_shaders.rs"));
 }
 
+struct CachedVulkanShm {
+    texture: Rc<VulkanTexture>,
+    revision: u64,
+    width: i32,
+    height: i32,
+    fourcc: DrmFourcc,
+}
+
 /// Vulkan renderer for one DRM device.
 pub struct VulkanRenderer {
     device: Rc<VulkanDevice>,
     draw: DrawState,
-    dmabuf_textures: HashMap<DmaBufId, Weak<dyn Texture>>,
+    dmabuf_textures: BoundedLruCache<DmaBufId, Rc<dyn Texture>>,
+    shm_textures: BoundedLruCache<ShmTextureKey, CachedVulkanShm>,
+    pending_shm_uploads: Vec<PendingShmUpload>,
     pending_acquires: Vec<StashedSemaphore>,
     pending_frames: Vec<PendingFrame>,
 }
@@ -99,6 +105,7 @@ impl Drop for VulkanRenderer {
         // Drop all pending frames and acquires BEFORE `DrawState` drops.
         self.pending_frames.clear();
         self.pending_acquires.clear();
+        self.clear_caches();
     }
 }
 
@@ -110,16 +117,32 @@ impl VulkanRenderer {
         Ok(Self {
             device,
             draw,
-            dmabuf_textures: HashMap::new(),
+            dmabuf_textures: BoundedLruCache::new(MAX_DMABUF_CACHE_ENTRIES),
+            shm_textures: BoundedLruCache::new(MAX_SHM_CACHE_ENTRIES),
+            pending_shm_uploads: Vec::new(),
             pending_acquires: Vec::new(),
             pending_frames: Vec::new(),
         })
+    }
+
+    fn clear_caches(&mut self) {
+        self.pending_shm_uploads.clear();
+        self.shm_textures.clear();
+        self.dmabuf_textures.clear();
+    }
+
+    fn queue_shm_upload(&mut self, upload: PendingShmUpload) {
+        self.pending_shm_uploads.retain(|u| {
+            u.texture.strong_count() > 0 && (!upload.full_upload || u.image != upload.image)
+        });
+        self.pending_shm_uploads.push(upload);
     }
 
     fn reap(&mut self) {
         if self.device.is_lost() {
             self.pending_frames.clear();
             self.pending_acquires.clear();
+            self.clear_caches();
             return;
         }
         let mut pending = std::mem::take(&mut self.pending_frames);
@@ -127,6 +150,7 @@ impl VulkanRenderer {
         if self.device.is_lost() {
             pending.clear();
             self.pending_acquires.clear();
+            self.clear_caches();
         }
         self.pending_frames = pending;
     }
@@ -184,29 +208,105 @@ impl Renderer for VulkanRenderer {
     fn import_dmabuf(&mut self, source: &DmaBuf) -> Result<Rc<dyn Texture>, RendererError> {
         self.reap();
         self.device.check_not_lost()?;
-        self.dmabuf_textures
-            .retain(|_, texture| texture.strong_count() > 0);
-        if let Some(texture) = self
-            .dmabuf_textures
-            .get(&source.id)
-            .and_then(|texture| texture.upgrade())
-        {
-            return Ok(texture);
+        if let Some(texture) = self.dmabuf_textures.get(&source.id) {
+            return Ok(Rc::clone(texture));
         }
         let imported = VulkanTexture::import_dmabuf(&self.device, source);
         let texture = self.finish_result(imported)?;
         let texture: Rc<dyn Texture> = Rc::new(texture);
-        self.dmabuf_textures
-            .insert(source.id, Rc::downgrade(&texture));
+        self.dmabuf_textures.insert(source.id, Rc::clone(&texture));
         Ok(texture)
+    }
+
+    fn test_import_dmabuf(&mut self, source: &DmaBuf) -> Result<(), RendererError> {
+        self.reap();
+        self.device.check_not_lost()?;
+        let res = VulkanTexture::import_dmabuf(&self.device, source).map(drop);
+        self.finish_result(res)
     }
 
     fn import_shm(&mut self, image: ShmImage<'_>) -> Result<Rc<dyn Texture>, RendererError> {
         self.reap();
         self.device.check_not_lost()?;
-        let imported = VulkanTexture::import_shm(&self.device, image)
-            .map(|texture| Rc::new(texture) as Rc<dyn Texture>);
-        self.finish_result(imported)
+        let created = VulkanTexture::create_deferred_shm(&self.device, image);
+        let (texture, upload) = self.finish_result(created)?;
+        self.queue_shm_upload(upload);
+        Ok(texture as Rc<dyn Texture>)
+    }
+
+    fn cached_shm_revision(&self, key: ShmTextureKey) -> Option<u64> {
+        self.shm_textures.peek(&key).map(|entry| entry.revision)
+    }
+
+    fn import_shm_cached(
+        &mut self,
+        key: ShmTextureKey,
+        revision: u64,
+        image: ShmImage<'_>,
+        damage: ShmUploadDamage<'_>,
+    ) -> Result<Rc<dyn Texture>, RendererError> {
+        self.reap();
+        self.device.check_not_lost()?;
+        let hit_matches = self.shm_textures.peek(&key).is_some_and(|entry| {
+            entry.width == image.width
+                && entry.height == image.height
+                && entry.fourcc == image.fourcc
+        });
+        if hit_matches {
+            match damage {
+                ShmUploadDamage::None => {
+                    let entry = self
+                        .shm_textures
+                        .get_mut(&key)
+                        .expect("peeked entry exists");
+                    entry.revision = revision;
+                    return Ok(Rc::clone(&entry.texture) as Rc<dyn Texture>);
+                }
+                ShmUploadDamage::Partial(rects) => {
+                    let tex = {
+                        let entry = self
+                            .shm_textures
+                            .get_mut(&key)
+                            .expect("peeked entry exists");
+                        Rc::clone(&entry.texture)
+                    };
+                    let staged = tex.stage_shm_subrects(&self.device, image, rects);
+                    if let Some(upload) = self.finish_result(staged)? {
+                        self.queue_shm_upload(upload);
+                    }
+                    if let Some(entry) = self.shm_textures.get_mut(&key) {
+                        entry.revision = revision;
+                    }
+                    return Ok(tex as Rc<dyn Texture>);
+                }
+                ShmUploadDamage::Full => {}
+            }
+        }
+        let (width, height, fourcc) = (image.width, image.height, image.fourcc);
+        let created = VulkanTexture::create_deferred_shm(&self.device, image);
+        let (texture, upload) = self.finish_result(created)?;
+        self.queue_shm_upload(upload);
+        self.shm_textures.insert(
+            key,
+            CachedVulkanShm {
+                texture: Rc::clone(&texture),
+                revision,
+                width,
+                height,
+                fourcc,
+            },
+        );
+        Ok(texture as Rc<dyn Texture>)
+    }
+
+    fn invalidate_shm(&mut self, key: ShmTextureKey) {
+        self.shm_textures.remove(&key);
+        self.pending_shm_uploads
+            .retain(|u| u.texture.strong_count() > 0);
+    }
+
+    fn invalidate_dmabuf(&mut self, id: DmaBufId) {
+        self.dmabuf_textures.remove(&id);
     }
 
     fn upload_rgba(
@@ -260,6 +360,7 @@ impl Renderer for VulkanRenderer {
                 target,
                 frame,
                 &mut self.pending_frames,
+                &mut self.pending_shm_uploads,
                 acquires,
             );
             return self.finish_result(painted);
@@ -271,6 +372,7 @@ impl Renderer for VulkanRenderer {
                 target,
                 frame,
                 &mut self.pending_frames,
+                &mut self.pending_shm_uploads,
                 acquires,
             );
             return self.finish_result(painted);
@@ -334,6 +436,7 @@ impl Renderer for VulkanRenderer {
                 linear_blend: None,
             },
             &mut self.pending_frames,
+            &mut self.pending_shm_uploads,
             acquires,
         );
         self.finish_result(painted)?;
@@ -622,7 +725,8 @@ mod tests {
         config::RoundingPower,
         render::{
             BlurVisualStyle, EffectElement, FrameElement, FramePhase, OffscreenTarget,
-            RendererError, RoundedRing, ShmImage, TextureElement, TextureMask, TextureSource,
+            RendererError, RoundedRing, ShmImage, ShmTextureKey, ShmUploadDamage, TextureElement,
+            TextureMask, TextureSource,
         },
         state::RootSurfaceClip,
         sync::{AcquireSync, SyncTimeline},
@@ -1401,5 +1505,244 @@ mod tests {
         };
         assert!(nix::fcntl::fcntl(returned_fd.as_fd(), nix::fcntl::FcntlArg::F_GETFD).is_ok());
         drop(returned_fd);
+    }
+
+    #[test]
+    fn vulkan_deferred_shm_partial_upload_and_explicit_sync_skip() {
+        let Some((drm, mut renderer)) = vulkan_device() else {
+            eprintln!("skipping vulkan deferred SHM / explicit sync: no matching DRM node");
+            return;
+        };
+
+        // 1. Deferred full + partial SHM upload via import_shm_cached + render.
+        let key = ShmTextureKey::next();
+        assert_eq!(renderer.cached_shm_revision(key), None);
+
+        let mut pixels = vec![0u8; 4 * 4 * 4];
+        for px in pixels.chunks_exact_mut(4) {
+            px.copy_from_slice(&[255, 0, 0, 255]); // BGRA blue
+        }
+        let tex1 = renderer
+            .import_shm_cached(
+                key,
+                1,
+                ShmImage {
+                    bytes: &pixels,
+                    width: 4,
+                    height: 4,
+                    stride: 16,
+                    fourcc: DrmFourcc::Argb8888,
+                },
+                ShmUploadDamage::Full,
+            )
+            .expect("initial cached SHM import");
+        assert_eq!(renderer.cached_shm_revision(key), Some(1));
+        assert_eq!(renderer.pending_shm_uploads.len(), 1);
+
+        let mut target = renderer.create_offscreen_target(4, 4).expect("4x4 target");
+        let full_rect = RectI::new(0, 0, 4, 4).unwrap();
+        let make_quad =
+            |texture: Rc<dyn crate::render::Texture>, explicit_sync: bool| FrameElement::Texture {
+                phase: FramePhase::Content,
+                element: TextureElement {
+                    source: TextureSource::Texture,
+                    texture,
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 4,
+                    tex_transform: Mat3::identity(),
+                    damage: DamageRegion::from_rect(full_rect),
+                    blend: false,
+                    alpha: u8::MAX,
+                    alpha_multiplier: u32::MAX,
+                    color: None,
+                    alpha_mode: 0,
+                    yuv: None,
+                    mask: TextureMask::None,
+                    explicit_sync,
+                },
+            };
+        let recipe = OutputFrameRecipe { elements: vec![make_quad(Rc::clone(&tex1), false)] };
+        let damage = DamageRegion::from_rect(full_rect);
+        renderer
+            .render(
+                &mut *target,
+                RenderFrame {
+                    recipe: &recipe,
+                    damage: &damage,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    clear_color: None,
+                    blur_reference: None,
+                    linear_blend: None,
+                },
+            )
+            .expect("render initial SHM");
+        assert!(renderer.pending_shm_uploads.is_empty());
+
+        let mut read = vec![0u8; 4 * 4 * 4];
+        renderer
+            .readback(&*target, full_rect, 16, &mut read)
+            .expect("readback initial SHM");
+        assert!(read.chunks_exact(4).all(|px| px == [255, 0, 0, 255]));
+
+        // Mutate CPU buffer at (0,0) (undamaged!) and inside (1,1,2,2) (damaged).
+        pixels[0..4].copy_from_slice(&[1, 2, 3, 255]);
+        let off_1_1 = (1 * 4 + 1) * 4;
+        pixels[off_1_1..off_1_1 + 4].copy_from_slice(&[0, 255, 0, 255]);
+        let off_2_2 = (2 * 4 + 2) * 4;
+        pixels[off_2_2..off_2_2 + 4].copy_from_slice(&[0, 0, 255, 255]);
+
+        let dmg_rect = RectI::new(1, 1, 2, 2).unwrap();
+        let tex2 = renderer
+            .import_shm_cached(
+                key,
+                2,
+                ShmImage {
+                    bytes: &pixels,
+                    width: 4,
+                    height: 4,
+                    stride: 16,
+                    fourcc: DrmFourcc::Argb8888,
+                },
+                ShmUploadDamage::Partial(&[dmg_rect]),
+            )
+            .expect("partial cached SHM import");
+        assert!(Rc::ptr_eq(&tex1, &tex2));
+        assert_eq!(renderer.cached_shm_revision(key), Some(2));
+        assert_eq!(renderer.pending_shm_uploads.len(), 1);
+
+        let tex3 = renderer
+            .import_shm_cached(
+                key,
+                2,
+                ShmImage {
+                    bytes: &pixels,
+                    width: 4,
+                    height: 4,
+                    stride: 16,
+                    fourcc: DrmFourcc::Argb8888,
+                },
+                ShmUploadDamage::None,
+            )
+            .expect("no-op cached SHM import");
+        assert!(Rc::ptr_eq(&tex1, &tex3));
+        assert_eq!(renderer.pending_shm_uploads.len(), 1);
+
+        renderer
+            .render(
+                &mut *target,
+                RenderFrame {
+                    recipe: &recipe,
+                    damage: &damage,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    clear_color: None,
+                    blur_reference: None,
+                    linear_blend: None,
+                },
+            )
+            .expect("render partial SHM");
+        assert!(renderer.pending_shm_uploads.is_empty());
+
+        renderer
+            .readback(&*target, full_rect, 16, &mut read)
+            .expect("readback partial SHM");
+        // Undamaged pixel (0,0) kept its old GPU blue color; damaged pixels updated.
+        assert_eq!(&read[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&read[off_1_1..off_1_1 + 4], &[0, 255, 0, 255]);
+        assert_eq!(&read[off_2_2..off_2_2 + 4], &[0, 0, 255, 255]);
+
+        renderer.invalidate_shm(key);
+        assert_eq!(renderer.cached_shm_revision(key), None);
+        drop(recipe);
+        drop(tex1);
+        drop(tex2);
+        drop(tex3);
+
+        // 2. D17 strong dma-buf LRU cache, non-caching test_import_dmabuf, invalidate_dmabuf,
+        //    and explicit_sync: true skipping implicit DMA_BUF_SYNC_READ attachment.
+        let Ok(gbm) = GbmDevice::new(&drm) else {
+            eprintln!("skipping vulkan explicit_sync / dmabuf cache part: no gbm device");
+            return;
+        };
+        let caps = renderer.capabilities();
+        let sample = caps
+            .sample_formats
+            .iter()
+            .find(|format| format.fourcc == DrmFourcc::Xrgb8888);
+        let Some(bo) = sample.and_then(|s| {
+            s.modifiers.iter().find_map(|modifier| {
+                gbm.try_create_bo_with_modifiers(
+                    4,
+                    4,
+                    DrmFourcc::Xrgb8888,
+                    UseFlags::RENDERING,
+                    &[crate::drm::Modifier(*modifier)],
+                )
+            })
+        }) else {
+            eprintln!("skipping vulkan explicit_sync / dmabuf cache part: no GBM BO");
+            return;
+        };
+        let Some(dmabuf) = bo.dmabuf() else {
+            eprintln!("skipping vulkan explicit_sync / dmabuf cache part: no dma-buf");
+            return;
+        };
+
+        renderer
+            .test_import_dmabuf(dmabuf)
+            .expect("test_import_dmabuf");
+        assert!(renderer.dmabuf_textures.peek(&dmabuf.id).is_none());
+
+        let dmabuf_tex = renderer
+            .import_dmabuf(dmabuf)
+            .expect("import_dmabuf into LRU");
+        let dmabuf_weak = Rc::downgrade(&dmabuf_tex);
+
+        // Verify explicit_sync: true keeps foreign_images (for queue ownership barriers)
+        // while keeping foreign_textures empty (skipping implicit_read_waits / attach_implicit_read_fence).
+        let mut foreign_images = Vec::new();
+        let mut foreign_textures = Vec::new();
+        super::draw::record_foreign_texture_sync(
+            renderer.device.device_id(),
+            &dmabuf_tex,
+            true,
+            &mut foreign_images,
+            &mut foreign_textures,
+        );
+        assert_eq!(foreign_images.len(), 1);
+        assert!(foreign_textures.is_empty());
+
+        // If a subsequent element samples the same dma-buf without explicit_sync,
+        // foreign_textures records it once while foreign_images stays deduplicated.
+        super::draw::record_foreign_texture_sync(
+            renderer.device.device_id(),
+            &dmabuf_tex,
+            false,
+            &mut foreign_images,
+            &mut foreign_textures,
+        );
+        assert_eq!(foreign_images.len(), 1);
+        assert_eq!(foreign_textures.len(), 1);
+        drop(foreign_textures);
+        drop(foreign_images);
+
+        let quad = make_quad(Rc::clone(&dmabuf_tex), true);
+        drop(dmabuf_tex);
+        assert!(dmabuf_weak.upgrade().is_some(), "strong LRU retains dma-buf texture");
+
+        let (_target2, completion) =
+            render_offscreen(&mut renderer, vec![quad], RenderSyncMode::ExplicitInFence);
+        let render_fence = completion.in_fence_fd.expect("explicit render fence");
+        renderer.wait_fence(render_fence).expect("wait render");
+        renderer.reap();
+        assert!(renderer.pending_frames.is_empty());
+
+        renderer.invalidate_dmabuf(dmabuf.id);
+        assert!(dmabuf_weak.upgrade().is_none(), "invalidate_dmabuf drops cached texture");
     }
 }
