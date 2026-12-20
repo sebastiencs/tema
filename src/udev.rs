@@ -454,7 +454,7 @@ impl Udev {
             log::trace!("Ignored change event for unmanaged DRM device {devnum}");
             return;
         };
-        self.remove_unplugged_outputs(drm_id, devnum, state, dispatcher);
+        let retrain_crtcs = self.remove_unplugged_outputs(drm_id, devnum, true, state, dispatcher);
         self.add_plugged_outputs(drm_id, devnum, state, dispatcher);
         let changed_outputs = sync_output_nodes_for_backend(state, drm_id);
         crate::drm::request_output_color_redraws(state, dispatcher);
@@ -465,30 +465,44 @@ impl Udev {
             );
             dispatcher.dispatch(ClientManagerAction::OutputStateChanged { output_id });
         }
+        for crtc_id in retrain_crtcs {
+            if let Some(output_id) = state.output_id_for_drm_crtc(drm_id, crtc_id) {
+                state.force_output_redraw(output_id);
+                crate::drm::request_output_frame(
+                    state,
+                    output_id,
+                    crate::scheduler::RequestFrameReason::ModeChange,
+                    dispatcher,
+                );
+            }
+        }
         sync_color_control_globals(state, dispatcher);
     }
 
     /// Probe the connectors again and tear down every output whose monitor is gone,
     /// the way a removed device's outputs are. Its CRTC is switched off now and
     /// released by `FinalizeOutputRemoval`, once the output's models have stopped.
+    /// Returns any surviving powered CRTC IDs that reported `link-status=BAD` and were
+    /// armed for a modeset retrain.
     fn remove_unplugged_outputs(
         &mut self,
         drm_id: DrmId,
         devnum: libc::dev_t,
+        arm_retrains: bool,
         state: &mut State,
         dispatcher: &mut Dispatcher,
-    ) {
-        let gone = match state.drm.get_mut(drm_id).reprobe_connectors() {
-            Ok(gone) => gone,
+    ) -> Vec<u32> {
+        let outcome = match state.drm.get_mut(drm_id).reprobe_connectors(arm_retrains) {
+            Ok(outcome) => outcome,
             Err(error) => {
                 log::warn!("DRM device {devnum}: connector probe failed: {error}");
-                return;
+                return Vec::new();
             }
         };
-        if gone.is_empty() {
-            return;
+        if outcome.unplugged_crtcs.is_empty() {
+            return outcome.retrain_crtcs;
         }
-        for drm_crtc_id in gone {
+        for drm_crtc_id in outcome.unplugged_crtcs {
             let output_id = state.output_id_for_drm_crtc(drm_id, drm_crtc_id);
             log::info!("DRM device {devnum}: the monitor on CRTC {drm_crtc_id} was unplugged");
             if let Some(output_id) = output_id {
@@ -504,6 +518,7 @@ impl Udev {
             dispatcher.dispatch(UdevAction::FinalizeOutputRemoval { drm_id, drm_crtc_id });
         }
         self.publish_outputs_unplugged(state, dispatcher);
+        outcome.retrain_crtcs
     }
 
     /// State side of one unplugged output. Unlike a removed device, a backend left
@@ -855,7 +870,7 @@ impl Udev {
             );
             // A monitor unplugged while the session was away is a hotplug, not a
             // failed restore.
-            self.remove_unplugged_outputs(drm_id, devnum, state, dispatcher);
+            let _ = self.remove_unplugged_outputs(drm_id, devnum, false, state, dispatcher);
             let failed = resume_drm_backend(state, dispatcher, drm_id);
             crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::refresh_dmabuf_feedback(
                 state, dispatcher,

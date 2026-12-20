@@ -987,6 +987,12 @@ struct ScanoutMaxBpc {
     bits: u64,
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct ReprobeOutcome {
+    pub unplugged_crtcs: Vec<u32>,
+    pub retrain_crtcs: Vec<u32>,
+}
+
 /// A tested mode change: buffers at the new size and its MODE_ID blob.
 #[derive(Debug)]
 pub(crate) struct PreparedOutputMode {
@@ -2191,6 +2197,7 @@ struct PendingCrtcCommit {
     connector: connector::Handle,
     connector_crtc_prop: Option<control::property::Handle>,
     mode_blob_id: u64,
+    link_status_good: Option<(control::property::Handle, u64)>,
 }
 
 fn append_pending_crtc_properties(changes: &mut TaggedAtomicModeReq, commit: PendingCrtcCommit) {
@@ -2210,6 +2217,9 @@ fn append_pending_crtc_properties(changes: &mut TaggedAtomicModeReq, commit: Pen
             connector_crtc_prop,
             control::property::Value::CRTC(Some(commit.crtc)),
         );
+    }
+    if let Some((handle, good)) = commit.link_status_good {
+        changes.add_property(commit.connector, handle, control::property::Value::Unknown(good));
     }
 }
 
@@ -3211,6 +3221,16 @@ impl ConnectorMaxBpc {
 }
 
 impl Connector {
+    fn link_status_is_bad(&self) -> bool {
+        self.link_status.is_some_and(|ls| ls.is_bad)
+    }
+
+    fn link_status_reset(&self) -> Option<(control::property::Handle, u64)> {
+        self.link_status
+            .filter(|ls| ls.is_bad)
+            .map(|ls| (ls.handle, ls.good))
+    }
+
     /// EDID and property signals phase 20 requires before it builds a PQ description.
     pub(crate) fn display_hdr(&self) -> crate::color::hdr::DisplayHdr {
         let chromaticities = self.edid.as_ref().and_then(|edid| {
@@ -3287,6 +3307,17 @@ pub struct Connector {
     pub hdr: Option<ConnectorHdrProperties>,
     /// Connector `"content type"` enum property. Absent when the driver does not expose it.
     pub content_type_prop: Option<control::property::Handle>,
+    /// Connector `"link-status"` enum property (`Good` / `Bad`). Absent when the driver does not expose it.
+    pub link_status: Option<ConnectorLinkStatus>,
+}
+
+/// Connector `"link-status"` enum property handles and current link health.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectorLinkStatus {
+    pub handle: control::property::Handle,
+    pub good: u64,
+    pub bad: u64,
+    pub is_bad: bool,
 }
 
 /// Connector properties used to enter and leave HDR.
@@ -3353,6 +3384,7 @@ impl ConnectorInUse {
     fn inherits_live_crtc(&self) -> bool {
         self.crtc.active
             && self.connector.current_crtc == Some(self.crtc.handle)
+            && !self.connector.link_status_is_bad()
             && self
                 .crtc
                 .current_mode
@@ -4434,8 +4466,12 @@ impl Drm {
     }
 
     /// Probe every connector again (forced probe) and return the outputs whose monitor
-    /// is gone. Outputs that stay take the connector's new EDID and mode list.
-    pub(crate) fn reprobe_connectors(&mut self) -> Result<Vec<u32>, String> {
+    /// is gone along with any surviving powered outputs reporting `link-status=BAD`.
+    /// Outputs that stay take the connector's new EDID and mode list.
+    pub(crate) fn reprobe_connectors(
+        &mut self,
+        arm_retrains: bool,
+    ) -> Result<ReprobeOutcome, String> {
         self.resources = Self::list_resources(&self.fd)?;
         let connectors = &self.resources.connectors;
         let gone = unplugged_outputs(
@@ -4453,7 +4489,72 @@ impl Drm {
                 output.in_use.connector = connector.clone();
             }
         }
-        Ok(gone)
+        let bad_link_crtcs: Vec<(u32, String)> = if arm_retrains {
+            self.outputs
+                .iter()
+                .filter(|(crtc_id, output)| {
+                    !output.unplugged
+                        && !output.layout_disabled
+                        && output.crtc_powered
+                        && !gone.contains(crtc_id)
+                        && output.in_use.connector.link_status_is_bad()
+                })
+                .map(|(crtc_id, output)| (*crtc_id, output.in_use.connector.interface_name.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut retrain_crtcs = Vec::new();
+        for (crtc_id, interface_name) in bad_link_crtcs {
+            log::warn!(
+                "connector {interface_name} reported link-status=BAD; scheduling modeset retrain"
+            );
+            match self.arm_link_retrain(crtc_id) {
+                Ok(()) => retrain_crtcs.push(crtc_id),
+                Err(error) => {
+                    log::warn!(
+                        "failed to schedule link-status retrain for {interface_name} (CRTC {crtc_id}): {error}"
+                    );
+                }
+            }
+        }
+        Ok(ReprobeOutcome { unplugged_crtcs: gone, retrain_crtcs })
+    }
+
+    pub(crate) fn arm_link_retrain(&mut self, drm_crtc_id: u32) -> Result<(), String> {
+        let (mode, skip) = {
+            let Some(output) = self.output(drm_crtc_id) else {
+                return Err(format!("missing DRM output for CRTC {drm_crtc_id}"));
+            };
+            if output.unplugged || output.layout_disabled || !output.crtc_powered {
+                return Err(format!("DRM output for CRTC {drm_crtc_id} is inactive"));
+            }
+            let skip = output.staged_mode.is_some()
+                || output.pending_modeset.and_then(|p| p.crtc).is_some();
+            (output.drm_mode, skip)
+        };
+        if skip {
+            return Ok(());
+        }
+        let (w, h) = mode.size();
+        let blob = self
+            .fd
+            .create_property_blob(&Self::modeinfo_from_mode(mode))
+            .map_err(|e| format!("mode blob: {e}"))?;
+        let mode_blob_id = match blob {
+            control::property::Value::Blob(id) => id,
+            _ => return Err("mode blob id missing".into()),
+        };
+        let Some(output) = self.output_mut(drm_crtc_id) else {
+            let _ = self.fd.destroy_property_blob(mode_blob_id);
+            return Err(format!("missing DRM output for CRTC {drm_crtc_id}"));
+        };
+        output.pending_modeset = Some(PendingModeset {
+            geometry: primary_plane_geometry(u64::from(w), u64::from(h)),
+            crtc: Some(PendingCrtc { mode_blob_id }),
+        });
+        output.pipeline.set_force_full_redraw(true);
+        Ok(())
     }
 
     /// Switch an unplugged output's CRTC off. The entry stays until
@@ -5337,6 +5438,13 @@ impl Drm {
                 control::property::Value::UnsignedRange(setting.bits),
             );
         }
+        if let Some((prop, good)) = output.in_use.connector.link_status_reset() {
+            changes.add_property(
+                output.in_use.connector.handler,
+                prop,
+                control::property::Value::Unknown(good),
+            );
+        }
         changes
     }
 
@@ -5922,6 +6030,7 @@ impl Drm {
                     connector: output.in_use.connector.handler,
                     connector_crtc_prop: output.in_use.connector.crtc_id_prop,
                     mode_blob_id: crtc_state.mode_blob_id,
+                    link_status_good: output.in_use.connector.link_status_reset(),
                 });
             let detached_planes = if pending_modeset.is_some() {
                 stale_non_primary_planes(&output.in_use, crtc_commit.is_some())
@@ -6240,6 +6349,9 @@ impl Drm {
                                 .owned_mode_blob_id
                                 .replace(crtc_state.mode_blob_id);
                             output.in_use.crtc.active = true;
+                            if let Some(ls) = output.in_use.connector.link_status.as_mut() {
+                                ls.is_bad = false;
+                            }
                             retired_mode_blob(previous, crtc_state.mode_blob_id)
                         });
                         let prior_retiring = {
@@ -7401,6 +7513,7 @@ impl Drm {
                         connector: in_use.connector.handler,
                         connector_crtc_prop: in_use.connector.crtc_id_prop,
                         mode_blob_id,
+                        link_status_good: in_use.connector.link_status_reset(),
                     },
                 );
             }
@@ -8135,6 +8248,7 @@ impl Drm {
             cta,
             hdr: connector_hdr_properties(&props),
             content_type_prop: props.get("content type").map(|(_, info)| info.handle()),
+            link_status: connector_link_status(&props),
         };
 
         Some((connector_handle, connector))
@@ -8168,6 +8282,15 @@ fn connector_hdr_properties(
         bt2020_rgb: colorspace_enum(colorspace, b"BT2020_RGB")?,
         metadata: metadata.handle(),
     })
+}
+
+fn connector_link_status(
+    props: &BTreeMap<String, (u64, property::Info)>,
+) -> Option<ConnectorLinkStatus> {
+    let (value, info) = props.get("link-status")?;
+    let good = colorspace_enum(info, b"Good")?;
+    let bad = colorspace_enum(info, b"Bad")?;
+    Some(ConnectorLinkStatus { handle: info.handle(), good, bad, is_bad: *value == bad })
 }
 
 fn get_in_formats(drm: &DrmFd, prop: u64) -> std::io::Result<Vec<InFormat>> {
@@ -20475,12 +20598,13 @@ mod crtc_assignment_tests {
     use drm::control::{connector, crtc, plane, property, AtomicCommitFlags, ModeTypeFlags};
 
     use super::{
-        append_cursor_hotspot_properties, assign_crtcs, crtcs_to_reset,
-        filter_supported_connector_modes, intersect_scanout_modifiers, known_format,
-        output_disable_request, output_pause_reset_plan, scanout_max_bpc, stale_non_primary_planes,
-        Connector, ConnectorHdrProperties, ConnectorInUse, ConnectorMaxBpc, Crtc, CrtcChoice,
-        CrtcColorProperties, Drm, DrmFourcc, Geometry, Modifier, Plane, PlaneFormat, PlaneType,
-        Property, TaggedAtomicModeReq,
+        append_cursor_hotspot_properties, append_pending_crtc_properties, assign_crtcs,
+        crtcs_to_reset, filter_supported_connector_modes, intersect_scanout_modifiers,
+        known_format, output_disable_request, output_pause_reset_plan, scanout_max_bpc,
+        stale_non_primary_planes, Connector, ConnectorHdrProperties, ConnectorInUse,
+        ConnectorLinkStatus, ConnectorMaxBpc, Crtc, CrtcChoice, CrtcColorProperties, Drm,
+        DrmFourcc, Geometry, Modifier, PendingCrtcCommit, Plane, PlaneFormat, PlaneType, Property,
+        TaggedAtomicModeReq,
     };
 
     fn raw(id: u32) -> NonZeroU32 {
@@ -20579,6 +20703,7 @@ mod crtc_assignment_tests {
             cta: Default::default(),
             hdr: None,
             content_type_prop: None,
+            link_status: None,
         };
         (handle, connector)
     }
@@ -21453,6 +21578,67 @@ mod crtc_assignment_tests {
             .collect();
         assert_eq!(with_cursor, vec![cursor_handle, overlay_handle]);
         assert!(!with_cursor.contains(&primary_handle));
+    }
+
+    #[test]
+    fn inherits_live_crtc_is_false_when_link_status_is_bad() {
+        let mode = test_mode(1920, 1080);
+        let (_, plane) = test_primary_plane(140);
+        let (_, mut crtc) = test_crtc(40, 0, true, 140);
+        crtc.current_mode = Some(mode);
+        let (_, mut connector) = test_connector(7, connector::State::Connected, &[40], Some(40));
+        connector.preferred_mode = Some(mode);
+        connector.link_status =
+            Some(ConnectorLinkStatus { handle: prop(990), good: 0, bad: 1, is_bad: false });
+
+        let mut in_use = ConnectorInUse {
+            crtc,
+            connector,
+            planes: vec![plane],
+            primary_plane_index: 0,
+            cursor_plane_index: None,
+        };
+        assert!(in_use.inherits_live_crtc());
+
+        in_use.connector.link_status.as_mut().unwrap().is_bad = true;
+        assert!(!in_use.inherits_live_crtc());
+    }
+
+    #[test]
+    fn append_pending_crtc_properties_writes_link_status_good_only_when_bad() {
+        let crtc = crtc_handle(40);
+        let connector = connector::Handle::from(raw(7));
+        let link_status_prop = prop(990);
+
+        let mut with_reset = TaggedAtomicModeReq::new();
+        append_pending_crtc_properties(
+            &mut with_reset,
+            PendingCrtcCommit {
+                crtc,
+                active_prop: Some(prop(910)),
+                mode_id_prop: Some(prop(911)),
+                connector,
+                connector_crtc_prop: Some(prop(930)),
+                mode_blob_id: 55,
+                link_status_good: Some((link_status_prop, 0)),
+            },
+        );
+        assert_eq!(req_prop_value(&with_reset, 7, 990), Some(0));
+
+        let mut without_reset = TaggedAtomicModeReq::new();
+        append_pending_crtc_properties(
+            &mut without_reset,
+            PendingCrtcCommit {
+                crtc,
+                active_prop: Some(prop(910)),
+                mode_id_prop: Some(prop(911)),
+                connector,
+                connector_crtc_prop: Some(prop(930)),
+                mode_blob_id: 55,
+                link_status_good: None,
+            },
+        );
+        assert_eq!(req_prop_value(&without_reset, 7, 990), None);
     }
 }
 
