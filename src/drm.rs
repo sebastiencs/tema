@@ -31,10 +31,10 @@ use crate::{
     object::Object,
     region::{DamageRegion, RectI},
     render::{
-        create_renderer, BlurRegion, BlurVisualStyle, BorderGradient, EffectElement, FrameElement,
-        FramePhase, OutputFrameRecipe, RenderCompletion, RenderFrame, RenderTarget, Renderer,
-        RendererCapabilities, RootSurfaceVisualState, RoundedRing, ShadowVisualStyle, ShmImage,
-        Texture, TextureElement, TextureMask, TextureSource, WindowClip,
+        create_renderer, BlurRegion, BlurVisualStyle, BorderGradient, EffectColor, EffectElement,
+        FrameElement, FramePhase, OutputFrameRecipe, RenderCompletion, RenderFrame, RenderTarget,
+        Renderer, RendererCapabilities, RootSurfaceVisualState, RoundedRing, ShadowVisualStyle,
+        ShmImage, Texture, TextureElement, TextureMask, TextureSource, WindowClip,
     },
     runner::{isolate_session_fault, Dispatcher, Model, ModelInstanceId, SessionFault},
     scene::{ComposedEntry, CompositionTier, OutputCompositionView},
@@ -12367,34 +12367,26 @@ fn map_effect_colors(element: EffectElement, transform: Option<ColorTransform>) 
             ring,
             alpha,
             gradient: BorderGradient {
-                start_color: map_config_color(gradient.start_color, transform),
-                end_color: map_config_color(gradient.end_color, transform),
+                start_color: map_effect_color(gradient.start_color, transform),
+                end_color: map_effect_color(gradient.end_color, transform),
                 angle_degrees: gradient.angle_degrees,
             },
         },
         EffectElement::WindowShadow { clip, style, alpha } => EffectElement::WindowShadow {
             clip,
             alpha,
-            style: ShadowVisualStyle { color: map_config_color(style.color, transform), ..style },
+            style: ShadowVisualStyle { color: map_effect_color(style.color, transform), ..style },
         },
         other => other,
     }
 }
 
-fn map_config_color(
-    color: crate::config::RgbaColor,
-    transform: ColorTransform,
-) -> crate::config::RgbaColor {
-    let mapped = transform.map_rgb([
-        f64::from(color.r) / 255.0,
-        f64::from(color.g) / 255.0,
-        f64::from(color.b) / 255.0,
-    ]);
-    let channel = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-    crate::config::RgbaColor::new(
-        channel(mapped[0]),
-        channel(mapped[1]),
-        channel(mapped[2]),
+fn map_effect_color(color: EffectColor, transform: ColorTransform) -> EffectColor {
+    let mapped = transform.map_rgb([f64::from(color.r), f64::from(color.g), f64::from(color.b)]);
+    EffectColor::new(
+        mapped[0].clamp(0.0, 1.0) as f32,
+        mapped[1].clamp(0.0, 1.0) as f32,
+        mapped[2].clamp(0.0, 1.0) as f32,
         color.a,
     )
 }
@@ -14725,16 +14717,16 @@ mod cursor_policy_tests {
 mod render_recipe_tests {
     use {
         super::{
-            build_output_frame_recipe, map_config_color, push_root_surface_effect_elements,
+            build_output_frame_recipe, map_effect_color, push_root_surface_effect_elements,
             scene_item_to_texture_element, translate_recorded_frame_elements, RecordedFrameElement,
             SceneItem, SceneItemContentKey, SceneItemKey, SceneItemMask, SceneItemState,
         },
         crate::{
             region::{DamageRegion, RectI},
             render::{
-                rounded_ring, BlurVisualStyle, BorderGradient, BorderVisualStyle, EffectElement,
-                FramePhase, RootSurfaceVisualState, ShadowVisualStyle, SurfaceEffectStyle,
-                WindowClip,
+                rounded_ring, BlurVisualStyle, BorderGradient, BorderVisualStyle, EffectColor,
+                EffectElement, FramePhase, RootSurfaceVisualState, ShadowVisualStyle,
+                SurfaceEffectStyle, WindowClip,
             },
             state::RootSurfaceClip,
             transform,
@@ -14961,8 +14953,8 @@ mod render_recipe_tests {
             frame_clip: clip,
             border: Some(BorderVisualStyle {
                 gradient: BorderGradient {
-                    start_color: crate::config::RgbaColor::new(1, 2, 3, 4),
-                    end_color: crate::config::RgbaColor::new(5, 6, 7, 8),
+                    start_color: crate::config::RgbaColor::new(1, 2, 3, 4).into(),
+                    end_color: crate::config::RgbaColor::new(5, 6, 7, 8).into(),
                     angle_degrees: 90,
                 },
             }),
@@ -14971,7 +14963,7 @@ mod render_recipe_tests {
                 radius: 18,
                 offset_x: 3,
                 offset_y: 5,
-                color: crate::config::RgbaColor::new(0, 0, 0, 100),
+                color: crate::config::RgbaColor::new(0, 0, 0, 100).into(),
                 power: crate::config::ShadowPower::sanitize(2.5),
             }),
             shadow_alpha: 90,
@@ -15166,8 +15158,14 @@ mod render_recipe_tests {
     #[test]
     fn output_encoding_converts_border_and_shadow_and_leaves_surfaces_untagged() {
         use crate::{
-            color::{ColorManager, ColorTransform, Primaries, RenderIntent, TransferFunction},
-            config::{OutputColorConfig, OutputColorPrimaries, OutputColorTransfer, RgbaColor},
+            color::{
+                hdr::{prepare, DisplayHdr, HdrRequest, REFERENCE_WHITE},
+                ColorManager, ColorTransform, Primaries, RenderIntent, TransferFunction,
+            },
+            config::{
+                OutputColorConfig, OutputColorMode, OutputColorPrimaries, OutputColorTransfer,
+                RgbaColor,
+            },
             state::output_image_description,
         };
 
@@ -15193,8 +15191,8 @@ mod render_recipe_tests {
             ColorTransform::between(&manager.srgb_gamma22(), &wide, RenderIntent::Perceptual)
                 .transform()
                 .unwrap();
-        let border = RgbaColor::new(220, 40, 90, 255);
-        let shadow = RgbaColor::new(10, 20, 30, 180);
+        let border: EffectColor = RgbaColor::new(220, 40, 90, 255).into();
+        let shadow: EffectColor = RgbaColor::new(10, 20, 30, 180).into();
         let clip = RootSurfaceClip::new(
             RectI::new(0, 0, 80, 60).unwrap(),
             0,
@@ -15237,8 +15235,8 @@ mod render_recipe_tests {
         ];
         let identity = build_output_frame_recipe(&items, &frame_elements, None);
         let converted = build_output_frame_recipe(&items, &frame_elements, Some(transform));
-        let expected_border = map_config_color(border, transform);
-        let expected_shadow = map_config_color(shadow, transform);
+        let expected_border = map_effect_color(border, transform);
+        let expected_shadow = map_effect_color(shadow, transform);
         assert_ne!(expected_border, border);
         assert_ne!(expected_shadow, shadow);
         match &converted.elements[0] {
@@ -15280,6 +15278,60 @@ mod render_recipe_tests {
             }
             _ => panic!("dim overlay was rewritten"),
         }
+
+        let mut display = DisplayHdr::unsupported();
+        display.pq = true;
+        display.bt2020_rgb = true;
+        display.has_kms_properties = true;
+        display.max_luminance = Some(800.0);
+        let volume = prepare(
+            HdrRequest {
+                white: REFERENCE_WHITE,
+                min_luminance: None,
+                max_luminance: None,
+                max_fall: None,
+            },
+            display,
+        )
+        .unwrap();
+        let hdr_config =
+            OutputColorConfig { mode: OutputColorMode::Hdr, ..OutputColorConfig::DEFAULT };
+        let (hdr_output, hdr_fell_back) =
+            output_image_description(&manager, hdr_config, None, Some(&volume));
+        assert!(!hdr_fell_back);
+        let hdr_transform =
+            ColorTransform::between(&manager.srgb_gamma22(), &hdr_output, RenderIntent::Perceptual)
+                .transform()
+                .unwrap();
+        let dark_border: EffectColor = RgbaColor::new(1, 2, 3, 255).into();
+        let hdr_elements = vec![RecordedFrameElement::Effect {
+            phase: FramePhase::OverWindow,
+            element: EffectElement::WindowBorder {
+                ring: crate::render::RoundedRing { outer: clip, inner: clip },
+                gradient: BorderGradient {
+                    start_color: dark_border,
+                    end_color: dark_border,
+                    angle_degrees: 0,
+                },
+                alpha: u8::MAX,
+            },
+        }];
+        let hdr_converted = build_output_frame_recipe(&[], &hdr_elements, Some(hdr_transform));
+        let crate::render::FrameElement::Effect {
+            element: EffectElement::WindowBorder { gradient, .. },
+            ..
+        } = &hdr_converted.elements[0]
+        else {
+            panic!("expected border element");
+        };
+        assert_eq!(gradient.start_color, map_effect_color(dark_border, hdr_transform));
+        assert!(gradient.start_color.r > 0.0);
+        assert!(
+            (gradient.start_color.r * 255.0 - (gradient.start_color.r * 255.0).round()).abs()
+                > 1e-3,
+            "PQ border color should preserve sub-8-bit precision, got {:?}",
+            gradient.start_color
+        );
     }
 
     #[test]
@@ -15374,7 +15426,7 @@ mod render_recipe_tests {
                         radius: 12,
                         offset_x: 0,
                         offset_y: 4,
-                        color: crate::config::RgbaColor::new(0, 0, 0, 100),
+                        color: crate::config::RgbaColor::new(0, 0, 0, 100).into(),
                         power: crate::config::ShadowPower::DEFAULT,
                     },
                     alpha: 120,
@@ -15392,8 +15444,8 @@ mod render_recipe_tests {
                         clip.rounding_power,
                     ),
                     gradient: BorderGradient {
-                        start_color: crate::config::RgbaColor::new(1, 2, 3, 4),
-                        end_color: crate::config::RgbaColor::new(5, 6, 7, 8),
+                        start_color: crate::config::RgbaColor::new(1, 2, 3, 4).into(),
+                        end_color: crate::config::RgbaColor::new(5, 6, 7, 8).into(),
                         angle_degrees: 0,
                     },
                     alpha: 200,
@@ -15455,8 +15507,8 @@ mod render_recipe_tests {
                         clip.rounding_power,
                     ),
                     gradient: BorderGradient {
-                        start_color: crate::config::RgbaColor::new(1, 2, 3, 4),
-                        end_color: crate::config::RgbaColor::new(5, 6, 7, 8),
+                        start_color: crate::config::RgbaColor::new(1, 2, 3, 4).into(),
+                        end_color: crate::config::RgbaColor::new(5, 6, 7, 8).into(),
                         angle_degrees: 45,
                     },
                     alpha: 220,
@@ -15470,7 +15522,7 @@ mod render_recipe_tests {
                         radius: 16,
                         offset_x: 2,
                         offset_y: 6,
-                        color: crate::config::RgbaColor::new(0, 0, 0, 120),
+                        color: crate::config::RgbaColor::new(0, 0, 0, 120).into(),
                         power: crate::config::ShadowPower::DEFAULT,
                     },
                     alpha: 120,
@@ -15564,7 +15616,7 @@ mod render_recipe_tests {
                         radius: 14,
                         offset_x: 0,
                         offset_y: 4,
-                        color: crate::config::RgbaColor::new(0, 0, 0, 100),
+                        color: crate::config::RgbaColor::new(0, 0, 0, 100).into(),
                         power: crate::config::ShadowPower::DEFAULT,
                     },
                     alpha: 120,
@@ -15582,8 +15634,8 @@ mod render_recipe_tests {
                         crate::config::RoundingPower::DEFAULT,
                     ),
                     gradient: BorderGradient {
-                        start_color: crate::config::RgbaColor::new(1, 2, 3, 4),
-                        end_color: crate::config::RgbaColor::new(5, 6, 7, 8),
+                        start_color: crate::config::RgbaColor::new(1, 2, 3, 4).into(),
+                        end_color: crate::config::RgbaColor::new(5, 6, 7, 8).into(),
                         angle_degrees: 0,
                     },
                     alpha: 200,

@@ -2159,8 +2159,8 @@ fn live_compare_vulkan_dim_border_and_shadow() {
         element: EffectElement::WindowBorder {
             ring: hard_ring(outer_8x8, inner_4x4),
             gradient: BorderGradient {
-                start_color: RgbaColor::new(255, 255, 255, 255),
-                end_color: RgbaColor::new(255, 255, 255, 255),
+                start_color: RgbaColor::new(255, 255, 255, 255).into(),
+                end_color: RgbaColor::new(255, 255, 255, 255).into(),
                 angle_degrees: 0,
             },
             alpha: u8::MAX,
@@ -2194,8 +2194,8 @@ fn live_compare_vulkan_dim_border_and_shadow() {
                 inner: RootSurfaceClip::new(inner_4x4, 2, RoundingPower::default()),
             },
             gradient: BorderGradient {
-                start_color: RgbaColor::new(255, 255, 255, 255),
-                end_color: RgbaColor::new(255, 255, 255, 255),
+                start_color: RgbaColor::new(255, 255, 255, 255).into(),
+                end_color: RgbaColor::new(255, 255, 255, 255).into(),
                 angle_degrees: 0,
             },
             alpha: u8::MAX,
@@ -2243,8 +2243,8 @@ fn live_compare_vulkan_dim_border_and_shadow() {
                     inner: RootSurfaceClip::new(inner_4x4, 1, custom_power),
                 },
                 gradient: BorderGradient {
-                    start_color: RgbaColor::new(255, 40, 20, 255),
-                    end_color: RgbaColor::new(20, 120, 255, 255),
+                    start_color: RgbaColor::new(255, 40, 20, 255).into(),
+                    end_color: RgbaColor::new(20, 120, 255, 255).into(),
                     angle_degrees: angle,
                 },
                 alpha,
@@ -2288,7 +2288,7 @@ fn live_compare_vulkan_dim_border_and_shadow() {
                 radius: 2,
                 offset_x: 0,
                 offset_y: 0,
-                color: RgbaColor::new(0, 0, 0, 255),
+                color: RgbaColor::new(0, 0, 0, 255).into(),
                 power: ShadowPower::default(),
             },
             alpha: u8::MAX,
@@ -2320,7 +2320,7 @@ fn live_compare_vulkan_dim_border_and_shadow() {
                 radius: 2,
                 offset_x: 0,
                 offset_y: 0,
-                color: RgbaColor::new(0, 0, 0, 255),
+                color: RgbaColor::new(0, 0, 0, 255).into(),
                 power: ShadowPower::default(),
             },
             alpha: u8::MAX,
@@ -2369,7 +2369,7 @@ fn live_compare_vulkan_dim_border_and_shadow() {
                 radius: 3,
                 offset_x: 1,
                 offset_y: 2,
-                color: RgbaColor::new(10, 20, 40, 220),
+                color: RgbaColor::new(10, 20, 40, 220).into(),
                 power: ShadowPower::sanitize(3.0),
             },
             alpha: 200,
@@ -2785,8 +2785,8 @@ fn live_compare_vulkan_capture_transparent() {
                 element: EffectElement::WindowBorder {
                     ring,
                     gradient: BorderGradient {
-                        start_color: RgbaColor::new(255, 180, 40, 255),
-                        end_color: RgbaColor::new(40, 160, 255, 255),
+                        start_color: RgbaColor::new(255, 180, 40, 255).into(),
+                        end_color: RgbaColor::new(40, 160, 255, 255).into(),
                         angle_degrees: 45,
                     },
                     alpha: u8::MAX,
@@ -3836,8 +3836,8 @@ fn live_compare_vulkan_linear_blend_hdr_and_effects() {
                 element: EffectElement::WindowBorder {
                     ring: border_ring,
                     gradient: BorderGradient {
-                        start_color: RgbaColor::new(220, 80, 40, 180),
-                        end_color: RgbaColor::new(40, 120, 220, 180),
+                        start_color: RgbaColor::new(220, 80, 40, 180).into(),
+                        end_color: RgbaColor::new(40, 120, 220, 180).into(),
                         angle_degrees: 45,
                     },
                     alpha: 200,
@@ -3888,7 +3888,7 @@ fn live_compare_vulkan_linear_blend_hdr_and_effects() {
                         radius: 2,
                         offset_x: 0,
                         offset_y: 0,
-                        color: RgbaColor::new(160, 40, 200, 200),
+                        color: RgbaColor::new(160, 40, 200, 200).into(),
                         power: ShadowPower::default(),
                     },
                     alpha: 200,
@@ -4113,8 +4113,8 @@ fn build_tiled_client_scene(
             element: EffectElement::WindowBorder {
                 ring: border_ring,
                 gradient: BorderGradient {
-                    start_color: RgbaColor::new(255, 190, 40, 235),
-                    end_color: RgbaColor::new(40, 175, 255, 235),
+                    start_color: RgbaColor::new(255, 190, 40, 235).into(),
+                    end_color: RgbaColor::new(40, 175, 255, 235).into(),
                     angle_degrees: 35,
                 },
                 alpha: 240,
@@ -4193,7 +4193,7 @@ fn build_tiled_scanout_scene(
                     radius: 6,
                     offset_x: 3,
                     offset_y: 3,
-                    color: RgbaColor::new(15, 20, 45, 210),
+                    color: RgbaColor::new(15, 20, 45, 210).into(),
                     power: ShadowPower::default(),
                 },
                 alpha: 200,
@@ -4213,8 +4213,8 @@ fn build_tiled_scanout_scene(
             element: EffectElement::WindowBorder {
                 ring: fg_border_ring,
                 gradient: BorderGradient {
-                    start_color: RgbaColor::new(255, 160, 30, 240),
-                    end_color: RgbaColor::new(40, 210, 255, 240),
+                    start_color: RgbaColor::new(255, 160, 30, 240).into(),
+                    end_color: RgbaColor::new(40, 210, 255, 240).into(),
                     angle_degrees: 45,
                 },
                 alpha: u8::MAX,
@@ -4737,7 +4737,7 @@ fn live_compare_vulkan_tiled_scanout_targets_blur_and_readback() {
                                 radius: 6,
                                 offset_x: 2,
                                 offset_y: 2,
-                                color: RgbaColor::new(140, 30, 190, 200),
+                                color: RgbaColor::new(140, 30, 190, 200).into(),
                                 power: ShadowPower::default(),
                             },
                             alpha: 190,
@@ -4759,8 +4759,8 @@ fn live_compare_vulkan_tiled_scanout_targets_blur_and_readback() {
                         element: EffectElement::WindowBorder {
                             ring,
                             gradient: BorderGradient {
-                                start_color: RgbaColor::new(230, 80, 40, 200),
-                                end_color: RgbaColor::new(40, 140, 235, 200),
+                                start_color: RgbaColor::new(230, 80, 40, 200).into(),
+                                end_color: RgbaColor::new(40, 140, 235, 200).into(),
                                 angle_degrees: 30,
                             },
                             alpha: 200,

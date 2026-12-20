@@ -54,8 +54,11 @@ layout(constant_id = 2) const int HAS_MATRIX = 0;
 layout(constant_id = 3) const int ALPHA_MODE = 0;
 layout(constant_id = 4) const int YUV_MODE = 0;
 layout(constant_id = 5) const int TONEMAP = 0;
+layout(constant_id = 6) const int TF_DIFFERS = 0;
 const int NEEDS_COLOR_PATH =
-    (SRC_TF != DST_TF || HAS_MATRIX != 0 || ALPHA_MODE != 0 || TONEMAP != 0) ? 1 : 0;
+    (SRC_TF != DST_TF || TF_DIFFERS != 0 || HAS_MATRIX != 0 || ALPHA_MODE != 0 || TONEMAP != 0)
+        ? 1
+        : 0;
 
 #define u_color_matrix_0 draw.color_matrix_0
 #define u_color_matrix_1 draw.color_matrix_1

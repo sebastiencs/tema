@@ -31,6 +31,7 @@ pub const SPEC_HAS_MATRIX: u32 = 2;
 pub const SPEC_ALPHA_MODE: u32 = 3;
 pub const SPEC_YUV_MODE: u32 = 4;
 pub const SPEC_TONEMAP: u32 = 5;
+pub const SPEC_TF_DIFFERS: u32 = 6;
 
 const COLOR_GLSL: &str = include_str!("shaders_common/color.glsl");
 const TEXTURE_CLIP_FRAG: &str = include_str!("../shaders/texture_clip.frag");
@@ -47,6 +48,7 @@ pub struct TexturePipelineKey {
     pub blend: bool,
     pub src_tf: u32,
     pub dst_tf: u32,
+    pub tf_differs: bool,
     pub has_matrix: bool,
     pub alpha_mode: u32,
     pub yuv_mode: u32,
@@ -60,6 +62,7 @@ impl TexturePipelineKey {
             blend: true,
             src_tf: TF_GAMMA22,
             dst_tf: TF_GAMMA22,
+            tf_differs: false,
             has_matrix: false,
             alpha_mode: ALPHA_PREMUL_ELECTRICAL,
             yuv_mode: YUV_NONE,
@@ -77,6 +80,7 @@ impl TexturePipelineKey {
             blend,
             src_tf: shader_tf(color.src_tf),
             dst_tf: shader_tf(color.dst_tf),
+            tf_differs: color.src_tf != color.dst_tf,
             has_matrix: !matrix_is_identity(color.matrix),
             alpha_mode: ALPHA_PREMUL_ELECTRICAL,
             yuv_mode: YUV_NONE,
@@ -95,6 +99,7 @@ impl TexturePipelineKey {
     /// Same fragment shader as today. Blend does not change that source.
     pub fn selects_current_shader(self) -> bool {
         self.src_tf == self.dst_tf
+            && !self.tf_differs
             && !self.has_matrix
             && self.alpha_mode == ALPHA_PREMUL_ELECTRICAL
             && self.yuv_mode == YUV_NONE
@@ -102,7 +107,7 @@ impl TexturePipelineKey {
     }
 
     /// Empty for the current shader, so its pipeline is created with no
-    /// specialization info. Color variants carry the five constants.
+    /// specialization info. Color variants carry the seven constants.
     pub fn specialization_constants(self) -> Vec<(u32, u32)> {
         if self.selects_current_shader() {
             Vec::new()
@@ -114,6 +119,7 @@ impl TexturePipelineKey {
                 (SPEC_ALPHA_MODE, self.alpha_mode),
                 (SPEC_YUV_MODE, self.yuv_mode),
                 (SPEC_TONEMAP, u32::from(self.tonemap)),
+                (SPEC_TF_DIFFERS, u32::from(self.tf_differs)),
             ]
         }
     }
@@ -181,6 +187,7 @@ pub fn gles_fragment_source_for(key: TexturePipelineKey, external: bool) -> Stri
     source.push_str(&format!("#define YUV_MODE {}\n", key.yuv_mode));
     source.push_str(&format!("#define TONEMAP {}\n", u32::from(key.tonemap)));
     let needs_color = key.src_tf != key.dst_tf
+        || key.tf_differs
         || key.has_matrix
         || key.alpha_mode != ALPHA_PREMUL_ELECTRICAL
         || key.tonemap;
@@ -332,6 +339,7 @@ mod tests {
                 (super::SPEC_ALPHA_MODE, ALPHA_PREMUL_ELECTRICAL),
                 (super::SPEC_YUV_MODE, super::YUV_NONE),
                 (super::SPEC_TONEMAP, 0),
+                (super::SPEC_TF_DIFFERS, 0),
             ]
         );
     }
@@ -397,23 +405,26 @@ mod tests {
         );
         let mut keys = HashSet::new();
         for blend in [false, true] {
-            for has_matrix in [false, true] {
-                for tonemap in [false, true] {
-                    for alpha_mode in 0..=2 {
-                        for yuv_mode in 0..=2 {
-                            for src_tf in &tf_ids {
-                                for dst_tf in &tf_ids {
-                                    let key = TexturePipelineKey {
-                                        blend,
-                                        src_tf: *src_tf,
-                                        dst_tf: *dst_tf,
-                                        has_matrix,
-                                        alpha_mode,
-                                        yuv_mode,
-                                        tonemap,
-                                    };
-                                    assert!(key.is_admitted());
-                                    keys.insert(key);
+            for tf_differs in [false, true] {
+                for has_matrix in [false, true] {
+                    for tonemap in [false, true] {
+                        for alpha_mode in 0..=2 {
+                            for yuv_mode in 0..=2 {
+                                for src_tf in &tf_ids {
+                                    for dst_tf in &tf_ids {
+                                        let key = TexturePipelineKey {
+                                            blend,
+                                            src_tf: *src_tf,
+                                            dst_tf: *dst_tf,
+                                            tf_differs,
+                                            has_matrix,
+                                            alpha_mode,
+                                            yuv_mode,
+                                            tonemap,
+                                        };
+                                        assert!(key.is_admitted());
+                                        keys.insert(key);
+                                    }
                                 }
                             }
                         }
@@ -421,7 +432,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(keys.len(), 2 * 2 * 2 * 3 * 3 * 11 * 11);
+        assert_eq!(keys.len(), 2 * 2 * 2 * 2 * 3 * 3 * 11 * 11);
         let mut garbage = TexturePipelineKey::identity();
         garbage.src_tf = 99;
         assert!(!garbage.is_admitted());
@@ -471,5 +482,48 @@ mod tests {
         assert!(color_ext.contains("#define SRC_TF 11\n"));
         assert!(color_ext.contains("uniform samplerExternalOES u_texture;"));
         assert_eq!(color_ext.matches("precision highp float;").count(), 1);
+    }
+
+    #[test]
+    fn power_and_bt1886_parameter_changes_do_not_alias_identity_shader() {
+        use crate::{
+            color::{ColorTransform, TransferFunction},
+            render::amdgpu::shaders_color::{build_color_texture_ps, ColorShaderKey},
+        };
+
+        let cases = [
+            (TransferFunction::Power(2.2), TransferFunction::Power(2.4)),
+            (
+                TransferFunction::Bt1886 { lb_over_lw: 0.0 },
+                TransferFunction::Bt1886 { lb_over_lw: 0.01 },
+            ),
+        ];
+        let vulkan_frag = include_str!("vulkan/shaders/texture.frag");
+        assert!(vulkan_frag.contains("layout(constant_id = 6) const int TF_DIFFERS = 0;"));
+        assert!(vulkan_frag.contains(
+            "(SRC_TF != DST_TF || TF_DIFFERS != 0 || HAS_MATRIX != 0 || ALPHA_MODE != 0 || TONEMAP != 0)"
+        ));
+
+        for (src_tf, dst_tf) in cases {
+            let transform = ColorTransform::transfer(src_tf, dst_tf);
+            let key = TexturePipelineKey::from_color(Some(&transform), true);
+            assert_eq!(key.src_tf, key.dst_tf);
+            assert!(key.tf_differs);
+            assert!(!key.selects_current_shader());
+            assert_ne!(key, TexturePipelineKey::identity());
+
+            let glsl = gles_fragment_source(key);
+            assert!(glsl.contains("#define NEEDS_COLOR_PATH 1\n"));
+
+            let specs = key.specialization_constants();
+            assert!(specs.contains(&(super::SPEC_TF_DIFFERS, 1)));
+
+            let amd_key = ColorShaderKey::from_pipeline_key(key, false).unwrap();
+            assert!(amd_key.tf_differs);
+            let with_color = build_color_texture_ps(amd_key).unwrap();
+            let without_color =
+                build_color_texture_ps(ColorShaderKey { tf_differs: false, ..amd_key }).unwrap();
+            assert_ne!(with_color.code, without_color.code);
+        }
     }
 }

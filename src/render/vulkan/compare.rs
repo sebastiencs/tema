@@ -651,8 +651,8 @@ fn vulkan_matches_gles_dim_border_and_shadow() {
         element: EffectElement::WindowBorder {
             ring: hard_ring(bounds, inner),
             gradient: BorderGradient {
-                start_color: RgbaColor::new(255, 255, 255, 255),
-                end_color: RgbaColor::new(255, 255, 255, 255),
+                start_color: RgbaColor::new(255, 255, 255, 255).into(),
+                end_color: RgbaColor::new(255, 255, 255, 255).into(),
                 angle_degrees: 0,
             },
             alpha: u8::MAX,
@@ -675,7 +675,7 @@ fn vulkan_matches_gles_dim_border_and_shadow() {
                 radius: 2,
                 offset_x: 0,
                 offset_y: 0,
-                color: RgbaColor::new(0, 0, 0, 255),
+                color: RgbaColor::new(0, 0, 0, 255).into(),
                 power: ShadowPower::default(),
             },
             alpha: u8::MAX,
@@ -712,8 +712,8 @@ fn rounded_border_fades_its_outer_and_inner_curves() {
         element: EffectElement::WindowBorder {
             ring,
             gradient: BorderGradient {
-                start_color: RgbaColor::new(255, 255, 255, 255),
-                end_color: RgbaColor::new(255, 255, 255, 255),
+                start_color: RgbaColor::new(255, 255, 255, 255).into(),
+                end_color: RgbaColor::new(255, 255, 255, 255).into(),
                 angle_degrees: 0,
             },
             alpha: u8::MAX,
@@ -750,7 +750,7 @@ fn rounded_shadow_fades_its_cutout() {
                 radius: 2,
                 offset_x: 0,
                 offset_y: 0,
-                color: RgbaColor::new(0, 0, 0, 255),
+                color: RgbaColor::new(0, 0, 0, 255).into(),
                 power: ShadowPower::default(),
             },
             alpha: u8::MAX,

@@ -305,7 +305,7 @@ mod tests {
             radius: 5,
             offset_x: -4,
             offset_y: 0,
-            color: RgbaColor::new(1, 2, 3, 4),
+            color: RgbaColor::new(1, 2, 3, 4).into(),
             power: ShadowPower::DEFAULT,
         }
         .scaled(scale);

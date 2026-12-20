@@ -1037,8 +1037,8 @@ mod tests {
                 element: crate::render::EffectElement::WindowBorder {
                     ring,
                     gradient: crate::render::BorderGradient {
-                        start_color: crate::config::RgbaColor::new(1, 2, 3, 4),
-                        end_color: crate::config::RgbaColor::new(5, 6, 7, 8),
+                        start_color: crate::config::RgbaColor::new(1, 2, 3, 4).into(),
+                        end_color: crate::config::RgbaColor::new(5, 6, 7, 8).into(),
                         angle_degrees: 45,
                     },
                     alpha: 220,
@@ -1052,7 +1052,7 @@ mod tests {
                         radius: 16,
                         offset_x: -4,
                         offset_y: 6,
-                        color: crate::config::RgbaColor::new(0, 0, 0, 120),
+                        color: crate::config::RgbaColor::new(0, 0, 0, 120).into(),
                         power: crate::config::ShadowPower::DEFAULT,
                     },
                     alpha: 120,

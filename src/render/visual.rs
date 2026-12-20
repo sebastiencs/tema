@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use crate::{
-    config::{RgbaColor, RoundingPower, ShadowPower},
+    config::{RoundingPower, ShadowPower},
     region::{DamageRegion, RectI, RegionValue},
     state::{FractionalScale, RootSurfaceClip},
     transform::Mat3,
@@ -49,10 +49,60 @@ impl WindowClip {
     }
 }
 
+/// Unquantized RGBA color in `[0.0, 1.0]` straight-alpha float channels for renderer effects.
+///
+/// Equality uses canonicalized bit patterns (`-0.0` normalized to `+0.0`) so `EffectElement`
+/// remains `Eq + PartialEq` for scene/effect diffing.
+#[derive(Clone, Copy, Debug)]
+pub struct EffectColor {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+impl EffectColor {
+    pub const fn new(r: f32, g: f32, b: f32, a: f32) -> Self {
+        Self { r, g, b, a }
+    }
+
+    pub fn from_rgba(color: crate::config::RgbaColor) -> Self {
+        Self {
+            r: f32::from(color.r) / 255.0,
+            g: f32::from(color.g) / 255.0,
+            b: f32::from(color.b) / 255.0,
+            a: f32::from(color.a) / 255.0,
+        }
+    }
+
+    pub fn is_opaque(self) -> bool {
+        self.a >= 1.0
+    }
+
+    fn bits(self) -> [u32; 4] {
+        let norm = |v: f32| if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() };
+        [norm(self.r), norm(self.g), norm(self.b), norm(self.a)]
+    }
+}
+
+impl From<crate::config::RgbaColor> for EffectColor {
+    fn from(color: crate::config::RgbaColor) -> Self {
+        Self::from_rgba(color)
+    }
+}
+
+impl PartialEq for EffectColor {
+    fn eq(&self, other: &Self) -> bool {
+        self.bits() == other.bits()
+    }
+}
+
+impl Eq for EffectColor {}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BorderGradient {
-    pub start_color: RgbaColor,
-    pub end_color: RgbaColor,
+    pub start_color: EffectColor,
+    pub end_color: EffectColor,
     pub angle_degrees: i32,
 }
 
@@ -66,7 +116,7 @@ pub struct ShadowVisualStyle {
     pub radius: i32,
     pub offset_x: i32,
     pub offset_y: i32,
-    pub color: RgbaColor,
+    pub color: EffectColor,
     pub power: ShadowPower,
 }
 
@@ -561,8 +611,8 @@ impl RootSurfaceVisualState {
         let frame = self.frame_clip.outer_rect;
         let content = self.content_rect;
         self.border_alpha == u8::MAX
-            && border.gradient.start_color.a == u8::MAX
-            && border.gradient.end_color.a == u8::MAX
+            && border.gradient.start_color.is_opaque()
+            && border.gradient.end_color.is_opaque()
             && clip.outer_rect == content
             && content.x.saturating_sub(frame.x) >= MIN_BORDER_FOR_GROWN_CLIP
             && content.y.saturating_sub(frame.y) >= MIN_BORDER_FOR_GROWN_CLIP
@@ -640,7 +690,7 @@ mod tests {
             radius: 12,
             offset_x: 4,
             offset_y: 8,
-            color: RgbaColor::new(0, 0, 0, 128),
+            color: RgbaColor::new(0, 0, 0, 128).into(),
             power: ShadowPower::DEFAULT,
         };
 
@@ -687,7 +737,7 @@ mod tests {
                 radius: 10,
                 offset_x: -3,
                 offset_y: 6,
-                color: RgbaColor::new(0, 0, 0, 128),
+                color: RgbaColor::new(0, 0, 0, 128).into(),
                 power: ShadowPower::DEFAULT,
             }),
             shadow_alpha: u8::MAX,
@@ -779,8 +829,8 @@ mod tests {
         let content_rect = RectI::new(4, 6, 92, 70).unwrap();
         let opaque_border = BorderVisualStyle {
             gradient: BorderGradient {
-                start_color: RgbaColor::new(1, 2, 3, 255),
-                end_color: RgbaColor::new(4, 5, 6, 255),
+                start_color: RgbaColor::new(1, 2, 3, 255).into(),
+                end_color: RgbaColor::new(4, 5, 6, 255).into(),
                 angle_degrees: 0,
             },
         };
@@ -809,7 +859,7 @@ mod tests {
         assert!(!translucent_border.border_covers_clip_edge());
 
         let mut half_transparent_end = opaque_border;
-        half_transparent_end.gradient.end_color = RgbaColor::new(4, 5, 6, 128);
+        half_transparent_end.gradient.end_color = RgbaColor::new(4, 5, 6, 128).into();
         let transparent_end =
             RootSurfaceVisualState { border: Some(half_transparent_end), ..visual };
         assert!(!transparent_end.border_covers_clip_edge());
@@ -837,8 +887,8 @@ mod tests {
         let content_rect = RectI::new(10, 10, 80, 60).unwrap();
         let opaque_border = BorderVisualStyle {
             gradient: BorderGradient {
-                start_color: RgbaColor::new(1, 2, 3, 255),
-                end_color: RgbaColor::new(4, 5, 6, 255),
+                start_color: RgbaColor::new(1, 2, 3, 255).into(),
+                end_color: RgbaColor::new(4, 5, 6, 255).into(),
                 angle_degrees: 0,
             },
         };

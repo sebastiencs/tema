@@ -29,6 +29,7 @@ const COLOR_ALPHA_EPS: f32 = 0.0001;
 pub struct ColorShaderKey {
     pub src_tf: u32,
     pub dst_tf: u32,
+    pub tf_differs: bool,
     pub has_matrix: bool,
     pub alpha_mode: u32,
     pub has_yuv: bool,
@@ -45,6 +46,7 @@ impl ColorShaderKey {
         Ok(Self {
             src_tf: key.src_tf,
             dst_tf: key.dst_tf,
+            tf_differs: key.tf_differs,
             has_matrix: key.has_matrix,
             alpha_mode: key.alpha_mode,
             has_yuv: key.yuv_mode != YUV_NONE,
@@ -742,6 +744,7 @@ pub fn build_color_texture_ps(key: ColorShaderKey) -> Result<CompiledShader, Com
 
     // Stage 3: Color pipeline
     let needs_color_path = key.src_tf != key.dst_tf
+        || key.tf_differs
         || key.has_matrix
         || key.alpha_mode != ALPHA_PREMUL_ELECTRICAL
         || key.tonemap;
@@ -886,6 +889,7 @@ mod tests {
         assert!(build_color_texture_ps(ColorShaderKey {
             src_tf: 99,
             dst_tf: TF_GAMMA22,
+            tf_differs: false,
             has_matrix: false,
             alpha_mode: ALPHA_PREMUL_ELECTRICAL,
             has_yuv: false,
@@ -896,6 +900,7 @@ mod tests {
         assert!(build_color_texture_ps(ColorShaderKey {
             src_tf: TF_GAMMA22,
             dst_tf: TF_GAMMA22,
+            tf_differs: false,
             has_matrix: false,
             alpha_mode: 3,
             has_yuv: false,
@@ -920,6 +925,7 @@ mod tests {
                 ColorShaderKey {
                     src_tf: tf,
                     dst_tf: TF_EXT_LINEAR,
+                    tf_differs: tf != TF_EXT_LINEAR,
                     has_matrix: false,
                     alpha_mode: ALPHA_PREMUL_ELECTRICAL,
                     has_yuv: false,
@@ -932,6 +938,7 @@ mod tests {
                 ColorShaderKey {
                     src_tf: TF_EXT_LINEAR,
                     dst_tf: tf,
+                    tf_differs: tf != TF_EXT_LINEAR,
                     has_matrix: false,
                     alpha_mode: ALPHA_PREMUL_ELECTRICAL,
                     has_yuv: false,
@@ -946,6 +953,7 @@ mod tests {
                 ColorShaderKey {
                     src_tf: TF_GAMMA22,
                     dst_tf: TF_GAMMA22,
+                    tf_differs: false,
                     has_matrix: false,
                     alpha_mode,
                     has_yuv: false,
@@ -959,6 +967,7 @@ mod tests {
             ColorShaderKey {
                 src_tf: TF_GAMMA22,
                 dst_tf: TF_GAMMA22,
+                tf_differs: false,
                 has_matrix: false,
                 alpha_mode: ALPHA_PREMUL_ELECTRICAL,
                 has_yuv: true,
@@ -971,6 +980,7 @@ mod tests {
             ColorShaderKey {
                 src_tf: TF_ST2084_PQ,
                 dst_tf: TF_BT1886,
+                tf_differs: true,
                 has_matrix: true,
                 alpha_mode: ALPHA_PREMUL_OPTICAL,
                 has_yuv: true,
@@ -1042,6 +1052,7 @@ mod tests {
         let key = ColorShaderKey {
             src_tf: TF_ST2084_PQ,
             dst_tf: TF_BT1886,
+            tf_differs: true,
             has_matrix: true,
             alpha_mode: ALPHA_PREMUL_OPTICAL,
             has_yuv: true,

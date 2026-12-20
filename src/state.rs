@@ -3820,14 +3820,14 @@ impl State {
         );
         let gradient = if focused {
             BorderGradient {
-                start_color: border_config.active_start_color,
-                end_color: border_config.active_end_color,
+                start_color: border_config.active_start_color.into(),
+                end_color: border_config.active_end_color.into(),
                 angle_degrees: border_config.gradient_angle_degrees,
             }
         } else {
             BorderGradient {
-                start_color: border_config.inactive_start_color,
-                end_color: border_config.inactive_end_color,
+                start_color: border_config.inactive_start_color.into(),
+                end_color: border_config.inactive_end_color.into(),
                 angle_degrees: border_config.gradient_angle_degrees,
             }
         };
@@ -3837,7 +3837,7 @@ impl State {
             radius: shadow_config.radius,
             offset_x: shadow_config.offset_x,
             offset_y: shadow_config.offset_y,
-            color: shadow_config.color,
+            color: shadow_config.color.into(),
             power: shadow_config.power,
         });
         let visual_state = RootSurfaceVisualState {
@@ -6383,14 +6383,23 @@ mod tests {
         let inactive = state.root_surface_visual_state(surface).unwrap();
         assert_eq!(inactive.effects.opacity_alpha, 100);
         assert_eq!(inactive.effects.dim_alpha, 40);
-        assert_eq!(inactive.border.unwrap().gradient.start_color, RgbaColor::new(9, 10, 11, 12));
+        assert_eq!(
+            inactive.border.unwrap().gradient.start_color,
+            RgbaColor::new(9, 10, 11, 12).into()
+        );
 
         state.seats.seat0.keyboard_focus = Some(crate::input::SurfaceFocus::new(surface));
         let before_advance = state.root_surface_visual_state(surface).unwrap();
         assert_eq!(before_advance.effects.opacity_alpha, 100);
         assert_eq!(before_advance.effects.dim_alpha, 40);
-        assert_eq!(before_advance.border.unwrap().gradient.start_color, RgbaColor::new(1, 2, 3, 4));
-        assert_eq!(before_advance.border.unwrap().gradient.end_color, RgbaColor::new(5, 6, 7, 8));
+        assert_eq!(
+            before_advance.border.unwrap().gradient.start_color,
+            RgbaColor::new(1, 2, 3, 4).into()
+        );
+        assert_eq!(
+            before_advance.border.unwrap().gradient.end_color,
+            RgbaColor::new(5, 6, 7, 8).into()
+        );
 
         let now = Instant::now();
         state.config.animations.set_focus_duration_msec(0);
@@ -6400,7 +6409,7 @@ mod tests {
         assert_eq!(focused.effects.dim_alpha, 0);
         assert_eq!(focused.border_alpha, 255);
         assert_eq!(focused.shadow_alpha, 255);
-        assert_eq!(focused.border.unwrap().gradient.start_color, RgbaColor::new(1, 2, 3, 4));
+        assert_eq!(focused.border.unwrap().gradient.start_color, RgbaColor::new(1, 2, 3, 4).into());
 
         state.seats.seat0.keyboard_focus = None;
         state.advance_visual_animations(now);
@@ -6408,8 +6417,14 @@ mod tests {
         assert_eq!(unfocused.effects.opacity_alpha, 100);
         assert_eq!(unfocused.effects.dim_alpha, 40);
         assert_eq!(unfocused.border_alpha, 100);
-        assert_eq!(unfocused.border.unwrap().gradient.start_color, RgbaColor::new(9, 10, 11, 12));
-        assert_eq!(unfocused.border.unwrap().gradient.end_color, RgbaColor::new(13, 14, 15, 16));
+        assert_eq!(
+            unfocused.border.unwrap().gradient.start_color,
+            RgbaColor::new(9, 10, 11, 12).into()
+        );
+        assert_eq!(
+            unfocused.border.unwrap().gradient.end_color,
+            RgbaColor::new(13, 14, 15, 16).into()
+        );
     }
 
     #[test]

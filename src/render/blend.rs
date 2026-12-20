@@ -9,9 +9,8 @@
 
 use crate::{
     color::{ColorTransform, TransferFunction},
-    config::RgbaColor,
     region::{DamageRegion, RectI},
-    render::{shadow_geometry, EffectElement, FrameElement, TextureMask},
+    render::{shadow_geometry, EffectColor, EffectElement, FrameElement, TextureMask},
 };
 
 /// Visible pixels split between the linear intermediate and the framebuffer.
@@ -87,24 +86,18 @@ pub fn encode_from_linear(output_tf: TransferFunction) -> ColorTransform {
 }
 
 /// Effect colors are stored in the output encoding. The linear pass decodes
-/// them. `None` keeps the byte premultiply the output pass already uses.
-pub fn premul_color(color: RgbaColor, decode: Option<TransferFunction>) -> [f32; 4] {
+/// them. `None` keeps the straight-to-premultiplied float conversion the output pass uses.
+pub fn premul_color(color: EffectColor, decode: Option<TransferFunction>) -> [f32; 4] {
+    let alpha = color.a.clamp(0.0, 1.0);
     let Some(tf) = decode else {
-        let bytes = color.to_premultiplied_rgba_bytes();
-        return [
-            f32::from(bytes[0]) / 255.0,
-            f32::from(bytes[1]) / 255.0,
-            f32::from(bytes[2]) / 255.0,
-            f32::from(bytes[3]) / 255.0,
-        ];
+        return [color.r * alpha, color.g * alpha, color.b * alpha, alpha];
     };
-    let alpha = f32::from(color.a) / 255.0;
-    let channel = |byte: u8| (tf.decode(f64::from(byte) / 255.0) as f32) * alpha;
+    let channel = |v: f32| (tf.decode(f64::from(v)) as f32) * alpha;
     [channel(color.r), channel(color.g), channel(color.b), alpha]
 }
 
 pub fn shadow_coverage(
-    color: RgbaColor,
+    color: EffectColor,
     coverage: u8,
     decode: Option<TransferFunction>,
 ) -> [f32; 4] {
@@ -242,5 +235,15 @@ mod tests {
         let regions = create_regions(&elements, bounds, true);
         assert_eq!(rects(&regions.blend), vec![RectI::new(0, 0, 40, 40).unwrap()]);
         assert_eq!(rects(&regions.direct), vec![RectI::new(50, 0, 40, 40).unwrap()]);
+    }
+
+    #[test]
+    fn premul_color_preserves_sub_8bit_float_precision() {
+        let out =
+            super::premul_color(crate::render::EffectColor::new(0.002, 0.501, 0.999, 0.5), None);
+        assert!((out[0] - 0.001).abs() < 1e-6);
+        assert!((out[1] - 0.2505).abs() < 1e-6);
+        assert!((out[2] - 0.4995).abs() < 1e-6);
+        assert!((out[3] - 0.5).abs() < 1e-6);
     }
 }
