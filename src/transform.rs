@@ -229,9 +229,14 @@ pub fn derive_logical_size(
         };
     }
     let transformed = transformed_buffer_size(buffer_size, transform);
+    let scale = u64::try_from(buffer_scale.max(1)).unwrap_or(1);
+    let div_ceil = |extent: i32| -> i32 {
+        let extent = u64::try_from(extent.max(0)).unwrap_or(0);
+        extent.div_ceil(scale).min(i32::MAX as u64) as i32
+    };
     SizeI {
-        width: (transformed.width + buffer_scale - 1) / buffer_scale,
-        height: (transformed.height + buffer_scale - 1) / buffer_scale,
+        width: div_ceil(transformed.width),
+        height: div_ceil(transformed.height),
     }
 }
 
@@ -477,5 +482,54 @@ mod tests {
         )
         .unwrap();
         assert_eq!(roundtrip, surface_rect);
+    }
+
+    #[test]
+    fn derive_logical_size_handles_extreme_scales_without_overflow() {
+        assert_eq!(
+            derive_logical_size(
+                SizeI { width: i32::MAX, height: i32::MAX },
+                BufferTransform::Normal,
+                i32::MAX,
+                SurfaceViewport::default(),
+            ),
+            SizeI { width: 1, height: 1 }
+        );
+        assert_eq!(
+            derive_logical_size(
+                SizeI { width: 1, height: 1 },
+                BufferTransform::Normal,
+                i32::MAX,
+                SurfaceViewport::default(),
+            ),
+            SizeI { width: 1, height: 1 }
+        );
+        assert_eq!(
+            derive_logical_size(
+                SizeI { width: 100, height: 50 },
+                BufferTransform::Normal,
+                0,
+                SurfaceViewport::default(),
+            ),
+            SizeI { width: 100, height: 50 }
+        );
+        assert_eq!(
+            derive_logical_size(
+                SizeI { width: 100, height: 50 },
+                BufferTransform::Normal,
+                -2,
+                SurfaceViewport::default(),
+            ),
+            SizeI { width: 100, height: 50 }
+        );
+        assert_eq!(
+            derive_logical_size(
+                SizeI { width: 0, height: 0 },
+                BufferTransform::Normal,
+                2,
+                SurfaceViewport::default(),
+            ),
+            SizeI { width: 0, height: 0 }
+        );
     }
 }

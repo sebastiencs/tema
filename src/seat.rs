@@ -2657,17 +2657,11 @@ pub(crate) fn ensure_client_keymap(
 /// CLOCK_MONOTONIC milliseconds truncated to 32 bits: wraps like libinput's
 /// event `time` (it used to saturate at `u32::MAX`).
 pub(crate) fn monotonic_time_msec() -> u32 {
-    InputTime::now().msec()
+    crate::utils::monotonic_time_msec()
 }
 
 pub(crate) fn monotonic_time_usec() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
-        return 0;
-    }
-    (ts.tv_sec as u64)
-        .saturating_mul(1_000_000)
-        .saturating_add((ts.tv_nsec as u64) / 1_000)
+    crate::utils::monotonic_time_usec()
 }
 
 /// Record one real input event: a libinput event, or input from a virtual

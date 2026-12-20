@@ -1091,6 +1091,53 @@ impl Object for XdgSurface {
                         );
                         return Ok(());
                     }
+                    if let Some(parent_wl) =
+                        (!state.objects.is_grabbed(parent_surface_id.object_id()))
+                            .then(|| parent_surface_id.try_ref(state))
+                            .flatten()
+                            .map(XdgSurface::wl_surface)
+                    {
+                        let parent_depth =
+                            crate::wayland_objects::wl_surface::surface_tree_ancestor_depth(
+                                parent_wl, state,
+                            );
+                        let mut child_height =
+                            crate::wayland_objects::wl_surface::surface_tree_descendant_depth(
+                                self.wl_surface,
+                                state,
+                            );
+                        for popup_id in self.popup_children() {
+                            if !state.objects.is_grabbed(popup_id.object_id()) {
+                                if let Some(popup_wl) = popup_id
+                                    .try_ref(state)
+                                    .and_then(|popup| {
+                                        let xdg_id = popup.xdg_surface();
+                                        (!state.objects.is_grabbed(xdg_id.object_id()))
+                                            .then(|| xdg_id.try_ref(state))
+                                            .flatten()
+                                    })
+                                    .map(XdgSurface::wl_surface)
+                                {
+                                    let h = crate::wayland_objects::wl_surface::surface_tree_descendant_depth(
+                                        popup_wl, state,
+                                    )
+                                    .saturating_add(1);
+                                    child_height = child_height.max(h);
+                                }
+                            }
+                        }
+                        if parent_depth.saturating_add(1).saturating_add(child_height)
+                            > crate::wayland_objects::wl_surface::MAX_SURFACE_TREE_DEPTH
+                        {
+                            self.send_wm_base_error(
+                                client,
+                                dispatcher,
+                                xdg_wm_base::Error::InvalidPopupParent,
+                                "popup nesting exceeds maximum surface tree depth",
+                            );
+                            return Ok(());
+                        }
+                    }
                 }
 
                 if self
@@ -5098,5 +5145,138 @@ mod tests {
             .unwrap();
         assert!(state.seats.seat0.pointer_interactive_grab.is_none());
         assert!(state.seats.tombstone_is_pristine());
+    }
+
+    #[test]
+    fn get_popup_rejects_nesting_past_max_depth() {
+        use std::collections::VecDeque;
+
+        use crate::{
+            clients::{Arguments, RawRequest},
+            protocol_generated::{WlSubsurfaceId, XdgPositionerId},
+            wayland_objects::{
+                wl_subsurface::WlSubsurface, wl_surface::MAX_SURFACE_TREE_DEPTH,
+                xdg_positioner::XdgPositioner,
+            },
+        };
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+
+        // Parent toplevel xdg_surface.
+        let (parent_wl, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(10), client.client_id(), 6),
+        );
+        let (parent_xdg, _) = client.insert_object(
+            &mut state,
+            XdgSurface::new(
+                XdgSurfaceId::from(11),
+                Resolved::new(client.client_id(), XdgWmBaseId::from(2), ObjectId::from(2usize)),
+                parent_wl,
+                7,
+            ),
+        );
+        parent_wl.grab(&mut state).set_xdg_surface_impl(parent_xdg);
+        let (parent_toplevel, _) = client.insert_object(
+            &mut state,
+            XdgToplevel::new(
+                XdgToplevelId::from(12),
+                parent_xdg,
+                7,
+                crate::window::WindowId::for_tests(1),
+            ),
+        );
+        parent_xdg
+            .grab(&mut state)
+            .test_assign_toplevel_role(parent_toplevel);
+
+        // Popup wl_surface & xdg_surface.
+        let (popup_wl, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(20), client.client_id(), 6),
+        );
+        let (popup_xdg, _) = client.insert_object(
+            &mut state,
+            XdgSurface::new(
+                XdgSurfaceId::from(21),
+                Resolved::new(client.client_id(), XdgWmBaseId::from(2), ObjectId::from(2usize)),
+                popup_wl,
+                7,
+            ),
+        );
+        popup_wl.grab(&mut state).set_xdg_surface_impl(popup_xdg);
+
+        // Attach a subsurface chain of height MAX_SURFACE_TREE_DEPTH under popup_wl.
+        let mut current_parent = popup_wl;
+        for depth in 0..MAX_SURFACE_TREE_DEPTH {
+            let child_id = WlSurfaceId::from(100 + depth as u32);
+            let sub_id = WlSubsurfaceId::from(200 + depth as u32);
+            let (child, _) =
+                client.insert_object(&mut state, WlSurface::new(child_id, client.client_id(), 6));
+            let (sub, _) =
+                client.insert_object(&mut state, WlSubsurface::new(sub_id, child, current_parent));
+            child
+                .ref_mut(&mut state)
+                .assign_subsurface(sub, current_parent);
+            current_parent.ref_mut(&mut state).add_pending_child(child);
+            current_parent = child;
+        }
+
+        // Complete xdg_positioner.
+        let (positioner, _) =
+            client.insert_object(&mut state, XdgPositioner::new(XdgPositionerId::from(30)));
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        client_dispatcher.set_requester_object_id_for_tests(30.into());
+        state
+            .objects
+            .grab(positioner.object_id())
+            .on(
+                &mut client,
+                &mut state,
+                RawRequest {
+                    object_id: 30,
+                    request_id: 1,
+                    arguments: Arguments::from_words(VecDeque::from([10, 10])),
+                    fds: None,
+                },
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        state
+            .objects
+            .grab(positioner.object_id())
+            .on(
+                &mut client,
+                &mut state,
+                RawRequest {
+                    object_id: 30,
+                    request_id: 2,
+                    arguments: Arguments::from_words(VecDeque::from([0, 0, 10, 10])),
+                    fds: None,
+                },
+                &mut client_dispatcher,
+            )
+            .unwrap();
+
+        client_dispatcher.set_requester_object_id_for_tests(21.into());
+        let request = RawRequest {
+            object_id: 21,
+            request_id: 2,
+            arguments: Arguments::from_words(VecDeque::from([40, 11, 30])),
+            fds: None,
+        };
+        state
+            .objects
+            .grab(popup_xdg.object_id())
+            .on(&mut client, &mut state, request, &mut client_dispatcher)
+            .unwrap();
+        drop(client_dispatcher);
+
+        assert_eq!(
+            queued_protocol_errors(&dispatcher),
+            vec![(2, xdg_wm_base::Error::InvalidPopupParent as u32)]
+        );
+        assert!(client.resolve(XdgPopupId::from(40), &state).is_none());
     }
 }

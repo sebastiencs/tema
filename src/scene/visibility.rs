@@ -90,7 +90,9 @@ pub fn render_participates(
                 ctx.output_id,
                 ctx.policy,
             );
-            let output = output_bounds(ctx.state, ctx.output_id);
+            let Some(output) = output_bounds(ctx.state, ctx.output_id) else {
+                return false;
+            };
             let motion_hits = ctx
                 .state
                 .root_surface_motion_bounds(entry.root_surface)
@@ -249,9 +251,11 @@ pub fn scene_entry_belongs_to_output_with_policy(
         SceneRole::WorkspaceRoot => entry.workspace_id.is_some_and(|workspace_id| {
             output_workspace_ids(state, output_id, policy).contains(&workspace_id)
         }),
-        SceneRole::UnmanagedRoot => root_bounds_for_output_membership(state, entry.root_surface)
-            .map(|bounds| bounds.intersects(output_bounds(state, output_id)))
-            .unwrap_or(true),
+        SceneRole::UnmanagedRoot => output_bounds(state, output_id).is_some_and(|output| {
+            root_bounds_for_output_membership(state, entry.root_surface)
+                .map(|bounds| bounds.intersects(output))
+                .unwrap_or(true)
+        }),
     }
 }
 
@@ -372,10 +376,8 @@ fn normalize_participation_policy(
     }
 }
 
-fn output_bounds(state: &State, output_id: OutputId) -> RectI {
-    state
-        .output_bounds(output_id)
-        .expect("scene visibility requires an existing output")
+fn output_bounds(state: &State, output_id: OutputId) -> Option<RectI> {
+    state.output_bounds(output_id)
 }
 
 #[cfg(test)]
@@ -735,5 +737,27 @@ mod tests {
         assert!(state
             .workspace_motion_for_output(output_id, None)
             .is_identity());
+    }
+
+    #[test]
+    fn visibility_missing_output_returns_false_without_panicking() {
+        let mut state = state_for_tests();
+        let root_surface = insert_root(&mut state, 98);
+        let missing_output = crate::state::OutputId::from_parts(999, 0);
+        let entry = crate::scene::SceneEntry {
+            id: 1,
+            root_surface,
+            role: crate::scene::SceneRole::UnmanagedRoot,
+            workspace_id: None,
+        };
+        assert!(!scene_entry_belongs_to_output(&state, &entry, missing_output));
+
+        let ctx = CompositionEvalContext {
+            state: &state,
+            output_id: missing_output,
+            snapshot: None,
+            policy: WorkspaceParticipationPolicy::Steady,
+        };
+        assert!(!render_participates(&ctx, CompositionSource::SceneEntry(&entry)));
     }
 }

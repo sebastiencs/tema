@@ -63,15 +63,144 @@ pub(crate) use {
     content_update::{ContentUpdate, RoleUpdate, TreeUpdate},
 };
 
-fn monotonic_time_msec() -> u32 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
-        return 0;
+pub(crate) const MAX_SURFACE_TREE_DEPTH: usize = 64;
+
+fn safe_popup_parent_surface(
+    wl_surface: &WlSurface,
+    state: &State,
+) -> Option<Resolved<WlSurfaceId>> {
+    let xdg_id = wl_surface.xdg_surface()?;
+    if state.objects.is_grabbed(xdg_id.object_id()) {
+        return None;
     }
-    let millis = (ts.tv_sec as u64)
-        .saturating_mul(1000)
-        .saturating_add((ts.tv_nsec as u64) / 1_000_000);
-    millis.min(u64::from(u32::MAX)) as u32
+    let xdg_surface = xdg_id.try_ref(state)?;
+    let popup_id = xdg_surface.popup_role()?;
+    if state.objects.is_grabbed(popup_id.object_id()) {
+        return None;
+    }
+    let popup = popup_id.try_ref(state)?;
+    if let Some(parent_xdg_id) = popup.parent_surface() {
+        if !state.objects.is_grabbed(parent_xdg_id.object_id()) {
+            if let Some(parent_xdg) = parent_xdg_id.try_ref(state) {
+                return Some(parent_xdg.wl_surface());
+            }
+        }
+    }
+    if let Some(parent_layer_id) = popup.parent_layer_surface() {
+        if !state.objects.is_grabbed(parent_layer_id.object_id()) {
+            if let Some(parent_layer) = parent_layer_id.try_ref(state) {
+                return Some(parent_layer.surface());
+            }
+        }
+    }
+    None
+}
+
+fn safe_popup_child_surfaces(wl_surface: &WlSurface, state: &State) -> Vec<Resolved<WlSurfaceId>> {
+    let popup_ids = if let Some(xdg_id) = wl_surface.xdg_surface() {
+        if state.objects.is_grabbed(xdg_id.object_id()) {
+            Vec::new()
+        } else {
+            xdg_id
+                .try_ref(state)
+                .map(|xdg| xdg.popup_children().to_vec())
+                .unwrap_or_default()
+        }
+    } else if let Some(layer_id) = wl_surface.layer_surface() {
+        if state.objects.is_grabbed(layer_id.object_id()) {
+            Vec::new()
+        } else {
+            layer_id
+                .try_ref(state)
+                .map(|layer| layer.popup_children().to_vec())
+                .unwrap_or_default()
+        }
+    } else {
+        Vec::new()
+    };
+
+    popup_ids
+        .into_iter()
+        .filter_map(|popup_id| {
+            if state.objects.is_grabbed(popup_id.object_id()) {
+                return None;
+            }
+            let popup = popup_id.try_ref(state)?;
+            let xdg_id = popup.xdg_surface();
+            if state.objects.is_grabbed(xdg_id.object_id()) {
+                return None;
+            }
+            let xdg_surface = xdg_id.try_ref(state)?;
+            Some(xdg_surface.wl_surface())
+        })
+        .collect()
+}
+
+/// Number of subsurface / popup ancestor hops above `surface` (0 for a root).
+/// Iterative and cycle-safe.
+pub(crate) fn surface_tree_ancestor_depth(surface: Resolved<WlSurfaceId>, state: &State) -> usize {
+    let mut depth = 0usize;
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(surface.object_id());
+    let mut current = surface;
+    loop {
+        let Some(wl_surface) = (!state.objects.is_grabbed(current.object_id()))
+            .then(|| current.try_ref(state))
+            .flatten()
+        else {
+            break;
+        };
+        let next = wl_surface
+            .parent_surface()
+            .copied()
+            .or_else(|| safe_popup_parent_surface(wl_surface, state));
+        let Some(parent) = next else {
+            break;
+        };
+        if !visited.insert(parent.object_id()) {
+            break;
+        }
+        depth += 1;
+        current = parent;
+    }
+    depth
+}
+
+/// Maximum downward depth of subsurface and popup descendants under `root`
+/// (0 when `root` has no children). Iterative and cycle-safe.
+pub(crate) fn surface_tree_descendant_depth(root: Resolved<WlSurfaceId>, state: &State) -> usize {
+    let mut max_depth = 0usize;
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(root.object_id());
+    let mut stack = vec![(root, 0usize)];
+    while let Some((surface, depth)) = stack.pop() {
+        if depth > max_depth {
+            max_depth = depth;
+        }
+        if let Some(wl_surface) = (!state.objects.is_grabbed(surface.object_id()))
+            .then(|| surface.try_ref(state))
+            .flatten()
+        {
+            for entry in wl_surface
+                .tree
+                .pending_stack
+                .iter()
+                .chain(wl_surface.tree.current_stack.iter())
+            {
+                if let StackEntry::Child(child) = *entry {
+                    if visited.insert(child.object_id()) {
+                        stack.push((child, depth + 1));
+                    }
+                }
+            }
+            for popup in safe_popup_child_surfaces(wl_surface, state) {
+                if visited.insert(popup.object_id()) {
+                    stack.push((popup, depth + 1));
+                }
+            }
+        }
+    }
+    max_depth
 }
 
 pub(crate) fn should_focus_new_toplevel_on_map(
@@ -2967,7 +3096,7 @@ impl WlSurface {
     ) {
         use crate::wayland_objects::wl_display::WlDisplay;
         let display = WlDisplay::default();
-        let time_msec = monotonic_time_msec();
+        let time_msec = crate::utils::monotonic_time_msec();
         for cb in callbacks {
             if !cb.exists(state) {
                 continue;

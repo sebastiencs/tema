@@ -74,12 +74,18 @@ pub fn compose_output_with_policy(
     policy: WorkspaceParticipationPolicy,
 ) -> OutputCompositionView {
     let layer_layout = scene_layer_layout(state, snapshot);
-    let usable_bounds = layer_layout
+    let Some(usable_bounds) = layer_layout
         .usable_by_output
         .get(&output_id)
         .copied()
         .or_else(|| state.output_bounds(output_id))
-        .expect("compose_output requires an existing output");
+    else {
+        return OutputCompositionView {
+            output_id,
+            usable_bounds: RectI { x: 0, y: 0, width: 0, height: 0 },
+            entries: Vec::new(),
+        };
+    };
     let ctx = CompositionEvalContext { state, output_id, snapshot, policy };
     let mut background_entries = Vec::new();
     let mut bottom_entries = Vec::new();
@@ -530,5 +536,24 @@ mod tests {
             ),
             Some(crate::wayland_objects::zwlr_layer_surface_v1::LayerKeyboardFocus::None)
         );
+    }
+
+    #[test]
+    fn compose_output_missing_output_returns_empty_without_panicking() {
+        let mut state = state_for_tests();
+        let root_surface = insert_root(&mut state, 97);
+        state
+            .objects
+            .get_mut(root_surface.object_id())
+            .downcast_mut::<WlSurface>()
+            .unwrap()
+            .test_map(crate::state::ObjectId::from(501usize), 0, 0, 100, 100);
+        let scene = crate::scene::build_scene_model(&state);
+        let missing_output = crate::state::OutputId::from_parts(999, 0);
+
+        let view = compose_output(&state, &scene, missing_output, None);
+        assert_eq!(view.output_id, missing_output);
+        assert_eq!(view.usable_bounds, crate::region::RectI { x: 0, y: 0, width: 0, height: 0 });
+        assert!(view.entries.is_empty());
     }
 }

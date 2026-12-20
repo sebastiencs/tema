@@ -1158,7 +1158,8 @@ fn cursor_snapshot_for_seat(
         } else {
             crate::drm::cursor_theme_pixels(state.seats[seat].theme_cursor_size(), scale)
         };
-        let (image, _) = state.seats[seat].named_cursor_frame_at(pixels, monotonic_millis())?;
+        let (image, _) =
+            state.seats[seat].named_cursor_frame_at(pixels, crate::utils::monotonic_time_msec())?;
         if image.width <= 0 || image.height <= 0 {
             return None;
         }
@@ -1804,17 +1805,6 @@ pub(crate) fn apply_dmabuf_output_copies(
     for job_id in leftovers {
         mark_failed(capture, job_id, false);
     }
-}
-
-fn monotonic_millis() -> u32 {
-    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } != 0 {
-        return 0;
-    }
-    let millis = (time.tv_sec as u64)
-        .saturating_mul(1000)
-        .saturating_add((time.tv_nsec as u64) / 1_000_000);
-    millis.min(u64::from(u32::MAX)) as u32
 }
 
 pub(crate) fn capture_timestamp_now() -> CaptureTimestamp {

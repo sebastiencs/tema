@@ -134,7 +134,7 @@ impl CursorState {
     }
 
     pub fn source(&self) -> Option<CursorSourceRef<'_>> {
-        self.source_at(monotonic_time_msec())
+        self.source_at(crate::utils::monotonic_time_msec())
     }
 
     pub fn is_visible(&self) -> bool {
@@ -430,7 +430,7 @@ impl CursorState {
                 owner,
                 name: resolved_name.to_string(),
                 animation,
-                started_at_msec: monotonic_time_msec(),
+                started_at_msec: crate::utils::monotonic_time_msec(),
             }));
         }
         changed
@@ -569,17 +569,6 @@ fn select_animation_frame(
 
 fn clamp_i64_to_i32(value: i64) -> i32 {
     value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
-}
-
-fn monotonic_time_msec() -> u32 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
-        return 0;
-    }
-    let millis = (ts.tv_sec as u64)
-        .saturating_mul(1000)
-        .saturating_add((ts.tv_nsec as u64) / 1_000_000);
-    millis.min(u64::from(u32::MAX)) as u32
 }
 
 #[cfg(test)]

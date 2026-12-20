@@ -1378,6 +1378,32 @@ impl Object for ZwlrLayerSurfaceV1 {
                     // The popup's wl_surface was destroyed: it is inert.
                     return Ok(());
                 }
+                let Some(popup_wl) = popup
+                    .try_ref(state)
+                    .and_then(|p| p.xdg_surface().try_ref(state))
+                    .map(|xdg| xdg.wl_surface())
+                else {
+                    return Ok(());
+                };
+                let parent_depth = crate::wayland_objects::wl_surface::surface_tree_ancestor_depth(
+                    self.surface,
+                    state,
+                );
+                let child_height =
+                    crate::wayland_objects::wl_surface::surface_tree_descendant_depth(
+                        popup_wl, state,
+                    );
+                if parent_depth.saturating_add(1).saturating_add(child_height)
+                    > crate::wayland_objects::wl_surface::MAX_SURFACE_TREE_DEPTH
+                {
+                    self.send_error(
+                        client,
+                        dispatcher,
+                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
+                        "layer popup exceeds maximum surface tree depth",
+                    );
+                    return Ok(());
+                }
                 let popup_object = popup.ref_mut(state);
                 let assigned = popup_object.assign_layer_parent(this);
                 let popup_xdg_surface = popup_object.xdg_surface();
@@ -2614,5 +2640,99 @@ mod tests {
         assert!(!layer_surface.initial_commit_requested);
         assert!(layer_surface.last_acked.is_none());
         assert_eq!(layer_surface.committed, LayerSurfaceState::new(LayerShellLayer::Top));
+    }
+
+    #[test]
+    fn get_popup_rejects_nesting_past_max_depth() {
+        use crate::{
+            protocol_generated::{WlSubsurfaceId, XdgPopupId, XdgSurfaceId, XdgWmBaseId},
+            wayland_objects::{
+                wl_subsurface::WlSubsurface, wl_surface::MAX_SURFACE_TREE_DEPTH,
+                xdg_popup::XdgPopup, xdg_positioner::PositionerState, xdg_surface::XdgSurface,
+            },
+        };
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(3));
+        let mut dispatcher = Dispatcher::default();
+
+        let (layer_wl, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(10), client.client_id(), 6),
+        );
+        let layer_id = ZwlrLayerSurfaceV1Id::from(11u32);
+        client.insert_object(
+            &mut state,
+            ZwlrLayerSurfaceV1::new(
+                layer_id,
+                fake_layer_manager(2),
+                5,
+                layer_wl,
+                None,
+                LayerShellLayer::Top,
+                "panel".to_string(),
+            ),
+        );
+
+        let (popup_wl, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(20), client.client_id(), 6),
+        );
+        let (popup_xdg, _) = client.insert_object(
+            &mut state,
+            XdgSurface::new(
+                XdgSurfaceId::from(21),
+                Resolved::new(client.client_id(), XdgWmBaseId::from(4), ObjectId::from(4usize)),
+                popup_wl,
+                7,
+            ),
+        );
+        popup_wl.grab(&mut state).set_xdg_surface_impl(popup_xdg);
+        let popup_id = XdgPopupId::from(22);
+        let (popup, _) = client.insert_object(
+            &mut state,
+            XdgPopup::new(popup_id, popup_xdg, None, PositionerState::default(), 7),
+        );
+
+        let mut current_parent = popup_wl;
+        for depth in 0..MAX_SURFACE_TREE_DEPTH {
+            let child_id = WlSurfaceId::from(100 + depth as u32);
+            let sub_id = WlSubsurfaceId::from(200 + depth as u32);
+            let (child, _) =
+                client.insert_object(&mut state, WlSurface::new(child_id, client.client_id(), 6));
+            let (sub, _) =
+                client.insert_object(&mut state, WlSubsurface::new(sub_id, child, current_parent));
+            child
+                .ref_mut(&mut state)
+                .assign_subsurface(sub, current_parent);
+            current_parent.ref_mut(&mut state).add_pending_child(child);
+            current_parent = child;
+        }
+
+        let mut event = RawEvent::new(layer_id.into(), 5, 1);
+        event.id(popup_id);
+        let request: crate::clients::RawRequest<'static> =
+            (&*event.into_bytes()).try_into().unwrap();
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        client
+            .grab_object(layer_id, &mut state)
+            .on(&mut client, &mut state, request, &mut client_dispatcher)
+            .unwrap();
+        drop(client_dispatcher);
+
+        let mut errors = Vec::new();
+        dispatcher.test_for_each_sent_event(|sent| {
+            let buffer = &sent.buffer;
+            let word = |index: usize| {
+                u32::from_ne_bytes(buffer[index * 4..index * 4 + 4].try_into().unwrap())
+            };
+            if word(0) == 1 && (word(1) & 0xffff) == 0 {
+                errors.push((word(2), word(3)));
+            }
+        });
+        assert_eq!(
+            errors,
+            vec![(u32::from(layer_id), zwlr_layer_surface_v1::Error::InvalidSurfaceState as u32)]
+        );
+        assert!(popup.rref(&state).parent_layer_surface().is_none());
     }
 }
