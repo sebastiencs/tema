@@ -1,13 +1,11 @@
 use std::{
     cmp::max,
-    collections::VecDeque,
     time::{Duration, Instant},
 };
 
 const DEFAULT_RENDER_BUDGET: Duration = Duration::from_millis(3);
 const DEFAULT_SUBMIT_BUDGET: Duration = Duration::from_millis(1);
 const DEFAULT_SAFETY_MARGIN: Duration = Duration::from_millis(1);
-const PRESENT_HISTORY_LIMIT: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameClockMode {
@@ -122,11 +120,13 @@ pub struct FrameClock {
     vrr_enabled: bool,
     tearing: bool,
     last_present: Option<PresentSample>,
-    present_intervals: VecDeque<Duration>,
     next_target_present: Option<Instant>,
     latest_render_start: Option<Instant>,
     latest_submit_or_commit: Option<Instant>,
     pending_work: bool,
+    work_requested_at: Option<Instant>,
+    no_present_until: Option<Instant>,
+    target_is_ready_now: bool,
     timing_hints: TimingHints,
     render_budget: Duration,
     scene_build_budget: Duration,
@@ -158,11 +158,13 @@ impl FrameClock {
             vrr_enabled: false,
             tearing: false,
             last_present: None,
-            present_intervals: VecDeque::with_capacity(PRESENT_HISTORY_LIMIT),
             next_target_present: None,
             latest_render_start: None,
             latest_submit_or_commit: None,
             pending_work: false,
+            work_requested_at: None,
+            no_present_until: None,
+            target_is_ready_now: false,
             timing_hints: TimingHints::default(),
             render_budget: DEFAULT_RENDER_BUDGET,
             scene_build_budget: Duration::from_millis(1),
@@ -190,12 +192,14 @@ impl FrameClock {
 
     pub fn request_frame(&mut self, reason: RequestFrameReason) {
         self.pending_work = true;
+        self.work_requested_at.get_or_insert(Instant::now());
         self.merge_reason(reason);
         self.recompute_targets();
     }
 
     pub fn consume_pending_work(&mut self) {
         self.pending_work = false;
+        self.work_requested_at = None;
         self.timing_hints = TimingHints::default();
         self.recompute_targets();
     }
@@ -206,7 +210,7 @@ impl FrameClock {
         if mode != self.mode || refresh_changed {
             // A present from the old mode or refresh says nothing about the new one.
             self.last_present = None;
-            self.present_intervals.clear();
+            self.no_present_until = None;
         }
         self.mode = mode;
         if nominal_refresh_millihz > 0 {
@@ -257,16 +261,44 @@ impl FrameClock {
             }
             self.refresh_budgets_from_measurements();
         }
-        if let Some(last_present) = self.last_present {
-            if let Some(delta) = sample
-                .present_time
-                .checked_duration_since(last_present.present_time)
-            {
-                self.push_present_interval(delta);
-            }
-        }
+        self.no_present_until = None;
         self.last_present = Some(sample);
         self.recompute_targets();
+    }
+
+    pub fn notify_no_present(&mut self, now: Instant) {
+        let until = match (self.mode, self.last_present) {
+            (FrameClockMode::Fixed, Some(last)) => {
+                let interval = self.nominal_interval();
+                let render_lead = self.clamped_render_lead(interval);
+                let next_vblank = if last.present_time > now {
+                    last.present_time
+                } else {
+                    let step_ns = interval.as_nanos().max(1);
+                    let elapsed_ns = now.duration_since(last.present_time).as_nanos();
+                    let steps = (elapsed_ns / step_ns) + 1;
+                    let advance = Duration::from_nanos(
+                        u64::try_from(steps.saturating_mul(step_ns)).unwrap_or(u64::MAX),
+                    );
+                    last.present_time
+                        .checked_add(advance)
+                        .unwrap_or(now + interval)
+                };
+                let first_render_start =
+                    next_vblank.checked_sub(render_lead).unwrap_or(next_vblank);
+                if first_render_start > now {
+                    first_render_start
+                } else {
+                    next_vblank
+                        .checked_add(interval)
+                        .and_then(|v| v.checked_sub(render_lead))
+                        .unwrap_or(now + interval)
+                }
+            }
+            _ => now + self.default_cadence(),
+        };
+        self.no_present_until = Some(until);
+        self.recompute_targets_at(now);
     }
 
     pub fn note_missed_frame(&mut self) {
@@ -309,7 +341,7 @@ impl FrameClock {
     }
 
     pub fn decide(&mut self, now: Instant) -> ClockDecision {
-        self.recompute_targets();
+        self.recompute_targets_at(now);
         let Some(latest_render_start) = self.latest_render_start else {
             return ClockDecision {
                 target_present: self.next_target_present,
@@ -324,9 +356,16 @@ impl FrameClock {
             .unwrap_or(latest_render_start + DEFAULT_SUBMIT_BUDGET);
         let disposition = if !self.pending_work {
             ClockDisposition::Skip
+        } else if let Some(cooldown) = self.no_present_until.filter(|cooldown| {
+            now < *cooldown
+                && !self.timing_hints.allow_immediate
+                && !self.timing_hints.wants_low_latency
+        }) {
+            ClockDisposition::WaitUntil(cooldown)
         } else if self.tearing
             || self.timing_hints.allow_immediate
             || self.timing_hints.wants_low_latency
+            || self.target_is_ready_now
         {
             ClockDisposition::RenderNow
         } else if let Some(target_present) = self.next_target_present {
@@ -375,13 +414,37 @@ impl FrameClock {
     }
 
     fn recompute_targets(&mut self) {
+        self.recompute_targets_at(Instant::now());
+    }
+
+    fn recompute_targets_at(&mut self, now: Instant) {
+        self.target_is_ready_now = false;
         if !self.pending_work {
             self.next_target_present = None;
             self.latest_render_start = None;
             self.latest_submit_or_commit = None;
             return;
         }
-        let now = Instant::now();
+        if let Some(cooldown) = self.no_present_until {
+            if now >= cooldown
+                || self.timing_hints.allow_immediate
+                || self.timing_hints.wants_low_latency
+            {
+                self.no_present_until = None;
+                if now >= cooldown {
+                    self.work_requested_at = Some(
+                        self.work_requested_at
+                            .map_or(now, |req| max_instant(req, cooldown)),
+                    );
+                }
+            } else {
+                self.next_target_present = Some(cooldown);
+                self.latest_render_start = Some(cooldown);
+                self.latest_submit_or_commit = Some(cooldown);
+                return;
+            }
+        }
+        let req_now = self.work_requested_at.unwrap_or(now);
         if self.tearing {
             self.next_target_present = Some(now);
             self.latest_render_start = Some(now);
@@ -400,43 +463,66 @@ impl FrameClock {
             }
             return;
         }
+        let Some(last_present) = self.last_present else {
+            self.target_is_ready_now = true;
+            self.next_target_present = Some(req_now);
+            self.latest_render_start = Some(req_now);
+            self.latest_submit_or_commit = Some(req_now);
+            return;
+        };
+        let earliest_base = last_present.present_time;
         let cadence = self
             .timing_hints
             .cadence_hint
             .unwrap_or_else(|| self.default_cadence());
-        let bootstrap_without_present_history = self.last_present.is_none();
-        let earliest_base = self
-            .last_present
-            .map(|sample| sample.present_time)
-            .unwrap_or(now);
-        let mut target_present = if bootstrap_without_present_history
-            || self.timing_hints.allow_immediate
-            || self.timing_hints.wants_low_latency
-        {
-            now
-        } else {
-            earliest_base.checked_add(cadence).unwrap_or(now)
-        };
+        let mut target_present =
+            if self.timing_hints.allow_immediate || self.timing_hints.wants_low_latency {
+                now
+            } else if matches!(self.mode, FrameClockMode::Fixed) {
+                let raw = earliest_base.checked_add(cadence).unwrap_or(req_now);
+                if raw <= req_now {
+                    let step_ns = cadence.as_nanos().max(1);
+                    let elapsed_ns = req_now.saturating_duration_since(earliest_base).as_nanos();
+                    let steps = (elapsed_ns / step_ns) + 1;
+                    let advance = Duration::from_nanos(
+                        u64::try_from(steps.saturating_mul(step_ns)).unwrap_or(u64::MAX),
+                    );
+                    earliest_base.checked_add(advance).unwrap_or(req_now)
+                } else {
+                    raw
+                }
+            } else {
+                earliest_base.checked_add(cadence).unwrap_or(req_now)
+            };
         if let Some(min_next_present) = self.timing_hints.min_next_present {
             target_present = max_instant(target_present, min_next_present);
         }
         if let Some(max_next_present) = self.timing_hints.max_next_present {
             target_present = target_present.min(max_next_present);
         }
-        if !bootstrap_without_present_history
-            && matches!(self.mode, FrameClockMode::Variable)
-            && self.vrr_enabled
-        {
+        if matches!(self.mode, FrameClockMode::Variable) && self.vrr_enabled {
             if let Some(vrr) = self.vrr {
                 let min_interval = refresh_interval(vrr.max_refresh_millihz);
                 let max_interval = refresh_interval(vrr.min_refresh_millihz);
                 let lower_bound = earliest_base
                     .checked_add(min_interval)
                     .unwrap_or(target_present);
-                let upper_bound = earliest_base
-                    .checked_add(max_interval)
-                    .unwrap_or(target_present);
-                target_present = target_present.clamp(lower_bound, upper_bound);
+                let upper_bound = max_instant(
+                    earliest_base
+                        .checked_add(max_interval)
+                        .unwrap_or(target_present),
+                    req_now,
+                );
+                target_present = max_instant(target_present, lower_bound).min(upper_bound);
+                if req_now >= lower_bound
+                    && self
+                        .timing_hints
+                        .min_next_present
+                        .is_none_or(|m| req_now >= m)
+                {
+                    self.target_is_ready_now = true;
+                    target_present = req_now;
+                }
             }
         }
         let submit_lead = self.clamped_submit_lead(cadence);
@@ -465,7 +551,7 @@ impl FrameClock {
             .min(Self::max_lead_for_cadence(cadence))
     }
 
-    fn nominal_interval(&self) -> Duration {
+    pub(super) fn nominal_interval(&self) -> Duration {
         refresh_interval(self.nominal_refresh_millihz)
     }
 
@@ -473,21 +559,11 @@ impl FrameClock {
         match self.mode {
             FrameClockMode::Fixed => self.nominal_interval(),
             FrameClockMode::Variable => self
-                .recent_present_interval_hint()
+                .vrr
+                .map(|vrr| refresh_interval(vrr.max_refresh_millihz))
                 .unwrap_or_else(|| self.nominal_interval()),
             FrameClockMode::Passive => self.nominal_interval(),
         }
-    }
-
-    fn recent_present_interval_hint(&self) -> Option<Duration> {
-        self.present_intervals.back().copied()
-    }
-
-    fn push_present_interval(&mut self, interval: Duration) {
-        if self.present_intervals.len() == PRESENT_HISTORY_LIMIT {
-            self.present_intervals.pop_front();
-        }
-        self.present_intervals.push_back(interval);
     }
 
     fn refresh_budgets_from_measurements(&mut self) {
@@ -987,5 +1063,66 @@ mod tests {
             "expected WaitUntil(> base) for 240Hz, got {:?}",
             decision.disposition
         );
+    }
+
+    #[test]
+    fn no_present_paces_next_damage_without_overwriting_last_present() {
+        let base = Instant::now();
+        let now = base;
+        let mut clock = FrameClock::new();
+        clock.update_mode(FrameClockMode::Fixed, 60_000);
+        clock.notify_presented(presented_at(base));
+        clock.notify_no_present(now);
+        clock.request_frame(RequestFrameReason::Damage);
+
+        let decision = clock.decide(now);
+        let ClockDisposition::WaitUntil(until) = decision.disposition else {
+            panic!("expected WaitUntil after NoPresent, got {:?}", decision.disposition);
+        };
+        assert!(until > now);
+        assert_eq!(clock.snapshot().last_present.unwrap().present_time, base);
+
+        let expiry = clock.decide(until);
+        assert_eq!(expiry.disposition, ClockDisposition::RenderNow);
+        assert_eq!(clock.snapshot().missed_frames, 0);
+    }
+
+    #[test]
+    fn vrr_uses_min_interval_and_post_idle_wakeup_is_not_missed_target() {
+        let base1 = Instant::now();
+        let base2 = base1 + Duration::from_millis(20);
+        let mut clock = FrameClock::new();
+        clock.update_mode(FrameClockMode::Variable, 144_000);
+        clock.update_vrr_state(
+            Some(VrrRange { min_refresh_millihz: 48_000, max_refresh_millihz: 144_000 }),
+            true,
+        );
+        clock.notify_presented(presented_at(base1));
+        clock.notify_presented(presented_at(base2));
+        clock.request_frame(RequestFrameReason::Damage);
+
+        let decision = clock.decide(base2);
+        assert_eq!(decision.target_present, Some(base2 + refresh_interval(144_000)));
+
+        clock.consume_pending_work();
+        let idle_base = Instant::now() - Duration::from_millis(100);
+        clock.notify_presented(presented_at(idle_base));
+        clock.request_frame(RequestFrameReason::Damage);
+        let wakeup = clock.decide(Instant::now());
+        assert_eq!(wakeup.disposition, ClockDisposition::RenderNow);
+        assert_eq!(clock.snapshot().missed_frames, 0);
+    }
+
+    #[test]
+    fn fixed_mode_post_idle_wakeup_snaps_forward_without_missed_target() {
+        let now = Instant::now();
+        let mut clock = FrameClock::new();
+        clock.update_mode(FrameClockMode::Fixed, 60_000);
+        clock.notify_presented(presented_at(now - Duration::from_millis(200)));
+        clock.request_frame(RequestFrameReason::Damage);
+
+        let decision = clock.decide(now);
+        assert_eq!(clock.snapshot().missed_frames, 0);
+        assert!(decision.target_present > Some(now));
     }
 }

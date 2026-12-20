@@ -21,6 +21,8 @@ use super::{
 };
 
 const MIN_TIMER_ARM_DURATION: Duration = Duration::from_nanos(1);
+const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+const MIN_RETRY_BACKOFF_BASE: Duration = Duration::from_millis(8);
 
 fn one_shot_expiration(deadline: Instant, now: Instant) -> Expiration {
     Expiration::OneShot(
@@ -29,6 +31,12 @@ fn one_shot_expiration(deadline: Instant, now: Instant) -> Expiration {
             .max(MIN_TIMER_ARM_DURATION)
             .into(),
     )
+}
+
+fn retry_backoff_delay(nominal_interval: Duration, consecutive_discards: u32) -> Duration {
+    let base = nominal_interval.max(MIN_RETRY_BACKOFF_BASE);
+    let shift = consecutive_discards.saturating_sub(1).min(7);
+    base.saturating_mul(1u32 << shift).min(MAX_RETRY_BACKOFF)
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +82,8 @@ pub struct OutputScheduler {
     restore_confirmed: bool,
     presented_frames: u64,
     discarded_frames: u64,
+    consecutive_discards: u32,
+    retry_backoff_until: Option<Instant>,
     watchdog_timeouts: u64,
     last_predicted_present: Option<Instant>,
     last_actual_present: Option<Instant>,
@@ -138,6 +148,8 @@ impl OutputScheduler {
             restore_confirmed: true,
             presented_frames: 0,
             discarded_frames: 0,
+            consecutive_discards: 0,
+            retry_backoff_until: None,
             watchdog_timeouts: 0,
             last_predicted_present: None,
             last_actual_present: None,
@@ -288,11 +300,21 @@ impl OutputScheduler {
                 let _ = self.set_expiration(None);
                 return;
             }
-            match self.clock.next_deadline() {
-                Some(deadline) => one_shot_expiration(deadline, Instant::now()),
-                None => {
-                    let _ = self.set_expiration(None);
-                    return;
+            if self
+                .retry_backoff_until
+                .is_some_and(|until| Instant::now() >= until)
+            {
+                self.retry_backoff_until = None;
+            }
+            if let Some(until) = self.retry_backoff_until {
+                one_shot_expiration(until, Instant::now())
+            } else {
+                match self.clock.next_deadline() {
+                    Some(deadline) => one_shot_expiration(deadline, Instant::now()),
+                    None => {
+                        let _ = self.set_expiration(None);
+                        return;
+                    }
                 }
             }
         };
@@ -307,6 +329,8 @@ impl OutputScheduler {
         self.restore_confirmed = false;
         self.blocked_on_pipeline = false;
         self.flip_watchdog_deadline = None;
+        self.consecutive_discards = 0;
+        self.retry_backoff_until = None;
         self.clock.update_mode(FrameClockMode::Passive, 60_000);
         let _ = self.set_expiration(None);
     }
@@ -331,9 +355,16 @@ impl OutputScheduler {
     }
 
     fn try_dispatch_render(&mut self, dispatcher: &mut Dispatcher) {
+        if self
+            .retry_backoff_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.retry_backoff_until = None;
+        }
         if !self.session_active
             || self.render_dispatched
             || self.blocked_on_pipeline
+            || self.retry_backoff_until.is_some()
             || !self.clock.pending_work()
         {
             return;
@@ -389,6 +420,8 @@ impl OutputScheduler {
         self.flip_watchdog_deadline = None;
         match outcome {
             FrameCompletionOutcome::Presented(sample) => {
+                self.consecutive_discards = 0;
+                self.retry_backoff_until = None;
                 self.presented_frames = self.presented_frames.saturating_add(1);
                 self.last_actual_present = Some(sample.present_time);
                 self.last_present_error_ns = self.last_predicted_present.map(|predicted| {
@@ -417,10 +450,22 @@ impl OutputScheduler {
             }
             FrameCompletionOutcome::Discarded => {
                 self.discarded_frames = self.discarded_frames.saturating_add(1);
-                self.clock
-                    .request_frame(RequestFrameReason::RetryAfterPresent);
+                self.consecutive_discards = self.consecutive_discards.saturating_add(1);
+                if self.session_active {
+                    let delay = retry_backoff_delay(
+                        self.clock.nominal_interval(),
+                        self.consecutive_discards,
+                    );
+                    self.retry_backoff_until = Some(Instant::now() + delay);
+                    self.clock
+                        .request_frame(RequestFrameReason::RetryAfterPresent);
+                }
             }
-            FrameCompletionOutcome::NoPresent => {}
+            FrameCompletionOutcome::NoPresent => {
+                self.consecutive_discards = 0;
+                self.retry_backoff_until = None;
+                self.clock.notify_no_present(Instant::now());
+            }
         }
         dispatcher.dispatch(crate::drm::VisualAnimationPumpAction::KickOutput {
             output_id: self.output_id,
@@ -506,6 +551,8 @@ impl Model for OutputScheduler {
                 }
             }
             OutputSchedulerAction::Restored => {
+                self.consecutive_discards = 0;
+                self.retry_backoff_until = None;
                 self.restore_confirmed = true;
                 self.maybe_resume_after_restore(state, dispatcher);
             }
@@ -525,6 +572,12 @@ impl Model for OutputScheduler {
                     );
                     dispatcher.dispatch_to(self.output_id, DrmAction::FlipWatchdog);
                 } else {
+                    if self
+                        .retry_backoff_until
+                        .is_some_and(|until| Instant::now() >= until)
+                    {
+                        self.retry_backoff_until = None;
+                    }
                     self.try_dispatch_render(dispatcher);
                     self.arm_from_clock(dispatcher);
                 }
@@ -1210,5 +1263,78 @@ mod tests {
         scheduler.arm_from_clock(&mut dispatcher);
 
         assert!(scheduler.timer_fd.get().ok().flatten().is_none());
+    }
+
+    #[test]
+    fn discarded_frames_apply_exponential_retry_backoff_and_reset_on_present() {
+        let nominal = Duration::from_millis(16);
+        assert_eq!(retry_backoff_delay(nominal, 1), Duration::from_millis(16));
+        assert_eq!(retry_backoff_delay(nominal, 2), Duration::from_millis(32));
+        assert_eq!(retry_backoff_delay(nominal, 3), Duration::from_millis(64));
+        assert_eq!(retry_backoff_delay(nominal, 8), Duration::from_secs(1));
+        assert_eq!(retry_backoff_delay(Duration::from_millis(4), 1), MIN_RETRY_BACKOFF_BASE);
+
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output(
+            BackendOutputRef::new(DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "test-output",
+        ));
+        let mut scheduler = OutputScheduler::new(DrmId::from(0usize), output_id);
+        let mut dispatcher = Dispatcher::default();
+
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::FrameCompleted(FrameCompletionOutcome::Discarded),
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(render_frames(&dispatcher), 0);
+        assert_eq!(scheduler.consecutive_discards, 1);
+        assert!(scheduler.retry_backoff_until.is_some());
+        assert!(scheduler.timer_fd.get().ok().flatten().is_some());
+
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::FrameCompleted(FrameCompletionOutcome::Presented(
+                    crate::scheduler::frame_clock::PresentSample {
+                        present_time: Instant::now(),
+                        sequence: 1,
+                        flags: crate::scheduler::frame_clock::PresentFlags {
+                            zero_copy: false,
+                            refresh_is_constant: true,
+                            async_flip: false,
+                            kernel_timestamp: true,
+                        },
+                        timing: None,
+                    },
+                )),
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(scheduler.consecutive_discards, 0);
+        assert!(scheduler.retry_backoff_until.is_none());
+
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::FrameCompleted(FrameCompletionOutcome::Discarded),
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(scheduler.consecutive_discards, 1);
+        assert!(scheduler.retry_backoff_until.is_some());
+
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Restored, &mut dispatcher)
+            .unwrap();
+        assert_eq!(scheduler.consecutive_discards, 0);
+        assert!(scheduler.retry_backoff_until.is_none());
     }
 }
