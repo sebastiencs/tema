@@ -77,16 +77,7 @@ impl OutputPipeline {
         displayed_buffer_index: usize,
     ) -> [RenderBuffer; 2] {
         let old = std::mem::replace(&mut self.buffers, buffers);
-        let displayed = displayed_buffer_index % 2;
-        self.core.displayed_buffer_index = displayed;
-        self.core.render_buffer_index = 1 - displayed;
-        self.core.rendered_buffer_present_id = [None, None];
-        self.core.damage_history.clear();
-        self.core.last_surface_revisions.clear();
-        self.core.last_effects.clear();
-        self.core.set_force_full_redraw(true);
-        self.core.planned_full_redraw_generation = None;
-        self.core.submitted_full_redraw_generation = None;
+        self.core.restore_buffers_state(displayed_buffer_index);
         old
     }
 
@@ -135,7 +126,7 @@ impl OutputPipeline {
     }
 
     pub(super) fn last_surface_revision(&self, surface: SurfaceKey) -> Option<u64> {
-        self.core.last_surface_revisions.get(&surface).copied()
+        self.core.last_surface_revision(surface)
     }
 
     pub(super) fn core_mut(&mut self) -> &mut OutputPipelineCore {
@@ -311,6 +302,23 @@ impl OutputPipelineCore {
 
     pub(super) fn has_displayed_cursor_slot(&self) -> bool {
         self.displayed_cursor_slot.is_some()
+    }
+
+    pub(super) fn last_surface_revision(&self, surface: SurfaceKey) -> Option<u64> {
+        self.last_surface_revisions.get(&surface).copied()
+    }
+
+    pub(super) fn restore_buffers_state(&mut self, displayed_buffer_index: usize) {
+        let displayed = displayed_buffer_index % 2;
+        self.displayed_buffer_index = displayed;
+        self.render_buffer_index = 1 - displayed;
+        self.rendered_buffer_present_id = [None, None];
+        self.damage_history.clear();
+        self.last_surface_revisions.clear();
+        self.last_effects.clear();
+        self.set_force_full_redraw(true);
+        self.planned_full_redraw_generation = None;
+        self.submitted_full_redraw_generation = None;
     }
 
     pub(super) fn last_effects(&self) -> &[RecordedEffectState] {
@@ -1071,5 +1079,82 @@ mod tests {
         });
         assert!(core.finish_page_flip(id2).is_some());
         assert!(!core.force_full_redraw());
+    }
+
+    #[test]
+    fn force_full_redraw_between_snapshot_and_submit_and_restore_buffers_clear_state() {
+        let surface_key = |id: u32| {
+            crate::clients::Resolved::new(
+                crate::clients::ClientId::from_raw(1),
+                crate::protocol_generated::WlSurfaceId::from(id),
+                crate::state::ObjectId::from(id as usize),
+            )
+        };
+        let surf_a = surface_key(10);
+        let surf_b = surface_key(11);
+        let effect = RecordedEffectState {
+            phase: crate::render::FramePhase::Overlay,
+            after_texture_count: 0,
+            element: crate::render::EffectElement::DimOverlay {
+                clip: crate::state::RootSurfaceClip::new(
+                    rect(0, 0, 10, 10),
+                    0,
+                    crate::config::RoundingPower::DEFAULT,
+                ),
+                alpha: 128,
+            },
+        };
+
+        let mut core = OutputPipelineCore::new();
+        assert!(core.begin_render());
+        let _ = core.snapshot_pending_damage();
+        let id1 = core.allocate_submission_id();
+        let mut sub1 = test_submission(id1);
+        sub1.surface_revisions = vec![(surf_a, 10), (surf_b, 20)];
+        sub1.effects = vec![effect.clone()];
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 1,
+            damage: DamageRegion::new(),
+            submission: sub1,
+            damage_blob: None,
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id1).is_some());
+        assert!(!core.force_full_redraw());
+        assert_eq!(core.last_surface_revision(surf_a), Some(10));
+        assert_eq!(core.last_surface_revision(surf_b), Some(20));
+        assert_eq!(core.last_effects().len(), 1);
+
+        // Full-redraw request arriving between snapshot_pending_damage() and
+        // mark_frame_submitted() must survive finish_page_flip(), and finish_page_flip()
+        // must replace (not merge) last_surface_revisions.
+        assert!(core.begin_render());
+        let _ = core.snapshot_pending_damage();
+        core.set_force_full_redraw(true);
+        let id2 = core.allocate_submission_id();
+        let mut sub2 = test_submission(id2);
+        sub2.surface_revisions = vec![(surf_a, 11)];
+        sub2.effects = vec![effect];
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 0,
+            damage: DamageRegion::new(),
+            submission: sub2,
+            damage_blob: None,
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id2).is_some());
+        assert!(core.force_full_redraw());
+        assert_eq!(core.last_surface_revision(surf_a), Some(11));
+        assert_eq!(core.last_surface_revision(surf_b), None);
+        assert_eq!(core.last_effects().len(), 1);
+
+        // restore_buffers clears cached surface revisions and effects and forces full redraw.
+        core.restore_buffers_state(0);
+        assert_eq!(core.last_surface_revision(surf_a), None);
+        assert!(core.last_surface_revisions.is_empty());
+        assert!(core.last_effects().is_empty());
+        assert!(core.force_full_redraw());
     }
 }

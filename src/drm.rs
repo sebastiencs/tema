@@ -17362,6 +17362,72 @@ mod presentation_timing_tests {
     }
 
     #[test]
+    fn push_scene_items_marks_state_has_alpha_for_translucent_opaque_buffer() {
+        let mut state = state_for_tests();
+        let object_id = crate::test_support::insert_root_surface(&mut state, 10);
+        let surface_key = crate::test_support::resolved_wl_surface(&state, object_id);
+        let buf_id = crate::protocol_generated::WlBufferId::from(100);
+        let pixels = vec![0u8; 30 * 40 * 4];
+        let (_, buf_object_id) = state.insert_object(
+            crate::wayland_objects::wl_buffer::WlBuffer::new(
+                crate::wayland_objects::wl_buffer::NewWlBufferParams {
+                    id: buf_id,
+                    offset: 0,
+                    width: 30,
+                    height: 40,
+                    stride: 30 * 4,
+                    format: &super::XRGB8888,
+                    mem: crate::wayland_objects::wl_shm_pool::shared_memory_from_bytes(&pixels),
+                },
+            )
+            .unwrap(),
+        );
+        let buf_resolved = crate::clients::Resolved::new(
+            crate::clients::ClientId::from_raw(1),
+            buf_id,
+            buf_object_id,
+        );
+        let attached =
+            crate::buffer_content::AttachedBuffer::resolve(&state, buf_resolved).unwrap();
+        {
+            let mut wl = state.objects.grab_object::<WlSurface>(object_id);
+            wl.test_map(buf_object_id, 10, 20, 30, 40);
+            wl.test_show_buffer(attached);
+        }
+
+        let mut snapshots = Vec::new();
+        super::collect_surface_snapshots(&mut state, surface_key, 0, 0, true, &mut snapshots);
+        assert_eq!(snapshots.len(), 1);
+        assert!(!snapshots[0].buffer.content.format().has_alpha);
+
+        let output_bounds = RectI::new(0, 0, 100, 100).unwrap();
+        let output_color = state.color_manager.srgb_gamma22();
+        let mut items = Vec::new();
+        super::push_scene_items_from_snapshots_with(
+            &mut items,
+            &mut state.objects,
+            output_bounds,
+            snapshots,
+            false,
+            None,
+            false,
+            200,
+            None,
+            FractionalScale::ONE,
+            Some(&output_color),
+            true,
+            false,
+            |_| None,
+            |_| Some(crate::render::inert_texture()),
+            |_| None,
+        );
+        assert_eq!(items.len(), 1);
+        assert!(items[0].state_has_alpha);
+        assert!(!items[0].opaque);
+        assert!(items[0].opaque_region.is_empty());
+    }
+
+    #[test]
     fn candidate_scanout_requires_full_opacity_no_dim_and_no_clip() {
         assert!(surface_allows_direct_scanout(None, u8::MAX, u32::MAX));
         assert!(!surface_allows_direct_scanout(None, 200, u32::MAX));

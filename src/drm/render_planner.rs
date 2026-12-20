@@ -1939,4 +1939,149 @@ mod tests {
         assert!(plan3.history_damage.is_empty());
         assert!(plan3.damage.is_empty());
     }
+
+    #[test]
+    fn surface_blur_and_live_workspace_transition_expand_damage_in_plan() {
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+        let bounds = RectI::new(0, 0, 400, 300).unwrap();
+        let blur_style = crate::render::BlurVisualStyle { radius: 2, passes: 1 };
+        let blur_rect = RectI::new(100, 100, 40, 40).unwrap();
+        // padding = 2 * 1 * 4 = 8
+        let padded_rect = RectI::new(92, 92, 56, 56).unwrap();
+        let occluder_rect = padded_rect;
+        let small_rect = RectI::new(0, 0, 30, 30).unwrap();
+
+        let make_scene = |small_damage: Option<RectI>, occluder_damage: Option<RectI>| {
+            let mut backdrop = item(1, bounds, u8::MAX, super::super::SceneItemMask::None, bounds);
+            backdrop.damage = DamageRegion::new();
+            backdrop.opaque = true;
+            backdrop.opaque_region = DamageRegion::from_rect(bounds);
+
+            let mut occluder =
+                item(2, occluder_rect, u8::MAX, super::super::SceneItemMask::None, occluder_rect);
+            occluder.damage = occluder_damage
+                .map(DamageRegion::from_rect)
+                .unwrap_or_default();
+            occluder.opaque = true;
+            occluder.opaque_region = DamageRegion::from_rect(occluder_rect);
+
+            let mut small =
+                item(3, small_rect, u8::MAX, super::super::SceneItemMask::None, small_rect);
+            small.damage = small_damage
+                .map(DamageRegion::from_rect)
+                .unwrap_or_default();
+
+            let elements = vec![
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::Content,
+                    item_index: 0,
+                },
+                super::super::RecordedFrameElement::Effect {
+                    phase: crate::render::FramePhase::Content,
+                    element: crate::render::EffectElement::SurfaceBlurBackdrop {
+                        region: crate::render::BlurRegion {
+                            bounds: blur_rect,
+                            rects: std::rc::Rc::from([blur_rect]),
+                        },
+                        style: blur_style,
+                        alpha: u8::MAX,
+                    },
+                },
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::Content,
+                    item_index: 1,
+                },
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::Content,
+                    item_index: 2,
+                },
+            ];
+
+            (vec![backdrop, occluder, small], elements)
+        };
+
+        // Warm both buffers.
+        let (items1, elems1) = make_scene(None, None);
+        let plan1 = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            items1,
+            Vec::new(),
+            elems1,
+            None,
+            false,
+            false,
+        );
+        submit_composited_and_flip(&mut core, plan1);
+        let (items2, elems2) = make_scene(None, None);
+        let plan2 = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            items2,
+            Vec::new(),
+            elems2,
+            None,
+            false,
+            false,
+        );
+        submit_composited_and_flip(&mut core, plan2);
+
+        // Disjoint damage on item 2: SurfaceBlurBackdrop stays inactive and occluder hides backdrop.
+        let (items3, elems3) = make_scene(Some(RectI::new(14, 14, 4, 4).unwrap()), None);
+        let plan3 = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            items3,
+            Vec::new(),
+            elems3,
+            None,
+            false,
+            false,
+        );
+        assert!(!plan3.damage.intersects_rect(padded_rect));
+        assert!(!plan3.items[0].damage.intersects_rect(padded_rect));
+        submit_composited_and_flip(&mut core, plan3);
+
+        // Damage inside SurfaceBlurBackdrop's padding margin (outside blur_rect) activates
+        // fixed-point padded_rect expansion and unculls backdrop below it.
+        let margin_hit = RectI::new(93, 93, 2, 2).unwrap();
+        let (items4, elems4) = make_scene(None, Some(margin_hit));
+        let plan4 = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            items4,
+            Vec::new(),
+            elems4,
+            None,
+            false,
+            false,
+        );
+        assert!(plan4.history_damage.covers_rect(blur_rect));
+        assert!(plan4.damage.covers_rect(padded_rect));
+        assert!(plan4.items[0].damage.covers_rect(padded_rect));
+        submit_composited_and_flip(&mut core, plan4);
+
+        // live_workspace_transition = true expands history_damage, damage, and item.damage to full output_bounds.
+        let (items5, elems5) = make_scene(None, None);
+        let plan5 = build_frame_plan_with_core(
+            bounds,
+            false,
+            &mut core,
+            items5,
+            Vec::new(),
+            elems5,
+            None,
+            false,
+            true,
+        );
+        assert!(plan5.history_damage.covers_rect(bounds));
+        assert!(plan5.damage.covers_rect(bounds));
+        assert!(plan5.items[0].damage.covers_rect(bounds));
+        assert!(plan5.items[1].damage.covers_rect(occluder_rect));
+        assert!(plan5.items[2].damage.covers_rect(small_rect));
+    }
 }

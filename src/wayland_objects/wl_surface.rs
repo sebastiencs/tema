@@ -3273,7 +3273,9 @@ impl WlSurface {
             color_changed,
             representation_changed,
         );
-        self.on_screen.damage.add_region(&committed_damage);
+        if !committed_damage.is_empty() {
+            self.on_screen.damage = committed_damage.clone();
+        }
         if !matches!(payload.buffer, Some(Some(_)))
             && self.on_screen.logical_size.is_some()
             && (changes.buffer_changed || changes.mapping_changed || !committed_damage.is_empty())
@@ -12426,6 +12428,56 @@ mod tests {
                 .rects(),
             &[RectI { x: 0, y: 0, width: 100, height: 80 }]
         );
+    }
+
+    #[test]
+    fn on_screen_damage_stays_bounded_across_repeated_partial_commits() {
+        let mut commit = WireScaledCommit::new(WireScale::ONE);
+        commit.attach_buffer(9100, 200, 80);
+        commit.commit();
+        let initial_rev = commit.surface.rref(&commit.state).content_revision();
+
+        let mut rev_before_tail = 0;
+        let mut expected_tail_rects = Vec::new();
+        for i in 0..40i32 {
+            let rect = RectI { x: i * 4, y: 0, width: 2, height: 2 };
+            commit.with_surface(|surface| {
+                surface.pending.damage_surface.push(DamageRect {
+                    x: rect.x,
+                    y: rect.y,
+                    width: rect.width,
+                    height: rect.height,
+                });
+            });
+            commit.commit();
+            commit.check(|on_screen| {
+                assert_eq!(on_screen.damage.rects().len(), 1);
+                assert_eq!(on_screen.damage.rects(), &[rect]);
+            });
+            if i == 35 {
+                rev_before_tail = commit.surface.rref(&commit.state).content_revision();
+            } else if i > 35 {
+                expected_tail_rects.push(RectI {
+                    x: rect.x + 10,
+                    y: rect.y + 20,
+                    width: rect.width,
+                    height: rect.height,
+                });
+            }
+        }
+
+        let surface = commit.surface.rref(&commit.state);
+        assert_eq!(surface.on_screen.damage.rects().len(), 1);
+        assert_eq!(
+            surface.on_screen.damage.rects(),
+            &[RectI { x: 39 * 4, y: 0, width: 2, height: 2 }]
+        );
+
+        let recent = surface.damage_since_at_origin(Some(rev_before_tail), 10, 20);
+        assert_eq!(recent.rects(), expected_tail_rects.as_slice());
+
+        let evicted = surface.damage_since_at_origin(Some(initial_rev), 10, 20);
+        assert_eq!(evicted.rects(), &[RectI { x: 10, y: 20, width: 200, height: 80 }]);
     }
 
     mod fifo_and_timing {
