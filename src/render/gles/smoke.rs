@@ -1388,3 +1388,120 @@ fn gles_shm_cached_partial_upload_updates_subrect_and_invalidates() {
         .expect("re-import after invalidate_dmabuf");
     assert!(!Rc::ptr_eq(&d1, &d3));
 }
+
+#[test]
+fn gles_blur_pool_reuses_scratch_targets_and_renders_identically() {
+    let Some(mut device) = device() else {
+        eprintln!("skipping GLES smoke: no DRM render node");
+        return;
+    };
+    let width = 8;
+    let height = 4;
+    let mut bytes = Vec::with_capacity((width * height * 4) as usize);
+    for _y in 0..height {
+        for x in 0..width {
+            let color = if x % 2 == 0 { [255, 0, 0, 255] } else { [0, 0, 255, 255] };
+            bytes.extend_from_slice(&color);
+        }
+    }
+    let texture = device
+        .renderer
+        .import_shm(ShmImage {
+            bytes: &bytes,
+            width,
+            height,
+            stride: (width * 4) as usize,
+            fourcc: DrmFourcc::Argb8888,
+        })
+        .expect("shm import");
+    let rect = RectI::new(0, 0, width, height).unwrap();
+    let blur_rect = RectI::new(1, 0, 6, height).unwrap();
+    let region = crate::render::BlurRegion { bounds: blur_rect, rects: Rc::from(vec![blur_rect]) };
+    let recipe = OutputFrameRecipe {
+        elements: vec![
+            texture_element(texture, width, height),
+            FrameElement::Effect {
+                phase: FramePhase::UnderWindow,
+                element: EffectElement::SurfaceBlurBackdrop {
+                    region,
+                    style: BlurVisualStyle { radius: 2, passes: 1 },
+                    alpha: u8::MAX,
+                },
+            },
+        ],
+    };
+    let mut target = device
+        .renderer
+        .create_offscreen_target(width, height)
+        .expect("offscreen");
+    let damage = DamageRegion::from_rect(rect);
+    let mut render_and_read = |renderer: &mut GlesRenderer| -> Vec<u8> {
+        renderer
+            .render(
+                &mut *target,
+                RenderFrame {
+                    recipe: &recipe,
+                    damage: &damage,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    blur_reference: None,
+                    clear_color: None,
+                    linear_blend: None,
+                },
+            )
+            .expect("blur render");
+        let stride = (width * 4) as usize;
+        let mut pixels = vec![0u8; stride * height as usize];
+        renderer
+            .readback(&*target, rect, stride, &mut pixels)
+            .expect("blur readback");
+        pixels
+    };
+
+    assert_eq!(
+        device
+            .renderer
+            .context()
+            .programs
+            .blur_targets
+            .borrow()
+            .len(),
+        0
+    );
+    let first_pixels = render_and_read(&mut device.renderer);
+    assert_eq!(
+        device
+            .renderer
+            .context()
+            .programs
+            .blur_targets
+            .borrow()
+            .len(),
+        1
+    );
+    let second_pixels = render_and_read(&mut device.renderer);
+    assert_eq!(
+        device
+            .renderer
+            .context()
+            .programs
+            .blur_targets
+            .borrow()
+            .len(),
+        1
+    );
+    assert_eq!(first_pixels, second_pixels);
+
+    device.renderer.context().programs.clear_blur_targets();
+    assert_eq!(
+        device
+            .renderer
+            .context()
+            .programs
+            .blur_targets
+            .borrow()
+            .len(),
+        0
+    );
+}

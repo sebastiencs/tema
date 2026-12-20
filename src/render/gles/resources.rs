@@ -293,6 +293,22 @@ pub(super) struct GlesTextureProgramKey {
     pub(super) external: bool,
 }
 
+pub(super) const MAX_GLES_BLUR_POOL_ENTRIES: usize = 16;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) struct BlurScratchKey {
+    pub(super) format: super::offscreen::TextureBufferFormat,
+    pub(super) width: i32,
+    pub(super) height: i32,
+}
+
+#[derive(Debug)]
+pub(super) struct BlurScratchTriple {
+    pub(super) input: super::offscreen::TextureFrameBuffer,
+    pub(super) scratch_a: super::offscreen::TextureFrameBuffer,
+    pub(super) scratch_b: super::offscreen::TextureFrameBuffer,
+}
+
 /// Programs compiled once per GLES device and shared by that device's swapchain buffers.
 #[derive(Debug)]
 pub(super) struct GlesPrograms {
@@ -301,6 +317,8 @@ pub(super) struct GlesPrograms {
     pub(super) border: RefCell<Option<Result<BorderProgram, String>>>,
     pub(super) shadow: RefCell<Option<Result<ShadowProgram, String>>>,
     pub(super) dim: RefCell<Option<Rc<GlTexture>>>,
+    pub(super) blur_targets:
+        RefCell<crate::render::BoundedLruCache<BlurScratchKey, BlurScratchTriple>>,
 }
 
 impl GlesPrograms {
@@ -311,7 +329,22 @@ impl GlesPrograms {
             border: RefCell::new(None),
             shadow: RefCell::new(None),
             dim: RefCell::new(None),
+            blur_targets: RefCell::new(crate::render::BoundedLruCache::new(
+                MAX_GLES_BLUR_POOL_ENTRIES,
+            )),
         }
+    }
+
+    pub(super) fn take_blur_scratch(&self, key: BlurScratchKey) -> Option<BlurScratchTriple> {
+        self.blur_targets.borrow_mut().remove(&key)
+    }
+
+    pub(super) fn return_blur_scratch(&self, key: BlurScratchKey, triple: BlurScratchTriple) {
+        self.blur_targets.borrow_mut().insert(key, triple);
+    }
+
+    pub(super) fn clear_blur_targets(&self) {
+        self.blur_targets.borrow_mut().clear();
     }
 
     /// Delete GL objects while this device's context is current.
@@ -331,14 +364,15 @@ impl GlesPrograms {
             unsafe { gl::DeleteProgram(program.program) };
         }
         self.dim.borrow_mut().take();
+        self.clear_blur_targets();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::rc::Rc;
+    use std::{collections::HashSet, rc::Rc};
 
-    use super::GlesPrograms;
+    use super::{super::offscreen::TextureBufferFormat, BlurScratchKey, GlesPrograms};
 
     #[test]
     fn one_device_shares_its_program_cache_across_swapchain_buffers() {
@@ -347,5 +381,27 @@ mod tests {
         let second_buffer = Rc::clone(&programs);
 
         assert!(Rc::ptr_eq(&first_buffer, &second_buffer));
+    }
+
+    #[test]
+    fn blur_scratch_key_distinguishes_format_and_dimensions() {
+        let k_rgba8 = BlurScratchKey { format: TextureBufferFormat::Rgba8, width: 100, height: 50 };
+        let k_rgba8_same =
+            BlurScratchKey { format: TextureBufferFormat::Rgba8, width: 100, height: 50 };
+        let k_rgb10 =
+            BlurScratchKey { format: TextureBufferFormat::Rgb10A2, width: 100, height: 50 };
+        let k_rgba16f =
+            BlurScratchKey { format: TextureBufferFormat::Rgba16f, width: 100, height: 50 };
+        let k_diff_w =
+            BlurScratchKey { format: TextureBufferFormat::Rgba8, width: 101, height: 50 };
+        let k_diff_h =
+            BlurScratchKey { format: TextureBufferFormat::Rgba8, width: 100, height: 51 };
+
+        assert_eq!(k_rgba8, k_rgba8_same);
+        let mut set = HashSet::new();
+        for key in [k_rgba8, k_rgba8_same, k_rgb10, k_rgba16f, k_diff_w, k_diff_h] {
+            set.insert(key);
+        }
+        assert_eq!(set.len(), 5);
     }
 }

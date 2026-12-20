@@ -13,18 +13,19 @@ use {
         offscreen::{TextureBufferFormat, TextureFrameBuffer},
         readback::read_flip_y_framebuffer,
         resources::{
-            BlurProgram, BorderProgram, EglFrameBuffer, GlesPrograms, GlesTextureProgramKey,
-            LinearBlendSlot, LinearBlendTarget, ShadowProgram, TextureProgram,
+            BlurProgram, BlurScratchKey, BlurScratchTriple, BorderProgram, EglFrameBuffer,
+            GlesPrograms, GlesTextureProgramKey, LinearBlendSlot, LinearBlendTarget, ShadowProgram,
+            TextureProgram,
         },
         sync::EGL_SYNC_NATIVE_FENCE_ANDROID,
-        RenderItem, RenderItemMask,
+        RenderItemMask,
     },
     crate::{
         drm::{FormatKind, RenderSyncMode},
         region::{DamageRegion, RectI},
         render::{
             shadow_geometry, BlurVisualStyle, EffectElement, FrameElement, OutputFrameRecipe,
-            RenderCompletion, RenderDeviceId, RenderFrame, RendererError, Texture, TextureSource,
+            RenderCompletion, RenderDeviceId, RenderFrame, RendererError, Texture,
         },
         state::RootSurfaceClip,
         transform::{Mat3, OutputPresentationTransform},
@@ -33,6 +34,31 @@ use {
 
 const TEXTURE_ATTR_POSITION: gl::Uint = 0;
 const TEXTURE_ATTR_TEXCOORD: gl::Uint = 1;
+
+struct TextureDrawRef<'a> {
+    texture: &'a dyn Texture,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    tex_transform: Mat3,
+    /// `None` means the draw is clipped only by `frame_damage ∩ output_bounds ∩ item_bounds`
+    /// (used for synthetic blend-copy, blur, and dim draws with zero `DamageRegion` clone).
+    item_damage: Option<&'a DamageRegion>,
+    blend: bool,
+    alpha: u8,
+    alpha_multiplier: u32,
+    color: Option<crate::color::ColorTransform>,
+    alpha_mode: u32,
+    yuv: Option<crate::color::YuvConversion>,
+    mask: crate::render::TextureMask,
+}
+
+enum ItemClippedDamage {
+    BoundsOnly,
+    SingleRect(RectI),
+    Multi(DamageRegion),
+}
 
 pub(super) struct GlesDraw<'a> {
     pub(super) context: Rc<EglContextHandle>,
@@ -312,12 +338,11 @@ pub(super) fn render_linear_blend(
         }
         gl::Disable(gl::SCISSOR_TEST as _);
     }
-    let elements = crate::render::blend::retarget_elements(&recipe.elements, output_tf);
     draw(Some(output_tf), TextureBufferFormat::Rgba16f, false).render_frame_elements_to_target(
         blend_fbo,
         width,
         height,
-        &elements,
+        &recipe.elements,
         projection,
         &blend_damage,
         output_transform,
@@ -334,30 +359,29 @@ pub(super) fn render_linear_blend(
             output_transform,
         );
     }
-    let copy_texture = draw(None, target_blur_format, false).borrowed_texture(blend_texture);
-    let copy = RenderItem {
-        source: crate::render::TextureSource::Texture,
-        texture: copy_texture,
+    let copy_draw = draw(None, target_blur_format, false);
+    let copy_texture = copy_draw.borrowed_texture(blend_texture);
+    let copy = TextureDrawRef {
+        texture: &copy_texture,
         x: 0,
         y: 0,
         width,
         height,
         tex_transform: Mat3::identity(),
-        damage: blend_damage.clone(),
+        item_damage: None,
         blend: true,
         alpha: u8::MAX,
         alpha_multiplier: u32::MAX,
-        color: Some(std::rc::Rc::new(crate::render::blend::encode_from_linear(output_tf))),
+        color: Some(crate::render::blend::encode_from_linear(output_tf)),
         alpha_mode: 0,
         yuv: None,
-        mask: crate::render::TextureMask::None,
-        explicit_sync: false,
+        mask: RenderItemMask::None,
     };
-    draw(None, target_blur_format, false).render_texture_elements_to_target(
+    copy_draw.render_texture_draw_items(
         framebuffer,
         width,
         height,
-        std::slice::from_ref(&copy),
+        std::iter::once(copy),
         projection,
         &blend_damage,
         output_transform,
@@ -472,8 +496,8 @@ impl GlesDraw<'_> {
         Some(texture)
     }
 
-    fn borrowed_texture(&self, name: gl::Uint) -> Rc<dyn Texture> {
-        Rc::new(GlTexture {
+    fn borrowed_texture(&self, name: gl::Uint) -> GlTexture {
+        GlTexture {
             context: None,
             image: None,
             texture: name,
@@ -484,19 +508,24 @@ impl GlesDraw<'_> {
             chroma: None,
             yuv_mode: 0,
             yuv_size: [0.0, 0.0],
-        })
+        }
     }
-    fn render_texture_elements_to_target(
+
+    fn render_texture_draw_items<'b>(
         &self,
         framebuffer_object: gl::GLuint,
         target_width: i32,
         target_height: i32,
-        items: &[RenderItem],
+        items: impl IntoIterator<Item = TextureDrawRef<'b>>,
         projection: Mat3,
         damage: &DamageRegion,
         output_transform: OutputPresentationTransform,
     ) {
-        if items.is_empty() {
+        let Some(output_bounds) = RectI::new(0, 0, target_width, target_height) else {
+            return;
+        };
+        let mut items = items.into_iter().peekable();
+        if items.peek().is_none() {
             return;
         }
         let identity = match self.texture_program() {
@@ -509,7 +538,6 @@ impl GlesDraw<'_> {
         let vertices: [f32; 16] =
             [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
         let stride = (4 * std::mem::size_of::<f32>()) as i32;
-        let output_bounds = RectI::new(0, 0, target_width, target_height);
 
         unsafe {
             gl::BindFramebuffer(gl::FRAMEBUFFER as _, framebuffer_object);
@@ -527,23 +555,51 @@ impl GlesDraw<'_> {
             let Some(item_bounds) = RectI::new(item.x, item.y, item.width, item.height) else {
                 continue;
             };
-            let clipped_damage = crate::render::clipped_element_damage(
-                damage,
-                output_bounds,
-                item_bounds,
-                &item.damage,
-            );
-            if clipped_damage.is_empty() {
-                continue;
-            }
+            let clipped_damage = match item.item_damage {
+                None => {
+                    if !damage.rects().iter().any(|r| {
+                        r.intersection(output_bounds)
+                            .and_then(|r| r.intersection(item_bounds))
+                            .is_some()
+                    }) {
+                        continue;
+                    }
+                    ItemClippedDamage::BoundsOnly
+                }
+                Some(d) if d.is_empty() => continue,
+                Some(d) if d.rects().len() == 1 => {
+                    let item_rect = d.rects()[0];
+                    if !damage.rects().iter().any(|r| {
+                        r.intersection(output_bounds)
+                            .and_then(|r| r.intersection(item_bounds))
+                            .and_then(|r| r.intersection(item_rect))
+                            .is_some()
+                    }) {
+                        continue;
+                    }
+                    ItemClippedDamage::SingleRect(item_rect)
+                }
+                Some(d) => {
+                    let clipped = crate::render::clipped_element_damage(
+                        damage,
+                        Some(output_bounds),
+                        item_bounds,
+                        d,
+                    );
+                    if clipped.is_empty() {
+                        continue;
+                    }
+                    ItemClippedDamage::Multi(clipped)
+                }
+            };
             let Some((texture_target, texture_name)) =
-                gl_texture_binding(item.texture.as_ref(), self.device_id)
+                gl_texture_binding(item.texture, self.device_id)
             else {
                 continue;
             };
             let is_external = texture_target == gl::TEXTURE_EXTERNAL_OES as gl::Enum;
             let mut key = crate::render::color_pipeline::TexturePipelineKey::from_color(
-                item.color.as_deref(),
+                item.color.as_ref(),
                 true,
             );
             key.yuv_mode = item.texture.yuv_mode();
@@ -584,7 +640,7 @@ impl GlesDraw<'_> {
                 gl::BindTexture(texture_target, texture_name);
                 bound_external |= is_external;
                 if key.yuv_mode != 0 {
-                    let Some(chroma) = gl_chroma_name(item.texture.as_ref(), self.device_id) else {
+                    let Some(chroma) = gl_chroma_name(item.texture, self.device_id) else {
                         log::error!("yuv texture is missing its chroma plane");
                         continue;
                     };
@@ -597,7 +653,7 @@ impl GlesDraw<'_> {
                     gl::Uniform1i(program.sampler_location, 0);
                     if !key.selects_current_shader() {
                         let color =
-                            crate::render::color_pipeline::color_uniforms(item.color.as_deref());
+                            crate::render::color_pipeline::color_uniforms(item.color.as_ref());
                         gl::Uniform4fv(program.color_matrix_0, 1, color.matrix[0].as_ptr());
                         gl::Uniform4fv(program.color_matrix_1, 1, color.matrix[1].as_ptr());
                         gl::Uniform4fv(program.color_matrix_2, 1, color.matrix[2].as_ptr());
@@ -790,14 +846,37 @@ impl GlesDraw<'_> {
                     vertices.as_ptr().add(2).cast(),
                 );
                 gl::Enable(gl::SCISSOR_TEST as _);
-                for rect in clipped_damage.rects() {
+                let draw_rect = |rect: RectI| {
                     gl::Scissor(
                         rect.x,
-                        scissor_y(target_height, *rect, output_transform),
+                        scissor_y(target_height, rect, output_transform),
                         rect.width,
                         rect.height,
                     );
                     gl::DrawArrays(gl::TRIANGLE_STRIP as _, 0, 4);
+                };
+                match &clipped_damage {
+                    ItemClippedDamage::BoundsOnly => {
+                        for rect in damage.rects().iter().filter_map(|r| {
+                            r.intersection(output_bounds)?.intersection(item_bounds)
+                        }) {
+                            draw_rect(rect);
+                        }
+                    }
+                    ItemClippedDamage::SingleRect(item_rect) => {
+                        for rect in damage.rects().iter().filter_map(|r| {
+                            r.intersection(output_bounds)?
+                                .intersection(item_bounds)?
+                                .intersection(*item_rect)
+                        }) {
+                            draw_rect(rect);
+                        }
+                    }
+                    ItemClippedDamage::Multi(clipped) => {
+                        for rect in clipped.rects() {
+                            draw_rect(*rect);
+                        }
+                    }
                 }
                 gl::Disable(gl::SCISSOR_TEST as _);
                 if program.program != identity.program {
@@ -873,16 +952,28 @@ impl GlesDraw<'_> {
         blur_bounds: RectI,
         blur_style: BlurVisualStyle,
         output_transform: OutputPresentationTransform,
-    ) -> Option<(TextureFrameBuffer, RectI)> {
+    ) -> Option<(BlurScratchKey, BlurScratchTriple, RectI)> {
         if blur_bounds.is_empty() {
             return None;
         }
         let copy_rect = framebuffer_rect_for_target(target_height, blur_bounds, output_transform)?;
-        let blur_input = self.allocate_blur_buffer(blur_bounds.width, blur_bounds.height)?;
+        let key = BlurScratchKey {
+            format: self.blur_format,
+            width: blur_bounds.width,
+            height: blur_bounds.height,
+        };
+        let mut triple = match self.programs.take_blur_scratch(key) {
+            Some(triple) => triple,
+            None => BlurScratchTriple {
+                input: self.allocate_blur_buffer(blur_bounds.width, blur_bounds.height)?,
+                scratch_a: self.allocate_blur_buffer(blur_bounds.width, blur_bounds.height)?,
+                scratch_b: self.allocate_blur_buffer(blur_bounds.width, blur_bounds.height)?,
+            },
+        };
         let copy_error = unsafe {
             super::drain_gl_errors();
             gl::BindFramebuffer(gl::FRAMEBUFFER as _, framebuffer_object);
-            gl::BindTexture(gl::TEXTURE_2D as _, blur_input.texture);
+            gl::BindTexture(gl::TEXTURE_2D as _, triple.input.texture);
             gl::CopyTexSubImage2D(
                 gl::TEXTURE_2D as _,
                 0,
@@ -901,19 +992,17 @@ impl GlesDraw<'_> {
             super::drain_gl_errors();
             return None;
         }
-        let mut scratch_a = self.allocate_blur_buffer(blur_bounds.width, blur_bounds.height)?;
-        let mut scratch_b = self.allocate_blur_buffer(blur_bounds.width, blur_bounds.height)?;
         self.blur_texture(
-            blur_input.texture,
-            &mut scratch_a,
-            &mut scratch_b,
+            triple.input.texture,
+            &mut triple.scratch_a,
+            &mut triple.scratch_b,
             blur_bounds.width,
             blur_bounds.height,
             blur_style.radius.max(1) as f32,
             blur_style.passes.max(1),
             output_transform,
         );
-        Some((scratch_a, blur_bounds))
+        Some((key, triple, blur_bounds))
     }
 
     fn blur_texture(
@@ -1112,18 +1201,37 @@ impl GlesDraw<'_> {
                     {
                         next_index += 1;
                     }
-                    let batch: Vec<_> = elements[batch_start..next_index]
-                        .iter()
-                        .filter_map(|element| match element {
-                            FrameElement::Texture { element, .. } => Some(element.clone()),
-                            FrameElement::Effect { .. } => None,
-                        })
-                        .collect();
-                    self.render_texture_elements_to_target(
+                    self.render_texture_draw_items(
                         framebuffer_object,
                         target_width,
                         target_height,
-                        &batch,
+                        elements[batch_start..next_index].iter().filter_map(
+                            |element| match element {
+                                FrameElement::Texture { element, .. } => Some(TextureDrawRef {
+                                    texture: element.texture.as_ref(),
+                                    x: element.x,
+                                    y: element.y,
+                                    width: element.width,
+                                    height: element.height,
+                                    tex_transform: element.tex_transform,
+                                    item_damage: Some(&element.damage),
+                                    blend: element.blend,
+                                    alpha: element.alpha,
+                                    alpha_multiplier: element.alpha_multiplier,
+                                    color: match self.linear_blend {
+                                        Some(output_tf) => crate::render::blend::retarget_color(
+                                            element.color.as_deref().copied(),
+                                            output_tf,
+                                        ),
+                                        None => element.color.as_deref().copied(),
+                                    },
+                                    alpha_mode: element.alpha_mode,
+                                    yuv: element.yuv,
+                                    mask: element.mask.clone(),
+                                }),
+                                FrameElement::Effect { .. } => None,
+                            },
+                        ),
                         projection,
                         damage,
                         output_transform,
@@ -1153,17 +1261,14 @@ impl GlesDraw<'_> {
                             else {
                                 continue;
                             };
-                            if crate::render::clipped_element_damage(
-                                damage,
-                                Some(target_bounds),
-                                visible_outer,
-                                &DamageRegion::from_rect(visible_outer),
-                            )
-                            .is_empty()
-                            {
+                            if !damage.rects().iter().any(|d| {
+                                d.intersection(target_bounds)
+                                    .and_then(|r| r.intersection(visible_outer))
+                                    .is_some()
+                            }) {
                                 continue;
                             }
-                            let Some((texture, blur_bounds)) = self.build_blurred_backdrop(
+                            let Some((key, triple, blur_bounds)) = self.build_blurred_backdrop(
                                 framebuffer_object,
                                 target_height,
                                 blur_bounds,
@@ -1172,15 +1277,15 @@ impl GlesDraw<'_> {
                             ) else {
                                 continue;
                             };
-                            let item = RenderItem {
-                                source: TextureSource::Texture,
-                                texture: self.borrowed_texture(texture.texture),
+                            let borrowed = self.borrowed_texture(triple.scratch_a.texture);
+                            let item = TextureDrawRef {
+                                texture: &borrowed,
                                 x: blur_bounds.x,
                                 y: blur_bounds.y,
                                 width: blur_bounds.width,
                                 height: blur_bounds.height,
                                 tex_transform: Mat3::identity(),
-                                damage: damage.clone(),
+                                item_damage: None,
                                 blend: true,
                                 alpha: *alpha,
                                 alpha_multiplier: u32::MAX,
@@ -1207,17 +1312,17 @@ impl GlesDraw<'_> {
                                         ),
                                     },
                                 },
-                                explicit_sync: false,
                             };
-                            self.render_texture_elements_to_target(
+                            self.render_texture_draw_items(
                                 framebuffer_object,
                                 target_width,
                                 target_height,
-                                &[item],
+                                std::iter::once(item),
                                 projection,
                                 damage,
                                 output_transform,
                             );
+                            self.programs.return_blur_scratch(key, triple);
                         }
                         EffectElement::WindowBorder { ring, gradient, alpha } => {
                             self.render_border_element_to_target(
@@ -1266,24 +1371,21 @@ impl GlesDraw<'_> {
                                     let r = rect
                                         .intersection(region.bounds)
                                         .and_then(|r| r.intersection(blur_bounds))?;
-                                    if crate::render::clipped_element_damage(
-                                        damage,
-                                        Some(target_bounds),
-                                        r,
-                                        &DamageRegion::from_rect(r),
-                                    )
-                                    .is_empty()
-                                    {
-                                        None
-                                    } else {
-                                        Some(r)
-                                    }
+                                    damage
+                                        .rects()
+                                        .iter()
+                                        .any(|d| {
+                                            d.intersection(target_bounds)
+                                                .and_then(|d| d.intersection(r))
+                                                .is_some()
+                                        })
+                                        .then_some(r)
                                 })
                                 .collect();
                             if surviving.is_empty() {
                                 continue;
                             }
-                            let Some((blurred, blur_bounds)) = self.build_blurred_backdrop(
+                            let Some((key, triple, blur_bounds)) = self.build_blurred_backdrop(
                                 framebuffer_object,
                                 target_height,
                                 blur_bounds,
@@ -1292,12 +1394,13 @@ impl GlesDraw<'_> {
                             ) else {
                                 continue;
                             };
-                            let texture = self.borrowed_texture(blurred.texture);
-                            let items: Vec<_> = surviving
-                                .into_iter()
-                                .map(|rect| RenderItem {
-                                    source: TextureSource::Texture,
-                                    texture: Rc::clone(&texture),
+                            let borrowed = self.borrowed_texture(triple.scratch_a.texture);
+                            self.render_texture_draw_items(
+                                framebuffer_object,
+                                target_width,
+                                target_height,
+                                surviving.iter().copied().map(|rect| TextureDrawRef {
+                                    texture: &borrowed,
                                     x: rect.x,
                                     y: rect.y,
                                     width: rect.width,
@@ -1306,7 +1409,7 @@ impl GlesDraw<'_> {
                                         blur_bounds,
                                         rect,
                                     ),
-                                    damage: DamageRegion::from_rect(rect),
+                                    item_damage: None,
                                     blend: true,
                                     alpha: *alpha,
                                     alpha_multiplier: u32::MAX,
@@ -1314,32 +1417,25 @@ impl GlesDraw<'_> {
                                     alpha_mode: 0,
                                     yuv: None,
                                     mask: RenderItemMask::None,
-                                    explicit_sync: false,
-                                })
-                                .collect();
-                            self.render_texture_elements_to_target(
-                                framebuffer_object,
-                                target_width,
-                                target_height,
-                                &items,
+                                }),
                                 projection,
                                 damage,
                                 output_transform,
                             );
+                            self.programs.return_blur_scratch(key, triple);
                         }
                         EffectElement::DimOverlay { clip, alpha } => {
                             let Some(texture) = self.dim_texture() else {
                                 continue;
                             };
-                            let item = RenderItem {
-                                source: TextureSource::Texture,
-                                texture,
+                            let item = TextureDrawRef {
+                                texture: texture.as_ref(),
                                 x: clip.outer_rect.x,
                                 y: clip.outer_rect.y,
                                 width: clip.outer_rect.width,
                                 height: clip.outer_rect.height,
                                 tex_transform: Mat3::identity(),
-                                damage: damage.clone(),
+                                item_damage: None,
                                 blend: true,
                                 alpha: *alpha,
                                 alpha_multiplier: u32::MAX,
@@ -1359,13 +1455,12 @@ impl GlesDraw<'_> {
                                         clip.rounding_power,
                                     ),
                                 },
-                                explicit_sync: false,
                             };
-                            self.render_texture_elements_to_target(
+                            self.render_texture_draw_items(
                                 framebuffer_object,
                                 target_width,
                                 target_height,
-                                &[item],
+                                std::iter::once(item),
                                 projection,
                                 damage,
                                 output_transform,
@@ -1390,13 +1485,14 @@ impl GlesDraw<'_> {
         alpha: u8,
     ) {
         let bounds = ring.outer.outer_rect;
-        let mut clipped_damage = damage.clone();
         let Some(output_bounds) = RectI::new(0, 0, target_width, target_height) else {
             return;
         };
-        clipped_damage.intersect_rect(output_bounds);
-        clipped_damage.intersect_rect(bounds);
-        if clipped_damage.is_empty() {
+        if !damage.rects().iter().any(|r| {
+            r.intersection(output_bounds)
+                .and_then(|r| r.intersection(bounds))
+                .is_some()
+        }) {
             return;
         }
 
@@ -1472,10 +1568,14 @@ impl GlesDraw<'_> {
                 vertices.as_ptr().cast(),
             );
             gl::Enable(gl::SCISSOR_TEST as _);
-            for rect in clipped_damage.rects() {
+            for rect in damage
+                .rects()
+                .iter()
+                .filter_map(|r| r.intersection(output_bounds)?.intersection(bounds))
+            {
                 gl::Scissor(
                     rect.x,
-                    scissor_y(target_height, *rect, output_transform),
+                    scissor_y(target_height, rect, output_transform),
                     rect.width,
                     rect.height,
                 );
@@ -1505,13 +1605,14 @@ impl GlesDraw<'_> {
         };
         let bounds = shadow_geometry.bounds;
 
-        let mut clipped_damage = damage.clone();
         let Some(output_bounds) = RectI::new(0, 0, target_width, target_height) else {
             return;
         };
-        clipped_damage.intersect_rect(output_bounds);
-        clipped_damage.intersect_rect(bounds);
-        if clipped_damage.is_empty() {
+        if !damage.rects().iter().any(|r| {
+            r.intersection(output_bounds)
+                .and_then(|r| r.intersection(bounds))
+                .is_some()
+        }) {
             return;
         }
 
@@ -1564,10 +1665,14 @@ impl GlesDraw<'_> {
                 vertices.as_ptr().cast(),
             );
             gl::Enable(gl::SCISSOR_TEST as _);
-            for rect in clipped_damage.rects() {
+            for rect in damage
+                .rects()
+                .iter()
+                .filter_map(|r| r.intersection(output_bounds)?.intersection(bounds))
+            {
                 gl::Scissor(
                     rect.x,
-                    scissor_y(target_height, *rect, output_transform),
+                    scissor_y(target_height, rect, output_transform),
                     rect.width,
                     rect.height,
                 );

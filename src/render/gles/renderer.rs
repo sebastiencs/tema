@@ -88,6 +88,7 @@ impl GlesRenderer {
     fn clear_caches(&mut self) {
         self.dmabuf_textures.clear();
         self.shm_textures.clear();
+        self.context.programs.clear_blur_targets();
     }
 
     fn check_and_bind(&mut self, fallback: RendererError) -> Result<(), RendererError> {

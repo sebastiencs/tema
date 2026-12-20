@@ -7,7 +7,7 @@ use {
     crate::render::RenderDeviceId,
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum TextureBufferFormat {
     Rgba8,
     Rgb10A2,
