@@ -5,11 +5,11 @@ use crate::{
         Client, ClientAction, ClientDispatcher, DataSourceClientEvent, EventWriter, RawRequest,
         Resolved,
     },
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{wl_data_device_manager, wl_data_source, WaylandId, WlDataSourceId},
     runner::Dispatcher,
     seat,
-    state::{GrabbedObject, SelectionSourceState, State},
+    state::{SelectionSourceState, State},
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -136,13 +136,13 @@ impl WlDataSource {
     }
 }
 
-impl Object for WlDataSource {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WlDataSource {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -151,12 +151,17 @@ impl Object for WlDataSource {
         use wl_data_source::Request::*;
 
         match client.parse::<Self>(req, dispatcher)? {
-            Offer { mime_type } => self.offer(mime_type),
+            Offer { mime_type } => this.ref_mut(state).offer(mime_type),
             Destroy => {
-                let drag = self.toplevel_drag();
-                destroy_source(client, state, dispatcher, self.id)?;
+                let drag = this.rref(state).toplevel_drag();
+                destroy_source(client, state, dispatcher, this.wayland_id())?;
                 clear_drag_source(state, drag);
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             SetActions { dnd_actions } => {
                 const VALID_MASK: u32 = wl_data_device_manager::DndAction::Copy as u32
@@ -165,39 +170,50 @@ impl Object for WlDataSource {
                 if dnd_actions & !VALID_MASK != 0 {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_data_source::Error::InvalidActionMask as u32,
                         "invalid drag-and-drop action mask",
                     );
                     return Ok(());
                 }
-                if self.used != SourceUse::Unused || self.dnd_actions != 0 {
+                let (used, current_actions) = {
+                    let source = this.rref(state);
+                    (source.used, source.dnd_actions)
+                };
+                if used != SourceUse::Unused || current_actions != 0 {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_data_source::Error::InvalidSource as u32,
                         "wl_data_source.set_actions must happen exactly once before start_drag",
                     );
                     return Ok(());
                 }
-                self.dnd_actions = dnd_actions;
+                this.ref_mut(state).dnd_actions = dnd_actions;
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        let drag = self.toplevel_drag();
-        let _ =
-            clear_selection_source(client, state, dispatcher, self.id, Some(client.client_id()));
+        let drag = this.rref(state).toplevel_drag();
+        let _ = clear_selection_source(
+            client,
+            state,
+            dispatcher,
+            this.wayland_id(),
+            Some(client.client_id()),
+        );
         clear_drag_source(state, drag);
     }
 }
+
+crate::object::impl_object_for_wayland!(WlDataSource);
 
 fn clear_drag_source(
     state: &mut State,

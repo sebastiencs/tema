@@ -8,13 +8,13 @@
 
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_display, zwlr_data_control_device_v1, WaylandId, WlSeatId, ZwlrDataControlDeviceV1Id,
         ZwlrDataControlOfferV1Id, ZwlrDataControlSourceV1Id,
     },
     seats::SeatId,
-    state::{GrabbedObject, PrimarySelectionSourceState, SelectionSourceState, State},
+    state::{PrimarySelectionSourceState, SelectionSourceState, State},
     wayland_objects::{
         wl_display::WlDisplay, zwlr_data_control_offer_v1::inert_data_control_offer,
     },
@@ -140,13 +140,13 @@ impl ZwlrDataControlDeviceV1 {
     }
 }
 
-impl Object for ZwlrDataControlDeviceV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwlrDataControlDeviceV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -156,21 +156,18 @@ impl Object for ZwlrDataControlDeviceV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             SetSelection { source } => {
-                if self.inert {
+                if this.rref(state).inert {
                     return Ok(());
                 }
-                set_selection(&mut self, client, state, dispatcher, source)?;
+                set_selection(this, client, state, dispatcher, source)?;
             }
             Destroy => {
-                let device_id = self.id;
-                let seat = self.seat;
-                let offer = self.selection_offer.take();
-                let primary_offer = self.primary_offer.take();
-                drop(self);
-                if let Some(device) = client.resolve(device_id, state) {
-                    if let Some(seat_state) = state.seats.get_mut(seat) {
-                        seat_state.unregister_data_control_device(device);
-                    }
+                let (seat, offer, primary_offer) = {
+                    let device = this.ref_mut(state);
+                    (device.seat, device.selection_offer.take(), device.primary_offer.take())
+                };
+                if let Some(seat_state) = state.seats.get_mut(seat) {
+                    seat_state.unregister_data_control_device(this);
                 }
                 if let Some(offer) = offer {
                     inert_data_control_offer(offer, state);
@@ -178,49 +175,59 @@ impl Object for ZwlrDataControlDeviceV1 {
                 if let Some(offer) = primary_offer {
                     inert_data_control_offer(offer, state);
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, device_id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             SetPrimarySelection { source } => {
-                if self.version < zwlr_data_control_device_v1::SET_PRIMARY_SELECTION_SINCE {
+                let (version, inert) = {
+                    let device = this.rref(state);
+                    (device.version, device.inert)
+                };
+                if version < zwlr_data_control_device_v1::SET_PRIMARY_SELECTION_SINCE {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_display::Error::InvalidMethod as u32,
                         "zwlr_data_control_device_v1.set_primary_selection requires version 2",
                     );
                     return Ok(());
                 }
-                if self.inert {
+                if inert {
                     return Ok(());
                 }
-                set_primary_selection(&mut self, client, state, dispatcher, source)?;
+                set_primary_selection(this, client, state, dispatcher, source)?;
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        this: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        if let Some(device) = client.resolve(self.id, state) {
-            if let Some(seat_state) = state.seats.get_mut(self.seat) {
-                seat_state.unregister_data_control_device(device);
-            }
+        let seat = this.rref(state).seat;
+        if let Some(seat_state) = state.seats.get_mut(seat) {
+            seat_state.unregister_data_control_device(this);
         }
     }
 }
 
+crate::object::impl_object_for_wayland!(ZwlrDataControlDeviceV1);
+
 fn set_selection(
-    device: &mut GrabbedObject<ZwlrDataControlDeviceV1>,
+    device_id: Resolved<ZwlrDataControlDeviceV1Id>,
     client: &mut Client,
     state: &mut State,
     dispatcher: &mut ClientDispatcher,
     source: ZwlrDataControlSourceV1Id,
 ) -> RequestResult {
-    let seat = device.seat();
+    let seat = device_id.rref(state).seat();
     if !state.seats.contains(seat) {
         return Ok(());
     }
@@ -228,13 +235,13 @@ fn set_selection(
         None
     } else {
         let source = client.resolve_or_disconnect(source, state, dispatcher)?;
-        let Some(mut source_obj) = source.try_ref_mut(state) else {
+        let Some(source_obj) = source.try_ref_mut(state) else {
             return Ok(());
         };
         if !source_obj.try_use() {
             client.protocol_violation_disconnect(
                 dispatcher,
-                device.id.into(),
+                device_id.wayland_id().into(),
                 zwlr_data_control_device_v1::Error::UsedSource as u32,
                 "zwlr_data_control_source_v1 used more than once",
             );
@@ -253,13 +260,13 @@ fn set_selection(
 }
 
 fn set_primary_selection(
-    device: &mut GrabbedObject<ZwlrDataControlDeviceV1>,
+    device_id: Resolved<ZwlrDataControlDeviceV1Id>,
     client: &mut Client,
     state: &mut State,
     dispatcher: &mut ClientDispatcher,
     source: ZwlrDataControlSourceV1Id,
 ) -> RequestResult {
-    let seat = device.seat();
+    let seat = device_id.rref(state).seat();
     if !state.seats.contains(seat) {
         return Ok(());
     }
@@ -267,13 +274,13 @@ fn set_primary_selection(
         None
     } else {
         let source = client.resolve_or_disconnect(source, state, dispatcher)?;
-        let Some(mut source_obj) = source.try_ref_mut(state) else {
+        let Some(source_obj) = source.try_ref_mut(state) else {
             return Ok(());
         };
         if !source_obj.try_use() {
             client.protocol_violation_disconnect(
                 dispatcher,
-                device.id.into(),
+                device_id.wayland_id().into(),
                 zwlr_data_control_device_v1::Error::UsedSource as u32,
                 "zwlr_data_control_source_v1 used more than once",
             );
@@ -385,9 +392,8 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client
-            .grab_object(ZwlrDataControlManagerV1Id::from(20), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ZwlrDataControlManagerV1Id::from(20),
                 &mut state,
                 ids(ZwlrDataControlManagerV1Id::from(20), 1, &[30, 10]),
                 &mut client_dispatcher,
@@ -434,9 +440,8 @@ mod tests {
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         for (device, seat) in [(30, 10), (31, 11)] {
             client
-                .grab_object(ZwlrDataControlManagerV1Id::from(20), &mut state)
-                .on(
-                    &mut client,
+                .dispatch_request_for_tests(
+                    ZwlrDataControlManagerV1Id::from(20),
                     &mut state,
                     ids(ZwlrDataControlManagerV1Id::from(20), 1, &[device, seat]),
                     &mut client_dispatcher,
@@ -453,9 +458,8 @@ mod tests {
         client.insert_object(&mut state, ZwlrDataControlSourceV1::new(source_id, 2));
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client
-            .grab_object(ZwlrDataControlDeviceV1Id::from(31), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ZwlrDataControlDeviceV1Id::from(31),
                 &mut state,
                 ids(ZwlrDataControlDeviceV1Id::from(31), 0, &[40]),
                 &mut client_dispatcher,
@@ -526,27 +530,24 @@ mod tests {
         {
             let mut client_dispatcher = clipboard.test_dispatcher(&mut dispatcher);
             clipboard
-                .grab_object(ZwlrDataControlSourceV1Id::from(60), &mut state)
-                .on(
-                    &mut clipboard,
+                .dispatch_request_for_tests(
+                    ZwlrDataControlSourceV1Id::from(60),
                     &mut state,
                     offer_mime(ZwlrDataControlSourceV1Id::from(60), "text/plain"),
                     &mut client_dispatcher,
                 )
                 .unwrap();
             clipboard
-                .grab_object(ZwlrDataControlManagerV1Id::from(20), &mut state)
-                .on(
-                    &mut clipboard,
+                .dispatch_request_for_tests(
+                    ZwlrDataControlManagerV1Id::from(20),
                     &mut state,
                     ids(ZwlrDataControlManagerV1Id::from(20), 1, &[30, 10]),
                     &mut client_dispatcher,
                 )
                 .unwrap();
             clipboard
-                .grab_object(ZwlrDataControlDeviceV1Id::from(30), &mut state)
-                .on(
-                    &mut clipboard,
+                .dispatch_request_for_tests(
+                    ZwlrDataControlDeviceV1Id::from(30),
                     &mut state,
                     ids(ZwlrDataControlDeviceV1Id::from(30), 0, &[60]),
                     &mut client_dispatcher,
@@ -586,9 +587,8 @@ mod tests {
             .unwrap();
         let mut focused_dispatcher = focused.test_dispatcher(&mut dispatcher);
         focused
-            .grab_object(wl_offer.wayland_id(), &mut state)
-            .on(
-                &mut focused,
+            .dispatch_request_for_tests(
+                wl_offer.wayland_id(),
                 &mut state,
                 receive(wl_offer.wayland_id(), 1, "text/plain", dev_null()),
                 &mut focused_dispatcher,
@@ -634,18 +634,16 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client
-            .grab_object(ZwlrDataControlDeviceV1Id::from(30), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ZwlrDataControlDeviceV1Id::from(30),
                 &mut state,
                 ids(ZwlrDataControlDeviceV1Id::from(30), 0, &[60]),
                 &mut client_dispatcher,
             )
             .unwrap();
         client
-            .grab_object(ZwlrDataControlDeviceV1Id::from(30), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ZwlrDataControlDeviceV1Id::from(30),
                 &mut state,
                 ids(ZwlrDataControlDeviceV1Id::from(30), 0, &[60]),
                 &mut client_dispatcher,
@@ -674,18 +672,16 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client
-            .grab_object(ZwlrDataControlDeviceV1Id::from(30), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ZwlrDataControlDeviceV1Id::from(30),
                 &mut state,
                 ids(ZwlrDataControlDeviceV1Id::from(30), 0, &[60]),
                 &mut client_dispatcher,
             )
             .unwrap();
         client
-            .grab_object(ZwlrDataControlSourceV1Id::from(60), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ZwlrDataControlSourceV1Id::from(60),
                 &mut state,
                 offer_mime(ZwlrDataControlSourceV1Id::from(60), "text/plain"),
                 &mut client_dispatcher,
@@ -710,9 +706,8 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client
-            .grab_object(ZwlrDataControlDeviceV1Id::from(30), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ZwlrDataControlDeviceV1Id::from(30),
                 &mut state,
                 ids(ZwlrDataControlDeviceV1Id::from(30), 2, &[0]),
                 &mut client_dispatcher,
@@ -730,9 +725,8 @@ mod tests {
     ) {
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client
-            .grab_object(ZwlrDataControlManagerV1Id::from(20), state)
-            .on(
-                client,
+            .dispatch_request_for_tests(
+                ZwlrDataControlManagerV1Id::from(20),
                 state,
                 ids(ZwlrDataControlManagerV1Id::from(20), 1, &[device, seat]),
                 &mut client_dispatcher,
@@ -831,9 +825,8 @@ mod tests {
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             client
-                .grab_object(ZwlrDataControlManagerV1Id::from(20), &mut state)
-                .on(
-                    &mut client,
+                .dispatch_request_for_tests(
+                    ZwlrDataControlManagerV1Id::from(20),
                     &mut state,
                     ids(ZwlrDataControlManagerV1Id::from(20), 1, &[30, 10]),
                     &mut client_dispatcher,
@@ -879,18 +872,16 @@ mod tests {
             let mut setup = Dispatcher::default();
             let mut client_dispatcher = clipboard.test_dispatcher(&mut setup);
             clipboard
-                .grab_object(ZwlrDataControlSourceV1Id::from(60), &mut state)
-                .on(
-                    &mut clipboard,
+                .dispatch_request_for_tests(
+                    ZwlrDataControlSourceV1Id::from(60),
                     &mut state,
                     offer_mime(ZwlrDataControlSourceV1Id::from(60), "text/plain"),
                     &mut client_dispatcher,
                 )
                 .unwrap();
             clipboard
-                .grab_object(ZwlrDataControlManagerV1Id::from(20), &mut state)
-                .on(
-                    &mut clipboard,
+                .dispatch_request_for_tests(
+                    ZwlrDataControlManagerV1Id::from(20),
                     &mut state,
                     ids(ZwlrDataControlManagerV1Id::from(20), 1, &[30, 10]),
                     &mut client_dispatcher,
@@ -951,9 +942,8 @@ mod tests {
         {
             let mut client_dispatcher = clipboard.test_dispatcher(&mut dispatcher);
             clipboard
-                .grab_object(ZwlrDataControlDeviceV1Id::from(30), &mut state)
-                .on(
-                    &mut clipboard,
+                .dispatch_request_for_tests(
+                    ZwlrDataControlDeviceV1Id::from(30),
                     &mut state,
                     ids(ZwlrDataControlDeviceV1Id::from(30), 2, &[60]),
                     &mut client_dispatcher,
@@ -1023,18 +1013,16 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client
-            .grab_object(ZwlrDataControlDeviceV1Id::from(30), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ZwlrDataControlDeviceV1Id::from(30),
                 &mut state,
                 ids(ZwlrDataControlDeviceV1Id::from(30), 0, &[60]),
                 &mut client_dispatcher,
             )
             .unwrap();
         client
-            .grab_object(ZwlrDataControlDeviceV1Id::from(30), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ZwlrDataControlDeviceV1Id::from(30),
                 &mut state,
                 ids(ZwlrDataControlDeviceV1Id::from(30), 2, &[60]),
                 &mut client_dispatcher,
@@ -1085,9 +1073,8 @@ mod tests {
         {
             let mut client_dispatcher = clipboard.test_dispatcher(&mut dispatcher);
             clipboard
-                .grab_object(ZwlrDataControlDeviceV1Id::from(30), &mut state)
-                .on(
-                    &mut clipboard,
+                .dispatch_request_for_tests(
+                    ZwlrDataControlDeviceV1Id::from(30),
                     &mut state,
                     ids(ZwlrDataControlDeviceV1Id::from(30), 2, &[60]),
                     &mut client_dispatcher,
@@ -1101,14 +1088,13 @@ mod tests {
             .record_client_serial(app.client_id(), serial);
         {
             let mut client_dispatcher = app.test_dispatcher(&mut dispatcher);
-            app.grab_object(ZwpPrimarySelectionDeviceV1Id::from(30), &mut state)
-                .on(
-                    &mut app,
-                    &mut state,
-                    ids(ZwpPrimarySelectionDeviceV1Id::from(30), 0, &[70, serial]),
-                    &mut client_dispatcher,
-                )
-                .unwrap();
+            app.dispatch_request_for_tests(
+                ZwpPrimarySelectionDeviceV1Id::from(30),
+                &mut state,
+                ids(ZwpPrimarySelectionDeviceV1Id::from(30), 0, &[70, serial]),
+                &mut client_dispatcher,
+            )
+            .unwrap();
         }
         assert!(matches!(
             state.seats.seat0.primary_selection_source(),
@@ -1121,14 +1107,13 @@ mod tests {
             .record_client_serial(app.client_id(), newer);
         {
             let mut client_dispatcher = app.test_dispatcher(&mut dispatcher);
-            app.grab_object(ZwpPrimarySelectionDeviceV1Id::from(30), &mut state)
-                .on(
-                    &mut app,
-                    &mut state,
-                    ids(ZwpPrimarySelectionDeviceV1Id::from(30), 0, &[70, newer]),
-                    &mut client_dispatcher,
-                )
-                .unwrap();
+            app.dispatch_request_for_tests(
+                ZwpPrimarySelectionDeviceV1Id::from(30),
+                &mut state,
+                ids(ZwpPrimarySelectionDeviceV1Id::from(30), 0, &[70, newer]),
+                &mut client_dispatcher,
+            )
+            .unwrap();
         }
         assert!(matches!(
             state.seats.seat0.primary_selection_source(),
@@ -1156,9 +1141,8 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client
-            .grab_object(ZwlrDataControlDeviceV1Id::from(30), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ZwlrDataControlDeviceV1Id::from(30),
                 &mut state,
                 ids(ZwlrDataControlDeviceV1Id::from(30), 2, &[60]),
                 &mut client_dispatcher,
@@ -1166,9 +1150,8 @@ mod tests {
             .unwrap();
         let first = state.seats.seat0.primary_selection_serial();
         client
-            .grab_object(ZwlrDataControlDeviceV1Id::from(30), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ZwlrDataControlDeviceV1Id::from(30),
                 &mut state,
                 ids(ZwlrDataControlDeviceV1Id::from(30), 2, &[0]),
                 &mut client_dispatcher,
@@ -1196,36 +1179,32 @@ mod tests {
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             client
-                .grab_object(ZwlrDataControlSourceV1Id::from(60), &mut state)
-                .on(
-                    &mut client,
+                .dispatch_request_for_tests(
+                    ZwlrDataControlSourceV1Id::from(60),
                     &mut state,
                     offer_mime(ZwlrDataControlSourceV1Id::from(60), "text/plain"),
                     &mut client_dispatcher,
                 )
                 .unwrap();
             client
-                .grab_object(ZwlrDataControlDeviceV1Id::from(30), &mut state)
-                .on(
-                    &mut client,
+                .dispatch_request_for_tests(
+                    ZwlrDataControlDeviceV1Id::from(30),
                     &mut state,
                     ids(ZwlrDataControlDeviceV1Id::from(30), 0, &[60]),
                     &mut client_dispatcher,
                 )
                 .unwrap();
             client
-                .grab_object(ZwlrDataControlSourceV1Id::from(61), &mut state)
-                .on(
-                    &mut client,
+                .dispatch_request_for_tests(
+                    ZwlrDataControlSourceV1Id::from(61),
                     &mut state,
                     offer_mime(ZwlrDataControlSourceV1Id::from(61), "text/html"),
                     &mut client_dispatcher,
                 )
                 .unwrap();
             client
-                .grab_object(ZwlrDataControlDeviceV1Id::from(30), &mut state)
-                .on(
-                    &mut client,
+                .dispatch_request_for_tests(
+                    ZwlrDataControlDeviceV1Id::from(30),
                     &mut state,
                     ids(ZwlrDataControlDeviceV1Id::from(30), 0, &[61]),
                     &mut client_dispatcher,
@@ -1258,9 +1237,8 @@ mod tests {
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             client
-                .grab_object(previous_offer.wayland_id(), &mut state)
-                .on(
-                    &mut client,
+                .dispatch_request_for_tests(
+                    previous_offer.wayland_id(),
                     &mut state,
                     ids(previous_offer.wayland_id(), 1, &[]),
                     &mut client_dispatcher,
@@ -1343,14 +1321,13 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         {
             let mut client_dispatcher = app.test_dispatcher(&mut dispatcher);
-            app.grab_object(WlDataDeviceId::from(50), &mut state)
-                .on(
-                    &mut app,
-                    &mut state,
-                    ids(WlDataDeviceId::from(50), 1, &[61, 7]),
-                    &mut client_dispatcher,
-                )
-                .unwrap();
+            app.dispatch_request_for_tests(
+                WlDataDeviceId::from(50),
+                &mut state,
+                ids(WlDataDeviceId::from(50), 1, &[61, 7]),
+                &mut client_dispatcher,
+            )
+            .unwrap();
         }
         assert!(dispatcher.test_has_queued_action_for(
             clipboard.client_id(),
@@ -1403,19 +1380,17 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         {
             let mut client_dispatcher = app.test_dispatcher(&mut dispatcher);
-            app.grab_object(WlDataDeviceId::from(50), &mut state)
-                .on(
-                    &mut app,
-                    &mut state,
-                    ids(WlDataDeviceId::from(50), 1, &[61, 7]),
-                    &mut client_dispatcher,
-                )
-                .unwrap();
+            app.dispatch_request_for_tests(
+                WlDataDeviceId::from(50),
+                &mut state,
+                ids(WlDataDeviceId::from(50), 1, &[61, 7]),
+                &mut client_dispatcher,
+            )
+            .unwrap();
             let mut client_dispatcher = clipboard.test_dispatcher(&mut dispatcher);
             clipboard
-                .grab_object(ZwlrDataControlDeviceV1Id::from(30), &mut state)
-                .on(
-                    &mut clipboard,
+                .dispatch_request_for_tests(
+                    ZwlrDataControlDeviceV1Id::from(30),
                     &mut state,
                     ids(ZwlrDataControlDeviceV1Id::from(30), 0, &[60]),
                     &mut client_dispatcher,
@@ -1459,9 +1434,8 @@ mod tests {
         {
             let mut client_dispatcher = clipboard.test_dispatcher(&mut dispatcher);
             clipboard
-                .grab_object(ZwlrDataControlDeviceV1Id::from(30), &mut state)
-                .on(
-                    &mut clipboard,
+                .dispatch_request_for_tests(
+                    ZwlrDataControlDeviceV1Id::from(30),
                     &mut state,
                     ids(ZwlrDataControlDeviceV1Id::from(30), 0, &[60]),
                     &mut client_dispatcher,
@@ -1475,14 +1449,13 @@ mod tests {
             .record_client_serial(app.client_id(), serial);
         {
             let mut client_dispatcher = app.test_dispatcher(&mut dispatcher);
-            app.grab_object(WlDataDeviceId::from(50), &mut state)
-                .on(
-                    &mut app,
-                    &mut state,
-                    ids(WlDataDeviceId::from(50), 1, &[61, serial]),
-                    &mut client_dispatcher,
-                )
-                .unwrap();
+            app.dispatch_request_for_tests(
+                WlDataDeviceId::from(50),
+                &mut state,
+                ids(WlDataDeviceId::from(50), 1, &[61, serial]),
+                &mut client_dispatcher,
+            )
+            .unwrap();
         }
         assert!(dispatcher.test_has_queued_action_for(
             clipboard.client_id(),
@@ -1525,14 +1498,13 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         {
             let mut client_dispatcher = app.test_dispatcher(&mut dispatcher);
-            app.grab_object(ZwpPrimarySelectionDeviceV1Id::from(30), &mut state)
-                .on(
-                    &mut app,
-                    &mut state,
-                    ids(ZwpPrimarySelectionDeviceV1Id::from(30), 0, &[70, 10]),
-                    &mut client_dispatcher,
-                )
-                .unwrap();
+            app.dispatch_request_for_tests(
+                ZwpPrimarySelectionDeviceV1Id::from(30),
+                &mut state,
+                ids(ZwpPrimarySelectionDeviceV1Id::from(30), 0, &[70, 10]),
+                &mut client_dispatcher,
+            )
+            .unwrap();
         }
         version_one
             .process(
@@ -1596,19 +1568,17 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         {
             let mut client_dispatcher = app.test_dispatcher(&mut dispatcher);
-            app.grab_object(ZwpPrimarySelectionDeviceV1Id::from(30), &mut state)
-                .on(
-                    &mut app,
-                    &mut state,
-                    ids(ZwpPrimarySelectionDeviceV1Id::from(30), 0, &[70, 10]),
-                    &mut client_dispatcher,
-                )
-                .unwrap();
+            app.dispatch_request_for_tests(
+                ZwpPrimarySelectionDeviceV1Id::from(30),
+                &mut state,
+                ids(ZwpPrimarySelectionDeviceV1Id::from(30), 0, &[70, 10]),
+                &mut client_dispatcher,
+            )
+            .unwrap();
             let mut client_dispatcher = clipboard.test_dispatcher(&mut dispatcher);
             clipboard
-                .grab_object(ZwlrDataControlDeviceV1Id::from(30), &mut state)
-                .on(
-                    &mut clipboard,
+                .dispatch_request_for_tests(
+                    ZwlrDataControlDeviceV1Id::from(30),
                     &mut state,
                     ids(ZwlrDataControlDeviceV1Id::from(30), 2, &[60]),
                     &mut client_dispatcher,
@@ -1658,9 +1628,8 @@ mod tests {
             let mut setup = Dispatcher::default();
             let mut client_dispatcher = owner.test_dispatcher(&mut setup);
             owner
-                .grab_object(ZwlrDataControlDeviceV1Id::from(30), &mut state)
-                .on(
-                    &mut owner,
+                .dispatch_request_for_tests(
+                    ZwlrDataControlDeviceV1Id::from(30),
                     &mut state,
                     ids(ZwlrDataControlDeviceV1Id::from(30), 0, &[60]),
                     &mut client_dispatcher,
@@ -1670,9 +1639,11 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         {
             let mut client_dispatcher = owner.test_dispatcher(&mut dispatcher);
-            owner
-                .grab_object(ZwlrDataControlSourceV1Id::from(60), &mut state)
-                .on_client_disconnect(&mut owner, &mut state, &mut client_dispatcher);
+            owner.dispatch_disconnect_for_tests(
+                ZwlrDataControlSourceV1Id::from(60),
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
         assert!(state.seats.seat0.selection_source().is_none());
         assert!(dispatcher.test_has_queued_action_for(
@@ -1743,9 +1714,8 @@ mod tests {
             let mut setup = Dispatcher::default();
             let mut client_dispatcher = owner.test_dispatcher(&mut setup);
             owner
-                .grab_object(ZwpPrimarySelectionDeviceV1Id::from(30), &mut state)
-                .on(
-                    &mut owner,
+                .dispatch_request_for_tests(
+                    ZwpPrimarySelectionDeviceV1Id::from(30),
                     &mut state,
                     ids(ZwpPrimarySelectionDeviceV1Id::from(30), 0, &[70, 10]),
                     &mut client_dispatcher,
@@ -1755,9 +1725,11 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         {
             let mut client_dispatcher = owner.test_dispatcher(&mut dispatcher);
-            owner
-                .grab_object(ZwpPrimarySelectionSourceV1Id::from(70), &mut state)
-                .on_client_disconnect(&mut owner, &mut state, &mut client_dispatcher);
+            owner.dispatch_disconnect_for_tests(
+                ZwpPrimarySelectionSourceV1Id::from(70),
+                &mut state,
+                &mut client_dispatcher,
+            );
         }
         assert!(state.seats.seat0.primary_selection_source().is_none());
         assert!(dispatcher.test_has_queued_action_for(
@@ -1812,9 +1784,8 @@ mod tests {
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         for opcode in [0, 2] {
             client
-                .grab_object(ZwlrDataControlDeviceV1Id::from(30), &mut state)
-                .on(
-                    &mut client,
+                .dispatch_request_for_tests(
+                    ZwlrDataControlDeviceV1Id::from(30),
                     &mut state,
                     ids(ZwlrDataControlDeviceV1Id::from(30), opcode, &[60]),
                     &mut client_dispatcher,

@@ -8,9 +8,9 @@ use std::{os::fd::OwnedFd, rc::Rc};
 
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{ext_data_control_source_v1, ExtDataControlSourceV1Id, WaylandId},
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -58,13 +58,13 @@ impl ExtDataControlSourceV1 {
     }
 }
 
-impl Object for ExtDataControlSourceV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ExtDataControlSourceV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -74,31 +74,42 @@ impl Object for ExtDataControlSourceV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Offer { mime_type } => {
-                if self.used {
+                let is_used = this.rref(state).used;
+                if is_used {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         ext_data_control_source_v1::Error::InvalidOffer as u32,
                         "ext_data_control_source_v1.offer after the source was used",
                     );
                     return Ok(());
                 }
-                if !self.mime_types.contains(&mime_type) {
-                    self.mime_types.push(mime_type);
+                let source = this.ref_mut(state);
+                if !source.mime_types.contains(&mime_type) {
+                    source.mime_types.push(mime_type);
                 }
             }
             Destroy => {
-                let source_id = self.id;
-                drop(self);
-                destroy_ext_data_control_source(client, state, dispatcher, source_id, None)?;
-                client.delete_id(&WlDisplay::default(), state, dispatcher, source_id.into());
+                destroy_ext_data_control_source(
+                    client,
+                    state,
+                    dispatcher,
+                    this.wayland_id(),
+                    None,
+                )?;
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
@@ -107,11 +118,13 @@ impl Object for ExtDataControlSourceV1 {
             client,
             state,
             dispatcher,
-            self.id,
+            this.wayland_id(),
             Some(client.client_id()),
         );
     }
 }
+
+crate::object::impl_object_for_wayland!(ExtDataControlSourceV1);
 
 pub(crate) fn destroy_ext_data_control_source(
     client: &mut Client,

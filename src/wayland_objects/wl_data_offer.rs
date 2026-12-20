@@ -5,12 +5,12 @@ use crate::{
         Client, ClientAction, ClientDispatcher, ClientId, DataSourceClientEvent, EventWriter,
         RawRequest, Resolved,
     },
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_data_device_manager, wl_data_offer, WaylandId, WlDataOfferId, WlDataSourceId,
     },
     seat,
-    state::{DataOfferRole, DragPhase, GrabbedObject, ObjectId, SelectionSourceState, State},
+    state::{DataOfferRole, DragPhase, ObjectId, SelectionSourceState, State},
     wayland_objects::wl_data_source::WlDataSource,
 };
 
@@ -152,50 +152,56 @@ impl WlDataOffer {
     }
 
     pub fn before_destroy(
-        &mut self,
-        owner_client_id: ClientId,
         offer: Resolved<WlDataOfferId>,
+        owner_client_id: ClientId,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        if self.role != DataOfferRole::Drag {
+        let Some((role, finished, source)) = offer
+            .try_ref(state)
+            .map(|offer_obj| (offer_obj.role, offer_obj.finished, offer_obj.source()))
+        else {
+            return;
+        };
+        if role != DataOfferRole::Drag {
             return;
         }
         let Some(seat) = crate::seats::seat_with_drag_offer(state, owner_client_id, offer) else {
             return;
         };
-        if !state.seats[seat].unregister_active_drag_offer(owner_client_id, offer) || self.finished
-        {
+        if !state.seats[seat].unregister_active_drag_offer(owner_client_id, offer) || finished {
             return;
         }
-        if let Some(drag) = state.seats[seat].active_drag() {
-            if drag.negotiation.offer_ids.is_empty() {
-                if drag.phase == DragPhase::DropSent && !drag.negotiation.has_finish_capable_offer {
-                    self.finished = true;
-                    if let Some(source) = self.source() {
-                        if drag.negotiation.chosen_action != 0 {
-                            dispatcher.dispatch_to(
-                                source.client_id(),
-                                ClientAction::DataSourceEvent {
-                                    source,
-                                    event: DataSourceClientEvent::Action {
-                                        dnd_action: drag.negotiation.chosen_action,
-                                    },
-                                },
-                            );
-                        }
+        let Some(drag) = state.seats[seat].active_drag() else {
+            return;
+        };
+        if drag.negotiation.offer_ids.is_empty() {
+            if drag.phase == DragPhase::DropSent && !drag.negotiation.has_finish_capable_offer {
+                let chosen_action = drag.negotiation.chosen_action;
+                if let Some(offer_obj) = offer.try_ref_mut(state) {
+                    offer_obj.finished = true;
+                }
+                if let Some(source) = source {
+                    if chosen_action != 0 {
                         dispatcher.dispatch_to(
                             source.client_id(),
                             ClientAction::DataSourceEvent {
                                 source,
-                                event: DataSourceClientEvent::DndFinished,
+                                event: DataSourceClientEvent::Action { dnd_action: chosen_action },
                             },
                         );
                     }
-                    seat::finish_active_drag(state, dispatcher, seat);
-                } else {
-                    seat::cancel_active_drag(state, dispatcher, seat, None);
+                    dispatcher.dispatch_to(
+                        source.client_id(),
+                        ClientAction::DataSourceEvent {
+                            source,
+                            event: DataSourceClientEvent::DndFinished,
+                        },
+                    );
                 }
+                seat::finish_active_drag(state, dispatcher, seat);
+            } else {
+                seat::cancel_active_drag(state, dispatcher, seat, None);
             }
         }
     }
@@ -230,13 +236,13 @@ fn choose_dnd_action(
     }
 }
 
-impl Object for WlDataOffer {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WlDataOffer {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -246,10 +252,14 @@ impl Object for WlDataOffer {
 
         match client.parse::<Self>(req, dispatcher)? {
             Accept { serial: _, mime_type } => {
-                if self.finished {
+                let (finished, role, source) = {
+                    let offer = this.rref(state);
+                    (offer.finished, offer.role, offer.source())
+                };
+                if finished {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_data_offer::Error::InvalidFinish as u32,
                         "wl_data_offer.accept is invalid after finish",
                     );
@@ -259,27 +269,27 @@ impl Object for WlDataOffer {
                 // advertised list. Be intentionally permissive here and let the source
                 // client decide whether it can actually serve the requested MIME type.
                 let accepted_mime = (!mime_type.is_empty()).then_some(mime_type);
-                if self.role == DataOfferRole::Drag {
-                    let Some(offer) = client.resolve(self.id, state) else {
-                        return Ok(());
-                    };
-                    if !self.is_active_drag_offer(state, client.client_id(), offer) {
-                        self.log_ignored(client, "wl_data_offer.accept");
+                if role == DataOfferRole::Drag {
+                    if !this
+                        .rref(state)
+                        .is_active_drag_offer(state, client.client_id(), this)
+                    {
+                        this.rref(state).log_ignored(client, "wl_data_offer.accept");
                         return Ok(());
                     }
                     let Some(seat) =
-                        crate::seats::seat_with_drag_offer(state, client.client_id(), offer)
+                        crate::seats::seat_with_drag_offer(state, client.client_id(), this)
                     else {
-                        self.log_ignored(client, "wl_data_offer.accept");
+                        this.rref(state).log_ignored(client, "wl_data_offer.accept");
                         return Ok(());
                     };
                     let mime_changed = state.seats[seat].set_active_drag_accepted_mime(
                         client.client_id(),
-                        offer,
+                        this,
                         accepted_mime.clone(),
                     );
                     if mime_changed {
-                        if let Some(source) = self.source() {
+                        if let Some(source) = source {
                             dispatcher.dispatch_to(
                                 source.client_id(),
                                 ClientAction::DataSourceEvent {
@@ -292,26 +302,31 @@ impl Object for WlDataOffer {
                 }
             }
             Receive { mime_type, fd } => {
-                if self.finished {
+                let (finished, role, selection_source) = {
+                    let offer = this.rref(state);
+                    (offer.finished, offer.role, offer.selection_source())
+                };
+                if finished {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_data_offer::Error::InvalidFinish as u32,
                         "wl_data_offer.receive is invalid after finish",
                     );
                     drop(fd);
                     return Ok(());
                 }
-                if self.role == DataOfferRole::Drag
-                    && client.resolve(self.id, state).is_none_or(|offer| {
-                        !self.is_active_drag_offer(state, client.client_id(), offer)
-                    })
+                if role == DataOfferRole::Drag
+                    && !this
+                        .rref(state)
+                        .is_active_drag_offer(state, client.client_id(), this)
                 {
-                    self.log_ignored(client, "wl_data_offer.receive");
+                    this.rref(state)
+                        .log_ignored(client, "wl_data_offer.receive");
                     drop(fd);
                     return Ok(());
                 }
-                if let Some(source) = self.selection_source() {
+                if let Some(source) = selection_source {
                     // Be intentionally permissive for compatibility: even if the MIME type
                     // was not previously advertised, forward the request to the source
                     // instead of rejecting it in the compositor.
@@ -323,81 +338,89 @@ impl Object for WlDataOffer {
             Destroy => {
                 // Detach already ran `before_destroy`. Running it again would
                 // cancel or finish a drag the leave already settled.
-                if !self.detached {
-                    if let Some(offer) = client.resolve(self.id, state) {
-                        self.before_destroy(client.client_id(), offer, state, dispatcher);
-                    }
+                if !this.rref(state).detached {
+                    WlDataOffer::before_destroy(this, client.client_id(), state, dispatcher);
                 }
                 client.delete_id(
                     &crate::wayland_objects::wl_display::WlDisplay::default(),
                     state,
                     dispatcher,
-                    self.id.into(),
+                    this.wayland_id().into(),
                 );
             }
             Finish => {
-                if self.role != DataOfferRole::Drag {
+                let (role, source) = {
+                    let offer = this.rref(state);
+                    (offer.role, offer.source())
+                };
+                if role != DataOfferRole::Drag {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_data_offer::Error::InvalidFinish as u32,
                         "wl_data_offer.finish is only valid for drag-and-drop offers",
                     );
                     return Ok(());
                 }
-                let Some(offer) = client.resolve(self.id, state) else {
-                    return Ok(());
-                };
-                if !self.is_active_drag_offer(state, client.client_id(), offer) {
-                    self.log_ignored(client, "wl_data_offer.finish");
+                if !this
+                    .rref(state)
+                    .is_active_drag_offer(state, client.client_id(), this)
+                {
+                    this.rref(state).log_ignored(client, "wl_data_offer.finish");
                     return Ok(());
                 }
                 let Some(seat) =
-                    crate::seats::seat_with_drag_offer(state, client.client_id(), offer)
+                    crate::seats::seat_with_drag_offer(state, client.client_id(), this)
                 else {
-                    self.log_ignored(client, "wl_data_offer.finish");
+                    this.rref(state).log_ignored(client, "wl_data_offer.finish");
                     return Ok(());
                 };
-                let Some(drag) = state.seats[seat].active_drag() else {
+                let Some((has_accepted_mime, chosen_action, phase)) =
+                    state.seats[seat].active_drag().map(|drag| {
+                        (
+                            drag.negotiation.accepted_mime.is_some(),
+                            drag.negotiation.chosen_action,
+                            drag.phase,
+                        )
+                    })
+                else {
                     return Ok(());
                 };
-                if drag.negotiation.accepted_mime.is_none() || drag.negotiation.chosen_action == 0 {
+                if !has_accepted_mime || chosen_action == 0 {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_data_offer::Error::InvalidFinish as u32,
                         "wl_data_offer.finish requires an accepted mime type and action",
                     );
                     return Ok(());
                 }
-                if drag.negotiation.chosen_action == wl_data_device_manager::DndAction::Ask as u32 {
+                if chosen_action == wl_data_device_manager::DndAction::Ask as u32 {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_data_offer::Error::InvalidOffer as u32,
                         "wl_data_offer.finish requires a resolved drag-and-drop action",
                     );
                     return Ok(());
                 }
-                if drag.phase != DragPhase::DropSent {
+                if phase != DragPhase::DropSent {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_data_offer::Error::InvalidFinish as u32,
                         "wl_data_offer.finish before drop completion",
                     );
                     return Ok(());
                 }
-                self.finished = true;
-                let _ = state.seats[seat].set_active_drag_finished(client.client_id(), offer, true);
-                if let Some(source) = self.source() {
+                this.ref_mut(state).finished = true;
+                let _ = state.seats[seat].set_active_drag_finished(client.client_id(), this, true);
+                if let Some(source) = source {
                     dispatcher.dispatch_to(
                         source.client_id(),
                         ClientAction::DataSourceEvent {
                             source,
-                            event: DataSourceClientEvent::Action {
-                                dnd_action: drag.negotiation.chosen_action,
-                            },
+                            event: DataSourceClientEvent::Action { dnd_action: chosen_action },
                         },
                     );
                     dispatcher.dispatch_to(
@@ -411,35 +434,41 @@ impl Object for WlDataOffer {
                 seat::finish_active_drag(state, dispatcher, seat);
             }
             SetActions { dnd_actions, preferred_action } => {
-                if self.finished {
+                let (finished, role, source_opt, source_wl) = {
+                    let offer = this.rref(state);
+                    (offer.finished, offer.role, offer.source, offer.source())
+                };
+                if finished {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_data_offer::Error::InvalidFinish as u32,
                         "wl_data_offer.set_actions is invalid after finish",
                     );
                     return Ok(());
                 }
-                if self.role != DataOfferRole::Drag {
+                if role != DataOfferRole::Drag {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_data_offer::Error::InvalidOffer as u32,
                         "wl_data_offer.set_actions is only valid for drag-and-drop offers",
                     );
                     return Ok(());
                 }
-                let Some(offer) = client.resolve(self.id, state) else {
-                    return Ok(());
-                };
-                if !self.is_active_drag_offer(state, client.client_id(), offer) {
-                    self.log_ignored(client, "wl_data_offer.set_actions");
+                if !this
+                    .rref(state)
+                    .is_active_drag_offer(state, client.client_id(), this)
+                {
+                    this.rref(state)
+                        .log_ignored(client, "wl_data_offer.set_actions");
                     return Ok(());
                 }
                 let Some(seat) =
-                    crate::seats::seat_with_drag_offer(state, client.client_id(), offer)
+                    crate::seats::seat_with_drag_offer(state, client.client_id(), this)
                 else {
-                    self.log_ignored(client, "wl_data_offer.set_actions");
+                    this.rref(state)
+                        .log_ignored(client, "wl_data_offer.set_actions");
                     return Ok(());
                 };
                 const VALID_MASK: u32 = wl_data_device_manager::DndAction::Copy as u32
@@ -448,7 +477,7 @@ impl Object for WlDataOffer {
                 if dnd_actions & !VALID_MASK != 0 {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_data_offer::Error::InvalidActionMask as u32,
                         "invalid drag-and-drop destination action mask",
                     );
@@ -460,15 +489,14 @@ impl Object for WlDataOffer {
                 {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wl_data_offer::Error::InvalidAction as u32,
                         "invalid preferred drag-and-drop action",
                     );
                     return Ok(());
                 }
 
-                let source_actions = self
-                    .source
+                let source_actions = source_opt
                     .map(|src| src.object_id())
                     .and_then(|source_object_id| {
                         state
@@ -492,15 +520,15 @@ impl Object for WlDataOffer {
                     .map(|drag| drag.negotiation.chosen_action);
                 let _ = state.seats[seat].set_active_drag_negotiation_actions(
                     client.client_id(),
-                    offer,
+                    this,
                     dnd_actions,
                     preferred_action,
                     chosen_action,
                 );
                 let chosen_changed = previous_chosen != Some(chosen_action);
-                self.send_action(chosen_action, dispatcher);
+                this.ref_mut(state).send_action(chosen_action, dispatcher);
                 for other_offer in state.seats[seat].active_drag_offer_ids(client.client_id()) {
-                    if other_offer == offer || !other_offer.exists(state) {
+                    if other_offer == this || !other_offer.exists(state) {
                         continue;
                     }
                     other_offer
@@ -508,7 +536,7 @@ impl Object for WlDataOffer {
                         .send_action(chosen_action, dispatcher);
                 }
                 if chosen_changed {
-                    if let Some(source) = self.source() {
+                    if let Some(source) = source_wl {
                         dispatcher.dispatch_to(
                             source.client_id(),
                             ClientAction::DataSourceEvent {
@@ -524,6 +552,8 @@ impl Object for WlDataOffer {
     }
 }
 
+crate::object::impl_object_for_wayland!(WlDataOffer);
+
 #[cfg(test)]
 pub(crate) mod tests {
     use {
@@ -533,7 +563,6 @@ pub(crate) mod tests {
                 Client, ClientAction, ClientId, ClientManagerAction, DataSourceClientEvent,
                 RawEvent, Resolved,
             },
-            object::{Object, RequestResult},
             protocol_generated::{
                 wl_data_device_manager, WaylandId, WlDataOfferId, WlDataSourceId, WlSurfaceId,
             },
@@ -654,8 +683,12 @@ pub(crate) mod tests {
 
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = target.test_dispatcher(&mut dispatcher);
-        let offer = state.objects.grab_object::<WlDataOffer>(offer_object_id);
-        offer.on(&mut target, &mut state, destroy_request(offer_id), &mut client_dispatcher);
+        let _ = target.dispatch_request_for_tests(
+            offer_id,
+            &mut state,
+            destroy_request(offer_id),
+            &mut client_dispatcher,
+        );
 
         assert!(state.seats.seat0.active_drag().is_none());
         assert!(dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
@@ -718,9 +751,8 @@ pub(crate) mod tests {
 
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-        let mut offer = state.objects.grab_object::<WlDataOffer>(offer_object_id);
-        offer.on(
-            &mut client,
+        let _ = client.dispatch_request_for_tests(
+            offer_id,
             &mut state,
             set_actions_request(
                 offer_id,
@@ -801,8 +833,12 @@ pub(crate) mod tests {
 
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = target.test_dispatcher(&mut dispatcher);
-        let mut offer = state.objects.grab_object::<WlDataOffer>(offer_a_object_id);
-        offer.on(&mut target, &mut state, destroy_request(offer_a_id), &mut client_dispatcher);
+        let _ = target.dispatch_request_for_tests(
+            offer_a_id,
+            &mut state,
+            destroy_request(offer_a_id),
+            &mut client_dispatcher,
+        );
 
         let drag = state
             .seats
@@ -832,7 +868,7 @@ pub(crate) mod tests {
             &mut state,
             WlDataOffer::new(stale_offer_id, 3, DataOfferRole::Drag, None),
         );
-        let stale_offer_object_id = stale_offer_resolved.object_id();
+        let _ = stale_offer_resolved;
         state.seats.seat0.set_active_drag(DragState {
             source: DragSource::None { initiator_client_id: ClientId::from_raw(9) },
             origin_surface: test_resolved_wl_surface(
@@ -863,10 +899,12 @@ pub(crate) mod tests {
 
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-        let mut offer = state
-            .objects
-            .grab_object::<WlDataOffer>(stale_offer_object_id);
-        offer.on(&mut client, &mut state, finish_request(stale_offer_id), &mut client_dispatcher);
+        let _ = client.dispatch_request_for_tests(
+            stale_offer_id,
+            &mut state,
+            finish_request(stale_offer_id),
+            &mut client_dispatcher,
+        );
 
         let drag = state
             .seats
@@ -900,7 +938,7 @@ pub(crate) mod tests {
                 Some(Resolved::new(client.client_id(), source_id, source_object_id)),
             ),
         );
-        let selection_offer_object_id = selection_offer_resolved.object_id();
+        let _ = selection_offer_resolved;
         state.seats.seat0.set_active_drag(DragState {
             source: DragSource::DataSource {
                 source: Resolved::new(
@@ -937,20 +975,14 @@ pub(crate) mod tests {
 
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-        {
-            let mut source = state.objects.grab_object::<WlDataSource>(source_object_id);
-            source.on(
-                &mut client,
-                &mut state,
-                source_offer_request(source_id, "text/plain"),
-                &mut client_dispatcher,
-            );
-        }
-        let mut offer = state
-            .objects
-            .grab_object::<WlDataOffer>(selection_offer_object_id);
-        offer.on(
-            &mut client,
+        let _ = client.dispatch_request_for_tests(
+            source_id,
+            &mut state,
+            source_offer_request(source_id, "text/plain"),
+            &mut client_dispatcher,
+        );
+        let _ = client.dispatch_request_for_tests(
+            selection_offer_id,
             &mut state,
             accept_request(selection_offer_id, 1, "text/plain"),
             &mut client_dispatcher,
@@ -1009,8 +1041,12 @@ pub(crate) mod tests {
 
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-        let mut offer = state.objects.grab_object::<WlDataOffer>(offer_object_id);
-        offer.on(&mut client, &mut state, finish_request(offer_id), &mut client_dispatcher);
+        let _ = client.dispatch_request_for_tests(
+            offer_id,
+            &mut state,
+            finish_request(offer_id),
+            &mut client_dispatcher,
+        );
 
         assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
             matches!(action, ClientManagerAction::Close { id } if *id == client.client_id())
@@ -1037,9 +1073,8 @@ pub(crate) mod tests {
 
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-        let mut offer = state.objects.grab_object::<WlDataOffer>(offer_object_id);
-        offer.on(
-            &mut client,
+        let _ = client.dispatch_request_for_tests(
+            offer_id,
             &mut state,
             accept_request(offer_id, 1, "text/plain"),
             &mut client_dispatcher,
@@ -1091,9 +1126,8 @@ pub(crate) mod tests {
 
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = target.test_dispatcher(&mut dispatcher);
-        let mut offer = state.objects.grab_object::<WlDataOffer>(offer_object_id);
-        offer.on(
-            &mut target,
+        let _ = target.dispatch_request_for_tests(
+            offer_id,
             &mut state,
             accept_request(offer_id, 1, "application/x-unadvertised"),
             &mut client_dispatcher,
@@ -1161,9 +1195,8 @@ pub(crate) mod tests {
 
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = target.test_dispatcher(&mut dispatcher);
-        let mut offer = state.objects.grab_object::<WlDataOffer>(offer_object_id);
-        offer.on(
-            &mut target,
+        let _ = target.dispatch_request_for_tests(
+            offer_id,
             &mut state,
             receive_request(
                 offer_id,
@@ -1351,7 +1384,6 @@ pub(crate) mod tests {
             source_client_id,
             source_id,
         );
-        let offer_object_id = offer.object_id();
         set_drag_with_offers(
             &mut state,
             source_client_id,
@@ -1369,11 +1401,15 @@ pub(crate) mod tests {
         let events_after_detach = queued_actions_for(&dispatcher, source_client_id);
 
         {
-            let offer_obj = state.objects.grab_object::<WlDataOffer>(offer_object_id);
             let mut client_dispatcher = target.test_dispatcher(&mut dispatcher);
             client_dispatcher.set_requester_object_id_for_tests(offer_id.into());
-            offer_obj
-                .on(&mut target, &mut state, destroy_request(offer_id), &mut client_dispatcher)
+            target
+                .dispatch_request_for_tests(
+                    offer_id,
+                    &mut state,
+                    destroy_request(offer_id),
+                    &mut client_dispatcher,
+                )
                 .unwrap();
         }
 
@@ -1401,11 +1437,8 @@ pub(crate) mod tests {
             source_client.insert_object(state, WlDataSource::new(source_id, source_client_id, 3));
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = source_client.test_dispatcher(&mut dispatcher);
-        let source_obj = state
-            .objects
-            .grab_object::<WlDataSource>(source.object_id());
-        source_obj.on(
-            &mut source_client,
+        let _ = source_client.dispatch_request_for_tests(
+            source_id,
             state,
             source_set_actions_request(source_id, dnd_actions),
             &mut client_dispatcher,
@@ -1461,8 +1494,12 @@ pub(crate) mod tests {
         request: crate::clients::RawRequest<'static>,
     ) {
         let mut client_dispatcher = target.test_dispatcher(dispatcher);
-        let offer_obj = state.objects.grab_object::<WlDataOffer>(offer.object_id());
-        offer_obj.on(target, state, request, &mut client_dispatcher);
+        let _ = target.dispatch_request_for_tests(
+            offer.wayland_id(),
+            state,
+            request,
+            &mut client_dispatcher,
+        );
     }
 
     #[test]

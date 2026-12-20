@@ -2399,17 +2399,22 @@ impl Client {
         if !offer.exists(state) {
             return;
         }
-        let Some(mut offer_obj) = offer.try_grab(state) else {
-            return;
+        let source = {
+            let Some(offer_obj) = offer.try_ref(state) else {
+                return;
+            };
+            if offer_obj.is_detached() {
+                return;
+            }
+            offer_obj.source_object_id()
         };
-        if offer_obj.is_detached() {
-            return;
-        }
-        if let Some(source) = offer_obj.source_object_id() {
+        if let Some(source) = source {
             state.unregister_data_offer_for_source(source, offer);
         }
-        offer_obj.before_destroy(self.id, offer, state, dispatcher);
-        offer_obj.mark_detached();
+        WlDataOffer::before_destroy(offer, self.id, state, dispatcher);
+        if let Some(offer_obj) = offer.try_ref_mut(state) {
+            offer_obj.mark_detached();
+        }
     }
 
     fn create_data_offer_for_device(
@@ -7550,7 +7555,6 @@ mod drag_offer_lifetime_tests {
     use {
         super::{Client, ClientId, ClientManagerAction, Resolved},
         crate::{
-            object::Object,
             protocol_generated::{
                 wl_data_device_manager::DndAction, WaylandId, WlDataDeviceId, WlDataOfferId,
                 WlDataSourceId, WlSeatId,
@@ -7658,26 +7662,19 @@ mod drag_offer_lifetime_tests {
 
         {
             let mut client_dispatcher = fixture.client.test_dispatcher(&mut dispatcher);
-            let offer_object_id = fixture.offer.object_id();
-            let offer = fixture
-                .state
-                .objects
-                .grab_object::<WlDataOffer>(offer_object_id);
-            offer
-                .on(
-                    &mut fixture.client,
+            fixture
+                .client
+                .dispatch_request_for_tests(
+                    offer_id,
                     &mut fixture.state,
                     set_actions_request(offer_id, DndAction::Copy as u32, DndAction::Copy as u32),
                     &mut client_dispatcher,
                 )
                 .unwrap();
-            let offer = fixture
-                .state
-                .objects
-                .grab_object::<WlDataOffer>(offer_object_id);
-            offer
-                .on(
-                    &mut fixture.client,
+            fixture
+                .client
+                .dispatch_request_for_tests(
+                    offer_id,
                     &mut fixture.state,
                     accept_request(offer_id, 1, "text/plain"),
                     &mut client_dispatcher,
@@ -7697,13 +7694,10 @@ mod drag_offer_lifetime_tests {
         {
             let mut client_dispatcher = fixture.client.test_dispatcher(&mut dispatcher);
             client_dispatcher.set_requester_object_id_for_tests(offer_id.into());
-            let offer = fixture
-                .state
-                .objects
-                .grab_object::<WlDataOffer>(fixture.offer.object_id());
-            offer
-                .on(
-                    &mut fixture.client,
+            fixture
+                .client
+                .dispatch_request_for_tests(
+                    offer_id,
                     &mut fixture.state,
                     destroy_request(offer_id),
                     &mut client_dispatcher,
@@ -7723,13 +7717,10 @@ mod drag_offer_lifetime_tests {
         let mut dispatcher = Dispatcher::default();
         {
             let mut client_dispatcher = fixture.client.test_dispatcher(&mut dispatcher);
-            let offer = fixture
-                .state
-                .objects
-                .grab_object::<WlDataOffer>(fixture.offer.object_id());
-            offer
-                .on(
-                    &mut fixture.client,
+            fixture
+                .client
+                .dispatch_request_for_tests(
+                    offer_id,
                     &mut fixture.state,
                     finish_request(offer_id),
                     &mut client_dispatcher,
@@ -7750,13 +7741,10 @@ mod drag_offer_lifetime_tests {
         {
             let mut client_dispatcher = fixture.client.test_dispatcher(&mut dispatcher);
             client_dispatcher.set_requester_object_id_for_tests(offer_id.into());
-            let offer = fixture
-                .state
-                .objects
-                .grab_object::<WlDataOffer>(fixture.offer.object_id());
-            offer
-                .on(
-                    &mut fixture.client,
+            fixture
+                .client
+                .dispatch_request_for_tests(
+                    offer_id,
                     &mut fixture.state,
                     destroy_request(offer_id),
                     &mut client_dispatcher,
@@ -7814,13 +7802,10 @@ mod drag_offer_lifetime_tests {
 
         {
             let mut client_dispatcher = fixture.client.test_dispatcher(&mut dispatcher);
-            let previous = fixture
-                .state
-                .objects
-                .grab_object::<WlDataOffer>(fixture.offer.object_id());
-            previous
-                .on(
-                    &mut fixture.client,
+            fixture
+                .client
+                .dispatch_request_for_tests(
+                    previous_id,
                     &mut fixture.state,
                     set_actions_request(
                         previous_id,

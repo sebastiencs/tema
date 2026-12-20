@@ -6,13 +6,13 @@
 
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         zwp_primary_selection_device_v1, WaylandId, ZwpPrimarySelectionDeviceV1Id,
         ZwpPrimarySelectionOfferV1Id, ZwpPrimarySelectionSourceV1Id,
     },
     seats::SeatId,
-    state::{GrabbedObject, PrimarySelectionSourceState, State},
+    state::{PrimarySelectionSourceState, State},
     wayland_objects::{
         wl_display::WlDisplay, zwp_primary_selection_offer_v1::inert_primary_selection_offer,
     },
@@ -99,13 +99,13 @@ impl ZwpPrimarySelectionDeviceV1 {
     }
 }
 
-impl Object for ZwpPrimarySelectionDeviceV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpPrimarySelectionDeviceV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -115,50 +115,54 @@ impl Object for ZwpPrimarySelectionDeviceV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             SetSelection { source, serial } => {
-                set_selection(&mut self, client, state, dispatcher, source, serial)?;
+                set_selection(this, client, state, dispatcher, source, serial)?;
             }
             Destroy => {
-                let device_id = self.id;
-                let seat = self.seat;
-                let offer = self.selection_offer.take();
-                drop(self);
-                if let Some(device) = client.resolve(device_id, state) {
-                    if let Some(seat_state) = state.seats.get_mut(seat) {
-                        seat_state.unregister_primary_selection_device(device);
-                    }
+                let (seat, offer) = {
+                    let device = this.ref_mut(state);
+                    (device.seat, device.selection_offer.take())
+                };
+                if let Some(seat_state) = state.seats.get_mut(seat) {
+                    seat_state.unregister_primary_selection_device(this);
                 }
                 if let Some(offer) = offer {
                     inert_primary_selection_offer(offer, state);
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, device_id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        this: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        if let Some(device) = client.resolve(self.id, state) {
-            if let Some(seat_state) = state.seats.get_mut(self.seat) {
-                seat_state.unregister_primary_selection_device(device);
-            }
+        let seat = this.rref(state).seat;
+        if let Some(seat_state) = state.seats.get_mut(seat) {
+            seat_state.unregister_primary_selection_device(this);
         }
     }
 }
 
+crate::object::impl_object_for_wayland!(ZwpPrimarySelectionDeviceV1);
+
 fn set_selection(
-    device: &mut GrabbedObject<ZwpPrimarySelectionDeviceV1>,
+    device_id: Resolved<ZwpPrimarySelectionDeviceV1Id>,
     client: &mut Client,
     state: &mut State,
     dispatcher: &mut ClientDispatcher,
     source: ZwpPrimarySelectionSourceV1Id,
     serial: u32,
 ) -> RequestResult {
-    let seat = device.seat();
+    let seat = device_id.rref(state).seat();
     if !state.seats.contains(seat) {
         return Ok(());
     }
@@ -288,18 +292,16 @@ mod tests {
         {
             let mut client_dispatcher = setter.test_dispatcher(&mut dispatcher);
             setter
-                .grab_object(ZwpPrimarySelectionSourceV1Id::from(60), &mut state)
-                .on(
-                    &mut setter,
+                .dispatch_request_for_tests(
+                    ZwpPrimarySelectionSourceV1Id::from(60),
                     &mut state,
                     offer_mime(ZwpPrimarySelectionSourceV1Id::from(60), "text/plain"),
                     &mut client_dispatcher,
                 )
                 .unwrap();
             setter
-                .grab_object(ZwpPrimarySelectionDeviceV1Id::from(30), &mut state)
-                .on(
-                    &mut setter,
+                .dispatch_request_for_tests(
+                    ZwpPrimarySelectionDeviceV1Id::from(30),
                     &mut state,
                     request(ZwpPrimarySelectionDeviceV1Id::from(30), 0, &[60, 10]),
                     &mut client_dispatcher,
@@ -350,9 +352,8 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client
-            .grab_object(ZwpPrimarySelectionDeviceV1Id::from(30), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ZwpPrimarySelectionDeviceV1Id::from(30),
                 &mut state,
                 request(ZwpPrimarySelectionDeviceV1Id::from(30), 0, &[60, 10]),
                 &mut client_dispatcher,
@@ -378,18 +379,16 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client
-            .grab_object(ZwpPrimarySelectionDeviceV1Id::from(30), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ZwpPrimarySelectionDeviceV1Id::from(30),
                 &mut state,
                 request(ZwpPrimarySelectionDeviceV1Id::from(30), 0, &[60, 10]),
                 &mut client_dispatcher,
             )
             .unwrap();
         client
-            .grab_object(ZwpPrimarySelectionDeviceV1Id::from(30), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ZwpPrimarySelectionDeviceV1Id::from(30),
                 &mut state,
                 request(ZwpPrimarySelectionDeviceV1Id::from(30), 0, &[60, 11]),
                 &mut client_dispatcher,
@@ -429,18 +428,16 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client
-            .grab_object(ZwpPrimarySelectionDeviceV1Id::from(30), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ZwpPrimarySelectionDeviceV1Id::from(30),
                 &mut state,
                 request(ZwpPrimarySelectionDeviceV1Id::from(30), 0, &[60, 10]),
                 &mut client_dispatcher,
             )
             .unwrap();
         client
-            .grab_object(ZwpPrimarySelectionDeviceV1Id::from(30), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ZwpPrimarySelectionDeviceV1Id::from(30),
                 &mut state,
                 request(ZwpPrimarySelectionDeviceV1Id::from(30), 0, &[61, 11]),
                 &mut client_dispatcher,
@@ -472,21 +469,28 @@ mod tests {
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         let source = ZwpPrimarySelectionSourceV1Id::from(60);
         client
-            .grab_object(source, &mut state)
-            .on(&mut client, &mut state, offer_mime(source, "text/plain"), &mut client_dispatcher)
+            .dispatch_request_for_tests(
+                source,
+                &mut state,
+                offer_mime(source, "text/plain"),
+                &mut client_dispatcher,
+            )
             .unwrap();
         client
-            .grab_object(ZwpPrimarySelectionDeviceV1Id::from(30), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ZwpPrimarySelectionDeviceV1Id::from(30),
                 &mut state,
                 request(ZwpPrimarySelectionDeviceV1Id::from(30), 0, &[60, 10]),
                 &mut client_dispatcher,
             )
             .unwrap();
         client
-            .grab_object(source, &mut state)
-            .on(&mut client, &mut state, offer_mime(source, "text/html"), &mut client_dispatcher)
+            .dispatch_request_for_tests(
+                source,
+                &mut state,
+                offer_mime(source, "text/html"),
+                &mut client_dispatcher,
+            )
             .unwrap();
         assert_eq!(
             client.ref_object(source, &state).mime_types(),
@@ -511,9 +515,8 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client
-            .grab_object(ZwpPrimarySelectionDeviceManagerV1Id::from(20), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ZwpPrimarySelectionDeviceManagerV1Id::from(20),
                 &mut state,
                 request(ZwpPrimarySelectionDeviceManagerV1Id::from(20), 1, &[30, 10]),
                 &mut client_dispatcher,
@@ -550,18 +553,16 @@ mod tests {
         {
             let mut client_dispatcher = setter.test_dispatcher(&mut dispatcher);
             setter
-                .grab_object(ZwpPrimarySelectionSourceV1Id::from(60), &mut state)
-                .on(
-                    &mut setter,
+                .dispatch_request_for_tests(
+                    ZwpPrimarySelectionSourceV1Id::from(60),
                     &mut state,
                     offer_mime(ZwpPrimarySelectionSourceV1Id::from(60), "text/plain"),
                     &mut client_dispatcher,
                 )
                 .unwrap();
             setter
-                .grab_object(ZwpPrimarySelectionDeviceV1Id::from(30), &mut state)
-                .on(
-                    &mut setter,
+                .dispatch_request_for_tests(
+                    ZwpPrimarySelectionDeviceV1Id::from(30),
                     &mut state,
                     request(ZwpPrimarySelectionDeviceV1Id::from(30), 0, &[60, 10]),
                     &mut client_dispatcher,
@@ -611,18 +612,16 @@ mod tests {
         {
             let mut client_dispatcher = setter.test_dispatcher(&mut dispatcher);
             setter
-                .grab_object(ZwpPrimarySelectionDeviceV1Id::from(30), &mut state)
-                .on(
-                    &mut setter,
+                .dispatch_request_for_tests(
+                    ZwpPrimarySelectionDeviceV1Id::from(30),
                     &mut state,
                     request(ZwpPrimarySelectionDeviceV1Id::from(30), 0, &[60, 10]),
                     &mut client_dispatcher,
                 )
                 .unwrap();
             setter
-                .grab_object(ZwpPrimarySelectionSourceV1Id::from(60), &mut state)
-                .on(
-                    &mut setter,
+                .dispatch_request_for_tests(
+                    ZwpPrimarySelectionSourceV1Id::from(60),
                     &mut state,
                     request(ZwpPrimarySelectionSourceV1Id::from(60), 1, &[]),
                     &mut client_dispatcher,
@@ -672,36 +671,32 @@ mod tests {
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             client
-                .grab_object(ZwpPrimarySelectionSourceV1Id::from(60), &mut state)
-                .on(
-                    &mut client,
+                .dispatch_request_for_tests(
+                    ZwpPrimarySelectionSourceV1Id::from(60),
                     &mut state,
                     offer_mime(ZwpPrimarySelectionSourceV1Id::from(60), "text/plain"),
                     &mut client_dispatcher,
                 )
                 .unwrap();
             client
-                .grab_object(ZwpPrimarySelectionDeviceV1Id::from(30), &mut state)
-                .on(
-                    &mut client,
+                .dispatch_request_for_tests(
+                    ZwpPrimarySelectionDeviceV1Id::from(30),
                     &mut state,
                     request(ZwpPrimarySelectionDeviceV1Id::from(30), 0, &[60, 10]),
                     &mut client_dispatcher,
                 )
                 .unwrap();
             client
-                .grab_object(ZwpPrimarySelectionSourceV1Id::from(61), &mut state)
-                .on(
-                    &mut client,
+                .dispatch_request_for_tests(
+                    ZwpPrimarySelectionSourceV1Id::from(61),
                     &mut state,
                     offer_mime(ZwpPrimarySelectionSourceV1Id::from(61), "text/html"),
                     &mut client_dispatcher,
                 )
                 .unwrap();
             client
-                .grab_object(ZwpPrimarySelectionDeviceV1Id::from(30), &mut state)
-                .on(
-                    &mut client,
+                .dispatch_request_for_tests(
+                    ZwpPrimarySelectionDeviceV1Id::from(30),
                     &mut state,
                     request(ZwpPrimarySelectionDeviceV1Id::from(30), 0, &[61, 11]),
                     &mut client_dispatcher,
@@ -734,9 +729,8 @@ mod tests {
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
             client
-                .grab_object(previous_offer.wayland_id(), &mut state)
-                .on(
-                    &mut client,
+                .dispatch_request_for_tests(
+                    previous_offer.wayland_id(),
                     &mut state,
                     request(previous_offer.wayland_id(), 1, &[]),
                     &mut client_dispatcher,
@@ -766,9 +760,8 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
         client
-            .grab_object(ZwpPrimarySelectionDeviceV1Id::from(30), &mut state)
-            .on(
-                &mut client,
+            .dispatch_request_for_tests(
+                ZwpPrimarySelectionDeviceV1Id::from(30),
                 &mut state,
                 request(ZwpPrimarySelectionDeviceV1Id::from(30), 0, &[60, 10]),
                 &mut client_dispatcher,

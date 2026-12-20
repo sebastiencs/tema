@@ -6,12 +6,12 @@ use std::os::fd::{FromRawFd, OwnedFd};
 
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         zwp_primary_selection_offer_v1, WaylandId, ZwpPrimarySelectionDeviceV1Id,
         ZwpPrimarySelectionOfferV1Id,
     },
-    state::{GrabbedObject, PrimarySelectionSourceState, State},
+    state::{PrimarySelectionSourceState, State},
     wayland_objects::wl_display::WlDisplay,
 };
 
@@ -56,13 +56,13 @@ pub(crate) fn inert_primary_selection_offer(
     }
 }
 
-impl Object for ZwpPrimarySelectionOfferV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwpPrimarySelectionOfferV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -72,23 +72,21 @@ impl Object for ZwpPrimarySelectionOfferV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Receive { mime_type, fd } => {
-                if let Some(source) = self.source {
+                if let Some(source) = this.rref(state).source {
                     source.send(mime_type, fd, dispatcher);
                 } else {
                     drop(fd);
                 }
             }
             Destroy => {
-                let offer_id = self.id;
-                drop(self);
-                if let Some(offer) = client.resolve(offer_id, state) {
-                    destroy_primary_selection_offer(client, state, dispatcher, offer);
-                }
+                destroy_primary_selection_offer(client, state, dispatcher, this);
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwpPrimarySelectionOfferV1);
 
 pub(crate) fn create_primary_selection_offer(
     client: &mut Client,

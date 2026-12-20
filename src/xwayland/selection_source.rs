@@ -66,7 +66,6 @@ mod tests {
         capture,
         clients::{Client, ClientAction, ClientId, DataSourceClientEvent, RawEvent, Resolved},
         input::{set_keyboard_focus_from_surface, SurfaceFocus},
-        object::Object,
         protocol_generated::{
             WlDataDeviceId, WlDataSourceId, WlSeatId, WlSurfaceId, ZwlrDataControlDeviceV1Id,
         },
@@ -202,8 +201,12 @@ mod tests {
         {
             let mut client_dispatcher = focused.test_dispatcher(&mut dispatcher);
             focused
-                .grab_object(offer.wayland_id(), &mut state)
-                .on(&mut focused, &mut state, request, &mut client_dispatcher)
+                .dispatch_request_for_tests(
+                    offer.wayland_id(),
+                    &mut state,
+                    request,
+                    &mut client_dispatcher,
+                )
                 .unwrap();
         }
         let sent = dispatcher.test_take_queued_actions::<XwaylandAction>();
@@ -246,8 +249,12 @@ mod tests {
         {
             let mut client_dispatcher = focused.test_dispatcher(&mut dispatcher);
             focused
-                .grab_object(WlDataDeviceId::from(50), &mut state)
-                .on(&mut focused, &mut state, request, &mut client_dispatcher)
+                .dispatch_request_for_tests(
+                    WlDataDeviceId::from(50),
+                    &mut state,
+                    request,
+                    &mut client_dispatcher,
+                )
                 .unwrap();
         }
         assert!(matches!(

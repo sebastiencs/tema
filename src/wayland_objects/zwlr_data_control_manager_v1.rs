@@ -4,15 +4,15 @@
 //! replaces the primary selection, without keyboard focus.
 
 use crate::{
-    clients::{Client, ClientAction, ClientDispatcher, RawRequest},
+    clients::{Client, ClientAction, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         zwlr_data_control_manager_v1, Constants, NewId, WaylandId, ZwlrDataControlDeviceV1Id,
         ZwlrDataControlManagerV1Id, ZwlrDataControlSourceV1Id,
     },
     seats::SeatId,
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{
         wl_display::WlDisplay, zwlr_data_control_device_v1::ZwlrDataControlDeviceV1,
         zwlr_data_control_source_v1::ZwlrDataControlSourceV1,
@@ -62,13 +62,13 @@ impl ZwlrDataControlManagerV1 {
     }
 }
 
-impl Object for ZwlrDataControlManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for ZwlrDataControlManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -76,9 +76,10 @@ impl Object for ZwlrDataControlManagerV1 {
     ) -> RequestResult {
         use zwlr_data_control_manager_v1::Request::*;
 
+        let version = this.rref(state).version;
         match client.parse::<Self>(req, dispatcher)? {
             CreateDataSource { id } => {
-                client.insert_object(state, ZwlrDataControlSourceV1::new(id, self.version.min(1)));
+                client.insert_object(state, ZwlrDataControlSourceV1::new(id, version.min(1)));
             }
             GetDataDevice { id, seat } => {
                 let resolved_seat = client.resolve_or_disconnect(seat, state, dispatcher)?;
@@ -88,7 +89,7 @@ impl Object for ZwlrDataControlManagerV1 {
                     .unwrap_or(SeatId::TOMBSTONE);
                 let (device, _) = client.insert_object(
                     state,
-                    ZwlrDataControlDeviceV1::new(id, seat, self.version).on_seat(seat_id),
+                    ZwlrDataControlDeviceV1::new(id, seat, version).on_seat(seat_id),
                 );
                 if !state.seats.contains(seat_id) {
                     return Ok(());
@@ -104,9 +105,16 @@ impl Object for ZwlrDataControlManagerV1 {
                 );
             }
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(ZwlrDataControlManagerV1);
