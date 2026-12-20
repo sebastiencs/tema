@@ -5,12 +5,12 @@ use drm::control::Device;
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_display, wp_linux_drm_syncobj_manager_v1, Constants, NewId, WaylandId,
         WpLinuxDrmSyncobjManagerV1Id,
     },
-    state::{DrmId, GrabbedObject, State},
+    state::{DrmId, State},
     sync::SyncTimeline,
     wayland_objects::{
         wl_surface::WlSurface, wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1,
@@ -54,13 +54,13 @@ pub struct WpLinuxDrmSyncobjManagerV1 {
     import_drm_id: DrmId,
 }
 
-impl Object for WpLinuxDrmSyncobjManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpLinuxDrmSyncobjManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -71,7 +71,12 @@ impl Object for WpLinuxDrmSyncobjManagerV1 {
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
                 use crate::wayland_objects::wl_display::WlDisplay;
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetSurface { id, surface } => {
                 let surface = client.resolve_or_disconnect(surface, state, dispatcher)?;
@@ -80,7 +85,7 @@ impl Object for WpLinuxDrmSyncobjManagerV1 {
                     if surface.has_syncobj_surface_object() {
                         client.send_protocol_error(
                             dispatcher,
-                            self.id.into(),
+                            this.wayland_id().into(),
                             wp_linux_drm_syncobj_manager_v1::Error::SurfaceExists as u32,
                             "surface already has a syncobj surface object",
                         );
@@ -95,10 +100,11 @@ impl Object for WpLinuxDrmSyncobjManagerV1 {
                     .expect("syncobj surface existence was checked before insertion");
             }
             ImportTimeline { id, fd } => {
-                let Some(drm) = state.drm.try_get(self.import_drm_id) else {
+                let import_drm_id = this.rref(state).import_drm_id;
+                let Some(drm) = state.drm.try_get(import_drm_id) else {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wp_linux_drm_syncobj_manager_v1::Error::InvalidTimeline as u32,
                         "cannot import syncobj timeline without an active DRM backend",
                     );
@@ -108,7 +114,7 @@ impl Object for WpLinuxDrmSyncobjManagerV1 {
                 if !drm.supports_linux_drm_syncobj() {
                     client.send_protocol_error(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wp_linux_drm_syncobj_manager_v1::Error::InvalidTimeline as u32,
                         "DRM backend does not support syncobj timelines",
                     );
@@ -122,7 +128,7 @@ impl Object for WpLinuxDrmSyncobjManagerV1 {
                     Err(error) => {
                         client.send_protocol_error(
                             dispatcher,
-                            self.id.into(),
+                            this.wayland_id().into(),
                             wp_linux_drm_syncobj_manager_v1::Error::InvalidTimeline as u32,
                             format!("failed to import DRM syncobj timeline: {error}"),
                         );
@@ -140,3 +146,5 @@ impl Object for WpLinuxDrmSyncobjManagerV1 {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WpLinuxDrmSyncobjManagerV1);

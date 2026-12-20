@@ -1,12 +1,12 @@
 use drm::control::Device;
 
 use crate::{
-    clients::{Client, ClientDispatcher, RawRequest},
-    object::{Object, Parser, RequestResult},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wp_linux_drm_syncobj_timeline_v1, WaylandId, WpLinuxDrmSyncobjTimelineV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     sync::SyncTimeline,
 };
 
@@ -26,13 +26,13 @@ impl WpLinuxDrmSyncobjTimelineV1 {
     }
 }
 
-impl Object for WpLinuxDrmSyncobjTimelineV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpLinuxDrmSyncobjTimelineV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -43,9 +43,16 @@ impl Object for WpLinuxDrmSyncobjTimelineV1 {
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
                 use crate::wayland_objects::wl_display::WlDisplay;
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WpLinuxDrmSyncobjTimelineV1);

@@ -1,12 +1,12 @@
 use crate::{
     clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_display, wp_presentation, Constants, NewId, WaylandId, WlSurfaceId,
         WpPresentationFeedbackId, WpPresentationId,
     },
-    state::{GrabbedObject, State},
+    state::State,
 };
 
 use super::{wl_display::WlDisplay, wp_presentation_feedback::WpPresentationFeedback};
@@ -53,13 +53,13 @@ impl WpPresentation {
     }
 }
 
-impl Object for WpPresentation {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpPresentation {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -69,15 +69,23 @@ impl Object for WpPresentation {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             Feedback { surface, callback } => {
-                self.on_feedback(client, state, dispatcher, surface, callback)?;
+                let version = this.rref(state).version;
+                Self::on_feedback(version, client, state, dispatcher, surface, callback)?;
             }
         }
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WpPresentation);
 
 impl WpPresentation {
     pub fn send_clock_id(&self, dispatcher: &mut ClientDispatcher) {
@@ -86,7 +94,7 @@ impl WpPresentation {
     }
 
     fn on_feedback(
-        &mut self,
+        version: u32,
         client: &mut Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
@@ -95,11 +103,11 @@ impl WpPresentation {
     ) -> RequestResult {
         let surface = client.resolve_or_disconnect(surface, state, dispatcher)?;
 
-        client.insert_object(state, WpPresentationFeedback::new(callback, self.version));
+        client.insert_object(state, WpPresentationFeedback::new(callback, version));
         let feedback = client.resolve(callback, state).unwrap();
 
         let surface = surface.ref_mut(state);
-        surface.queue_presentation_feedback(feedback, self.version, None);
+        surface.queue_presentation_feedback(feedback, version, None);
 
         Ok(())
     }

@@ -1,8 +1,8 @@
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{wp_fifo_v1, WaylandId, WlSurfaceId, WpFifoV1Id},
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{wl_display::WlDisplay, wl_surface::WlSurface},
 };
 
@@ -22,30 +22,33 @@ impl WpFifoV1 {
         self.surface = None;
     }
 
-    /// The surface, while it is alive. Only this object is grabbed in its
-    /// handlers, so the surface can be read.
-    fn live_surface(&self, state: &State) -> Option<Resolved<WlSurfaceId>> {
-        let surface = self.surface?;
+    /// The surface, while it is alive.
+    fn live_surface(this: Resolved<WpFifoV1Id>, state: &State) -> Option<Resolved<WlSurfaceId>> {
+        let surface = this.rref(state).surface?;
         surface.exists(state).then_some(surface)
     }
 
-    fn surface_destroyed(&self, client: &mut Client, dispatcher: &mut ClientDispatcher) {
+    fn surface_destroyed(
+        this: Resolved<WpFifoV1Id>,
+        client: &mut Client,
+        dispatcher: &mut ClientDispatcher,
+    ) {
         client.protocol_violation_disconnect(
             dispatcher,
-            self.id.into(),
+            this.wayland_id().into(),
             wp_fifo_v1::Error::SurfaceDestroyed as u32,
             "wl_surface was destroyed",
         );
     }
 }
 
-impl Object for WpFifoV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpFifoV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -55,41 +58,44 @@ impl Object for WpFifoV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             SetBarrier => {
-                let Some(surface) = self.live_surface(state) else {
-                    self.surface_destroyed(client, dispatcher);
+                let Some(surface) = Self::live_surface(this, state) else {
+                    Self::surface_destroyed(this, client, dispatcher);
                     return Ok(());
                 };
                 surface.ref_mut(state).set_pending_fifo_barrier();
             }
             WaitBarrier => {
-                let Some(surface) = self.live_surface(state) else {
-                    self.surface_destroyed(client, dispatcher);
+                let Some(surface) = Self::live_surface(this, state) else {
+                    Self::surface_destroyed(this, client, dispatcher);
                     return Ok(());
                 };
                 surface.ref_mut(state).set_pending_fifo_wait();
             }
             Destroy => {
-                let this = client.resolve(self.id, state).unwrap();
-                if let Some(surface) = self.live_surface(state) {
+                if let Some(surface) = Self::live_surface(this, state) {
                     surface.ref_mut(state).clear_fifo_object(this);
                 }
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
         }
         Ok(())
     }
 
     fn on_client_disconnect(
-        &mut self,
-        client: &mut Client,
+        this: Resolved<Self::Id>,
+        _client: &mut Client,
         state: &mut State,
         _dispatcher: &mut ClientDispatcher,
     ) {
-        let Some(object) = client.resolve(self.id, state) else {
-            return;
-        };
-        if let Some(surface) = self.live_surface(state) {
-            surface.ref_mut(state).clear_fifo_object(object);
+        if let Some(surface) = Self::live_surface(this, state) {
+            surface.ref_mut(state).clear_fifo_object(this);
         }
     }
 }
+
+crate::object::impl_object_for_wayland!(WpFifoV1);

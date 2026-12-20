@@ -1,11 +1,11 @@
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
     globals::Global,
-    object::{Object, Parser, RequestResult},
+    object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wp_fifo_manager_v1, Constants, NewId, WaylandId, WpFifoManagerV1Id, WpFifoV1Id,
     },
-    state::{GrabbedObject, State},
+    state::State,
     wayland_objects::{wl_display::WlDisplay, wl_surface::WlSurface, wp_fifo_v1::WpFifoV1},
 };
 
@@ -40,13 +40,13 @@ pub struct WpFifoManagerV1 {
     id: WpFifoManagerV1Id,
 }
 
-impl Object for WpFifoManagerV1 {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpFifoManagerV1 {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        this: Resolved<Self::Id>,
         client: &mut Client,
         state: &mut State,
         req: RawRequest,
@@ -56,14 +56,19 @@ impl Object for WpFifoManagerV1 {
 
         match client.parse::<Self>(req, dispatcher)? {
             Destroy => {
-                client.delete_id(&WlDisplay::default(), state, dispatcher, self.id.into());
+                client.delete_id(
+                    &WlDisplay::default(),
+                    state,
+                    dispatcher,
+                    this.wayland_id().into(),
+                );
             }
             GetFifo { id, surface } => {
                 let surface = client.resolve_or_disconnect(surface, state, dispatcher)?;
                 if surface.rref(state).has_fifo_object() {
                     client.protocol_violation_disconnect(
                         dispatcher,
-                        self.id.into(),
+                        this.wayland_id().into(),
                         wp_fifo_manager_v1::Error::AlreadyExists as u32,
                         "wl_surface already has a wp_fifo_v1",
                     );
@@ -77,12 +82,14 @@ impl Object for WpFifoManagerV1 {
     }
 }
 
+crate::object::impl_object_for_wayland!(WpFifoManagerV1);
+
 #[cfg(test)]
 mod tests {
     use crate::{
         clients::{Client, ClientAction, RawEvent},
         globals::Globals,
-        object::{IdToObject, Object, RequestResult},
+        object::RequestResult,
         protocol_generated::{wp_fifo_v1, WaylandId, WlSurfaceId, WpFifoV1Id},
         runner::{Dispatcher, Model},
         state::{BackendOutputRef, DrmId},
@@ -113,14 +120,17 @@ mod tests {
         args: &[u32],
     ) -> RequestResult
     where
-        K: IdToObject + Copy + Into<WaylandId>,
-        K::Object: Object,
+        K: Copy + Into<WaylandId>,
     {
         let wire: WaylandId = id.into();
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
         client_dispatcher.set_requester_object_id_for_tests(wire);
-        let mut object = client.grab_object(id, state);
-        object.on(client, state, request(wire, opcode, args), &mut client_dispatcher)
+        client.dispatch_request_for_tests(
+            id,
+            state,
+            request(wire, opcode, args),
+            &mut client_dispatcher,
+        )
     }
 
     fn display_error(dispatcher: &Dispatcher) -> Option<(u32, u32)> {

@@ -1,10 +1,10 @@
 use crate::{
-    clients::{Client, ClientDispatcher, EventWriter, RawRequest},
-    object::{Object, RequestResult},
+    clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
+    object::{RequestResult, WaylandObject},
     protocol_generated::{
         wp_presentation_feedback, WaylandId, WlOutputId, WpPresentationFeedbackId,
     },
-    state::{GrabbedObject, State},
+    state::State,
 };
 
 #[derive(Debug)]
@@ -56,13 +56,13 @@ impl WpPresentationFeedback {
     }
 }
 
-impl Object for WpPresentationFeedback {
-    fn id(&self) -> WaylandId {
+impl WaylandObject for WpPresentationFeedback {
+    fn wayland_id(&self) -> WaylandId {
         self.id.into()
     }
 
     fn on(
-        mut self: GrabbedObject<Self>,
+        _: Resolved<Self::Id>,
         _: &mut Client,
         _: &mut State,
         _: RawRequest,
@@ -71,3 +71,5 @@ impl Object for WpPresentationFeedback {
         Ok(())
     }
 }
+
+crate::object::impl_object_for_wayland!(WpPresentationFeedback);
