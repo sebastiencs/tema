@@ -1,5 +1,5 @@
 use crate::{
-    clients::{Client, ClientDispatcher, ClientManagerAction, RawRequest, Resolved},
+    clients::{Client, ClientDispatcher, RawRequest, Resolved},
     drm::{request_active_output, request_outputs_for_rect},
     globals::Global,
     object::{RequestResult, WaylandObject},

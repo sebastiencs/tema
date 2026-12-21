@@ -3511,6 +3511,20 @@ impl Client {
         self.refresh_root_surface_outputs(state, dispatcher, root, &cursors, &dnd_icons);
     }
 
+    fn reconfigure_mapped_toplevels_for_client(
+        &mut self,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+    ) {
+        let tiled_resize_surfaces = crate::seat::tiled_resize_active_root_surfaces(state);
+        // Every xdg_toplevel has a window from its creation; Xwayland windows are
+        // skipped here and reconfigured through `XwaylandAction::Reconfigure`.
+        let toplevels = state.xdg_toplevels_of_client(self.id);
+        for toplevel in toplevels {
+            self.reconfigure_mapped_toplevel(state, dispatcher, toplevel, &tiled_resize_surfaces);
+        }
+    }
+
     fn reconfigure_mapped_toplevels(
         &mut self,
         state: &mut State,
@@ -3520,13 +3534,7 @@ impl Client {
         if !opened.is_empty() {
             kick_visual_animation_pump(dispatcher);
         }
-        let tiled_resize_surfaces = crate::seat::tiled_resize_active_root_surfaces(state);
-        // Every xdg_toplevel has a window from its creation; Xwayland windows are
-        // skipped here and reconfigured through `XwaylandAction::Reconfigure`.
-        let toplevels = state.xdg_toplevels_of_client(self.id);
-        for toplevel in toplevels {
-            self.reconfigure_mapped_toplevel(state, dispatcher, toplevel, &tiled_resize_surfaces);
-        }
+        self.reconfigure_mapped_toplevels_for_client(state, dispatcher);
         dispatcher.dispatch(crate::xwayland::XwaylandAction::Reconfigure);
     }
 
@@ -4546,7 +4554,7 @@ impl Model for Client {
                     relayout_client_layer_surfaces(self, state, &mut dispatcher);
                 }
                 if workspace || layer_shell {
-                    self.reconfigure_mapped_toplevels(state, &mut dispatcher);
+                    self.reconfigure_mapped_toplevels_for_client(state, &mut dispatcher);
                 }
                 if workspace {
                     self.refresh_surface_outputs(state, &mut dispatcher);
@@ -9089,14 +9097,17 @@ mod client_object_entry_dispatch_tests {
 #[cfg(test)]
 mod phase_routing_tests {
     use {
-        super::{ClientAction, ClientId, ClientManagerAction, Resolved},
+        super::{Client, ClientAction, ClientId, ClientManager, ClientManagerAction, Resolved},
         crate::{
             protocol_generated::{WlSurfaceId, XdgToplevelId},
-            runner::{Dispatcher, Phase},
+            runner::{Dispatcher, Model as _, Phase},
+            scheduler::output_scheduler::{output_scheduler_id, OutputSchedulerAction},
             seat::SeatClientEvent,
             seats::SeatId,
-            state::{ObjectId, OutputId},
+            state::{BackendOutputRef, DrmId, ObjectId, OutputId},
+            test_support::{state_for_tests, test_output_with_crtc_name},
         },
+        std::os::{fd::IntoRawFd as _, unix::net::UnixStream},
     };
 
     #[test]
@@ -9269,6 +9280,94 @@ mod phase_routing_tests {
         super::reconcile_layout_for_tests(&mut state, &mut dispatcher);
 
         assert!(state.pending_layout.is_empty());
+        assert_eq!(
+            dispatcher.test_count_queued_action::<crate::xwayland::XwaylandAction>(|a| {
+                matches!(a, crate::xwayland::XwaylandAction::Reconfigure)
+            }),
+            1
+        );
+    }
+
+    #[test]
+    fn reconcile_layout_runs_once_for_combined_workspace_and_layer_changes() {
+        let dir = mktemp::Temp::new_dir().unwrap();
+        let path = dir.to_path_buf().join("wayland-test");
+        let mut manager = ClientManager::bind(&path).unwrap();
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let out1 = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 100, 100));
+        let out2 = state.insert_output(test_output_with_crtc_name(backend, 2, 100, 0, 100, 100));
+        let mut dispatcher = Dispatcher::default();
+
+        let (fd1, _peer1) = UnixStream::pair().unwrap();
+        let (fd2, _peer2) = UnixStream::pair().unwrap();
+        manager
+            .process(
+                &mut state,
+                ClientManagerAction::NewClient { new_client: fd1.into_raw_fd() },
+                &mut dispatcher,
+            )
+            .unwrap();
+        manager
+            .process(
+                &mut state,
+                ClientManagerAction::NewClient { new_client: fd2.into_raw_fd() },
+                &mut dispatcher,
+            )
+            .unwrap();
+
+        state.schedule_workspace_reconcile(&mut dispatcher);
+        state.schedule_layer_shell_reconcile(&mut dispatcher);
+        state.schedule_workspace_publish(&mut dispatcher, [out1, out2, out1]);
+
+        manager
+            .process(&mut state, ClientManagerAction::ReconcileLayout, &mut dispatcher)
+            .unwrap();
+
+        for client_id in [ClientId(0), ClientId(1)] {
+            let mut reconcile_count = 0;
+            dispatcher.test_matching_actions_for::<ClientAction, _>(client_id, |a| {
+                if matches!(a, ClientAction::ReconcileLayout { workspace: true, layer_shell: true })
+                {
+                    reconcile_count += 1;
+                }
+            });
+            assert_eq!(reconcile_count, 1);
+        }
+
+        assert_eq!(
+            dispatcher.test_count_queued_action::<crate::xwayland::XwaylandAction>(|a| {
+                matches!(a, crate::xwayland::XwaylandAction::Reconfigure)
+            }),
+            1
+        );
+
+        for output_id in [out1, out2] {
+            let mut frame_requests = 0;
+            dispatcher.test_matching_actions_for::<OutputSchedulerAction, _>(
+                output_scheduler_id(output_id),
+                |a| {
+                    if matches!(a, OutputSchedulerAction::RequestFrame { .. }) {
+                        frame_requests += 1;
+                    }
+                },
+            );
+            assert_eq!(frame_requests, 1);
+        }
+
+        assert!(state.pending_layout.is_empty());
+
+        for client_id in [ClientId(0), ClientId(1)] {
+            let mut client = Client::new_for_tests(client_id);
+            client
+                .process(
+                    &mut state,
+                    ClientAction::ReconcileLayout { workspace: true, layer_shell: true },
+                    &mut dispatcher,
+                )
+                .unwrap();
+        }
+
         assert_eq!(
             dispatcher.test_count_queued_action::<crate::xwayland::XwaylandAction>(|a| {
                 matches!(a, crate::xwayland::XwaylandAction::Reconfigure)

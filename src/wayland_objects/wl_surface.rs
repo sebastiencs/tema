@@ -5,9 +5,7 @@ use std::{
 };
 
 use crate::{
-    clients::{
-        Client, ClientDispatcher, ClientId, ClientManagerAction, EventWriter, RawRequest, Resolved,
-    },
+    clients::{Client, ClientDispatcher, ClientId, EventWriter, RawRequest, Resolved},
     color::{
         chroma_matches_format, coefficients_match_format, ColorRepresentation, ImageDescription,
         RenderIntent, RepresentationUpdate,

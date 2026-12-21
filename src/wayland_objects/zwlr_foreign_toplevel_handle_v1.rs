@@ -8,7 +8,7 @@
 
 use crate::{
     capture::ToplevelKey,
-    clients::{Client, ClientDispatcher, ClientManagerAction, EventWriter, RawRequest, Resolved},
+    clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     drm::{request_active_output, request_outputs, request_outputs_for_rect},
     object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{

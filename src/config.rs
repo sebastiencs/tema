@@ -5726,6 +5726,35 @@ mod tests {
     }
 
     #[test]
+    fn move_focused_window_to_workspace_keeps_focus_after_reconcile_layout() {
+        let mut state = state_for_tests();
+        let (output, surface) = insert_managed_root(&mut state);
+        surface
+            .ref_mut(&mut state)
+            .test_map(crate::state::ObjectId::from(100usize), 0, 0, 80, 60);
+        state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(surface));
+        state.seats.seat0.pointer_pos = (10.0, 10.0);
+        let workspaces = group_workspaces(&state, output);
+        let mut dispatcher = Dispatcher::default();
+
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::MoveToWorkspace { index: 2 },
+        );
+        assert!(state.pending_layout.refresh_focus);
+
+        crate::clients::reconcile_layout_for_tests(&mut state, &mut dispatcher);
+
+        assert_eq!(state.root_surface_workspace(surface), Some(workspaces[1]));
+        assert_eq!(state.active_workspace_for_output(output), Some(workspaces[1]));
+        assert_eq!(keyboard_surface(&state), Some(surface));
+        assert!(state.pending_layout.is_empty());
+        assert!(output_frame_requested(&dispatcher, output));
+    }
+
+    #[test]
     fn workspace_index_uses_the_triggering_seats_output() {
         let mut state = state_for_tests();
         let backend = BackendOutputRef::new(DrmId::from(0usize));
