@@ -1527,7 +1527,8 @@ mod tests {
 
         fix.begin_attached(4, 8);
 
-        let preview = scaled_preview(tile);
+        let scale = f64::from(fix.state.config.tiling.drag.preview_scale.get());
+        let preview = scaled_preview(tile, scale);
         assert_eq!(fix.root_pos(), preview_origin(pointer, preview));
         assert_ne!(fix.root_pos(), (pointer.0.round() as i32 - 4, pointer.1.round() as i32 - 8));
         let attached = fix
@@ -1891,10 +1892,10 @@ mod tests {
             .layout_rect_global
     }
 
-    fn scaled_preview(tile: RectI) -> (i32, i32) {
+    fn scaled_preview(tile: RectI, scale: f64) -> (i32, i32) {
         (
-            ((tile.width as f64) * 0.8489).floor() as i32,
-            ((tile.height as f64) * 0.8489).floor() as i32,
+            ((tile.width as f64) * scale).floor().max(1.0) as i32,
+            ((tile.height as f64) * scale).floor().max(1.0) as i32,
         )
     }
 

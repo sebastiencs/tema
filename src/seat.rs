@@ -6894,15 +6894,21 @@ mod xdg_seat_tests {
             100,
         );
 
-        let preview_width = ((tile.width as f64) * 0.8489).floor() as i32;
-        let preview_height = ((tile.height as f64) * 0.8489).floor() as i32;
+        let (preview_width, preview_height) = scaled_preview_size(&state, tile);
+        let expected_origin = preview_origin((70.0, 80.0), (preview_width, preview_height));
         let surface = state
             .objects
             .try_ref_object::<WlSurface>(wl_surface_object_id)
             .unwrap();
+        assert_eq!(surface.root_position(), expected_origin);
         assert_eq!(
-            surface.root_position(),
-            preview_origin((70.0, 80.0), (preview_width, preview_height))
+            window_goal(&state, wl_surface_object_id),
+            RectI {
+                x: expected_origin.0,
+                y: expected_origin.1,
+                width: preview_width,
+                height: preview_height,
+            }
         );
         assert!(matches!(
             state.seats.seat0.pointer_interactive_grab,
@@ -6918,15 +6924,9 @@ mod xdg_seat_tests {
             remembered.map(|state| (state.root_pos, state.configure_size)),
             Some(((250, 180), (120, 90)))
         );
-        assert!(dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
+        assert!(!dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
             client.client_id(),
-            |action| {
-                matches!(
-                    action,
-                    ClientAction::InteractiveResizeConfigure { width, height, resizing, .. }
-                        if *width == preview_width && *height == preview_height && !*resizing
-                )
-            }
+            |action| matches!(action, ClientAction::InteractiveResizeConfigure { .. })
         ));
     }
 
@@ -7001,6 +7001,14 @@ mod xdg_seat_tests {
         let workspace_id = state.root_surface_workspace(surface).unwrap();
         let output_id = state.workspace_output_id(workspace_id).unwrap();
         state.output_bounds(output_id).unwrap()
+    }
+
+    fn scaled_preview_size(state: &State, tile: RectI) -> (i32, i32) {
+        let scale = f64::from(state.config.tiling.drag.preview_scale.get());
+        (
+            ((tile.width.max(0) as f64) * scale).floor().max(1.0) as i32,
+            ((tile.height.max(0) as f64) * scale).floor().max(1.0) as i32,
+        )
     }
 
     fn preview_origin(pointer: (f64, f64), size: (i32, i32)) -> (i32, i32) {
@@ -7207,8 +7215,8 @@ mod xdg_seat_tests {
         ));
         assert!(state.is_floating_root_surface(root(&state, wl_surface_object_id)));
         let pointer = state.seats.seat0.pointer_pos;
-        let preview_width = ((tile.width as f64) * 0.8489).floor() as i32;
-        let preview_height = ((tile.height as f64) * 0.8489).floor() as i32;
+        let (preview_width, preview_height) = scaled_preview_size(&state, tile);
+        let expected_origin = preview_origin(pointer, (preview_width, preview_height));
         let bounds = output_bounds_for_surface(&state, root(&state, wl_surface_object_id));
         let centered = {
             let surface = state
@@ -7217,7 +7225,20 @@ mod xdg_seat_tests {
                 .unwrap();
             surface.root_position()
         };
-        assert_eq!(centered, preview_origin(pointer, (preview_width, preview_height)));
+        assert_eq!(centered, expected_origin);
+        assert_eq!(
+            window_goal(&state, wl_surface_object_id),
+            RectI {
+                x: expected_origin.0,
+                y: expected_origin.1,
+                width: preview_width,
+                height: preview_height,
+            }
+        );
+        assert!(!dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
+            client.client_id(),
+            |action| matches!(action, ClientAction::InteractiveResizeConfigure { .. })
+        ));
         let center = (
             bounds.x as f64 + bounds.width as f64 / 2.0,
             bounds.y as f64 + bounds.height as f64 / 2.0,
@@ -7246,13 +7267,20 @@ mod xdg_seat_tests {
             104_000,
         );
         let pointer = state.seats.seat0.pointer_pos;
+        let moved_origin = preview_origin(pointer, (preview_width, preview_height));
         let surface = state
             .objects
             .try_ref_object::<WlSurface>(wl_surface_object_id)
             .unwrap();
+        assert_eq!(surface.root_position(), moved_origin);
         assert_eq!(
-            surface.root_position(),
-            preview_origin(pointer, (preview_width, preview_height))
+            window_goal(&state, wl_surface_object_id),
+            RectI {
+                x: moved_origin.0,
+                y: moved_origin.1,
+                width: preview_width,
+                height: preview_height,
+            }
         );
     }
 
@@ -7335,10 +7363,7 @@ mod xdg_seat_tests {
         enable_move_window_binding(&mut state);
         let bounds = output_bounds_for_surface(&state, root(&state, window));
         let tile = layout_rect(&state, window);
-        let preview_size = (
-            ((tile.width as f64) * 0.8489).floor() as i32,
-            ((tile.height as f64) * 0.8489).floor() as i32,
-        );
+        let preview_size = scaled_preview_size(&state, tile);
         state.insert_output(test_output_with_crtc_name(
             BackendOutputRef::new(DrmId::from(2usize)),
             2,
@@ -7558,6 +7583,15 @@ mod xdg_seat_tests {
             .unwrap()
     }
 
+    fn window_goal(state: &State, object_id: ObjectId) -> RectI {
+        state
+            .managed_window(root(state, object_id))
+            .unwrap()
+            .geometry_animation
+            .goal_rect()
+            .unwrap()
+    }
+
     #[test]
     fn tiled_drag_pickup_follows_pointer_smoothly_then_warps_once_settled() {
         use std::time::{Duration, Instant};
@@ -7583,7 +7617,7 @@ mod xdg_seat_tests {
         enable_move_window_binding(&mut state);
         let tile = layout_rect(&state, window);
         press_tiled_window(&mut state, &mut dispatcher, window);
-        let preview = layout_rect(&state, window);
+        let preview = window_goal(&state, window);
         assert!(preview.width < tile.width);
 
         let now = Instant::now();
@@ -7597,16 +7631,17 @@ mod xdg_seat_tests {
         move_pointer_to(&mut state, &mut dispatcher, pointer.0 + 80.0, pointer.1, 150);
         state.advance_visual_animations(now + Duration::from_millis(120));
         let following = window_visual(&state, window);
-        assert_ne!(following, layout_rect(&state, window));
+        assert_ne!(following, window_goal(&state, window));
         assert!(following.width > preview.width);
 
-        // Once the pickup animation settles, it reaches the moved target and
-        // subsequent motion tracks 1:1 immediately.
+        // Once the pickup animation settles, it reaches the moved target, stays at the
+        // preview scale instead of reverting to 100%, and subsequent motion tracks 1:1.
         state.advance_visual_animations(now + Duration::from_secs(2));
-        assert_eq!(window_visual(&state, window), layout_rect(&state, window));
+        assert_eq!(window_visual(&state, window), window_goal(&state, window));
+        assert_eq!(window_visual(&state, window).width, preview.width);
 
         move_pointer_to(&mut state, &mut dispatcher, pointer.0 + 140.0, pointer.1, 160);
-        assert_eq!(window_visual(&state, window), layout_rect(&state, window));
+        assert_eq!(window_visual(&state, window), window_goal(&state, window));
     }
 
     #[test]
@@ -7723,17 +7758,17 @@ mod xdg_seat_tests {
         let now = std::time::Instant::now();
         // Motion during pickup updates the goal smoothly instead of snapping immediately.
         state.advance_visual_animations(now);
-        assert_ne!(window_visual(&state, window), layout_rect(&state, window));
+        assert_ne!(window_visual(&state, window), window_goal(&state, window));
         // Once the pickup animation finishes, the preview arrives on the neighbor output
         // and subsequent motion tracks 1:1.
         state.advance_visual_animations(now + std::time::Duration::from_secs(2));
         let visual = window_visual(&state, window);
-        assert_eq!(visual, layout_rect(&state, window));
+        assert_eq!(visual, window_goal(&state, window));
         assert!(visual.x + visual.width > bounds.x + bounds.width);
         assert_eq!(state.root_surface_workspace(root(&state, window)), Some(workspace));
 
         move_pointer_to(&mut state, &mut dispatcher, target_x + 25.0, target_y, 170);
-        assert_eq!(window_visual(&state, window), layout_rect(&state, window));
+        assert_eq!(window_visual(&state, window), window_goal(&state, window));
     }
 
     #[test]
@@ -7805,7 +7840,7 @@ mod xdg_seat_tests {
         state.advance_visual_animations(now + std::time::Duration::from_secs(2));
 
         let visual = window_visual(&state, window);
-        assert_eq!(visual, layout_rect(&state, window));
+        assert_eq!(visual, window_goal(&state, window));
         assert!(visual.width < tile.width);
         assert!(state.is_floating_root_surface(root(&state, window)));
     }
@@ -8096,18 +8131,16 @@ mod xdg_seat_tests {
             toplevel.test_set_interactive_size_constraints(None, Some((80, 60)));
         }
         enable_move_window_binding(&mut state);
+        let tile = layout_rect(&state, dragged);
+        let expected_size = scaled_preview_size(&state, tile);
         press_tiled_window(&mut state, &mut dispatcher, dragged);
 
         assert!(state.is_floating_root_surface(root(&state, dragged)));
-        assert!(dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
+        let goal = window_goal(&state, dragged);
+        assert_eq!((goal.width, goal.height), expected_size);
+        assert!(!dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
             client.client_id(),
-            |action| {
-                matches!(
-                    action,
-                    ClientAction::InteractiveResizeConfigure { width, height, .. }
-                        if *width == 80 && *height == 60
-                )
-            }
+            |action| matches!(action, ClientAction::InteractiveResizeConfigure { .. })
         ));
     }
 
@@ -8164,6 +8197,7 @@ mod xdg_seat_tests {
             .committed_root_geometry(root(&state, dragged))
             .unwrap()
             .layout_rect_global;
+        let expected_size = scaled_preview_size(&state, dragged_tile);
         state.seats.seat0.pointer_pos =
             (dragged_tile.x as f64 + 10.0, dragged_tile.y as f64 + 10.0);
 
@@ -8184,14 +8218,42 @@ mod xdg_seat_tests {
             .layout_rect_global
             .width;
         assert!(stayed_after > stayed_before);
-        assert!(dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
+        let goal = window_goal(&state, dragged);
+        assert_eq!((goal.width, goal.height), expected_size);
+        assert!(!dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
             client.client_id(),
-            |action| {
-                matches!(
-                    action,
-                    ClientAction::InteractiveResizeConfigure { width, .. } if *width == 900
-                )
-            }
+            |action| matches!(action, ClientAction::InteractiveResizeConfigure { .. })
+        ));
+    }
+
+    #[test]
+    fn tiled_drag_preview_scale_one_keeps_full_tile_size_without_resize_configure() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(7);
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        let window = map_toplevel_on_active_output(
+            &mut state,
+            &mut client,
+            &mut client_dispatcher,
+            WlSurfaceId::from(405),
+            XdgSurfaceId::from(415),
+            XdgToplevelId::from(425),
+            945,
+            0,
+            0,
+            200,
+            100,
+        );
+        enable_move_window_binding(&mut state);
+        state.config.tiling.drag.preview_scale = crate::config::PreviewScale::sanitize(1.0);
+        let tile = layout_rect(&state, window);
+        press_tiled_window(&mut state, &mut dispatcher, window);
+
+        let goal = window_goal(&state, window);
+        assert_eq!((goal.width, goal.height), (tile.width, tile.height));
+        assert!(!dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(
+            client.client_id(),
+            |action| matches!(action, ClientAction::InteractiveResizeConfigure { .. })
         ));
     }
 

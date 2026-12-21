@@ -727,6 +727,12 @@ pub struct ManagedWindowState {
     /// content size. `None` until that first happens, and cleared when the
     /// window leaves tiling or becomes fullscreen.
     pub tiled_content_basis: Option<RectI>,
+    /// Visual frame of a tiled window while it is being dragged as a GPU-scaled preview.
+    ///
+    /// While `Some`, geometry animation targets this frame instead of the client's 100%
+    /// logical layout rect, and floating settlement/commit snaps do not revert it to 100%.
+    /// Cleared when the window leaves the drag (retiled, floated explicitly, or fullscreened).
+    pub drag_preview_frame: Option<RectI>,
     /// Set when the window was activated without receiving keyboard focus.
     pub urgent: bool,
     pub focus_animation: FocusVisualAnimation,
@@ -1697,6 +1703,7 @@ impl State {
             resize_anchor: None,
             floating_frame_origin: None,
             tiled_content_basis: None,
+            drag_preview_frame: None,
             urgent: false,
             focus_animation: FocusVisualAnimation::settled(self.focus_visual_base(root)),
             lifecycle_animation: WindowLifecycleAnimation::idle(),
@@ -2718,7 +2725,19 @@ impl State {
         if motion == WindowGeometryMotion::Warp {
             if let Some(managed) = self.managed_window_state_mut(window) {
                 managed.hold_floating_layout = false;
+                managed.drag_preview_frame = None;
             }
+        } else if let Some(preview) = self
+            .managed_window_state(window)
+            .and_then(|managed| managed.drag_preview_frame)
+        {
+            let Some(managed) = self.managed_window_state_mut(window) else {
+                return;
+            };
+            managed
+                .geometry_animation
+                .set_goal(preview, WindowGeometryMotion::Layout);
+            return;
         } else if let Some(held) = self.held_floating_layout(window) {
             let Some(managed) = self.managed_window_state_mut(window) else {
                 return;
@@ -2739,23 +2758,31 @@ impl State {
             .set_goal(geometry.layout_rect_global, motion);
     }
 
-    /// Follow a moving drag target without cancelling an in-flight pickup animation.
-    pub(crate) fn follow_window_geometry_position(&mut self, window: WindowId) {
-        let Some(surface) = self.window_root_surface(window) else {
-            return;
-        };
-        if self.managed_window_state(window).is_none() {
-            return;
-        }
-        let Some(geometry) = self.ensure_root_geometry_fresh(surface) else {
-            return;
-        };
+    pub(crate) fn window_has_drag_preview(&self, window: WindowId) -> bool {
+        self.managed_window_state(window)
+            .is_some_and(|managed| managed.drag_preview_frame.is_some())
+    }
+
+    pub(crate) fn set_window_drag_preview_frame(
+        &mut self,
+        window: WindowId,
+        frame: RectI,
+        motion: WindowGeometryMotion,
+    ) {
         let Some(managed) = self.managed_window_state_mut(window) else {
             return;
         };
-        managed
-            .geometry_animation
-            .follow_position(geometry.layout_rect_global);
+        managed.drag_preview_frame = Some(frame);
+        managed.geometry_animation.set_goal(frame, motion);
+    }
+
+    /// Follow a moving drag preview frame without cancelling an in-flight pickup animation.
+    pub(crate) fn follow_window_drag_preview_frame(&mut self, window: WindowId, frame: RectI) {
+        let Some(managed) = self.managed_window_state_mut(window) else {
+            return;
+        };
+        managed.drag_preview_frame = Some(frame);
+        managed.geometry_animation.follow_position(frame);
     }
 
     /// Snap a settled floating window to its committed geometry.
@@ -2774,6 +2801,7 @@ impl State {
         if managed.mode != ManagedWindowMode::Floating
             || managed.fullscreen
             || managed.hold_floating_layout
+            || managed.drag_preview_frame.is_some()
         {
             return false;
         }
@@ -3772,7 +3800,8 @@ impl State {
                     && !geometry_active
                     && managed.mode == ManagedWindowMode::Floating
                     && !managed.fullscreen
-                    && !managed.hold_floating_layout;
+                    && !managed.hold_floating_layout
+                    && managed.drag_preview_frame.is_none();
                 has_active_animations |= managed.focus_animation.is_active()
                     || managed.lifecycle_animation.is_active()
                     || geometry_active;
@@ -4615,6 +4644,7 @@ impl State {
             managed.tiled_content_basis = None;
         }
         managed.mode = new_mode;
+        managed.drag_preview_frame = None;
         if !floating {
             managed.resize_anchor = None;
             managed.floating_frame_origin = None;
@@ -4686,6 +4716,7 @@ impl State {
         managed.floating_frame_origin = None;
         managed.restore_floating_state_on_next_configure = false;
         managed.hold_floating_layout = false;
+        managed.drag_preview_frame = None;
         if let Some(workspace) = self.workspaces.try_get_mut(workspace_id) {
             if workspace
                 .layout
@@ -4713,6 +4744,7 @@ impl State {
         managed.floating_frame_origin = None;
         managed.restore_floating_state_on_next_configure = false;
         managed.hold_floating_layout = false;
+        managed.drag_preview_frame = None;
         tiling::mark_workspace_dirty(self, workspace_id);
         self.relayout_dirty_workspaces();
         true
@@ -4773,6 +4805,7 @@ impl State {
             managed.resize_anchor = None;
             managed.floating_frame_origin = None;
             managed.tiled_content_basis = None;
+            managed.drag_preview_frame = None;
         } else {
             {
                 let Some(managed) = self.managed_window_state_mut(window) else {
@@ -4782,6 +4815,7 @@ impl State {
                     return false;
                 }
                 managed.fullscreen = false;
+                managed.drag_preview_frame = None;
                 if managed.mode == ManagedWindowMode::Floating {
                     restore_state = managed.remembered_floating_state;
                     let restore = restore_state.is_some();
@@ -9010,5 +9044,129 @@ mod tests {
         state.config.animations.set_workspace_duration_msec(100);
         assert!(state.activate_workspace(second_ws));
         assert!(state.has_pending_visual_animation_work());
+    }
+
+    #[test]
+    fn drag_preview_frame_survives_animation_settlement_and_floating_commits_until_retiled() {
+        use crate::{
+            protocol_generated::{XdgSurfaceId, XdgToplevelId, XdgWmBaseId},
+            wayland_objects::{wl_surface::Role, xdg_surface::xdg_toplevel::XdgToplevel},
+        };
+
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id =
+            state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
+        let workspace_id = state.active_workspace_for_output(output_id).unwrap();
+        let (mut client, mut dispatcher) = crate::test_support::test_client_and_dispatcher(14);
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+
+        let (surface, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(121u32), client.client_id(), 6),
+        );
+        let object_id = surface.object_id();
+        {
+            let wl = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
+            assert!(wl
+                .set_role(Role::XdgSurface, &mut client_dispatcher)
+                .is_ok());
+            wl.test_map(ObjectId::from(1usize), 0, 0, 1280, 720);
+        }
+        state.register_root_surface(surface);
+        let (xdg, _) = client.insert_object(
+            &mut state,
+            XdgSurface::new(
+                XdgSurfaceId::from(122u32),
+                Resolved::new(client.client_id(), XdgWmBaseId::from(1u32), ObjectId::from(1usize)),
+                surface,
+                7,
+            ),
+        );
+        state
+            .objects
+            .try_ref_object_mut::<WlSurface>(object_id)
+            .unwrap()
+            .set_xdg_surface_impl(xdg);
+
+        let window = state.allocate_window_id();
+        let (toplevel, _) = client.insert_object(
+            &mut state,
+            XdgToplevel::new(XdgToplevelId::from(123u32), xdg, 7, window),
+        );
+        state.insert_window(window, surface, toplevel.object_id());
+        state.assign_root_surface_to_workspace(surface, workspace_id);
+        state.confirm_window_mapped(window);
+        state.config.decorations.border.size = 0;
+        state.relayout_dirty_workspaces();
+
+        let tile = state
+            .committed_root_geometry(surface)
+            .unwrap()
+            .layout_rect_global;
+        let now = Instant::now();
+        {
+            let managed = state.managed_window_mut(surface).unwrap();
+            managed
+                .geometry_animation
+                .set_goal(tile, WindowGeometryMotion::Warp);
+        }
+        let _ = state.advance_visual_animations(now);
+
+        assert!(state.float_window_for_drag(window));
+        let preview = RectI::new(100, 80, 1088, 612).unwrap();
+        state.set_window_drag_preview_frame(window, preview, WindowGeometryMotion::Layout);
+        assert!(state.window_has_drag_preview(window));
+
+        state
+            .config
+            .animations
+            .set_duration_msec(crate::animation_config::AnimationNode::Windows, 100);
+        let _ = state.advance_visual_animations(now);
+        let _ = state.advance_visual_animations(now + Duration::from_secs(2));
+
+        assert_eq!(
+            state
+                .managed_window(surface)
+                .unwrap()
+                .geometry_animation
+                .visual_rect(),
+            Some(preview)
+        );
+        assert!(!state.snap_settled_floating_geometry(surface));
+        state.sync_window_geometry_goal(window, WindowGeometryMotion::Layout);
+        assert_eq!(
+            state
+                .managed_window(surface)
+                .unwrap()
+                .geometry_animation
+                .goal_rect(),
+            Some(preview)
+        );
+
+        let moved_preview = RectI::new(220, 140, 1088, 612).unwrap();
+        state.follow_window_drag_preview_frame(window, moved_preview);
+        assert_eq!(
+            state
+                .managed_window(surface)
+                .unwrap()
+                .geometry_animation
+                .visual_rect(),
+            Some(moved_preview)
+        );
+
+        assert!(state.retile_window_after_drag(window));
+        assert!(!state.window_has_drag_preview(window));
+        assert_eq!(
+            state
+                .managed_window(surface)
+                .unwrap()
+                .geometry_animation
+                .goal_rect(),
+            Some(tile)
+        );
     }
 }

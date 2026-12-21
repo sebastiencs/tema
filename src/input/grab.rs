@@ -9,7 +9,7 @@ use crate::{
     },
     protocol_generated::{xdg_toplevel::ResizeEdge, WlSurfaceId},
     region::RectI,
-    root_geometry::{CommittedRootGeometry, WindowTargetGeometry},
+    root_geometry::WindowTargetGeometry,
     runner::Dispatcher,
     seat::{dispatch_client_action, dispatch_client_event, refresh_pointer_focus, SeatClientEvent},
     state::{State, WorkspaceId},
@@ -43,7 +43,6 @@ const POINTER_RESIZE_E_CURSOR_ICON_NAMES: &[&str] = &["e-resize", "size_hor"];
 pub(crate) struct TiledDragSession {
     pub window: WindowId,
     pub root_surface: Resolved<WlSurfaceId>,
-    pub size_constraints: InteractiveSizeConstraints,
     pub decoration_mode: ToplevelDecorationMode,
     pub origin_pointer: (f64, f64),
     pub threshold: i32,
@@ -82,20 +81,13 @@ pub(crate) fn apply_interaction_intent(
                 && matches!(intent, InteractionIntent::StartMove(_))
                 && state.is_tiled_root_surface(target.root_surface)
             {
-                if let WindowRoleSnapshot::Toplevel {
-                    window,
-                    size_constraints,
-                    decoration_mode,
-                    ..
-                } = target.role
-                {
+                if let WindowRoleSnapshot::Toplevel { window, decoration_mode, .. } = target.role {
                     return start_tiled_drag(
                         state,
                         dispatcher,
                         seat,
                         window,
                         target.root_surface,
-                        size_constraints,
                         decoration_mode,
                         target.geometry,
                     );
@@ -587,14 +579,11 @@ fn start_window_grab(
     }
 }
 
-const TILED_DRAG_PREVIEW_SCALE: f64 = 0.8489;
-
 pub(crate) fn tiled_drag_session_new(
     state: &State,
     seat: crate::seats::SeatId,
     window: WindowId,
     root_surface: Resolved<WlSurfaceId>,
-    size_constraints: InteractiveSizeConstraints,
     decoration_mode: ToplevelDecorationMode,
     grab_geometry: WindowTargetGeometry,
     threshold: i32,
@@ -603,7 +592,6 @@ pub(crate) fn tiled_drag_session_new(
     TiledDragSession {
         window,
         root_surface,
-        size_constraints,
         decoration_mode,
         origin_pointer: pointer,
         threshold,
@@ -621,7 +609,6 @@ fn start_tiled_drag(
     seat: crate::seats::SeatId,
     window: WindowId,
     root_surface: Resolved<WlSurfaceId>,
-    size_constraints: InteractiveSizeConstraints,
     decoration_mode: ToplevelDecorationMode,
     initial_geometry: WindowTargetGeometry,
 ) -> bool {
@@ -632,7 +619,6 @@ fn start_tiled_drag(
         seat,
         window,
         root_surface,
-        size_constraints,
         decoration_mode,
         initial_geometry,
         threshold,
@@ -681,29 +667,12 @@ pub(crate) fn tiled_drag_pickup(
         return Err(());
     };
     let pointer = state.seats[seat].pointer_pos;
-    let mut frame = scaled_tiled_preview_frame(geometry.layout_rect_global, pointer);
-    let Some(mut built) = root_surface
-        .try_ref(state)
-        .and_then(|surface| preview_geometry(state, root_surface, &surface, frame))
-    else {
-        return Err(());
-    };
-    let configure = crate::root_geometry::project_configure_geometry(built).size;
-    let clamped = session.size_constraints.clamp(configure.0, configure.1);
-    if clamped != configure {
-        frame.width = frame.width.saturating_add(clamped.0 - configure.0).max(1);
-        frame.height = frame.height.saturating_add(clamped.1 - configure.1).max(1);
-        frame.x = (pointer.0 - frame.width as f64 / 2.0).round() as i32;
-        frame.y = (pointer.1 - frame.height as f64 / 2.0).round() as i32;
-        let Some(rebuilt) = root_surface
-            .try_ref(state)
-            .and_then(|surface| preview_geometry(state, root_surface, &surface, frame))
-        else {
-            return Err(());
-        };
-        built = rebuilt;
-    }
-    let frame_from_root = (frame.x - built.root_pos.0, frame.y - built.root_pos.1);
+    let scale = f64::from(state.config.tiling.drag.preview_scale.get());
+    let frame = scaled_tiled_preview_frame(geometry.layout_rect_global, pointer, scale);
+    let frame_from_root = (
+        geometry.layout_rect_global.x - geometry.root_pos.0,
+        geometry.layout_rect_global.y - geometry.root_pos.1,
+    );
     let preview_size = (frame.width, frame.height);
     let root_pos = preview_root_for_pointer(pointer, preview_size, frame_from_root);
     let origin = state
@@ -729,11 +698,13 @@ pub(crate) fn tiled_drag_pickup(
     note_root_position(state, dispatcher, root_surface);
     // Tile to preview uses the windows animation. Hyprland does the same by assigning
     // m_realPosition and m_realSize when the tiled window becomes floating.
-    state.sync_window_geometry_goal(window, crate::visual_animation::WindowGeometryMotion::Layout);
-    if let Some(toplevel) = state.toplevel(window) {
-        toplevel.interactive_resize(dispatcher, clamped, false);
-    }
+    state.set_window_drag_preview_frame(
+        window,
+        frame,
+        crate::visual_animation::WindowGeometryMotion::Layout,
+    );
     dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
+    kick_visual_animation_pump(dispatcher);
     let new_bounds = interactive_damage_rect(state, root_surface);
     if let Some(new_bounds) = new_bounds {
         request_outputs_for_rects(
@@ -773,22 +744,32 @@ pub(crate) fn tiled_drag_motion(
     }
     // Follow the cursor smoothly while the pickup animation is still running,
     // then track 1:1 once it settles.
-    let root_pos = preview_root_for_pointer(
-        state.seats[seat].pointer_pos,
-        session.preview_size,
-        session.frame_from_root,
-    );
+    let pointer = state.seats[seat].pointer_pos;
+    let preview_frame = preview_frame_for_pointer(pointer, session.preview_size);
+    let root_pos = preview_root_for_pointer(pointer, session.preview_size, session.frame_from_root);
     if place_root(
         state,
         dispatcher,
         Some(seat),
         session.root_surface,
         root_pos,
-        RootPlacementMotion::Follow,
+        RootPlacementMotion::FollowPreview(preview_frame),
     ) {
         Ok(())
     } else {
         Err(())
+    }
+}
+
+fn preview_frame_for_pointer(
+    pointer: (f64, f64),
+    preview_size: (i32, i32),
+) -> crate::region::RectI {
+    crate::region::RectI {
+        x: (pointer.0 - preview_size.0 as f64 / 2.0).round() as i32,
+        y: (pointer.1 - preview_size.1 as f64 / 2.0).round() as i32,
+        width: preview_size.0.max(1),
+        height: preview_size.1.max(1),
     }
 }
 
@@ -799,46 +780,18 @@ fn preview_root_for_pointer(
     preview_size: (i32, i32),
     frame_from_root: (i32, i32),
 ) -> (i32, i32) {
-    let frame_x = (pointer.0 - preview_size.0 as f64 / 2.0).round() as i32;
-    let frame_y = (pointer.1 - preview_size.1 as f64 / 2.0).round() as i32;
-    (frame_x.saturating_sub(frame_from_root.0), frame_y.saturating_sub(frame_from_root.1))
+    let frame = preview_frame_for_pointer(pointer, preview_size);
+    (frame.x.saturating_sub(frame_from_root.0), frame.y.saturating_sub(frame_from_root.1))
 }
 
 fn scaled_tiled_preview_frame(
     tile: crate::region::RectI,
     pointer: (f64, f64),
+    scale: f64,
 ) -> crate::region::RectI {
-    let width = ((tile.width.max(0) as f64) * TILED_DRAG_PREVIEW_SCALE)
-        .floor()
-        .max(1.0) as i32;
-    let height = ((tile.height.max(0) as f64) * TILED_DRAG_PREVIEW_SCALE)
-        .floor()
-        .max(1.0) as i32;
-    crate::region::RectI {
-        x: (pointer.0 - width as f64 / 2.0).round() as i32,
-        y: (pointer.1 - height as f64 / 2.0).round() as i32,
-        width,
-        height,
-    }
-}
-
-fn preview_geometry(
-    state: &State,
-    root_surface: Resolved<WlSurfaceId>,
-    surface: &crate::wayland_objects::wl_surface::WlSurface,
-    frame: crate::region::RectI,
-) -> Option<CommittedRootGeometry> {
-    crate::root_geometry::build_committed_root_geometry(
-        state,
-        root_surface,
-        surface,
-        Some(crate::tiling::LayoutAllocation {
-            frame_rect: frame,
-            tiled_edges: 0,
-            fullscreen: false,
-        }),
-        crate::root_geometry::GeometryBuildOverrides::default(),
-    )
+    let width = ((tile.width.max(0) as f64) * scale).floor().max(1.0) as i32;
+    let height = ((tile.height.max(0) as f64) * scale).floor().max(1.0) as i32;
+    preview_frame_for_pointer(pointer, (width, height))
 }
 
 fn move_grabbed_root(
@@ -865,7 +818,7 @@ fn move_grabbed_root(
 #[derive(Clone, Copy)]
 enum RootPlacementMotion {
     Warp,
-    Follow,
+    FollowPreview(RectI),
 }
 
 /// Move `root_surface` to `root_pos`.
@@ -912,7 +865,9 @@ fn place_root(
                 window,
                 crate::visual_animation::WindowGeometryMotion::Warp,
             ),
-            RootPlacementMotion::Follow => state.follow_window_geometry_position(window),
+            RootPlacementMotion::FollowPreview(frame) => {
+                state.follow_window_drag_preview_frame(window, frame);
+            }
         }
     }
     let new_bounds = interactive_damage_rect(state, root_surface);
@@ -1244,11 +1199,22 @@ mod tests {
         let frame = super::scaled_tiled_preview_frame(
             RectI { x: 10, y: 20, width: 200, height: 100 },
             (80.0, 70.0),
+            0.85,
         );
-        assert_eq!(frame.width, 169);
-        assert_eq!(frame.height, 84);
-        assert_eq!(frame.x, (80.0_f64 - 169.0 / 2.0).round() as i32);
-        assert_eq!(frame.y, (70.0_f64 - 84.0 / 2.0).round() as i32);
+        assert_eq!(frame.width, 170);
+        assert_eq!(frame.height, 85);
+        assert_eq!(frame.x, (80.0_f64 - 170.0 / 2.0).round() as i32);
+        assert_eq!(frame.y, (70.0_f64 - 85.0 / 2.0).round() as i32);
+
+        let full = super::scaled_tiled_preview_frame(
+            RectI { x: 10, y: 20, width: 200, height: 100 },
+            (80.0, 70.0),
+            1.0,
+        );
+        assert_eq!(full.width, 200);
+        assert_eq!(full.height, 100);
+        assert_eq!(full.x, (80.0_f64 - 200.0 / 2.0).round() as i32);
+        assert_eq!(full.y, (70.0_f64 - 100.0 / 2.0).round() as i32);
     }
 
     #[test]

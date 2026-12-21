@@ -1202,6 +1202,7 @@ impl Wm {
         let has_buffer = surface.try_ref(ctx.state)?.has_committed_buffer();
         if !has_buffer
             || !crate::scene::visibility::root_has_protocol_visibility(ctx.state, surface)
+            || ctx.state.window_has_drag_preview(tema_window)
         {
             return None;
         }

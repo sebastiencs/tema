@@ -150,22 +150,14 @@ fn pickup_tiled(
         return false;
     };
     let geometry = project_window_target_geometry(committed, None);
-    let Some((size_constraints, decoration_mode)) = state
+    let Some(decoration_mode) = state
         .toplevel(window)
-        .map(|toplevel| (toplevel.size_constraints(), toplevel.decoration_mode()))
+        .map(|toplevel| toplevel.decoration_mode())
     else {
         return false;
     };
-    let mut session = tiled_drag_session_new(
-        state,
-        seat,
-        window,
-        root,
-        size_constraints,
-        decoration_mode,
-        geometry,
-        0,
-    );
+    let mut session =
+        tiled_drag_session_new(state, seat, window, root, decoration_mode, geometry, 0);
     match tiled_drag_pickup(state, dispatcher, seat, &mut session) {
         Ok(origin) => {
             if let Some(attached) = state.seats[seat]

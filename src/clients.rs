@@ -3486,6 +3486,9 @@ impl Client {
             return;
         }
         let window = toplevel_ref.window();
+        if state.window_has_drag_preview(window) {
+            return;
+        }
         let activated = state.window_focused_by_any_seat(window);
         let tiled_geometry = state.tiled_window_geometry(window);
         let resizing = tiled_resize_surfaces.contains(&root_surface);
