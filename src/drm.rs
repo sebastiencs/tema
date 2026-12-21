@@ -3379,17 +3379,24 @@ impl ConnectorInUse {
         self.cursor_plane_index.map(|index| &self.planes[index])
     }
 
-    /// The connector was already lit on this CRTC when it was probed, so the first
-    /// frame only has to replace the primary plane. Anything else needs a full modeset.
+    /// The connector was already lit on this CRTC with its preferred mode when it was probed,
+    /// so the first frame only has to replace the primary plane. Anything else needs a full modeset.
     fn inherits_live_crtc(&self) -> bool {
+        self.connector
+            .preferred_mode
+            .is_some_and(|mode| self.inherits_live_crtc_mode(mode))
+    }
+
+    /// The connector was already lit on this CRTC with `mode` when it was probed, so the
+    /// first frame only has to replace the primary plane. Anything else needs a full modeset.
+    fn inherits_live_crtc_mode(&self, mode: control::Mode) -> bool {
         self.crtc.active
             && self.connector.current_crtc == Some(self.crtc.handle)
             && !self.connector.link_status_is_bad()
             && self
                 .crtc
                 .current_mode
-                .zip(self.connector.preferred_mode)
-                .is_some_and(|(current, preferred)| same_drm_mode(&current, &preferred))
+                .is_some_and(|current| same_drm_mode(&current, &mode))
     }
 }
 
@@ -7662,17 +7669,15 @@ impl Drm {
         in_use: ConnectorInUse,
         color_for: &impl Fn(&str) -> crate::config::OutputColorConfig,
     ) -> Result<DrmOutput, String> {
-        let Some(mode) = in_use.connector.preferred_mode.as_ref() else {
+        let mut candidate_modes = preferred_resolution_modes_by_refresh(&in_use.connector.modes);
+        if candidate_modes.is_empty() {
+            if let Some(mode) = in_use.connector.preferred_mode {
+                candidate_modes.push(mode);
+            }
+        }
+        if candidate_modes.is_empty() {
             return Err("connector has no mode".into());
-        };
-        let drm_mode = *mode;
-        let Some(configured_mode) = OutputMode::from_drm_mode(mode) else {
-            return Err(format!(
-                "connector {} mode is not usable",
-                in_use.connector.interface_name
-            ));
-        };
-        let (hdisplay, vdisplay) = mode.size();
+        }
         let (primary_plane, _) = in_use.primary_plane();
         let explicit_sync = renderer.capabilities().explicit_sync;
         let render_sync_mode = if explicit_sync && primary_plane.supports_explicit_sync() {
@@ -7719,66 +7724,93 @@ impl Drm {
                 .zip(in_use.primary_plane_modifiers(fourcc))
                 .is_some_and(|(rm, pm)| !intersect_scanout_modifiers(rm, pm).is_empty())
         });
+
+        let mut chosen = None;
+        let mut last_error = String::new();
+        for drm_mode in candidate_modes {
+            let Some(configured_mode) = OutputMode::from_drm_mode(&drm_mode) else {
+                last_error =
+                    format!("connector {} mode is not usable", in_use.connector.interface_name);
+                continue;
+            };
+            let (hdisplay, vdisplay) = drm_mode.size();
+            // A CRTC that is off, lit for another connector, or on another mode has no
+            // mode/routing to inherit: the first frame programs both.
+            let mode_blob_id = if in_use.inherits_live_crtc_mode(drm_mode) {
+                None
+            } else {
+                let raw_mode = Self::modeinfo_from_mode(drm_mode);
+                let blob = drm
+                    .create_property_blob(&raw_mode)
+                    .map_err(|error| format!("mode blob: {error}"))?;
+                Some(
+                    blob.as_blob()
+                        .ok_or_else(|| "mode blob id missing".to_string())?,
+                )
+            };
+            let mut programmed = None;
+            let mut programmed_metadata = None;
+            for (attempt_fourcc, attempt_hdr) in scanout_attempts(fourcc, metadata.is_some()) {
+                let bytes = attempt_hdr.then_some(metadata).flatten();
+                match Self::program_scanout_buffers(
+                    drm,
+                    renderer,
+                    gbm,
+                    &in_use,
+                    &drm_mode,
+                    mode_blob_id,
+                    attempt_fourcc,
+                    hdisplay,
+                    vdisplay,
+                    bytes.as_ref(),
+                ) {
+                    Ok(result) => {
+                        programmed = Some(result);
+                        programmed_metadata = bytes;
+                        break;
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "scanout for {} mode={}x{}@{:.3}Hz format={attempt_fourcc:?} hdr={attempt_hdr} failed ({error})",
+                            in_use.connector.interface_name,
+                            hdisplay,
+                            vdisplay,
+                            configured_mode.refresh_millihz as f64 / 1000.0,
+                        );
+                        last_error = error;
+                    }
+                }
+            }
+            if let Some(programmed) = programmed {
+                chosen = Some((
+                    drm_mode,
+                    configured_mode,
+                    mode_blob_id,
+                    programmed,
+                    programmed_metadata,
+                ));
+                break;
+            }
+            if let Some(blob) = mode_blob_id {
+                let _ = drm.destroy_property_blob(blob);
+            }
+        }
+        let Some((drm_mode, configured_mode, mode_blob_id, programmed, programmed_metadata)) =
+            chosen
+        else {
+            return Err(last_error);
+        };
+        let (hdisplay, vdisplay) = drm_mode.size();
         log::info!(
-            "Selected output: connector={} crtc={:?} plane={:?} mode={}x{} modifiers={:?}",
+            "Selected output: connector={} crtc={:?} plane={:?} mode={}x{}@{:.3}Hz modifiers={:?}",
             in_use.connector.interface_name,
             in_use.crtc.handle,
             primary_plane.handle,
             hdisplay,
             vdisplay,
+            configured_mode.refresh_millihz as f64 / 1000.0,
             in_use.primary_plane_modifiers(fourcc)
         );
-        // A CRTC that is off, or lit for another connector, has no mode and no
-        // connector routing to inherit: the first frame programs both.
-        let mode_blob_id = if in_use.inherits_live_crtc() {
-            None
-        } else {
-            let raw_mode = Self::modeinfo_from_mode(drm_mode);
-            let blob = drm
-                .create_property_blob(&raw_mode)
-                .map_err(|error| format!("mode blob: {error}"))?;
-            Some(
-                blob.as_blob()
-                    .ok_or_else(|| "mode blob id missing".to_string())?,
-            )
-        };
-        let mut programmed = None;
-        let mut programmed_metadata = None;
-        let mut last_error = String::new();
-        for (attempt_fourcc, attempt_hdr) in scanout_attempts(fourcc, metadata.is_some()) {
-            let bytes = attempt_hdr.then_some(metadata).flatten();
-            match Self::program_scanout_buffers(
-                drm,
-                renderer,
-                gbm,
-                &in_use,
-                mode,
-                mode_blob_id,
-                attempt_fourcc,
-                hdisplay,
-                vdisplay,
-                bytes.as_ref(),
-            ) {
-                Ok(result) => {
-                    programmed = Some(result);
-                    programmed_metadata = bytes;
-                    break;
-                }
-                Err(error) => {
-                    log::warn!(
-                        "scanout for {} format={attempt_fourcc:?} hdr={attempt_hdr} failed ({error})",
-                        in_use.connector.interface_name
-                    );
-                    last_error = error;
-                }
-            }
-        }
-        let Some(programmed) = programmed else {
-            if let Some(blob) = mode_blob_id {
-                let _ = drm.destroy_property_blob(blob);
-            }
-            return Err(last_error);
-        };
         let ProgrammedScanout { buffers, geometry, max_bpc, hdr_blob, hdr_off_rejected } =
             programmed;
         log::info!(
@@ -8646,6 +8678,41 @@ impl Drm {
     }
 }
 
+/// All supported modes at the connector's preferred (native) resolution, ordered
+/// by highest refresh rate first (ties prefer `PREFERRED`, then kernel order).
+fn preferred_resolution_modes_by_refresh(modes: &[drm::control::Mode]) -> Vec<drm::control::Mode> {
+    let supported: Vec<drm::control::Mode> = modes
+        .iter()
+        .copied()
+        .filter(drm_mode_is_supported)
+        .collect();
+    let Some(anchor) = supported
+        .iter()
+        .find(|mode| mode.mode_type().contains(ModeTypeFlags::PREFERRED))
+        .or_else(|| supported.first())
+        .copied()
+    else {
+        return Vec::new();
+    };
+    let target_size = anchor.size();
+    let mut candidates: Vec<(usize, drm::control::Mode)> = supported
+        .into_iter()
+        .enumerate()
+        .filter(|(_, mode)| mode.size() == target_size)
+        .collect();
+    candidates.sort_by(|(idx_a, a), (idx_b, b)| {
+        let refresh_a = OutputMode::from_drm_mode(a).map_or(0, |m| m.refresh_millihz);
+        let refresh_b = OutputMode::from_drm_mode(b).map_or(0, |m| m.refresh_millihz);
+        let pref_a = a.mode_type().contains(ModeTypeFlags::PREFERRED);
+        let pref_b = b.mode_type().contains(ModeTypeFlags::PREFERRED);
+        refresh_b
+            .cmp(&refresh_a)
+            .then_with(|| pref_b.cmp(&pref_a))
+            .then_with(|| idx_a.cmp(idx_b))
+    });
+    candidates.into_iter().map(|(_, mode)| mode).collect()
+}
+
 fn filter_supported_connector_modes(
     modes: &[drm::control::Mode],
 ) -> (Vec<drm::control::Mode>, Option<drm::control::Mode>) {
@@ -8654,11 +8721,9 @@ fn filter_supported_connector_modes(
         .copied()
         .filter(drm_mode_is_supported)
         .collect();
-    let preferred = supported
-        .iter()
-        .find(|mode| mode.mode_type().contains(ModeTypeFlags::PREFERRED))
-        .or_else(|| supported.first())
-        .copied();
+    let preferred = preferred_resolution_modes_by_refresh(&supported)
+        .into_iter()
+        .next();
     (supported, preferred)
 }
 
@@ -22548,6 +22613,33 @@ mod crtc_assignment_tests {
             filter_supported_connector_modes(&[interlaced_preferred, progressive]);
         assert_eq!(modes, vec![progressive]);
         assert_eq!(preferred, Some(progressive));
+    }
+
+    #[test]
+    fn filter_supported_connector_modes_picks_highest_refresh_at_preferred_resolution() {
+        let make_mode =
+            |width: u16, height: u16, clock_khz: u32, mode_type: u32| -> drm::control::Mode {
+                let mut raw: drm_ffi::drm_sys::drm_mode_modeinfo = unsafe { std::mem::zeroed() };
+                raw.clock = clock_khz;
+                raw.hdisplay = width;
+                raw.vdisplay = height;
+                raw.htotal = width + 160;
+                raw.vtotal = height + 62;
+                raw.type_ = mode_type;
+                unsafe { std::mem::transmute::<_, drm::control::Mode>(raw) }
+            };
+
+        let uhd_60_preferred = make_mode(3840, 2160, 533_250, ModeTypeFlags::PREFERRED.bits());
+        let uhd_120 = make_mode(3840, 2160, 1_066_500, 0);
+        let uhd_240 = make_mode(3840, 2160, 2_133_000, 0);
+        let fhd_360 = make_mode(1920, 1080, 900_000, 0);
+
+        let all = [uhd_60_preferred, uhd_120, uhd_240, fhd_360];
+        let (_modes, preferred) = filter_supported_connector_modes(&all);
+        assert_eq!(preferred, Some(uhd_240));
+
+        let ordered = super::preferred_resolution_modes_by_refresh(&all);
+        assert_eq!(ordered, vec![uhd_240, uhd_120, uhd_60_preferred]);
     }
 
     #[test]
