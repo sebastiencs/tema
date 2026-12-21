@@ -311,7 +311,7 @@ fn settle_pointer_interactive_grab(
         tiled_drag_settle(state, dispatcher, seat, session, origin, end);
     }
     if was_tiled_resize {
-        dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
+        state.schedule_workspace_reconcile(dispatcher);
     }
     end_compositor_pointer_grab(state, dispatcher, seat, time);
     true
@@ -355,7 +355,7 @@ pub(crate) fn tiled_drag_settle(
         }
     }
     if retiled {
-        dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
+        state.schedule_workspace_reconcile(dispatcher);
         kick_visual_animation_pump(dispatcher);
         let new_bounds = interactive_damage_rect(state, root_surface);
         if let Some(new_bounds) = new_bounds {
@@ -703,7 +703,7 @@ pub(crate) fn tiled_drag_pickup(
         frame,
         crate::visual_animation::WindowGeometryMotion::Layout,
     );
-    dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
+    state.schedule_workspace_reconcile(dispatcher);
     kick_visual_animation_pump(dispatcher);
     let new_bounds = interactive_damage_rect(state, root_surface);
     if let Some(new_bounds) = new_bounds {

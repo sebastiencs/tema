@@ -212,7 +212,7 @@ fn follow_source_window(
         // Assigning only updates the workspace id. Relayout moves the floating window
         // into that workspace's stack without changing the drop position.
         state.relayout_dirty_workspaces();
-        dispatcher.dispatch(crate::clients::ClientManagerAction::WorkspaceStateChanged);
+        state.schedule_workspace_reconcile(dispatcher);
         return;
     }
     let precise = state.config.tiling.drag.precise_mouse_move;
@@ -226,7 +226,7 @@ fn follow_source_window(
                 .place_dragged_tiled_leaf(window, px, py, precise, ratio)
         });
     state.retile_window_after_drag(window);
-    dispatcher.dispatch(crate::clients::ClientManagerAction::WorkspaceStateChanged);
+    state.schedule_workspace_reconcile(dispatcher);
 }
 
 fn forget_attached(state: &mut State, seat: crate::seats::SeatId) {

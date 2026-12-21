@@ -1841,13 +1841,13 @@ mod phase_tests {
             OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage },
         );
         dispatcher.dispatch_to(client_id, ClientAction::Flush);
-        dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
+        dispatcher.dispatch(ClientManagerAction::ReconcileLayout);
         dispatcher.dispatch_to(client_id, ClientAction::Close);
 
         let close_pos =
             dispatcher.test_queued_positions::<ClientAction>(|a| matches!(a, ClientAction::Close));
         let layout_pos = dispatcher.test_queued_positions::<ClientManagerAction>(|a| {
-            matches!(a, ClientManagerAction::WorkspaceStateChanged)
+            matches!(a, ClientManagerAction::ReconcileLayout)
         });
         let flush_pos =
             dispatcher.test_queued_positions::<ClientAction>(|a| matches!(a, ClientAction::Flush));
@@ -1869,7 +1869,7 @@ mod phase_tests {
         let second = dispatcher.pop_next().expect("Layout action");
         assert!(matches!(
             second.ptr.downcast_ref::<ClientManagerAction>(),
-            Some(ClientManagerAction::WorkspaceStateChanged)
+            Some(ClientManagerAction::ReconcileLayout)
         ));
         let third = dispatcher.pop_next().expect("Flush action");
         assert!(matches!(third.ptr.downcast_ref::<ClientAction>(), Some(ClientAction::Flush)));

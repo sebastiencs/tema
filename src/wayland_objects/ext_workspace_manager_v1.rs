@@ -47,7 +47,7 @@ pub fn publish_workspace_state_changed(
         crate::input::focus::refresh_pointer_focus_only(state, dispatcher, seat);
         crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher, seat);
     }
-    dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
+    state.schedule_workspace_reconcile(dispatcher);
 }
 
 impl Global for ExtWorkspaceManagerV1Global {

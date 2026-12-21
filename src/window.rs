@@ -390,8 +390,9 @@ mod tests {
         state.destroy_window(opened.window);
         assert_no_windows(&state, opened.root);
         assert!(!client_dispatcher.test_has_queued_action::<crate::clients::ClientManagerAction>(
-            |action| matches!(action, crate::clients::ClientManagerAction::WorkspaceStateChanged)
+            |action| matches!(action, crate::clients::ClientManagerAction::ReconcileLayout)
         ));
+        assert!(!state.pending_layout.workspace);
     }
 
     #[test]

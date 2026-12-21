@@ -319,8 +319,7 @@ impl Wm {
         if fullscreen != was_fullscreen {
             if let Some(window_id) = self.managed_window(Some(event.window)) {
                 ctx.state.set_window_fullscreen(window_id, fullscreen);
-                ctx.dispatcher
-                    .dispatch(crate::clients::ClientManagerAction::WorkspaceStateChanged);
+                ctx.state.schedule_workspace_reconcile(ctx.dispatcher);
             }
         }
         if rising {
@@ -964,8 +963,7 @@ impl Wm {
                 ));
             }
         }
-        ctx.dispatcher
-            .dispatch(crate::clients::ClientManagerAction::WorkspaceStateChanged);
+        ctx.state.schedule_workspace_reconcile(ctx.dispatcher);
     }
 
     fn leave_managed(
@@ -1073,8 +1071,7 @@ impl Wm {
             if let Some(workspace_id) = workspace_id {
                 crate::tiling::mark_workspace_dirty(ctx.state, workspace_id);
             }
-            ctx.dispatcher
-                .dispatch(crate::clients::ClientManagerAction::WorkspaceStateChanged);
+            ctx.state.schedule_workspace_reconcile(ctx.dispatcher);
         }
     }
 
@@ -1507,8 +1504,7 @@ fn publish_layout(workspace_id: Option<crate::state::WorkspaceId>, ctx: &mut WmC
         crate::drm::kick_visual_animation_pump(ctx.dispatcher);
     }
     if workspace_id.is_some() {
-        ctx.dispatcher
-            .dispatch(crate::clients::ClientManagerAction::WorkspaceStateChanged);
+        ctx.state.schedule_workspace_reconcile(ctx.dispatcher);
     }
 }
 

@@ -546,8 +546,8 @@ mod tests {
         let before = snapshot::build(&fixture.state);
         assert!(fixture.state.activate_workspace(second));
         fixture
-            .dispatcher
-            .dispatch(ClientManagerAction::WorkspaceStateChanged);
+            .state
+            .schedule_workspace_reconcile(&mut fixture.dispatcher);
         drain(&mut fixture.state, &mut fixture.dispatcher, &mut server, &mut manager);
         expect_diff(&mut fixture.dispatcher, id, &before, &snapshot::build(&fixture.state));
 

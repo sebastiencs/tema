@@ -1948,7 +1948,7 @@ pub fn reload_from_disk(
     if changed {
         dispatcher.dispatch(ClientManagerAction::OutputHeadsChanged);
         state.mark_all_workspaces_dirty();
-        dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
+        state.schedule_workspace_reconcile(dispatcher);
         dispatcher.dispatch(ClientManagerAction::BackgroundEffectCapabilitiesChanged);
         if state.config.effects.blur != previous_blur {
             let rects = state
@@ -2389,7 +2389,7 @@ fn cycle_focused_workspace(
     if !outputs.is_empty() {
         request_outputs(state, outputs, dispatcher);
     }
-    dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
+    state.schedule_workspace_reconcile(dispatcher);
     crate::input::set_keyboard_focus(
         state,
         dispatcher,
@@ -2432,7 +2432,7 @@ fn finish_root_mode_change(
     // A keybinding keeps the focused window. `refresh_scene_focus` would replace keyboard
     // focus with whatever is under the pointer.
     crate::input::pointer_lock::release_pointer_capture(state, dispatcher, seat);
-    dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
+    state.schedule_workspace_reconcile(dispatcher);
     crate::input::pointer_lock::recheck_pointer_capture(state, dispatcher, seat);
 }
 
@@ -4552,9 +4552,10 @@ mod tests {
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
 
         assert!(changed);
+        assert!(state.pending_layout.workspace);
         assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| matches!(
             action,
-            ClientManagerAction::WorkspaceStateChanged
+            ClientManagerAction::ReconcileLayout
         )));
     }
 

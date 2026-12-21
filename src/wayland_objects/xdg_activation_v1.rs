@@ -100,7 +100,7 @@ impl WaylandObject for XdgActivationV1 {
                 if let (Some(window), Some(workspace_id)) = (window, workspace_id) {
                     if !state.workspace_is_active(workspace_id) {
                         if state.set_window_urgent(window, true) {
-                            dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
+                            state.schedule_workspace_reconcile(dispatcher);
                         }
                         return Ok(());
                     }
@@ -352,7 +352,7 @@ mod tests {
 
     fn workspace_state_changed(dispatcher: &Dispatcher) -> usize {
         dispatcher.test_count_queued_action::<ClientManagerAction>(|action| {
-            matches!(action, ClientManagerAction::WorkspaceStateChanged)
+            matches!(action, ClientManagerAction::ReconcileLayout)
         })
     }
 
@@ -858,6 +858,7 @@ mod tests {
         assert!(!state.workspace_is_active(inactive));
         assert_eq!(state.seats.seat0.keyboard_focus(), Some(focus));
         assert_eq!(workspace_state_changed(&dispatcher), 1);
+        assert!(state.pending_layout.workspace);
         sync_workspaces(&mut state, &mut client, &mut dispatcher, workspace_manager_id);
         let urgent = ext_workspace_handle_v1::State::Urgent as u32;
         let active_bit = ext_workspace_handle_v1::State::Active as u32;
@@ -933,6 +934,7 @@ mod tests {
         assert!(!state.managed_window_state(window).unwrap().urgent);
         assert!(!state.workspace_is_urgent(active));
         assert_eq!(workspace_state_changed(&dispatcher), 0);
+        assert!(!state.pending_layout.workspace);
         assert_eq!(
             state.seats.seat0.keyboard_focus(),
             Some(focus_for_surface(client.client_id(), target_surface_id, target_object_id))

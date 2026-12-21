@@ -129,7 +129,7 @@ fn set_keyboard_focus_with_snapshot(
     crate::input::pointer_lock::maybe_activate_pointer_lock(state, dispatcher, seat);
     crate::input::pointer_confine::maybe_activate_pointer_confine(state, dispatcher, seat);
     if state.clear_urgency_for_focused_window(seat).is_some() {
-        dispatcher.dispatch(crate::clients::ClientManagerAction::WorkspaceStateChanged);
+        state.schedule_workspace_reconcile(dispatcher);
     }
 }
 
@@ -1541,6 +1541,7 @@ mod tests {
             Some(SurfaceFocus::new(surface)),
         );
         assert_eq!(workspace_state_changed(&dispatcher), 0);
+        assert!(!state.pending_layout.workspace);
 
         set_keyboard_focus(&mut state, &mut dispatcher, crate::seats::SeatId::SEAT0, None);
         assert!(state.set_window_urgent(window, true));
@@ -1554,6 +1555,7 @@ mod tests {
         assert!(!state.managed_window_state(window).unwrap().urgent);
         assert!(!state.workspace_is_urgent(workspace_id));
         assert_eq!(workspace_state_changed(&dispatcher), 1);
+        assert!(state.pending_layout.workspace);
     }
 
     #[test]
@@ -2274,7 +2276,7 @@ mod tests {
 
     fn workspace_state_changed(dispatcher: &Dispatcher) -> usize {
         dispatcher.test_count_queued_action::<crate::clients::ClientManagerAction>(|action| {
-            matches!(action, crate::clients::ClientManagerAction::WorkspaceStateChanged)
+            matches!(action, crate::clients::ClientManagerAction::ReconcileLayout)
         })
     }
 }

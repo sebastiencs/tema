@@ -4539,7 +4539,7 @@ impl Resolved<WlSurfaceId> {
             {
                 if let Some(workspace_id) = state.root_surface_workspace(self) {
                     crate::tiling::mark_workspace_dirty(state, workspace_id);
-                    dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
+                    state.schedule_workspace_reconcile(dispatcher);
                 }
             }
         }
@@ -4659,7 +4659,7 @@ impl Resolved<WlSurfaceId> {
                             crate::capture::unmap_window(state, dispatcher, window);
                         }
                     }
-                    dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
+                    state.schedule_workspace_reconcile(dispatcher);
                 }
             } else if has_xwayland_role && state.window_for_root(self).is_some() {
                 if is_mapped {
@@ -4682,7 +4682,7 @@ impl Resolved<WlSurfaceId> {
                 if let Some(workspace_id) = state.root_surface_workspace(self) {
                     crate::tiling::mark_workspace_dirty(state, workspace_id);
                 }
-                dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
+                state.schedule_workspace_reconcile(dispatcher);
             }
             if !is_mapped {
                 if let Some(close) = crate::input::focus::focused_window_close(state, self) {
@@ -4733,7 +4733,7 @@ impl Resolved<WlSurfaceId> {
         }
 
         if matches!(shell_surface, Some(ShellSurfaceObject::LayerSurface(_))) {
-            dispatcher.dispatch(ClientManagerAction::LayerShellLayoutChanged);
+            state.schedule_layer_shell_reconcile(dispatcher);
         }
     }
 
@@ -5080,8 +5080,7 @@ impl WaylandObject for WlSurface {
                     if let Some(mut layer_surface) = layer_surface.try_ref_mut(state) {
                         layer_surface.send_closed(dispatcher);
                     }
-                    dispatcher
-                        .dispatch(crate::clients::ClientManagerAction::LayerShellLayoutChanged);
+                    state.schedule_layer_shell_reconcile(dispatcher);
                 }
                 this.delete_self(client, state, dispatcher);
             }
@@ -6327,8 +6326,9 @@ mod tests {
             );
         }
 
+        assert!(state.pending_layout.workspace);
         assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
-            matches!(action, ClientManagerAction::WorkspaceStateChanged)
+            matches!(action, ClientManagerAction::ReconcileLayout)
         }));
     }
 
@@ -7330,6 +7330,7 @@ mod tests {
             Some(first_window),
         );
         let _ = dispatcher.test_take_queued_actions::<ClientManagerAction>();
+        let _ = state.take_pending_layout_reconcile();
 
         state.seats.seat0.pointer_pos = (110.0, 50.0);
         assert!(crate::input::apply_pointer_interactive_grab(
@@ -7353,7 +7354,8 @@ mod tests {
         );
         assert!(!actions
             .iter()
-            .any(|action| matches!(action, ClientManagerAction::WorkspaceStateChanged)));
+            .any(|action| matches!(action, ClientManagerAction::ReconcileLayout)));
+        assert!(!state.pending_layout.workspace);
 
         assert!(crate::input::apply_pointer_interactive_grab(
             &mut state,
@@ -8228,8 +8230,9 @@ mod tests {
         assert!(!state
             .managed_root_surface_state(root(&state, surface_object_id))
             .is_some_and(|managed| managed.awaiting_initial_layout));
+        assert!(state.pending_layout.workspace);
         assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
-            matches!(action, ClientManagerAction::WorkspaceStateChanged)
+            matches!(action, ClientManagerAction::ReconcileLayout)
         }));
     }
 
@@ -8332,8 +8335,9 @@ mod tests {
                 &mut client_dispatcher,
             );
         }
+        assert!(state.pending_layout.workspace);
         assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
-            matches!(action, ClientManagerAction::WorkspaceStateChanged)
+            matches!(action, ClientManagerAction::ReconcileLayout)
         }));
         state.relayout_dirty_workspaces();
 
@@ -8381,8 +8385,9 @@ mod tests {
                 &mut client_dispatcher,
             );
         }
+        assert!(state.pending_layout.workspace);
         assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
-            matches!(action, ClientManagerAction::WorkspaceStateChanged)
+            matches!(action, ClientManagerAction::ReconcileLayout)
         }));
         state.relayout_dirty_workspaces();
 

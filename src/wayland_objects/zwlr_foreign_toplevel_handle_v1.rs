@@ -217,7 +217,7 @@ impl ZwlrForeignToplevelHandleV1 {
             for seat in state.seats.ids() {
                 crate::input::focus::refresh_pointer_focus_only(state, dispatcher, seat);
             }
-            dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
+            state.schedule_workspace_reconcile(dispatcher);
             if fullscreen {
                 for seat in state.seats.ids() {
                     crate::input::focus::focus_fullscreen_window(state, dispatcher, seat, window);

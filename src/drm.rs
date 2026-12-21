@@ -16229,10 +16229,9 @@ mod window_animation_tests {
             crate::config::CompositorAction::WorkspaceNext,
         );
         assert!(state.workspace_is_active(workspaces[1]));
+        assert!(state.pending_layout.workspace);
         assert!(dispatcher.test_has_queued_action::<crate::clients::ClientManagerAction>(
-            |action| {
-                matches!(action, crate::clients::ClientManagerAction::WorkspaceStateChanged)
-            }
+            |action| { matches!(action, crate::clients::ClientManagerAction::ReconcileLayout) }
         ));
 
         let mut dispatcher = Dispatcher::default();
@@ -16547,10 +16546,9 @@ mod window_animation_tests {
         manager.advance_and_schedule(&mut state, &mut dispatcher, now);
         assert!(queues_animation_wakeup(&dispatcher, output_id));
         assert!(!dispatcher.test_has_queued_action::<crate::clients::ClientManagerAction>(
-            |action| {
-                matches!(action, crate::clients::ClientManagerAction::WorkspaceStateChanged)
-            }
+            |action| { matches!(action, crate::clients::ClientManagerAction::ReconcileLayout) }
         ));
+        assert!(!state.pending_layout.workspace);
         assert_eq!(
             state
                 .workspace_groups
@@ -16586,10 +16584,9 @@ mod window_animation_tests {
             .is_none());
         assert!(!state.output_has_live_workspace_transition(output_id));
         assert!(queues_animation_frame(&dispatcher, output_id));
+        assert!(state.pending_layout.workspace);
         assert!(dispatcher.test_has_queued_action::<crate::clients::ClientManagerAction>(
-            |action| {
-                matches!(action, crate::clients::ClientManagerAction::WorkspaceStateChanged)
-            }
+            |action| { matches!(action, crate::clients::ClientManagerAction::ReconcileLayout) }
         ));
         assert_eq!(
             crate::scene::visibility::output_workspace_ids(
@@ -16603,9 +16600,7 @@ mod window_animation_tests {
         let mut dispatcher = Dispatcher::default();
         manager.advance_and_schedule(&mut state, &mut dispatcher, now + Duration::from_millis(100));
         assert!(!dispatcher.test_has_queued_action::<crate::clients::ClientManagerAction>(
-            |action| {
-                matches!(action, crate::clients::ClientManagerAction::WorkspaceStateChanged)
-            }
+            |action| { matches!(action, crate::clients::ClientManagerAction::ReconcileLayout) }
         ));
     }
 

@@ -8877,8 +8877,9 @@ mod xdg_seat_tests {
         );
 
         assert!(state.seats.seat0.pointer_interactive_grab.is_none());
+        assert!(state.pending_layout.workspace);
         assert!(dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
-            matches!(action, ClientManagerAction::WorkspaceStateChanged)
+            matches!(action, ClientManagerAction::ReconcileLayout)
         }));
     }
 

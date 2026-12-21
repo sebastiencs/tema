@@ -280,14 +280,12 @@ pub enum ClientManagerAction {
     PublishWorkspaceStateChanged {
         affected_outputs: Vec<OutputId>,
     },
-    WorkspaceStateChanged,
     /// One step of a tiled resize: reconfigure the windows of `roots` only.
     /// IPC, session, idle inhibit, output membership and workspace protocols
-    /// are left for the `WorkspaceStateChanged` sent when the grab ends.
+    /// are left for the `ReconcileLayout` scheduled when the grab ends.
     TiledResizeStep {
         roots: Vec<Resolved<WlSurfaceId>>,
     },
-    LayerShellLayoutChanged,
     ReconcileLayout,
     Close {
         id: ClientId,
@@ -304,19 +302,14 @@ impl ModelAction for ClientManagerAction {
     fn phase(&self) -> Phase {
         match self {
             Self::PublishWorkspaceStateChanged { .. }
-            | Self::WorkspaceStateChanged
             | Self::TiledResizeStep { .. }
-            | Self::LayerShellLayoutChanged
             | Self::ReconcileLayout => Phase::Layout,
             _ => Phase::EventHandling,
         }
     }
 
     fn coalesce(&self) -> bool {
-        matches!(
-            self,
-            Self::WorkspaceStateChanged | Self::LayerShellLayoutChanged | Self::ReconcileLayout
-        )
+        matches!(self, Self::ReconcileLayout)
     }
 }
 
@@ -840,16 +833,6 @@ impl Model for ClientManager {
             PublishWorkspaceStateChanged { affected_outputs } => {
                 publish_workspace_state_changed(state, dispatcher, affected_outputs);
             }
-            WorkspaceStateChanged => {
-                // Floating and fullscreen keybindings, drags, and workspace
-                // publication all arrive here, so the IPC snapshot sees them.
-                crate::ipc::mark_dirty(state, dispatcher);
-                crate::session::note_window_changed(state, dispatcher);
-                crate::idle_inhibit::refresh(state, dispatcher, std::time::Instant::now());
-                for client_id in self.set.iter().copied() {
-                    dispatcher.dispatch_to(client_id, ClientAction::WorkspaceStateChanged);
-                }
-            }
             TiledResizeStep { roots } => {
                 if roots.is_empty() {
                     return Ok(());
@@ -868,12 +851,6 @@ impl Model for ClientManager {
                     );
                 }
                 dispatcher.dispatch(crate::xwayland::XwaylandAction::Reconfigure);
-            }
-            LayerShellLayoutChanged => {
-                crate::idle_inhibit::refresh(state, dispatcher, std::time::Instant::now());
-                for client_id in self.set.iter().copied() {
-                    dispatcher.dispatch_to(client_id, ClientAction::RefreshLayerSurfaces);
-                }
             }
             ReconcileLayout => {
                 reconcile_layout_with_clients(self.set.iter().copied(), state, dispatcher);
@@ -1335,8 +1312,6 @@ pub enum ClientAction {
         output_id: OutputId,
         powered: bool,
     },
-    WorkspaceStateChanged,
-    RefreshLayerSurfaces,
     ReconcileLayout {
         workspace: bool,
         layer_shell: bool,
@@ -1453,9 +1428,7 @@ pub enum ClientAction {
 impl ModelAction for ClientAction {
     fn phase(&self) -> Phase {
         match self {
-            Self::WorkspaceStateChanged
-            | Self::RefreshLayerSurfaces
-            | Self::ReconfigureToplevelsForRoots { .. }
+            Self::ReconfigureToplevelsForRoots { .. }
             | Self::ReconcileLayout { .. }
             | Self::FlushCommitQueues
             | Self::FlushDeferredResizeConfigure { .. } => Phase::Layout,
@@ -1465,10 +1438,7 @@ impl ModelAction for ClientAction {
     }
 
     fn coalesce(&self) -> bool {
-        matches!(
-            self,
-            Self::WorkspaceStateChanged | Self::RefreshLayerSurfaces | Self::FlushCommitQueues
-        )
+        matches!(self, Self::FlushCommitQueues)
     }
 }
 
@@ -4580,15 +4550,6 @@ impl Model for Client {
             OutputPowerChanged { output_id, powered } => {
                 self.send_output_power_mode(state, &mut dispatcher, output_id, powered);
             }
-            RefreshLayerSurfaces => {
-                relayout_client_layer_surfaces(self, state, &mut dispatcher);
-                self.reconfigure_mapped_toplevels(state, &mut dispatcher);
-            }
-            WorkspaceStateChanged => {
-                self.reconfigure_mapped_toplevels(state, &mut dispatcher);
-                self.refresh_surface_outputs(state, &mut dispatcher);
-                self.refresh_workspace_protocols(state, &mut dispatcher);
-            }
             ReconcileLayout { workspace, layer_shell } => {
                 if layer_shell {
                     relayout_client_layer_surfaces(self, state, &mut dispatcher);
@@ -4952,7 +4913,7 @@ impl Model for Client {
                     request_active_output(state, &mut dispatcher);
                 }
                 if had_client_objects {
-                    dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
+                    state.schedule_workspace_reconcile(&mut dispatcher);
                 }
                 if let Some(poll_id) = self.poll_out_op_id.take() {
                     dispatcher.dispatch(IoUringAction::PollRemove { target: poll_id });
@@ -9151,49 +9112,27 @@ mod phase_routing_tests {
     fn workspace_state_changed_coalesces_in_layout_phase() {
         let mut dispatcher = Dispatcher::default();
 
-        dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
-        dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
-        dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
+        dispatcher.dispatch(ClientManagerAction::ReconcileLayout);
+        dispatcher.dispatch(ClientManagerAction::ReconcileLayout);
+        dispatcher.dispatch(ClientManagerAction::ReconcileLayout);
 
         assert_eq!(
             dispatcher.test_count_queued_action::<ClientManagerAction>(|a| {
-                matches!(a, ClientManagerAction::WorkspaceStateChanged)
+                matches!(a, ClientManagerAction::ReconcileLayout)
             }),
             1
         );
         assert_eq!(
             dispatcher.test_queued_phase::<ClientManagerAction>(|a| {
-                matches!(a, ClientManagerAction::WorkspaceStateChanged)
-            }),
-            Some(Phase::Layout)
-        );
-
-        dispatcher.dispatch(ClientManagerAction::LayerShellLayoutChanged);
-        dispatcher.dispatch(ClientManagerAction::LayerShellLayoutChanged);
-
-        assert_eq!(
-            dispatcher.test_count_queued_action::<ClientManagerAction>(|a| {
-                matches!(a, ClientManagerAction::LayerShellLayoutChanged)
-            }),
-            1
-        );
-        assert_eq!(
-            dispatcher.test_queued_phase::<ClientManagerAction>(|a| {
-                matches!(a, ClientManagerAction::LayerShellLayoutChanged)
+                matches!(a, ClientManagerAction::ReconcileLayout)
             }),
             Some(Phase::Layout)
         );
         assert_eq!(
             dispatcher.test_queued_positions::<ClientManagerAction>(|a| {
-                matches!(a, ClientManagerAction::WorkspaceStateChanged)
+                matches!(a, ClientManagerAction::ReconcileLayout)
             }),
             vec![0]
-        );
-        assert_eq!(
-            dispatcher.test_queued_positions::<ClientManagerAction>(|a| {
-                matches!(a, ClientManagerAction::LayerShellLayoutChanged)
-            }),
-            vec![1]
         );
 
         dispatcher.dispatch(ClientManagerAction::PublishWorkspaceStateChanged {
@@ -9230,12 +9169,18 @@ mod phase_routing_tests {
         let toplevel1 = Resolved::new(client1, XdgToplevelId::from(2u32), ObjectId::from(2usize));
 
         dispatcher.dispatch_to(client1, ClientAction::Flush);
-        dispatcher.dispatch_to(client1, ClientAction::WorkspaceStateChanged);
-        dispatcher.dispatch_to(client1, ClientAction::WorkspaceStateChanged);
-        dispatcher.dispatch_to(client2, ClientAction::WorkspaceStateChanged);
-        dispatcher.dispatch_to(client1, ClientAction::RefreshLayerSurfaces);
-        dispatcher.dispatch_to(client1, ClientAction::RefreshLayerSurfaces);
-        dispatcher.dispatch_to(client2, ClientAction::RefreshLayerSurfaces);
+        dispatcher.dispatch_to(
+            client1,
+            ClientAction::ReconcileLayout { workspace: true, layer_shell: true },
+        );
+        dispatcher.dispatch_to(
+            client1,
+            ClientAction::ReconcileLayout { workspace: true, layer_shell: true },
+        );
+        dispatcher.dispatch_to(
+            client2,
+            ClientAction::ReconcileLayout { workspace: true, layer_shell: true },
+        );
         dispatcher.dispatch_to(client1, ClientAction::FlushCommitQueues);
         dispatcher.dispatch_to(client1, ClientAction::FlushCommitQueues);
         dispatcher.dispatch_to(client2, ClientAction::FlushCommitQueues);
@@ -9268,13 +9213,7 @@ mod phase_routing_tests {
         );
         assert_eq!(
             dispatcher.test_queued_phase::<ClientAction>(|a| {
-                matches!(a, ClientAction::WorkspaceStateChanged)
-            }),
-            Some(Phase::Layout)
-        );
-        assert_eq!(
-            dispatcher.test_queued_phase::<ClientAction>(|a| {
-                matches!(a, ClientAction::RefreshLayerSurfaces)
+                matches!(a, ClientAction::ReconcileLayout { .. })
             }),
             Some(Phase::Layout)
         );
@@ -9301,18 +9240,18 @@ mod phase_routing_tests {
             Some(Phase::Flush)
         );
 
-        for client_id in [client1, client2] {
-            let mut ws = 0;
-            let mut layers = 0;
+        let expected_reconciles = [(client1, 2), (client2, 1)];
+        for (client_id, expected_reconcile) in expected_reconciles {
+            let mut reconcile = 0;
             let mut commits = 0;
             dispatcher.test_matching_actions_for::<ClientAction, _>(client_id, |a| match a {
-                ClientAction::WorkspaceStateChanged => ws += 1,
-                ClientAction::RefreshLayerSurfaces => layers += 1,
+                ClientAction::ReconcileLayout { workspace: true, layer_shell: true } => {
+                    reconcile += 1;
+                }
                 ClientAction::FlushCommitQueues => commits += 1,
                 _ => {}
             });
-            assert_eq!(ws, 1);
-            assert_eq!(layers, 1);
+            assert_eq!(reconcile, expected_reconcile);
             assert_eq!(commits, 1);
         }
     }

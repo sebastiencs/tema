@@ -826,7 +826,7 @@ impl Resolved<ZwlrLayerSurfaceV1Id> {
         state.unregister_layer_surface_object(self);
         self.unregister_from_manager(state);
         client.delete_id(&WlDisplay::default(), state, dispatcher, self.wayland_id().into());
-        dispatcher.dispatch(crate::clients::ClientManagerAction::LayerShellLayoutChanged);
+        state.schedule_layer_shell_reconcile(dispatcher);
         for seat in state.seats.ids() {
             crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher, seat);
         }
@@ -852,7 +852,7 @@ impl Resolved<ZwlrLayerSurfaceV1Id> {
                 surface_id.force_unmap_for_role_dismissal(client, state, dispatcher);
             }
             self.ref_mut(state).send_closed(dispatcher);
-            dispatcher.dispatch(crate::clients::ClientManagerAction::LayerShellLayoutChanged);
+            state.schedule_layer_shell_reconcile(dispatcher);
             for seat in state.seats.ids() {
                 crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher, seat);
             }
@@ -1543,7 +1543,7 @@ impl WaylandObject for ZwlrLayerSurfaceV1 {
         }
         state.unregister_layer_surface_object(this);
         this.unregister_from_manager(state);
-        dispatcher.dispatch(crate::clients::ClientManagerAction::LayerShellLayoutChanged);
+        state.schedule_layer_shell_reconcile(dispatcher);
         for seat in state.seats.ids() {
             crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher, seat);
         }
@@ -2541,8 +2541,9 @@ mod tests {
         drop(client_dispatcher);
 
         assert!(!client.contains_object(layer_surface_id, &state));
+        assert!(state.pending_layout.layer_shell);
         assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
-            matches!(action, ClientManagerAction::LayerShellLayoutChanged)
+            matches!(action, ClientManagerAction::ReconcileLayout)
         }));
     }
 

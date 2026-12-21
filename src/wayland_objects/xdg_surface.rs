@@ -2646,7 +2646,7 @@ pub mod xdg_toplevel {
                         if !affected_outputs.is_empty() {
                             request_outputs(state, affected_outputs, dispatcher);
                         }
-                        dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
+                        state.schedule_workspace_reconcile(dispatcher);
                     }
                     if let Some(decoration) = decoration_object {
                         let decoration_id = decoration
@@ -2911,7 +2911,7 @@ pub mod xdg_toplevel {
                                 state, dispatcher, seat,
                             );
                         }
-                        dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
+                        state.schedule_workspace_reconcile(dispatcher);
                         for seat in state.seats.ids() {
                             crate::input::focus::focus_fullscreen_window(
                                 state, dispatcher, seat, window,
@@ -2942,7 +2942,7 @@ pub mod xdg_toplevel {
                                 state, dispatcher, seat,
                             );
                         }
-                        dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
+                        state.schedule_workspace_reconcile(dispatcher);
                     }
                 }
                 SetMinimized => {
@@ -4581,8 +4581,9 @@ mod tests {
             .unwrap();
 
         assert!(state.window_for_root(surface_resolved).is_none());
+        assert!(state.pending_layout.workspace);
         assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
-            matches!(action, ClientManagerAction::WorkspaceStateChanged)
+            matches!(action, ClientManagerAction::ReconcileLayout)
         }));
     }
 
