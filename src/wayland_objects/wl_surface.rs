@@ -1727,15 +1727,11 @@ impl WlSurface {
     pub fn add_pending_child(&mut self, child_surface: Resolved<WlSurfaceId>) {
         self.ensure_pending_stack_parent();
         Self::remove_child_from_stack(&mut self.tree.pending_stack, child_surface);
-        let parent_index = self
-            .tree
-            .pending_stack
-            .iter()
-            .position(|entry| *entry == StackEntry::Parent)
-            .unwrap_or(self.tree.pending_stack.len());
+        // Wayland `wl_subcompositor.get_subsurface`: a new subsurface is initially
+        // added as the top-most in the stack of its siblings and parent.
         self.tree
             .pending_stack
-            .insert(parent_index, StackEntry::Child(child_surface));
+            .push(StackEntry::Child(child_surface));
     }
 
     pub fn remove_child_from_tree(&mut self, child_surface: Resolved<WlSurfaceId>) {
@@ -9525,9 +9521,9 @@ mod tests {
             assert_eq!(
                 parent_resolved.rref(&state).current_stack(),
                 &[
-                    super::StackEntry::Child(child_b_resolved),
                     super::StackEntry::Child(child_a_resolved),
                     super::StackEntry::Parent,
+                    super::StackEntry::Child(child_b_resolved),
                 ]
             );
         }
@@ -9601,7 +9597,7 @@ mod tests {
                 .get_mut(parent_object_id)
                 .downcast_mut::<WlSurface>()
                 .unwrap();
-            assert!(parent.restack_child_relative(a, None, true));
+            assert!(parent.restack_child_relative(a, None, false));
         }
         let second = state
             .objects
@@ -9812,10 +9808,10 @@ mod tests {
         assert_eq!(
             parent_resolved.rref(&state).current_stack(),
             &[
+                super::StackEntry::Parent,
                 super::StackEntry::Child(child_c_resolved),
                 super::StackEntry::Child(child_b_resolved),
                 super::StackEntry::Child(child_a_resolved),
-                super::StackEntry::Parent,
             ]
         );
     }

@@ -358,7 +358,7 @@ mod tests {
         assert!(parent_resolved.apply_pending_tree_state(&mut state));
         assert_eq!(
             parent_resolved.rref(&state).current_stack(),
-            &[StackEntry::Child(child_resolved), StackEntry::Parent]
+            &[StackEntry::Parent, StackEntry::Child(child_resolved)]
         );
     }
 }

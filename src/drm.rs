@@ -21720,7 +21720,7 @@ mod surface_tree_render_tests {
     }
 
     #[test]
-    fn new_subsurface_defaults_below_parent() {
+    fn new_subsurface_defaults_above_parent() {
         let mut state = state_for_tests();
         let root_object_id = insert_surface(&mut state, 1);
         let child = insert_surface(&mut state, 2);
@@ -21757,7 +21757,7 @@ mod surface_tree_render_tests {
             .iter()
             .map(|snapshot| snapshot.buffer.object.object_id())
             .collect();
-        assert_eq!(ids, vec![ObjectId::from(121usize), ObjectId::from(120usize)]);
+        assert_eq!(ids, vec![ObjectId::from(120usize), ObjectId::from(121usize)]);
     }
 
     #[test]
@@ -21815,7 +21815,7 @@ mod surface_tree_render_tests {
             .iter()
             .map(|snapshot| (snapshot.x, snapshot.y))
             .collect();
-        assert_eq!(positions, vec![(120, 226), (106, 209), (100, 200)]);
+        assert_eq!(positions, vec![(100, 200), (106, 209), (120, 226)]);
     }
 
     #[test]
