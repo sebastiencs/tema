@@ -127,6 +127,7 @@ pub fn test_output(
         global_name: None,
         gamma_lut_size: 0,
         ctm_supported: false,
+        external_ctm: None,
         vrr_capable: false,
         vrr_policy_enabled: false,
         vrr_enabled: false,

@@ -310,6 +310,7 @@ pub struct Output {
     pub global_name: Option<GlobalName>,
     pub gamma_lut_size: u32,
     pub ctm_supported: bool,
+    pub external_ctm: Option<ColorTransformMatrix>,
     pub vrr_capable: bool,
     pub vrr_policy_enabled: bool,
     pub vrr_enabled: bool,
@@ -421,6 +422,7 @@ impl Output {
             global_name: None,
             gamma_lut_size: 0,
             ctm_supported: false,
+            external_ctm: None,
             vrr_capable: false,
             vrr_policy_enabled: false,
             vrr_enabled: false,
@@ -1337,6 +1339,7 @@ pub struct State {
     /// Connectors that already logged an EDID chromaticity fallback.
     edid_fallback_logged: BTreeSet<String>,
     hdr_rejected_logged: BTreeSet<String>,
+    pub night_light: crate::night_light::NightLightState,
 }
 
 const INITIAL_WORKSPACES_PER_OUTPUT: usize = 4;
@@ -1540,6 +1543,7 @@ impl State {
             output_color_redraws: Vec::new(),
             edid_fallback_logged: BTreeSet::new(),
             hdr_rejected_logged: BTreeSet::new(),
+            night_light: crate::night_light::NightLightState::default(),
         }
     }
 
@@ -5408,9 +5412,13 @@ impl State {
     pub fn insert_output(&mut self, output: Output) -> OutputId {
         let mut output = output;
         output.scale = output.effective_scale(&self.config);
+        let apply_night_light = output.enabled && output.ctm_supported;
         let output_id = self.outputs.insert(output);
         self.active_output.get_or_insert(output_id);
         self.create_workspace_group_for_output(output_id);
+        if apply_night_light && self.night_light.ctm().is_some() {
+            let _ = self.apply_effective_output_ctm(output_id);
+        }
         output_id
     }
 
@@ -5760,13 +5768,101 @@ impl State {
         };
         let backend = output.backend;
         let drm_crtc_id = output.drm_crtc_id;
+        let effective = crate::night_light::compose_ctm(ctm, self.night_light.ctm());
         let Some(drm) = self.drm.try_get_mut(backend.drm_id) else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "backend disappeared for output",
             ));
         };
-        drm.set_output_ctm(drm_crtc_id, ctm)
+        drm.set_output_ctm(drm_crtc_id, effective)?;
+        if let Some(output) = self.outputs.try_get_mut(output_id) {
+            output.external_ctm = ctm;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_effective_output_ctm(
+        &mut self,
+        output_id: OutputId,
+    ) -> Result<(), std::io::Error> {
+        let Some(output) = self.outputs.try_get(output_id) else {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "output disappeared"));
+        };
+        let backend = output.backend;
+        let drm_crtc_id = output.drm_crtc_id;
+        let effective =
+            crate::night_light::compose_ctm(output.external_ctm, self.night_light.ctm());
+        let Some(drm) = self.drm.try_get_mut(backend.drm_id) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "backend disappeared for output",
+            ));
+        };
+        drm.set_output_ctm(drm_crtc_id, effective)
+    }
+
+    pub(crate) fn sync_night_light_outputs(&mut self, dispatcher: &mut crate::runner::Dispatcher) {
+        let enabled_outputs = self
+            .outputs
+            .iter()
+            .filter_map(|(output_id, output)| output.enabled.then_some(output_id))
+            .collect::<Vec<_>>();
+        for &output_id in &enabled_outputs {
+            let ctm_supported = self
+                .outputs
+                .try_get(output_id)
+                .is_some_and(|output| output.ctm_supported);
+            if ctm_supported {
+                let _ = self.apply_effective_output_ctm(output_id);
+            } else {
+                self.force_output_redraw(output_id);
+            }
+        }
+        crate::drm::request_outputs(self, enabled_outputs, dispatcher);
+    }
+
+    pub(crate) fn apply_night_light_config(
+        &mut self,
+        config: crate::night_light::NightLightConfig,
+        dispatcher: &mut crate::runner::Dispatcher,
+    ) {
+        self.night_light = crate::night_light::NightLightState::from_config(config);
+        self.sync_night_light_outputs(dispatcher);
+        crate::ipc::mark_dirty(self, dispatcher);
+    }
+
+    pub(crate) fn toggle_night_light(
+        &mut self,
+        dispatcher: &mut crate::runner::Dispatcher,
+    ) -> bool {
+        self.night_light.enabled = !self.night_light.enabled;
+        self.sync_night_light_outputs(dispatcher);
+        crate::ipc::mark_dirty(self, dispatcher);
+        self.night_light.enabled
+    }
+
+    pub(crate) fn set_night_light(
+        &mut self,
+        enabled: Option<bool>,
+        temperature: Option<u32>,
+        brightness: Option<crate::night_light::NightBrightness>,
+        dispatcher: &mut crate::runner::Dispatcher,
+    ) {
+        if let Some(enabled) = enabled {
+            self.night_light.enabled = enabled;
+        }
+        if let Some(temperature) = temperature {
+            self.night_light.temperature = temperature.clamp(
+                crate::night_light::MIN_TEMPERATURE_KELVIN,
+                crate::night_light::MAX_TEMPERATURE_KELVIN,
+            );
+        }
+        if let Some(brightness) = brightness {
+            self.night_light.brightness = brightness;
+        }
+        self.sync_night_light_outputs(dispatcher);
+        crate::ipc::mark_dirty(self, dispatcher);
     }
 
     pub fn output_ids_for_drm(&self, drm_id: DrmId) -> Vec<OutputId> {
@@ -7395,6 +7491,7 @@ mod tests {
             global_name: None,
             gamma_lut_size: 0,
             ctm_supported: false,
+            external_ctm: None,
             vrr_capable: false,
             vrr_policy_enabled: false,
             vrr_enabled: false,
@@ -7424,6 +7521,7 @@ mod tests {
             global_name: None,
             gamma_lut_size: 0,
             ctm_supported: false,
+            external_ctm: None,
             vrr_capable: false,
             vrr_policy_enabled: false,
             vrr_enabled: false,
@@ -7463,6 +7561,7 @@ mod tests {
             global_name: None,
             gamma_lut_size: 0,
             ctm_supported: false,
+            external_ctm: None,
             vrr_capable: false,
             vrr_policy_enabled: false,
             vrr_enabled: false,
@@ -7492,6 +7591,7 @@ mod tests {
             global_name: None,
             gamma_lut_size: 0,
             ctm_supported: false,
+            external_ctm: None,
             vrr_capable: false,
             vrr_policy_enabled: false,
             vrr_enabled: false,
@@ -7531,6 +7631,7 @@ mod tests {
             global_name: None,
             gamma_lut_size: 0,
             ctm_supported: false,
+            external_ctm: None,
             vrr_capable: false,
             vrr_policy_enabled: false,
             vrr_enabled: false,
@@ -7560,6 +7661,7 @@ mod tests {
             global_name: None,
             gamma_lut_size: 0,
             ctm_supported: false,
+            external_ctm: None,
             vrr_capable: false,
             vrr_policy_enabled: false,
             vrr_enabled: false,
@@ -7613,6 +7715,7 @@ mod tests {
             global_name: None,
             gamma_lut_size: 0,
             ctm_supported: false,
+            external_ctm: None,
             vrr_capable: false,
             vrr_policy_enabled: false,
             vrr_enabled: false,
@@ -7642,6 +7745,7 @@ mod tests {
             global_name: None,
             gamma_lut_size: 0,
             ctm_supported: false,
+            external_ctm: None,
             vrr_capable: false,
             vrr_policy_enabled: false,
             vrr_enabled: false,
@@ -9321,5 +9425,36 @@ mod tests {
             assert!(managed.remembered_floating_state.is_none());
         }
         assert!(!state.window_has_drag_preview(window));
+    }
+
+    #[test]
+    fn night_light_toggle_forces_redraw_on_non_ctm_output_and_requests_frame() {
+        use crate::{
+            ipc::IpcServerAction,
+            scheduler::output_scheduler::{output_scheduler_id, OutputSchedulerAction},
+        };
+
+        let mut state = state_for_tests();
+        state.ipc_enabled = true;
+        let output_id = state.insert_output(crate::test_support::test_output_drm1(0, 0, 1280, 720));
+        assert!(!state.outputs.get(output_id).ctm_supported);
+
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        assert!(!state.night_light.enabled);
+
+        let enabled = state.toggle_night_light(&mut dispatcher);
+        assert!(enabled);
+        assert!(state.night_light.enabled);
+        assert!(dispatcher.test_has_queued_action_for::<OutputSchedulerAction, _>(
+            output_scheduler_id(output_id),
+            |action| matches!(action, OutputSchedulerAction::RequestFrame { .. }),
+        ));
+        assert_eq!(
+            dispatcher.test_count_queued_action::<IpcServerAction>(|action| matches!(
+                action,
+                IpcServerAction::Refresh
+            )),
+            1
+        );
     }
 }

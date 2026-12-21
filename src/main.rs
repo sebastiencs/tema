@@ -190,6 +190,7 @@ mod io_uring;
 mod ipc;
 mod libinput;
 mod logger;
+mod night_light;
 mod object;
 mod output_management;
 mod output_power;
