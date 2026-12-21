@@ -78,60 +78,6 @@ impl WpImageDescriptionV1 {
         self.icc_read = Some(read);
     }
 
-    /// Ends the ICC read `op`: fits the data and sends `ready2`/`ready` or
-    /// `failed`. A completion for another or an already finished read is ignored.
-    pub(crate) fn finish_icc_read(
-        id: Resolved<WpImageDescriptionV1Id>,
-        state: &mut State,
-        dispatcher: &mut ClientDispatcher,
-        op: RingId,
-        outcome: IccReadOutcome,
-    ) {
-        let Some(read) = ({
-            let Some(obj) = id.try_ref_mut(state) else {
-                return;
-            };
-            let Some(read) = obj.icc_read.filter(|read| read.data_op == op) else {
-                return;
-            };
-            obj.icc_read = None;
-            Some(read)
-        }) else {
-            return;
-        };
-        use wp_image_description_v1::Cause;
-        let result = match outcome {
-            IccReadOutcome::Data(bytes) => {
-                dispatcher.dispatch(IoUringAction::Cancel { target: read.timer_op });
-                fit_icc(&bytes)
-                    .map(|params| state.color_manager.intern(params))
-                    .map_err(|message| (Cause::Unsupported, message))
-            }
-            IccReadOutcome::Error(error) => {
-                dispatcher.dispatch(IoUringAction::Cancel { target: read.timer_op });
-                if error.kind() == std::io::ErrorKind::UnexpectedEof {
-                    Err((Cause::Unsupported, "the ICC file ended before offset + length".into()))
-                } else {
-                    Err((Cause::OperatingSystem, format!("reading the ICC file failed: {error}")))
-                }
-            }
-            IccReadOutcome::TimedOut => {
-                dispatcher.dispatch(IoUringAction::Cancel { target: read.data_op });
-                Err((Cause::OperatingSystem, "reading the ICC file timed out".to_string()))
-            }
-        };
-        if let Some(obj) = id.try_ref_mut(state) {
-            match result {
-                Ok(description) => obj.description = Some(description),
-                Err((cause, message)) => {
-                    log::debug!("ICC image description failed: {message}");
-                    obj.failure = Some((cause as u32, message));
-                }
-            }
-            obj.publish(dispatcher);
-        }
-    }
-
     /// Cancels a pending ICC read. Its completions are then ignored, and the
     /// closures that own the fds are dropped with them.
     fn cancel_icc_read(&mut self, dispatcher: &mut ClientDispatcher) {
@@ -207,6 +153,62 @@ impl WpImageDescriptionV1 {
                     dispatcher,
                 );
             }
+        }
+    }
+}
+
+impl Resolved<WpImageDescriptionV1Id> {
+    /// Ends the ICC read `op`: fits the data and sends `ready2`/`ready` or
+    /// `failed`. A completion for another or an already finished read is ignored.
+    pub(crate) fn finish_icc_read(
+        self,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+        op: RingId,
+        outcome: IccReadOutcome,
+    ) {
+        let Some(read) = ({
+            let Some(obj) = self.try_ref_mut(state) else {
+                return;
+            };
+            let Some(read) = obj.icc_read.filter(|read| read.data_op == op) else {
+                return;
+            };
+            obj.icc_read = None;
+            Some(read)
+        }) else {
+            return;
+        };
+        use wp_image_description_v1::Cause;
+        let result = match outcome {
+            IccReadOutcome::Data(bytes) => {
+                dispatcher.dispatch(IoUringAction::Cancel { target: read.timer_op });
+                fit_icc(&bytes)
+                    .map(|params| state.color_manager.intern(params))
+                    .map_err(|message| (Cause::Unsupported, message))
+            }
+            IccReadOutcome::Error(error) => {
+                dispatcher.dispatch(IoUringAction::Cancel { target: read.timer_op });
+                if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                    Err((Cause::Unsupported, "the ICC file ended before offset + length".into()))
+                } else {
+                    Err((Cause::OperatingSystem, format!("reading the ICC file failed: {error}")))
+                }
+            }
+            IccReadOutcome::TimedOut => {
+                dispatcher.dispatch(IoUringAction::Cancel { target: read.data_op });
+                Err((Cause::OperatingSystem, "reading the ICC file timed out".to_string()))
+            }
+        };
+        if let Some(obj) = self.try_ref_mut(state) {
+            match result {
+                Ok(description) => obj.description = Some(description),
+                Err((cause, message)) => {
+                    log::debug!("ICC image description failed: {message}");
+                    obj.failure = Some((cause as u32, message));
+                }
+            }
+            obj.publish(dispatcher);
         }
     }
 }

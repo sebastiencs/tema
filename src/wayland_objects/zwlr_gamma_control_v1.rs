@@ -81,20 +81,6 @@ impl ZwlrGammaControlV1 {
         request_output(state, output_id, dispatcher);
     }
 
-    pub(crate) fn invalidate(
-        id: Resolved<ZwlrGammaControlV1Id>,
-        state: &mut State,
-        dispatcher: &mut ClientDispatcher,
-    ) {
-        if id.try_ref(state).is_none() {
-            return;
-        }
-        Self::release_gamma_and_schedule(id, state, dispatcher);
-        if let Some(control) = id.try_ref(state) {
-            control.send_failed(dispatcher);
-        }
-    }
-
     fn set_gamma_from_fd(
         id: Resolved<ZwlrGammaControlV1Id>,
         client: &mut Client,
@@ -103,12 +89,12 @@ impl ZwlrGammaControlV1 {
         dispatcher: &mut ClientDispatcher,
     ) {
         let Ok(fd) = Rc::try_unwrap(fd) else {
-            Self::invalidate(id, state, dispatcher);
+            id.invalidate(state, dispatcher);
             return;
         };
         let file = std::fs::File::from(fd);
         if set_nonblocking(file.as_raw_fd()).is_err() {
-            Self::invalidate(id, state, dispatcher);
+            id.invalidate(state, dispatcher);
             return;
         }
         let (output_id, gamma_size) = {
@@ -125,7 +111,7 @@ impl ZwlrGammaControlV1 {
         let n_read =
             unsafe { libc::pread(file.as_raw_fd(), bytes.as_mut_ptr().cast(), expected_bytes, 0) };
         if n_read < 0 {
-            Self::invalidate(id, state, dispatcher);
+            id.invalidate(state, dispatcher);
             return;
         }
         if n_read as usize != expected_bytes {
@@ -147,7 +133,7 @@ impl ZwlrGammaControlV1 {
             )
         };
         if extra_read < 0 {
-            Self::invalidate(id, state, dispatcher);
+            id.invalidate(state, dispatcher);
             return;
         }
         if extra_read != 0 {
@@ -178,11 +164,23 @@ impl ZwlrGammaControlV1 {
             .set_output_gamma_lut(output_id, Some(interleaved))
             .is_err()
         {
-            Self::invalidate(id, state, dispatcher);
+            id.invalidate(state, dispatcher);
             return;
         }
 
         request_output(state, output_id, dispatcher);
+    }
+}
+
+impl Resolved<ZwlrGammaControlV1Id> {
+    pub(crate) fn invalidate(self, state: &mut State, dispatcher: &mut ClientDispatcher) {
+        if self.try_ref(state).is_none() {
+            return;
+        }
+        ZwlrGammaControlV1::release_gamma_and_schedule(self, state, dispatcher);
+        if let Some(control) = self.try_ref(state) {
+            control.send_failed(dispatcher);
+        }
     }
 }
 

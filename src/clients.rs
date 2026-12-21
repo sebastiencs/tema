@@ -3305,9 +3305,7 @@ impl Client {
             .iter_resolved_of::<ExtWorkspaceManagerV1Id>(state)
             .collect::<Vec<_>>();
         for manager in manager_object_ids {
-            crate::wayland_objects::ext_workspace_manager_v1::ExtWorkspaceManagerV1::sync(
-                manager, self, state, dispatcher, true,
-            );
+            manager.sync(self, state, dispatcher, true);
         }
     }
 
@@ -4466,11 +4464,7 @@ impl Model for Client {
                     .try_ref(state)
                     .and_then(|control| control.output_id());
                 if let Some(output_id) = output_id {
-                    crate::wayland_objects::zwlr_gamma_control_v1::ZwlrGammaControlV1::invalidate(
-                        control,
-                        state,
-                        &mut dispatcher,
-                    );
+                    control.invalidate(state, &mut dispatcher);
                     if reschedule && state.outputs.try_get(output_id).is_some() {
                         request_output(state, output_id, &mut dispatcher);
                     }
@@ -4608,17 +4602,10 @@ impl Model for Client {
                         )
                     }
                 };
-                crate::wayland_objects::wp_image_description_v1::WpImageDescriptionV1::finish_icc_read(
-                    image,
-                    state,
-                    &mut dispatcher,
-                    op,
-                    outcome,
-                );
+                image.finish_icc_read(state, &mut dispatcher, op, outcome);
             }
             IccFileTimeout { image, op } => {
-                crate::wayland_objects::wp_image_description_v1::WpImageDescriptionV1::finish_icc_read(
-                    image,
+                image.finish_icc_read(
                     state,
                     &mut dispatcher,
                     op,

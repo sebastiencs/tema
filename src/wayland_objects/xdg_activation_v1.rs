@@ -323,7 +323,7 @@ mod tests {
     ) {
         let manager = client.resolve(manager_id, state).unwrap();
         let mut client_dispatcher = client.test_dispatcher(dispatcher);
-        ExtWorkspaceManagerV1::sync(manager, client, state, &mut client_dispatcher, true);
+        manager.sync(client, state, &mut client_dispatcher, true);
     }
 
     fn workspace_state_values(dispatcher: &Dispatcher, object: u32) -> Vec<u32> {
