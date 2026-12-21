@@ -326,6 +326,8 @@ pub struct TilingDragConfig {
     pub precise_mouse_move: bool,
     /// Hyprland dwindle ratio. `1.0` is an even split, clamped to `0.1..=1.9`.
     pub split_ratio: SplitRatio,
+    /// Visual scale of a picked-up tiled window, clamped to 0.1..=1.0. 1.0 keeps full size.
+    pub preview_scale: PreviewScale,
 }
 
 #[derive(Clone, Copy, Debug, PartialOrd)]
@@ -362,6 +364,41 @@ impl PartialEq for SplitRatio {
 }
 
 impl Eq for SplitRatio {}
+
+#[derive(Clone, Copy, Debug, PartialOrd)]
+pub struct PreviewScale(f32);
+
+impl PreviewScale {
+    pub const DEFAULT: Self = Self(0.85);
+    pub const MIN: f32 = 0.1;
+    pub const MAX: f32 = 1.0;
+
+    pub fn sanitize(raw: f32) -> Self {
+        if raw.is_finite() {
+            Self(raw.clamp(Self::MIN, Self::MAX))
+        } else {
+            Self::DEFAULT
+        }
+    }
+
+    pub const fn get(self) -> f32 {
+        self.0
+    }
+}
+
+impl Default for PreviewScale {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl PartialEq for PreviewScale {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for PreviewScale {}
 
 /// Default `decorations.resize_grab_extent`, in logical pixels.
 pub const RESIZE_GRAB_EXTENT_DEFAULT: i32 = 10;
@@ -680,6 +717,7 @@ struct TilingDragConfigFile {
     threshold: i32,
     precise_mouse_move: bool,
     split_ratio: f32,
+    preview_scale: f32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1103,6 +1141,7 @@ impl RuntimeConfig {
                     threshold: sanitize_non_negative_i32(parsed.tiling.drag.threshold),
                     precise_mouse_move: parsed.tiling.drag.precise_mouse_move,
                     split_ratio: SplitRatio::sanitize(parsed.tiling.drag.split_ratio),
+                    preview_scale: PreviewScale::sanitize(parsed.tiling.drag.preview_scale),
                 },
             },
             decorations: DecorationsConfig {
@@ -1288,6 +1327,7 @@ impl Default for TilingDragConfig {
             threshold: 0,
             precise_mouse_move: false,
             split_ratio: SplitRatio::DEFAULT,
+            preview_scale: PreviewScale::DEFAULT,
         }
     }
 }
@@ -1299,6 +1339,7 @@ impl Default for TilingDragConfigFile {
             threshold: defaults.threshold,
             precise_mouse_move: defaults.precise_mouse_move,
             split_ratio: defaults.split_ratio.get(),
+            preview_scale: defaults.preview_scale.get(),
         }
     }
 }
@@ -4705,6 +4746,8 @@ mod tests {
         assert_eq!(config.tiling.drag.threshold, 0);
         assert!(!config.tiling.drag.precise_mouse_move);
         assert_eq!(config.tiling.drag.split_ratio.get(), 1.0);
+        assert_eq!(config.tiling.drag.preview_scale, PreviewScale::DEFAULT);
+        assert_eq!(config.tiling.drag.preview_scale.get(), 0.85);
     }
 
     #[test]
@@ -4716,6 +4759,7 @@ mod tests {
             threshold = 12
             precise_mouse_move = true
             split_ratio = 1.4
+            preview_scale = 0.6
             "#,
             &xkb,
         )
@@ -4723,12 +4767,14 @@ mod tests {
         assert_eq!(config.tiling.drag.threshold, 12);
         assert!(config.tiling.drag.precise_mouse_move);
         assert_eq!(config.tiling.drag.split_ratio.get(), 1.4);
+        assert_eq!(config.tiling.drag.preview_scale.get(), 0.6);
 
         let clamped = RuntimeConfig::parse_for_test(
             r#"
             [tiling.drag]
             threshold = -4
             split_ratio = 4.0
+            preview_scale = 2.5
             "#,
             &xkb,
         )
@@ -4736,10 +4782,27 @@ mod tests {
         assert_eq!(clamped.tiling.drag.threshold, 0);
         assert!(!clamped.tiling.drag.precise_mouse_move);
         assert_eq!(clamped.tiling.drag.split_ratio.get(), SplitRatio::MAX);
+        assert_eq!(clamped.tiling.drag.preview_scale.get(), PreviewScale::MAX);
 
-        let low_ratio =
-            RuntimeConfig::parse_for_test("[tiling.drag]\nsplit_ratio = 0.0\n", &xkb).unwrap();
+        let low_ratio = RuntimeConfig::parse_for_test(
+            "[tiling.drag]\nsplit_ratio = 0.0\npreview_scale = 0.0\n",
+            &xkb,
+        )
+        .unwrap();
         assert_eq!(low_ratio.tiling.drag.split_ratio.get(), SplitRatio::MIN);
+        assert_eq!(low_ratio.tiling.drag.preview_scale.get(), PreviewScale::MIN);
+    }
+
+    #[test]
+    fn preview_scale_sanitizes_bounds_and_non_finite_values() {
+        assert_eq!(PreviewScale::default(), PreviewScale::DEFAULT);
+        assert_eq!(PreviewScale::DEFAULT.get(), 0.85);
+        assert_eq!(PreviewScale::sanitize(0.6).get(), 0.6);
+        assert_eq!(PreviewScale::sanitize(0.0).get(), PreviewScale::MIN);
+        assert_eq!(PreviewScale::sanitize(2.5).get(), PreviewScale::MAX);
+        assert_eq!(PreviewScale::sanitize(f32::NAN), PreviewScale::DEFAULT);
+        assert_eq!(PreviewScale::sanitize(f32::INFINITY), PreviewScale::DEFAULT);
+        assert_eq!(PreviewScale::sanitize(f32::NEG_INFINITY), PreviewScale::DEFAULT);
     }
 
     #[test]

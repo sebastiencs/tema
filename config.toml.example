@@ -70,10 +70,13 @@ enabled = true
 # threshold is logical pixels before the window is picked up; 0 picks it up immediately.
 # precise_mouse_move false splits a wide tile left/right and a tall tile top/bottom.
 # true uses the pointer quadrant. split_ratio 1.0 is an even split, clamped to 0.1..=1.9.
+# preview_scale is the visual scale of the dragged tiled preview, clamped to 0.1..=1.0;
+# 1.0 keeps full size.
 [tiling.drag]
 threshold = 0
 precise_mouse_move = false
 split_ratio = 1.0
+preview_scale = 0.85
 
 # Corner radius of the window content, in logical pixels. This is independent of
 # who draws the decorations. 0 disables rounding.
