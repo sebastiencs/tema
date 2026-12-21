@@ -70,14 +70,35 @@ impl std::error::Error for IpcBindError {
 #[derive(Debug)]
 pub(crate) enum IpcServerAction {
     Start,
-    NewConnection { fd: RawFd },
+    NewConnection {
+        fd: RawFd,
+    },
     RearmAccept,
-    ConnectionClosed { id: IpcConnectionId },
-    Subscribed { id: IpcConnectionId, topics: BTreeSet<proto::Topic> },
+    ConnectionClosed {
+        id: IpcConnectionId,
+    },
+    Subscribed {
+        id: IpcConnectionId,
+        topics: BTreeSet<proto::Topic>,
+    },
     Refresh,
-    Bell { window: Option<u64> },
-    SetOutputPower { output: Option<String>, on: bool },
-    MoveDevice { device: String, seat: String },
+    Bell {
+        window: Option<u64>,
+    },
+    SetOutputPower {
+        output: Option<String>,
+        on: bool,
+    },
+    MoveDevice {
+        device: String,
+        seat: String,
+    },
+    SetNightLight {
+        enabled: Option<bool>,
+        temperature: Option<u32>,
+        brightness: Option<crate::night_light::NightBrightness>,
+    },
+    ToggleNightLight,
     Stop,
 }
 
@@ -254,6 +275,12 @@ impl Model for IpcServer {
                     log::warn!("ipc move_device: {error}");
                 }
             }
+            IpcServerAction::SetNightLight { enabled, temperature, brightness } => {
+                state.set_night_light(enabled, temperature, brightness, dispatcher);
+            }
+            IpcServerAction::ToggleNightLight => {
+                state.toggle_night_light(dispatcher);
+            }
             IpcServerAction::Stop => {
                 state.ipc_enabled = false;
                 self.stop(dispatcher);
@@ -297,7 +324,7 @@ impl IpcServer {
     }
 }
 
-/// Focused window, then workspaces, then outputs. Same order as an empty subscribe.
+/// Focused window, workspaces, outputs, then night light. Same order as an empty subscribe.
 fn changed_topics(previous: &IpcSnapshot, next: &IpcSnapshot) -> Vec<proto::Topic> {
     let mut topics = Vec::new();
     if previous.focused_window != next.focused_window {
@@ -308,6 +335,9 @@ fn changed_topics(previous: &IpcSnapshot, next: &IpcSnapshot) -> Vec<proto::Topi
     }
     if previous.outputs != next.outputs {
         topics.push(proto::Topic::Outputs);
+    }
+    if previous.night_light != next.night_light {
+        topics.push(proto::Topic::NightLight);
     }
     topics
 }
@@ -627,8 +657,12 @@ mod tests {
     fn initial_bytes(state: &State) -> Vec<u8> {
         let snapshot = snapshot::build(state);
         let mut bytes = proto::encode_line(&proto::Reply::Ok(proto::Response::Subscribed));
-        for topic in [proto::Topic::FocusedWindow, proto::Topic::Workspaces, proto::Topic::Outputs]
-        {
+        for topic in [
+            proto::Topic::FocusedWindow,
+            proto::Topic::Workspaces,
+            proto::Topic::Outputs,
+            proto::Topic::NightLight,
+        ] {
             bytes.extend(encoded_event(&snapshot, topic).into_bytes());
         }
         bytes
@@ -706,6 +740,57 @@ mod tests {
             (window, root)
         };
         Fixture { state, dispatcher, window, root, output_id, _client: client }
+    }
+
+    #[test]
+    fn night_light_actions_update_state_and_publish_event() {
+        let dir = TempDir::new();
+        let mut server = IpcServer::bind(dir.path.join("sock")).unwrap();
+        let mut state = state_for_tests();
+        state.ipc_enabled = true;
+        let mut dispatcher = Dispatcher::default();
+
+        let id = IpcConnectionId::from(1);
+        server.connections.insert(id);
+        server
+            .subscribers
+            .insert(id, BTreeSet::from([proto::Topic::NightLight]));
+        server.last = snapshot::build(&state);
+
+        server
+            .process(
+                &mut state,
+                IpcServerAction::SetNightLight {
+                    enabled: Some(true),
+                    temperature: Some(3_200),
+                    brightness: Some(crate::night_light::NightBrightness::from_f32(0.8).unwrap()),
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(state.night_light.enabled);
+        assert_eq!(state.night_light.temperature, 3_200);
+        assert_eq!(state.night_light.brightness.as_per_mille(), 800);
+
+        for action in dispatcher.test_take_queued_actions::<IpcServerAction>() {
+            server.process(&mut state, action, &mut dispatcher).unwrap();
+        }
+        assert_eq!(
+            sent_lines(&mut dispatcher, id),
+            vec!["{\"event\":\"night_light\",\"enabled\":true,\"temperature\":3200,\"brightness\":0.8}\n"]
+        );
+
+        server
+            .process(&mut state, IpcServerAction::ToggleNightLight, &mut dispatcher)
+            .unwrap();
+        assert!(!state.night_light.enabled);
+        for action in dispatcher.test_take_queued_actions::<IpcServerAction>() {
+            server.process(&mut state, action, &mut dispatcher).unwrap();
+        }
+        assert_eq!(
+            sent_lines(&mut dispatcher, id),
+            vec!["{\"event\":\"night_light\",\"enabled\":false,\"temperature\":3200,\"brightness\":0.8}\n"]
+        );
     }
 
     fn insert_named_output(state: &mut State, name: &str) -> crate::state::OutputId {

@@ -55,6 +55,16 @@ pub enum Request {
         device: String,
         seat: String,
     },
+    GetNightLight,
+    SetNightLight {
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[serde(default)]
+        temperature: Option<u32>,
+        #[serde(default)]
+        brightness: Option<f32>,
+    },
+    ToggleNightLight,
 }
 
 fn default_icon_size() -> u32 {
@@ -79,6 +89,7 @@ pub enum Topic {
     FocusedWindow,
     Workspaces,
     Outputs,
+    NightLight,
     Bell,
 }
 
@@ -100,6 +111,7 @@ pub enum Response {
     FocusedWindow(Option<Window>),
     Seats(Vec<Seat>),
     WindowIcon(WindowIcon),
+    NightLight(NightLightInfo),
     Subscribed,
     /// `set_output_power` was accepted.
     Done,
@@ -111,7 +123,21 @@ pub enum Event {
     FocusedWindow { window: Option<Window> },
     Workspaces { workspaces: Vec<Workspace> },
     Outputs { outputs: Vec<Output> },
+    NightLight(NightLightInfo),
     Bell { window: Option<u64> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NightLightInfo {
+    pub enabled: bool,
+    pub temperature: u32,
+    pub brightness: f32,
+}
+
+impl Default for NightLightInfo {
+    fn default() -> Self {
+        Self { enabled: false, temperature: 3_500, brightness: 1.0 }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -539,6 +565,21 @@ mod tests {
             serde_json::from_str::<Request>(r#"{"request":"window_icon","id":12}"#).unwrap(),
             Request::WindowIcon { id: 12, size: 32, scale: 1 },
         );
+        assert_json(&Request::GetNightLight, r#"{"request":"get_night_light"}"#);
+        assert_json(&Request::ToggleNightLight, r#"{"request":"toggle_night_light"}"#);
+        assert_json(
+            &Request::SetNightLight {
+                enabled: Some(true),
+                temperature: Some(3_200),
+                brightness: Some(0.75),
+            },
+            r#"{"request":"set_night_light","enabled":true,"temperature":3200,"brightness":0.75}"#,
+        );
+        assert_eq!(
+            serde_json::from_str::<Request>(r#"{"request":"set_night_light","temperature":4000}"#)
+                .unwrap(),
+            Request::SetNightLight { enabled: None, temperature: Some(4_000), brightness: None },
+        );
     }
 
     #[test]
@@ -602,6 +643,16 @@ mod tests {
         assert_json(&Event::Bell { window: Some(12) }, r#"{"event":"bell","window":12}"#);
         assert_json(&Event::Bell { window: None }, r#"{"event":"bell","window":null}"#);
         assert_eq!(serde_json::from_str::<Topic>(r#""bell""#).unwrap(), Topic::Bell);
+        assert_eq!(serde_json::from_str::<Topic>(r#""night_light""#).unwrap(), Topic::NightLight);
+        let nl = NightLightInfo { enabled: true, temperature: 3_200, brightness: 0.75 };
+        assert_json(
+            &Reply::Ok(Response::NightLight(nl)),
+            r#"{"ok":{"night_light":{"enabled":true,"temperature":3200,"brightness":0.75}}}"#,
+        );
+        assert_json(
+            &Event::NightLight(NightLightInfo::default()),
+            r#"{"event":"night_light","enabled":false,"temperature":3500,"brightness":1.0}"#,
+        );
 
         let mut nulls = window();
         nulls.workspace = None;

@@ -15,6 +15,7 @@ pub(crate) struct IpcSnapshot {
     pub focused_window: Option<proto::Window>,
     pub workspaces: Vec<proto::Workspace>,
     pub outputs: Vec<proto::Output>,
+    pub night_light: proto::NightLightInfo,
 }
 
 pub(crate) fn build(state: &State) -> IpcSnapshot {
@@ -22,6 +23,15 @@ pub(crate) fn build(state: &State) -> IpcSnapshot {
         focused_window: focused_window(state),
         workspaces: workspaces(state),
         outputs: outputs(state),
+        night_light: night_light(state),
+    }
+}
+
+pub(crate) fn night_light(state: &State) -> proto::NightLightInfo {
+    proto::NightLightInfo {
+        enabled: state.night_light.enabled,
+        temperature: state.night_light.temperature,
+        brightness: state.night_light.brightness.as_f32(),
     }
 }
 
@@ -34,6 +44,7 @@ pub(crate) fn topic(snapshot: &IpcSnapshot, topic: proto::Topic) -> Option<proto
             Some(proto::Event::Workspaces { workspaces: snapshot.workspaces.clone() })
         }
         proto::Topic::Outputs => Some(proto::Event::Outputs { outputs: snapshot.outputs.clone() }),
+        proto::Topic::NightLight => Some(proto::Event::NightLight(snapshot.night_light)),
         proto::Topic::Bell => None,
     }
 }
@@ -324,6 +335,10 @@ mod tests {
         assert_eq!(
             topic(&snapshot, proto::Topic::Outputs),
             Some(proto::Event::Outputs { outputs: Vec::new() })
+        );
+        assert_eq!(
+            topic(&snapshot, proto::Topic::NightLight),
+            Some(proto::Event::NightLight(proto::NightLightInfo::default()))
         );
         assert_eq!(topic(&snapshot, proto::Topic::Bell), None);
         assert!(toplevel_info(&state, WindowId::for_tests(1)).is_none());

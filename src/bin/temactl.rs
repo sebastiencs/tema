@@ -28,12 +28,15 @@ Commands:
   seats [-j]
   move-device DEVICE SEAT
   window-icon ID [--size N] [--scale S] [-o FILE] [-j]
+  night-light [-j]
+  night-light on|off|toggle
+  night-light set [--temp K] [--brightness B]
   subscribe [TOPIC...]
   waybar window [--format FMT] [--tooltip-format FMT] [--empty TEXT]
                 [--no-escape] [--once]
   -h, --help
 
-TOPIC is focused_window, workspaces, outputs, or bell. With no topic, subscribe
+TOPIC is focused_window, workspaces, outputs, night_light, or bell. With no topic, subscribe
 to all of them.
 
 -j prints the ok value as one line of compact JSON.
@@ -46,7 +49,7 @@ const EX_REPLY: u8 = 1;
 const EX_CONNECT: u8 = 2;
 const EX_USAGE: u8 = 64;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Command {
     Help,
     Version,
@@ -57,6 +60,9 @@ enum Command {
     Seats { json: bool },
     MoveDevice { device: String, seat: String },
     WindowIcon(WindowIconCommand),
+    NightLightStatus { json: bool },
+    NightLightToggle,
+    NightLightSet { enabled: Option<bool>, temperature: Option<u32>, brightness: Option<f32> },
     Subscribe { topics: Vec<proto::Topic> },
     WaybarWindow(WaybarWindow),
 }
@@ -156,6 +162,16 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Command, ()
             let id = id.parse().map_err(|_| ())?;
             Ok(Command::WindowIcon(parse_window_icon_flags(id, flags)?))
         }
+        ["night-light"] => Ok(Command::NightLightStatus { json: false }),
+        ["night-light", "-j"] => Ok(Command::NightLightStatus { json: true }),
+        ["night-light", "toggle"] => Ok(Command::NightLightToggle),
+        ["night-light", "on"] => {
+            Ok(Command::NightLightSet { enabled: Some(true), temperature: None, brightness: None })
+        }
+        ["night-light", "off"] => {
+            Ok(Command::NightLightSet { enabled: Some(false), temperature: None, brightness: None })
+        }
+        ["night-light", "set", flags @ ..] => parse_night_light_set_flags(flags),
         ["subscribe", topics @ ..] => {
             let mut parsed = Vec::with_capacity(topics.len());
             for topic in topics {
@@ -197,6 +213,29 @@ fn parse_window_icon_flags(id: u64, flags: &[&str]) -> Result<WindowIconCommand,
         }
     }
     Ok(command)
+}
+
+fn parse_night_light_set_flags(flags: &[&str]) -> Result<Command, ()> {
+    let mut temperature = None;
+    let mut brightness = None;
+    let mut flags = flags.iter().copied();
+    while let Some(flag) = flags.next() {
+        match flag {
+            "--temp" => temperature = Some(flags.next().ok_or(())?.parse().map_err(|_| ())?),
+            "--brightness" => {
+                let value: f32 = flags.next().ok_or(())?.parse().map_err(|_| ())?;
+                if !value.is_finite() {
+                    return Err(());
+                }
+                brightness = Some(value);
+            }
+            _ => return Err(()),
+        }
+    }
+    if temperature.is_none() && brightness.is_none() {
+        return Err(());
+    }
+    Ok(Command::NightLightSet { enabled: None, temperature, brightness })
 }
 
 fn parse_topic(name: &str) -> Result<proto::Topic, ()> {
@@ -253,6 +292,24 @@ fn execute(command: Command) -> Result<(), Failure> {
             Ok(())
         }
         Command::WindowIcon(command) => show_window_icon(command),
+        Command::NightLightStatus { json } => {
+            show(request(&proto::Request::GetNightLight)?, json, |response| match response {
+                proto::Response::NightLight(info) => Some(format_night_light(info)),
+                _ => None,
+            })
+        }
+        Command::NightLightToggle => {
+            ok_response(request(&proto::Request::ToggleNightLight)?)?;
+            Ok(())
+        }
+        Command::NightLightSet { enabled, temperature, brightness } => {
+            ok_response(request(&proto::Request::SetNightLight {
+                enabled,
+                temperature,
+                brightness,
+            })?)?;
+            Ok(())
+        }
         Command::Subscribe { topics } => subscribe_at(&proto::socket_path(), &topics, emit_stdout),
         Command::WaybarWindow(opts) => run_waybar_window(&opts),
     }
@@ -448,6 +505,13 @@ fn format_focused_window(window: Option<&proto::Window>) -> String {
         ));
     }
     text
+}
+
+fn format_night_light(info: &proto::NightLightInfo) -> String {
+    format!(
+        "enabled={} temperature={}K brightness={:.2}\n",
+        info.enabled, info.temperature, info.brightness
+    )
 }
 
 fn format_window_icon(icon: &proto::WindowIcon) -> String {
@@ -987,6 +1051,7 @@ mod tests {
             proto::Topic::FocusedWindow => "focused_window",
             proto::Topic::Workspaces => "workspaces",
             proto::Topic::Outputs => "outputs",
+            proto::Topic::NightLight => "night_light",
             proto::Topic::Bell => "bell",
         }
     }
@@ -1340,6 +1405,7 @@ Seat transient-1
             proto::Topic::FocusedWindow,
             proto::Topic::Workspaces,
             proto::Topic::Outputs,
+            proto::Topic::NightLight,
             proto::Topic::Bell,
         ] {
             let name = protocol_name(topic);
@@ -1350,6 +1416,52 @@ Seat transient-1
                 Command::Subscribe { topics: vec![topic] }
             );
         }
+    }
+
+    #[test]
+    fn parse_args_reads_night_light_commands() {
+        assert_eq!(parse_args(["night-light"]).unwrap(), Command::NightLightStatus { json: false });
+        assert_eq!(
+            parse_args(["night-light", "-j"]).unwrap(),
+            Command::NightLightStatus { json: true }
+        );
+        assert_eq!(parse_args(["night-light", "toggle"]).unwrap(), Command::NightLightToggle);
+        assert_eq!(
+            parse_args(["night-light", "on"]).unwrap(),
+            Command::NightLightSet { enabled: Some(true), temperature: None, brightness: None }
+        );
+        assert_eq!(
+            parse_args(["night-light", "off"]).unwrap(),
+            Command::NightLightSet { enabled: Some(false), temperature: None, brightness: None }
+        );
+        assert_eq!(
+            parse_args(["night-light", "set", "--temp", "3200", "--brightness", "0.8"]).unwrap(),
+            Command::NightLightSet {
+                enabled: None,
+                temperature: Some(3_200),
+                brightness: Some(0.8),
+            }
+        );
+        assert_eq!(
+            parse_args(["night-light", "set", "--temp", "4000"]).unwrap(),
+            Command::NightLightSet { enabled: None, temperature: Some(4_000), brightness: None }
+        );
+        assert_eq!(
+            parse_args(["night-light", "set", "--brightness", "0.5"]).unwrap(),
+            Command::NightLightSet { enabled: None, temperature: None, brightness: Some(0.5) }
+        );
+        assert!(parse_args(["night-light", "set"]).is_err());
+        assert!(parse_args(["night-light", "set", "--temp"]).is_err());
+        assert!(parse_args(["night-light", "set", "--brightness", "NaN"]).is_err());
+        assert!(parse_args(["night-light", "set", "--brightness", "inf"]).is_err());
+        assert!(parse_args(["night-light", "set", "--brightness", "-inf"]).is_err());
+        assert!(parse_args(["night-light", "bogus"]).is_err());
+    }
+
+    #[test]
+    fn format_night_light_formats_status_line() {
+        let info = proto::NightLightInfo { enabled: true, temperature: 3_500, brightness: 0.8 };
+        assert_eq!(format_night_light(&info), "enabled=true temperature=3500K brightness=0.80\n");
     }
 
     #[test]

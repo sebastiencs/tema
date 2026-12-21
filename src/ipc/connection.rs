@@ -215,12 +215,40 @@ impl IpcConnection {
             };
             return self.enqueue_or_close(&proto::encode_line(&reply));
         }
+        if let Ok(Request::SetNightLight { enabled, temperature, brightness }) =
+            serde_json::from_str::<Request>(line)
+        {
+            let validated_temp = match temperature {
+                Some(temp) => crate::night_light::validate_temperature(temp).map(Some),
+                None => Ok(None),
+            };
+            let validated_brightness = match brightness {
+                Some(b) => crate::night_light::NightBrightness::from_f32(b).map(Some),
+                None => Ok(None),
+            };
+            let reply = match (validated_temp, validated_brightness) {
+                (Ok(temperature), Ok(brightness)) => {
+                    dispatcher.dispatch(IpcServerAction::SetNightLight {
+                        enabled,
+                        temperature,
+                        brightness,
+                    });
+                    Reply::Ok(Response::Done)
+                }
+                (Err(error), _) | (_, Err(error)) => Reply::Error(error),
+            };
+            return self.enqueue_or_close(&proto::encode_line(&reply));
+        }
+        if let Ok(Request::ToggleNightLight) = serde_json::from_str::<Request>(line) {
+            dispatcher.dispatch(IpcServerAction::ToggleNightLight);
+            return self.enqueue_or_close(&proto::encode_line(&Reply::Ok(Response::Done)));
+        }
         self.enqueue_or_close(&handle_line(state, line))
     }
 
     /// Empty `events` subscribes to every topic. The reply is `subscribed`,
     /// then one event per topic in request order. The all-topic order is
-    /// focused window, workspaces, outputs.
+    /// focused window, workspaces, outputs, night light.
     fn subscribe(
         &mut self,
         state: &State,
@@ -322,6 +350,13 @@ pub(crate) fn handle_line(state: &State, line: &str) -> Vec<u8> {
                 Err(error) => Reply::Error(error),
             }
         }
+        Ok(Request::GetNightLight) => Reply::Ok(Response::NightLight(snapshot::night_light(state))),
+        Ok(Request::SetNightLight { .. }) => {
+            Reply::Error("set_night_light needs a connection".to_string())
+        }
+        Ok(Request::ToggleNightLight) => {
+            Reply::Error("toggle_night_light needs a connection".to_string())
+        }
         Err(_) => Reply::Error(request_error(line)),
     };
     proto::encode_line(&reply)
@@ -331,7 +366,12 @@ pub(crate) fn handle_line(state: &State, line: &str) -> Vec<u8> {
 /// An empty request is every topic.
 fn initial_topics(events: &[proto::Topic]) -> Vec<proto::Topic> {
     if events.is_empty() {
-        return vec![proto::Topic::FocusedWindow, proto::Topic::Workspaces, proto::Topic::Outputs];
+        return vec![
+            proto::Topic::FocusedWindow,
+            proto::Topic::Workspaces,
+            proto::Topic::Outputs,
+            proto::Topic::NightLight,
+        ];
     }
     let mut seen = BTreeSet::new();
     events
@@ -350,7 +390,8 @@ fn request_error(line: &str) -> String {
     };
     match name {
         "version" | "outputs" | "workspaces" | "focused_window" | "subscribe" | "window_icon"
-        | "set_output_power" | "seats" | "move_device" => "malformed request".to_string(),
+        | "set_output_power" | "seats" | "move_device" | "get_night_light" | "set_night_light"
+        | "toggle_night_light" => "malformed request".to_string(),
         other => format!("unknown request `{other}`"),
     }
 }
@@ -700,7 +741,8 @@ mod tests {
             "{\"ok\":\"subscribed\"}\n\
              {\"event\":\"focused_window\",\"window\":null}\n\
              {\"event\":\"workspaces\",\"workspaces\":[]}\n\
-             {\"event\":\"outputs\",\"outputs\":[]}\n",
+             {\"event\":\"outputs\",\"outputs\":[]}\n\
+             {\"event\":\"night_light\",\"enabled\":false,\"temperature\":3500,\"brightness\":1.0}\n",
         );
         let subscribed = dispatcher.test_take_queued_actions::<IpcServerAction>();
         assert!(matches!(
@@ -731,5 +773,76 @@ mod tests {
             &mut dispatcher,
         ));
         assert_eq!(text(&connection.take_queued()), "{\"ok\":\"subscribed\"}\n");
+    }
+
+    #[test]
+    fn night_light_requests_validate_and_dispatch() {
+        let mut connection = open_connection();
+        let mut dispatcher = Dispatcher::default();
+        let mut state = state_for_tests();
+
+        assert!(connection.ingest(&state, b"{\"request\":\"get_night_light\"}\n", &mut dispatcher));
+        assert_eq!(
+            text(&connection.take_queued()),
+            "{\"ok\":{\"night_light\":{\"enabled\":false,\"temperature\":3500,\"brightness\":1.0}}}\n",
+        );
+
+        state.night_light.enabled = true;
+        state.night_light.temperature = 3_200;
+        assert!(connection.ingest(&state, b"{\"request\":\"get_night_light\"}\n", &mut dispatcher));
+        assert_eq!(
+            text(&connection.take_queued()),
+            "{\"ok\":{\"night_light\":{\"enabled\":true,\"temperature\":3200,\"brightness\":1.0}}}\n",
+        );
+
+        assert!(connection.ingest(
+            &state,
+            b"{\"request\":\"set_night_light\",\"temperature\":999}\n",
+            &mut dispatcher,
+        ));
+        assert!(text(&connection.take_queued()).starts_with("{\"error\":"));
+        assert!(dispatcher
+            .test_take_queued_actions::<IpcServerAction>()
+            .is_empty());
+
+        assert!(connection.ingest(
+            &state,
+            b"{\"request\":\"set_night_light\",\"brightness\":1.5}\n",
+            &mut dispatcher,
+        ));
+        assert!(text(&connection.take_queued()).starts_with("{\"error\":"));
+        assert!(dispatcher
+            .test_take_queued_actions::<IpcServerAction>()
+            .is_empty());
+
+        assert!(connection.ingest(
+            &state,
+            b"{\"request\":\"set_night_light\",\"enabled\":true,\"temperature\":3200,\"brightness\":0.8}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        let actions = dispatcher.test_take_queued_actions::<IpcServerAction>();
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(
+            actions[0],
+            IpcServerAction::SetNightLight {
+                enabled: Some(true),
+                temperature: Some(3_200),
+                brightness: Some(b),
+            } if b.as_per_mille() == 800
+        ));
+
+        assert!(connection.ingest(
+            &state,
+            b"{\"request\":\"toggle_night_light\"}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert!(matches!(
+            dispatcher
+                .test_take_queued_actions::<IpcServerAction>()
+                .as_slice(),
+            [IpcServerAction::ToggleNightLight]
+        ));
     }
 }
