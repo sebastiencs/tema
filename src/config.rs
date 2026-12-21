@@ -172,6 +172,7 @@ pub struct RuntimeConfig {
     output_vrr: BTreeMap<String, VrrMode>,
     output_color: BTreeMap<String, OutputColorConfig>,
     pub color_management: ColorManagementConfig,
+    pub night_light: crate::night_light::NightLightConfig,
     pub seats: Vec<SeatConfig>,
 }
 
@@ -618,6 +619,7 @@ pub enum CompositorAction {
     PowerOffOutputs,
     /// Turn every enabled output back on.
     PowerOnOutputs,
+    ToggleNightLight,
     /// One-based workspace on the active output's group.
     WorkspaceIndex {
         index: u32,
@@ -696,7 +698,16 @@ struct ConfigFile {
     gestures: BTreeMap<String, ActionFile>,
     output: OutputConfigFile,
     color_management: ColorManagementConfigFile,
+    night_light: NightLightConfigFile,
     seat: Vec<SeatConfigFile>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct NightLightConfigFile {
+    enabled: Option<bool>,
+    temperature: Option<u32>,
+    night_brightness: Option<f32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1103,6 +1114,23 @@ impl RuntimeConfig {
             },
         };
         let animations = compile_animations(parsed.animations)?;
+        let night_light = crate::night_light::NightLightConfig {
+            enabled: parsed.night_light.enabled.unwrap_or(false),
+            temperature: parsed
+                .night_light
+                .temperature
+                .map(crate::night_light::validate_temperature)
+                .transpose()
+                .map_err(|error| anyhow!(error))?
+                .unwrap_or(crate::night_light::DEFAULT_NIGHT_TEMPERATURE_KELVIN),
+            night_brightness: parsed
+                .night_light
+                .night_brightness
+                .map(crate::night_light::NightBrightness::from_f32)
+                .transpose()
+                .map_err(|error| anyhow!(error))?
+                .unwrap_or_default(),
+        };
         let mut seats = Vec::with_capacity(parsed.seat.len());
         let mut seen_seats = BTreeSet::new();
         for seat in parsed.seat {
@@ -1183,6 +1211,7 @@ impl RuntimeConfig {
             output_vrr,
             output_color: output_colors_from_file(parsed.output.color)?,
             color_management: ColorManagementConfig { enabled: parsed.color_management.enabled },
+            night_light,
             seats,
         })
     }
@@ -1216,6 +1245,7 @@ impl RuntimeConfig {
             output_vrr: BTreeMap::new(),
             output_color: BTreeMap::new(),
             color_management: ColorManagementConfig::default(),
+            night_light: crate::night_light::NightLightConfig::default(),
             seats: Vec::new(),
         }
     }
@@ -1903,6 +1933,7 @@ pub fn reload_from_disk(
         || next.output_vrr != state.config.output_vrr
         || fullscreen_layer_changed;
     let previous_blur = state.config.effects.blur;
+    let night_light_changed = next.night_light != state.config.night_light;
     let changed = state.config != next;
     let previous_config = state.config.clone();
     state.config = next;
@@ -1928,6 +1959,9 @@ pub fn reload_from_disk(
         crate::session::sync_session_manager_global(state, dispatcher);
     }
     apply_output_settings(state, dispatcher);
+    if night_light_changed {
+        state.apply_night_light_config(state.config.night_light, dispatcher);
+    }
     crate::seats::apply_seat_config(state, dispatcher, previous_config.seats != state.config.seats);
     if fullscreen_layer_changed {
         for seat in state.seats.ids() {
@@ -2111,6 +2145,10 @@ pub fn execute_action(
         CompositorAction::PowerOnOutputs => {
             crate::output_power::set_all_outputs_power(state, dispatcher, true);
         }
+        CompositorAction::ToggleNightLight => {
+            let enabled = state.toggle_night_light(dispatcher);
+            log::info!("night-light toggled: enabled={enabled}");
+        }
         CompositorAction::WorkspaceIndex { index } => {
             select_workspace_index(state, dispatcher, seat, index);
         }
@@ -2168,6 +2206,9 @@ fn compositor_action_from_file(
         }
         "power-on-outputs" => {
             unit_action(description, &action, command, index, CompositorAction::PowerOnOutputs)
+        }
+        "toggle-night-light" => {
+            unit_action(description, &action, command, index, CompositorAction::ToggleNightLight)
         }
         "workspace-index" => indexed_action(description, &action, command, index, |index| {
             CompositorAction::WorkspaceIndex { index }
@@ -5796,6 +5837,165 @@ mod tests {
                 matches!(action, crate::xwayland::XwaylandAction::RefreshHints)
             }),
             0
+        );
+    }
+
+    #[test]
+    fn night_light_config_parses_defaults_and_rejects_invalid_values() {
+        let xkb = Xkb::new();
+
+        let defaults = RuntimeConfig::parse_for_test("", &xkb).unwrap();
+        assert!(!defaults.night_light.enabled);
+        assert_eq!(
+            defaults.night_light.temperature,
+            crate::night_light::DEFAULT_NIGHT_TEMPERATURE_KELVIN
+        );
+        assert_eq!(defaults.night_light.night_brightness.as_per_mille(), 1000);
+
+        let custom = RuntimeConfig::parse_for_test(
+            r#"
+            [night_light]
+            enabled = true
+            temperature = 4200
+            night_brightness = 0.75
+            "#,
+            &xkb,
+        )
+        .unwrap();
+        assert!(custom.night_light.enabled);
+        assert_eq!(custom.night_light.temperature, 4200);
+        assert_eq!(custom.night_light.night_brightness.as_per_mille(), 750);
+
+        for bad_temp in [500, 15000] {
+            let toml = format!("[night_light]\ntemperature = {bad_temp}\n");
+            let err = RuntimeConfig::parse_for_test(&toml, &xkb).unwrap_err();
+            assert!(err.to_string().contains("temperature"), "{err:#}");
+        }
+
+        for bad_brightness in [0.0, 1.5] {
+            let toml = format!("[night_light]\nnight_brightness = {bad_brightness}\n");
+            let err = RuntimeConfig::parse_for_test(&toml, &xkb).unwrap_err();
+            assert!(err.to_string().contains("night_brightness"), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn toggle_night_light_binding_parses_and_toggles_state() {
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::parse_for_test(
+            r#"
+            [bindings]
+            "Super+N" = { action = "toggle-night-light" }
+            "#,
+            &xkb,
+        )
+        .unwrap();
+        assert_eq!(config.bindings.len(), 1);
+        assert_eq!(config.bindings[0].action, CompositorAction::ToggleNightLight);
+
+        let mut state = state_for_tests_with_config(config);
+        state.ipc_enabled = true;
+        let output = state.insert_output(crate::test_support::test_output_drm1(0, 0, 1280, 720));
+        let mut dispatcher = Dispatcher::default();
+
+        assert!(!state.night_light.enabled);
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::ToggleNightLight,
+        );
+        assert!(state.night_light.enabled);
+        assert!(output_frame_requested(&dispatcher, output));
+        assert_eq!(
+            dispatcher.test_count_queued_action::<crate::ipc::IpcServerAction>(|action| {
+                matches!(action, crate::ipc::IpcServerAction::Refresh)
+            }),
+            1
+        );
+    }
+
+    #[test]
+    fn reload_applies_night_light_changes_and_preserves_runtime_toggle_when_unchanged() {
+        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let path = temp_dir.to_path_buf().join("config.toml");
+        fs::write(
+            &path,
+            r#"
+            [general]
+            outer_gap = 4
+
+            [night_light]
+            enabled = false
+            temperature = 3500
+            night_brightness = 1.0
+            "#,
+        )
+        .unwrap();
+
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
+        let mut state = state_for_tests_with_config(config);
+        state.config.path = path.clone();
+        state.ipc_enabled = true;
+        let output = state.insert_output(crate::test_support::test_output_drm1(0, 0, 1280, 720));
+        let mut dispatcher = Dispatcher::default();
+
+        assert!(!state.night_light.enabled);
+
+        // Runtime toggle via keybind/IPC.
+        assert!(state.toggle_night_light(&mut dispatcher));
+        assert!(state.night_light.enabled);
+
+        // Reloading an unrelated config key preserves the runtime toggle.
+        fs::write(
+            &path,
+            r#"
+            [general]
+            outer_gap = 12
+
+            [night_light]
+            enabled = false
+            temperature = 3500
+            night_brightness = 1.0
+            "#,
+        )
+        .unwrap();
+        let _ = dispatcher.test_take_queued_actions::<crate::ipc::IpcServerAction>();
+        let changed =
+            reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
+        assert!(changed);
+        assert_eq!(state.config.general.outer_gap, 12);
+        assert!(state.night_light.enabled);
+
+        // Reloading `[night_light]` itself updates `state.night_light` and notifies outputs/IPC.
+        fs::write(
+            &path,
+            r#"
+            [general]
+            outer_gap = 12
+
+            [night_light]
+            enabled = true
+            temperature = 3000
+            night_brightness = 0.7
+            "#,
+        )
+        .unwrap();
+        state.ipc_dirty = false;
+        let mut dispatcher = Dispatcher::default();
+        let changed =
+            reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
+        assert!(changed);
+        assert!(state.night_light.enabled);
+        assert_eq!(state.night_light.temperature, 3000);
+        assert_eq!(state.night_light.brightness.as_per_mille(), 700);
+        assert!(output_frame_requested(&dispatcher, output));
+        assert_eq!(
+            dispatcher.test_count_queued_action::<crate::ipc::IpcServerAction>(|action| {
+                matches!(action, crate::ipc::IpcServerAction::Refresh)
+            }),
+            1
         );
     }
 }

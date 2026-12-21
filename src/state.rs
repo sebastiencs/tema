@@ -1475,6 +1475,7 @@ impl State {
         keyboard: KeyboardState,
         xkb: Xkb,
     ) -> Self {
+        let night_light = crate::night_light::NightLightState::from_config(config.night_light);
         Self {
             objects: Default::default(),
             root_surfaces: Default::default(),
@@ -1543,7 +1544,7 @@ impl State {
             output_color_redraws: Vec::new(),
             edid_fallback_logged: BTreeSet::new(),
             hdr_rejected_logged: BTreeSet::new(),
-            night_light: crate::night_light::NightLightState::default(),
+            night_light,
         }
     }
 
