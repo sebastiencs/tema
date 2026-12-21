@@ -1444,15 +1444,37 @@ pub mod xdg_toplevel {
             self.send_event(proto_xdg_toplevel::Event::Close, dispatcher);
         }
 
-        fn send_configure(&self, dispatcher: &mut ClientDispatcher) {
+        fn send_configure(
+            &self,
+            width: i32,
+            height: i32,
+            states: &[u32],
+            dispatcher: &mut ClientDispatcher,
+        ) {
             self.send_event(
                 proto_xdg_toplevel::Event::Configure {
-                    width: self.current_width,
-                    height: self.current_height,
-                    states: Array::from_u32s(&self.effective_states()),
+                    width,
+                    height,
+                    states: Array::from_u32s(states),
                 },
                 dispatcher,
             );
+        }
+
+        fn preserved_configure_size_and_resizing(
+            &self,
+            xdg_surface: &XdgSurface,
+        ) -> (i32, i32, bool) {
+            match xdg_surface.latest_toplevel_configure() {
+                Some(latest) => (
+                    latest.width,
+                    latest.height,
+                    latest
+                        .states
+                        .contains(&(proto_xdg_toplevel::State::Resizing as u32)),
+                ),
+                None => (self.current_width, self.current_height, false),
+            }
         }
 
         pub(crate) fn configure_bounds_for_xdg_surface(
@@ -2167,15 +2189,16 @@ pub mod xdg_toplevel {
             xdg_surface: Resolved<super::XdgSurfaceId>,
             dispatcher: &mut ClientDispatcher,
         ) {
-            let (width, height, states, decoration_mode, decoration_object, published_shell_state) = {
+            let (width, height, resizing) = self
+                .rref(state)
+                .preserved_configure_size_and_resizing(xdg_surface.rref(state));
+            let (states, decoration_mode, decoration_object, published_shell_state) = {
                 let toplevel_ref = self.ref_mut(state);
-                let states = toplevel_ref.effective_states();
+                let states = toplevel_ref.shell_states(toplevel_ref.requested_fullscreen, resizing);
                 let published_shell_state = toplevel_ref.note_published_shell_state(&states);
                 toplevel_ref.send_configure_bounds(configure_bounds, dispatcher);
-                toplevel_ref.send_configure(dispatcher);
+                toplevel_ref.send_configure(width, height, &states, dispatcher);
                 (
-                    toplevel_ref.current_width,
-                    toplevel_ref.current_height,
                     states,
                     toplevel_ref.decoration_mode_for_configure(),
                     toplevel_ref.decoration_object,
@@ -2210,11 +2233,13 @@ pub mod xdg_toplevel {
             let is_current = {
                 let toplevel_ref = self.rref(state);
                 let xdg_surface_ref = xdg_surface.rref(state);
-                let states = toplevel_ref.effective_states();
+                let (width, height, resizing) =
+                    toplevel_ref.preserved_configure_size_and_resizing(xdg_surface_ref);
+                let states = toplevel_ref.shell_states(toplevel_ref.requested_fullscreen, resizing);
                 toplevel_ref.configure_is_current(
                     xdg_surface_ref,
-                    toplevel_ref.current_width,
-                    toplevel_ref.current_height,
+                    width,
+                    height,
                     &states,
                     configure_bounds,
                 )
@@ -3165,7 +3190,7 @@ pub mod xdg_toplevel {
             toplevel.apply_acked_configure(
                 800,
                 600,
-                vec![proto_xdg_toplevel::State::Activated as u32],
+                vec![crate::protocol_generated::xdg_toplevel::State::Activated as u32],
                 ToplevelDecorationMode::ClientSide,
             );
 
@@ -4162,6 +4187,94 @@ mod tests {
         );
         assert_eq!(xdg_surface.rref(&state).test_pending_configure_count(), 2);
         assert!(xdg_surface.rref(&state).resize_throttle.is_some());
+    }
+
+    #[test]
+    fn schedule_configure_if_changed_preserves_in_flight_interactive_resize_size() {
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let (xdg_surface, toplevel) = insert_test_surface_and_toplevel(&mut state, &mut client);
+        toplevel.ref_mut(&mut state).apply_acked_configure(
+            1000,
+            800,
+            vec![crate::protocol_generated::xdg_toplevel::State::Activated as u32],
+            ToplevelDecorationMode::ClientSide,
+        );
+        toplevel.ref_mut(&mut state).set_activated(true);
+
+        let mut dispatcher = Dispatcher::default();
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        toplevel.send_interactive_resize_configure(
+            &mut state,
+            None,
+            xdg_surface,
+            849,
+            679,
+            false,
+            &mut client_dispatcher,
+        );
+        assert_eq!(xdg_surface.rref(&state).test_pending_configure_count(), 1);
+
+        // A WorkspaceStateChanged reconfigure arriving before the client acks
+        // must not overwrite the in-flight preview size with the stale acked size.
+        toplevel.schedule_configure_if_changed(
+            &mut state,
+            None,
+            xdg_surface,
+            &mut client_dispatcher,
+        );
+        assert_eq!(xdg_surface.rref(&state).test_pending_configure_count(), 1);
+        let latest = xdg_surface
+            .rref(&state)
+            .latest_toplevel_configure()
+            .unwrap();
+        assert_eq!((latest.width, latest.height), (849, 679));
+    }
+
+    #[test]
+    fn schedule_configure_preserves_in_flight_size_and_resizing_when_state_changes() {
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let (xdg_surface, toplevel) = insert_test_surface_and_toplevel(&mut state, &mut client);
+        toplevel.ref_mut(&mut state).apply_acked_configure(
+            1000,
+            800,
+            Vec::new(),
+            ToplevelDecorationMode::ClientSide,
+        );
+
+        let mut dispatcher = Dispatcher::default();
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        toplevel.send_interactive_resize_configure(
+            &mut state,
+            None,
+            xdg_surface,
+            849,
+            679,
+            true,
+            &mut client_dispatcher,
+        );
+        assert_eq!(xdg_surface.rref(&state).test_pending_configure_count(), 1);
+
+        toplevel.ref_mut(&mut state).set_activated(true);
+        toplevel.schedule_configure_if_changed(
+            &mut state,
+            None,
+            xdg_surface,
+            &mut client_dispatcher,
+        );
+        assert_eq!(xdg_surface.rref(&state).test_pending_configure_count(), 2);
+        let latest = xdg_surface
+            .rref(&state)
+            .latest_toplevel_configure()
+            .unwrap();
+        assert_eq!((latest.width, latest.height), (849, 679));
+        assert!(latest
+            .states
+            .contains(&(crate::protocol_generated::xdg_toplevel::State::Resizing as u32)));
+        assert!(latest
+            .states
+            .contains(&(crate::protocol_generated::xdg_toplevel::State::Activated as u32)));
     }
 
     #[test]
