@@ -9816,11 +9816,7 @@ fn publish_completed_workspace_transitions(
     if outputs.is_empty() {
         return;
     }
-    crate::wayland_objects::ext_workspace_manager_v1::publish_workspace_state_changed(
-        state,
-        dispatcher,
-        outputs.iter().copied(),
-    );
+    state.schedule_workspace_publish(dispatcher, outputs.iter().copied());
 }
 
 impl Model for DrmOutputModel {
@@ -16585,9 +16581,12 @@ mod window_animation_tests {
         assert!(!state.output_has_live_workspace_transition(output_id));
         assert!(queues_animation_frame(&dispatcher, output_id));
         assert!(state.pending_layout.workspace);
+        assert!(state.pending_layout.affected_outputs.contains(&output_id));
         assert!(dispatcher.test_has_queued_action::<crate::clients::ClientManagerAction>(
             |action| { matches!(action, crate::clients::ClientManagerAction::ReconcileLayout) }
         ));
+        crate::clients::reconcile_layout_for_tests(&mut state, &mut dispatcher);
+        assert!(state.pending_layout.is_empty());
         assert_eq!(
             crate::scene::visibility::output_workspace_ids(
                 &state,

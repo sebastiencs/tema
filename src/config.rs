@@ -2450,9 +2450,7 @@ fn publish_workspace_outputs(
     dispatcher: &mut Dispatcher,
     outputs: impl IntoIterator<Item = crate::state::OutputId>,
 ) {
-    crate::wayland_objects::ext_workspace_manager_v1::publish_workspace_state_changed(
-        state, dispatcher, outputs,
-    );
+    state.schedule_workspace_publish(dispatcher, outputs);
     kick_visual_animation_pump(dispatcher);
 }
 
@@ -2508,8 +2506,9 @@ fn move_focused_window_to_workspace(
     }
     crate::input::pointer_lock::release_pointer_capture(state, dispatcher, seat);
     // Sway's `move container to workspace` can leave the seat on the source workspace.
-    // This binding follows the window, then puts keyboard focus back after publication.
-    // Publication refreshes focus from the pointer, so the moved window is focused last.
+    // This binding follows the window and sets keyboard focus before Phase::Layout
+    // runs `ReconcileLayout`, so `keep_or_restore_keyboard_focus` preserves focus on
+    // the moved window and `recheck_pointer_capture` runs against the settled layout.
     log::info!("move window to workspace index {index}");
     let mut outputs = Vec::new();
     if let Some(source_workspace) = source_workspace {
@@ -2526,7 +2525,6 @@ fn move_focused_window_to_workspace(
         seat,
         Some(crate::input::SurfaceFocus::new(root)),
     );
-    crate::input::pointer_lock::recheck_pointer_capture(state, dispatcher, seat);
 }
 
 fn activate_adjacent_workspace(
@@ -5620,6 +5618,7 @@ mod tests {
             crate::seats::SeatId::SEAT0,
             CompositorAction::WorkspaceIndex { index: 1 },
         );
+        crate::clients::reconcile_layout_for_tests(&mut state, &mut dispatcher);
         let back = group_transition(&state, left).unwrap();
         assert_eq!(
             back.direction(),
@@ -5702,6 +5701,9 @@ mod tests {
         let surface = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(51u32), object_id);
         state.register_root_surface(surface);
         insert_window(&mut state, surface);
+        surface
+            .ref_mut(&mut state)
+            .test_map(crate::state::ObjectId::from(100usize), 0, 0, 80, 60);
         state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(surface));
         let source = state.root_surface_workspace(surface).unwrap();
         state.seats.seat0.pointer_pos = (150.0, 10.0);
@@ -5714,6 +5716,7 @@ mod tests {
             crate::seats::SeatId::SEAT0,
             CompositorAction::MoveToWorkspace { index: 1 },
         );
+        crate::clients::reconcile_layout_for_tests(&mut state, &mut dispatcher);
         assert_eq!(state.root_surface_workspace(surface), Some(right_workspaces[0]));
         assert_eq!(state.active_workspace_for_output(left), Some(source));
         assert_eq!(state.active_workspace_for_output(right), Some(right_workspaces[0]));

@@ -156,10 +156,12 @@ impl ZwlrForeignToplevelHandleV1 {
         if let Some(workspace_id) = state.root_surface_workspace(root) {
             if state.activate_workspace(workspace_id) {
                 crate::input::pointer_lock::release_pointer_capture(state, dispatcher, seat);
+                let opened = state.relayout_dirty_workspaces();
+                if !opened.is_empty() {
+                    crate::drm::kick_visual_animation_pump(dispatcher);
+                }
                 let outputs = state.workspace_output_ids(workspace_id);
-                crate::wayland_objects::ext_workspace_manager_v1::publish_workspace_state_changed(
-                    state, dispatcher, outputs,
-                );
+                state.schedule_workspace_publish(dispatcher, outputs);
             }
         }
         let Some(focus) = resolve_activation_target(state, root) else {

@@ -1249,8 +1249,7 @@ pub mod xdg_toplevel {
 
     use crate::{
         clients::{
-            Client, ClientAction, ClientDispatcher, ClientId, ClientManagerAction, EventWriter,
-            RawRequest, Resolved,
+            Client, ClientAction, ClientDispatcher, ClientId, EventWriter, RawRequest, Resolved,
         },
         drm::{begin_managed_toplevel_close_id, request_outputs},
         object::{Parser, RequestResult, WaylandObject},
@@ -1910,8 +1909,7 @@ pub mod xdg_toplevel {
             };
             let affected_outputs = state.workspace_output_ids(workspace_id);
             crate::tiling::mark_workspace_dirty(state, workspace_id);
-            dispatcher
-                .dispatch(ClientManagerAction::PublishWorkspaceStateChanged { affected_outputs });
+            state.schedule_workspace_publish(dispatcher, affected_outputs);
         }
 
         #[cfg(test)]
@@ -4474,11 +4472,12 @@ mod tests {
             &mut client_dispatcher,
         );
 
-        assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| matches!(
-            action,
-            ClientManagerAction::PublishWorkspaceStateChanged { affected_outputs }
-                if affected_outputs == &vec![output_id]
-        )));
+        assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
+            matches!(action, ClientManagerAction::ReconcileLayout)
+        }));
+        assert_eq!(state.pending_layout.affected_outputs, vec![output_id]);
+        assert!(state.pending_layout.workspace);
+        assert!(state.pending_layout.refresh_focus);
     }
 
     #[test]

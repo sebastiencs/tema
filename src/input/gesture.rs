@@ -417,9 +417,7 @@ fn owned_swipe_update(
             }
             if let OwnedSwipeMode::Workspace(swipe) = mode {
                 let outputs = state.workspace_group_output_ids(swipe.start.group_id);
-                crate::wayland_objects::ext_workspace_manager_v1::publish_workspace_state_changed(
-                    state, dispatcher, outputs,
-                );
+                state.schedule_workspace_publish(dispatcher, outputs);
                 track_workspace_swipe(state, dispatcher, seat, time);
             }
         }
@@ -545,12 +543,7 @@ fn settle_tracked_swipe(
         }
         Some(WorkspaceSwipeSettle::Dropped) => {
             let outputs = state.workspace_group_output_ids(group_id);
-            crate::wayland_objects::ext_workspace_manager_v1::publish_workspace_state_changed(
-                state,
-                dispatcher,
-                outputs.iter().copied(),
-            );
-            crate::drm::request_outputs(state, outputs, dispatcher);
+            state.schedule_workspace_publish(dispatcher, outputs);
         }
     }
 }

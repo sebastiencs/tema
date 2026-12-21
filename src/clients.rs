@@ -48,7 +48,6 @@ use crate::{
             create_ext_data_control_offer, create_ext_data_control_primary_offer,
             inert_ext_data_control_offer,
         },
-        ext_workspace_manager_v1::publish_workspace_state_changed,
         wl_data_offer::WlDataOffer,
         wl_display::WlDisplay,
         wl_output::WlOutput,
@@ -277,9 +276,6 @@ pub enum ClientManagerAction {
     DiscardSurfacePresentationFeedbacksForBackend {
         drm_id: DrmId,
     },
-    PublishWorkspaceStateChanged {
-        affected_outputs: Vec<OutputId>,
-    },
     /// One step of a tiled resize: reconfigure the windows of `roots` only.
     /// IPC, session, idle inhibit, output membership and workspace protocols
     /// are left for the `ReconcileLayout` scheduled when the grab ends.
@@ -301,9 +297,7 @@ pub enum ClientManagerAction {
 impl ModelAction for ClientManagerAction {
     fn phase(&self) -> Phase {
         match self {
-            Self::PublishWorkspaceStateChanged { .. }
-            | Self::TiledResizeStep { .. }
-            | Self::ReconcileLayout => Phase::Layout,
+            Self::TiledResizeStep { .. } | Self::ReconcileLayout => Phase::Layout,
             _ => Phase::EventHandling,
         }
     }
@@ -829,9 +823,6 @@ impl Model for ClientManager {
                         ClientAction::DiscardSurfacePresentationFeedbacksForBackend { drm_id },
                     );
                 }
-            }
-            PublishWorkspaceStateChanged { affected_outputs } => {
-                publish_workspace_state_changed(state, dispatcher, affected_outputs);
             }
             TiledResizeStep { roots } => {
                 if roots.is_empty() {
@@ -9135,17 +9126,8 @@ mod phase_routing_tests {
             vec![0]
         );
 
-        dispatcher.dispatch(ClientManagerAction::PublishWorkspaceStateChanged {
-            affected_outputs: vec![OutputId::from_parts(1, 0)],
-        });
         dispatcher.dispatch(ClientManagerAction::TiledResizeStep { roots: Vec::new() });
         dispatcher.dispatch(ClientManagerAction::Close { id: ClientId::from_raw(1) });
-        assert_eq!(
-            dispatcher.test_queued_phase::<ClientManagerAction>(|a| {
-                matches!(a, ClientManagerAction::PublishWorkspaceStateChanged { .. })
-            }),
-            Some(Phase::Layout)
-        );
         assert_eq!(
             dispatcher.test_queued_phase::<ClientManagerAction>(|a| {
                 matches!(a, ClientManagerAction::TiledResizeStep { .. })

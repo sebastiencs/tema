@@ -300,9 +300,7 @@ pub(crate) fn publish_output_changes(
         .iter()
         .map(|(output_id, _)| output_id)
         .collect();
-    crate::wayland_objects::ext_workspace_manager_v1::publish_workspace_state_changed(
-        state, dispatcher, all,
-    );
+    state.schedule_workspace_publish(dispatcher, all);
     for output_id in changed {
         if state
             .outputs
@@ -428,9 +426,7 @@ pub(crate) fn publish_layout_after_disable(state: &mut State, dispatcher: &mut D
         .iter()
         .map(|(output_id, _)| output_id)
         .collect();
-    crate::wayland_objects::ext_workspace_manager_v1::publish_workspace_state_changed(
-        state, dispatcher, all,
-    );
+    state.schedule_workspace_publish(dispatcher, all);
 }
 
 fn was_enabled(state: &State, output_id: OutputId) -> bool {

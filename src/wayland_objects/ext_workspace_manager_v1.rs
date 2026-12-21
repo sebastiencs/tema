@@ -1,16 +1,14 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    clients::{Client, ClientDispatcher, ClientManagerAction, EventWriter, RawRequest, Resolved},
-    drm::{kick_visual_animation_pump, request_outputs},
+    clients::{Client, ClientDispatcher, EventWriter, RawRequest, Resolved},
     globals::Global,
     object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         ext_workspace_manager_v1, Constants, ExtWorkspaceGroupHandleV1Id, ExtWorkspaceHandleV1Id,
         ExtWorkspaceManagerV1Id, NewId, WaylandId,
     },
-    runner::Dispatcher,
-    state::{OutputId, State, WorkspaceGroupId, WorkspaceId},
+    state::{State, WorkspaceGroupId, WorkspaceId},
     wayland_objects::{
         ext_workspace_group_handle_v1::ExtWorkspaceGroupHandleV1,
         ext_workspace_handle_v1::ExtWorkspaceHandleV1, wl_display::WlDisplay,
@@ -24,30 +22,6 @@ impl ExtWorkspaceManagerV1Global {
     pub fn new() -> Box<dyn Global> {
         Box::new(Self {})
     }
-}
-
-pub fn publish_workspace_state_changed(
-    state: &mut State,
-    dispatcher: &mut Dispatcher,
-    affected_outputs: impl IntoIterator<Item = OutputId>,
-) {
-    let opened = state.relayout_dirty_workspaces();
-    crate::idle_inhibit::refresh(state, dispatcher, std::time::Instant::now());
-    if !opened.is_empty() {
-        kick_visual_animation_pump(dispatcher);
-    }
-    let mut affected_outputs = affected_outputs.into_iter().collect::<Vec<_>>();
-    affected_outputs.sort_unstable();
-    affected_outputs.dedup();
-
-    if !affected_outputs.is_empty() {
-        request_outputs(state, affected_outputs.iter().copied(), dispatcher);
-    }
-    for seat in state.seats.ids() {
-        crate::input::focus::refresh_pointer_focus_only(state, dispatcher, seat);
-        crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher, seat);
-    }
-    state.schedule_workspace_reconcile(dispatcher);
 }
 
 impl Global for ExtWorkspaceManagerV1Global {
@@ -274,7 +248,7 @@ impl WaylandObject for ExtWorkspaceManagerV1 {
                         .send_event(ext_workspace_manager_v1::Event::Done, dispatcher);
                     return Ok(());
                 }
-                publish_workspace_state_changed(state, dispatcher, affected_outputs);
+                state.schedule_workspace_publish(dispatcher, affected_outputs);
             }
             Stop => Self::stop(this, client, state, dispatcher),
         }
