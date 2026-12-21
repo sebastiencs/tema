@@ -37,7 +37,7 @@ use crate::{
         ShmImage, Texture, TextureElement, TextureMask, TextureSource, WindowClip,
     },
     runner::{
-        isolate_session_fault, Dispatcher, Model, ModelAction, ModelInstanceId, SessionFault,
+        isolate_session_fault, Dispatcher, Model, ModelAction, ModelInstanceId, Phase, SessionFault,
     },
     scene::{ComposedEntry, CompositionTier, OutputCompositionView},
     state::{
@@ -9363,7 +9363,19 @@ pub enum DrmAction {
     Stop,
 }
 
-impl ModelAction for DrmAction {}
+impl ModelAction for DrmAction {
+    fn phase(&self) -> Phase {
+        match self {
+            Self::RenderFrame { .. } => Phase::Present,
+            Self::Start
+            | Self::FlipComplete { .. }
+            | Self::FlipWatchdog
+            | Self::SessionChanged { .. }
+            | Self::SyncPower
+            | Self::Stop => Phase::EventHandling,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VisualAnimationPumpAction {
@@ -9373,7 +9385,18 @@ pub enum VisualAnimationPumpAction {
     Stop,
 }
 
-impl ModelAction for VisualAnimationPumpAction {}
+impl ModelAction for VisualAnimationPumpAction {
+    fn phase(&self) -> Phase {
+        match self {
+            Self::Kick | Self::KickOutput { .. } => Phase::Present,
+            Self::Start | Self::Stop => Phase::EventHandling,
+        }
+    }
+
+    fn coalesce(&self) -> bool {
+        matches!(self, Self::Kick)
+    }
+}
 
 pub struct VisualAnimationPump;
 
@@ -24261,5 +24284,109 @@ mod property_blob_tests {
         assert!(color_state.ctm_dirty);
         assert_eq!(color_state.gamma_lut.as_deref(), Some(lut.as_slice()));
         assert_eq!(color_state.ctm, Some(ctm));
+    }
+}
+
+#[cfg(test)]
+mod phase_tests {
+    use std::time::Instant;
+
+    use crate::{
+        runner::{Dispatcher, Phase},
+        scheduler::frame_clock::{ClockDecision, ClockDisposition, FrameClockMode},
+        state::OutputId,
+    };
+
+    use super::{DrmAction, VisualAnimationPumpAction};
+
+    #[test]
+    fn drm_and_animation_pump_action_phases_and_kick_coalescing() {
+        let now = Instant::now();
+        let output_id = OutputId::from(1usize);
+        let decision = ClockDecision {
+            target_present: Some(now),
+            latest_render_start: now,
+            latest_submit_or_commit: now,
+            mode: FrameClockMode::Fixed,
+            disposition: ClockDisposition::RenderNow,
+        };
+
+        let mut dispatcher = Dispatcher::default();
+
+        dispatcher.dispatch_to(output_id, DrmAction::RenderFrame { decision });
+        dispatcher.dispatch_to(
+            output_id,
+            DrmAction::FlipComplete {
+                sequence: 1,
+                tv_sec: 0,
+                tv_usec: 0,
+                crtc_id: 1,
+                submission_token: 1,
+                generation: 1,
+            },
+        );
+        dispatcher.dispatch_to(output_id, DrmAction::FlipWatchdog);
+        dispatcher.dispatch_to(output_id, DrmAction::SessionChanged { active: true });
+        dispatcher.dispatch_to(output_id, DrmAction::SyncPower);
+
+        assert_eq!(
+            dispatcher
+                .test_queued_phase::<DrmAction>(|a| matches!(a, DrmAction::RenderFrame { .. })),
+            Some(Phase::Present)
+        );
+        assert_eq!(
+            dispatcher
+                .test_queued_phase::<DrmAction>(|a| matches!(a, DrmAction::FlipComplete { .. })),
+            Some(Phase::EventHandling)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<DrmAction>(|a| matches!(a, DrmAction::FlipWatchdog)),
+            Some(Phase::EventHandling)
+        );
+        assert_eq!(
+            dispatcher
+                .test_queued_phase::<DrmAction>(|a| matches!(a, DrmAction::SessionChanged { .. })),
+            Some(Phase::EventHandling)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<DrmAction>(|a| matches!(a, DrmAction::SyncPower)),
+            Some(Phase::EventHandling)
+        );
+
+        dispatcher.dispatch(VisualAnimationPumpAction::Kick);
+        dispatcher.dispatch(VisualAnimationPumpAction::Kick);
+        assert_eq!(
+            dispatcher.test_count_queued_action::<VisualAnimationPumpAction>(|a| matches!(
+                a,
+                VisualAnimationPumpAction::Kick
+            )),
+            1
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<VisualAnimationPumpAction>(|a| matches!(
+                a,
+                VisualAnimationPumpAction::Kick
+            )),
+            Some(Phase::Present)
+        );
+
+        dispatcher
+            .dispatch(VisualAnimationPumpAction::KickOutput { output_id, sample_at: Some(now) });
+        dispatcher
+            .dispatch(VisualAnimationPumpAction::KickOutput { output_id, sample_at: Some(now) });
+        assert_eq!(
+            dispatcher.test_count_queued_action::<VisualAnimationPumpAction>(|a| matches!(
+                a,
+                VisualAnimationPumpAction::KickOutput { .. }
+            )),
+            2
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<VisualAnimationPumpAction>(|a| matches!(
+                a,
+                VisualAnimationPumpAction::KickOutput { .. }
+            )),
+            Some(Phase::Present)
+        );
     }
 }

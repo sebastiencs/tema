@@ -1439,13 +1439,12 @@ mod phase_tests {
         PresentThenFlushAndQuit(&'static str),
         CoalescedA { phase: Phase, seq: u32 },
         CoalescedB { phase: Phase, seq: u32 },
-        Quit,
     }
 
     impl ModelAction for PhaseAction {
         fn phase(&self) -> Phase {
             match self {
-                Self::Event(_) | Self::Quit => Phase::EventHandling,
+                Self::Event(_) => Phase::EventHandling,
                 Self::Layout(_) | Self::LayoutPreempt(_) => Phase::Layout,
                 Self::Flush(_) => Phase::Flush,
                 Self::Present(_) | Self::PresentThenFlushAndQuit(_) => Phase::Present,
@@ -1488,7 +1487,6 @@ mod phase_tests {
                     dispatcher.request_shutdown(ShutdownReason::Quit);
                 }
                 PhaseAction::CoalescedA { .. } | PhaseAction::CoalescedB { .. } => {}
-                PhaseAction::Quit => dispatcher.request_shutdown(ShutdownReason::Quit),
             }
             Ok(())
         }
@@ -1523,9 +1521,7 @@ mod phase_tests {
         }
     }
 
-    struct InstModel {
-        log: Rc<RefCell<Vec<&'static str>>>,
-    }
+    struct InstModel;
 
     impl Model for InstModel {
         type Action = InstAction;
@@ -1533,15 +1529,9 @@ mod phase_tests {
         fn process(
             &mut self,
             _state: &mut State,
-            action: Self::Action,
+            _action: Self::Action,
             _dispatcher: &mut Dispatcher,
         ) -> Result<()> {
-            let label = match action {
-                InstAction::Coalesced { label, .. } | InstAction::Uncoalesced { label, .. } => {
-                    label
-                }
-            };
-            self.log.borrow_mut().push(label);
             Ok(())
         }
     }
@@ -1814,5 +1804,85 @@ mod phase_tests {
         .into_iter()
         .collect();
         assert_eq!(u128_tags.len(), 3);
+    }
+
+    #[test]
+    fn real_compositor_actions_order_event_layout_flush_present() {
+        use std::time::Instant;
+
+        use crate::{
+            clients::{ClientAction, ClientId, ClientManagerAction},
+            drm::DrmAction,
+            scheduler::{
+                frame_clock::{
+                    ClockDecision, ClockDisposition, FrameClockMode, RequestFrameReason,
+                },
+                output_scheduler::{output_scheduler_id, OutputSchedulerAction},
+            },
+            state::OutputId,
+        };
+
+        let now = Instant::now();
+        let output_id = OutputId::from(1usize);
+        let client_id = ClientId::from_raw(1);
+        let decision = ClockDecision {
+            target_present: Some(now),
+            latest_render_start: now,
+            latest_submit_or_commit: now,
+            mode: FrameClockMode::Fixed,
+            disposition: ClockDisposition::RenderNow,
+        };
+
+        let mut dispatcher = Dispatcher::default();
+        // Enqueue in reverse phase order: Present -> Flush -> Layout -> EventHandling.
+        dispatcher.dispatch_to(output_id, DrmAction::RenderFrame { decision });
+        dispatcher.dispatch_to(
+            output_scheduler_id(output_id),
+            OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage },
+        );
+        dispatcher.dispatch_to(client_id, ClientAction::Flush);
+        dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
+        dispatcher.dispatch_to(client_id, ClientAction::Close);
+
+        let close_pos =
+            dispatcher.test_queued_positions::<ClientAction>(|a| matches!(a, ClientAction::Close));
+        let layout_pos = dispatcher.test_queued_positions::<ClientManagerAction>(|a| {
+            matches!(a, ClientManagerAction::WorkspaceStateChanged)
+        });
+        let flush_pos =
+            dispatcher.test_queued_positions::<ClientAction>(|a| matches!(a, ClientAction::Flush));
+        let render_pos = dispatcher
+            .test_queued_positions::<DrmAction>(|a| matches!(a, DrmAction::RenderFrame { .. }));
+        let request_pos = dispatcher.test_queued_positions::<OutputSchedulerAction>(|a| {
+            matches!(a, OutputSchedulerAction::RequestFrame { .. })
+        });
+
+        assert_eq!(close_pos, vec![0]);
+        assert_eq!(layout_pos, vec![1]);
+        assert_eq!(flush_pos, vec![2]);
+        assert_eq!(render_pos, vec![3]);
+        assert_eq!(request_pos, vec![4]);
+
+        // Verify `pop_next()` drains in the exact same phase order.
+        let first = dispatcher.pop_next().expect("EventHandling action");
+        assert!(matches!(first.ptr.downcast_ref::<ClientAction>(), Some(ClientAction::Close)));
+        let second = dispatcher.pop_next().expect("Layout action");
+        assert!(matches!(
+            second.ptr.downcast_ref::<ClientManagerAction>(),
+            Some(ClientManagerAction::WorkspaceStateChanged)
+        ));
+        let third = dispatcher.pop_next().expect("Flush action");
+        assert!(matches!(third.ptr.downcast_ref::<ClientAction>(), Some(ClientAction::Flush)));
+        let fourth = dispatcher.pop_next().expect("Present RenderFrame action");
+        assert!(matches!(
+            fourth.ptr.downcast_ref::<DrmAction>(),
+            Some(DrmAction::RenderFrame { .. })
+        ));
+        let fifth = dispatcher.pop_next().expect("Present RequestFrame action");
+        assert!(matches!(
+            fifth.ptr.downcast_ref::<OutputSchedulerAction>(),
+            Some(OutputSchedulerAction::RequestFrame { .. })
+        ));
+        assert!(dispatcher.pop_next().is_none());
     }
 }

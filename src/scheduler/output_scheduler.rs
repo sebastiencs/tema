@@ -8,7 +8,7 @@ use nix::sys::timerfd::{self, Expiration, TimerFd, TimerFlags, TimerSetTimeFlags
 use crate::{
     drm::DrmAction,
     io_uring::{model::IoUringAction, ring::RingId},
-    runner::{Dispatcher, Model, ModelAction, ModelInstanceId},
+    runner::{Dispatcher, Model, ModelAction, ModelInstanceId, Phase},
     state::{DrmId, OutputId, State},
 };
 
@@ -134,7 +134,25 @@ pub enum OutputSchedulerAction {
     Stop,
 }
 
-impl ModelAction for OutputSchedulerAction {}
+impl ModelAction for OutputSchedulerAction {
+    fn phase(&self) -> Phase {
+        match self {
+            Self::RequestFrame { .. } | Self::Fired => Phase::Present,
+            Self::Start
+            | Self::Arm
+            | Self::RenderAttempted { .. }
+            | Self::ScheduleAnimation { .. }
+            | Self::PipelineBlocked { .. }
+            | Self::FrameCompleted(_)
+            | Self::ModeUpdated
+            | Self::SessionChanged { .. }
+            | Self::Disarm
+            | Self::Restored
+            | Self::Failed { .. }
+            | Self::Stop => Phase::EventHandling,
+        }
+    }
+}
 
 pub fn output_scheduler_id(output_id: OutputId) -> OutputSchedulerId {
     OutputSchedulerId::from(output_id.as_u64())
@@ -1504,5 +1522,126 @@ mod tests {
             .unwrap();
         assert!(scheduler.animation_wakeup.is_none());
         assert_eq!(render_frames(&dispatcher), 1);
+    }
+
+    #[test]
+    fn output_scheduler_action_phases() {
+        let output_id = OutputId::from(1usize);
+        let scheduler_id = output_scheduler_id(output_id);
+        let mut dispatcher = Dispatcher::default();
+
+        dispatcher.dispatch_to(
+            scheduler_id,
+            OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage },
+        );
+        dispatcher.dispatch_to(scheduler_id, OutputSchedulerAction::Fired);
+        dispatcher.dispatch_to(
+            scheduler_id,
+            OutputSchedulerAction::FrameCompleted(FrameCompletionOutcome::NoPresent),
+        );
+        dispatcher.dispatch_to(
+            scheduler_id,
+            OutputSchedulerAction::ScheduleAnimation { delay_msec: Some(16) },
+        );
+        dispatcher.dispatch_to(
+            scheduler_id,
+            OutputSchedulerAction::RenderAttempted { outcome: RenderAttemptOutcome::Started },
+        );
+        dispatcher
+            .dispatch_to(scheduler_id, OutputSchedulerAction::SessionChanged { active: true });
+        dispatcher.dispatch_to(scheduler_id, OutputSchedulerAction::Disarm);
+        dispatcher.dispatch_to(scheduler_id, OutputSchedulerAction::Restored);
+        dispatcher.dispatch_to(scheduler_id, OutputSchedulerAction::ModeUpdated);
+        dispatcher.dispatch_to(scheduler_id, OutputSchedulerAction::Arm);
+        dispatcher.dispatch_to(
+            scheduler_id,
+            OutputSchedulerAction::Failed { error: std::io::Error::other("test") },
+        );
+        dispatcher.dispatch_to(scheduler_id, OutputSchedulerAction::Stop);
+
+        assert_eq!(
+            dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
+                a,
+                OutputSchedulerAction::RequestFrame { .. }
+            )),
+            Some(crate::runner::Phase::Present)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
+                a,
+                OutputSchedulerAction::Fired
+            )),
+            Some(crate::runner::Phase::Present)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
+                a,
+                OutputSchedulerAction::FrameCompleted(_)
+            )),
+            Some(crate::runner::Phase::EventHandling)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
+                a,
+                OutputSchedulerAction::ScheduleAnimation { .. }
+            )),
+            Some(crate::runner::Phase::EventHandling)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
+                a,
+                OutputSchedulerAction::RenderAttempted { .. }
+            )),
+            Some(crate::runner::Phase::EventHandling)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
+                a,
+                OutputSchedulerAction::SessionChanged { .. }
+            )),
+            Some(crate::runner::Phase::EventHandling)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
+                a,
+                OutputSchedulerAction::Disarm
+            )),
+            Some(crate::runner::Phase::EventHandling)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
+                a,
+                OutputSchedulerAction::Restored
+            )),
+            Some(crate::runner::Phase::EventHandling)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
+                a,
+                OutputSchedulerAction::ModeUpdated
+            )),
+            Some(crate::runner::Phase::EventHandling)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
+                a,
+                OutputSchedulerAction::Arm
+            )),
+            Some(crate::runner::Phase::EventHandling)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
+                a,
+                OutputSchedulerAction::Failed { .. }
+            )),
+            Some(crate::runner::Phase::EventHandling)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
+                a,
+                OutputSchedulerAction::Stop
+            )),
+            Some(crate::runner::Phase::EventHandling)
+        );
     }
 }

@@ -8125,10 +8125,7 @@ mod tests {
                 .sample(),
             WindowLifecycleAnim::Idle
         );
-        let kicks_before_reconfigure = dispatcher
-            .test_count_queued_action::<VisualAnimationPumpAction>(|action| {
-                matches!(action, VisualAnimationPumpAction::Kick)
-            });
+        let _ = dispatcher.test_take_queued_actions::<VisualAnimationPumpAction>();
 
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
@@ -8155,7 +8152,7 @@ mod tests {
             dispatcher.test_count_queued_action::<VisualAnimationPumpAction>(|action| {
                 matches!(action, VisualAnimationPumpAction::Kick)
             }),
-            kicks_before_reconfigure + 1
+            1
         );
         assert_eq!(state.seats.seat0.keyboard_focus, Some(SurfaceFocus::new(surface)));
     }
