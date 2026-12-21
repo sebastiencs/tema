@@ -364,21 +364,6 @@ impl ZwlrLayerSurfaceV1 {
         self.requested_output_id
     }
 
-    fn ensure_output_assignment(this: Resolved<ZwlrLayerSurfaceV1Id>, state: &mut State) {
-        let (requested_output_id, assigned_output_id) = {
-            let layer = this.rref(state);
-            (layer.requested_output_id, layer.assigned_output_id)
-        };
-        if requested_output_id.is_some() {
-            return;
-        }
-        if assigned_output_id.is_some_and(|output_id| state.output_bounds(output_id).is_some()) {
-            return;
-        }
-        let active_output = state.active_output_id();
-        this.ref_mut(state).assigned_output_id = active_output;
-    }
-
     pub fn resolved_output_id(&self, state: &State) -> Option<OutputId> {
         match self.requested_output_id {
             Some(output_id) => state.output_bounds(output_id).map(|_| output_id),
@@ -434,27 +419,6 @@ impl ZwlrLayerSurfaceV1 {
         &self.popup_children
     }
 
-    fn dismiss_popup_children(
-        this: Resolved<ZwlrLayerSurfaceV1Id>,
-        client: &mut Client,
-        state: &mut State,
-        dispatcher: &mut ClientDispatcher,
-    ) {
-        let popups = std::mem::take(&mut this.ref_mut(state).popup_children);
-        if popups.is_empty() {
-            return;
-        }
-        client.dismiss_popup_ids(
-            state,
-            dispatcher,
-            popups
-                .into_iter()
-                .filter(|popup| popup.exists(state))
-                .collect(),
-            Some(this.wayland_id()),
-        );
-    }
-
     pub fn popup_anchor_geometry(&self, state: &State) -> RectI {
         let Some(surface) = self.surface.try_ref(state) else {
             return RectI { x: 0, y: 0, width: 0, height: 0 };
@@ -506,14 +470,6 @@ impl ZwlrLayerSurfaceV1 {
         message: impl AsRef<str>,
     ) {
         client.send_protocol_error(dispatcher, self.id.into(), code as u32, message);
-    }
-
-    fn unregister_from_manager(this: Resolved<ZwlrLayerSurfaceV1Id>, state: &mut State) {
-        let manager = this.rref(state).manager;
-        let Some(manager) = manager.try_ref_mut(state) else {
-            return;
-        };
-        manager.unregister_surface(this.wayland_id());
     }
 
     /// The error checks of a layer state; sends the protocol error and returns
@@ -667,75 +623,6 @@ impl ZwlrLayerSurfaceV1 {
         }
     }
 
-    /// Applies a captured commit: the layer state, then the map / unmap / initial
-    /// effects. It sends no protocol error; the check already did.
-    pub(crate) fn apply_commit(
-        this: Resolved<ZwlrLayerSurfaceV1Id>,
-        client: &mut Client,
-        state: &mut State,
-        dispatcher: &mut ClientDispatcher,
-        capture: &LayerCommitCapture,
-    ) {
-        let (was_mapped, was_keyboard_interactivity, was_layer) = {
-            let Some(layer) = this.try_ref_mut(state) else {
-                return;
-            };
-            if layer.closed {
-                return;
-            }
-            let was_mapped = layer.mapped;
-            let was_keyboard_interactivity = layer.current.keyboard_interactivity;
-            let was_layer = layer.current.layer;
-
-            if merge_pending(&mut layer.current, &capture.pending) {
-                layer.needs_layout_refresh = true;
-            }
-
-            (was_mapped, was_keyboard_interactivity, was_layer)
-        };
-
-        if capture.initial {
-            let needs_refresh = {
-                let layer = this.ref_mut(state);
-                layer.initial_commit_complete = true;
-                layer.needs_layout_refresh = true;
-                should_refresh_focus_after_commit(
-                    was_mapped,
-                    was_keyboard_interactivity,
-                    was_layer,
-                    layer,
-                )
-            };
-            if needs_refresh {
-                for seat in state.seats.ids() {
-                    refresh_keyboard_focus_with_snapshot(state, dispatcher, seat, None);
-                }
-            }
-            return;
-        }
-
-        if capture.map {
-            this.ref_mut(state).mapped = true;
-        }
-
-        if capture.unmap {
-            Self::dismiss_popup_children(this, client, state, dispatcher);
-            this.ref_mut(state).reset_after_unmap();
-        }
-
-        let needs_refresh = should_refresh_focus_after_commit(
-            was_mapped,
-            was_keyboard_interactivity,
-            was_layer,
-            this.rref(state),
-        );
-        if needs_refresh {
-            for seat in state.seats.ids() {
-                refresh_keyboard_focus_with_snapshot(state, dispatcher, seat, None);
-            }
-        }
-    }
-
     fn send_configure(&mut self, size: (u32, u32), dispatcher: &mut ClientDispatcher) {
         let serial = self.next_serial();
         self.pending_configures
@@ -754,94 +641,6 @@ impl ZwlrLayerSurfaceV1 {
         self.make_inert_after_close();
         self.closed = true;
         self.send_event(zwlr_layer_surface_v1::Event::Closed, dispatcher);
-    }
-
-    fn destroy_impl(
-        this: Resolved<ZwlrLayerSurfaceV1Id>,
-        client: &mut Client,
-        state: &mut State,
-        dispatcher: &mut ClientDispatcher,
-    ) {
-        let (popups, surface_id) = {
-            let layer = this.rref(state);
-            (layer.popup_children.clone(), layer.surface)
-        };
-        Self::dismiss_popup_children(this, client, state, dispatcher);
-        // The dismissed popups outlive this object: drop their link to it.
-        for popup in popups {
-            let Some(popup) = popup.try_ref_mut(state) else {
-                continue;
-            };
-            popup.parent_destroyed();
-            let popup_surface = popup
-                .xdg_surface()
-                .try_ref(state)
-                .map(|xdg_surface| xdg_surface.wl_surface());
-            if let Some(popup_surface) = popup_surface.and_then(|id| id.try_ref_mut(state)) {
-                popup_surface.set_popup_parent_layer_surface(None);
-            }
-        }
-        if surface_id.exists(state) {
-            WlSurface::force_unmap_for_role_dismissal(surface_id, client, state, dispatcher);
-            if let Some(surface) = surface_id.try_ref_mut(state) {
-                surface.clear_layer_surface_role(this);
-            }
-        }
-        state.unregister_layer_surface_object(this);
-        Self::unregister_from_manager(this, state);
-        client.delete_id(&WlDisplay::default(), state, dispatcher, this.wayland_id().into());
-        dispatcher.dispatch(crate::clients::ClientManagerAction::LayerShellLayoutChanged);
-        for seat in state.seats.ids() {
-            crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher, seat);
-        }
-    }
-
-    fn apply_layout(
-        this: Resolved<ZwlrLayerSurfaceV1Id>,
-        client: &mut Client,
-        state: &mut State,
-        dispatcher: &mut ClientDispatcher,
-        placement: Option<LayerPlacement>,
-    ) {
-        let (requested_output_id, surface_id) = {
-            let layer = this.rref(state);
-            (layer.requested_output_id, layer.surface)
-        };
-        let requested_output_missing = requested_output_id.is_some()
-            && requested_output_id
-                .is_some_and(|output_id| state.output_bounds(output_id).is_none());
-        if requested_output_missing {
-            Self::dismiss_popup_children(this, client, state, dispatcher);
-            if surface_id.exists(state) {
-                WlSurface::force_unmap_for_role_dismissal(surface_id, client, state, dispatcher);
-            }
-            this.ref_mut(state).send_closed(dispatcher);
-            dispatcher.dispatch(crate::clients::ClientManagerAction::LayerShellLayoutChanged);
-            for seat in state.seats.ids() {
-                crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher, seat);
-            }
-            return;
-        }
-
-        let Some(placement) = placement else {
-            return;
-        };
-
-        if let Some(surface) = surface_id.try_ref_mut(state) {
-            surface.set_root_position(placement.rect.x, placement.rect.y);
-            state.mark_root_geometry_dirty(surface_id);
-        }
-
-        let layer = this.ref_mut(state);
-        let should_send_configure = layer.initial_commit_complete
-            && !layer.closed
-            && (layer.needs_layout_refresh
-                || layer.last_sent_configure_size != Some(placement.configure_size)
-                || layer.last_acked.is_none());
-        if should_send_configure {
-            layer.send_configure(placement.configure_size, dispatcher);
-            layer.needs_layout_refresh = false;
-        }
     }
 
     fn snapshot(
@@ -876,6 +675,209 @@ impl ZwlrLayerSurfaceV1 {
             actual_width,
             actual_height,
         })
+    }
+}
+
+impl Resolved<ZwlrLayerSurfaceV1Id> {
+    fn ensure_output_assignment(self, state: &mut State) {
+        let (requested_output_id, assigned_output_id) = {
+            let layer = self.rref(state);
+            (layer.requested_output_id, layer.assigned_output_id)
+        };
+        if requested_output_id.is_some() {
+            return;
+        }
+        if assigned_output_id.is_some_and(|output_id| state.output_bounds(output_id).is_some()) {
+            return;
+        }
+        let active_output = state.active_output_id();
+        self.ref_mut(state).assigned_output_id = active_output;
+    }
+
+    fn dismiss_popup_children(
+        self,
+        client: &mut Client,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+    ) {
+        let popups = std::mem::take(&mut self.ref_mut(state).popup_children);
+        if popups.is_empty() {
+            return;
+        }
+        client.dismiss_popup_ids(
+            state,
+            dispatcher,
+            popups
+                .into_iter()
+                .filter(|popup| popup.exists(state))
+                .collect(),
+            Some(self.wayland_id()),
+        );
+    }
+
+    fn unregister_from_manager(self, state: &mut State) {
+        let manager = self.rref(state).manager;
+        let Some(manager) = manager.try_ref_mut(state) else {
+            return;
+        };
+        manager.unregister_surface(self.wayland_id());
+    }
+
+    /// Applies a captured commit: the layer state, then the map / unmap / initial
+    /// effects. It sends no protocol error; the check already did.
+    pub(crate) fn apply_commit(
+        self,
+        client: &mut Client,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+        capture: &LayerCommitCapture,
+    ) {
+        let (was_mapped, was_keyboard_interactivity, was_layer) = {
+            let Some(layer) = self.try_ref_mut(state) else {
+                return;
+            };
+            if layer.closed {
+                return;
+            }
+            let was_mapped = layer.mapped;
+            let was_keyboard_interactivity = layer.current.keyboard_interactivity;
+            let was_layer = layer.current.layer;
+
+            if merge_pending(&mut layer.current, &capture.pending) {
+                layer.needs_layout_refresh = true;
+            }
+
+            (was_mapped, was_keyboard_interactivity, was_layer)
+        };
+
+        if capture.initial {
+            let needs_refresh = {
+                let layer = self.ref_mut(state);
+                layer.initial_commit_complete = true;
+                layer.needs_layout_refresh = true;
+                should_refresh_focus_after_commit(
+                    was_mapped,
+                    was_keyboard_interactivity,
+                    was_layer,
+                    layer,
+                )
+            };
+            if needs_refresh {
+                for seat in state.seats.ids() {
+                    refresh_keyboard_focus_with_snapshot(state, dispatcher, seat, None);
+                }
+            }
+            return;
+        }
+
+        if capture.map {
+            self.ref_mut(state).mapped = true;
+        }
+
+        if capture.unmap {
+            self.dismiss_popup_children(client, state, dispatcher);
+            self.ref_mut(state).reset_after_unmap();
+        }
+
+        let needs_refresh = should_refresh_focus_after_commit(
+            was_mapped,
+            was_keyboard_interactivity,
+            was_layer,
+            self.rref(state),
+        );
+        if needs_refresh {
+            for seat in state.seats.ids() {
+                refresh_keyboard_focus_with_snapshot(state, dispatcher, seat, None);
+            }
+        }
+    }
+
+    fn destroy_impl(
+        self,
+        client: &mut Client,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+    ) {
+        let (popups, surface_id) = {
+            let layer = self.rref(state);
+            (layer.popup_children.clone(), layer.surface)
+        };
+        self.dismiss_popup_children(client, state, dispatcher);
+        // The dismissed popups outlive this object: drop their link to it.
+        for popup in popups {
+            let Some(popup) = popup.try_ref_mut(state) else {
+                continue;
+            };
+            popup.parent_destroyed();
+            let popup_surface = popup
+                .xdg_surface()
+                .try_ref(state)
+                .map(|xdg_surface| xdg_surface.wl_surface());
+            if let Some(popup_surface) = popup_surface.and_then(|id| id.try_ref_mut(state)) {
+                popup_surface.set_popup_parent_layer_surface(None);
+            }
+        }
+        if surface_id.exists(state) {
+            surface_id.force_unmap_for_role_dismissal(client, state, dispatcher);
+            if let Some(surface) = surface_id.try_ref_mut(state) {
+                surface.clear_layer_surface_role(self);
+            }
+        }
+        state.unregister_layer_surface_object(self);
+        self.unregister_from_manager(state);
+        client.delete_id(&WlDisplay::default(), state, dispatcher, self.wayland_id().into());
+        dispatcher.dispatch(crate::clients::ClientManagerAction::LayerShellLayoutChanged);
+        for seat in state.seats.ids() {
+            crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher, seat);
+        }
+    }
+
+    fn apply_layout(
+        self,
+        client: &mut Client,
+        state: &mut State,
+        dispatcher: &mut ClientDispatcher,
+        placement: Option<LayerPlacement>,
+    ) {
+        let (requested_output_id, surface_id) = {
+            let layer = self.rref(state);
+            (layer.requested_output_id, layer.surface)
+        };
+        let requested_output_missing = requested_output_id.is_some()
+            && requested_output_id
+                .is_some_and(|output_id| state.output_bounds(output_id).is_none());
+        if requested_output_missing {
+            self.dismiss_popup_children(client, state, dispatcher);
+            if surface_id.exists(state) {
+                surface_id.force_unmap_for_role_dismissal(client, state, dispatcher);
+            }
+            self.ref_mut(state).send_closed(dispatcher);
+            dispatcher.dispatch(crate::clients::ClientManagerAction::LayerShellLayoutChanged);
+            for seat in state.seats.ids() {
+                crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher, seat);
+            }
+            return;
+        }
+
+        let Some(placement) = placement else {
+            return;
+        };
+
+        if let Some(surface) = surface_id.try_ref_mut(state) {
+            surface.set_root_position(placement.rect.x, placement.rect.y);
+            state.mark_root_geometry_dirty(surface_id);
+        }
+
+        let layer = self.ref_mut(state);
+        let should_send_configure = layer.initial_commit_complete
+            && !layer.closed
+            && (layer.needs_layout_refresh
+                || layer.last_sent_configure_size != Some(placement.configure_size)
+                || layer.last_acked.is_none());
+        if should_send_configure {
+            layer.send_configure(placement.configure_size, dispatcher);
+            layer.needs_layout_refresh = false;
+        }
     }
 }
 
@@ -1299,7 +1301,7 @@ pub fn relayout_client_layer_surfaces(
         .collect::<Vec<_>>();
 
     for layer_surface in layer_surfaces.iter().copied() {
-        ZwlrLayerSurfaceV1::ensure_output_assignment(layer_surface, state);
+        layer_surface.ensure_output_assignment(state);
     }
 
     let layout = compute_layer_layout(state, None);
@@ -1311,8 +1313,7 @@ pub fn relayout_client_layer_surfaces(
         else {
             continue;
         };
-        ZwlrLayerSurfaceV1::apply_layout(
-            layer_surface,
+        layer_surface.apply_layout(
             client,
             state,
             dispatcher,
@@ -1338,7 +1339,7 @@ impl WaylandObject for ZwlrLayerSurfaceV1 {
         match client.parse::<Self>(req, dispatcher)? {
             request if this.rref(state).closed => {
                 if matches!(request, Destroy) {
-                    Self::destroy_impl(this, client, state, dispatcher);
+                    this.destroy_impl(client, state, dispatcher);
                 }
             }
             SetSize { width, height } => {
@@ -1514,7 +1515,7 @@ impl WaylandObject for ZwlrLayerSurfaceV1 {
                 layer.pending.exclusive_edge = Some(Some(edge));
             }
             Destroy => {
-                Self::destroy_impl(this, client, state, dispatcher);
+                this.destroy_impl(client, state, dispatcher);
             }
         }
         Ok(())
@@ -1526,13 +1527,13 @@ impl WaylandObject for ZwlrLayerSurfaceV1 {
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        Self::dismiss_popup_children(this, client, state, dispatcher);
+        this.dismiss_popup_children(client, state, dispatcher);
         let surface_id = this.rref(state).surface;
         if let Some(surface) = surface_id.try_ref_mut(state) {
             surface.clear_layer_surface_role(this);
         }
         state.unregister_layer_surface_object(this);
-        Self::unregister_from_manager(this, state);
+        this.unregister_from_manager(state);
         dispatcher.dispatch(crate::clients::ClientManagerAction::LayerShellLayoutChanged);
         for seat in state.seats.ids() {
             crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher, seat);
@@ -2302,12 +2303,7 @@ mod tests {
 
         {
             let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
-            ZwlrLayerSurfaceV1::destroy_impl(
-                layer_resolved,
-                &mut client,
-                &mut state,
-                &mut client_dispatcher,
-            );
+            layer_resolved.destroy_impl(&mut client, &mut state, &mut client_dispatcher);
             drop(client_dispatcher);
         }
 
@@ -2356,8 +2352,7 @@ mod tests {
         );
         let (layer_resolved, _) = client.insert_object(&mut state, layer_surface);
 
-        ZwlrLayerSurfaceV1::apply_layout(
-            layer_resolved,
+        layer_resolved.apply_layout(
             &mut client,
             &mut state,
             &mut client_dispatcher,
@@ -2533,12 +2528,7 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
 
-        ZwlrLayerSurfaceV1::destroy_impl(
-            layer_resolved,
-            &mut client,
-            &mut state,
-            &mut client_dispatcher,
-        );
+        layer_resolved.destroy_impl(&mut client, &mut state, &mut client_dispatcher);
         drop(client_dispatcher);
 
         assert!(!client.contains_object(layer_surface_id, &state));
@@ -2629,13 +2619,7 @@ mod tests {
         assert_eq!(layer_surface.current.desired_height, 0);
         assert_eq!(layer_surface.committed.desired_height, 42);
         let (layer_resolved, _) = client.insert_object(&mut state, layer_surface);
-        ZwlrLayerSurfaceV1::apply_commit(
-            layer_resolved,
-            &mut client,
-            &mut state,
-            &mut client_dispatcher,
-            &capture,
-        );
+        layer_resolved.apply_commit(&mut client, &mut state, &mut client_dispatcher, &capture);
         assert_eq!(layer_resolved.rref(&state).current.desired_height, 42);
     }
 

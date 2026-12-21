@@ -84,13 +84,7 @@ impl ZxdgToplevelDecorationV1 {
         if !should_configure {
             return;
         }
-        XdgToplevel::schedule_configure(
-            toplevel_id,
-            state,
-            configure_bounds,
-            xdg_surface,
-            dispatcher,
-        );
+        toplevel_id.schedule_configure(state, configure_bounds, xdg_surface, dispatcher);
     }
 
     pub fn initialize_negotiation(
@@ -129,13 +123,7 @@ impl ZxdgToplevelDecorationV1 {
         if !initial_commit_complete {
             return;
         }
-        XdgToplevel::schedule_configure(
-            toplevel_id,
-            state,
-            configure_bounds,
-            xdg_surface,
-            dispatcher,
-        );
+        toplevel_id.schedule_configure(state, configure_bounds, xdg_surface, dispatcher);
     }
 }
 
@@ -196,7 +184,7 @@ pub(crate) fn revert_unnegotiated_decoration(
     if !initial_commit_complete {
         return;
     }
-    XdgToplevel::schedule_configure(toplevel_id, state, configure_bounds, xdg_surface, dispatcher);
+    toplevel_id.schedule_configure(state, configure_bounds, xdg_surface, dispatcher);
 }
 
 fn decode_mode(raw_mode: u32) -> Option<ToplevelDecorationMode> {

@@ -20614,7 +20614,7 @@ mod presentation_timing_tests {
             WlSurfaceId::from(10),
             surface_object_id,
         );
-        assert!(WlSurface::apply_pending_tree_state(surface_resolved, &mut state));
+        assert!(surface_resolved.apply_pending_tree_state(&mut state));
 
         let output_color = state.color_manager.srgb_gamma22();
         let request = build_surface_cursor_plane_request(
@@ -21608,7 +21608,7 @@ mod surface_tree_render_tests {
             above_surface.set_subsurface_position(7, 8);
             above_surface.test_map(ObjectId::from(102usize), 0, 0, 10, 10);
         }
-        assert!(WlSurface::apply_pending_tree_state(root_resolved, &mut state));
+        assert!(root_resolved.apply_pending_tree_state(&mut state));
 
         let mut snapshots = Vec::new();
         let root_resolved = root(&state, root_object_id);
@@ -21658,7 +21658,7 @@ mod surface_tree_render_tests {
             child_surface.set_subsurface_position(3, 4);
             child_surface.test_map(ObjectId::from(121usize), 0, 0, 10, 10);
         }
-        assert!(WlSurface::apply_pending_tree_state(root_resolved, &mut state));
+        assert!(root_resolved.apply_pending_tree_state(&mut state));
 
         let mut snapshots = Vec::new();
         let root_resolved = root(&state, root_object_id);
@@ -21714,8 +21714,8 @@ mod surface_tree_render_tests {
             grandchild_surface.set_subsurface_position(11, 13);
             grandchild_surface.test_map(ObjectId::from(112usize), 3, 4, 8, 6);
         }
-        assert!(WlSurface::apply_pending_tree_state(root_resolved, &mut state));
-        assert!(WlSurface::apply_pending_tree_state(child_resolved, &mut state));
+        assert!(root_resolved.apply_pending_tree_state(&mut state));
+        assert!(child_resolved.apply_pending_tree_state(&mut state));
 
         let mut snapshots = Vec::new();
         let root_resolved = root(&state, root_object_id);
@@ -21758,7 +21758,7 @@ mod surface_tree_render_tests {
             child_surface.set_subsurface_position(4, 5);
             child_surface.test_map(ObjectId::from(131usize), 0, 0, 8, 9);
         }
-        assert!(WlSurface::apply_pending_tree_state(root_resolved, &mut state));
+        assert!(root_resolved.apply_pending_tree_state(&mut state));
 
         state.seats.seat0.set_cursor_surface(
             crate::clients::Resolved::new(
@@ -21964,7 +21964,7 @@ mod surface_tree_render_tests {
                 .downcast_mut::<WlSurface>()
                 .unwrap()
                 .add_pending_child(child_resolved);
-            assert!(WlSurface::apply_pending_tree_state(parent_resolved, &mut state));
+            assert!(parent_resolved.apply_pending_tree_state(&mut state));
         }
 
         let root_resolved = root(&state, object_ids[0]);

@@ -607,8 +607,7 @@ mod tests {
             .client
             .resolve(XdgSurfaceId::from(21), &shell.state)
             .unwrap();
-        XdgSurface::test_commit(
-            xdg,
+        xdg.test_commit(
             &mut shell.client,
             &mut shell.state,
             &mut client_dispatcher,

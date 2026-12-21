@@ -7,9 +7,7 @@ use crate::{
         WpFractionalScaleManagerV1Id, WpFractionalScaleV1Id,
     },
     state::State,
-    wayland_objects::{
-        wl_display::WlDisplay, wl_surface::WlSurface, wp_fractional_scale_v1::WpFractionalScaleV1,
-    },
+    wayland_objects::{wl_display::WlDisplay, wp_fractional_scale_v1::WpFractionalScaleV1},
 };
 
 #[derive(Debug)]
@@ -93,8 +91,7 @@ impl WaylandObject for WpFractionalScaleManagerV1 {
                 let preferred_output_id =
                     surface.preferred_output_id_for_object(&state, surface_resolved);
 
-                WlSurface::send_preferred_fractional_scale_for_resolved(
-                    surface_resolved,
+                surface_resolved.send_preferred_fractional_scale_for_resolved(
                     state,
                     preferred_output_id,
                     dispatcher,
@@ -115,7 +112,7 @@ mod tests {
         runner::Dispatcher,
         state::State,
         test_support::state_for_tests,
-        wayland_objects::wl_region::WlRegion,
+        wayland_objects::{wl_region::WlRegion, wl_surface::WlSurface},
     };
 
     use super::*;

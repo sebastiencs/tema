@@ -1554,7 +1554,7 @@ fn preferred_feedback_follows_the_primary_output_without_an_initial_event() {
             .ref_mut(&mut session.state)
             .update_output_membership(vec![second]);
         let mut dispatcher = session.client.test_dispatcher(&mut session.dispatcher);
-        WlSurface::send_preferred_color_description(resolved, &mut session.state, &mut dispatcher);
+        resolved.send_preferred_color_description(&mut session.state, &mut dispatcher);
     }
     let changed: Vec<_> = session
         .events()
@@ -1589,7 +1589,7 @@ fn preferred_feedback_follows_the_primary_output_without_an_initial_event() {
         .ref_mut(&mut session.state)
         .update_output_membership(vec![first]);
     let mut dispatcher = session.client.test_dispatcher(&mut session.dispatcher);
-    WlSurface::send_preferred_color_description(resolved, &mut session.state, &mut dispatcher);
+    resolved.send_preferred_color_description(&mut session.state, &mut dispatcher);
     drop(dispatcher);
     let back = session
         .events()
@@ -1634,7 +1634,7 @@ fn a_version_one_feedback_uses_preferred_changed() {
         .ref_mut(&mut session.state)
         .update_output_membership(vec![output_id]);
     let mut dispatcher = session.client.test_dispatcher(&mut session.dispatcher);
-    WlSurface::send_preferred_color_description(resolved, &mut session.state, &mut dispatcher);
+    resolved.send_preferred_color_description(&mut session.state, &mut dispatcher);
     drop(dispatcher);
     let event = session
         .events()

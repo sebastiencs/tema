@@ -81,23 +81,6 @@ impl WlDataOffer {
         self.clear_source();
     }
 
-    /// Detach a selection offer without destroying the Wayland object. The client
-    /// still holds a proxy and destroys the previous offer itself after the next
-    /// `selection` event, so the id must stay valid until that request arrives.
-    pub(crate) fn make_selection_offer_inert(offer: Resolved<WlDataOfferId>, state: &mut State) {
-        let source = {
-            let Some(mut offer_obj) = offer.try_ref_mut(state) else {
-                return;
-            };
-            let source = offer_obj.source_object_id();
-            offer_obj.clear_source();
-            source
-        };
-        if let Some(source) = source {
-            state.unregister_data_offer_for_source(source, offer);
-        }
-    }
-
     /// Drag-and-drop source. Selection offers that come from data-control have none.
     pub(crate) fn source(&self) -> Option<Resolved<WlDataSourceId>> {
         match self.source {
@@ -150,14 +133,33 @@ impl WlDataOffer {
             self.detached,
         );
     }
+}
+
+impl Resolved<WlDataOfferId> {
+    /// Detach a selection offer without destroying the Wayland object. The client
+    /// still holds a proxy and destroys the previous offer itself after the next
+    /// `selection` event, so the id must stay valid until that request arrives.
+    pub(crate) fn make_selection_offer_inert(self, state: &mut State) {
+        let source = {
+            let Some(mut offer_obj) = self.try_ref_mut(state) else {
+                return;
+            };
+            let source = offer_obj.source_object_id();
+            offer_obj.clear_source();
+            source
+        };
+        if let Some(source) = source {
+            state.unregister_data_offer_for_source(source, self);
+        }
+    }
 
     pub fn before_destroy(
-        offer: Resolved<WlDataOfferId>,
+        self,
         owner_client_id: ClientId,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        let Some((role, finished, source)) = offer
+        let Some((role, finished, source)) = self
             .try_ref(state)
             .map(|offer_obj| (offer_obj.role, offer_obj.finished, offer_obj.source()))
         else {
@@ -166,10 +168,10 @@ impl WlDataOffer {
         if role != DataOfferRole::Drag {
             return;
         }
-        let Some(seat) = crate::seats::seat_with_drag_offer(state, owner_client_id, offer) else {
+        let Some(seat) = crate::seats::seat_with_drag_offer(state, owner_client_id, self) else {
             return;
         };
-        if !state.seats[seat].unregister_active_drag_offer(owner_client_id, offer) || finished {
+        if !state.seats[seat].unregister_active_drag_offer(owner_client_id, self) || finished {
             return;
         }
         let Some(drag) = state.seats[seat].active_drag() else {
@@ -178,7 +180,7 @@ impl WlDataOffer {
         if drag.negotiation.offer_ids.is_empty() {
             if drag.phase == DragPhase::DropSent && !drag.negotiation.has_finish_capable_offer {
                 let chosen_action = drag.negotiation.chosen_action;
-                if let Some(offer_obj) = offer.try_ref_mut(state) {
+                if let Some(offer_obj) = self.try_ref_mut(state) {
                     offer_obj.finished = true;
                 }
                 if let Some(source) = source {
@@ -339,7 +341,7 @@ impl WaylandObject for WlDataOffer {
                 // Detach already ran `before_destroy`. Running it again would
                 // cancel or finish a drag the leave already settled.
                 if !this.rref(state).detached {
-                    WlDataOffer::before_destroy(this, client.client_id(), state, dispatcher);
+                    this.before_destroy(client.client_id(), state, dispatcher);
                 }
                 client.delete_id(
                     &crate::wayland_objects::wl_display::WlDisplay::default(),

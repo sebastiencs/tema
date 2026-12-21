@@ -230,16 +230,24 @@ impl XdgPopup {
         }
     }
 
+    pub fn dismiss(&mut self, dispatcher: &mut ClientDispatcher) {
+        self.map_requested = false;
+        self.explicit_grab = false;
+        self.send_event(xdg_popup::Event::PopupDone, dispatcher);
+    }
+}
+
+impl Resolved<XdgPopupId> {
     fn send_configure_sequence(
-        popup: Resolved<XdgPopupId>,
+        self,
         xdg_surface: Resolved<XdgSurfaceId>,
         client: &Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        let geometry = popup.rref(state).computed_geometry(client, state);
+        let geometry = self.rref(state).computed_geometry(client, state);
         {
-            let popup = popup.ref_mut(state);
+            let popup = self.ref_mut(state);
             if let Some(token) = popup.pending_reposition_token.take() {
                 if popup.wm_base_version >= xdg_popup::REPOSITIONED_SINCE {
                     popup.send_event(xdg_popup::Event::Repositioned { token }, dispatcher);
@@ -261,19 +269,13 @@ impl XdgPopup {
     }
 
     pub fn send_initial_configure(
-        popup: Resolved<XdgPopupId>,
+        self,
         xdg_surface: Resolved<XdgSurfaceId>,
         client: &Client,
         state: &mut State,
         dispatcher: &mut ClientDispatcher,
     ) {
-        Self::send_configure_sequence(popup, xdg_surface, client, state, dispatcher);
-    }
-
-    pub fn dismiss(&mut self, dispatcher: &mut ClientDispatcher) {
-        self.map_requested = false;
-        self.explicit_grab = false;
-        self.send_event(xdg_popup::Event::PopupDone, dispatcher);
+        self.send_configure_sequence(xdg_surface, client, state, dispatcher);
     }
 }
 
@@ -350,7 +352,7 @@ impl WaylandObject for XdgPopup {
                 }
                 crate::seat::remove_popup_grab(state, dispatcher, this, fallback_focus);
                 if xdg_surface.exists(state) {
-                    XdgSurface::destroy_popup_role(xdg_surface, state, this);
+                    xdg_surface.destroy_popup_role(state, this);
                 }
                 client.delete_id(
                     &WlDisplay::default(),
@@ -472,7 +474,7 @@ impl WaylandObject for XdgPopup {
                     popup.pending_reposition_token = Some(token);
                     popup.xdg_surface
                 };
-                Self::send_configure_sequence(this, xdg_surface, client, state, dispatcher);
+                this.send_configure_sequence(xdg_surface, client, state, dispatcher);
             }
         }
         Ok(())

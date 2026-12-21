@@ -8,10 +8,7 @@ use crate::{
     seat,
     seats::SeatId,
     state::{SelectionSourceState, State},
-    wayland_objects::{
-        wl_data_offer::WlDataOffer, wl_data_source::SourceUse, wl_display::WlDisplay,
-        wl_surface::WlSurface,
-    },
+    wayland_objects::{wl_data_source::SourceUse, wl_display::WlDisplay, wl_surface::WlSurface},
 };
 
 use crate::clients::{ClientAction, DataSourceClientEvent, EventWriter};
@@ -178,7 +175,7 @@ impl WaylandObject for WlDataDevice {
                 }
                 if let Some(offer) = selection_offer {
                     if offer.exists(state) {
-                        WlDataOffer::make_selection_offer_inert(offer, state);
+                        offer.make_selection_offer_inert(state);
                     }
                 }
                 if let Some(offer) = drag_offer {

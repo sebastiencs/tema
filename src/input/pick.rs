@@ -1083,7 +1083,7 @@ mod tests {
             child_surface.set_subsurface_position(30, 0);
             child_surface.test_map(ObjectId::from(920usize), 0, 0, 10, 10);
         }
-        assert!(WlSurface::apply_pending_tree_state(parent, &mut state));
+        assert!(parent.apply_pending_tree_state(&mut state));
 
         let scene = state.build_scene_model();
         assert!(scene

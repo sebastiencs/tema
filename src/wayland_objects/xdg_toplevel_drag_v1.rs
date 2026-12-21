@@ -632,8 +632,7 @@ mod tests {
         fn initial_configure_size(&mut self) -> Option<(i32, i32)> {
             let xdg = self.xdg();
             let mut client_dispatcher = self.client.test_dispatcher(&mut self.dispatcher);
-            XdgSurface::test_commit(
-                xdg,
+            xdg.test_commit(
                 &mut self.client,
                 &mut self.state,
                 &mut client_dispatcher,

@@ -52,7 +52,6 @@ use crate::{
         wl_data_offer::WlDataOffer,
         wl_display::WlDisplay,
         wl_output::WlOutput,
-        wl_surface::WlSurface,
         wp_presentation_feedback::WpPresentationFeedback,
         zwlr_data_control_offer_v1::{
             create_data_control_offer, create_data_control_primary_offer, inert_data_control_offer,
@@ -1955,7 +1954,7 @@ impl Client {
                 };
                 if wl_surface.exists(state) && self.contains_object(wl_surface.wayland_id(), state)
                 {
-                    WlSurface::force_unmap_for_role_dismissal(wl_surface, self, state, dispatcher);
+                    wl_surface.force_unmap_for_role_dismissal(self, state, dispatcher);
                 }
             }
 
@@ -2362,7 +2361,7 @@ impl Client {
         if let Some(source) = source {
             state.unregister_data_offer_for_source(source, offer);
         }
-        WlDataOffer::before_destroy(offer, self.id, state, dispatcher);
+        offer.before_destroy(self.id, state, dispatcher);
         if let Some(offer_obj) = offer.try_ref_mut(state) {
             offer_obj.mark_detached();
         }
@@ -2454,7 +2453,7 @@ impl Client {
                 data_device.take_selection_offer()
             };
             if let Some(previous_offer) = previous_offer {
-                WlDataOffer::make_selection_offer_inert(previous_offer, state);
+                previous_offer.make_selection_offer_inert(state);
             }
 
             let next_offer = selection_source.and_then(|selection| {
@@ -2982,9 +2981,7 @@ impl Client {
             if !surface_id.exists(state) {
                 continue;
             }
-            WlSurface::discard_presentation_feedbacks_for_backend(
-                surface_id, self, state, dispatcher, backend,
-            );
+            surface_id.discard_presentation_feedbacks_for_backend(self, state, dispatcher, backend);
         }
     }
 
@@ -3516,52 +3513,43 @@ impl Client {
         let configure_bounds = tiled_configure_geometry
             .map(|geometry| geometry.size)
             .or(surface_configure_bounds);
-        {
-            use crate::wayland_objects::xdg_surface::xdg_toplevel::XdgToplevel;
-            if let Some((geometry, configure_geometry)) =
-                tiled_geometry.zip(tiled_configure_geometry)
-            {
-                if resizing {
-                    XdgToplevel::send_tiled_resize_configure_throttled(
-                        toplevel,
-                        state,
-                        xdg_surface,
-                        geometry,
-                        configure_geometry,
-                        std::time::Instant::now(),
-                        dispatcher,
-                    );
-                } else {
-                    XdgToplevel::send_tiled_layout_configure_if_changed(
-                        toplevel,
-                        state,
-                        xdg_surface,
-                        geometry,
-                        configure_geometry,
-                        resizing,
-                        dispatcher,
-                    );
-                }
-            } else if let Some(remembered_state) = scheduled_floating_restore {
-                XdgToplevel::send_interactive_resize_configure(
-                    toplevel,
+        if let Some((geometry, configure_geometry)) = tiled_geometry.zip(tiled_configure_geometry) {
+            if resizing {
+                toplevel.send_tiled_resize_configure_throttled(
                     state,
-                    configure_bounds,
                     xdg_surface,
-                    remembered_state.configure_size.0,
-                    remembered_state.configure_size.1,
-                    false,
+                    geometry,
+                    configure_geometry,
+                    std::time::Instant::now(),
                     dispatcher,
                 );
             } else {
-                XdgToplevel::schedule_configure_if_changed(
-                    toplevel,
+                toplevel.send_tiled_layout_configure_if_changed(
                     state,
-                    configure_bounds,
                     xdg_surface,
+                    geometry,
+                    configure_geometry,
+                    resizing,
                     dispatcher,
                 );
             }
+        } else if let Some(remembered_state) = scheduled_floating_restore {
+            toplevel.send_interactive_resize_configure(
+                state,
+                configure_bounds,
+                xdg_surface,
+                remembered_state.configure_size.0,
+                remembered_state.configure_size.1,
+                false,
+                dispatcher,
+            );
+        } else {
+            toplevel.schedule_configure_if_changed(
+                state,
+                configure_bounds,
+                xdg_surface,
+                dispatcher,
+            );
         }
     }
 
@@ -3722,7 +3710,7 @@ impl Client {
                 .try_ref(state)
                 .is_some_and(|s| s.active_output_id() == Some(output_id))
             {
-                WlSurface::send_preferred_color_description(surface, state, dispatcher);
+                surface.send_preferred_color_description(state, dispatcher);
             }
         }
     }
@@ -3904,18 +3892,13 @@ fn refresh_surface_tree_outputs(
         if !surface.exists(state) {
             return;
         }
-        WlSurface::send_preferred_fractional_scale_for_resolved(
-            surface,
-            state,
-            Some(output_id),
-            dispatcher,
-        );
+        surface.send_preferred_fractional_scale_for_resolved(state, Some(output_id), dispatcher);
         if let Some(surface_obj) = surface.try_ref_mut(state) {
             surface_obj.send_preferred_buffer_state_for_output(scale, transform, dispatcher);
         }
-        WlSurface::send_preferred_color_description(surface, state, dispatcher);
-    } else if surface.exists(state) {
-        WlSurface::send_preferred_color_description(surface, state, dispatcher);
+        surface.send_preferred_color_description(state, dispatcher);
+    } else {
+        surface.send_preferred_color_description(state, dispatcher);
     }
     crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::refresh_surface_feedback(
         state, dispatcher, surface,
@@ -3963,9 +3946,7 @@ fn clear_surface_tree_outputs(
             client.send_surface_output_membership_event(state, dispatcher, surface, output, false);
         }
     }
-    if surface.exists(state) {
-        WlSurface::send_preferred_color_description(surface, state, dispatcher);
-    }
+    surface.send_preferred_color_description(state, dispatcher);
 
     for entry in stack {
         if let crate::wayland_objects::wl_surface::StackEntry::Child(child_surface) = entry {
@@ -4672,31 +4653,26 @@ impl Model for Client {
                         state.configure_bounds_for_surface(wl_surface, None)
                     })
                 };
-                {
-                    use crate::wayland_objects::xdg_surface::xdg_toplevel::XdgToplevel;
-                    if resizing {
-                        XdgToplevel::send_interactive_resize_configure_throttled(
-                            xdg_toplevel,
-                            state,
-                            configure_bounds,
-                            xdg_surface,
-                            width,
-                            height,
-                            std::time::Instant::now(),
-                            &mut dispatcher,
-                        );
-                    } else {
-                        XdgToplevel::send_interactive_resize_configure(
-                            xdg_toplevel,
-                            state,
-                            configure_bounds,
-                            xdg_surface,
-                            width,
-                            height,
-                            resizing,
-                            &mut dispatcher,
-                        );
-                    }
+                if resizing {
+                    xdg_toplevel.send_interactive_resize_configure_throttled(
+                        state,
+                        configure_bounds,
+                        xdg_surface,
+                        width,
+                        height,
+                        std::time::Instant::now(),
+                        &mut dispatcher,
+                    );
+                } else {
+                    xdg_toplevel.send_interactive_resize_configure(
+                        state,
+                        configure_bounds,
+                        xdg_surface,
+                        width,
+                        height,
+                        resizing,
+                        &mut dispatcher,
+                    );
                 }
             }
             MsgReceived { mut request } => {

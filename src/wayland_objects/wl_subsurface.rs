@@ -4,7 +4,6 @@ use crate::{
     object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{wl_subsurface, WaylandId, WlSubsurfaceId, WlSurfaceId},
     state::State,
-    wayland_objects::wl_surface::WlSurface,
 };
 
 #[derive(Debug)]
@@ -93,8 +92,8 @@ impl WaylandObject for WlSubsurface {
                 };
                 let old_root_surface = state.root_surface_for_surface(parent);
                 if child_surface.exists(state) {
-                    WlSurface::unmap_due_to_parent_loss(child_surface, client, state, dispatcher);
-                    WlSurface::destroy_subsurface_role(child_surface, client, state, dispatcher);
+                    child_surface.unmap_due_to_parent_loss(client, state, dispatcher);
+                    child_surface.destroy_subsurface_role(client, state, dispatcher);
                 }
                 if let Some(parent_surface) = parent.try_ref_mut(state) {
                     parent_surface.remove_child_from_tree(child_surface);
@@ -202,12 +201,7 @@ impl WaylandObject for WlSubsurface {
                     return Ok(());
                 };
                 surface.set_subsurface_sync_mode(false);
-                WlSurface::submit_cached_if_parent_desynchronized(
-                    child_surface,
-                    client,
-                    state,
-                    dispatcher,
-                );
+                child_surface.submit_cached_if_parent_desynchronized(client, state, dispatcher);
             }
         }
         Ok(())
@@ -303,7 +297,7 @@ mod tests {
         let (parent, child, subsurface) = parent_child_and_subsurface(&mut client, &mut state);
 
         send_set_position(&mut client, &mut state, subsurface, -3, 5);
-        assert!(WlSurface::apply_pending_tree_state(parent, &mut state));
+        assert!(parent.apply_pending_tree_state(&mut state));
         // floor(-3/2) = -2 and floor(5/2) = 2, in logical units.
         assert_eq!(child.rref(&state).current_subsurface_position(), (-2, 2));
     }
@@ -315,7 +309,7 @@ mod tests {
         let (parent, child, subsurface) = parent_child_and_subsurface(&mut client, &mut state);
 
         send_set_position(&mut client, &mut state, subsurface, 20, 30);
-        assert!(WlSurface::apply_pending_tree_state(parent, &mut state));
+        assert!(parent.apply_pending_tree_state(&mut state));
         assert_eq!(child.rref(&state).current_subsurface_position(), (20, 30));
     }
 
@@ -361,7 +355,7 @@ mod tests {
             )
             .unwrap();
 
-        assert!(WlSurface::apply_pending_tree_state(parent_resolved, &mut state));
+        assert!(parent_resolved.apply_pending_tree_state(&mut state));
         assert_eq!(
             parent_resolved.rref(&state).current_stack(),
             &[StackEntry::Child(child_resolved), StackEntry::Parent]

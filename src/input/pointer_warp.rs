@@ -397,7 +397,7 @@ mod tests {
             child_surface.set_subsurface_position(0, 0);
             child_surface.test_map(ObjectId::from(42usize), 0, 0, 40, 40);
         }
-        assert!(WlSurface::apply_pending_tree_state(root, state));
+        assert!(root.apply_pending_tree_state(state));
         child
     }
 

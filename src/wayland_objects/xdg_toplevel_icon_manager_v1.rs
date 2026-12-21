@@ -302,8 +302,7 @@ mod tests {
             .toplevel_role()
             .and_then(|toplevel| toplevel.try_ref_mut(&mut fixture.state))
             .and_then(|mut toplevel| toplevel.take_pending_icon());
-        XdgSurface::apply_commit_role_changes(
-            fixture.xdg_surface,
+        fixture.xdg_surface.apply_commit_role_changes(
             &mut fixture.client,
             &mut fixture.state,
             &mut client_dispatcher,

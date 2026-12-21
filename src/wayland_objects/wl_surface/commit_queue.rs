@@ -214,7 +214,7 @@ pub(super) fn submit(
             )
     };
     if is_ready {
-        WlSurface::apply_update(surface, client, state, dispatcher, update, tail);
+        surface.apply_update(client, state, dispatcher, update, tail);
         if state.commit_queues.has_queued(client.client_id()) {
             flush_client_into(client, state, dispatcher, tail);
         }
@@ -315,7 +315,7 @@ fn try_apply_head(
                 dispatcher.stop_model(waiter);
             }
             state.commit_queues.note_dequeued(surface, now_empty);
-            WlSurface::apply_update(surface, client, state, dispatcher, update, tail);
+            surface.apply_update(client, state, dispatcher, update, tail);
             true
         }
         Readiness::WaitTime { at } => {
