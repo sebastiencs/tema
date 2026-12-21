@@ -4,8 +4,8 @@ use crate::{
     clients::{ClientAction, ClientId, ClientManagerAction, Resolved},
     cursor::CursorSourceRef,
     drm::{
-        request_active_output, request_active_output_for_seat, request_outputs_for_points,
-        request_outputs_for_rects,
+        kick_visual_animation_pump, request_active_output, request_active_output_for_seat,
+        request_outputs_for_points, request_outputs_for_rects,
     },
     protocol_generated::{xdg_toplevel::ResizeEdge, WlSurfaceId},
     region::RectI,
@@ -338,6 +338,7 @@ pub(crate) fn tiled_drag_settle(
         return;
     }
     let root_surface = session.root_surface;
+    let old_bounds = interactive_damage_rect(state, root_surface);
     let mapped = root_surface
         .try_ref(state)
         .is_some_and(|surface| surface.has_committed_buffer());
@@ -351,9 +352,6 @@ pub(crate) fn tiled_drag_settle(
         restore_tiled_drag_origin(state, root_surface, origin);
     }
     let retiled = state.retile_root_surface_after_drag(root_surface);
-    if retiled {
-        dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
-    }
     if cancel && mapped && retiled {
         // Cancel, session lock, and session pause put the window back on its tile immediately.
         // A normal drop leaves the windows animation that retile just recorded.
@@ -362,6 +360,20 @@ pub(crate) fn tiled_drag_settle(
                 window,
                 crate::visual_animation::WindowGeometryMotion::Warp,
             );
+        }
+    }
+    if retiled {
+        dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
+        kick_visual_animation_pump(dispatcher);
+        let new_bounds = interactive_damage_rect(state, root_surface);
+        if let Some(new_bounds) = new_bounds {
+            request_outputs_for_rects(
+                state,
+                old_bounds.into_iter().chain(std::iter::once(new_bounds)),
+                dispatcher,
+            );
+        } else {
+            request_active_output_for_seat(state, seat, dispatcher);
         }
     }
 }

@@ -1372,6 +1372,27 @@ pub(crate) enum TearingCandidateDenial {
     Hint,
 }
 
+/// True when a growing tile's committed surface tree already covers the new
+/// tile content size, even though the root surface's `window_geometry` is still
+/// at the previous smaller size (e.g. a desynchronized EGL subsurface committed
+/// its resized buffer before the root committed `set_window_geometry`).
+fn surface_tree_covers_grown_tiled_content(
+    geometry: crate::root_geometry::CommittedRootGeometry,
+) -> bool {
+    let (Some(surface_bounds), Some(window_local)) =
+        (geometry.surface_bounds_local, geometry.logical_window_local)
+    else {
+        return false;
+    };
+    let content = geometry.content_rect_global();
+    if window_local.width >= content.width && window_local.height >= content.height {
+        return false;
+    }
+    let covered_w = surface_bounds.x2().saturating_sub(window_local.x);
+    let covered_h = surface_bounds.y2().saturating_sub(window_local.y);
+    covered_w >= content.width && covered_h >= content.height
+}
+
 /// Visual content box: `visual_frame` shrunk by the same edge gaps that put
 /// `content` inside `frame`. Fullscreen has no gap, so the result is the frame.
 fn visual_content_rect(frame: RectI, content: RectI, visual_frame: RectI) -> RectI {
@@ -3432,7 +3453,9 @@ impl State {
         let frame = crate::render::RectMapping::between(frame_logical, visual_frame);
         let visual_content =
             visual_content_rect(frame_logical, geometry.content_rect_global(), visual_frame);
-        let stretch = !geometry.fullscreen && self.tiled_size_answer_pending(root);
+        let stretch = !geometry.fullscreen
+            && self.tiled_size_answer_pending(root)
+            && !surface_tree_covers_grown_tiled_content(geometry);
         let content_logical = if stretch {
             geometry
                 .client_content_rect_global()
@@ -3465,11 +3488,19 @@ impl State {
         let Some(xdg_surface) = xdg_id.try_ref(self) else {
             return false;
         };
-        let committed = self
-            .committed_root_geometry(root)
+        let geometry = self.committed_root_geometry(root);
+        let committed = geometry
             .and_then(|geometry| geometry.logical_window_local)
             .map(|rect| (rect.width, rect.height))
             .unwrap_or((0, 0));
+        if let (Some(geometry), Some(latest_size)) =
+            (geometry, xdg_surface.latest_toplevel_configure_size())
+        {
+            let tile_size = crate::root_geometry::project_configure_geometry(geometry).size;
+            if committed != tile_size && latest_size != tile_size {
+                return true;
+            }
+        }
         xdg_surface.size_request_pending(committed)
     }
 

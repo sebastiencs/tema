@@ -3047,6 +3047,58 @@ mod tests {
     }
 
     #[test]
+    fn desynchronized_subsurface_at_new_tiled_size_is_not_over_stretched() {
+        let mut state = state_for_tests();
+        let surface = live_toplevel(&mut state);
+        let small = RectI { x: 10, y: 20, width: 80, height: 60 };
+        let grown = RectI { x: 10, y: 20, width: 120, height: 90 };
+        place_tiled(&mut state, surface, small);
+        {
+            let xdg_id = surface.rref(&state).xdg_surface().unwrap();
+            xdg_id
+                .ref_mut(&mut state)
+                .test_set_current_window_geometry(Some(RectI {
+                    x: 0,
+                    y: 0,
+                    width: small.width,
+                    height: small.height,
+                }));
+        }
+        state.mark_root_geometry_dirty(surface);
+
+        // Tile grows and configure is still pending, while the surface tree
+        // (e.g. Firefox's desynchronized EGL subsurface) already committed the
+        // new 120x90 buffer before the root updated set_window_geometry.
+        place_tiled(&mut state, surface, grown);
+        queue_toplevel_size(&mut state, surface, grown.width, grown.height);
+        {
+            let wl_surface = surface.try_ref_mut(&mut state).unwrap();
+            wl_surface.test_map(ObjectId::from(902usize), 0, 0, grown.width, grown.height);
+        }
+        state.mark_root_geometry_dirty(surface);
+
+        assert!(state.tiled_size_answer_pending(surface));
+        assert_eq!(state.window_render_mapping(surface).content, None);
+    }
+
+    #[test]
+    fn tiled_size_answer_is_pending_before_workspace_reconfigure_sends_the_new_tile_size() {
+        let mut state = state_for_tests();
+        let surface = live_toplevel(&mut state);
+        let preview = RectI { x: 10, y: 20, width: 80, height: 60 };
+        let tile = RectI { x: 10, y: 20, width: 120, height: 90 };
+        place_tiled(&mut state, surface, preview);
+        queue_toplevel_size(&mut state, surface, preview.width, preview.height);
+        answer_size_configure(&mut state, surface);
+        assert!(!state.tiled_size_answer_pending(surface));
+
+        // Relayout moves the window to the 120x90 tile before ClientAction::WorkspaceStateChanged
+        // has queued the 120x90 configure onto xdg_surface.
+        place_tiled(&mut state, surface, tile);
+        assert!(state.tiled_size_answer_pending(surface));
+    }
+
+    #[test]
     fn a_smaller_answer_is_unscaled_and_pinned_to_the_unmoved_edge() {
         let mut state = state_for_tests();
         let surface = live_toplevel(&mut state);

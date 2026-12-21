@@ -406,6 +406,11 @@ impl XdgSurface {
         }
     }
 
+    pub(crate) fn latest_toplevel_configure_size(&self) -> Option<(i32, i32)> {
+        let latest = self.latest_toplevel_configure()?;
+        (latest.width > 0 && latest.height > 0).then_some((latest.width, latest.height))
+    }
+
     pub(crate) fn queue_toplevel_configure(
         &mut self,
         width: i32,
