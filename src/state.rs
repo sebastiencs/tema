@@ -9175,4 +9175,97 @@ mod tests {
             Some(tile)
         );
     }
+
+    #[test]
+    fn tiled_drag_preview_transitions_cleanly_to_fullscreen_and_floating() {
+        use crate::{
+            protocol_generated::{XdgSurfaceId, XdgToplevelId, XdgWmBaseId},
+            wayland_objects::{wl_surface::Role, xdg_surface::xdg_toplevel::XdgToplevel},
+        };
+
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id =
+            state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
+        let workspace_id = state.active_workspace_for_output(output_id).unwrap();
+        let (mut client, mut dispatcher) = crate::test_support::test_client_and_dispatcher(15);
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+
+        let (surface, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(131u32), client.client_id(), 6),
+        );
+        let object_id = surface.object_id();
+        {
+            let wl = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
+            assert!(wl
+                .set_role(Role::XdgSurface, &mut client_dispatcher)
+                .is_ok());
+            wl.test_map(ObjectId::from(1usize), 0, 0, 1280, 720);
+        }
+        state.register_root_surface(surface);
+        let (xdg, _) = client.insert_object(
+            &mut state,
+            XdgSurface::new(
+                XdgSurfaceId::from(132u32),
+                Resolved::new(client.client_id(), XdgWmBaseId::from(1u32), ObjectId::from(1usize)),
+                surface,
+                7,
+            ),
+        );
+        state
+            .objects
+            .try_ref_object_mut::<WlSurface>(object_id)
+            .unwrap()
+            .set_xdg_surface_impl(xdg);
+
+        let window = state.allocate_window_id();
+        let (toplevel, _) = client.insert_object(
+            &mut state,
+            XdgToplevel::new(XdgToplevelId::from(133u32), xdg, 7, window),
+        );
+        state.insert_window(window, surface, toplevel.object_id());
+        state.assign_root_surface_to_workspace(surface, workspace_id);
+        state.confirm_window_mapped(window);
+        state.relayout_dirty_workspaces();
+        assert!(state.window_is_tiled(window));
+
+        let preview_frame = RectI::new(100, 80, 1088, 612).unwrap();
+        assert!(state.float_window_for_drag(window, preview_frame));
+        assert_eq!(
+            state.managed_window_state(window).unwrap().mode,
+            ManagedWindowMode::TiledDragPreview { frame: preview_frame }
+        );
+        assert!(state.window_has_drag_preview(window));
+        assert!(!state.window_is_tiled(window));
+        assert!(state.window_is_floating(window));
+
+        assert!(state.set_window_fullscreen(window, true));
+        {
+            let managed = state.managed_window_state(window).unwrap();
+            assert!(managed.fullscreen);
+            assert_eq!(managed.mode, ManagedWindowMode::Tiled);
+        }
+        assert!(!state.window_has_drag_preview(window));
+
+        assert!(state.set_window_fullscreen(window, false));
+        {
+            let managed = state.managed_window_state(window).unwrap();
+            assert!(!managed.fullscreen);
+            assert_eq!(managed.mode, ManagedWindowMode::Tiled);
+        }
+        assert!(state.window_is_tiled(window));
+
+        assert!(state.float_window_for_drag(window, preview_frame));
+        assert!(state.set_window_floating(window, true));
+        {
+            let managed = state.managed_window_state(window).unwrap();
+            assert_eq!(managed.mode, ManagedWindowMode::Floating);
+            assert!(managed.remembered_floating_state.is_none());
+        }
+        assert!(!state.window_has_drag_preview(window));
+    }
 }

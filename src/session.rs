@@ -1167,4 +1167,43 @@ mod tests {
                 .fullscreen
         );
     }
+
+    #[test]
+    fn tiled_drag_preview_leaves_stored_session_record_unchanged() {
+        let mut shell = new_shell(SessionReason::Launch);
+        {
+            let surface = shell.surface.ref_mut(&mut shell.state);
+            surface.test_map(ObjectId::from(72usize), 0, 0, 80, 60);
+        }
+        shell.state.confirm_window_mapped(shell.window);
+        shell.state.relayout_dirty_workspaces();
+        assert!(shell.state.window_is_tiled(shell.window));
+
+        track(&mut shell);
+        let initial_record = ToplevelRecord {
+            output: Some("test-output".to_string()),
+            workspace: Some("1".to_string()),
+            floating: None,
+            fullscreen: false,
+            ..ToplevelRecord::default()
+        };
+        store_record(&mut shell, initial_record.clone());
+
+        let preview_frame = RectI::new(40, 50, 320, 240).unwrap();
+        assert!(shell
+            .state
+            .float_window_for_drag(shell.window, preview_frame));
+        assert!(sample(&shell.state, shell.window).is_none());
+
+        note_window_changed(&mut shell.state, &mut shell.dispatcher);
+        let stored_record = shell
+            .state
+            .session_store
+            .as_ref()
+            .unwrap()
+            .toplevel(&shell.session_id, "main")
+            .unwrap();
+        assert!(stored_record.floating.is_none());
+        assert_eq!(stored_record, &initial_record);
+    }
 }
