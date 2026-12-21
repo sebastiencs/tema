@@ -2339,6 +2339,13 @@ pub fn quiesce_for_session_pause(state: &mut State, dispatcher: &mut Dispatcher)
     }
 }
 
+pub fn restore_for_session_resume(state: &mut State, dispatcher: &mut Dispatcher) {
+    for seat in state.seats.ids() {
+        refresh_pointer_focus_at(state, dispatcher, seat, InputTime::now(), false);
+        crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher, seat);
+    }
+}
+
 fn quiesce_seat_for_session_pause(
     state: &mut State,
     dispatcher: &mut Dispatcher,
@@ -10673,6 +10680,67 @@ mod xdg_seat_tests {
                 ClientAction::SeatEvent { seat: _, event: SeatClientEvent::PointerLeave { .. } }
             )
         ));
+    }
+
+    #[test]
+    fn session_resume_restores_mru_keyboard_focus_even_when_pointer_is_elsewhere() {
+        let mut state = state_for_tests();
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        let mut client = Client::new_for_tests(ClientId::from_raw(11));
+        let (left_oid, right_oid) = {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            let left_oid = map_toplevel_on_active_output(
+                &mut state,
+                &mut client,
+                &mut client_dispatcher,
+                WlSurfaceId::from(10),
+                XdgSurfaceId::from(11),
+                XdgToplevelId::from(12),
+                100,
+                0,
+                0,
+                640,
+                720,
+            );
+            let right_oid = map_toplevel_on_active_output(
+                &mut state,
+                &mut client,
+                &mut client_dispatcher,
+                WlSurfaceId::from(20),
+                XdgSurfaceId::from(21),
+                XdgToplevelId::from(22),
+                200,
+                640,
+                0,
+                640,
+                720,
+            );
+            (left_oid, right_oid)
+        };
+        let left = root(&state, left_oid);
+        let right = root(&state, right_oid);
+        let seat = state.seats.ids()[0];
+
+        // Focus `left` then `right` so `right` is MRU, then park pointer over `left`.
+        super::set_keyboard_focus(&mut state, &mut dispatcher, seat, Some(SurfaceFocus::new(left)));
+        super::set_keyboard_focus(
+            &mut state,
+            &mut dispatcher,
+            seat,
+            Some(SurfaceFocus::new(right)),
+        );
+        state.seats.seat0.pointer_pos = (100.0, 100.0);
+
+        super::quiesce_for_session_pause(&mut state, &mut dispatcher);
+        assert!(state.seats.seat0.keyboard_focus.is_none());
+        assert!(state.seats.seat0.pointer_focus.is_none());
+
+        super::restore_for_session_resume(&mut state, &mut dispatcher);
+        assert_eq!(state.seats.seat0.keyboard_focus, Some(SurfaceFocus::new(right)));
+        assert_eq!(
+            state.seats.seat0.pointer_focus.map(|focus| focus.target),
+            Some(SurfaceFocus::new(left))
+        );
     }
 }
 
