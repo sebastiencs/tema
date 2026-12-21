@@ -15,7 +15,7 @@ use crate::{
     drm::DrmFd,
     io_uring::{model::IoUringAction, ring::RingId},
     protocol_generated::{WlBufferId, WlSurfaceId},
-    runner::{Dispatcher, Model, Redispatcher},
+    runner::{Dispatcher, Model, ModelAction, Redispatcher},
     state::State,
 };
 
@@ -421,6 +421,8 @@ pub enum AcquireReadyWaiterAction {
     Failed,
     Stop,
 }
+
+impl ModelAction for AcquireReadyWaiterAction {}
 
 impl Model for AcquireReadyWaiter {
     type Action = AcquireReadyWaiterAction;

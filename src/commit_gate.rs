@@ -15,7 +15,7 @@ use crate::{
     clients::{ClientAction, ClientId, Resolved},
     io_uring::{model::IoUringAction, ring::RingId},
     protocol_generated::WlSurfaceId,
-    runner::{Dispatcher, Model, ModelFailure, Redispatcher},
+    runner::{Dispatcher, Model, ModelAction, ModelFailure, Redispatcher},
     state::{OutputId, State},
 };
 
@@ -376,6 +376,8 @@ pub(crate) enum CommitGateAction {
     OutputLatched { output_id: OutputId, kind: LatchKind, barriers: Vec<NotedBarrier> },
     Stop,
 }
+
+impl ModelAction for CommitGateAction {}
 
 impl CommitGateModel {
     pub(crate) fn new() -> Self {

@@ -36,7 +36,9 @@ use crate::{
         Renderer, RendererCapabilities, RootSurfaceVisualState, RoundedRing, ShadowVisualStyle,
         ShmImage, Texture, TextureElement, TextureMask, TextureSource, WindowClip,
     },
-    runner::{isolate_session_fault, Dispatcher, Model, ModelInstanceId, SessionFault},
+    runner::{
+        isolate_session_fault, Dispatcher, Model, ModelAction, ModelInstanceId, SessionFault,
+    },
     scene::{ComposedEntry, CompositionTier, OutputCompositionView},
     state::{
         drm_mode_is_supported, BackendOutputRef, ColorTransformMatrix, DrmId, ObjectId, OutputId,
@@ -9125,6 +9127,8 @@ pub enum DrmReaderAction {
     Stop,
 }
 
+impl ModelAction for DrmReaderAction {}
+
 fn is_terminal_drm_reader_error(error: &std::io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::EBADF | libc::ENODEV | libc::ECANCELED))
 }
@@ -9359,6 +9363,8 @@ pub enum DrmAction {
     Stop,
 }
 
+impl ModelAction for DrmAction {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VisualAnimationPumpAction {
     Start,
@@ -9366,6 +9372,8 @@ pub enum VisualAnimationPumpAction {
     KickOutput { output_id: OutputId, sample_at: Option<Instant> },
     Stop,
 }
+
+impl ModelAction for VisualAnimationPumpAction {}
 
 pub struct VisualAnimationPump;
 

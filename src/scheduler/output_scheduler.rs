@@ -8,7 +8,7 @@ use nix::sys::timerfd::{self, Expiration, TimerFd, TimerFlags, TimerSetTimeFlags
 use crate::{
     drm::DrmAction,
     io_uring::{model::IoUringAction, ring::RingId},
-    runner::{Dispatcher, Model, ModelInstanceId},
+    runner::{Dispatcher, Model, ModelAction, ModelInstanceId},
     state::{DrmId, OutputId, State},
 };
 
@@ -133,6 +133,8 @@ pub enum OutputSchedulerAction {
     },
     Stop,
 }
+
+impl ModelAction for OutputSchedulerAction {}
 
 pub fn output_scheduler_id(output_id: OutputId) -> OutputSchedulerId {
     OutputSchedulerId::from(output_id.as_u64())

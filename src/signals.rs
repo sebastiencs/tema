@@ -19,7 +19,7 @@ use crate::{
         model::IoUringAction,
         ring::{PollCompleted, RingId},
     },
-    runner::{Dispatcher, Model, Redispatcher, ShutdownReason},
+    runner::{Dispatcher, Model, ModelAction, Redispatcher, ShutdownReason},
     State,
 };
 
@@ -49,6 +49,8 @@ pub enum SignalAction {
     Failed { error: std::io::Error },
     Stop,
 }
+
+impl ModelAction for SignalAction {}
 
 impl SignalHandler {
     pub fn install() -> Result<Self, SignalInstallError> {

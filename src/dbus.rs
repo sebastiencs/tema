@@ -16,8 +16,8 @@ use crate::{
         ring::{ReadWriteCompleted, RecvmsgCompleted, RingId},
     },
     runner::{
-        isolate_session_fault, session_shutdown, Dispatcher, Model, Redispatcher, SessionFault,
-        ShutdownReason,
+        isolate_session_fault, session_shutdown, Dispatcher, Model, ModelAction, Redispatcher,
+        SessionFault, ShutdownReason,
     },
     scheduler::{output_scheduler_id, OutputSchedulerAction},
     state::State,
@@ -1142,6 +1142,8 @@ pub enum DbusAction {
     },
 }
 
+impl ModelAction for DbusAction {}
+
 impl Model for Dbus {
     type Action = DbusAction;
     const START: Option<Self::Action> = Some(Self::Action::Start);
@@ -1209,6 +1211,8 @@ enum DbusReaderAction {
     ReadMsg { buffer: Box<[u8]>, fds: Vec<OwnedFd> },
     Stop,
 }
+
+impl ModelAction for DbusReaderAction {}
 
 impl Model for DbusReader {
     type Action = DbusReaderAction;

@@ -9,7 +9,7 @@ use nix::sys::timerfd::{self, Expiration, TimerFd, TimerFlags, TimerSetTimeFlags
 
 use crate::{
     io_uring::{model::IoUringAction, ring::RingId},
-    runner::{Dispatcher, Model, ModelFailure, Redispatcher},
+    runner::{Dispatcher, Model, ModelAction, ModelFailure, Redispatcher},
     state::State,
 };
 
@@ -24,6 +24,8 @@ pub(crate) enum SessionStoreAction {
     Fired,
     Stop,
 }
+
+impl ModelAction for SessionStoreAction {}
 
 impl SessionStoreModel {
     pub(crate) fn new() -> std::io::Result<Self> {

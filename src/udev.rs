@@ -30,7 +30,7 @@ use crate::{
     },
     libinput::LibinputAction,
     runner::{
-        session_shutdown, Dispatcher, Model, ModelFailure, Redispatcher, SessionFault,
+        session_shutdown, Dispatcher, Model, ModelAction, ModelFailure, Redispatcher, SessionFault,
         ShutdownReason,
     },
     seat,
@@ -156,6 +156,8 @@ pub enum UdevAction {
     },
     Stop,
 }
+
+impl ModelAction for UdevAction {}
 
 impl Model for Udev {
     type Action = UdevAction;

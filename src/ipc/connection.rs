@@ -21,7 +21,7 @@ use crate::{
         model::IoUringAction,
         ring::{ReadWriteCompleted, RingId},
     },
-    runner::{Dispatcher, Model, Redispatcher},
+    runner::{Dispatcher, Model, ModelAction, Redispatcher},
     state::State,
 };
 
@@ -73,6 +73,8 @@ pub(crate) enum IpcConnectionAction {
     Send(Rc<[u8]>),
     Stop,
 }
+
+impl ModelAction for IpcConnectionAction {}
 
 impl IpcConnection {
     pub(crate) fn new(id: IpcConnectionId, fd: OwnedFd) -> Self {

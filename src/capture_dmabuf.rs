@@ -28,7 +28,7 @@ use crate::{
         RenderTarget, Renderer, RendererError, ShmImage, Texture, TextureElement, TextureMask,
         TextureSource,
     },
-    runner::{Dispatcher, Model, Redispatcher},
+    runner::{Dispatcher, Model, ModelAction, Redispatcher},
     state::{DrmId, State},
     sync::AcquireSync,
     transform::{Mat3, OutputPresentationTransform},
@@ -57,6 +57,8 @@ pub(crate) enum CaptureFenceWaiterAction {
     Failed,
     Stop,
 }
+
+impl ModelAction for CaptureFenceWaiterAction {}
 
 impl CaptureFenceWaiter {
     pub(crate) fn new(

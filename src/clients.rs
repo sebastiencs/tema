@@ -36,7 +36,7 @@ use crate::{
         ZwpTextInputV3Id, ZxdgOutputV1Id,
     },
     region::RectI,
-    runner::{Dispatcher, Model, ModelInstanceId, Redispatcher},
+    runner::{Dispatcher, Model, ModelAction, ModelInstanceId, Redispatcher},
     scene::visibility::root_has_protocol_visibility,
     seat::SeatClientEvent,
     security_context::SecurityContextMetadata,
@@ -298,6 +298,8 @@ pub enum ClientManagerAction {
     PurgeRetiredSeats,
     Stop,
 }
+
+impl ModelAction for ClientManagerAction {}
 
 impl ClientManager {
     pub fn new() -> Result<Box<Self>, SocketBindError> {
@@ -1367,6 +1369,8 @@ pub enum ClientAction {
         imported: crate::wayland_objects::xdg_foreign::ImportedRef,
     },
 }
+
+impl ModelAction for ClientAction {}
 
 #[derive(Debug)]
 pub enum DataControlSourceEvent {
@@ -4955,6 +4959,8 @@ enum ClientReaderAction {
     Stop,
 }
 
+impl ModelAction for ClientReaderAction {}
+
 impl ClientReader {
     fn new(fd: RawFd, client_id: ClientId) -> (ClientReaderId, Self) {
         let id = ClientReader::next_id();
@@ -7394,6 +7400,9 @@ enum BoomAction {
     Fail,
     Stop,
 }
+
+#[cfg(test)]
+impl ModelAction for BoomAction {}
 
 #[cfg(test)]
 impl Model for Boom {

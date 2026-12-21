@@ -24,7 +24,7 @@ use crate::{
         model::IoUringAction,
         ring::{PollCompleted, RingId},
     },
-    runner::{Dispatcher, Model, ModelFailure, Redispatcher, ShutdownReason},
+    runner::{Dispatcher, Model, ModelAction, ModelFailure, Redispatcher, ShutdownReason},
     seat::{
         self, record_real_input, InputTime, PointerAxisChange, PointerScrollDirection,
         PointerScrollFrame, PointerScrollSource,
@@ -263,6 +263,8 @@ pub enum LibinputAction {
     },
     Stop,
 }
+
+impl ModelAction for LibinputAction {}
 
 impl From<std::io::Result<PollCompleted>> for LibinputAction {
     fn from(result: std::io::Result<PollCompleted>) -> Self {

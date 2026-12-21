@@ -16,7 +16,7 @@ use crate::{
         model::IoUringAction,
         ring::{PollCompleted, RecvmsgCompleted, RingId, SendmsgCompleted},
     },
-    runner::{Dispatcher, Model, Redispatcher},
+    runner::{Dispatcher, Model, ModelAction, Redispatcher},
     state::State,
 };
 
@@ -81,6 +81,8 @@ pub(crate) enum ProcessManagerAction {
     /// Follow `[general] import_environment`.
     SetExportEnabled(bool),
 }
+
+impl ModelAction for ProcessManagerAction {}
 
 struct Outgoing {
     bytes: Box<[u8]>,
@@ -1088,6 +1090,8 @@ mod tests {
         Event(ProcessEvent),
         Stop,
     }
+
+    impl crate::runner::ModelAction for ProbeAction {}
 
     impl Model for Probe {
         type Action = ProbeAction;

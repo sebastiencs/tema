@@ -23,7 +23,7 @@ use nix::sys::timerfd::{self, Expiration, TimerFd, TimerFlags, TimerSetTimeFlags
 
 use crate::{
     io_uring::{model::IoUringAction, ring::RingId},
-    runner::{AnyAction, Dispatcher, Model, Redispatcher},
+    runner::{AnyAction, Dispatcher, Model, ModelAction, Redispatcher},
     state::State,
 };
 
@@ -76,6 +76,8 @@ pub enum IdleSchedulerAction {
     },
     Stop,
 }
+
+impl ModelAction for IdleSchedulerAction {}
 
 impl IdleScheduler {
     pub fn new() -> Self {

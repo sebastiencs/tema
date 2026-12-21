@@ -21,7 +21,7 @@ use crate::{
         model::IoUringAction,
         ring::{AcceptCompleted, RingId},
     },
-    runner::{Dispatcher, Model, Redispatcher},
+    runner::{Dispatcher, Model, ModelAction, Redispatcher},
     state::State,
 };
 
@@ -80,6 +80,8 @@ pub(crate) enum IpcServerAction {
     MoveDevice { device: String, seat: String },
     Stop,
 }
+
+impl ModelAction for IpcServerAction {}
 
 impl IpcServer {
     pub(crate) fn new() -> Result<Box<Self>, IpcBindError> {

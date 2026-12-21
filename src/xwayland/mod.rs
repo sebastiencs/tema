@@ -30,7 +30,7 @@ use crate::{
     },
     process::{pidfd_send_signal, ChildExit, ProcessEvent, ProcessManagerAction},
     protocol_generated::WlSurfaceId,
-    runner::{Dispatcher, Model, Redispatcher},
+    runner::{Dispatcher, Model, ModelAction, Redispatcher},
     State,
 };
 
@@ -152,6 +152,8 @@ pub(crate) enum XwaylandAction {
     /// Follow a change of `[xwayland] enabled`.
     SetEnabled(bool),
 }
+
+impl ModelAction for XwaylandAction {}
 
 impl Xwayland {
     pub(crate) fn new() -> Self {

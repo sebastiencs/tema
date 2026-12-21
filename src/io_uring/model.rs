@@ -10,7 +10,7 @@ use {libc::cmsghdr, log::error};
 
 use crate::{
     io_uring::ring::{Operation, PollCompleted, SendmsgData},
-    runner::{Dispatcher, Model, Redispatcher},
+    runner::{Dispatcher, Model, ModelAction, Redispatcher},
     state::State,
 };
 
@@ -151,6 +151,8 @@ impl std::fmt::Debug for IoUringAction {
         }
     }
 }
+
+impl ModelAction for IoUringAction {}
 
 pub struct IoUringState {
     ring: IoUring,

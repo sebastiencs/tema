@@ -25,7 +25,7 @@ use crate::{
     },
     process::{ChildExit, ProcessEvent, ProcessManager, ProcessManagerAction, SpawnRequest},
     protocol_generated::WlSurfaceId,
-    runner::{Dispatcher, Model, Redispatcher, ShutdownReason},
+    runner::{Dispatcher, Model, ModelAction, Redispatcher, ShutdownReason},
     seats::SeatId,
     state::{FractionalScale, ManagedWindowMode, State, WorkspaceGroupId, WorkspaceId},
     window::WindowId,
@@ -678,6 +678,8 @@ pub enum ConfigWatcherAction {
     Failed { error: std::io::Error },
     Stop,
 }
+
+impl ModelAction for ConfigWatcherAction {}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
