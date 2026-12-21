@@ -1215,6 +1215,25 @@ pub struct DragState {
     pub phase: DragPhase,
 }
 
+/// Coalesced layout reconciliation work accumulated during `Phase::EventHandling`
+/// and drained once in `Phase::Layout` by `ClientManagerAction::ReconcileLayout`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PendingLayoutReconcile {
+    pub workspace: bool,
+    pub layer_shell: bool,
+    pub refresh_focus: bool,
+    pub affected_outputs: Vec<OutputId>,
+}
+
+impl PendingLayoutReconcile {
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.workspace
+            && !self.layer_shell
+            && !self.refresh_focus
+            && self.affected_outputs.is_empty()
+    }
+}
+
 pub struct State {
     pub objects: IndexMap<ObjectId, Box<dyn Object>>,
     pub root_surfaces: Vec<Resolved<WlSurfaceId>>,
@@ -1228,6 +1247,7 @@ pub struct State {
     pub workspaces: IndexMap<WorkspaceId, Workspace>,
     pub output_workspace_groups: BTreeMap<OutputId, WorkspaceGroupId>,
     pub root_surface_workspaces: BTreeMap<Resolved<WlSurfaceId>, WorkspaceId>,
+    pub(crate) pending_layout: PendingLayoutReconcile,
     /// Per-window layout state. Only a root that hosts a window has an entry.
     managed_windows: BTreeMap<WindowId, ManagedWindowState>,
     pub(crate) closing_snapshots: Vec<RetainedClosingSnapshot>,
@@ -1465,6 +1485,7 @@ impl State {
             workspaces: Default::default(),
             output_workspace_groups: Default::default(),
             root_surface_workspaces: Default::default(),
+            pending_layout: PendingLayoutReconcile::default(),
             managed_windows: Default::default(),
             closing_snapshots: Vec::new(),
             next_closing_snapshot_id: 1,
@@ -1524,6 +1545,39 @@ impl State {
 
     pub fn drain_pending_buffer_releases(&self, dispatcher: &mut crate::runner::Dispatcher) {
         self.pending_buffer_releases.drain_into(dispatcher);
+    }
+
+    pub(crate) fn schedule_workspace_reconcile(
+        &mut self,
+        dispatcher: &mut crate::runner::Dispatcher,
+    ) {
+        self.pending_layout.workspace = true;
+        dispatcher.dispatch(crate::clients::ClientManagerAction::ReconcileLayout);
+    }
+
+    pub(crate) fn schedule_layer_shell_reconcile(
+        &mut self,
+        dispatcher: &mut crate::runner::Dispatcher,
+    ) {
+        self.pending_layout.layer_shell = true;
+        dispatcher.dispatch(crate::clients::ClientManagerAction::ReconcileLayout);
+    }
+
+    pub(crate) fn schedule_workspace_publish(
+        &mut self,
+        dispatcher: &mut crate::runner::Dispatcher,
+        affected_outputs: impl IntoIterator<Item = OutputId>,
+    ) {
+        self.pending_layout.workspace = true;
+        self.pending_layout.refresh_focus = true;
+        self.pending_layout
+            .affected_outputs
+            .extend(affected_outputs);
+        dispatcher.dispatch(crate::clients::ClientManagerAction::ReconcileLayout);
+    }
+
+    pub(crate) fn take_pending_layout_reconcile(&mut self) -> PendingLayoutReconcile {
+        std::mem::take(&mut self.pending_layout)
     }
 
     pub fn drain_pending_texture_invalidations(&mut self) {

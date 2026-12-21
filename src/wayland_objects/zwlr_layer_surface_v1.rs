@@ -1285,6 +1285,15 @@ pub fn layer_surface_keyboard_focus_with_snapshot(
     Some(keyboard_focus_from_layer_surface(layer_surface))
 }
 
+pub(crate) fn ensure_layer_surface_output_assignments(state: &mut State) {
+    let layer_surfaces: Vec<_> = state.layer_surface_objects.iter().copied().collect();
+    for layer_surface in layer_surfaces {
+        if layer_surface.exists(state) {
+            layer_surface.ensure_output_assignment(state);
+        }
+    }
+}
+
 pub fn relayout_client_layer_surfaces(
     client: &mut Client,
     state: &mut State,

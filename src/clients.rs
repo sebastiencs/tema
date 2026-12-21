@@ -288,6 +288,7 @@ pub enum ClientManagerAction {
         roots: Vec<Resolved<WlSurfaceId>>,
     },
     LayerShellLayoutChanged,
+    ReconcileLayout,
     Close {
         id: ClientId,
     },
@@ -305,13 +306,17 @@ impl ModelAction for ClientManagerAction {
             Self::PublishWorkspaceStateChanged { .. }
             | Self::WorkspaceStateChanged
             | Self::TiledResizeStep { .. }
-            | Self::LayerShellLayoutChanged => Phase::Layout,
+            | Self::LayerShellLayoutChanged
+            | Self::ReconcileLayout => Phase::Layout,
             _ => Phase::EventHandling,
         }
     }
 
     fn coalesce(&self) -> bool {
-        matches!(self, Self::WorkspaceStateChanged | Self::LayerShellLayoutChanged)
+        matches!(
+            self,
+            Self::WorkspaceStateChanged | Self::LayerShellLayoutChanged | Self::ReconcileLayout
+        )
     }
 }
 
@@ -870,6 +875,9 @@ impl Model for ClientManager {
                     dispatcher.dispatch_to(client_id, ClientAction::RefreshLayerSurfaces);
                 }
             }
+            ReconcileLayout => {
+                reconcile_layout_with_clients(self.set.iter().copied(), state, dispatcher);
+            }
             XwaylandWireScaleChanged => {
                 self.queue_xwayland_wire_scale(state, dispatcher);
             }
@@ -879,6 +887,60 @@ impl Model for ClientManager {
         }
         Ok(())
     }
+}
+
+fn reconcile_layout_with_clients(
+    clients: impl IntoIterator<Item = ClientId>,
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+) {
+    let mut pending = state.take_pending_layout_reconcile();
+    if pending.is_empty() {
+        return;
+    }
+    if pending.layer_shell {
+        crate::wayland_objects::zwlr_layer_surface_v1::ensure_layer_surface_output_assignments(
+            state,
+        );
+    }
+    let opened = state.relayout_dirty_workspaces();
+    if !opened.is_empty() {
+        kick_visual_animation_pump(dispatcher);
+    }
+    if pending.refresh_focus {
+        for seat in state.seats.ids() {
+            crate::input::focus::refresh_pointer_focus_only(state, dispatcher, seat);
+            crate::input::focus::keep_or_restore_keyboard_focus(state, dispatcher, seat);
+            crate::input::pointer_lock::recheck_pointer_capture(state, dispatcher, seat);
+        }
+    }
+    if !pending.affected_outputs.is_empty() {
+        pending.affected_outputs.sort_unstable();
+        pending.affected_outputs.dedup();
+        crate::drm::request_outputs(state, pending.affected_outputs.iter().copied(), dispatcher);
+    }
+    if pending.workspace {
+        crate::ipc::mark_dirty(state, dispatcher);
+        crate::session::note_window_changed(state, dispatcher);
+    }
+    crate::idle_inhibit::refresh(state, dispatcher, std::time::Instant::now());
+    if pending.workspace || pending.layer_shell {
+        for client_id in clients {
+            dispatcher.dispatch_to(
+                client_id,
+                ClientAction::ReconcileLayout {
+                    workspace: pending.workspace,
+                    layer_shell: pending.layer_shell,
+                },
+            );
+        }
+        dispatcher.dispatch(crate::xwayland::XwaylandAction::Reconfigure);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reconcile_layout_for_tests(state: &mut State, dispatcher: &mut Dispatcher) {
+    reconcile_layout_with_clients(std::iter::empty(), state, dispatcher);
 }
 
 /// Build the client for an adoption. The Xwayland client starts with the
@@ -1275,6 +1337,10 @@ pub enum ClientAction {
     },
     WorkspaceStateChanged,
     RefreshLayerSurfaces,
+    ReconcileLayout {
+        workspace: bool,
+        layer_shell: bool,
+    },
     RefreshSurfaceOutputs,
     /// Recompute output membership for one root surface tree of this client
     /// (root, subsurfaces, popups). Cheaper than `RefreshSurfaceOutputs` when
@@ -1390,6 +1456,7 @@ impl ModelAction for ClientAction {
             Self::WorkspaceStateChanged
             | Self::RefreshLayerSurfaces
             | Self::ReconfigureToplevelsForRoots { .. }
+            | Self::ReconcileLayout { .. }
             | Self::FlushCommitQueues
             | Self::FlushDeferredResizeConfigure { .. } => Phase::Layout,
             Self::Flush => Phase::Flush,
@@ -4521,6 +4588,18 @@ impl Model for Client {
                 self.reconfigure_mapped_toplevels(state, &mut dispatcher);
                 self.refresh_surface_outputs(state, &mut dispatcher);
                 self.refresh_workspace_protocols(state, &mut dispatcher);
+            }
+            ReconcileLayout { workspace, layer_shell } => {
+                if layer_shell {
+                    relayout_client_layer_surfaces(self, state, &mut dispatcher);
+                }
+                if workspace || layer_shell {
+                    self.reconfigure_mapped_toplevels(state, &mut dispatcher);
+                }
+                if workspace {
+                    self.refresh_surface_outputs(state, &mut dispatcher);
+                    self.refresh_workspace_protocols(state, &mut dispatcher);
+                }
             }
             ReconfigureToplevelsForRoots { roots } => {
                 self.reconfigure_toplevels_for_roots(state, &mut dispatcher, roots);
@@ -9236,5 +9315,44 @@ mod phase_routing_tests {
             assert_eq!(layers, 1);
             assert_eq!(commits, 1);
         }
+    }
+
+    #[test]
+    fn reconcile_layout_coalesces_and_merges_pending_flags() {
+        let mut state = crate::test_support::state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let out1 = OutputId::from_parts(1, 0);
+        let out2 = OutputId::from_parts(2, 0);
+
+        state.schedule_workspace_reconcile(&mut dispatcher);
+        state.schedule_layer_shell_reconcile(&mut dispatcher);
+        state.schedule_workspace_publish(&mut dispatcher, [out1, out2, out1]);
+
+        assert_eq!(
+            dispatcher.test_count_queued_action::<ClientManagerAction>(|a| {
+                matches!(a, ClientManagerAction::ReconcileLayout)
+            }),
+            1
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<ClientManagerAction>(|a| {
+                matches!(a, ClientManagerAction::ReconcileLayout)
+            }),
+            Some(Phase::Layout)
+        );
+        assert!(state.pending_layout.workspace);
+        assert!(state.pending_layout.layer_shell);
+        assert!(state.pending_layout.refresh_focus);
+        assert_eq!(state.pending_layout.affected_outputs, vec![out1, out2, out1]);
+
+        super::reconcile_layout_for_tests(&mut state, &mut dispatcher);
+
+        assert!(state.pending_layout.is_empty());
+        assert_eq!(
+            dispatcher.test_count_queued_action::<crate::xwayland::XwaylandAction>(|a| {
+                matches!(a, crate::xwayland::XwaylandAction::Reconfigure)
+            }),
+            1
+        );
     }
 }
