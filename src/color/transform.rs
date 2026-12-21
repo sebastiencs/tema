@@ -54,6 +54,23 @@ impl ColorTransformResult {
     pub fn is_singular(self) -> bool {
         matches!(self, Self::Singular)
     }
+
+    /// Compose a post-linear 3×3 matrix (e.g. Night Light shader fallback) onto this result.
+    /// Leaves `Singular` untouched; promotes `Identity` using `dst_tf`.
+    pub fn with_post_linear_matrix(
+        self,
+        dst_tf: TransferFunction,
+        m: Option<[[f64; 3]; 3]>,
+    ) -> Self {
+        let Some(m) = m else {
+            return self;
+        };
+        match self {
+            Self::Identity => Self::Transform(ColorTransform::from_linear_matrix(dst_tf, m)),
+            Self::Transform(t) => Self::Transform(t.with_post_linear_matrix(m)),
+            Self::Singular => Self::Singular,
+        }
+    }
 }
 
 fn matrix_is_near_identity(matrix: &Matrix3x4, tolerance: f64) -> bool {
@@ -70,6 +87,33 @@ impl ColorTransform {
             dst_tf,
             tonemap: None,
         }
+    }
+
+    /// Construct a linear-light 3×3 matrix transform in the given transfer function.
+    pub fn from_linear_matrix(tf: TransferFunction, m: [[f64; 3]; 3]) -> Self {
+        Self {
+            matrix: [
+                [m[0][0], m[0][1], m[0][2], 0.0],
+                [m[1][0], m[1][1], m[1][2], 0.0],
+                [m[2][0], m[2][1], m[2][2], 0.0],
+            ],
+            src_tf: tf,
+            dst_tf: tf,
+            tonemap: None,
+        }
+    }
+
+    /// Left-multiply `self.matrix` by a 3×3 linear-light matrix `m` (`m * self.matrix`).
+    pub fn with_post_linear_matrix(self, m: [[f64; 3]; 3]) -> Self {
+        let mut out = [[0.0; 4]; 3];
+        for row in 0..3 {
+            for col in 0..4 {
+                out[row][col] = m[row][0] * self.matrix[0][col]
+                    + m[row][1] * self.matrix[1][col]
+                    + m[row][2] * self.matrix[2][col];
+            }
+        }
+        Self { matrix: out, ..self }
     }
 
     pub fn between(
@@ -339,5 +383,52 @@ mod tests {
         assert!(singular.is_singular());
         assert!(!singular.is_identity());
         assert!(singular.transform().is_none());
+    }
+
+    #[test]
+    fn post_linear_matrix_promotes_identity_and_composes_with_transform() {
+        use super::ColorTransformResult;
+
+        let warm = [[1.0, 0.0, 0.0], [0.0, 0.65, 0.0], [0.0, 0.0, 0.30]];
+
+        assert!(ColorTransformResult::Identity
+            .with_post_linear_matrix(TransferFunction::Gamma22, None)
+            .is_identity());
+        assert!(ColorTransformResult::Singular
+            .with_post_linear_matrix(TransferFunction::Gamma22, Some(warm))
+            .is_singular());
+
+        let promoted = ColorTransformResult::Identity
+            .with_post_linear_matrix(TransferFunction::Gamma22, Some(warm))
+            .transform()
+            .expect("Identity promotes to Transform");
+        let mapped_white = promoted.map_rgb([1.0, 1.0, 1.0]);
+        assert!((mapped_white[0] - 1.0).abs() < 1e-9);
+        assert!(mapped_white[0] > mapped_white[1]);
+        assert!(mapped_white[1] > mapped_white[2]);
+        assert!(mapped_white[2] > 0.0);
+
+        let manager = ColorManager::new();
+        let bt2020 = described(&manager, Primaries::BT2020);
+        let srgb = described(&manager, Primaries::SRGB);
+        let base = ColorTransform::between(&bt2020, &srgb, RenderIntent::Perceptual)
+            .transform()
+            .unwrap();
+        let composed = ColorTransformResult::Transform(base)
+            .with_post_linear_matrix(TransferFunction::ExtLinear, Some(warm))
+            .transform()
+            .unwrap();
+
+        let sample = [0.7, 0.4, 0.2];
+        let sequential_linear = base.map_rgb(sample);
+        let expected = [
+            sequential_linear[0] * warm[0][0],
+            sequential_linear[1] * warm[1][1],
+            sequential_linear[2] * warm[2][2],
+        ];
+        let actual = composed.map_rgb(sample);
+        for ch in 0..3 {
+            assert!((actual[ch] - expected[ch]).abs() < 1e-12, "channel {ch}");
+        }
     }
 }

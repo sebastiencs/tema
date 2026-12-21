@@ -10196,6 +10196,7 @@ fn render_prepared_toplevels(
                 item.scale,
                 None,
                 false,
+                None,
             );
             push_scene_item_frame_elements(&mut elements, item_start..items.len());
             translate_scene_items(&mut items, -bounds.x, -bounds.y);
@@ -12023,8 +12024,9 @@ fn collect_protected_scene(
 ) -> (Vec<SceneItem>, Vec<RecordedFrameElement>) {
     let red = matches!(state.session_lock.blank(), Some(crate::session_lock::LockBlank::Red));
     let output_color = output_color_description(state, output_id);
+    let night_light = output_shader_night_light_matrix(state, output_id);
     let srgb_id = state.color_manager.srgb_gamma22().id();
-    let blank_color = srgb_output_color(state, &output_color)
+    let blank_color = srgb_output_color(state, &output_color, night_light)
         .transform()
         .map(Rc::new);
     let blank = {
@@ -12083,6 +12085,7 @@ fn collect_protected_scene(
             output_scale,
             Some(&output_color),
             true,
+            night_light,
         );
     }
     push_scene_item_frame_elements(&mut frame_elements, surface_start..items.len());
@@ -12499,6 +12502,7 @@ fn collect_named_cursor_render_item(
     output_scale: crate::state::FractionalScale,
     now_msec: u32,
     output_color: &ImageDescription,
+    night_light: Option<[[f64; 3]; 3]>,
 ) -> Option<(SceneItem, Option<u32>)> {
     let (pointer_x, pointer_y) = state.seats[seat].pointer_position();
     let pixels = cursor_theme_pixels(state.seats[seat].theme_cursor_size(), output_scale);
@@ -12521,7 +12525,7 @@ fn collect_named_cursor_render_item(
             }
 
             let srgb_id = state.color_manager.srgb_gamma22().id();
-            let color = srgb_output_color(state, output_color)
+            let color = srgb_output_color(state, output_color, night_light)
                 .transform()
                 .map(Rc::new);
             let content_key = image.content_key();
@@ -12702,6 +12706,7 @@ fn collect_seat0_lock_cursor(
         return (Vec::new(), None, None);
     }
     let output_color = output_color_description(state, output_id);
+    let night_light = output_shader_night_light_matrix(state, output_id);
     let mut cursor_animation_delay_msec = None;
     let cursor_plane = {
         let cursor_request = seat0_cursor_plane_request(state, output_id, frame_time_msec);
@@ -12736,6 +12741,7 @@ fn collect_seat0_lock_cursor(
             frame_time_msec,
             output_scale,
             &output_color,
+            night_light,
         );
     if cursor_animation_delay_msec.is_none() {
         cursor_animation_delay_msec = software_cursor_animation_delay_msec;
@@ -12759,6 +12765,7 @@ fn append_secondary_seat_cursors(
     frame_time_msec: u32,
     output_scale: crate::state::FractionalScale,
     output_color: &ImageDescription,
+    night_light: Option<[[f64; 3]; 3]>,
     items: &mut Vec<SceneItem>,
     frame_elements: &mut Vec<RecordedFrameElement>,
 ) -> Option<u32> {
@@ -12773,6 +12780,7 @@ fn append_secondary_seat_cursors(
             frame_time_msec,
             output_scale,
             output_color,
+            night_light,
         );
         // Every item of another seat's cursor gets that seat's key: a named
         // cursor (key `Cursor`) and a client cursor surface (key
@@ -12987,6 +12995,7 @@ fn push_scene_items_from_snapshots(
     output_scale: crate::state::FractionalScale,
     output_color: Option<&ImageDescription>,
     consume_for_output: bool,
+    night_light: Option<[[f64; 3]; 3]>,
 ) {
     let Drm { outputs, single_pixel_textures, renderer, .. } = drm;
     let output = outputs.get(&drm_crtc_id);
@@ -13006,6 +13015,7 @@ fn push_scene_items_from_snapshots(
         output_scale,
         output_color,
         consume_for_output,
+        night_light,
         primary_allows_in_fence_fd,
         |surface| output.and_then(|output| output.pipeline.last_surface_revision(surface)),
         |buffer, wl| {
@@ -13032,6 +13042,7 @@ fn push_scene_items_from_snapshots_with(
     output_scale: crate::state::FractionalScale,
     output_color: Option<&ImageDescription>,
     consume_for_output: bool,
+    night_light: Option<[[f64; 3]; 3]>,
     primary_allows_in_fence_fd: bool,
     mut last_surface_revision: impl FnMut(SurfaceKey) -> Option<u64>,
     mut import_texture: impl FnMut(
@@ -13113,6 +13124,7 @@ fn push_scene_items_from_snapshots_with(
             &surface_state.color_description,
             output_color,
             surface_state.render_intent,
+            night_light,
         );
         let color = color_result.transform().map(Rc::new);
         // A non-identity or singular transform has to run in the texture shader (or stay off
@@ -13407,6 +13419,7 @@ fn collect_software_cursor_items(
     frame_time_msec: u32,
     output_scale: crate::state::FractionalScale,
     output_color: &ImageDescription,
+    night_light: Option<[[f64; 3]; 3]>,
 ) -> (Vec<SceneItem>, Option<u32>) {
     if let Some((item, next_frame_in_msec)) = collect_named_cursor_render_item(
         state,
@@ -13416,6 +13429,7 @@ fn collect_software_cursor_items(
         output_scale,
         frame_time_msec,
         output_color,
+        night_light,
     ) {
         return (vec![item], next_frame_in_msec);
     }
@@ -13441,6 +13455,7 @@ fn collect_software_cursor_items(
         output_scale,
         Some(output_color),
         true,
+        night_light,
     );
     (items, None)
 }
@@ -13489,6 +13504,7 @@ fn build_surface_cursor_plane_request(
     output_bounds: RectI,
     scale: crate::state::FractionalScale,
     output_color: &ImageDescription,
+    night_light: Option<[[f64; 3]; 3]>,
 ) -> Option<CursorPlaneRequest> {
     let (pointer_x, pointer_y) = state.seats[seat].pointer_position();
     let surface = state
@@ -13508,6 +13524,7 @@ fn build_surface_cursor_plane_request(
         &render_state.color_description,
         Some(output_color),
         render_state.render_intent,
+        night_light,
     )
     .is_identity()
     {
@@ -13563,6 +13580,7 @@ fn build_cursor_plane_request(
     output_id: OutputId,
     frame_time_msec: u32,
 ) -> Option<CursorPlaneRequest> {
+    let night_light = output_shader_night_light_matrix(state, output_id);
     let (scale, output_origin, output_bounds, output_color) = {
         let output = state.outputs.try_get(output_id)?;
         (
@@ -13577,7 +13595,7 @@ fn build_cursor_plane_request(
         Some(CursorSourceRef::Named { .. })
     );
     if named {
-        if !srgb_output_color(state, &output_color).is_identity() {
+        if !srgb_output_color(state, &output_color, night_light).is_identity() {
             return None;
         }
         let pixels = cursor_theme_pixels(state.seats[seat].theme_cursor_size(), scale);
@@ -13603,6 +13621,7 @@ fn build_cursor_plane_request(
         output_bounds,
         scale,
         &output_color,
+        night_light,
     )
 }
 
@@ -14279,6 +14298,7 @@ fn closing_capture_elements(
             &surface.color_description,
             Some(srgb_gamma22),
             surface.render_intent,
+            None,
         )
         .transform()
         .map(Rc::new);
@@ -14337,6 +14357,7 @@ fn append_closing_snapshots(
     output_color: &ImageDescription,
     workspace_id: Option<WorkspaceId>,
     motion: WorkspaceMotion,
+    night_light: Option<[[f64; 3]; 3]>,
     items: &mut Vec<SceneItem>,
     frame_elements: &mut Vec<RecordedFrameElement>,
 ) {
@@ -14374,6 +14395,7 @@ fn append_closing_snapshots(
             snapshot.color_description(),
             Some(output_color),
             RenderIntent::Perceptual,
+            night_light,
         )
         .transform()
         .map(Rc::new);
@@ -14459,6 +14481,7 @@ fn collect_render_items_for_output_view(
     let mut rendered_content = false;
     let output_scale = output_fractional_scale(state, output_id);
     let output_color = output_color_description(state, output_id);
+    let night_light = output_shader_night_light_matrix(state, output_id);
     for entry in &view.entries {
         if entry.tier == CompositionTier::Content && !rendered_content {
             content_entries.push(entry);
@@ -14490,6 +14513,7 @@ fn collect_render_items_for_output_view(
             WorkspaceMotion::IDENTITY,
             output_scale,
             &output_color,
+            night_light,
             &mut items,
             &mut frame_elements,
         );
@@ -14524,6 +14548,7 @@ fn collect_render_items_for_output_view(
         frame_time_msec,
         output_scale,
         &output_color,
+        night_light,
         &mut items,
         &mut frame_elements,
     );
@@ -14563,6 +14588,7 @@ fn collect_render_items_for_output_view(
             frame_time_msec,
             output_scale,
             &output_color,
+            night_light,
         )
     } else {
         (Vec::new(), None)
@@ -14632,6 +14658,7 @@ fn collect_input_popup_render_items(
         .flat_map(|(_, seat)| seat.ime.input_popups().iter().copied())
         .collect();
     let output_color = output_color_description(state, output_id);
+    let night_light = output_shader_night_light_matrix(state, output_id);
     for popup in popups {
         let Some(global) = popup.global else {
             continue;
@@ -14671,6 +14698,7 @@ fn collect_input_popup_render_items(
             output_scale,
             Some(&output_color),
             true,
+            night_light,
         );
     }
 }
@@ -14716,6 +14744,7 @@ fn collect_dnd_render_items(
     collect_surface_snapshots(state, root_surface, base_x, base_y, true, &mut snapshots);
     let output_scale = output_fractional_scale(state, output_id);
     let output_color = output_color_description(state, output_id);
+    let night_light = output_shader_night_light_matrix(state, output_id);
     let (objects, drm_map) = (&mut state.objects, &mut state.drm);
     let drm = drm_map.get_mut(drm_id);
     push_scene_items_from_snapshots(
@@ -14733,6 +14762,7 @@ fn collect_dnd_render_items(
         output_scale,
         Some(&output_color),
         true,
+        night_light,
     );
 }
 
@@ -14787,24 +14817,39 @@ fn output_color_description(state: &State, output_id: OutputId) -> Rc<ImageDescr
         .unwrap_or_else(|| state.color_manager.srgb_gamma22())
 }
 
+fn output_shader_night_light_matrix(state: &State, output_id: OutputId) -> Option<[[f64; 3]; 3]> {
+    let output = state.outputs.try_get(output_id)?;
+    if output.ctm_supported {
+        return None;
+    }
+    state.night_light.linear_matrix()
+}
+
 /// `Identity` uses the identity shader. An absent output description (an offscreen
 /// re-render) stays on that path, the same as a matching surface and output.
 fn surface_output_color(
     source: &ImageDescription,
     output: Option<&ImageDescription>,
     intent: RenderIntent,
+    night_light: Option<[[f64; 3]; 3]>,
 ) -> ColorTransformResult {
     let Some(output) = output else {
         return ColorTransformResult::Identity;
     };
     ColorTransform::between(source, output, intent)
+        .with_post_linear_matrix(output.transfer_function(), night_light)
 }
 
-fn srgb_output_color(state: &State, output_color: &ImageDescription) -> ColorTransformResult {
+fn srgb_output_color(
+    state: &State,
+    output_color: &ImageDescription,
+    night_light: Option<[[f64; 3]; 3]>,
+) -> ColorTransformResult {
     surface_output_color(
         &state.color_manager.srgb_gamma22(),
         Some(output_color),
         RenderIntent::Perceptual,
+        night_light,
     )
 }
 
@@ -14824,12 +14869,8 @@ fn output_clear_color(effect_color: Option<ColorTransform>) -> [f32; 4] {
 
 fn effect_color_transform(state: &State, output_id: OutputId) -> Option<ColorTransform> {
     let output = state.outputs.try_get(output_id)?;
-    ColorTransform::between(
-        &state.color_manager.srgb_gamma22(),
-        &output.color_description,
-        RenderIntent::Perceptual,
-    )
-    .transform()
+    let night_light = output_shader_night_light_matrix(state, output_id);
+    srgb_output_color(state, &output.color_description, night_light).transform()
 }
 
 fn build_output_frame_recipe(
@@ -15061,6 +15102,7 @@ fn render_workspace_content(
     frame_elements: &mut Vec<RecordedFrameElement>,
 ) {
     let output_scale = output_fractional_scale(state, output_id);
+    let night_light = output_shader_night_light_matrix(state, output_id);
     let workspace_order = crate::scene::visibility::output_workspace_ids(
         state,
         output_id,
@@ -15087,6 +15129,7 @@ fn render_workspace_content(
                 motion,
                 output_scale,
                 output_color,
+                night_light,
                 items,
                 frame_elements,
             );
@@ -15098,6 +15141,7 @@ fn render_workspace_content(
             output_color,
             Some(workspace_id),
             motion,
+            night_light,
             items,
             frame_elements,
         );
@@ -15123,6 +15167,7 @@ fn render_workspace_content(
             motion,
             output_scale,
             output_color,
+            night_light,
             items,
             frame_elements,
         );
@@ -15134,6 +15179,7 @@ fn render_workspace_content(
         output_color,
         None,
         WorkspaceMotion::IDENTITY,
+        night_light,
         items,
         frame_elements,
     );
@@ -15148,6 +15194,7 @@ fn render_composed_entry(
     motion: WorkspaceMotion,
     output_scale: crate::state::FractionalScale,
     output_color: &ImageDescription,
+    night_light: Option<[[f64; 3]; 3]>,
     items: &mut Vec<SceneItem>,
     frame_elements: &mut Vec<RecordedFrameElement>,
 ) {
@@ -15213,6 +15260,7 @@ fn render_composed_entry(
         output_scale,
         Some(output_color),
         true,
+        night_light,
     );
     push_scene_items_with_client_blur(
         frame_elements,
@@ -16796,6 +16844,7 @@ mod window_animation_tests {
             crate::state::FractionalScale::ONE,
             Some(&output_color),
             true,
+            None,
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
@@ -17325,6 +17374,7 @@ mod closing_capture_tests {
             &srgb_output,
             None,
             crate::visual_animation::WorkspaceMotion::IDENTITY,
+            None,
             &mut items,
             &mut elements,
         );
@@ -17542,6 +17592,7 @@ mod closing_capture_tests {
             &output_color,
             Some(workspace_id),
             crate::visual_animation::WorkspaceMotion::IDENTITY,
+            None,
             &mut items,
             &mut elements,
         );
@@ -17681,6 +17732,7 @@ mod closing_capture_tests {
             &hdr_output,
             None,
             crate::visual_animation::WorkspaceMotion::IDENTITY,
+            None,
             &mut items,
             &mut recorded,
         );
@@ -17815,6 +17867,7 @@ mod closing_capture_tests {
             &output_color,
             Some(workspace_id),
             crate::visual_animation::WorkspaceMotion::IDENTITY,
+            None,
             &mut items,
             &mut elements,
         );
@@ -17844,6 +17897,7 @@ mod closing_capture_tests {
             &output_color,
             Some(workspace_id),
             crate::visual_animation::WorkspaceMotion::IDENTITY,
+            None,
             &mut items,
             &mut elements,
         );
@@ -17865,6 +17919,7 @@ mod closing_capture_tests {
             &output_color,
             Some(workspace_id),
             crate::visual_animation::WorkspaceMotion::IDENTITY,
+            None,
             &mut items,
             &mut elements,
         );
@@ -18370,20 +18425,28 @@ mod render_recipe_tests {
             &untagged,
             Some(&srgb),
             crate::color::RenderIntent::Perceptual,
+            None,
         )
         .is_identity());
         assert!(super::surface_output_color(
             &srgb,
             Some(&srgb),
             crate::color::RenderIntent::Relative,
+            None,
         )
         .is_identity());
-        assert!(super::surface_output_color(&srgb, None, crate::color::RenderIntent::Perceptual)
-            .is_identity());
+        assert!(super::surface_output_color(
+            &srgb,
+            None,
+            crate::color::RenderIntent::Perceptual,
+            None,
+        )
+        .is_identity());
         assert!(super::surface_output_color(
             &untagged,
             Some(&manager.windows_scrgb()),
             crate::color::RenderIntent::Perceptual,
+            None,
         )
         .is_transform());
     }
@@ -18395,6 +18458,7 @@ mod render_recipe_tests {
             &manager.srgb_gamma22(),
             Some(&manager.windows_scrgb()),
             crate::color::RenderIntent::Perceptual,
+            None,
         )
         .transform()
         .map(std::rc::Rc::new);
@@ -18918,7 +18982,7 @@ mod render_recipe_tests {
         );
 
         let srgb_id = state.color_manager.srgb_gamma22().id();
-        let color = super::srgb_output_color(&state, &hdr_output)
+        let color = super::srgb_output_color(&state, &hdr_output, None)
             .transform()
             .map(std::rc::Rc::new);
         assert!(color.is_some());
@@ -18966,7 +19030,7 @@ mod render_recipe_tests {
         assert!(!hdr_fell_back);
 
         let srgb_id = state.color_manager.srgb_gamma22().id();
-        let transform = super::srgb_output_color(&state, &hdr_output)
+        let transform = super::srgb_output_color(&state, &hdr_output, None)
             .transform()
             .unwrap();
         let mut renderer = MockRenderer::default();
@@ -18990,6 +19054,33 @@ mod render_recipe_tests {
         assert!((pq_clear[0] - OUTPUT_BACKGROUND[0]).abs() > 1e-2);
         assert!((pq_clear[1] - OUTPUT_BACKGROUND[1]).abs() > 1e-2);
         assert!((pq_clear[2] - OUTPUT_BACKGROUND[2]).abs() > 1e-2);
+    }
+
+    #[test]
+    fn shader_night_light_fallback_applies_only_when_ctm_unsupported() {
+        use crate::{
+            render::OUTPUT_BACKGROUND,
+            test_support::{state_for_tests, test_output_drm0_wh},
+        };
+
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output_drm0_wh(800, 600));
+        state.night_light.enabled = true;
+        state.night_light.temperature = 3_500;
+
+        // Non-CTM output gets the shader fallback matrix and a tinted effect/clear color.
+        state.outputs.get_mut(output_id).ctm_supported = false;
+        assert!(super::output_shader_night_light_matrix(&state, output_id).is_some());
+        let effect = super::effect_color_transform(&state, output_id);
+        assert!(effect.is_some());
+        let clear = super::output_clear_color(effect);
+        assert_ne!(clear, OUTPUT_BACKGROUND);
+        assert!(clear[2] < OUTPUT_BACKGROUND[2]);
+
+        // CTM-supported SDR output stays off the shader path (hardware CTM handles it).
+        state.outputs.get_mut(output_id).ctm_supported = true;
+        assert!(super::output_shader_night_light_matrix(&state, output_id).is_none());
+        assert!(super::effect_color_transform(&state, output_id).is_none());
     }
 
     #[test]
@@ -20553,6 +20644,7 @@ mod presentation_timing_tests {
             RectI::new(0, 0, 1920, 1080).unwrap(),
             FractionalScale::ONE,
             &output_color,
+            None,
         )
         .unwrap();
 
@@ -20624,6 +20716,7 @@ mod presentation_timing_tests {
             RectI::new(0, 0, 100, 100).unwrap(),
             FractionalScale::ONE,
             &srgb,
+            None,
         )
         .is_none());
 
@@ -20643,6 +20736,7 @@ mod presentation_timing_tests {
             RectI::new(0, 0, 100, 100).unwrap(),
             FractionalScale::ONE,
             &srgb,
+            None,
         )
         .is_some());
     }
@@ -20715,6 +20809,7 @@ mod presentation_timing_tests {
             RectI::new(0, 0, 100, 100).unwrap(),
             FractionalScale::ONE,
             &output_color,
+            None,
         );
 
         assert!(request.is_none());
@@ -21116,6 +21211,7 @@ mod presentation_timing_tests {
             &manager.srgb_gamma22(),
             Some(&manager.windows_scrgb()),
             crate::color::RenderIntent::Perceptual,
+            None,
         )
         .transform()
         .map(std::rc::Rc::new);
@@ -21236,6 +21332,7 @@ mod presentation_timing_tests {
             FractionalScale::ONE,
             Some(&output_color),
             true,
+            None,
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
@@ -21265,6 +21362,7 @@ mod presentation_timing_tests {
             FractionalScale::ONE,
             Some(&output_color),
             true,
+            None,
             false,
             |_| None,
             |_, _| None,
@@ -21296,6 +21394,7 @@ mod presentation_timing_tests {
             FractionalScale::ONE,
             Some(&output_color),
             false,
+            None,
             false,
             |_| Some(surface_rev),
             |_, _| Some(crate::render::inert_texture()),
@@ -21328,6 +21427,7 @@ mod presentation_timing_tests {
             FractionalScale::ONE,
             Some(&output_color),
             true,
+            None,
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
@@ -21404,6 +21504,7 @@ mod presentation_timing_tests {
             FractionalScale::ONE,
             Some(&output_color),
             true,
+            None,
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
