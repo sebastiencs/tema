@@ -3063,9 +3063,10 @@ struct PauseResetPlan {
     /// Optional non-modeset fallback (`VRR_ENABLED`, `GAMMA_LUT`, `DEGAMMA_LUT`, `CTM`) used only
     /// if `full` needed `ALLOW_MODESET` and failed with a non-permission error.
     nonmodeset_fallback: Option<TaggedAtomicModeReq>,
+    nonmodeset_flags: control::AtomicCommitFlags,
 }
 
-fn output_pause_reset_plan(in_use: &ConnectorInUse) -> Option<PauseResetPlan> {
+fn output_pause_reset_plan(in_use: &ConnectorInUse, blocking: bool) -> Option<PauseResetPlan> {
     let mut nonmodeset = TaggedAtomicModeReq::new();
     let mut has_nonmodeset = false;
     if let Some(vrr_prop) = in_use.crtc.vrr_enabled_prop {
@@ -3101,14 +3102,19 @@ fn output_pause_reset_plan(in_use: &ConnectorInUse) -> Option<PauseResetPlan> {
         return None;
     }
 
-    let full_flags = if has_modeset {
-        control::AtomicCommitFlags::NONBLOCK | control::AtomicCommitFlags::ALLOW_MODESET
+    let nonmodeset_flags = if blocking {
+        control::AtomicCommitFlags::empty()
     } else {
         control::AtomicCommitFlags::NONBLOCK
     };
+    let full_flags = if has_modeset {
+        nonmodeset_flags | control::AtomicCommitFlags::ALLOW_MODESET
+    } else {
+        nonmodeset_flags
+    };
     let nonmodeset_fallback = (has_modeset && has_nonmodeset).then_some(nonmodeset);
 
-    Some(PauseResetPlan { full, full_flags, nonmodeset_fallback })
+    Some(PauseResetPlan { full, full_flags, nonmodeset_fallback, nonmodeset_flags })
 }
 
 fn color_matrix_fixed_point(value: f32) -> u64 {
@@ -4890,40 +4896,62 @@ impl Drm {
             .map_err(|error| format!("{error:?}"))
     }
 
-    fn best_effort_reset_outputs_for_pause(&mut self) {
+    fn commit_pause_reset_plan(&self, output: &DrmOutput, blocking: bool) {
+        if output.unplugged || output.layout_disabled || !output.crtc_powered {
+            return;
+        }
+        let Some(plan) = output_pause_reset_plan(&output.in_use, blocking) else {
+            return;
+        };
+        if let Err(err) = self.fd.atomic_commit_tagged(plan.full_flags, plan.full, 0) {
+            log::debug!(
+                "best-effort pause reset failed for {}: {err:?}",
+                output.in_use.connector.interface_name
+            );
+            let permission_denied = matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM));
+            if !permission_denied {
+                if let Some(fallback) = plan.nonmodeset_fallback {
+                    if let Err(fallback_err) =
+                        self.fd
+                            .atomic_commit_tagged(plan.nonmodeset_flags, fallback, 0)
+                    {
+                        log::debug!(
+                            "best-effort non-modeset pause fallback failed for {}: {fallback_err:?}",
+                            output.in_use.connector.interface_name
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn arm_outputs_for_restore(&mut self) {
         for output in self.outputs.values_mut() {
             output.committed_vrr_enabled = None;
             output.programmed_hdr = None;
             output
                 .color_state
                 .arm_for_crtc_properties(&output.in_use.crtc.color);
-            if output.unplugged || output.layout_disabled || !output.crtc_powered {
-                continue;
-            }
-            if let Some(plan) = output_pause_reset_plan(&output.in_use) {
-                if let Err(err) = self.fd.atomic_commit_tagged(plan.full_flags, plan.full, 0) {
-                    log::debug!(
-                        "best-effort pause reset failed for {}: {err:?}",
-                        output.in_use.connector.interface_name
-                    );
-                    let permission_denied =
-                        matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM));
-                    if !permission_denied {
-                        if let Some(fallback) = plan.nonmodeset_fallback {
-                            if let Err(fallback_err) = self.fd.atomic_commit_tagged(
-                                control::AtomicCommitFlags::NONBLOCK,
-                                fallback,
-                                0,
-                            ) {
-                                log::debug!(
-                                    "best-effort non-modeset pause fallback failed for {}: {fallback_err:?}",
-                                    output.in_use.connector.interface_name
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+        }
+    }
+
+    fn best_effort_reset_outputs_for_pause(&mut self) {
+        self.arm_outputs_for_restore();
+        for output in self.outputs.values() {
+            self.commit_pause_reset_plan(output, false);
+        }
+    }
+
+    /// Synchronously reset CRTC color/VRR/HDR properties before asking logind to switch VTs.
+    ///
+    /// Logind drops DRM master before delivering `PauseDevice`, so clearing `CTM`, LUTs, VRR, and
+    /// HDR here is the last point where we still hold DRM master. We intentionally do not re-arm
+    /// `color_state` yet so any frame presented before `PauseDevice` arrives does not re-apply
+    /// `CTM`; `best_effort_reset_outputs_for_pause` (on pause) or
+    /// `rearm_outputs_after_vt_switch_error` (on `SwitchTo` error) re-arms them.
+    fn best_effort_reset_outputs_for_vt_switch(&self) {
+        for output in self.outputs.values() {
+            self.commit_pause_reset_plan(output, true);
         }
     }
 
@@ -11755,6 +11783,23 @@ pub(crate) fn quiesce_backend(state: &mut State, dispatcher: &mut Dispatcher, dr
     if let Some(drm) = state.drm.try_get_mut(drm_id) {
         drm.best_effort_reset_outputs_for_pause();
     }
+}
+
+pub(crate) fn reset_outputs_for_vt_switch(state: &State) {
+    for (_, drm) in state.drm.iter() {
+        drm.best_effort_reset_outputs_for_vt_switch();
+    }
+}
+
+pub(crate) fn rearm_outputs_after_vt_switch_error(state: &mut State, dispatcher: &mut Dispatcher) {
+    let drm_ids: Vec<DrmId> = state.drm.iter().map(|(id, _)| id).collect();
+    for drm_id in drm_ids {
+        if let Some(drm) = state.drm.try_get_mut(drm_id) {
+            drm.arm_outputs_for_restore();
+        }
+    }
+    let output_ids: Vec<OutputId> = state.outputs.iter().map(|(id, _)| id).collect();
+    request_outputs(state, output_ids, dispatcher);
 }
 
 pub(crate) fn quiesce_output(
@@ -22881,7 +22926,8 @@ mod crtc_assignment_tests {
         };
 
         // 1. Returns None when no resettable properties exist.
-        assert!(output_pause_reset_plan(&make_in_use()).is_none());
+        assert!(output_pause_reset_plan(&make_in_use(), false).is_none());
+        assert!(output_pause_reset_plan(&make_in_use(), true).is_none());
 
         // 2. NONBLOCK only and no fallback when only non-modeset properties exist.
         let mut nonmodeset_only = make_in_use();
@@ -22892,13 +22938,21 @@ mod crtc_assignment_tests {
             degamma_lut: Some(prop(965)),
             ctm: Some(prop(966)),
         };
-        let plan = output_pause_reset_plan(&nonmodeset_only).expect("non-modeset plan expected");
+        let plan =
+            output_pause_reset_plan(&nonmodeset_only, false).expect("non-modeset plan expected");
         assert_eq!(plan.full_flags, AtomicCommitFlags::NONBLOCK);
+        assert_eq!(plan.nonmodeset_flags, AtomicCommitFlags::NONBLOCK);
         assert!(plan.nonmodeset_fallback.is_none());
         assert_eq!(req_prop_value(&plan.full, 40, 963), Some(0));
         assert_eq!(req_prop_value(&plan.full, 40, 964), Some(0));
         assert_eq!(req_prop_value(&plan.full, 40, 965), Some(0));
         assert_eq!(req_prop_value(&plan.full, 40, 966), Some(0));
+
+        let blocking_plan = output_pause_reset_plan(&nonmodeset_only, true)
+            .expect("blocking non-modeset plan expected");
+        assert_eq!(blocking_plan.full_flags, AtomicCommitFlags::empty());
+        assert_eq!(blocking_plan.nonmodeset_flags, AtomicCommitFlags::empty());
+        assert!(blocking_plan.nonmodeset_fallback.is_none());
 
         // 3. NONBLOCK | ALLOW_MODESET and nonmodeset_fallback == Some(...) when both exist.
         let mut both = nonmodeset_only;
@@ -22909,8 +22963,9 @@ mod crtc_assignment_tests {
             bt2020_rgb: 9,
             metadata: prop(968),
         });
-        let plan = output_pause_reset_plan(&both).expect("combined plan expected");
+        let plan = output_pause_reset_plan(&both, false).expect("combined plan expected");
         assert_eq!(plan.full_flags, AtomicCommitFlags::NONBLOCK | AtomicCommitFlags::ALLOW_MODESET);
+        assert_eq!(plan.nonmodeset_flags, AtomicCommitFlags::NONBLOCK);
         assert_eq!(req_prop_value(&plan.full, 40, 963), Some(0));
         assert_eq!(req_prop_value(&plan.full, 40, 964), Some(0));
         assert_eq!(req_prop_value(&plan.full, 40, 965), Some(0));
@@ -22930,6 +22985,12 @@ mod crtc_assignment_tests {
         assert_eq!(req_prop_value(fallback, 7, 967), None);
         assert_eq!(req_prop_value(fallback, 7, 968), None);
 
+        let blocking_both =
+            output_pause_reset_plan(&both, true).expect("blocking combined plan expected");
+        assert_eq!(blocking_both.full_flags, AtomicCommitFlags::ALLOW_MODESET);
+        assert_eq!(blocking_both.nonmodeset_flags, AtomicCommitFlags::empty());
+        assert!(blocking_both.nonmodeset_fallback.is_some());
+
         // 4. NONBLOCK | ALLOW_MODESET and nonmodeset_fallback == None when only modeset props exist.
         let mut modeset_only = make_in_use();
         modeset_only.connector.max_bpc =
@@ -22940,7 +23001,8 @@ mod crtc_assignment_tests {
             bt2020_rgb: 9,
             metadata: prop(968),
         });
-        let plan = output_pause_reset_plan(&modeset_only).expect("modeset-only plan expected");
+        let plan =
+            output_pause_reset_plan(&modeset_only, false).expect("modeset-only plan expected");
         assert_eq!(plan.full_flags, AtomicCommitFlags::NONBLOCK | AtomicCommitFlags::ALLOW_MODESET);
         assert!(plan.nonmodeset_fallback.is_none());
         assert_eq!(req_prop_value(&plan.full, 7, 962), Some(10));

@@ -74,6 +74,7 @@ enum Pending {
     SubscribeSessionSignals,
     GetLoginOwner,
     GetSessionActive,
+    GetSessionVt,
     SwitchVt { vt: u32 },
 }
 
@@ -103,6 +104,8 @@ pub struct Dbus {
     /// Unique name of the connection that owns `org.freedesktop.login1`. Signals
     /// from any other sender are dropped. `None` until the bus has answered.
     login_owner: Option<String>,
+    /// VT number of this logind session (`VTNr`), once queried.
+    session_vt: Option<u32>,
 }
 
 fn session_ownership_lost(error_name: Option<&str>) -> bool {
@@ -492,6 +495,7 @@ pub fn init() -> Result<Dbus, DbusError> {
         took_control,
         released_control: false,
         login_owner: None,
+        session_vt: None,
     })
 }
 
@@ -576,6 +580,17 @@ impl Dbus {
                             log::warn!("session Active reply is missing its value");
                         }
                     }
+                    Pending::GetSessionVt => {
+                        if let [Variant(value)] = msg.get_body() {
+                            if let Uint32(vt) = value.as_ref() {
+                                self.session_vt = (*vt > 0).then_some(*vt);
+                            } else {
+                                log::warn!("session VTNr property is not a uint32");
+                            }
+                        } else {
+                            log::warn!("session VTNr reply is missing its value");
+                        }
+                    }
                     Pending::SwitchVt { .. } => {}
                 }
             }
@@ -602,6 +617,7 @@ impl Dbus {
                         }
                         Some(Pending::SwitchVt { vt }) => {
                             log::warn!("could not switch to VT {vt}: {error_name:?}");
+                            crate::drm::rearm_outputs_after_vt_switch_error(state, dispatcher);
                         }
                         pending => {
                             log::warn!("dbus error pending={pending:?} name={error_name:?}");
@@ -901,11 +917,16 @@ impl Dbus {
         }
     }
 
-    fn switch_vt(&mut self, vt: u32, dispatcher: &mut Dispatcher) {
+    fn switch_vt(&mut self, state: &State, vt: u32, dispatcher: &mut Dispatcher) {
         if !self.took_control || self.released_control {
             log::debug!("not switching to VT {vt}: session control is not held");
             return;
         }
+        if self.session_vt == Some(vt) {
+            log::debug!("already on VT {vt}; ignoring switch request");
+            return;
+        }
+        crate::drm::reset_outputs_for_vt_switch(state);
         let mut msg = make_method_call(MethodCallParams {
             destination: "org.freedesktop.login1".into(),
             object_path: self.seat_path.as_str().into(),
@@ -1054,6 +1075,17 @@ impl Dbus {
         self.send_message(msg, Pending::GetSessionActive, dispatcher);
     }
 
+    fn request_session_vt(&mut self, dispatcher: &mut Dispatcher) {
+        let mut msg = make_get(GetParams {
+            destination: "org.freedesktop.login1".into(),
+            object_path: self.session_path.as_str().into(),
+            interface: "org.freedesktop.login1.Session".into(),
+            property: "VTNr",
+        });
+        msg.set_serial(self.next_serial().as_u32());
+        self.send_message(msg, Pending::GetSessionVt, dispatcher);
+    }
+
     fn release_device(&mut self, devnum: libc::dev_t) {
         if !matches!(
             self.devices.get(&devnum).map(|lease| lease.phase),
@@ -1162,6 +1194,7 @@ impl Model for Dbus {
                 self.track_login_owner(dispatcher);
                 self.subscribe_session_signals(dispatcher);
                 self.request_session_active(dispatcher);
+                self.request_session_vt(dispatcher);
             }
             TakeDevice { devnum } => {
                 let serial = self.take_device(devnum, dispatcher);
@@ -1175,7 +1208,7 @@ impl Model for Dbus {
             MsgReceived { msg, fds } => self.handle_message(state, msg, fds, dispatcher),
             DevicePauseQuiesced { devnum } => self.finish_device_pause(devnum, dispatcher),
             SetLockedHint { locked } => self.set_locked_hint(locked, dispatcher),
-            SwitchVt { vt } => self.switch_vt(vt, dispatcher),
+            SwitchVt { vt } => self.switch_vt(state, vt, dispatcher),
             PauseAckFinished { devnum, error } => {
                 if let Some(error) = error {
                     isolate_session_fault(
@@ -1478,6 +1511,7 @@ mod session_release_tests {
                 took_control: true,
                 released_control: false,
                 login_owner: Some(LOGIN_OWNER.into()),
+                session_vt: None,
             },
             peer,
         )
@@ -1850,6 +1884,40 @@ mod session_release_tests {
             .expect("skip");
         assert!(write_buffers(&dispatcher).is_empty());
         assert!(session.pending.is_empty());
+    }
+
+    #[test]
+    fn switch_vt_to_current_vt_is_skipped() {
+        use dbus_message_parser::{message::Message, value::Value};
+
+        let mut session = dbus_for_tests();
+        let mut state = crate::test_support::state_for_tests();
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        let mut call = Message::method_call(
+            "org.freedesktop.login1".try_into().unwrap(),
+            "/org/freedesktop/login1/session/self".try_into().unwrap(),
+            "org.freedesktop.DBus.Properties".try_into().unwrap(),
+            "Get".try_into().unwrap(),
+        );
+        call.set_serial(9);
+        session
+            .pending
+            .insert(super::DbusSerial(9), super::Pending::GetSessionVt);
+        let mut reply = call.method_return().unwrap();
+        reply.add_value(Value::Variant(Box::new(Value::Uint32(2))));
+        session.handle_message(&mut state, reply, Vec::new(), &mut dispatcher);
+        assert_eq!(session.session_vt, Some(2));
+
+        session
+            .process(&mut state, super::DbusAction::SwitchVt { vt: 2 }, &mut dispatcher)
+            .expect("skip current vt");
+        assert!(write_buffers(&dispatcher).is_empty());
+        assert!(session.pending.is_empty());
+
+        session
+            .process(&mut state, super::DbusAction::SwitchVt { vt: 1 }, &mut dispatcher)
+            .expect("switch to other vt");
+        assert_eq!(write_buffers(&dispatcher).len(), 1);
     }
 
     #[test]
