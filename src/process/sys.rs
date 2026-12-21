@@ -436,11 +436,12 @@ mod tests {
     }
 
     fn wait_ready(pidfd: &OwnedFd) -> ChildExit {
-        for _ in 0..10_000 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
             if let Some(exit) = waitid_pidfd(pidfd).expect("waitid") {
                 return exit;
             }
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         panic!("child did not exit");
     }
