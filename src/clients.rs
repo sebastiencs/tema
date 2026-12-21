@@ -36,7 +36,7 @@ use crate::{
         ZwpTextInputV3Id, ZxdgOutputV1Id,
     },
     region::RectI,
-    runner::{Dispatcher, Model, ModelAction, ModelInstanceId, Redispatcher},
+    runner::{Dispatcher, Model, ModelAction, ModelInstanceId, Phase, Redispatcher},
     scene::visibility::root_has_protocol_visibility,
     seat::SeatClientEvent,
     security_context::SecurityContextMetadata,
@@ -299,7 +299,21 @@ pub enum ClientManagerAction {
     Stop,
 }
 
-impl ModelAction for ClientManagerAction {}
+impl ModelAction for ClientManagerAction {
+    fn phase(&self) -> Phase {
+        match self {
+            Self::PublishWorkspaceStateChanged { .. }
+            | Self::WorkspaceStateChanged
+            | Self::TiledResizeStep { .. }
+            | Self::LayerShellLayoutChanged => Phase::Layout,
+            _ => Phase::EventHandling,
+        }
+    }
+
+    fn coalesce(&self) -> bool {
+        matches!(self, Self::WorkspaceStateChanged | Self::LayerShellLayoutChanged)
+    }
+}
 
 impl ClientManager {
     pub fn new() -> Result<Box<Self>, SocketBindError> {
@@ -1370,7 +1384,26 @@ pub enum ClientAction {
     },
 }
 
-impl ModelAction for ClientAction {}
+impl ModelAction for ClientAction {
+    fn phase(&self) -> Phase {
+        match self {
+            Self::WorkspaceStateChanged
+            | Self::RefreshLayerSurfaces
+            | Self::ReconfigureToplevelsForRoots { .. }
+            | Self::FlushCommitQueues
+            | Self::FlushDeferredResizeConfigure { .. } => Phase::Layout,
+            Self::Flush => Phase::Flush,
+            _ => Phase::EventHandling,
+        }
+    }
+
+    fn coalesce(&self) -> bool {
+        matches!(
+            self,
+            Self::WorkspaceStateChanged | Self::RefreshLayerSurfaces | Self::FlushCommitQueues
+        )
+    }
+}
 
 #[derive(Debug)]
 pub enum DataControlSourceEvent {
@@ -9019,5 +9052,189 @@ mod client_object_entry_dispatch_tests {
 
         assert_eq!(surface.rref(&state).idle_inhibitors(), &[inhibitor]);
         assert_eq!(state.idle_inhibitors, vec![inhibitor]);
+    }
+}
+
+#[cfg(test)]
+mod phase_routing_tests {
+    use {
+        super::{ClientAction, ClientId, ClientManagerAction, Resolved},
+        crate::{
+            protocol_generated::{WlSurfaceId, XdgToplevelId},
+            runner::{Dispatcher, Phase},
+            seat::SeatClientEvent,
+            seats::SeatId,
+            state::{ObjectId, OutputId},
+        },
+    };
+
+    #[test]
+    fn workspace_state_changed_coalesces_in_layout_phase() {
+        let mut dispatcher = Dispatcher::default();
+
+        dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
+        dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
+        dispatcher.dispatch(ClientManagerAction::WorkspaceStateChanged);
+
+        assert_eq!(
+            dispatcher.test_count_queued_action::<ClientManagerAction>(|a| {
+                matches!(a, ClientManagerAction::WorkspaceStateChanged)
+            }),
+            1
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<ClientManagerAction>(|a| {
+                matches!(a, ClientManagerAction::WorkspaceStateChanged)
+            }),
+            Some(Phase::Layout)
+        );
+
+        dispatcher.dispatch(ClientManagerAction::LayerShellLayoutChanged);
+        dispatcher.dispatch(ClientManagerAction::LayerShellLayoutChanged);
+
+        assert_eq!(
+            dispatcher.test_count_queued_action::<ClientManagerAction>(|a| {
+                matches!(a, ClientManagerAction::LayerShellLayoutChanged)
+            }),
+            1
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<ClientManagerAction>(|a| {
+                matches!(a, ClientManagerAction::LayerShellLayoutChanged)
+            }),
+            Some(Phase::Layout)
+        );
+        assert_eq!(
+            dispatcher.test_queued_positions::<ClientManagerAction>(|a| {
+                matches!(a, ClientManagerAction::WorkspaceStateChanged)
+            }),
+            vec![0]
+        );
+        assert_eq!(
+            dispatcher.test_queued_positions::<ClientManagerAction>(|a| {
+                matches!(a, ClientManagerAction::LayerShellLayoutChanged)
+            }),
+            vec![1]
+        );
+
+        dispatcher.dispatch(ClientManagerAction::PublishWorkspaceStateChanged {
+            affected_outputs: vec![OutputId::from_parts(1, 0)],
+        });
+        dispatcher.dispatch(ClientManagerAction::TiledResizeStep { roots: Vec::new() });
+        dispatcher.dispatch(ClientManagerAction::Close { id: ClientId::from_raw(1) });
+        assert_eq!(
+            dispatcher.test_queued_phase::<ClientManagerAction>(|a| {
+                matches!(a, ClientManagerAction::PublishWorkspaceStateChanged { .. })
+            }),
+            Some(Phase::Layout)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<ClientManagerAction>(|a| {
+                matches!(a, ClientManagerAction::TiledResizeStep { .. })
+            }),
+            Some(Phase::Layout)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<ClientManagerAction>(|a| {
+                matches!(a, ClientManagerAction::Close { .. })
+            }),
+            Some(Phase::EventHandling)
+        );
+    }
+
+    #[test]
+    fn client_layout_and_flush_actions_route_to_expected_phases() {
+        let mut dispatcher = Dispatcher::default();
+        let client1 = ClientId::from_raw(1);
+        let client2 = ClientId::from_raw(2);
+        let root1 = Resolved::new(client1, WlSurfaceId::from(1u32), ObjectId::from(1usize));
+        let toplevel1 = Resolved::new(client1, XdgToplevelId::from(2u32), ObjectId::from(2usize));
+
+        dispatcher.dispatch_to(client1, ClientAction::Flush);
+        dispatcher.dispatch_to(client1, ClientAction::WorkspaceStateChanged);
+        dispatcher.dispatch_to(client1, ClientAction::WorkspaceStateChanged);
+        dispatcher.dispatch_to(client2, ClientAction::WorkspaceStateChanged);
+        dispatcher.dispatch_to(client1, ClientAction::RefreshLayerSurfaces);
+        dispatcher.dispatch_to(client1, ClientAction::RefreshLayerSurfaces);
+        dispatcher.dispatch_to(client2, ClientAction::RefreshLayerSurfaces);
+        dispatcher.dispatch_to(client1, ClientAction::FlushCommitQueues);
+        dispatcher.dispatch_to(client1, ClientAction::FlushCommitQueues);
+        dispatcher.dispatch_to(client2, ClientAction::FlushCommitQueues);
+        dispatcher.dispatch_to(
+            client1,
+            ClientAction::ReconfigureToplevelsForRoots { roots: vec![root1] },
+        );
+        dispatcher.dispatch_to(
+            client1,
+            ClientAction::FlushDeferredResizeConfigure { xdg_toplevel: toplevel1 },
+        );
+        dispatcher.dispatch_to(client1, ClientAction::Close);
+        dispatcher.dispatch_to(
+            client1,
+            ClientAction::SeatEvent {
+                seat: SeatId::from_raw(1),
+                event: SeatClientEvent::PointerFrame,
+            },
+        );
+
+        assert_eq!(
+            dispatcher.test_queued_phase::<ClientAction>(|a| matches!(a, ClientAction::Close)),
+            Some(Phase::EventHandling)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<ClientAction>(|a| {
+                matches!(a, ClientAction::SeatEvent { .. })
+            }),
+            Some(Phase::EventHandling)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<ClientAction>(|a| {
+                matches!(a, ClientAction::WorkspaceStateChanged)
+            }),
+            Some(Phase::Layout)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<ClientAction>(|a| {
+                matches!(a, ClientAction::RefreshLayerSurfaces)
+            }),
+            Some(Phase::Layout)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<ClientAction>(|a| {
+                matches!(a, ClientAction::FlushCommitQueues)
+            }),
+            Some(Phase::Layout)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<ClientAction>(|a| {
+                matches!(a, ClientAction::ReconfigureToplevelsForRoots { .. })
+            }),
+            Some(Phase::Layout)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<ClientAction>(|a| {
+                matches!(a, ClientAction::FlushDeferredResizeConfigure { .. })
+            }),
+            Some(Phase::Layout)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<ClientAction>(|a| matches!(a, ClientAction::Flush)),
+            Some(Phase::Flush)
+        );
+
+        for client_id in [client1, client2] {
+            let mut ws = 0;
+            let mut layers = 0;
+            let mut commits = 0;
+            dispatcher.test_matching_actions_for::<ClientAction, _>(client_id, |a| match a {
+                ClientAction::WorkspaceStateChanged => ws += 1,
+                ClientAction::RefreshLayerSurfaces => layers += 1,
+                ClientAction::FlushCommitQueues => commits += 1,
+                _ => {}
+            });
+            assert_eq!(ws, 1);
+            assert_eq!(layers, 1);
+            assert_eq!(commits, 1);
+        }
     }
 }

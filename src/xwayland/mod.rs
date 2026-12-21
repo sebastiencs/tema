@@ -153,7 +153,18 @@ pub(crate) enum XwaylandAction {
     SetEnabled(bool),
 }
 
-impl ModelAction for XwaylandAction {}
+impl ModelAction for XwaylandAction {
+    fn phase(&self) -> crate::runner::Phase {
+        match self {
+            Self::Reconfigure => crate::runner::Phase::Layout,
+            _ => crate::runner::Phase::EventHandling,
+        }
+    }
+
+    fn coalesce(&self) -> bool {
+        matches!(self, Self::Reconfigure)
+    }
+}
 
 impl Xwayland {
     pub(crate) fn new() -> Self {
@@ -776,6 +787,34 @@ mod tests {
         xwayland
             .process(&mut state, XwaylandAction::KeyboardFocus, &mut dispatcher)
             .unwrap();
+    }
+
+    #[test]
+    fn xwayland_reconfigure_coalesces_in_layout_phase() {
+        let mut dispatcher = Dispatcher::default();
+
+        dispatcher.dispatch(XwaylandAction::Reconfigure);
+        dispatcher.dispatch(XwaylandAction::Reconfigure);
+        dispatcher.dispatch(XwaylandAction::SetEnabled(true));
+
+        assert_eq!(
+            dispatcher.test_count_queued_action::<XwaylandAction>(|a| {
+                matches!(a, XwaylandAction::Reconfigure)
+            }),
+            1
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<XwaylandAction>(|a| {
+                matches!(a, XwaylandAction::Reconfigure)
+            }),
+            Some(crate::runner::Phase::Layout)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<XwaylandAction>(|a| {
+                matches!(a, XwaylandAction::SetEnabled(_))
+            }),
+            Some(crate::runner::Phase::EventHandling)
+        );
     }
 
     fn allocated_display(dispatcher: &Dispatcher) -> u32 {
