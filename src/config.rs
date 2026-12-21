@@ -665,6 +665,10 @@ enum ConfigWatchSlot {
     ResolvedTarget,
     /// Ancestor directory used to observe create/delete/rename of the config entry.
     ParentDirectory,
+    /// Ancestor directory of a symlink target when it lives in another directory,
+    /// so unlinking and recreating the target (e.g. during `git` or atomic saves)
+    /// still triggers a resync and reload.
+    TargetParentDirectory,
 }
 
 #[derive(Debug)]
@@ -996,6 +1000,20 @@ impl RuntimeConfig {
                     .with_context(|| format!("failed to read config file {}", path.display()));
             }
         };
+
+        let parsed: ConfigFile =
+            toml::from_str(&file).with_context(|| format!("failed to parse {}", path.display()))?;
+        Self::compile(path.to_path_buf(), parsed, xkb)
+    }
+
+    /// Strict loader for hot-reload: missing or momentarily empty/truncated files
+    /// fail so the running compositor keeps its last good config and keybindings.
+    fn reload_from_path(path: &Path, xkb: &Xkb) -> anyhow::Result<Self> {
+        let file = fs::read_to_string(path)
+            .with_context(|| format!("failed to read config file {}", path.display()))?;
+        if file.trim().is_empty() {
+            anyhow::bail!("config file {} is empty; keeping previous config", path.display());
+        }
 
         let parsed: ConfigFile =
             toml::from_str(&file).with_context(|| format!("failed to parse {}", path.display()))?;
@@ -1670,6 +1688,19 @@ impl ConfigWatcher {
             .insert(descriptor, ConfigWatchSlot::LogicalFile);
 
         if meta.file_type().is_symlink() {
+            if let Some(target_path) = symlink_target_path(config_path) {
+                if let Some(target_dir) = target_path.parent() {
+                    let target_parent = nearest_existing_directory(target_dir);
+                    if target_parent != parent_watch_path {
+                        if let Ok(descriptor) =
+                            self.inotify.watches().add(&target_parent, parent_mask)
+                        {
+                            self.watches
+                                .insert(descriptor, ConfigWatchSlot::TargetParentDirectory);
+                        }
+                    }
+                }
+            }
             if let Ok(canonical) = fs::canonicalize(config_path) {
                 if canonical != config_path {
                     let target_mask = WatchMask::MODIFY
@@ -1690,6 +1721,8 @@ impl ConfigWatcher {
     fn on_event(&mut self, state: &mut State, dispatcher: &mut Dispatcher) {
         let config_path = state.config.path().to_path_buf();
         let config_file_name = config_path.file_name().map(|name| name.to_owned());
+        let target_file_name = symlink_target_path(&config_path)
+            .and_then(|target| target.file_name().map(|name| name.to_owned()));
 
         let mut should_reload = false;
         let mut should_resync = false;
@@ -1738,6 +1771,15 @@ impl ConfigWatcher {
                                 if parent_directory_event_affects_config(
                                     &event,
                                     config_file_name.as_deref(),
+                                ) {
+                                    should_reload = true;
+                                    should_resync = true;
+                                }
+                            }
+                            ConfigWatchSlot::TargetParentDirectory => {
+                                if parent_directory_event_affects_config(
+                                    &event,
+                                    target_file_name.as_deref(),
                                 ) {
                                     should_reload = true;
                                     should_resync = true;
@@ -1828,7 +1870,7 @@ pub fn reload_from_disk(
     trigger: ReloadTrigger,
 ) -> anyhow::Result<bool> {
     let path = state.config.path().to_path_buf();
-    let mut next = RuntimeConfig::load_from_path(&path, &state.xkb)?;
+    let mut next = RuntimeConfig::reload_from_path(&path, &state.xkb)?;
     if next.general.renderer != state.config.general.renderer {
         log::warn!(
             "general.renderer is {requested} in {path} and the running renderer is {running}; restart the compositor to change it",
@@ -2779,6 +2821,17 @@ fn parent_directory_event_affects_config(
                     | EventMask::ATTRIB,
             )
         }
+    }
+}
+
+/// Resolve the immediate target path of a symlink (works even if the target is
+/// momentarily missing/unlinked).
+fn symlink_target_path(path: &Path) -> Option<PathBuf> {
+    let target = fs::read_link(path).ok()?;
+    if target.is_absolute() {
+        Some(target)
+    } else {
+        Some(path.parent()?.join(target))
     }
 }
 
@@ -4653,6 +4706,77 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&logical, &xkb).unwrap();
         let watcher = ConfigWatcher::new(&config);
+        assert_eq!(watcher.watch_slot_count(), 3);
+    }
+
+    #[test]
+    fn reload_keeps_last_good_config_when_file_is_missing_or_empty() {
+        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let path = temp_dir.to_path_buf().join("config.toml");
+        fs::write(
+            &path,
+            r#"
+            [general]
+            outer_gap = 12
+
+            [bindings]
+            "Super+Escape" = { action = "quit" }
+            "#,
+        )
+        .unwrap();
+
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
+        let mut state = state_for_tests_with_config(config);
+        let mut dispatcher = Dispatcher::default();
+
+        // Momentarily truncated/empty file must keep the last good config.
+        fs::write(&path, "   \n").unwrap();
+        assert!(
+            reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::AutomaticWatch).is_err()
+        );
+        assert_eq!(state.config.general.outer_gap, 12);
+        assert_eq!(state.config.bindings.len(), 1);
+
+        // Unlinked/missing file must also keep the last good config.
+        fs::remove_file(&path).unwrap();
+        assert!(
+            reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::AutomaticWatch).is_err()
+        );
+        assert!(
+            reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).is_err()
+        );
+        assert_eq!(state.config.general.outer_gap, 12);
+        assert_eq!(state.config.bindings.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_watcher_symlink_in_another_directory_watches_target_parent_across_unlink() {
+        use std::os::unix::fs::symlink;
+        let link_dir = mktemp::Temp::new_dir().unwrap();
+        let target_dir = mktemp::Temp::new_dir().unwrap();
+        let real = target_dir.to_path_buf().join("config.toml.example");
+        let logical = link_dir.to_path_buf().join("config.toml");
+        fs::write(
+            &real,
+            r#"
+            [bindings]
+            "Super+Escape" = { action = "quit" }
+            "#,
+        )
+        .unwrap();
+        symlink(&real, &logical).unwrap();
+
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::load_from_path(&logical, &xkb).unwrap();
+        let mut watcher = ConfigWatcher::new(&config);
+        // ParentDirectory + LogicalFile + TargetParentDirectory + ResolvedTarget
+        assert_eq!(watcher.watch_slot_count(), 4);
+
+        // Even while the symlink target is unlinked, TargetParentDirectory stays watched.
+        fs::remove_file(&real).unwrap();
+        watcher.sync_watches(&logical).unwrap();
         assert_eq!(watcher.watch_slot_count(), 3);
     }
 
