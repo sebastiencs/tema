@@ -759,14 +759,21 @@ pub(crate) fn tiled_drag_motion(
             Err(()) => Err(()),
         };
     }
-    // The pickup animation plays only while the pointer stays put. Motion samples the
-    // pointer-centered preview and warps to it, matching Hyprland's warpPositionSize.
+    // Follow the cursor smoothly while the pickup animation is still running,
+    // then track 1:1 once it settles.
     let root_pos = preview_root_for_pointer(
         state.seats[seat].pointer_pos,
         session.preview_size,
         session.frame_from_root,
     );
-    if place_grabbed_root_for_seat(state, dispatcher, seat, session.root_surface, root_pos) {
+    if place_root(
+        state,
+        dispatcher,
+        Some(seat),
+        session.root_surface,
+        root_pos,
+        RootPlacementMotion::Follow,
+    ) {
         Ok(())
     } else {
         Err(())
@@ -843,6 +850,12 @@ fn move_grabbed_root(
     }
 }
 
+#[derive(Clone, Copy)]
+enum RootPlacementMotion {
+    Warp,
+    Follow,
+}
+
 /// Move `root_surface` to `root_pos`.
 ///
 /// Returns false when the root is already grabbed. Callers that own an interactive grab abort
@@ -853,7 +866,7 @@ pub(crate) fn place_grabbed_root(
     root_surface: Resolved<WlSurfaceId>,
     root_pos: (i32, i32),
 ) -> bool {
-    place_root(state, dispatcher, None, root_surface, root_pos)
+    place_root(state, dispatcher, None, root_surface, root_pos, RootPlacementMotion::Warp)
 }
 
 /// Like `place_grabbed_root`, redrawing `seat`'s output when the root has no
@@ -865,7 +878,7 @@ pub(crate) fn place_grabbed_root_for_seat(
     root_surface: Resolved<WlSurfaceId>,
     root_pos: (i32, i32),
 ) -> bool {
-    place_root(state, dispatcher, Some(seat), root_surface, root_pos)
+    place_root(state, dispatcher, Some(seat), root_surface, root_pos, RootPlacementMotion::Warp)
 }
 
 fn place_root(
@@ -874,6 +887,7 @@ fn place_root(
     seat: Option<crate::seats::SeatId>,
     root_surface: Resolved<WlSurfaceId>,
     root_pos: (i32, i32),
+    motion: RootPlacementMotion,
 ) -> bool {
     let old_bounds = interactive_damage_rect(state, root_surface);
     if !state.set_root_surface_position(root_surface, root_pos) {
@@ -881,8 +895,13 @@ fn place_root(
     }
     note_root_position(state, dispatcher, root_surface);
     if let Some(window) = state.window_for_root(root_surface) {
-        state
-            .sync_window_geometry_goal(window, crate::visual_animation::WindowGeometryMotion::Warp);
+        match motion {
+            RootPlacementMotion::Warp => state.sync_window_geometry_goal(
+                window,
+                crate::visual_animation::WindowGeometryMotion::Warp,
+            ),
+            RootPlacementMotion::Follow => state.follow_window_geometry_position(window),
+        }
     }
     let new_bounds = interactive_damage_rect(state, root_surface);
     dispatch_client_action(

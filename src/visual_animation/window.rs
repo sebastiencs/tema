@@ -565,6 +565,36 @@ impl WindowGeometryAnimation {
         self.pending = Some(PendingGeometry { rect, motion });
     }
 
+    /// Follow a moving drag target without cancelling or restarting an in-flight
+    /// pickup animation.
+    ///
+    /// - If a goal is still pending (before the first frame pump), updates its
+    ///   position in place.
+    /// - If the animation is still active, updates `position.goal_x/y` in place
+    ///   without resetting the clock (leaving `size` untouched).
+    /// - Once settled (or unarmed), snaps both axes (`Warp`) for 1:1 tracking.
+    pub fn follow_position(&mut self, rect: RectI) {
+        if rect.width <= 0 || rect.height <= 0 {
+            return;
+        }
+        if let Some(pending) = self.pending.as_mut() {
+            pending.rect.x = rect.x;
+            pending.rect.y = rect.y;
+            return;
+        }
+        if self.armed && self.is_active() {
+            let goal = WindowBox::from_rect(rect);
+            if self.position.active {
+                self.position.goal_x = goal.x;
+                self.position.goal_y = goal.y;
+            } else {
+                self.position.warp(goal.x, goal.y);
+            }
+            return;
+        }
+        self.set_goal(rect, WindowGeometryMotion::Warp);
+    }
+
     /// Synchronize a client-committed floating rect:
     /// - If settled away from `committed`, snaps synchronously (`Warp`).
     /// - If a goal is still pending (e.g. unstarted `opening_pose`), updates `pending.rect` in place.
@@ -1336,5 +1366,46 @@ mod tests {
         assert!(!opening.is_active());
         assert!(!opening.has_pending());
         assert_eq!(opening.visual_rect(), Some(later));
+    }
+
+    #[test]
+    fn follow_position_updates_pending_and_active_goal_without_restarting_clock_then_warps() {
+        let t0 = Instant::now();
+        let timing = linear(200);
+        let start = rect(0, 0, 200, 100);
+        let pickup = rect(100, 0, 200, 100);
+        let moved_before_frame = rect(120, 0, 200, 100);
+        let moved_mid_flight = rect(200, 0, 200, 100);
+        let moved_after_settle = rect(260, 40, 200, 100);
+
+        let mut anim = WindowGeometryAnimation::unarmed();
+        anim.set_goal(start, WindowGeometryMotion::Warp);
+        anim.set_goal(pickup, WindowGeometryMotion::Layout);
+
+        // Jitter before the first frame pump updates the pending goal without warping.
+        anim.follow_position(moved_before_frame);
+        assert!(anim.has_pending());
+        assert_eq!(anim.goal_rect(), Some(moved_before_frame));
+        assert_eq!(anim.visual_rect(), Some(start));
+
+        // First frame starts the animation at t0; halfway through, follow_position
+        // updates the goal in place without restarting the 200ms clock.
+        anim.advance(t0, timing, timing);
+        anim.advance(t0 + Duration::from_millis(100), timing, timing);
+        assert_eq!(anim.visual_rect().unwrap().x, 60);
+
+        anim.follow_position(moved_mid_flight);
+        assert!(anim.is_active());
+        assert_eq!(anim.goal_rect(), Some(moved_mid_flight));
+
+        // At t0 + 200ms (the original end time), the animation settles at moved_mid_flight.
+        anim.advance(t0 + Duration::from_millis(200), timing, timing);
+        assert!(!anim.is_active());
+        assert_eq!(anim.visual_rect(), Some(moved_mid_flight));
+
+        // Once settled, follow_position warps immediately for 1:1 tracking.
+        anim.follow_position(moved_after_settle);
+        assert!(!anim.is_active());
+        assert_eq!(anim.visual_rect(), Some(moved_after_settle));
     }
 }

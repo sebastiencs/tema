@@ -2718,6 +2718,25 @@ impl State {
             .set_goal(geometry.layout_rect_global, motion);
     }
 
+    /// Follow a moving drag target without cancelling an in-flight pickup animation.
+    pub(crate) fn follow_window_geometry_position(&mut self, window: WindowId) {
+        let Some(surface) = self.window_root_surface(window) else {
+            return;
+        };
+        if self.managed_window_state(window).is_none() {
+            return;
+        }
+        let Some(geometry) = self.ensure_root_geometry_fresh(surface) else {
+            return;
+        };
+        let Some(managed) = self.managed_window_state_mut(window) else {
+            return;
+        };
+        managed
+            .geometry_animation
+            .follow_position(geometry.layout_rect_global);
+    }
+
     /// Snap a settled floating window to its committed geometry.
     ///
     /// A floating window's size comes from its buffer, so nothing else

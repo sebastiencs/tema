@@ -7559,7 +7559,7 @@ mod xdg_seat_tests {
     }
 
     #[test]
-    fn tiled_drag_pickup_animates_until_the_pointer_moves() {
+    fn tiled_drag_pickup_follows_pointer_smoothly_then_warps_once_settled() {
         use std::time::{Duration, Instant};
 
         let mut state = state_for_tests();
@@ -7592,11 +7592,21 @@ mod xdg_seat_tests {
         let midway = window_visual(&state, window);
         assert!(midway.width < tile.width && midway.width > preview.width);
 
+        // Moving the pointer mid-pickup updates the goal without snapping immediately.
         let pointer = state.seats.seat0.pointer_pos;
         move_pointer_to(&mut state, &mut dispatcher, pointer.0 + 80.0, pointer.1, 150);
-        state.advance_visual_animations(Instant::now());
+        state.advance_visual_animations(now + Duration::from_millis(120));
+        let following = window_visual(&state, window);
+        assert_ne!(following, layout_rect(&state, window));
+        assert!(following.width > preview.width);
+
+        // Once the pickup animation settles, it reaches the moved target and
+        // subsequent motion tracks 1:1 immediately.
+        state.advance_visual_animations(now + Duration::from_secs(2));
         assert_eq!(window_visual(&state, window), layout_rect(&state, window));
-        assert_ne!(window_visual(&state, window), midway);
+
+        move_pointer_to(&mut state, &mut dispatcher, pointer.0 + 140.0, pointer.1, 160);
+        assert_eq!(window_visual(&state, window), layout_rect(&state, window));
     }
 
     #[test]
@@ -7707,19 +7717,23 @@ mod xdg_seat_tests {
             bounds.height,
         ));
         press_tiled_window(&mut state, &mut dispatcher, window);
-        move_pointer_to(
-            &mut state,
-            &mut dispatcher,
-            (bounds.x + bounds.width + bounds.width / 2) as f64,
-            (bounds.y + bounds.height / 2) as f64,
-            160,
-        );
-        state.advance_visual_animations(std::time::Instant::now());
-
+        let target_x = (bounds.x + bounds.width + bounds.width / 2) as f64;
+        let target_y = (bounds.y + bounds.height / 2) as f64;
+        move_pointer_to(&mut state, &mut dispatcher, target_x, target_y, 160);
+        let now = std::time::Instant::now();
+        // Motion during pickup updates the goal smoothly instead of snapping immediately.
+        state.advance_visual_animations(now);
+        assert_ne!(window_visual(&state, window), layout_rect(&state, window));
+        // Once the pickup animation finishes, the preview arrives on the neighbor output
+        // and subsequent motion tracks 1:1.
+        state.advance_visual_animations(now + std::time::Duration::from_secs(2));
         let visual = window_visual(&state, window);
         assert_eq!(visual, layout_rect(&state, window));
         assert!(visual.x + visual.width > bounds.x + bounds.width);
         assert_eq!(state.root_surface_workspace(root(&state, window)), Some(workspace));
+
+        move_pointer_to(&mut state, &mut dispatcher, target_x + 25.0, target_y, 170);
+        assert_eq!(window_visual(&state, window), layout_rect(&state, window));
     }
 
     #[test]
@@ -7788,6 +7802,7 @@ mod xdg_seat_tests {
         );
         move_pointer_to(&mut state, &mut dispatcher, pointer.0 + 90.0, pointer.1, 210);
         state.advance_visual_animations(now + std::time::Duration::from_millis(120));
+        state.advance_visual_animations(now + std::time::Duration::from_secs(2));
 
         let visual = window_visual(&state, window);
         assert_eq!(visual, layout_rect(&state, window));
