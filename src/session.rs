@@ -53,6 +53,7 @@ pub(crate) fn sample(state: &State, window: WindowId) -> Option<ToplevelRecord> 
     let fullscreen = state.window_is_fullscreen(window);
     let floating = match mode {
         ManagedWindowMode::Tiled => None,
+        ManagedWindowMode::TiledDragPreview { .. } => return None,
         ManagedWindowMode::Floating if fullscreen => {
             remembered.map(|saved| floating_from_remembered(saved, origin))
         }

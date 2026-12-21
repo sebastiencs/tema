@@ -1831,7 +1831,7 @@ fn sync_workspace_layout_candidates(
                     layout.insert_tiled(window);
                 }
             }
-            ManagedWindowMode::Floating => {
+            ManagedWindowMode::Floating | ManagedWindowMode::TiledDragPreview { .. } => {
                 if !layout.is_floating_window(window) {
                     layout.set_floating(window, true);
                 }

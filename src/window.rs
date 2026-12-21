@@ -896,7 +896,10 @@ mod tests {
         let (window, _, _) = destroyed_window(&mut state);
         assert!(!state.set_window_floating(window, true));
         assert!(!state.set_window_fullscreen(window, true));
-        assert!(!state.float_window_for_drag(window));
+        assert!(!state.float_window_for_drag(
+            window,
+            crate::region::RectI { x: 0, y: 0, width: 100, height: 100 },
+        ));
         assert!(!state.retile_window_after_drag(window));
         assert!(state.take_window_floating_restore(window).is_none());
     }

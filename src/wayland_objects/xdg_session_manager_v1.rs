@@ -381,7 +381,6 @@ mod tests {
                 resize_anchor: None,
                 floating_frame_origin: None,
                 tiled_content_basis: None,
-                drag_preview_frame: None,
                 urgent: false,
                 focus_animation: FocusVisualAnimation::settled(WindowVisualBase {
                     content_alpha: 255,

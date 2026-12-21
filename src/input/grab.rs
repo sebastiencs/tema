@@ -679,7 +679,7 @@ pub(crate) fn tiled_drag_pickup(
         .root_surface_workspace(root_surface)
         .and_then(|workspace_id| state.workspaces.try_get(workspace_id))
         .and_then(|workspace| workspace.layout.capture_tiled_drag_origin(window));
-    if !state.float_window_for_drag(window) {
+    if !state.float_window_for_drag(window, frame) {
         return Err(());
     }
     session.grab_geometry.root_pos = root_pos;

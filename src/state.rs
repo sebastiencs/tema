@@ -694,6 +694,20 @@ pub enum ManagedWindowMode {
     #[default]
     Tiled,
     Floating,
+    /// Temporarily removed from the tiling tree and rendered as a GPU-scaled
+    /// preview while the user drags a tiled window.
+    TiledDragPreview {
+        frame: RectI,
+    },
+}
+
+impl ManagedWindowMode {
+    pub fn drag_preview_frame(self) -> Option<RectI> {
+        match self {
+            Self::TiledDragPreview { frame } => Some(frame),
+            Self::Tiled | Self::Floating => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -727,12 +741,6 @@ pub struct ManagedWindowState {
     /// content size. `None` until that first happens, and cleared when the
     /// window leaves tiling or becomes fullscreen.
     pub tiled_content_basis: Option<RectI>,
-    /// Visual frame of a tiled window while it is being dragged as a GPU-scaled preview.
-    ///
-    /// While `Some`, geometry animation targets this frame instead of the client's 100%
-    /// logical layout rect, and floating settlement/commit snaps do not revert it to 100%.
-    /// Cleared when the window leaves the drag (retiled, floated explicitly, or fullscreened).
-    pub drag_preview_frame: Option<RectI>,
     /// Set when the window was activated without receiving keyboard focus.
     pub urgent: bool,
     pub focus_animation: FocusVisualAnimation,
@@ -1703,7 +1711,6 @@ impl State {
             resize_anchor: None,
             floating_frame_origin: None,
             tiled_content_basis: None,
-            drag_preview_frame: None,
             urgent: false,
             focus_animation: FocusVisualAnimation::settled(self.focus_visual_base(root)),
             lifecycle_animation: WindowLifecycleAnimation::idle(),
@@ -2722,22 +2729,25 @@ impl State {
         if self.managed_window_state(window).is_none() {
             return;
         }
-        if motion == WindowGeometryMotion::Warp {
-            if let Some(managed) = self.managed_window_state_mut(window) {
-                managed.hold_floating_layout = false;
-                managed.drag_preview_frame = None;
-            }
-        } else if let Some(preview) = self
+        if let Some(preview) = self
             .managed_window_state(window)
-            .and_then(|managed| managed.drag_preview_frame)
+            .and_then(|managed| managed.mode.drag_preview_frame())
         {
             let Some(managed) = self.managed_window_state_mut(window) else {
                 return;
             };
-            managed
-                .geometry_animation
-                .set_goal(preview, WindowGeometryMotion::Layout);
+            let goal_motion = if motion == WindowGeometryMotion::Warp {
+                WindowGeometryMotion::Warp
+            } else {
+                WindowGeometryMotion::Layout
+            };
+            managed.geometry_animation.set_goal(preview, goal_motion);
             return;
+        }
+        if motion == WindowGeometryMotion::Warp {
+            if let Some(managed) = self.managed_window_state_mut(window) {
+                managed.hold_floating_layout = false;
+            }
         } else if let Some(held) = self.held_floating_layout(window) {
             let Some(managed) = self.managed_window_state_mut(window) else {
                 return;
@@ -2760,7 +2770,7 @@ impl State {
 
     pub(crate) fn window_has_drag_preview(&self, window: WindowId) -> bool {
         self.managed_window_state(window)
-            .is_some_and(|managed| managed.drag_preview_frame.is_some())
+            .is_some_and(|managed| managed.mode.drag_preview_frame().is_some())
     }
 
     pub(crate) fn set_window_drag_preview_frame(
@@ -2772,7 +2782,7 @@ impl State {
         let Some(managed) = self.managed_window_state_mut(window) else {
             return;
         };
-        managed.drag_preview_frame = Some(frame);
+        managed.mode = ManagedWindowMode::TiledDragPreview { frame };
         managed.geometry_animation.set_goal(frame, motion);
     }
 
@@ -2781,7 +2791,7 @@ impl State {
         let Some(managed) = self.managed_window_state_mut(window) else {
             return;
         };
-        managed.drag_preview_frame = Some(frame);
+        managed.mode = ManagedWindowMode::TiledDragPreview { frame };
         managed.geometry_animation.follow_position(frame);
     }
 
@@ -2801,7 +2811,6 @@ impl State {
         if managed.mode != ManagedWindowMode::Floating
             || managed.fullscreen
             || managed.hold_floating_layout
-            || managed.drag_preview_frame.is_some()
         {
             return false;
         }
@@ -3800,8 +3809,7 @@ impl State {
                     && !geometry_active
                     && managed.mode == ManagedWindowMode::Floating
                     && !managed.fullscreen
-                    && !managed.hold_floating_layout
-                    && managed.drag_preview_frame.is_none();
+                    && !managed.hold_floating_layout;
                 has_active_animations |= managed.focus_animation.is_active()
                     || managed.lifecycle_animation.is_active()
                     || geometry_active;
@@ -4644,7 +4652,6 @@ impl State {
             managed.tiled_content_basis = None;
         }
         managed.mode = new_mode;
-        managed.drag_preview_frame = None;
         if !floating {
             managed.resize_anchor = None;
             managed.floating_frame_origin = None;
@@ -4693,7 +4700,7 @@ impl State {
 
     /// Removes a tiled window from the split tree without applying its remembered
     /// floating geometry. The drag preview supplies the temporary size and position.
-    pub fn float_window_for_drag(&mut self, window: WindowId) -> bool {
+    pub fn float_window_for_drag(&mut self, window: WindowId, frame: RectI) -> bool {
         if !self.window_is_tiled(window) {
             return false;
         }
@@ -4710,13 +4717,12 @@ impl State {
         let Some(managed) = self.managed_window_state_mut(window) else {
             return false;
         };
-        managed.mode = ManagedWindowMode::Floating;
+        managed.mode = ManagedWindowMode::TiledDragPreview { frame };
         managed.fullscreen = false;
         managed.tiled_content_basis = None;
         managed.floating_frame_origin = None;
         managed.restore_floating_state_on_next_configure = false;
         managed.hold_floating_layout = false;
-        managed.drag_preview_frame = None;
         if let Some(workspace) = self.workspaces.try_get_mut(workspace_id) {
             if workspace
                 .layout
@@ -4744,7 +4750,6 @@ impl State {
         managed.floating_frame_origin = None;
         managed.restore_floating_state_on_next_configure = false;
         managed.hold_floating_layout = false;
-        managed.drag_preview_frame = None;
         tiling::mark_workspace_dirty(self, workspace_id);
         self.relayout_dirty_workspaces();
         true
@@ -4799,13 +4804,15 @@ impl State {
                     managed.remembered_floating_state = Some(remembered_state);
                 }
             }
+            if matches!(managed.mode, ManagedWindowMode::TiledDragPreview { .. }) {
+                managed.mode = ManagedWindowMode::Tiled;
+            }
             managed.restore_floating_state_on_next_configure = false;
             managed.hold_floating_layout = false;
             managed.fullscreen = true;
             managed.resize_anchor = None;
             managed.floating_frame_origin = None;
             managed.tiled_content_basis = None;
-            managed.drag_preview_frame = None;
         } else {
             {
                 let Some(managed) = self.managed_window_state_mut(window) else {
@@ -4815,7 +4822,6 @@ impl State {
                     return false;
                 }
                 managed.fullscreen = false;
-                managed.drag_preview_frame = None;
                 if managed.mode == ManagedWindowMode::Floating {
                     restore_state = managed.remembered_floating_state;
                     let restore = restore_state.is_some();
@@ -9116,8 +9122,8 @@ mod tests {
         }
         let _ = state.advance_visual_animations(now);
 
-        assert!(state.float_window_for_drag(window));
         let preview = RectI::new(100, 80, 1088, 612).unwrap();
+        assert!(state.float_window_for_drag(window, preview));
         state.set_window_drag_preview_frame(window, preview, WindowGeometryMotion::Layout);
         assert!(state.window_has_drag_preview(window));
 
