@@ -2,9 +2,9 @@
 //!
 //! The owner calls [`Startup::start`], feeds each [`StartupEvent`] back through
 //! [`Startup::handle`], and stops at [`Status::Ready`] or [`Status::Failed`].
-//! `QueryExtension` goes out for Composite, XFIXES, RENDER, and X-Resource.
+//! `QueryExtension` goes out for Composite, XFIXES, RENDER, X-Resource, and SYNC.
 //! `QueryVersion` follows for each one that is present: Composite 0.4, XFIXES
-//! 6.0, RENDER 0.11, and X-Resource 1.2. X-Resource may be absent. Present
+//! 6.0, RENDER 0.11, X-Resource 1.2, and SYNC 3.1. X-Resource and SYNC may be absent. Present
 //! extensions are registered on the connection so later events and errors use
 //! those bases. The intern batch for [`crate::x11::atoms::NAMES`] follows the
 //! version replies.
@@ -21,7 +21,8 @@ use super::{
     generated::{
         CompositeQueryVersion, CompositeQueryVersionReply, ExtensionName, QueryExtension,
         QueryExtensionReply, RenderQueryVersion, RenderQueryVersionReply, ResQueryVersion,
-        ResQueryVersionReply, XFixesQueryVersion, XFixesQueryVersionReply,
+        ResQueryVersionReply, SyncInitialize, SyncInitializeReply, XFixesQueryVersion,
+        XFixesQueryVersionReply,
     },
     ConnectionError, XConnection, XReplyError,
 };
@@ -36,13 +37,14 @@ pub(crate) struct ExtensionInfo {
     pub(crate) minor_version: u32,
 }
 
-/// The extensions startup found. `res` is absent when X-Resource is not present.
+/// The extensions startup found. `res` and `sync` are absent when X-Resource or SYNC is not present.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Extensions {
     pub(crate) composite: ExtensionInfo,
     pub(crate) xfixes: ExtensionInfo,
     pub(crate) render: ExtensionInfo,
     pub(crate) res: Option<ExtensionInfo>,
+    pub(crate) sync: Option<ExtensionInfo>,
 }
 
 /// Extensions and atoms once both steps have succeeded.
@@ -88,6 +90,7 @@ pub(crate) enum StartupEvent {
     XFixesVersion(Result<XFixesQueryVersionReply, XReplyError>),
     RenderVersion(Result<RenderQueryVersionReply, XReplyError>),
     ResVersion(Result<ResQueryVersionReply, XReplyError>),
+    SyncVersion(Result<SyncInitializeReply, XReplyError>),
     Atom(AtomBatchEvent),
 }
 
@@ -99,7 +102,7 @@ struct Spec {
     required: bool,
 }
 
-const SPECS: [Spec; 4] = [
+const SPECS: [Spec; 5] = [
     Spec {
         name: ExtensionName::Composite,
         wire: b"Composite",
@@ -128,6 +131,13 @@ const SPECS: [Spec; 4] = [
         minor: 2,
         required: false,
     },
+    Spec {
+        name: ExtensionName::Sync,
+        wire: b"SYNC",
+        major: 3,
+        minor: 1,
+        required: false,
+    },
 ];
 
 struct Answer {
@@ -140,6 +150,7 @@ struct Building {
     xfixes: ExtensionInfo,
     render: ExtensionInfo,
     res: Option<ExtensionInfo>,
+    sync: Option<ExtensionInfo>,
 }
 
 enum Phase {
@@ -214,6 +225,12 @@ impl Startup {
                 ExtensionName::Res,
                 result.map(|reply| (u32::from(reply.server_major), u32::from(reply.server_minor))),
             ),
+            StartupEvent::SyncVersion(result) => self.note_version(
+                connection,
+                ExtensionName::Sync,
+                result
+                    .map(|reply| (u32::from(reply.major_version), u32::from(reply.minor_version))),
+            ),
             StartupEvent::Atom(event) => self.note_atom(event),
         }
     }
@@ -278,6 +295,7 @@ impl Startup {
             xfixes: blank(),
             render: blank(),
             res: None,
+            sync: None,
         };
         for (spec, reply) in &present {
             connection.set_extension(
@@ -298,6 +316,7 @@ impl Startup {
                 ExtensionName::XFixes => building.xfixes = info,
                 ExtensionName::Render => building.render = info,
                 ExtensionName::Res => building.res = Some(info),
+                ExtensionName::Sync => building.sync = Some(info),
             }
         }
         let left = present.len();
@@ -346,6 +365,15 @@ impl Startup {
                 };
                 connection.send(&request, map_reply(redispatch, StartupEvent::ResVersion))?;
             }
+            ExtensionName::Sync => {
+                let request = SyncInitialize {
+                    desired_major_version: u8::try_from(spec.major)
+                        .expect("sync major fits in a byte"),
+                    desired_minor_version: u8::try_from(spec.minor)
+                        .expect("sync minor fits in a byte"),
+                };
+                connection.send(&request, map_reply(redispatch, StartupEvent::SyncVersion))?;
+            }
         }
         Ok(())
     }
@@ -374,6 +402,7 @@ impl Startup {
                     ExtensionName::XFixes => Some(&mut building.xfixes),
                     ExtensionName::Render => Some(&mut building.render),
                     ExtensionName::Res => building.res.as_mut(),
+                    ExtensionName::Sync => building.sync.as_mut(),
                 };
                 match slot {
                     Some(slot) => {
@@ -411,6 +440,7 @@ impl Startup {
             xfixes: building.xfixes,
             render: building.render,
             res: building.res,
+            sync: building.sync,
         };
         let owner = self.redispatch.clone().expect("startup was started");
         let forward = Redispatcher::to_any(move |event: AtomBatchEvent| {
@@ -568,6 +598,7 @@ fn wire_name(name: ExtensionName) -> &'static str {
         ExtensionName::XFixes => "XFIXES",
         ExtensionName::Render => "RENDER",
         ExtensionName::Res => "X-Resource",
+        ExtensionName::Sync => "SYNC",
     }
 }
 
@@ -632,7 +663,7 @@ mod tests {
         minor: u32,
     }
 
-    fn standard_server() -> [ServerExt; 4] {
+    fn standard_server() -> [ServerExt; 5] {
         [
             ServerExt {
                 present: 1,
@@ -666,6 +697,14 @@ mod tests {
                 major: 1,
                 minor: 2,
             },
+            ServerExt {
+                present: 1,
+                major_opcode: 146,
+                first_event: 95,
+                first_error: 180,
+                major: 3,
+                minor: 1,
+            },
         ]
     }
 
@@ -695,7 +734,7 @@ mod tests {
     fn version_reply(index: usize, sequence: u16, major: u32, minor: u32) -> Vec<u8> {
         use crate::x11::generated::{
             CompositeQueryVersionReply, RenderQueryVersionReply, ResQueryVersionReply,
-            XFixesQueryVersionReply,
+            SyncInitializeReply, XFixesQueryVersionReply,
         };
         let mut bytes = Vec::new();
         match index {
@@ -714,6 +753,13 @@ mod tests {
                 sequence,
                 server_major: u16::try_from(major).unwrap(),
                 server_minor: u16::try_from(minor).unwrap(),
+            }
+            .serialize(&mut Writer::new(&mut bytes))
+            .unwrap(),
+            4 => SyncInitializeReply {
+                sequence,
+                major_version: u8::try_from(major).unwrap(),
+                minor_version: u8::try_from(minor).unwrap(),
             }
             .serialize(&mut Writer::new(&mut bytes))
             .unwrap(),
@@ -801,7 +847,7 @@ mod tests {
         let (mut connection, _, mut startup, queries) = started();
         let found = requests(&queries);
         let names: Vec<&[u8]> = found.iter().map(|request| query_name(request)).collect();
-        assert_eq!(names, [b"Composite".as_slice(), b"XFIXES", b"RENDER", b"X-Resource"]);
+        assert_eq!(names, [b"Composite".as_slice(), b"XFIXES", b"RENDER", b"X-Resource", b"SYNC"]);
         startup.start(&mut connection, Redispatcher::to_any(AnyAction::from));
         assert!(connection.take_outgoing().is_empty());
     }
@@ -821,7 +867,7 @@ mod tests {
         assert_eq!(status, Status::Pending);
         let version_bytes = connection.take_outgoing();
         let version_requests = requests(&version_bytes);
-        assert_eq!(version_requests.len(), 4);
+        assert_eq!(version_requests.len(), 5);
         assert_eq!(version_requests[0][0], 142);
         assert_eq!(u32_at(&version_requests[0], 4), 0);
         assert_eq!(u32_at(&version_requests[0], 8), 4);
@@ -834,12 +880,15 @@ mod tests {
         assert_eq!(version_requests[3][0], 145);
         assert_eq!(version_requests[3][4], 1);
         assert_eq!(version_requests[3][5], 2);
+        assert_eq!(version_requests[4][0], 146);
+        assert_eq!(version_requests[4][4], 3);
+        assert_eq!(version_requests[4][5], 1);
 
         let mut versions = Vec::new();
         for (index, server) in server.iter().enumerate() {
             versions.extend(version_reply(
                 index,
-                u16::try_from(index + 5).unwrap(),
+                u16::try_from(index + 6).unwrap(),
                 server.major,
                 server.minor,
             ));
@@ -856,7 +905,7 @@ mod tests {
         XFixesSelectionNotify {
             send_event: false,
             code: 85,
-            sequence: 8,
+            sequence: 10,
             subtype: SelectionEvent::SetSelectionOwner,
             window: Window(1),
             owner: Window(0),
@@ -870,7 +919,7 @@ mod tests {
         assert!(matches!(read.events.as_slice(), [Event::XFixesSelectionNotify(_)]));
 
         let status =
-            pump(&mut startup, &mut connection, &mut dispatcher, &intern_wire(9), &mut seen);
+            pump(&mut startup, &mut connection, &mut dispatcher, &intern_wire(11), &mut seen);
         let info = |server: &ServerExt| ExtensionInfo {
             major_opcode: server.major_opcode,
             first_event: server.first_event,
@@ -887,6 +936,7 @@ mod tests {
                         xfixes: info(&server[1]),
                         render: info(&server[2]),
                         res: Some(info(&server[3])),
+                        sync: Some(info(&server[4])),
                     }
                 );
                 assert_eq!(bringup.atoms.CLIPBOARD, Atom(1_000));
@@ -896,7 +946,7 @@ mod tests {
             other => panic!("expected ready, got {other:?}"),
         }
 
-        let destroy = u16::try_from(9 + crate::x11::atoms::NAMES.len()).unwrap();
+        let destroy = u16::try_from(11 + crate::x11::atoms::NAMES.len()).unwrap();
         connection
             .send_void(&DestroyWindow { window: Window(1) })
             .unwrap();
@@ -916,12 +966,12 @@ mod tests {
             wire.extend(extension_reply(u16::try_from(index + 1).unwrap(), server));
             let status = pump(&mut startup, &mut connection, &mut dispatcher, &wire, &mut seen);
             wire.clear();
-            if index < 3 {
+            if index < 4 {
                 assert_eq!(status, Status::Pending);
                 assert!(connection.take_outgoing().is_empty());
             } else {
                 assert_eq!(status, Status::Pending);
-                assert_eq!(requests(&connection.take_outgoing()).len(), 4);
+                assert_eq!(requests(&connection.take_outgoing()).len(), 5);
             }
         }
     }
@@ -930,6 +980,7 @@ mod tests {
     fn extension_replies_are_matched_by_name() {
         let (mut connection, _, mut startup, _) = started();
         let order = [
+            ExtensionName::Sync,
             ExtensionName::Res,
             ExtensionName::Render,
             ExtensionName::XFixes,
@@ -950,7 +1001,7 @@ mod tests {
                 },
                 &mut connection,
             );
-            if index < 3 {
+            if index < 4 {
                 assert_eq!(status, Status::Pending);
                 assert!(connection.take_outgoing().is_empty());
             }
@@ -958,9 +1009,9 @@ mod tests {
         assert_eq!(status, Status::Pending);
         let version_bytes = connection.take_outgoing();
         let version_requests = requests(&version_bytes);
-        assert_eq!(version_requests.len(), 4);
-        assert_eq!(version_requests[0][0], 153);
-        assert_eq!(version_requests[3][0], 150);
+        assert_eq!(version_requests.len(), 5);
+        assert_eq!(version_requests[0][0], 154);
+        assert_eq!(version_requests[4][0], 150);
     }
 
     #[test]
@@ -972,19 +1023,24 @@ mod tests {
         pump(&mut startup, &mut connection, &mut dispatcher, &extension_wire(&server), &mut seen);
         let version_bytes = connection.take_outgoing();
         let version_requests = requests(&version_bytes);
-        assert_eq!(version_requests.len(), 3);
+        assert_eq!(version_requests.len(), 4);
         assert_eq!(
             version_requests
                 .iter()
                 .map(|request| request[0])
                 .collect::<Vec<_>>(),
-            vec![142, 143, 144]
+            vec![142, 143, 144, 146]
         );
         let mut versions = Vec::new();
-        for (index, server) in server.iter().take(3).enumerate() {
+        for (reply_offset, (index, server)) in server
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != 3)
+            .enumerate()
+        {
             versions.extend(version_reply(
                 index,
-                u16::try_from(index + 5).unwrap(),
+                u16::try_from(reply_offset + 6).unwrap(),
                 server.major,
                 server.minor,
             ));
@@ -993,9 +1049,52 @@ mod tests {
         assert_eq!(status, Status::Pending);
         assert_eq!(requests(&connection.take_outgoing()).len(), crate::x11::atoms::NAMES.len());
         let status =
-            pump(&mut startup, &mut connection, &mut dispatcher, &intern_wire(8), &mut seen);
+            pump(&mut startup, &mut connection, &mut dispatcher, &intern_wire(10), &mut seen);
         match status {
-            Status::Ready(bringup) => assert!(bringup.extensions.res.is_none()),
+            Status::Ready(bringup) => {
+                assert!(bringup.extensions.res.is_none());
+                assert!(bringup.extensions.sync.is_some());
+            }
+            other => panic!("expected ready, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn startup_succeeds_when_optional_sync_extension_is_absent() {
+        let mut server = standard_server();
+        server[4].present = 0;
+        let (mut connection, mut dispatcher, mut startup, _) = started();
+        let mut seen = 0;
+        pump(&mut startup, &mut connection, &mut dispatcher, &extension_wire(&server), &mut seen);
+        let version_bytes = connection.take_outgoing();
+        let version_requests = requests(&version_bytes);
+        assert_eq!(version_requests.len(), 4);
+        assert_eq!(
+            version_requests
+                .iter()
+                .map(|request| request[0])
+                .collect::<Vec<_>>(),
+            vec![142, 143, 144, 145]
+        );
+        let mut versions = Vec::new();
+        for (index, server) in server.iter().take(4).enumerate() {
+            versions.extend(version_reply(
+                index,
+                u16::try_from(index + 6).unwrap(),
+                server.major,
+                server.minor,
+            ));
+        }
+        let status = pump(&mut startup, &mut connection, &mut dispatcher, &versions, &mut seen);
+        assert_eq!(status, Status::Pending);
+        assert_eq!(requests(&connection.take_outgoing()).len(), crate::x11::atoms::NAMES.len());
+        let status =
+            pump(&mut startup, &mut connection, &mut dispatcher, &intern_wire(10), &mut seen);
+        match status {
+            Status::Ready(bringup) => {
+                assert!(bringup.extensions.sync.is_none());
+                assert!(bringup.extensions.res.is_some());
+            }
             other => panic!("expected ready, got {other:?}"),
         }
     }
@@ -1030,7 +1129,7 @@ mod tests {
         for (index, server) in server.iter().enumerate() {
             versions.extend(version_reply(
                 index,
-                u16::try_from(index + 5).unwrap(),
+                u16::try_from(index + 6).unwrap(),
                 server.major,
                 server.minor,
             ));
@@ -1057,6 +1156,7 @@ mod tests {
         wire.extend(error_frame(2, 2));
         wire.extend(extension_reply(3, &server[2]));
         wire.extend(extension_reply(4, &server[3]));
+        wire.extend(extension_reply(5, &server[4]));
         let mut seen = 0;
         let status = pump(&mut startup, &mut connection, &mut dispatcher, &wire, &mut seen);
         assert_eq!(

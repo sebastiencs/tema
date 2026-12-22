@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use heck::ToUpperCamelCase;
+use heck::{ToSnakeCase, ToUpperCamelCase};
 
 use super::xml::{
     parse, BinOp, BitCase, EnumItem, EnumValue, Expr, Field, Item, Module, Named, Pad,
@@ -13,7 +13,7 @@ use super::xml::{
 
 const XCB_DIR: &str = "/usr/share/xcb";
 
-const MODULE_FILES: &[&str] = &["xproto", "composite", "xfixes", "res", "render"];
+const MODULE_FILES: &[&str] = &["xproto", "composite", "xfixes", "res", "render", "sync"];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SelectionKind {
@@ -88,6 +88,11 @@ pub(crate) const SELECTION: &[(&str, &str, SelectionKind)] = &[
     ("render", "CreatePicture", SelectionKind::Request),
     ("render", "FreePicture", SelectionKind::Request),
     ("render", "CreateCursor", SelectionKind::Request),
+    ("sync", "Initialize", SelectionKind::Request),
+    ("sync", "CreateAlarm", SelectionKind::Request),
+    ("sync", "ChangeAlarm", SelectionKind::Request),
+    ("sync", "DestroyAlarm", SelectionKind::Request),
+    ("sync", "AlarmNotify", SelectionKind::Event),
 ];
 
 pub(crate) fn generate() -> Result<String, String> {
@@ -253,8 +258,9 @@ impl Gen {
         name: &str,
         want: Want,
     ) -> Result<(&'a Module, &'a Item), String> {
+        let (start, bare) = name.split_once(':').unwrap_or((from, name));
         let mut seen = HashSet::new();
-        self.resolve_in(from, name, want, &mut seen)
+        self.resolve_in(start, bare, want, &mut seen)
             .ok_or_else(|| format!("unknown {} {name} referenced from {from}", want.label()))
     }
 
@@ -942,7 +948,7 @@ use super::wire::{Reader, WireError, Writer};
         };
         Ok(Encoded {
             xml_name: named.name.clone(),
-            rust_name: ident(&named.name)?,
+            rust_name: ident(&named.name.to_snake_case())?,
             rust_ty: info.rust,
             wire: info.wire,
             nested: info.nested,
@@ -3635,5 +3641,69 @@ mod tests {
             Some("Picture")
         );
         assert_eq!(error_name(40, &[]), None);
+    }
+
+    #[test]
+    fn sync_create_alarm_and_alarm_notify_wire_roundtrip() {
+        use crate::x11::{
+            generated::{
+                Alarm, Alarmstate, Ca, Counter, Event, ExtensionEvent, ExtensionName, Int64,
+                SyncAlarmNotify, SyncCreateAlarm, SyncCreateAlarmAux, Testtype, Valuetype,
+            },
+            testing::{SYNC_FIRST_EVENT, SYNC_MAJOR_OPCODE},
+        };
+
+        let mask = Ca::Counter | Ca::ValueType | Ca::Value | Ca::TestType | Ca::Delta | Ca::Events;
+        let bytes = request_bytes(
+            &SyncCreateAlarm {
+                id: Alarm(0x30),
+                value_list: SyncCreateAlarmAux::default()
+                    .counter(Counter(0x31))
+                    .value_type(Valuetype::Absolute)
+                    .value(Int64 { hi: 1, lo: 2 })
+                    .test_type(Testtype::PositiveComparison)
+                    .delta(Int64 { hi: 0, lo: 3 })
+                    .events(1),
+            },
+            SYNC_MAJOR_OPCODE,
+        );
+        let mut expected = vec![SYNC_MAJOR_OPCODE, SyncCreateAlarm::OPCODE];
+        expected.extend(11u16.to_ne_bytes());
+        expected.extend(0x30u32.to_ne_bytes());
+        expected.extend(mask.bits().to_ne_bytes());
+        expected.extend(0x31u32.to_ne_bytes());
+        expected.extend(Valuetype::Absolute.0.to_ne_bytes());
+        expected.extend(1i32.to_ne_bytes());
+        expected.extend(2u32.to_ne_bytes());
+        expected.extend(Testtype::PositiveComparison.0.to_ne_bytes());
+        expected.extend(0i32.to_ne_bytes());
+        expected.extend(3u32.to_ne_bytes());
+        expected.extend(1u32.to_ne_bytes());
+        assert_eq!(SyncCreateAlarm::EXTENSION, Some(ExtensionName::Sync));
+        assert_eq!(SyncCreateAlarm::OPCODE, 8);
+        assert_eq!(bytes, expected);
+
+        let notify = SyncAlarmNotify {
+            send_event: false,
+            code: SYNC_FIRST_EVENT + SyncAlarmNotify::NUMBER,
+            sequence: 7,
+            kind: 0,
+            alarm: Alarm(0x30),
+            counter_value: Int64 { hi: 1, lo: 2 },
+            alarm_value: Int64 { hi: 0, lo: 5 },
+            timestamp: 99,
+            state: Alarmstate::Active,
+        };
+        let encoded = event_bytes(&Event::SyncAlarmNotify(notify));
+        assert_eq!(encoded.len(), 32);
+        let extensions = [ExtensionEvent {
+            extension: ExtensionName::Sync,
+            first_event: SYNC_FIRST_EVENT,
+        }];
+        assert_eq!(Event::parse(&encoded, &extensions).unwrap(), Event::SyncAlarmNotify(notify));
+        assert!(matches!(
+            Event::parse(&encoded, &[]).unwrap(),
+            Event::Unknown { code, .. } if code == SYNC_FIRST_EVENT + SyncAlarmNotify::NUMBER
+        ));
     }
 }

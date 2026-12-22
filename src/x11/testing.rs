@@ -15,7 +15,7 @@ use super::{
         GetInputFocus, GetInputFocusReply, GetPropertyReply, ImageOrder, InputFocus, InternAtom,
         InternAtomReply, MapWindow, Pictforminfo, QueryExtension, QueryExtensionReply,
         RenderQueryPictFormatsReply, RenderQueryVersionReply, Request, ResQueryVersionReply,
-        Screen, Setup, SetupFailed, Window, XError, XFixesQueryVersionReply,
+        Screen, Setup, SetupFailed, SyncInitializeReply, Window, XError, XFixesQueryVersionReply,
     },
     wire::Writer,
     Bringup, Startup, StartupEvent, State, Status, XConnection,
@@ -34,6 +34,9 @@ pub(crate) const RENDER_MAJOR_OPCODE: u8 = 144;
 pub(crate) const RENDER_FIRST_EVENT: u8 = 90;
 pub(crate) const RENDER_FIRST_ERROR: u8 = 170;
 pub(crate) const RES_MAJOR_OPCODE: u8 = 145;
+pub(crate) const SYNC_MAJOR_OPCODE: u8 = 146;
+pub(crate) const SYNC_FIRST_EVENT: u8 = 95;
+pub(crate) const SYNC_FIRST_ERROR: u8 = 180;
 
 struct FixedExtension {
     name: &'static [u8],
@@ -42,7 +45,7 @@ struct FixedExtension {
     first_error: u8,
 }
 
-const EXTENSIONS: [FixedExtension; 4] = [
+const EXTENSIONS: [FixedExtension; 5] = [
     FixedExtension {
         name: b"Composite",
         major_opcode: COMPOSITE_MAJOR_OPCODE,
@@ -66,6 +69,12 @@ const EXTENSIONS: [FixedExtension; 4] = [
         major_opcode: RES_MAJOR_OPCODE,
         first_event: 0,
         first_error: 0,
+    },
+    FixedExtension {
+        name: b"SYNC",
+        major_opcode: SYNC_MAJOR_OPCODE,
+        first_event: SYNC_FIRST_EVENT,
+        first_error: SYNC_FIRST_ERROR,
     },
 ];
 
@@ -343,6 +352,11 @@ fn reply_to(request: &[u8], sequence: u16, next_atom: &mut u32) -> Vec<u8> {
                 .serialize(&mut writer)
                 .expect("res version reply encodes");
         }
+        SYNC_MAJOR_OPCODE => {
+            SyncInitializeReply { sequence, major_version: 3, minor_version: 1 }
+                .serialize(&mut writer)
+                .expect("sync version reply encodes");
+        }
         other => panic!("fake server has no reply for opcode {other}"),
     }
     bytes
@@ -400,6 +414,11 @@ mod tests {
         assert_eq!(res.major_version, 1);
         assert_eq!(res.minor_version, 2);
         assert_eq!(res.major_opcode, RES_MAJOR_OPCODE);
+        let sync = bringup.extensions.sync.expect("SYNC is present");
+        assert_eq!(sync.major_version, 3);
+        assert_eq!(sync.minor_version, 1);
+        assert_eq!(sync.major_opcode, SYNC_MAJOR_OPCODE);
+        assert_eq!(sync.first_event, SYNC_FIRST_EVENT);
         assert_eq!(connection.state(), State::Ready);
     }
 }

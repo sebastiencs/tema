@@ -113,7 +113,7 @@ fn a_protocol_error_on_the_root_mask_is_logged_and_the_wm_stays_up() {
     let (mut wm, mut state, mut dispatcher, surfaces) = drive_to_ready(None);
     let io = drain_io(&mut dispatcher);
     let read = io.reads.into_iter().next().expect("x11 read");
-    let sequence = u16::try_from(8 + NAMES.len() + 1).unwrap();
+    let sequence = u16::try_from(10 + NAMES.len() + 1).unwrap();
     feed_read(
         &mut wm,
         &mut state,
@@ -147,7 +147,7 @@ fn a_pict_formats_reply_uploads_the_root_cursor() {
     let query = testing::encode(&RenderQueryPictFormats, RENDER_MAJOR_OPCODE);
     assert_eq!(sent.last().unwrap(), &query);
     ack_write(&mut wm, &mut state, &mut dispatcher, &surfaces, dispatch_to);
-    let sequence = u16::try_from(8 + NAMES.len() + sent.len()).unwrap();
+    let sequence = u16::try_from(10 + NAMES.len() + sent.len()).unwrap();
     let read = io.reads.into_iter().next().unwrap();
     feed_read(
         &mut wm,
@@ -174,7 +174,7 @@ fn a_pict_formats_error_skips_the_cursor() {
     let (mut wm, mut state, mut dispatcher, surfaces) = drive_to_ready(Some(image));
     let io = drain_io(&mut dispatcher);
     let sent = testing::split_requests(&io.writes[0].0);
-    let sequence = u16::try_from(8 + NAMES.len() + sent.len()).unwrap();
+    let sequence = u16::try_from(10 + NAMES.len() + sent.len()).unwrap();
     ack_write(
         &mut wm,
         &mut state,
@@ -218,7 +218,7 @@ fn downscaled_hints_merge_dpi_and_cursor_size() {
         .iter()
         .position(|request| request.first().copied() == Some(20))
         .expect("GetProperty");
-    let sequence = u16::try_from(8 + NAMES.len() + index + 1).unwrap();
+    let sequence = u16::try_from(10 + NAMES.len() + index + 1).unwrap();
     ack_write(
         &mut wm,
         &mut state,
@@ -339,7 +339,7 @@ fn a_downscaled_root_cursor_uses_cursor_size_times_scale() {
     let query = testing::encode(&RenderQueryPictFormats, RENDER_MAJOR_OPCODE);
     assert_eq!(sent.last().unwrap(), &query);
     ack_write(&mut wm, &mut state, &mut dispatcher, &surfaces, dispatch_to);
-    let sequence = u16::try_from(8 + NAMES.len() + sent.len()).unwrap();
+    let sequence = u16::try_from(10 + NAMES.len() + sent.len()).unwrap();
     let read = io.reads.into_iter().next().unwrap();
     feed_read(
         &mut wm,
@@ -385,7 +385,7 @@ fn a_second_root_cursor_frees_the_previous() {
     let (buffer, dispatch_to) = io.writes.into_iter().next().unwrap();
     let sent = testing::split_requests(&buffer);
     ack_write(&mut wm, &mut state, &mut dispatcher, &surfaces, dispatch_to);
-    let sequence = u16::try_from(8 + NAMES.len() + sent.len()).unwrap();
+    let sequence = u16::try_from(10 + NAMES.len() + sent.len()).unwrap();
     feed_read(
         &mut wm,
         &mut state,

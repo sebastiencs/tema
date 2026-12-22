@@ -1403,11 +1403,96 @@ impl Pictscreen {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Alarm(pub u32);
+
+impl Alarm {
+    pub(crate) fn serialize(&self, writer: &mut Writer<'_>) {
+        writer.u32(self.0);
+    }
+
+    pub(crate) fn parse(reader: &mut Reader<'_>) -> Result<Self, WireError> {
+        Ok(Self(reader.get_u32()?))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Alarmstate(pub u32);
+
+impl Alarmstate {
+    pub(crate) const Active: Self = Self(0);
+    pub(crate) const Inactive: Self = Self(1);
+    pub(crate) const Destroyed: Self = Self(2);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Counter(pub u32);
+
+impl Counter {
+    pub(crate) fn serialize(&self, writer: &mut Writer<'_>) {
+        writer.u32(self.0);
+    }
+
+    pub(crate) fn parse(reader: &mut Reader<'_>) -> Result<Self, WireError> {
+        Ok(Self(reader.get_u32()?))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Testtype(pub u32);
+
+impl Testtype {
+    pub(crate) const PositiveTransition: Self = Self(0);
+    pub(crate) const NegativeTransition: Self = Self(1);
+    pub(crate) const PositiveComparison: Self = Self(2);
+    pub(crate) const NegativeComparison: Self = Self(3);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Valuetype(pub u32);
+
+impl Valuetype {
+    pub(crate) const Absolute: Self = Self(0);
+    pub(crate) const Relative: Self = Self(1);
+}
+
+bitflags::bitflags! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(crate) struct Ca: u32 {
+        const Counter = 1u32 << 0;
+        const ValueType = 1u32 << 1;
+        const Value = 1u32 << 2;
+        const TestType = 1u32 << 3;
+        const Delta = 1u32 << 4;
+        const Events = 1u32 << 5;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Int64 {
+    pub(crate) hi: i32,
+    pub(crate) lo: u32,
+}
+
+impl Int64 {
+    pub(crate) fn serialize(&self, writer: &mut Writer<'_>) {
+        writer.i32(self.hi);
+        writer.u32(self.lo);
+    }
+
+    pub(crate) fn parse(reader: &mut Reader<'_>) -> Result<Self, WireError> {
+        let hi = reader.get_i32()?;
+        let lo = reader.get_u32()?;
+        Ok(Self { hi, lo })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ExtensionName {
     Composite,
     XFixes,
     Res,
     Render,
+    Sync,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -3833,6 +3918,289 @@ impl Request for RenderCreateCursor {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SyncInitialize {
+    pub(crate) desired_major_version: u8,
+    pub(crate) desired_minor_version: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SyncInitializeReply {
+    pub(crate) sequence: u16,
+    pub(crate) major_version: u8,
+    pub(crate) minor_version: u8,
+}
+
+impl SyncInitializeReply {
+    pub(crate) fn serialize(&self, writer: &mut Writer<'_>) -> Result<(), WireError> {
+        writer.begin_reply(0, self.sequence);
+        writer.u8(self.major_version);
+        writer.u8(self.minor_version);
+        writer.pad(22);
+        writer.finish_reply()
+    }
+
+    pub(crate) fn parse(reader: &mut Reader<'_>) -> Result<Self, WireError> {
+        let _response = reader.get_u8()?;
+        let _data = reader.get_u8()?;
+        let sequence = reader.get_u16()?;
+        let _length = reader.get_u32()?;
+        let major_version = reader.get_u8()?;
+        let minor_version = reader.get_u8()?;
+        reader.skip(22)?;
+        reader.finish_reply()?;
+        Ok(Self { sequence, major_version, minor_version })
+    }
+}
+
+impl XReply for SyncInitializeReply {
+    fn parse_reply(reader: &mut Reader<'_>) -> Result<Self, WireError> {
+        SyncInitializeReply::parse(reader)
+    }
+}
+
+impl Request for SyncInitialize {
+    const NAME: &'static str = "SyncInitialize";
+    const EXTENSION: Option<ExtensionName> = Some(ExtensionName::Sync);
+    const OPCODE: u8 = 0;
+    type Reply = SyncInitializeReply;
+    fn serialize(&self, writer: &mut Writer<'_>, major_opcode: u8) -> Result<(), WireError> {
+        writer.begin_request(major_opcode, Self::OPCODE);
+        writer.u8(self.desired_major_version);
+        writer.u8(self.desired_minor_version);
+        writer.finish_request()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct SyncCreateAlarmAux {
+    pub(crate) counter: Option<Counter>,
+    pub(crate) value_type: Option<Valuetype>,
+    pub(crate) value: Option<Int64>,
+    pub(crate) test_type: Option<Testtype>,
+    pub(crate) delta: Option<Int64>,
+    pub(crate) events: Option<u32>,
+}
+
+impl SyncCreateAlarmAux {
+    pub(crate) fn counter(mut self, value: Counter) -> Self {
+        self.counter = Some(value);
+        self
+    }
+
+    pub(crate) fn value_type(mut self, value: Valuetype) -> Self {
+        self.value_type = Some(value);
+        self
+    }
+
+    pub(crate) fn value(mut self, value: Int64) -> Self {
+        self.value = Some(value);
+        self
+    }
+
+    pub(crate) fn test_type(mut self, value: Testtype) -> Self {
+        self.test_type = Some(value);
+        self
+    }
+
+    pub(crate) fn delta(mut self, value: Int64) -> Self {
+        self.delta = Some(value);
+        self
+    }
+
+    pub(crate) fn events(mut self, value: u32) -> Self {
+        self.events = Some(value);
+        self
+    }
+
+    pub(crate) fn mask(&self) -> Ca {
+        let mut mask = Ca::empty();
+        if self.counter.is_some() {
+            mask |= Ca::Counter;
+        }
+        if self.value_type.is_some() {
+            mask |= Ca::ValueType;
+        }
+        if self.value.is_some() {
+            mask |= Ca::Value;
+        }
+        if self.test_type.is_some() {
+            mask |= Ca::TestType;
+        }
+        if self.delta.is_some() {
+            mask |= Ca::Delta;
+        }
+        if self.events.is_some() {
+            mask |= Ca::Events;
+        }
+        mask
+    }
+
+    pub(crate) fn write(&self, writer: &mut Writer<'_>) {
+        if let Some(value) = &self.counter {
+            value.serialize(writer);
+        }
+        if let Some(value) = &self.value_type {
+            writer.u32(value.0);
+        }
+        if let Some(value) = &self.value {
+            value.serialize(writer);
+        }
+        if let Some(value) = &self.test_type {
+            writer.u32(value.0);
+        }
+        if let Some(value) = &self.delta {
+            value.serialize(writer);
+        }
+        if let Some(value) = &self.events {
+            writer.u32(*value);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SyncCreateAlarm {
+    pub(crate) id: Alarm,
+    pub(crate) value_list: SyncCreateAlarmAux,
+}
+
+impl Request for SyncCreateAlarm {
+    const NAME: &'static str = "SyncCreateAlarm";
+    const EXTENSION: Option<ExtensionName> = Some(ExtensionName::Sync);
+    const OPCODE: u8 = 8;
+    type Reply = NoReply;
+    fn serialize(&self, writer: &mut Writer<'_>, major_opcode: u8) -> Result<(), WireError> {
+        writer.begin_request(major_opcode, Self::OPCODE);
+        self.id.serialize(writer);
+        writer.u32(self.value_list.mask().bits());
+        self.value_list.write(writer);
+        writer.finish_request()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct SyncChangeAlarmAux {
+    pub(crate) counter: Option<Counter>,
+    pub(crate) value_type: Option<Valuetype>,
+    pub(crate) value: Option<Int64>,
+    pub(crate) test_type: Option<Testtype>,
+    pub(crate) delta: Option<Int64>,
+    pub(crate) events: Option<u32>,
+}
+
+impl SyncChangeAlarmAux {
+    pub(crate) fn counter(mut self, value: Counter) -> Self {
+        self.counter = Some(value);
+        self
+    }
+
+    pub(crate) fn value_type(mut self, value: Valuetype) -> Self {
+        self.value_type = Some(value);
+        self
+    }
+
+    pub(crate) fn value(mut self, value: Int64) -> Self {
+        self.value = Some(value);
+        self
+    }
+
+    pub(crate) fn test_type(mut self, value: Testtype) -> Self {
+        self.test_type = Some(value);
+        self
+    }
+
+    pub(crate) fn delta(mut self, value: Int64) -> Self {
+        self.delta = Some(value);
+        self
+    }
+
+    pub(crate) fn events(mut self, value: u32) -> Self {
+        self.events = Some(value);
+        self
+    }
+
+    pub(crate) fn mask(&self) -> Ca {
+        let mut mask = Ca::empty();
+        if self.counter.is_some() {
+            mask |= Ca::Counter;
+        }
+        if self.value_type.is_some() {
+            mask |= Ca::ValueType;
+        }
+        if self.value.is_some() {
+            mask |= Ca::Value;
+        }
+        if self.test_type.is_some() {
+            mask |= Ca::TestType;
+        }
+        if self.delta.is_some() {
+            mask |= Ca::Delta;
+        }
+        if self.events.is_some() {
+            mask |= Ca::Events;
+        }
+        mask
+    }
+
+    pub(crate) fn write(&self, writer: &mut Writer<'_>) {
+        if let Some(value) = &self.counter {
+            value.serialize(writer);
+        }
+        if let Some(value) = &self.value_type {
+            writer.u32(value.0);
+        }
+        if let Some(value) = &self.value {
+            value.serialize(writer);
+        }
+        if let Some(value) = &self.test_type {
+            writer.u32(value.0);
+        }
+        if let Some(value) = &self.delta {
+            value.serialize(writer);
+        }
+        if let Some(value) = &self.events {
+            writer.u32(*value);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SyncChangeAlarm {
+    pub(crate) id: Alarm,
+    pub(crate) value_list: SyncChangeAlarmAux,
+}
+
+impl Request for SyncChangeAlarm {
+    const NAME: &'static str = "SyncChangeAlarm";
+    const EXTENSION: Option<ExtensionName> = Some(ExtensionName::Sync);
+    const OPCODE: u8 = 9;
+    type Reply = NoReply;
+    fn serialize(&self, writer: &mut Writer<'_>, major_opcode: u8) -> Result<(), WireError> {
+        writer.begin_request(major_opcode, Self::OPCODE);
+        self.id.serialize(writer);
+        writer.u32(self.value_list.mask().bits());
+        self.value_list.write(writer);
+        writer.finish_request()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SyncDestroyAlarm {
+    pub(crate) alarm: Alarm,
+}
+
+impl Request for SyncDestroyAlarm {
+    const NAME: &'static str = "SyncDestroyAlarm";
+    const EXTENSION: Option<ExtensionName> = Some(ExtensionName::Sync);
+    const OPCODE: u8 = 11;
+    type Reply = NoReply;
+    fn serialize(&self, writer: &mut Writer<'_>, major_opcode: u8) -> Result<(), WireError> {
+        writer.begin_request(major_opcode, Self::OPCODE);
+        self.alarm.serialize(writer);
+        writer.finish_request()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct CreateNotify {
     pub(crate) send_event: bool,
     pub(crate) sequence: u16,
@@ -4578,6 +4946,63 @@ impl XFixesSelectionNotify {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SyncAlarmNotify {
+    pub(crate) send_event: bool,
+    pub(crate) code: u8,
+    pub(crate) sequence: u16,
+    pub(crate) kind: u8,
+    pub(crate) alarm: Alarm,
+    pub(crate) counter_value: Int64,
+    pub(crate) alarm_value: Int64,
+    pub(crate) timestamp: Timestamp,
+    pub(crate) state: Alarmstate,
+}
+
+impl SyncAlarmNotify {
+    /// Protocol number added to the extension's first event code.
+    pub(crate) const NUMBER: u8 = 1;
+    pub(crate) fn serialize(&self, writer: &mut Writer<'_>) -> Result<(), WireError> {
+        writer.begin_event();
+        writer.u8(if self.send_event { self.code | 0x80 } else { self.code & 0x7f });
+        writer.u8(self.kind);
+        writer.u16(self.sequence);
+        self.alarm.serialize(writer);
+        self.counter_value.serialize(writer);
+        self.alarm_value.serialize(writer);
+        writer.u32(self.timestamp);
+        writer.u8(self.state.0 as u8);
+        writer.pad(3);
+        writer.finish_event()
+    }
+
+    pub(crate) fn parse(reader: &mut Reader<'_>) -> Result<Self, WireError> {
+        let raw = reader.get_u8()?;
+        let send_event = raw & 0x80 != 0;
+        let code = raw & 0x7f;
+        let kind = reader.get_u8()?;
+        let sequence = reader.get_u16()?;
+        let alarm = Alarm::parse(reader)?;
+        let counter_value = Int64::parse(reader)?;
+        let alarm_value = Int64::parse(reader)?;
+        let timestamp = reader.get_u32()?;
+        let state = Alarmstate(u32::from(reader.get_u8()?));
+        reader.skip(3)?;
+        reader.finish_event()?;
+        Ok(Self {
+            send_event,
+            code,
+            sequence,
+            kind,
+            alarm,
+            counter_value,
+            alarm_value,
+            timestamp,
+            state,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ExtensionEvent {
     pub(crate) extension: ExtensionName,
     pub(crate) first_event: u8,
@@ -4601,6 +5026,7 @@ pub(crate) enum Event {
     FocusIn(FocusIn),
     FocusOut(FocusOut),
     XFixesSelectionNotify(XFixesSelectionNotify),
+    SyncAlarmNotify(SyncAlarmNotify),
     Unknown { send_event: bool, code: u8, bytes: Vec<u8> },
 }
 
@@ -4623,6 +5049,7 @@ impl Event {
             Self::FocusIn(event) => event.send_event,
             Self::FocusOut(event) => event.send_event,
             Self::XFixesSelectionNotify(event) => event.send_event,
+            Self::SyncAlarmNotify(event) => event.send_event,
             Self::Unknown { send_event, .. } => *send_event,
         }
     }
@@ -4661,6 +5088,9 @@ impl Event {
                                 &mut reader,
                             )?));
                         }
+                        (ExtensionName::Sync, SyncAlarmNotify::NUMBER) => {
+                            return Ok(Self::SyncAlarmNotify(SyncAlarmNotify::parse(&mut reader)?));
+                        }
                         _ => continue,
                     }
                 }
@@ -4691,6 +5121,7 @@ impl Event {
             Self::FocusIn(event) => event.serialize(writer),
             Self::FocusOut(event) => event.serialize(writer),
             Self::XFixesSelectionNotify(event) => event.serialize(writer),
+            Self::SyncAlarmNotify(event) => event.serialize(writer),
             Self::Unknown { send_event, code, bytes } => {
                 if bytes.is_empty() {
                     return Err(WireError::Short);
@@ -4811,6 +5242,16 @@ pub(crate) const ERROR_NAMES: &[ErrorName] = &[
         extension: Some(ExtensionName::Render),
         number: 4,
         name: "Glyph",
+    },
+    ErrorName {
+        extension: Some(ExtensionName::Sync),
+        number: 0,
+        name: "Counter",
+    },
+    ErrorName {
+        extension: Some(ExtensionName::Sync),
+        number: 1,
+        name: "Alarm",
     },
 ];
 

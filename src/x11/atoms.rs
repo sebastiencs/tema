@@ -83,6 +83,8 @@ atoms! {
         _NET_WM_STATE_MAXIMIZED_HORZ,
         _NET_WM_STATE_MAXIMIZED_VERT,
         _NET_WM_STATE_MODAL,
+        _NET_WM_SYNC_REQUEST,
+        _NET_WM_SYNC_REQUEST_COUNTER,
         _NET_WM_WINDOW_TYPE,
         _NET_WM_WINDOW_TYPE_COMBO,
         _NET_WM_WINDOW_TYPE_DIALOG,
@@ -110,6 +112,7 @@ atoms! {
         WM_STATE,
         WM_TAKE_FOCUS,
         WM_WINDOW_ROLE,
+        _XWAYLAND_ALLOW_COMMITS,
         XdndActionAsk,
         XdndActionCopy,
         XdndActionMove,
@@ -497,7 +500,7 @@ mod tests {
             assert!(PREDEFINED.contains(&name), "{name}");
             assert!(!NAMES.contains(&name), "{name} would be interned");
         }
-        assert_eq!(NAMES.len() + PREDEFINED.len(), 68 + 13);
+        assert_eq!(NAMES.len() + PREDEFINED.len(), 71 + 13);
         assert!(NAMES.contains(&"MULTIPLE"));
         assert!(PREDEFINED.contains(&"INTEGER"));
         assert!(NAMES.contains(&"XdndSelection"));
