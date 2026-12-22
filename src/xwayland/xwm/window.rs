@@ -59,6 +59,43 @@ const NET_WM_STATE_REMOVE: u32 = 0;
 const NET_WM_STATE_ADD: u32 = 1;
 const NET_WM_STATE_TOGGLE: u32 = 2;
 pub(super) const XWAYLAND_RESIZE_CONFIGURE_TIMEOUT: Duration = Duration::from_millis(50);
+pub(super) const XWAYLAND_POST_SYNC_COMMIT_TIMEOUT: Duration = Duration::from_millis(8);
+
+/// ICCCM `WM_NORMAL_HINTS` flags & indices used to snap floating X11 resizes to size increments.
+const HINT_FLAGS: usize = 0;
+const P_MIN_SIZE: u32 = 1 << 4;
+const P_MAX_SIZE: u32 = 1 << 5;
+const P_RESIZE_INC: u32 = 1 << 6;
+const P_BASE_SIZE: u32 = 1 << 8;
+const HINT_MIN_WIDTH: usize = 5;
+const HINT_MIN_HEIGHT: usize = 6;
+const HINT_MAX_WIDTH: usize = 7;
+const HINT_MAX_HEIGHT: usize = 8;
+const HINT_WIDTH_INC: usize = 9;
+const HINT_HEIGHT_INC: usize = 10;
+const HINT_BASE_WIDTH: usize = 15;
+const HINT_BASE_HEIGHT: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResizeWait {
+    /// Non-XSync interactive resize throttle (50 ms fallback).
+    Throttle(Instant),
+    /// Waiting for Xwayland's `BlockHandler` to commit after `_XWAYLAND_ALLOW_COMMITS = 1` (8 ms fallback).
+    PostSyncCommit(Instant),
+}
+
+impl ResizeWait {
+    fn is_active(self, now: Instant) -> bool {
+        match self {
+            Self::Throttle(sent_at) => {
+                now.saturating_duration_since(sent_at) < XWAYLAND_RESIZE_CONFIGURE_TIMEOUT
+            }
+            Self::PostSyncCommit(at) => {
+                now.saturating_duration_since(at) < XWAYLAND_POST_SYNC_COMMIT_TIMEOUT
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Rect {
@@ -93,7 +130,7 @@ pub(super) struct Managed {
     /// Content size in logical pixels, not X pixels. `None` until placement
     /// clamps the size into the workspace, or an interactive resize stores one.
     pub(super) floating_size: Option<(u32, u32)>,
-    pub(super) resize_in_flight: Option<Instant>,
+    pub(super) resize_wait: Option<ResizeWait>,
     pub(super) resize_deferred: bool,
     pub(super) sync_alarm: Option<Alarm>,
     pub(super) sync_value: u64,
@@ -187,8 +224,8 @@ impl Wm {
                         .is_some_and(|managed| {
                             if managed.sync_pending.is_some() {
                                 false
-                            } else if managed.resize_in_flight.is_some() {
-                                managed.resize_in_flight = None;
+                            } else if managed.resize_wait.is_some() {
+                                managed.resize_wait = None;
                                 std::mem::take(&mut managed.resize_deferred)
                             } else {
                                 false
@@ -891,7 +928,7 @@ impl Wm {
                 object,
                 configured: None,
                 floating_size: None,
-                resize_in_flight: None,
+                resize_wait: None,
                 resize_deferred: false,
                 sync_alarm: None,
                 sync_value: 0,
@@ -1214,7 +1251,7 @@ impl Wm {
             ctx.dispatcher.dispatch(XwaylandAction::Reconfigure);
             return Ok(());
         }
-        managed.resize_in_flight = None;
+        managed.resize_wait = None;
         managed.resize_deferred = false;
         self.reconfigure_window_at(id, ctx, false, Instant::now())
     }
@@ -1247,9 +1284,7 @@ impl Wm {
         };
         if interactive_resize
             && (managed.sync_pending.is_some()
-                || managed.resize_in_flight.is_some_and(|sent_at| {
-                    now.saturating_duration_since(sent_at) < XWAYLAND_RESIZE_CONFIGURE_TIMEOUT
-                }))
+                || managed.resize_wait.is_some_and(|wait| wait.is_active(now)))
         {
             managed.resize_deferred = true;
             return Ok(());
@@ -1284,7 +1319,7 @@ impl Wm {
                 .and_then(|window| window.managed.as_mut())
             {
                 managed.configured = Some(target);
-                managed.resize_in_flight = interactive_resize.then_some(now);
+                managed.resize_wait = interactive_resize.then_some(ResizeWait::Throttle(now));
                 managed.resize_deferred = false;
             }
         }
@@ -1377,7 +1412,7 @@ impl Wm {
         {
             managed.configured = Some(target);
             managed.sync_pending = Some(value);
-            managed.resize_in_flight = Some(now);
+            managed.resize_wait = Some(ResizeWait::Throttle(now));
             managed.resize_deferred = false;
         }
         self.sync_timer
@@ -1482,7 +1517,7 @@ impl Wm {
                 .and_then(|window| window.managed.as_mut())
             {
                 managed.commits_blocked = false;
-                managed.resize_in_flight = Some(now);
+                managed.resize_wait = Some(ResizeWait::PostSyncCommit(now));
             }
             return Ok(());
         }
@@ -1491,7 +1526,7 @@ impl Wm {
             .get_mut(&id)
             .and_then(|window| window.managed.as_mut())
             .is_some_and(|managed| {
-                managed.resize_in_flight = None;
+                managed.resize_wait = None;
                 std::mem::take(&mut managed.resize_deferred)
             });
         if should_reconfigure {
@@ -1522,7 +1557,7 @@ impl Wm {
         let alarm = managed.sync_alarm.take();
         managed.sync_pending = None;
         let commits_blocked = std::mem::take(&mut managed.commits_blocked);
-        managed.resize_in_flight = None;
+        managed.resize_wait = None;
         managed.resize_deferred = false;
         if let Some(alarm) = alarm {
             let _ = self.send_request(&SyncDestroyAlarm { alarm });
@@ -1574,11 +1609,16 @@ impl Wm {
                 ),
             )
         };
+        let (wire_width, wire_height) = snap_floating_size_to_hints(
+            scale.size_to_wire(width),
+            scale.size_to_wire(height),
+            &window.props.normal_hints,
+        );
         Some(Rect {
             x: scale.to_wire(x),
             y: scale.to_wire(y),
-            width: scale.size_to_wire(width),
-            height: scale.size_to_wire(height),
+            width: wire_width,
+            height: wire_height,
         })
     }
 
@@ -1908,4 +1948,75 @@ fn damage(rect: Rect, ctx: &mut WmCtx<'_>) {
     let Some(rect) = RectI::new(rect.x, rect.y, width, height) else { return };
     let rect = ctx.wire_scale().rect_to_logical_outward(rect);
     request_outputs_for_rect(ctx.state, rect, ctx.dispatcher);
+}
+
+/// Snap a floating X11 window's wire size to its ICCCM `WM_NORMAL_HINTS` `PResizeInc` grid.
+fn snap_floating_size_to_hints(width: u32, height: u32, hints: &[u32]) -> (u32, u32) {
+    let flags = hints.get(HINT_FLAGS).copied().unwrap_or(0);
+    if flags & P_RESIZE_INC == 0 {
+        return (width.max(1), height.max(1));
+    }
+    let width_inc = hints.get(HINT_WIDTH_INC).copied().unwrap_or(0);
+    let height_inc = hints.get(HINT_HEIGHT_INC).copied().unwrap_or(0);
+    let min_w = (flags & P_MIN_SIZE != 0)
+        .then(|| hints.get(HINT_MIN_WIDTH).copied().filter(|&v| v > 0))
+        .flatten();
+    let min_h = (flags & P_MIN_SIZE != 0)
+        .then(|| hints.get(HINT_MIN_HEIGHT).copied().filter(|&v| v > 0))
+        .flatten();
+    let max_w = (flags & P_MAX_SIZE != 0)
+        .then(|| hints.get(HINT_MAX_WIDTH).copied().filter(|&v| v > 0))
+        .flatten();
+    let max_h = (flags & P_MAX_SIZE != 0)
+        .then(|| hints.get(HINT_MAX_HEIGHT).copied().filter(|&v| v > 0))
+        .flatten();
+    let base_w = if flags & P_BASE_SIZE != 0 {
+        hints.get(HINT_BASE_WIDTH).copied().unwrap_or(0)
+    } else {
+        min_w.unwrap_or(0)
+    };
+    let base_h = if flags & P_BASE_SIZE != 0 {
+        hints.get(HINT_BASE_HEIGHT).copied().unwrap_or(0)
+    } else {
+        min_h.unwrap_or(0)
+    };
+    let snapped_w = if width_inc > 1 {
+        snap_axis_to_increment(width, base_w, width_inc, min_w, max_w)
+    } else {
+        width.max(1)
+    };
+    let snapped_h = if height_inc > 1 {
+        snap_axis_to_increment(height, base_h, height_inc, min_h, max_h)
+    } else {
+        height.max(1)
+    };
+    (snapped_w, snapped_h)
+}
+
+fn snap_axis_to_increment(
+    value: u32,
+    base: u32,
+    inc: u32,
+    min: Option<u32>,
+    max: Option<u32>,
+) -> u32 {
+    let mut snapped = if value <= base {
+        base
+    } else {
+        let steps = (value - base + inc / 2) / inc;
+        base.saturating_add(steps.saturating_mul(inc))
+    };
+    if let Some(min) = min {
+        if snapped < min {
+            let steps = min.saturating_sub(base).div_ceil(inc);
+            snapped = base.saturating_add(steps.saturating_mul(inc));
+        }
+    }
+    if let Some(max) = max {
+        if snapped > max && max >= base {
+            let steps = (max - base) / inc;
+            snapped = base.saturating_add(steps.saturating_mul(inc));
+        }
+    }
+    snapped.max(1)
 }

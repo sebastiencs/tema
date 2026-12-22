@@ -2235,14 +2235,17 @@ fn floating_resize_coalesces_motion_and_throttles_to_one_in_flight() {
     )
     .is_empty());
     assert_eq!(take_reconfigure_count(&mut dispatcher), 1);
-    let sent_at = wm
+    let sent_at = match wm
         .windows
         .get(&Window(0x50))
         .unwrap()
         .managed
         .unwrap()
-        .resize_in_flight
-        .expect("in flight");
+        .resize_wait
+        .expect("in flight")
+    {
+        super::window::ResizeWait::Throttle(t) | super::window::ResizeWait::PostSyncCommit(t) => t,
+    };
     {
         let mut ctx = super::WmCtx {
             run: 1,
@@ -2325,7 +2328,7 @@ fn floating_resize_coalesces_motion_and_throttles_to_one_in_flight() {
         .unwrap()
         .managed
         .unwrap()
-        .resize_in_flight
+        .resize_wait
         .is_none());
 }
 
@@ -2948,7 +2951,7 @@ fn sync_request_blocks_commits_until_alarm_notify_and_flushes_deferred_resize() 
     let managed = wm.windows.get(&Window(0x50)).unwrap().managed.unwrap();
     assert_eq!(managed.sync_pending, None);
     assert!(!managed.commits_blocked);
-    assert!(managed.resize_in_flight.is_some());
+    assert!(matches!(managed.resize_wait, Some(super::window::ResizeWait::PostSyncCommit(_))));
     assert!(managed.resize_deferred);
 
     note_surface(
@@ -3365,4 +3368,221 @@ fn window_without_sync_protocol_uses_commit_throttling_without_allow_commits() {
     assert!(managed.sync_alarm.is_none());
     assert!(managed.sync_pending.is_none());
     assert!(!managed.commits_blocked);
+}
+
+#[test]
+fn post_sync_commit_wait_expires_after_eight_ms_on_zero_damage() {
+    let (mut wm, mut state, mut dispatcher, mut surfaces) = open_wm();
+    add_output(&mut state);
+    let dialog =
+        synced_floating_dialog(&mut wm, &mut state, &mut dispatcher, &mut surfaces, Counter(0x700));
+    let root = super::tests::root_position(&state, dialog.surface);
+    let t0 = std::time::Instant::now();
+    {
+        let mut ctx = super::WmCtx {
+            run: 1,
+            state: &mut state,
+            dispatcher: &mut dispatcher,
+            surfaces: &surfaces,
+            client: None,
+        };
+        wm.windows
+            .get_mut(&Window(0x50))
+            .unwrap()
+            .managed
+            .as_mut()
+            .unwrap()
+            .floating_size = Some((120, 100));
+        wm.reconfigure_window_at(Window(0x50), &mut ctx, true, t0)
+            .unwrap();
+    }
+    let _ = take_writes(&mut wm, &mut state, &mut dispatcher, &surfaces);
+    let alarm = wm
+        .windows
+        .get(&Window(0x50))
+        .unwrap()
+        .managed
+        .unwrap()
+        .sync_alarm
+        .unwrap();
+
+    // Queue a deferred resize while waiting on sync.
+    wm.windows
+        .get_mut(&Window(0x50))
+        .unwrap()
+        .managed
+        .as_mut()
+        .unwrap()
+        .floating_size = Some((160, 120));
+    {
+        let mut ctx = super::WmCtx {
+            run: 1,
+            state: &mut state,
+            dispatcher: &mut dispatcher,
+            surfaces: &surfaces,
+            client: None,
+        };
+        wm.reconfigure_window_at(
+            Window(0x50),
+            &mut ctx,
+            true,
+            t0 + std::time::Duration::from_millis(2),
+        )
+        .unwrap();
+    }
+    let _ =
+        deliver(&mut wm, &mut state, &mut dispatcher, &surfaces, sync_alarm_notify(alarm, 0, 1));
+    let post_sync_at = match wm
+        .windows
+        .get(&Window(0x50))
+        .unwrap()
+        .managed
+        .unwrap()
+        .resize_wait
+        .expect("PostSyncCommit expected")
+    {
+        super::window::ResizeWait::PostSyncCommit(at) => at,
+        other => panic!("expected PostSyncCommit, got {other:?}"),
+    };
+
+    // Before 8 ms without a SurfaceEvent::Committed, still deferred.
+    {
+        let mut ctx = super::WmCtx {
+            run: 1,
+            state: &mut state,
+            dispatcher: &mut dispatcher,
+            surfaces: &surfaces,
+            client: None,
+        };
+        wm.reconfigure_window_at(
+            Window(0x50),
+            &mut ctx,
+            true,
+            post_sync_at + std::time::Duration::from_millis(4),
+        )
+        .unwrap();
+    }
+    assert!(take_writes(&mut wm, &mut state, &mut dispatcher, &surfaces).is_empty());
+
+    // At 8 ms (much sooner than 50 ms), zero-damage post-sync wait expires and sends next configure.
+    {
+        let mut ctx = super::WmCtx {
+            run: 1,
+            state: &mut state,
+            dispatcher: &mut dispatcher,
+            surfaces: &surfaces,
+            client: None,
+        };
+        wm.reconfigure_window_at(
+            Window(0x50),
+            &mut ctx,
+            true,
+            post_sync_at + super::window::XWAYLAND_POST_SYNC_COMMIT_TIMEOUT,
+        )
+        .unwrap();
+    }
+    let flushed = take_writes(&mut wm, &mut state, &mut dispatcher, &surfaces);
+    assert!(flushed.contains(&encoded_allow_commits(&wm, Window(0x50), false)));
+    assert!(flushed.contains(&encoded_configure(
+        Window(0x50),
+        RectI { x: root.0, y: root.1, width: 160, height: 120 },
+    )));
+}
+
+#[test]
+fn floating_resize_snaps_to_icccm_size_increments() {
+    let (mut wm, mut state, mut dispatcher, mut surfaces) = open_wm();
+    add_output(&mut state);
+    let dialog = manage_with(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &mut surfaces,
+        Window(0x50),
+        10,
+        50,
+        160,
+        128,
+        "Emacs",
+        "Emacs",
+        |atoms, atom| {
+            if atom == atoms._NET_WM_WINDOW_TYPE {
+                Some(crate::x11::Property {
+                    r#type: atoms.ATOM,
+                    format: 32,
+                    data: atoms._NET_WM_WINDOW_TYPE_DIALOG.0.to_ne_bytes().to_vec(),
+                    truncated: false,
+                })
+            } else if atom == atoms.WM_NORMAL_HINTS {
+                // PMinSize (1<<4) | PResizeInc (1<<6) | PBaseSize (1<<8)
+                let mut words = vec![0u32; 18];
+                words[0] = (1 << 4) | (1 << 6) | (1 << 8);
+                words[5] = 64; // min_w
+                words[6] = 64; // min_h
+                words[9] = 16; // width_inc
+                words[10] = 32; // height_inc
+                words[15] = 0; // base_w
+                words[16] = 0; // base_h
+                Some(cardinals(&words))
+            } else {
+                None
+            }
+        },
+    );
+    let root = super::tests::root_position(&state, dialog.surface);
+    // 165x135 snaps to nearest 16x32 multiple -> 160x128.
+    let sent = handle_event(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        WmEvent::Resize {
+            window: Window(0x50),
+            width: 165,
+            height: 135,
+            resizing: false,
+        },
+    );
+    expect_requests(
+        sent,
+        vec![encoded_configure(
+            Window(0x50),
+            RectI { x: root.0, y: root.1, width: 160, height: 128 },
+        )],
+    );
+    // Another sub-cell drag (167x140 -> still 160x128) sends no ConfigureWindow at all.
+    let sent = handle_event(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        WmEvent::Resize {
+            window: Window(0x50),
+            width: 167,
+            height: 140,
+            resizing: false,
+        },
+    );
+    assert!(sent.is_empty());
+
+    // Crossing the cell boundary (172x150 -> 176x160) sends the snapped grid size.
+    let sent = handle_event(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        WmEvent::Resize {
+            window: Window(0x50),
+            width: 172,
+            height: 150,
+            resizing: false,
+        },
+    );
+    expect_requests(
+        sent,
+        vec![encoded_configure(
+            Window(0x50),
+            RectI { x: root.0, y: root.1, width: 176, height: 160 },
+        )],
+    );
 }
