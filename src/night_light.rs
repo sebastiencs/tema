@@ -88,34 +88,46 @@ impl NightLightState {
         }
     }
 
-    /// Diagonal 3×3 linear-light matrix when Night Light is enabled and non-identity.
+    fn is_noop(self) -> bool {
+        !self.enabled
+            || (self.temperature == NEUTRAL_TEMPERATURE_KELVIN
+                && self.brightness.as_per_mille() == MAX_BRIGHTNESS_PER_MILLE)
+    }
+
+    /// Diagonal 3×3 linear-light matrix for the shader fallback (`ColorTransform`),
+    /// which decodes sRGB → linear before multiplying and re-encodes linear → sRGB.
     pub fn linear_matrix(self) -> Option<[[f64; 3]; 3]> {
-        if !self.enabled {
-            return None;
-        }
-        if self.temperature == NEUTRAL_TEMPERATURE_KELVIN
-            && self.brightness.as_per_mille() == MAX_BRIGHTNESS_PER_MILLE
-        {
+        if self.is_noop() {
             return None;
         }
         let rgb = kelvin_to_linear_rgb(self.temperature);
-        let scale = self.brightness.as_f64();
+        let scale = srgb_to_linear(self.brightness.as_f64());
         Some([[rgb[0] * scale, 0.0, 0.0], [0.0, rgb[1] * scale, 0.0], [0.0, 0.0, rgb[2] * scale]])
     }
 
+    /// Diagonal 3×3 matrix for DRM hardware `CTM`.
+    ///
+    /// `tema` leaves `DEGAMMA_LUT = 0` and `GAMMA_LUT = 0` (bypass), so the scanout pixels
+    /// entering the CRTC `CTM` block are sRGB-encoded. Using sRGB multipliers avoids
+    /// double-applying gamma and matches `redshift` / `hyprsunset` as well as the linear
+    /// shader fallback.
     pub fn ctm(self) -> Option<ColorTransformMatrix> {
-        let m = self.linear_matrix()?;
+        if self.is_noop() {
+            return None;
+        }
+        let rgb = kelvin_to_srgb(self.temperature);
+        let scale = self.brightness.as_f64();
         Some(ColorTransformMatrix {
             values: [
-                m[0][0] as f32,
-                m[0][1] as f32,
-                m[0][2] as f32,
-                m[1][0] as f32,
-                m[1][1] as f32,
-                m[1][2] as f32,
-                m[2][0] as f32,
-                m[2][1] as f32,
-                m[2][2] as f32,
+                (rgb[0] * scale) as f32,
+                0.0,
+                0.0,
+                0.0,
+                (rgb[1] * scale) as f32,
+                0.0,
+                0.0,
+                0.0,
+                (rgb[2] * scale) as f32,
             ],
         })
     }
@@ -129,7 +141,7 @@ fn srgb_to_linear(c: f64) -> f64 {
     }
 }
 
-pub fn kelvin_to_linear_rgb(kelvin: u32) -> [f64; 3] {
+pub fn kelvin_to_srgb(kelvin: u32) -> [f64; 3] {
     let kelvin = kelvin.clamp(MIN_TEMPERATURE_KELVIN, MAX_TEMPERATURE_KELVIN);
     if kelvin == NEUTRAL_TEMPERATURE_KELVIN {
         return [1.0, 1.0, 1.0];
@@ -154,6 +166,16 @@ pub fn kelvin_to_linear_rgb(kelvin: u32) -> [f64; 3] {
         ((138.5177312231 * (temp - 10.0).ln() - 305.0447927307) / 255.0).clamp(0.0, 1.0)
     };
 
+    let peak = r.max(g).max(b);
+    if peak > 0.0 {
+        [r / peak, g / peak, b / peak]
+    } else {
+        [r, g, b]
+    }
+}
+
+pub fn kelvin_to_linear_rgb(kelvin: u32) -> [f64; 3] {
+    let [r, g, b] = kelvin_to_srgb(kelvin);
     let r_lin = srgb_to_linear(r);
     let g_lin = srgb_to_linear(g);
     let b_lin = srgb_to_linear(b);
@@ -228,9 +250,14 @@ mod tests {
             temperature: 6500,
             brightness: NightBrightness::from_f32(0.5).unwrap(),
         };
+        let half_lin = srgb_to_linear(0.5);
         assert_eq!(
             neutral_dim.linear_matrix(),
-            Some([[0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 0.5]])
+            Some([[half_lin, 0.0, 0.0], [0.0, half_lin, 0.0], [0.0, 0.0, half_lin]])
+        );
+        assert_eq!(
+            neutral_dim.ctm(),
+            Some(ColorTransformMatrix { values: [0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5] })
         );
 
         let warm_dim = NightLightState {
@@ -238,17 +265,27 @@ mod tests {
             temperature: 3500,
             brightness: NightBrightness::from_f32(0.8).unwrap(),
         };
-        let rgb = kelvin_to_linear_rgb(3500);
+        let rgb_lin = kelvin_to_linear_rgb(3500);
+        let scale_lin = srgb_to_linear(0.8);
         let matrix = warm_dim.linear_matrix().unwrap();
-        assert!((matrix[0][0] - rgb[0] * 0.8).abs() < 1e-12);
-        assert!((matrix[1][1] - rgb[1] * 0.8).abs() < 1e-12);
-        assert!((matrix[2][2] - rgb[2] * 0.8).abs() < 1e-12);
+        assert!((matrix[0][0] - rgb_lin[0] * scale_lin).abs() < 1e-12);
+        assert!((matrix[1][1] - rgb_lin[1] * scale_lin).abs() < 1e-12);
+        assert!((matrix[2][2] - rgb_lin[2] * scale_lin).abs() < 1e-12);
         assert_eq!(matrix[0][1], 0.0);
         assert_eq!(matrix[0][2], 0.0);
         assert_eq!(matrix[1][0], 0.0);
         assert_eq!(matrix[1][2], 0.0);
         assert_eq!(matrix[2][0], 0.0);
         assert_eq!(matrix[2][1], 0.0);
+
+        let rgb_srgb = kelvin_to_srgb(3500);
+        let ctm = warm_dim.ctm().unwrap();
+        assert!((ctm.values[0] - (rgb_srgb[0] * 0.8) as f32).abs() < 1e-6);
+        assert!((ctm.values[4] - (rgb_srgb[1] * 0.8) as f32).abs() < 1e-6);
+        assert!((ctm.values[8] - (rgb_srgb[2] * 0.8) as f32).abs() < 1e-6);
+        // CTM uses sRGB multipliers directly (no double-gamma with DEGAMMA_LUT=0).
+        assert!(ctm.values[4] as f64 > matrix[1][1]);
+        assert!(ctm.values[8] as f64 > matrix[2][2]);
     }
 
     #[test]
