@@ -69,6 +69,7 @@ pub(super) struct Wm {
     /// Increments each time an override-redirect window is shown. Later is higher.
     shown_order: u64,
     timer: timer::TransferTimer,
+    sync_timer: timer::ResizeSyncTimer,
     incoming: BTreeMap<selection::SelectionKind, VecDeque<transfer::Incoming>>,
     outgoing: BTreeMap<u64, transfer::Outgoing>,
     /// Ids for incoming and outgoing transfers. One counter keeps timer ids unique.
@@ -169,6 +170,8 @@ pub(crate) enum WmEvent {
     SelectionChanged(selection::SelectionKind),
     /// The transfer timerfd read completed.
     TransferTimer,
+    /// The resize sync timerfd read completed.
+    ResizeSyncTimer,
     /// A deleting `GetProperty` of a selection window's `TARGETS` reply.
     SelectionTargets {
         kind: selection::SelectionKind,
@@ -256,6 +259,7 @@ impl Wm {
             map_order: Vec::new(),
             shown_order: 0,
             timer: timer::TransferTimer::new(run),
+            sync_timer: timer::ResizeSyncTimer::new(run),
             incoming: BTreeMap::new(),
             outgoing: BTreeMap::new(),
             next_transfer: 0,
@@ -325,6 +329,7 @@ impl Wm {
                     self.timer.read_finished();
                     self.expire_transfers(Instant::now(), ctx)
                 }
+                WmEvent::ResizeSyncTimer => self.on_resize_sync_timer(ctx),
             }
         };
         self.io.flush(&mut self.conn, ctx.dispatcher);
@@ -341,6 +346,7 @@ impl Wm {
         self.cancel_transfers(dispatcher);
         self.clear_published_sources(state, dispatcher);
         self.timer.stop(dispatcher);
+        self.sync_timer.stop(dispatcher);
         self.release_managed(state, dispatcher);
         self.io.stop(dispatcher);
         self.phase = WmPhase::Failed;

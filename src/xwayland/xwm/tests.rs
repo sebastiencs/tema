@@ -1051,6 +1051,7 @@ fn pairing_requests_every_window_property() {
             atoms._NET_WM_STATE,
             atoms._NET_WM_WINDOW_TYPE,
             atoms.WM_WINDOW_ROLE,
+            atoms._NET_WM_SYNC_REQUEST_COUNTER,
         ]
     );
     assert_eq!(
@@ -1068,6 +1069,7 @@ fn pairing_requests_every_window_property() {
             Atom::Any,
             atoms.ATOM,
             Atom::Any,
+            atoms.CARDINAL,
         ]
     );
     let mut expected: Vec<Vec<u8>> = loaded
@@ -1250,8 +1252,8 @@ fn a_property_reply_fills_the_window_and_a_destroyed_window_drops_it() {
         &surfaces,
         serial_message(window, atoms.WL_SURFACE_SERIAL, 1),
     );
-    // Twelve property fetches, then the X-Resource pid query.
-    let sequence = u16::try_from(wm.conn.test_next_sequence() - 13).unwrap();
+    // Thirteen property fetches, then the X-Resource pid query.
+    let sequence = u16::try_from(wm.conn.test_next_sequence() - 14).unwrap();
     feed_read(
         &mut wm,
         &mut state,
@@ -1871,6 +1873,7 @@ pub(super) fn claim_requests(
         atoms._NET_WM_STATE_HIDDEN,
         atoms._NET_CLIENT_LIST,
         atoms._NET_CLIENT_LIST_STACKING,
+        atoms._NET_WM_SYNC_REQUEST,
     ];
     let name = change_property_utf8(check, atoms._NET_WM_NAME, atoms.UTF8_STRING, "tema");
     let on_root =

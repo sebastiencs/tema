@@ -7,7 +7,7 @@
 
 use crate::{
     runner::Redispatcher,
-    x11::{get_property, Atom, Atoms, Property, PropertyError, Window},
+    x11::{get_property, Atom, Atoms, Counter, Property, PropertyError, Window},
 };
 
 use super::{Wm, WmCtx, WmEvent, WmFailure, WmPhase, Xwayland, XwaylandAction};
@@ -38,6 +38,7 @@ pub(super) struct WindowProps {
     pub(super) maximized_vert: bool,
     pub(super) maximized_horz: bool,
     pub(super) hidden: bool,
+    pub(super) sync_counter: Option<Counter>,
 }
 
 impl Default for WindowProps {
@@ -60,12 +61,13 @@ impl Default for WindowProps {
             maximized_vert: false,
             maximized_horz: false,
             hidden: false,
+            sync_counter: None,
         }
     }
 }
 
 /// The properties requested at pair time, in request order.
-pub(super) fn loads(atoms: &Atoms) -> [(Atom, Atom); 12] {
+pub(super) fn loads(atoms: &Atoms) -> [(Atom, Atom); 13] {
     [
         (atoms.WM_CLASS, Atom::Any),
         (atoms.WM_NAME, Atom::Any),
@@ -79,6 +81,7 @@ pub(super) fn loads(atoms: &Atoms) -> [(Atom, Atom); 12] {
         (atoms._NET_WM_STATE, Atom::Any),
         (atoms._NET_WM_WINDOW_TYPE, atoms.ATOM),
         (atoms.WM_WINDOW_ROLE, Atom::Any),
+        (atoms._NET_WM_SYNC_REQUEST_COUNTER, atoms.CARDINAL),
     ]
 }
 
@@ -176,6 +179,8 @@ pub(super) fn apply(
         apply_state(props, atoms, result);
     } else if property == atoms._NET_WM_WINDOW_TYPE {
         apply_atoms(&mut props.window_types, result);
+    } else if property == atoms._NET_WM_SYNC_REQUEST_COUNTER {
+        apply_sync_counter(props, result);
     }
 }
 
@@ -233,13 +238,18 @@ impl Wm {
                 log::debug!("X property {atom:?} on {window:?} is truncated");
             }
         }
+        let old_counter = tracked.props.sync_counter;
         apply(&mut tracked.props, atom, &atoms, result);
+        let new_counter = tracked.props.sync_counter;
         let finished = if tracked.props_outstanding == 0 {
             false
         } else {
             tracked.props_outstanding -= 1;
             tracked.props_outstanding == 0
         };
+        if atom == atoms._NET_WM_SYNC_REQUEST_COUNTER && old_counter != new_counter {
+            self.reset_sync_state(window, true, ctx.dispatcher)?;
+        }
         self.note_property_batch(window, finished, ctx);
         Ok(())
     }
@@ -342,6 +352,21 @@ fn apply_atoms(slot: &mut Vec<Atom>, result: Result<Property, PropertyError>) {
     if let Ok(atoms) = property.as_atoms() {
         *slot = atoms;
     }
+}
+
+fn apply_sync_counter(props: &mut WindowProps, result: Result<Property, PropertyError>) {
+    let Ok(property) = result else {
+        return;
+    };
+    if property.format == 0 {
+        props.sync_counter = None;
+        return;
+    }
+    let Ok(words) = property.as_u32s() else {
+        props.sync_counter = None;
+        return;
+    };
+    props.sync_counter = words.first().copied().filter(|&v| v != 0).map(Counter);
 }
 
 fn apply_hints(props: &mut WindowProps, result: Result<Property, PropertyError>) {
@@ -449,7 +474,7 @@ fn text_update(atoms: &Atoms, result: Result<Property, PropertyError>) -> TextUp
 
 #[cfg(test)]
 mod tests {
-    use crate::x11::{Atom, Atoms, Property, PropertyError, Window, XReplyError, NAMES};
+    use crate::x11::{Atom, Atoms, Counter, Property, PropertyError, Window, XReplyError, NAMES};
 
     use super::{apply, WindowProps};
 
@@ -673,5 +698,50 @@ mod tests {
         );
         assert!(!props.fullscreen);
         assert!(props.modal);
+    }
+
+    #[test]
+    fn sync_counter_uses_first_nonzero_cardinal_and_clears_when_deleted() {
+        let atoms = atoms();
+        let mut props = WindowProps::default();
+        apply(
+            &mut props,
+            atoms._NET_WM_SYNC_REQUEST_COUNTER,
+            &atoms,
+            property(atoms.CARDINAL, 32, words(&[0x401, 0x402])),
+        );
+        assert_eq!(props.sync_counter, Some(Counter(0x401)));
+
+        apply(
+            &mut props,
+            atoms._NET_WM_SYNC_REQUEST_COUNTER,
+            &atoms,
+            Err(PropertyError::Reply(XReplyError::Dead)),
+        );
+        assert_eq!(props.sync_counter, Some(Counter(0x401)));
+
+        apply(
+            &mut props,
+            atoms._NET_WM_SYNC_REQUEST_COUNTER,
+            &atoms,
+            property(atoms.CARDINAL, 32, words(&[0])),
+        );
+        assert_eq!(props.sync_counter, None);
+
+        apply(
+            &mut props,
+            atoms._NET_WM_SYNC_REQUEST_COUNTER,
+            &atoms,
+            property(atoms.CARDINAL, 32, words(&[0x501])),
+        );
+        assert_eq!(props.sync_counter, Some(Counter(0x501)));
+
+        apply(
+            &mut props,
+            atoms._NET_WM_SYNC_REQUEST_COUNTER,
+            &atoms,
+            property(Atom::Any, 0, Vec::new()),
+        );
+        assert_eq!(props.sync_counter, None);
     }
 }

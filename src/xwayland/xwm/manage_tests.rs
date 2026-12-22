@@ -10,10 +10,14 @@ use crate::{
     window::{Toplevel, ToplevelDecorationMode},
     wire_scale::WireScale,
     x11::{
-        change_property_atoms, change_property_u32s, event_bytes, testing, Atom, Atoms,
-        ClientMessage, ClientMessageData, ConfigWindow, ConfigureNotify, ConfigureWindow,
-        ConfigureWindowAux, DestroyNotify, Event, EventMask, KillClient, MapNotify, PropertyError,
-        PropertyNotify, PropertyState, SendEvent, StackMode, UnmapNotify, Window, XReplyError,
+        change_property_atoms, change_property_u32s, event_bytes,
+        testing::{self, SYNC_FIRST_EVENT, SYNC_MAJOR_OPCODE},
+        Alarm, Alarmstate, Atom, Atoms, ClientMessage, ClientMessageData, ConfigWindow,
+        ConfigureNotify, ConfigureWindow, ConfigureWindowAux, Counter, DestroyNotify, Event,
+        EventMask, Int64, KillClient, MapNotify, PropertyError, PropertyNotify, PropertyState,
+        SendEvent, StackMode, SyncAlarmNotify, SyncChangeAlarm, SyncChangeAlarmAux,
+        SyncCreateAlarm, SyncCreateAlarmAux, SyncDestroyAlarm, Testtype, UnmapNotify, Valuetype,
+        Window, XReplyError,
     },
     xwayland::SurfaceEvent,
 };
@@ -2703,4 +2707,665 @@ fn scene_role(state: &crate::State, surface: Resolved<WlSurfaceId>) -> Option<Sc
         .into_iter()
         .find(|entry| entry.root_surface == surface)
         .map(|entry| entry.role)
+}
+
+fn synced_floating_dialog(
+    wm: &mut Wm,
+    state: &mut crate::State,
+    dispatcher: &mut Dispatcher,
+    surfaces: &mut crate::xwayland::surfaces::SurfaceSerials,
+    counter: Counter,
+) -> ManagedWindow {
+    manage_with(
+        wm,
+        state,
+        dispatcher,
+        surfaces,
+        Window(0x50),
+        80,
+        1,
+        10,
+        12,
+        "SyncAsk",
+        "App",
+        |ready, property| {
+            if property == ready._NET_WM_WINDOW_TYPE {
+                Some(cardinals(&[ready._NET_WM_WINDOW_TYPE_DIALOG.0]))
+            } else if property == ready.WM_PROTOCOLS {
+                Some(cardinals(&[ready._NET_WM_SYNC_REQUEST.0]))
+            } else if property == ready._NET_WM_SYNC_REQUEST_COUNTER {
+                Some(cardinals(&[counter.0]))
+            } else {
+                None
+            }
+        },
+    )
+}
+
+fn encoded_allow_commits(wm: &Wm, window: Window, allow: bool) -> Vec<u8> {
+    let ready = atoms(wm);
+    let change = change_property_u32s(
+        window,
+        ready._XWAYLAND_ALLOW_COMMITS,
+        ready.CARDINAL,
+        &[u32::from(allow)],
+    );
+    testing::encode(&change.request(), 0)
+}
+
+fn encoded_sync_request_message(wm: &Wm, window: Window, value: u64) -> Vec<u8> {
+    let ready = atoms(wm);
+    let mut data = ClientMessageData::default();
+    data.set_data32([ready._NET_WM_SYNC_REQUEST.0, 0, value as u32, (value >> 32) as u32, 0]);
+    let message = ClientMessage {
+        send_event: true,
+        sequence: 0,
+        format: 32,
+        window,
+        r#type: ready.WM_PROTOCOLS,
+        data,
+    };
+    let event = event_bytes(|writer| message.serialize(writer));
+    testing::encode(
+        &SendEvent {
+            propagate: 0,
+            destination: window,
+            event_mask: EventMask::NoEvent,
+            event: &event,
+        },
+        0,
+    )
+}
+
+fn encoded_sync_create_alarm(alarm: Alarm, counter: Counter, value: u64) -> Vec<u8> {
+    testing::encode(
+        &SyncCreateAlarm {
+            id: alarm,
+            value_list: SyncCreateAlarmAux::default()
+                .counter(counter)
+                .value_type(Valuetype::Absolute)
+                .value(Int64 { hi: (value >> 32) as i32, lo: value as u32 })
+                .test_type(Testtype::PositiveComparison)
+                .delta(Int64 { hi: 0, lo: 0 })
+                .events(1),
+        },
+        SYNC_MAJOR_OPCODE,
+    )
+}
+
+fn encoded_sync_change_alarm(alarm: Alarm, counter: Counter, value: u64) -> Vec<u8> {
+    testing::encode(
+        &SyncChangeAlarm {
+            id: alarm,
+            value_list: SyncChangeAlarmAux::default()
+                .counter(counter)
+                .value_type(Valuetype::Absolute)
+                .value(Int64 { hi: (value >> 32) as i32, lo: value as u32 })
+                .test_type(Testtype::PositiveComparison)
+                .delta(Int64 { hi: 0, lo: 0 })
+                .events(1),
+        },
+        SYNC_MAJOR_OPCODE,
+    )
+}
+
+fn sync_alarm_notify(alarm: Alarm, hi: i32, lo: u32) -> Event {
+    Event::SyncAlarmNotify(SyncAlarmNotify {
+        send_event: false,
+        code: SYNC_FIRST_EVENT + SyncAlarmNotify::NUMBER,
+        sequence: 0,
+        kind: 0,
+        alarm,
+        counter_value: Int64 { hi, lo },
+        alarm_value: Int64 { hi: 0, lo: 1 },
+        timestamp: 0,
+        state: Alarmstate::Active,
+    })
+}
+
+#[test]
+fn sync_request_blocks_commits_until_alarm_notify_and_flushes_deferred_resize() {
+    let (mut wm, mut state, mut dispatcher, mut surfaces) = open_wm();
+    add_output(&mut state);
+    let counter = Counter(0x900);
+    let dialog =
+        synced_floating_dialog(&mut wm, &mut state, &mut dispatcher, &mut surfaces, counter);
+    let root = super::tests::root_position(&state, dialog.surface);
+    state.seats.seat0.pointer_pos = (100.0, 100.0);
+    state.seats.seat0.start_toplevel_resize(
+        crate::clients::ClientId::from_raw(1),
+        dialog.window,
+        dialog.surface,
+        crate::window::InteractiveSizeConstraints::new(None, None),
+        crate::tiling::EDGE_RIGHT,
+        grab_geometry(root, 10, 12),
+    );
+    let _ = dispatcher.test_take_queued_actions::<crate::xwayland::XwaylandAction>();
+
+    assert!(handle_event(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        WmEvent::Resize {
+            window: Window(0x50),
+            width: 120,
+            height: 100,
+            resizing: true
+        },
+    )
+    .is_empty());
+    let _ = take_reconfigure_count(&mut dispatcher);
+    let sent = reconfigure(&mut wm, &mut state, &mut dispatcher, &surfaces);
+    let alarm = wm
+        .windows
+        .get(&Window(0x50))
+        .unwrap()
+        .managed
+        .unwrap()
+        .sync_alarm
+        .expect("sync alarm allocated");
+    expect_requests(
+        sent,
+        vec![
+            encoded_sync_create_alarm(alarm, counter, 1),
+            encoded_allow_commits(&wm, Window(0x50), false),
+            encoded_sync_request_message(&wm, Window(0x50), 1),
+            encoded_configure(
+                Window(0x50),
+                RectI { x: root.0, y: root.1, width: 120, height: 100 },
+            ),
+        ],
+    );
+    assert_eq!(
+        wm.windows
+            .get(&Window(0x50))
+            .unwrap()
+            .managed
+            .unwrap()
+            .sync_pending,
+        Some(1)
+    );
+    assert!(
+        wm.windows
+            .get(&Window(0x50))
+            .unwrap()
+            .managed
+            .unwrap()
+            .commits_blocked
+    );
+
+    assert!(handle_event(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        WmEvent::Resize {
+            window: Window(0x50),
+            width: 160,
+            height: 130,
+            resizing: true
+        },
+    )
+    .is_empty());
+    let _ = take_reconfigure_count(&mut dispatcher);
+    assert!(reconfigure(&mut wm, &mut state, &mut dispatcher, &surfaces).is_empty());
+    assert!(
+        wm.windows
+            .get(&Window(0x50))
+            .unwrap()
+            .managed
+            .unwrap()
+            .resize_deferred
+    );
+
+    assert!(deliver(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        sync_alarm_notify(alarm, 0, 0)
+    )
+    .is_empty());
+    assert!(deliver(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        sync_alarm_notify(alarm, -1, 5)
+    )
+    .is_empty());
+    assert_eq!(
+        wm.windows
+            .get(&Window(0x50))
+            .unwrap()
+            .managed
+            .unwrap()
+            .sync_pending,
+        Some(1)
+    );
+
+    let unblocked =
+        deliver(&mut wm, &mut state, &mut dispatcher, &surfaces, sync_alarm_notify(alarm, 0, 1));
+    expect_requests(unblocked, vec![encoded_allow_commits(&wm, Window(0x50), true)]);
+    let managed = wm.windows.get(&Window(0x50)).unwrap().managed.unwrap();
+    assert_eq!(managed.sync_pending, None);
+    assert!(!managed.commits_blocked);
+    assert!(managed.resize_in_flight.is_some());
+    assert!(managed.resize_deferred);
+
+    note_surface(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        &SurfaceEvent::Committed { surface: dialog.surface },
+    );
+    let sent = take_writes(&mut wm, &mut state, &mut dispatcher, &surfaces);
+    expect_requests(
+        sent,
+        vec![
+            encoded_sync_change_alarm(alarm, counter, 2),
+            encoded_allow_commits(&wm, Window(0x50), false),
+            encoded_sync_request_message(&wm, Window(0x50), 2),
+            encoded_configure(
+                Window(0x50),
+                RectI { x: root.0, y: root.1, width: 160, height: 130 },
+            ),
+        ],
+    );
+}
+
+#[test]
+fn sync_request_timeout_unblocks_commits_and_flushes_deferred_resize() {
+    use std::time::Instant;
+
+    let (mut wm, mut state, mut dispatcher, mut surfaces) = open_wm();
+    add_output(&mut state);
+    let counter = Counter(0x900);
+    let dialog =
+        synced_floating_dialog(&mut wm, &mut state, &mut dispatcher, &mut surfaces, counter);
+    let root = super::tests::root_position(&state, dialog.surface);
+    let t0 = Instant::now();
+    state.seats.seat0.pointer_pos = (100.0, 100.0);
+    state.seats.seat0.start_toplevel_resize(
+        crate::clients::ClientId::from_raw(1),
+        dialog.window,
+        dialog.surface,
+        crate::window::InteractiveSizeConstraints::new(None, None),
+        crate::tiling::EDGE_RIGHT,
+        grab_geometry(root, 10, 12),
+    );
+    let _ = dispatcher.test_take_queued_actions::<crate::xwayland::XwaylandAction>();
+
+    assert!(handle_event(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        WmEvent::Resize {
+            window: Window(0x50),
+            width: 120,
+            height: 100,
+            resizing: true
+        },
+    )
+    .is_empty());
+    let _ = take_reconfigure_count(&mut dispatcher);
+    {
+        let mut ctx = super::WmCtx {
+            run: 1,
+            state: &mut state,
+            dispatcher: &mut dispatcher,
+            surfaces: &surfaces,
+            client: None,
+        };
+        wm.reconfigure_window_at(Window(0x50), &mut ctx, true, t0)
+            .unwrap();
+    }
+    let alarm = wm
+        .windows
+        .get(&Window(0x50))
+        .unwrap()
+        .managed
+        .unwrap()
+        .sync_alarm
+        .expect("sync alarm");
+    expect_requests(
+        take_writes(&mut wm, &mut state, &mut dispatcher, &surfaces),
+        vec![
+            encoded_sync_create_alarm(alarm, counter, 1),
+            encoded_allow_commits(&wm, Window(0x50), false),
+            encoded_sync_request_message(&wm, Window(0x50), 1),
+            encoded_configure(
+                Window(0x50),
+                RectI { x: root.0, y: root.1, width: 120, height: 100 },
+            ),
+        ],
+    );
+
+    assert!(handle_event(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        WmEvent::Resize {
+            window: Window(0x50),
+            width: 160,
+            height: 130,
+            resizing: true
+        },
+    )
+    .is_empty());
+    let _ = take_reconfigure_count(&mut dispatcher);
+    {
+        let mut ctx = super::WmCtx {
+            run: 1,
+            state: &mut state,
+            dispatcher: &mut dispatcher,
+            surfaces: &surfaces,
+            client: None,
+        };
+        wm.reconfigure_window_at(Window(0x50), &mut ctx, true, t0 + super::timer::SYNC_TIMEOUT)
+            .unwrap();
+    }
+    assert!(take_writes(&mut wm, &mut state, &mut dispatcher, &surfaces).is_empty());
+    assert!(
+        wm.windows
+            .get(&Window(0x50))
+            .unwrap()
+            .managed
+            .unwrap()
+            .resize_deferred
+    );
+
+    {
+        let mut ctx = super::WmCtx {
+            run: 1,
+            state: &mut state,
+            dispatcher: &mut dispatcher,
+            surfaces: &surfaces,
+            client: None,
+        };
+        wm.expire_resize_sync(t0 + super::timer::SYNC_TIMEOUT, &mut ctx)
+            .unwrap();
+    }
+    expect_requests(
+        take_writes(&mut wm, &mut state, &mut dispatcher, &surfaces),
+        vec![encoded_allow_commits(&wm, Window(0x50), true)],
+    );
+    let managed = wm.windows.get(&Window(0x50)).unwrap().managed.unwrap();
+    assert_eq!(managed.sync_pending, None);
+    assert!(!managed.commits_blocked);
+
+    note_surface(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        &SurfaceEvent::Committed { surface: dialog.surface },
+    );
+    expect_requests(
+        take_writes(&mut wm, &mut state, &mut dispatcher, &surfaces),
+        vec![
+            encoded_sync_change_alarm(alarm, counter, 2),
+            encoded_allow_commits(&wm, Window(0x50), false),
+            encoded_sync_request_message(&wm, Window(0x50), 2),
+            encoded_configure(
+                Window(0x50),
+                RectI { x: root.0, y: root.1, width: 160, height: 130 },
+            ),
+        ],
+    );
+}
+
+#[test]
+fn position_only_move_and_same_size_initial_configure_skip_sync_request() {
+    let (mut wm, mut state, mut dispatcher, mut surfaces) = open_wm();
+    add_output(&mut state);
+    let dialog =
+        synced_floating_dialog(&mut wm, &mut state, &mut dispatcher, &mut surfaces, Counter(0x900));
+    let root = super::tests::root_position(&state, dialog.surface);
+
+    let sent = reconfigure(&mut wm, &mut state, &mut dispatcher, &surfaces);
+    expect_requests(
+        sent,
+        vec![encoded_configure(
+            Window(0x50),
+            RectI { x: root.0, y: root.1, width: 10, height: 12 },
+        )],
+    );
+    let managed = wm.windows.get(&Window(0x50)).unwrap().managed.unwrap();
+    assert!(managed.sync_alarm.is_none());
+    assert!(managed.sync_pending.is_none());
+    assert!(!managed.commits_blocked);
+
+    dialog
+        .surface
+        .try_ref_mut(&mut state)
+        .unwrap()
+        .set_root_position(root.0 + 30, root.1 + 20);
+    let sent = reconfigure(&mut wm, &mut state, &mut dispatcher, &surfaces);
+    expect_requests(
+        sent,
+        vec![encoded_configure(
+            Window(0x50),
+            RectI { x: root.0 + 30, y: root.1 + 20, width: 10, height: 12 },
+        )],
+    );
+    let managed = wm.windows.get(&Window(0x50)).unwrap().managed.unwrap();
+    assert!(managed.sync_alarm.is_none());
+    assert!(managed.sync_pending.is_none());
+    assert!(!managed.commits_blocked);
+}
+
+#[test]
+fn leave_managed_and_destroy_clean_up_sync_alarm_and_restore_commits() {
+    let (mut wm, mut state, mut dispatcher, mut surfaces) = open_wm();
+    add_output(&mut state);
+    let counter = Counter(0x900);
+    let _dialog =
+        synced_floating_dialog(&mut wm, &mut state, &mut dispatcher, &mut surfaces, counter);
+
+    let _ = handle_event(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        WmEvent::Resize {
+            window: Window(0x50),
+            width: 120,
+            height: 100,
+            resizing: true,
+        },
+    );
+    let _ = take_reconfigure_count(&mut dispatcher);
+    let _ = reconfigure(&mut wm, &mut state, &mut dispatcher, &surfaces);
+    let alarm = wm
+        .windows
+        .get(&Window(0x50))
+        .unwrap()
+        .managed
+        .unwrap()
+        .sync_alarm
+        .expect("sync alarm");
+
+    let unmap_sent = deliver(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        Event::UnmapNotify(UnmapNotify {
+            send_event: false,
+            sequence: 0,
+            event: Window(0x100),
+            window: Window(0x50),
+            from_configure: 0,
+        }),
+    );
+    let ready = atoms(&wm);
+    let withdrawn = change_property_u32s(Window(0x50), ready.WM_STATE, ready.WM_STATE, &[0, 0]);
+    expect_requests(
+        unmap_sent,
+        vec![
+            testing::encode(&withdrawn.request(), 0),
+            testing::encode(&SyncDestroyAlarm { alarm }, SYNC_MAJOR_OPCODE),
+            encoded_allow_commits(&wm, Window(0x50), true),
+        ],
+    );
+
+    // Remap and enter a second synced resize, then destroy directly without unmap.
+    deliver(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        Event::MapNotify(MapNotify {
+            send_event: false,
+            sequence: 0,
+            event: Window(0x100),
+            window: Window(0x50),
+            override_redirect: 0,
+        }),
+    );
+    let _ = handle_event(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        WmEvent::Resize {
+            window: Window(0x50),
+            width: 140,
+            height: 110,
+            resizing: true,
+        },
+    );
+    let _ = take_reconfigure_count(&mut dispatcher);
+    let _ = reconfigure(&mut wm, &mut state, &mut dispatcher, &surfaces);
+    let second_alarm = wm
+        .windows
+        .get(&Window(0x50))
+        .unwrap()
+        .managed
+        .unwrap()
+        .sync_alarm
+        .expect("second sync alarm");
+
+    let destroy_sent = deliver(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        Event::DestroyNotify(DestroyNotify {
+            send_event: false,
+            sequence: 0,
+            event: Window(0x100),
+            window: Window(0x50),
+        }),
+    );
+    expect_requests(
+        destroy_sent,
+        vec![testing::encode(&SyncDestroyAlarm { alarm: second_alarm }, SYNC_MAJOR_OPCODE)],
+    );
+}
+
+#[test]
+fn counter_property_change_destroys_old_alarm_and_restores_commits() {
+    let (mut wm, mut state, mut dispatcher, mut surfaces) = open_wm();
+    add_output(&mut state);
+    let _dialog =
+        synced_floating_dialog(&mut wm, &mut state, &mut dispatcher, &mut surfaces, Counter(0x900));
+
+    let _ = handle_event(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        WmEvent::Resize {
+            window: Window(0x50),
+            width: 120,
+            height: 100,
+            resizing: true,
+        },
+    );
+    let _ = take_reconfigure_count(&mut dispatcher);
+    let _ = reconfigure(&mut wm, &mut state, &mut dispatcher, &surfaces);
+    let alarm = wm
+        .windows
+        .get(&Window(0x50))
+        .unwrap()
+        .managed
+        .unwrap()
+        .sync_alarm
+        .expect("sync alarm");
+
+    let counter_atom = atoms(&wm)._NET_WM_SYNC_REQUEST_COUNTER;
+    reply(&mut wm, &mut state, &mut dispatcher, &surfaces, Window(0x50), counter_atom, Ok(blank()));
+    let sent = take_writes(&mut wm, &mut state, &mut dispatcher, &surfaces);
+    expect_requests(
+        sent,
+        vec![
+            testing::encode(&SyncDestroyAlarm { alarm }, SYNC_MAJOR_OPCODE),
+            encoded_allow_commits(&wm, Window(0x50), true),
+        ],
+    );
+    let managed = wm.windows.get(&Window(0x50)).unwrap().managed.unwrap();
+    assert!(managed.sync_alarm.is_none());
+    assert!(managed.sync_pending.is_none());
+    assert!(!managed.commits_blocked);
+}
+
+#[test]
+fn window_without_sync_protocol_uses_commit_throttling_without_allow_commits() {
+    let (mut wm, mut state, mut dispatcher, mut surfaces) = open_wm();
+    add_output(&mut state);
+    // Advertise _NET_WM_SYNC_REQUEST_COUNTER without _NET_WM_SYNC_REQUEST in WM_PROTOCOLS.
+    let dialog = manage_with(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &mut surfaces,
+        Window(0x50),
+        80,
+        1,
+        10,
+        12,
+        "NoSyncProto",
+        "App",
+        |ready, property| {
+            if property == ready._NET_WM_WINDOW_TYPE {
+                Some(cardinals(&[ready._NET_WM_WINDOW_TYPE_DIALOG.0]))
+            } else if property == ready._NET_WM_SYNC_REQUEST_COUNTER {
+                Some(cardinals(&[0x900]))
+            } else {
+                None
+            }
+        },
+    );
+    let root = super::tests::root_position(&state, dialog.surface);
+    let _ = handle_event(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        WmEvent::Resize {
+            window: Window(0x50),
+            width: 120,
+            height: 100,
+            resizing: true,
+        },
+    );
+    let _ = take_reconfigure_count(&mut dispatcher);
+    let sent = reconfigure(&mut wm, &mut state, &mut dispatcher, &surfaces);
+    expect_requests(
+        sent,
+        vec![encoded_configure(
+            Window(0x50),
+            RectI { x: root.0, y: root.1, width: 120, height: 100 },
+        )],
+    );
+    let managed = wm.windows.get(&Window(0x50)).unwrap().managed.unwrap();
+    assert!(managed.sync_alarm.is_none());
+    assert!(managed.sync_pending.is_none());
+    assert!(!managed.commits_blocked);
 }

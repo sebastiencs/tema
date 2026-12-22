@@ -150,7 +150,7 @@ impl Wm {
         Ok(())
     }
 
-    fn fresh_id(&mut self) -> Result<u32, WmFailure> {
+    pub(super) fn fresh_id(&mut self) -> Result<u32, WmFailure> {
         match self.conn.generate_id() {
             Ok(id) => Ok(id),
             Err(error) => self.fail(error.to_string()),

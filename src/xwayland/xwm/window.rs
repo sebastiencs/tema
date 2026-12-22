@@ -21,19 +21,21 @@ use crate::{
     state::ObjectId,
     window::{Toplevel, WindowId},
     x11::{
-        change_property_atoms, change_property_u32s, event_bytes, Atom, Atoms,
+        change_property_atoms, change_property_u32s, event_bytes, Alarm, Atom, Atoms,
         ChangeWindowAttributes, ChangeWindowAttributesAux, ClientIdMask, ClientIdSpec,
         ClientMessage, ClientMessageData, ConfigWindow, ConfigureNotify, ConfigureRequest,
-        ConfigureWindow, ConfigureWindowAux, CreateNotify, DestroyNotify, Event, EventMask,
-        KillClient, MapNotify, MapRequest, MapWindow, ResQueryClientIds, ResQueryClientIdsReply,
-        SendEvent, StackMode, UnmapNotify, Window, XReplyError,
+        ConfigureWindow, ConfigureWindowAux, Counter, CreateNotify, DestroyNotify, Event,
+        EventMask, Int64, KillClient, MapNotify, MapRequest, MapWindow, ResQueryClientIds,
+        ResQueryClientIdsReply, SendEvent, StackMode, SyncAlarmNotify, SyncChangeAlarm,
+        SyncChangeAlarmAux, SyncCreateAlarm, SyncCreateAlarmAux, SyncDestroyAlarm, Testtype,
+        UnmapNotify, Valuetype, Window, XReplyError,
     },
     State,
 };
 
 use super::{
     super::{surfaces::SurfaceSerials, SurfaceEvent},
-    props,
+    props, timer,
     toplevel::XToplevel,
     Wm, WmCtx, WmEvent, WmFailure, WmPhase, Xwayland, XwaylandAction,
 };
@@ -93,6 +95,10 @@ pub(super) struct Managed {
     pub(super) floating_size: Option<(u32, u32)>,
     pub(super) resize_in_flight: Option<Instant>,
     pub(super) resize_deferred: bool,
+    pub(super) sync_alarm: Option<Alarm>,
+    pub(super) sync_value: u64,
+    pub(super) sync_pending: Option<u64>,
+    pub(super) commits_blocked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +156,7 @@ impl Wm {
             Event::SelectionNotify(event) => self.on_selection_notify(event, ctx),
             Event::SelectionClear(event) => self.on_selection_clear(event, ctx),
             Event::SelectionRequest(event) => self.on_selection_request(event, ctx),
+            Event::SyncAlarmNotify(event) => self.on_sync_alarm_notify(event, ctx),
             _ => Ok(()),
         }
     }
@@ -178,7 +185,9 @@ impl Wm {
                         .get_mut(&id)
                         .and_then(|window| window.managed.as_mut())
                         .is_some_and(|managed| {
-                            if managed.resize_in_flight.is_some() {
+                            if managed.sync_pending.is_some() {
+                                false
+                            } else if managed.resize_in_flight.is_some() {
                                 managed.resize_in_flight = None;
                                 std::mem::take(&mut managed.resize_deferred)
                             } else {
@@ -246,6 +255,7 @@ impl Wm {
         let dropped_map = remove_window(&mut self.map_order, event.window);
         let dropped_stack = remove_window(&mut self.stack, event.window);
         let focused = self.focus == Some(event.window);
+        let _ = self.reset_sync_state(event.window, false, ctx.dispatcher);
         let Some(window) = self.windows.remove(&event.window) else { return Ok(()) };
         if focused {
             self.focus = None;
@@ -883,6 +893,10 @@ impl Wm {
                 floating_size: None,
                 resize_in_flight: None,
                 resize_deferred: false,
+                sync_alarm: None,
+                sync_value: 0,
+                sync_pending: None,
+                commits_blocked: false,
             });
         }
         if floating {
@@ -1017,6 +1031,7 @@ impl Wm {
             .state
             .managed_window_state(managed.window)
             .map(|managed_window| managed_window.workspace_id);
+        let _ = self.reset_sync_state(id, true, ctx.dispatcher);
         let Some(managed) = self.windows.get_mut(&id).and_then(|window| {
             window.shown = false;
             window.managed.take()
@@ -1231,9 +1246,10 @@ impl Wm {
             return Ok(());
         };
         if interactive_resize
-            && managed.resize_in_flight.is_some_and(|sent_at| {
-                now.saturating_duration_since(sent_at) < XWAYLAND_RESIZE_CONFIGURE_TIMEOUT
-            })
+            && (managed.sync_pending.is_some()
+                || managed.resize_in_flight.is_some_and(|sent_at| {
+                    now.saturating_duration_since(sent_at) < XWAYLAND_RESIZE_CONFIGURE_TIMEOUT
+                }))
         {
             managed.resize_deferred = true;
             return Ok(());
@@ -1250,6 +1266,32 @@ impl Wm {
             }
             return Ok(());
         }
+        let sync_counter = self.windows.get(&id).and_then(|window| {
+            let baseline = configured
+                .map_or((window.geometry.width, window.geometry.height), |c| (c.width, c.height));
+            let size_changed = (target.width, target.height) != baseline;
+            size_changed
+                .then(|| self.window_supports_sync_request(window))
+                .flatten()
+        });
+        if let Some(counter) = sync_counter {
+            self.send_synced_configure(id, target, counter, now, ctx)?;
+        } else {
+            self.send_configure_window(id, target)?;
+            if let Some(managed) = self
+                .windows
+                .get_mut(&id)
+                .and_then(|window| window.managed.as_mut())
+            {
+                managed.configured = Some(target);
+                managed.resize_in_flight = interactive_resize.then_some(now);
+                managed.resize_deferred = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn send_configure_window(&mut self, id: Window, target: Rect) -> Result<(), WmFailure> {
         self.send_request(&ConfigureWindow {
             window: id,
             value_list: ConfigureWindowAux::default()
@@ -1258,15 +1300,235 @@ impl Wm {
                 .width(target.width)
                 .height(target.height)
                 .border_width(0),
-        })?;
+        })
+    }
+
+    fn send_synced_configure(
+        &mut self,
+        id: Window,
+        target: Rect,
+        counter: Counter,
+        now: Instant,
+        ctx: &mut WmCtx<'_>,
+    ) -> Result<(), WmFailure> {
+        let Some((value, existing_alarm, commits_blocked)) = self
+            .windows
+            .get_mut(&id)
+            .and_then(|window| window.managed.as_mut())
+            .map(|managed| {
+                managed.sync_value = managed.sync_value.wrapping_add(1);
+                if managed.sync_value == 0 {
+                    managed.sync_value = 1;
+                }
+                (managed.sync_value, managed.sync_alarm, managed.commits_blocked)
+            })
+        else {
+            return Ok(());
+        };
+        let int64 = Int64 { hi: (value >> 32) as i32, lo: value as u32 };
+        let delta = Int64 { hi: 0, lo: 0 };
+        if let Some(alarm) = existing_alarm {
+            self.send_request(&SyncChangeAlarm {
+                id: alarm,
+                value_list: SyncChangeAlarmAux::default()
+                    .counter(counter)
+                    .value_type(Valuetype::Absolute)
+                    .value(int64)
+                    .test_type(Testtype::PositiveComparison)
+                    .delta(delta)
+                    .events(1),
+            })?;
+        } else {
+            let alarm = Alarm(self.fresh_id()?);
+            self.send_request(&SyncCreateAlarm {
+                id: alarm,
+                value_list: SyncCreateAlarmAux::default()
+                    .counter(counter)
+                    .value_type(Valuetype::Absolute)
+                    .value(int64)
+                    .test_type(Testtype::PositiveComparison)
+                    .delta(delta)
+                    .events(1),
+            })?;
+            if let Some(managed) = self
+                .windows
+                .get_mut(&id)
+                .and_then(|window| window.managed.as_mut())
+            {
+                managed.sync_alarm = Some(alarm);
+            }
+        }
+        if !commits_blocked {
+            self.set_allow_commits(id, false)?;
+            if let Some(managed) = self
+                .windows
+                .get_mut(&id)
+                .and_then(|window| window.managed.as_mut())
+            {
+                managed.commits_blocked = true;
+            }
+        }
+        self.send_sync_request(id, value)?;
+        self.send_configure_window(id, target)?;
         if let Some(managed) = self
             .windows
             .get_mut(&id)
             .and_then(|window| window.managed.as_mut())
         {
             managed.configured = Some(target);
-            managed.resize_in_flight = interactive_resize.then_some(now);
+            managed.sync_pending = Some(value);
+            managed.resize_in_flight = Some(now);
             managed.resize_deferred = false;
+        }
+        self.sync_timer
+            .arm_window(id, now + timer::SYNC_TIMEOUT, ctx.dispatcher);
+        Ok(())
+    }
+
+    fn window_supports_sync_request(&self, window: &XWindow) -> Option<Counter> {
+        let WmPhase::Ready(ready) = &self.phase else { return None };
+        ready.extensions.sync?;
+        let counter = window.props.sync_counter?;
+        window
+            .props
+            .protocols
+            .contains(&ready.atoms._NET_WM_SYNC_REQUEST)
+            .then_some(counter)
+    }
+
+    fn set_allow_commits(&mut self, id: Window, allow: bool) -> Result<(), WmFailure> {
+        let Some(atoms) = self.ready_atoms() else { return Ok(()) };
+        let change = change_property_u32s(
+            id,
+            atoms._XWAYLAND_ALLOW_COMMITS,
+            atoms.CARDINAL,
+            &[u32::from(allow)],
+        );
+        self.send_request(&change.request())
+    }
+
+    fn send_sync_request(&mut self, id: Window, value: u64) -> Result<(), WmFailure> {
+        let Some(atoms) = self.ready_atoms() else { return Ok(()) };
+        self.send_protocol_client_message(
+            id,
+            [atoms._NET_WM_SYNC_REQUEST.0, 0, value as u32, (value >> 32) as u32, 0],
+        )
+    }
+
+    fn on_sync_alarm_notify(
+        &mut self,
+        event: SyncAlarmNotify,
+        ctx: &mut WmCtx<'_>,
+    ) -> Result<(), WmFailure> {
+        let Some((id, pending)) = self.windows.iter().find_map(|(&id, window)| {
+            let managed = window.managed?;
+            (managed.sync_alarm == Some(event.alarm)).then_some((id, managed.sync_pending))
+        }) else {
+            return Ok(());
+        };
+        let Some(pending) = pending else { return Ok(()) };
+        if event.counter_value.hi < 0 {
+            return Ok(());
+        }
+        let counter_value =
+            (u64::from(event.counter_value.hi as u32) << 32) | u64::from(event.counter_value.lo);
+        if counter_value < pending {
+            return Ok(());
+        }
+        self.sync_timer.remove(id, ctx.dispatcher);
+        self.finish_sync_request(id, Instant::now(), ctx)
+    }
+
+    pub(super) fn on_resize_sync_timer(&mut self, ctx: &mut WmCtx<'_>) -> Result<(), WmFailure> {
+        self.sync_timer.read_finished();
+        self.expire_resize_sync(Instant::now(), ctx)
+    }
+
+    pub(super) fn expire_resize_sync(
+        &mut self,
+        now: Instant,
+        ctx: &mut WmCtx<'_>,
+    ) -> Result<(), WmFailure> {
+        let expired = self.sync_timer.expire(now);
+        self.sync_timer.arm(ctx.dispatcher);
+        for id in expired {
+            self.finish_sync_request(id, now, ctx)?;
+        }
+        Ok(())
+    }
+
+    fn finish_sync_request(
+        &mut self,
+        id: Window,
+        now: Instant,
+        ctx: &mut WmCtx<'_>,
+    ) -> Result<(), WmFailure> {
+        let Some(commits_blocked) = self
+            .windows
+            .get_mut(&id)
+            .and_then(|window| window.managed.as_mut())
+            .map(|managed| {
+                managed.sync_pending = None;
+                managed.commits_blocked
+            })
+        else {
+            return Ok(());
+        };
+        if commits_blocked {
+            self.set_allow_commits(id, true)?;
+            if let Some(managed) = self
+                .windows
+                .get_mut(&id)
+                .and_then(|window| window.managed.as_mut())
+            {
+                managed.commits_blocked = false;
+                managed.resize_in_flight = Some(now);
+            }
+            return Ok(());
+        }
+        let should_reconfigure = self
+            .windows
+            .get_mut(&id)
+            .and_then(|window| window.managed.as_mut())
+            .is_some_and(|managed| {
+                managed.resize_in_flight = None;
+                std::mem::take(&mut managed.resize_deferred)
+            });
+        if should_reconfigure {
+            let interactive_resize = self
+                .windows
+                .get(&id)
+                .and_then(|window| window.managed.map(|m| (m.window, window.surface)))
+                .is_some_and(|(w, s)| window_is_interactively_resizing(ctx.state, w, s));
+            self.reconfigure_window_at(id, ctx, interactive_resize, now)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn reset_sync_state(
+        &mut self,
+        id: Window,
+        restore_commits: bool,
+        dispatcher: &mut Dispatcher,
+    ) -> Result<(), WmFailure> {
+        self.sync_timer.remove(id, dispatcher);
+        let Some(managed) = self
+            .windows
+            .get_mut(&id)
+            .and_then(|window| window.managed.as_mut())
+        else {
+            return Ok(());
+        };
+        let alarm = managed.sync_alarm.take();
+        managed.sync_pending = None;
+        let commits_blocked = std::mem::take(&mut managed.commits_blocked);
+        managed.resize_in_flight = None;
+        managed.resize_deferred = false;
+        if let Some(alarm) = alarm {
+            let _ = self.send_request(&SyncDestroyAlarm { alarm });
+        }
+        if restore_commits && commits_blocked {
+            self.set_allow_commits(id, true)?;
         }
         Ok(())
     }
@@ -1345,12 +1607,20 @@ impl Wm {
         id: Window,
         atom: Atom,
     ) -> Result<(), WmFailure> {
+        self.send_protocol_client_message(id, [atom.0, 0, 0, 0, 0])
+    }
+
+    fn send_protocol_client_message(
+        &mut self,
+        id: Window,
+        data32: [u32; 5],
+    ) -> Result<(), WmFailure> {
         let wm_protocols = {
             let WmPhase::Ready(ready) = &self.phase else { return Ok(()) };
             ready.atoms.WM_PROTOCOLS
         };
         let mut data = ClientMessageData::default();
-        data.set_data32([atom.0, 0, 0, 0, 0]);
+        data.set_data32(data32);
         let message = ClientMessage {
             send_event: true,
             sequence: 0,

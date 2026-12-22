@@ -1,7 +1,8 @@
-//! One monotonic timer for clipboard transfer deadlines.
+//! Monotonic timers for clipboard transfer deadlines and resize sync safety timeouts.
 //!
 //! Each in-flight step stores an absolute deadline. The timerfd wakes at the
-//! soonest of them. A read completion is [`WmEvent::TransferTimer`].
+//! soonest of them. Read completions produce [`WmEvent::TransferTimer`] or
+//! [`WmEvent::ResizeSyncTimer`].
 
 use std::{
     collections::BTreeMap,
@@ -14,6 +15,7 @@ use nix::sys::timerfd::{self, Expiration, TimerFd, TimerFlags, TimerSetTimeFlags
 use crate::{
     io_uring::{model::IoUringAction, ring::RingId},
     runner::{Dispatcher, Redispatcher},
+    x11::Window,
     xwayland::{Xwayland, XwaylandAction},
 };
 
@@ -21,40 +23,50 @@ use super::WmEvent;
 
 /// A transfer step dies after this much silence.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Safety deadline for `_NET_WM_SYNC_REQUEST` + `_XWAYLAND_ALLOW_COMMITS` gating.
+pub(super) const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
 
-pub(super) struct TransferTimer {
+struct DeadlineTimer<K> {
     fd: TimerFd,
-    deadlines: BTreeMap<u64, Instant>,
+    deadlines: BTreeMap<K, Instant>,
     read: Option<RingId>,
     armed: Option<Instant>,
     run: u64,
+    event: fn() -> WmEvent,
+    label: &'static str,
 }
 
-impl TransferTimer {
-    pub(super) fn new(run: u64) -> Self {
+impl<K: Ord + Copy> DeadlineTimer<K> {
+    fn new(run: u64, event: fn() -> WmEvent, label: &'static str) -> Self {
         let fd = TimerFd::new(
             timerfd::ClockId::CLOCK_MONOTONIC,
             TimerFlags::TFD_CLOEXEC | TimerFlags::TFD_NONBLOCK,
         )
-        .expect("failed to create selection transfer timerfd");
-        Self { fd, deadlines: BTreeMap::new(), read: None, armed: None, run }
+        .unwrap_or_else(|error| panic!("failed to create {label} timerfd: {error}"));
+        Self {
+            fd,
+            deadlines: BTreeMap::new(),
+            read: None,
+            armed: None,
+            run,
+            event,
+            label,
+        }
     }
 
-    /// Set `id` to expire at `now + 5s` and arm the soonest deadline.
-    pub(super) fn touch(&mut self, id: u64, now: Instant, dispatcher: &mut Dispatcher) {
-        self.deadlines.insert(id, now + IDLE_TIMEOUT);
+    fn insert(&mut self, key: K, deadline: Instant, dispatcher: &mut Dispatcher) {
+        self.deadlines.insert(key, deadline);
         self.arm(dispatcher);
     }
 
-    /// Drop `id` and arm whatever remains.
-    pub(super) fn remove(&mut self, id: u64, dispatcher: &mut Dispatcher) {
-        self.deadlines.remove(&id);
-        self.arm(dispatcher);
+    fn remove(&mut self, key: &K, dispatcher: &mut Dispatcher) {
+        if self.deadlines.remove(key).is_some() {
+            self.arm(dispatcher);
+        }
     }
 
-    /// Deadlines at or before `now`, earliest first. Those ids are removed.
-    pub(super) fn expire(&mut self, now: Instant) -> Vec<u64> {
-        let mut due: Vec<(Instant, u64)> = self
+    fn expire(&mut self, now: Instant) -> Vec<K> {
+        let mut due: Vec<(Instant, K)> = self
             .deadlines
             .iter()
             .filter(|(_, at)| **at <= now)
@@ -67,16 +79,11 @@ impl TransferTimer {
         due.into_iter().map(|(_, id)| id).collect()
     }
 
-    fn deadline(&self, id: u64) -> Option<Instant> {
-        self.deadlines.get(&id).copied()
-    }
-
-    /// The in-flight timer read completed. The next arm may submit another.
-    pub(super) fn read_finished(&mut self) {
+    fn read_finished(&mut self) {
         self.read = None;
     }
 
-    pub(super) fn arm(&mut self, dispatcher: &mut Dispatcher) {
+    fn arm(&mut self, dispatcher: &mut Dispatcher) {
         let Some(deadline) = self.deadlines.values().copied().min() else {
             self.armed = None;
             let _ = self.fd.unset();
@@ -91,7 +98,7 @@ impl TransferTimer {
             .unwrap_or(Duration::from_nanos(1));
         let expiration = Expiration::OneShot(delay.into());
         if let Err(error) = self.fd.set(expiration, TimerSetTimeFlags::empty()) {
-            log::warn!("failed to arm selection transfer timer: {error}");
+            log::warn!("failed to arm {} timer: {error}", self.label);
         }
         self.dispatch_read(dispatcher);
     }
@@ -103,6 +110,7 @@ impl TransferTimer {
         let read = RingId::fresh();
         self.read = Some(read);
         let run = self.run;
+        let event = self.event;
         dispatcher.dispatch(IoUringAction::Read {
             id: Some(read),
             fd: self.fd.as_fd().as_raw_fd(),
@@ -110,18 +118,108 @@ impl TransferTimer {
             length: std::mem::size_of::<u64>(),
             dispatch_to: Redispatcher::to::<Xwayland>(move |_result| XwaylandAction::Wm {
                 run,
-                event: WmEvent::TransferTimer,
+                event: event(),
             }),
         });
     }
 
-    /// Disarm the timerfd and cancel the parked read.
-    pub(super) fn stop(&mut self, dispatcher: &mut Dispatcher) {
+    fn stop(&mut self, dispatcher: &mut Dispatcher) {
         self.armed = None;
         let _ = self.fd.unset();
         if let Some(read) = self.read.take() {
             dispatcher.dispatch(IoUringAction::Cancel { target: read });
         }
+    }
+}
+
+pub(super) struct TransferTimer {
+    inner: DeadlineTimer<u64>,
+}
+
+impl TransferTimer {
+    pub(super) fn new(run: u64) -> Self {
+        Self {
+            inner: DeadlineTimer::new(run, || WmEvent::TransferTimer, "selection transfer"),
+        }
+    }
+
+    /// Set `id` to expire at `now + 5s` and arm the soonest deadline.
+    pub(super) fn touch(&mut self, id: u64, now: Instant, dispatcher: &mut Dispatcher) {
+        self.inner.insert(id, now + IDLE_TIMEOUT, dispatcher);
+    }
+
+    /// Drop `id` and arm whatever remains.
+    pub(super) fn remove(&mut self, id: u64, dispatcher: &mut Dispatcher) {
+        self.inner.remove(&id, dispatcher);
+    }
+
+    /// Deadlines at or before `now`, earliest first. Those ids are removed.
+    pub(super) fn expire(&mut self, now: Instant) -> Vec<u64> {
+        self.inner.expire(now)
+    }
+
+    fn deadline(&self, id: u64) -> Option<Instant> {
+        self.inner.deadlines.get(&id).copied()
+    }
+
+    /// The in-flight timer read completed. The next arm may submit another.
+    pub(super) fn read_finished(&mut self) {
+        self.inner.read_finished();
+    }
+
+    pub(super) fn arm(&mut self, dispatcher: &mut Dispatcher) {
+        self.inner.arm(dispatcher);
+    }
+
+    /// Disarm the timerfd and cancel the parked read.
+    pub(super) fn stop(&mut self, dispatcher: &mut Dispatcher) {
+        self.inner.stop(dispatcher);
+    }
+}
+
+pub(super) struct ResizeSyncTimer {
+    inner: DeadlineTimer<Window>,
+}
+
+impl ResizeSyncTimer {
+    pub(super) fn new(run: u64) -> Self {
+        Self {
+            inner: DeadlineTimer::new(run, || WmEvent::ResizeSyncTimer, "resize sync"),
+        }
+    }
+
+    /// Set `window` to expire at `deadline` and arm the soonest deadline.
+    pub(super) fn arm_window(
+        &mut self,
+        window: Window,
+        deadline: Instant,
+        dispatcher: &mut Dispatcher,
+    ) {
+        self.inner.insert(window, deadline, dispatcher);
+    }
+
+    /// Drop `window` and arm whatever remains.
+    pub(super) fn remove(&mut self, window: Window, dispatcher: &mut Dispatcher) {
+        self.inner.remove(&window, dispatcher);
+    }
+
+    /// Deadlines at or before `now`, earliest first. Those windows are removed.
+    pub(super) fn expire(&mut self, now: Instant) -> Vec<Window> {
+        self.inner.expire(now)
+    }
+
+    /// The in-flight timer read completed. The next arm may submit another.
+    pub(super) fn read_finished(&mut self) {
+        self.inner.read_finished();
+    }
+
+    pub(super) fn arm(&mut self, dispatcher: &mut Dispatcher) {
+        self.inner.arm(dispatcher);
+    }
+
+    /// Disarm the timerfd and cancel the parked read.
+    pub(super) fn stop(&mut self, dispatcher: &mut Dispatcher) {
+        self.inner.stop(dispatcher);
     }
 }
 
@@ -170,11 +268,11 @@ mod tests {
 
         timer.touch(7, start + Duration::from_secs(2), &mut dispatcher);
         assert_eq!(timer.deadline(7), Some(start + Duration::from_secs(7)));
-        assert_eq!(timer.armed, Some(start + Duration::from_secs(7)));
+        assert_eq!(timer.inner.armed, Some(start + Duration::from_secs(7)));
 
         timer.remove(7, &mut dispatcher);
         assert!(timer.deadline(7).is_none());
-        assert!(timer.armed.is_none());
+        assert!(timer.inner.armed.is_none());
         assert!(timer.expire(start + Duration::from_secs(30)).is_empty());
     }
 
@@ -192,7 +290,7 @@ mod tests {
             panic!("arm submits a read");
         };
         assert_eq!(length, 8);
-        assert_eq!(id, Some(timer.read.expect("parked read")));
+        assert_eq!(id, Some(timer.inner.read.expect("parked read")));
 
         dispatcher.redispatch_to(dispatch_to, Ok(completed(Box::new([0; 8]))));
         let event = dispatcher.test_take_queued_actions::<XwaylandAction>();
@@ -236,5 +334,40 @@ mod tests {
             wm.test_expire_transfers(start + IDLE_TIMEOUT, &mut ctx);
         }
         assert!(wm.timer.deadline(4).is_none());
+    }
+
+    #[test]
+    fn resize_sync_timer_arms_and_expires_windows() {
+        let mut timer = ResizeSyncTimer::new(7);
+        let mut dispatcher = Dispatcher::default();
+        let start = Instant::now();
+        timer.arm_window(Window(0x50), start + SYNC_TIMEOUT, &mut dispatcher);
+        timer.arm_window(Window(0x51), start + SYNC_TIMEOUT * 2, &mut dispatcher);
+
+        let mut reads = dispatcher.test_take_queued_actions::<IoUringAction>();
+        assert_eq!(reads.len(), 1);
+        let IoUringAction::Read { id, length, dispatch_to, .. } = reads.pop().unwrap() else {
+            panic!("arm submits a read");
+        };
+        assert_eq!(length, 8);
+        assert_eq!(id, Some(timer.inner.read.expect("parked read")));
+
+        dispatcher.redispatch_to(dispatch_to, Ok(completed(Box::new([0; 8]))));
+        let event = dispatcher.test_take_queued_actions::<XwaylandAction>();
+        assert!(matches!(
+            event.as_slice(),
+            [XwaylandAction::Wm { run: 7, event: WmEvent::ResizeSyncTimer }]
+        ));
+
+        assert!(timer.expire(start + Duration::from_millis(149)).is_empty());
+        assert_eq!(timer.expire(start + SYNC_TIMEOUT), vec![Window(0x50)]);
+        assert_eq!(timer.expire(start + SYNC_TIMEOUT * 2), vec![Window(0x51)]);
+
+        timer.stop(&mut dispatcher);
+        let cancel = dispatcher.test_take_queued_actions::<IoUringAction>();
+        assert!(matches!(
+            cancel.as_slice(),
+            [IoUringAction::Cancel { target }] if id == Some(*target)
+        ));
     }
 }
