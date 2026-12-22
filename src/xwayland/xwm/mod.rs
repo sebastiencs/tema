@@ -149,6 +149,7 @@ pub(crate) enum WmEvent {
         window: Window,
         width: i32,
         height: i32,
+        resizing: bool,
     },
     /// Send `ConfigureWindow` for each managed window whose layout rect changed.
     Reconfigure,
@@ -293,8 +294,8 @@ impl Wm {
                 }
                 WmEvent::ClientPid { window, result } => self.on_client_pid(window, result),
                 WmEvent::Close { window } => self.close(window),
-                WmEvent::Resize { window, width, height } => {
-                    self.resize(window, width, height, ctx)
+                WmEvent::Resize { window, width, height, resizing } => {
+                    self.resize(window, width, height, resizing, ctx)
                 }
                 WmEvent::Reconfigure => self.reconfigure(ctx),
                 WmEvent::KeyboardFocus => self.on_keyboard_focus(ctx),

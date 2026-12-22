@@ -10,6 +10,8 @@
 //! override-redirect window stays unmanaged: its geometry stays in X pixels,
 //! and the surface position and damage are the logical conversion.
 
+use std::time::{Duration, Instant};
+
 use crate::{
     clients::Resolved,
     drm::request_outputs_for_rect,
@@ -54,6 +56,7 @@ const WITHDRAWN: u32 = 0;
 const NET_WM_STATE_REMOVE: u32 = 0;
 const NET_WM_STATE_ADD: u32 = 1;
 const NET_WM_STATE_TOGGLE: u32 = 2;
+pub(super) const XWAYLAND_RESIZE_CONFIGURE_TIMEOUT: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Rect {
@@ -88,6 +91,8 @@ pub(super) struct Managed {
     /// Content size in logical pixels, not X pixels. `None` until placement
     /// clamps the size into the workspace, or an interactive resize stores one.
     pub(super) floating_size: Option<(u32, u32)>,
+    pub(super) resize_in_flight: Option<Instant>,
+    pub(super) resize_deferred: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,23 +159,53 @@ impl Wm {
         event: &SurfaceEvent,
         ctx: &mut WmCtx<'_>,
     ) -> Result<(), WmFailure> {
-        match *event {
+        let outcome = match *event {
             SurfaceEvent::SerialAssigned { serial, surface } => {
-                let Some(&window) = self.by_serial.get(&serial) else { return Ok(()) };
-                self.pair(window, surface, serial, ctx)
+                if let Some(&window) = self.by_serial.get(&serial) {
+                    self.pair(window, surface, serial, ctx)
+                } else {
+                    Ok(())
+                }
             }
-            SurfaceEvent::Destroyed { serial, surface } => {
-                let Some(&window) = self.by_serial.get(&serial) else { return Ok(()) };
-                let paired = self
+            SurfaceEvent::Committed { surface } => {
+                let id = self
                     .windows
-                    .get(&window)
-                    .is_some_and(|window| window.surface == Some(surface));
-                if paired {
-                    self.unpair(window, ctx);
+                    .iter()
+                    .find_map(|(&id, window)| (window.surface == Some(surface)).then_some(id));
+                if let Some(id) = id {
+                    let should_reconfigure = self
+                        .windows
+                        .get_mut(&id)
+                        .and_then(|window| window.managed.as_mut())
+                        .is_some_and(|managed| {
+                            if managed.resize_in_flight.is_some() {
+                                managed.resize_in_flight = None;
+                                std::mem::take(&mut managed.resize_deferred)
+                            } else {
+                                false
+                            }
+                        });
+                    if should_reconfigure {
+                        self.reconfigure_window(id, ctx)?;
+                    }
                 }
                 Ok(())
             }
-        }
+            SurfaceEvent::Destroyed { serial, surface } => {
+                if let Some(&window) = self.by_serial.get(&serial) {
+                    let paired = self
+                        .windows
+                        .get(&window)
+                        .is_some_and(|window| window.surface == Some(surface));
+                    if paired {
+                        self.unpair(window, ctx);
+                    }
+                }
+                Ok(())
+            }
+        };
+        self.io.flush(&mut self.conn, ctx.dispatcher);
+        outcome
     }
 
     fn on_create(&mut self, event: CreateNotify, check: Window) -> Result<(), WmFailure> {
@@ -609,7 +644,7 @@ impl Wm {
             if let Some((width, height)) =
                 self.requested_floating_size(event.window, width, height, ctx)
             {
-                self.resize(event.window, width, height, ctx)?;
+                self.resize(event.window, width, height, false, ctx)?;
             }
         }
         let after = self
@@ -846,6 +881,8 @@ impl Wm {
                 object,
                 configured: None,
                 floating_size: None,
+                resize_in_flight: None,
+                resize_deferred: false,
             });
         }
         if floating {
@@ -1146,6 +1183,7 @@ impl Wm {
         id: Window,
         width: i32,
         height: i32,
+        resizing: bool,
         ctx: &mut WmCtx<'_>,
     ) -> Result<(), WmFailure> {
         let Some(managed) = self
@@ -1157,17 +1195,59 @@ impl Wm {
         };
         // Logical content size. `reconfigure_window` multiplies it into the X ConfigureWindow.
         managed.floating_size = Some((at_least_one(width), at_least_one(height)));
-        self.reconfigure_window(id, ctx)
+        if resizing {
+            ctx.dispatcher.dispatch(XwaylandAction::Reconfigure);
+            return Ok(());
+        }
+        managed.resize_in_flight = None;
+        managed.resize_deferred = false;
+        self.reconfigure_window_at(id, ctx, false, Instant::now())
     }
 
     fn reconfigure_window(&mut self, id: Window, ctx: &mut WmCtx<'_>) -> Result<(), WmFailure> {
-        let Some(target) = self.configure_target(id, ctx) else { return Ok(()) };
-        let configured = self
+        let Some((tema_window, surface)) = self.windows.get(&id).and_then(|window| {
+            window
+                .managed
+                .map(|managed| (managed.window, window.surface))
+        }) else {
+            return Ok(());
+        };
+        let interactive_resize = window_is_interactively_resizing(ctx.state, tema_window, surface);
+        self.reconfigure_window_at(id, ctx, interactive_resize, Instant::now())
+    }
+
+    pub(super) fn reconfigure_window_at(
+        &mut self,
+        id: Window,
+        ctx: &mut WmCtx<'_>,
+        interactive_resize: bool,
+        now: Instant,
+    ) -> Result<(), WmFailure> {
+        let Some(managed) = self
             .windows
-            .get(&id)
-            .and_then(|window| window.managed)
-            .and_then(|managed| managed.configured);
+            .get_mut(&id)
+            .and_then(|window| window.managed.as_mut())
+        else {
+            return Ok(());
+        };
+        if interactive_resize
+            && managed.resize_in_flight.is_some_and(|sent_at| {
+                now.saturating_duration_since(sent_at) < XWAYLAND_RESIZE_CONFIGURE_TIMEOUT
+            })
+        {
+            managed.resize_deferred = true;
+            return Ok(());
+        }
+        let configured = managed.configured;
+        let Some(target) = self.configure_target(id, ctx) else { return Ok(()) };
         if configured == Some(target) {
+            if let Some(managed) = self
+                .windows
+                .get_mut(&id)
+                .and_then(|window| window.managed.as_mut())
+            {
+                managed.resize_deferred = false;
+            }
             return Ok(());
         }
         self.send_request(&ConfigureWindow {
@@ -1185,6 +1265,8 @@ impl Wm {
             .and_then(|window| window.managed.as_mut())
         {
             managed.configured = Some(target);
+            managed.resize_in_flight = interactive_resize.then_some(now);
+            managed.resize_deferred = false;
         }
         Ok(())
     }
@@ -1462,6 +1544,21 @@ fn clamp_origin(origin: i32, size: i32, bounds_origin: i32, bounds_size: i32) ->
 
 fn at_least_one(value: i32) -> u32 {
     u32::try_from(value).unwrap_or(0).max(1)
+}
+
+pub(super) fn window_is_interactively_resizing(
+    state: &State,
+    window: WindowId,
+    surface: Option<Resolved<WlSurfaceId>>,
+) -> bool {
+    state
+        .seats
+        .ids()
+        .into_iter()
+        .any(|seat| state.seats[seat].resize_grab_window() == Some(window))
+        || surface.is_some_and(|surface| {
+            crate::seat::tiled_resize_active_root_surfaces(state).contains(&surface)
+        })
 }
 
 fn wanted(window: &XWindow) -> Presence {

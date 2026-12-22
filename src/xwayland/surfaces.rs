@@ -10,6 +10,7 @@ use crate::{clients::Resolved, protocol_generated::WlSurfaceId};
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SurfaceEvent {
     SerialAssigned { serial: u64, surface: Resolved<WlSurfaceId> },
+    Committed { surface: Resolved<WlSurfaceId> },
     Destroyed { serial: u64, surface: Resolved<WlSurfaceId> },
 }
 
@@ -24,6 +25,7 @@ impl SurfaceSerials {
             SurfaceEvent::SerialAssigned { serial, surface } => {
                 self.by_serial.insert(serial, surface);
             }
+            SurfaceEvent::Committed { .. } => {}
             SurfaceEvent::Destroyed { serial, surface } => {
                 if self
                     .by_serial

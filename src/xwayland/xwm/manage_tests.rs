@@ -818,7 +818,12 @@ fn a_downscaled_interactive_resize_is_configured_in_x_pixels() {
         &mut state,
         &mut dispatcher,
         &surfaces,
-        WmEvent::Resize { window: Window(0x50), width: 500, height: 400 },
+        WmEvent::Resize {
+            window: Window(0x50),
+            width: 500,
+            height: 400,
+            resizing: false,
+        },
     );
     expect_requests(
         sent,
@@ -2121,7 +2126,7 @@ fn a_resize_grab_on_a_floating_x_window_configures_the_new_size() {
         queued.as_slice(),
         [crate::xwayland::XwaylandAction::Wm {
             run: 1,
-            event: WmEvent::Resize { window, width: 50, height: 12 },
+            event: WmEvent::Resize { window, width: 50, height: 12, resizing: true },
         }] if *window == Window(0x50)
     ));
     let sent = handle_event(
@@ -2129,8 +2134,11 @@ fn a_resize_grab_on_a_floating_x_window_configures_the_new_size() {
         &mut state,
         &mut dispatcher,
         &surfaces,
-        WmEvent::Resize { window: Window(0x50), width: 50, height: 12 },
+        WmEvent::Resize { window: Window(0x50), width: 50, height: 12, resizing: true },
     );
+    assert!(sent.is_empty());
+    assert_eq!(take_reconfigure_count(&mut dispatcher), 1);
+    let sent = handle_event(&mut wm, &mut state, &mut dispatcher, &surfaces, WmEvent::Reconfigure);
     expect_requests(
         sent,
         vec![encoded_configure(
@@ -2138,6 +2146,376 @@ fn a_resize_grab_on_a_floating_x_window_configures_the_new_size() {
             RectI { x: root.0, y: root.1, width: 50, height: 12 },
         )],
     );
+}
+
+fn take_reconfigure_count(dispatcher: &mut Dispatcher) -> usize {
+    let mut count = 0;
+    for action in dispatcher.test_take_queued_actions::<crate::xwayland::XwaylandAction>() {
+        if matches!(action, crate::xwayland::XwaylandAction::Reconfigure) {
+            count += 1;
+        } else {
+            dispatcher.dispatch(action);
+        }
+    }
+    count
+}
+
+#[test]
+fn floating_resize_coalesces_motion_and_throttles_to_one_in_flight() {
+    use std::time::Duration;
+
+    let (mut wm, mut state, mut dispatcher, mut surfaces) = open_wm();
+    add_output(&mut state);
+    let dialog = floating_dialog(&mut wm, &mut state, &mut dispatcher, &mut surfaces);
+    let root = super::tests::root_position(&state, dialog.surface);
+    state.seats.seat0.pointer_pos = (100.0, 100.0);
+    state.seats.seat0.start_toplevel_resize(
+        crate::clients::ClientId::from_raw(1),
+        dialog.window,
+        dialog.surface,
+        crate::window::InteractiveSizeConstraints::new(None, None),
+        crate::tiling::EDGE_RIGHT,
+        grab_geometry(root, 10, 12),
+    );
+    let _ = dispatcher.test_take_queued_actions::<crate::xwayland::XwaylandAction>();
+
+    assert!(handle_event(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        WmEvent::Resize {
+            window: Window(0x50),
+            width: 120,
+            height: 100,
+            resizing: true
+        },
+    )
+    .is_empty());
+    assert!(handle_event(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        WmEvent::Resize {
+            window: Window(0x50),
+            width: 140,
+            height: 110,
+            resizing: true
+        },
+    )
+    .is_empty());
+
+    assert_eq!(take_reconfigure_count(&mut dispatcher), 1);
+
+    let sent = reconfigure(&mut wm, &mut state, &mut dispatcher, &surfaces);
+    expect_requests(
+        sent,
+        vec![encoded_configure(
+            Window(0x50),
+            RectI { x: root.0, y: root.1, width: 140, height: 110 },
+        )],
+    );
+
+    assert!(handle_event(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        WmEvent::Resize {
+            window: Window(0x50),
+            width: 160,
+            height: 120,
+            resizing: true
+        },
+    )
+    .is_empty());
+    assert_eq!(take_reconfigure_count(&mut dispatcher), 1);
+    let sent_at = wm
+        .windows
+        .get(&Window(0x50))
+        .unwrap()
+        .managed
+        .unwrap()
+        .resize_in_flight
+        .expect("in flight");
+    {
+        let mut ctx = super::WmCtx {
+            run: 1,
+            state: &mut state,
+            dispatcher: &mut dispatcher,
+            surfaces: &surfaces,
+            client: None,
+        };
+        wm.reconfigure_window_at(Window(0x50), &mut ctx, true, sent_at + Duration::from_millis(10))
+            .unwrap();
+    }
+    assert!(take_writes(&mut wm, &mut state, &mut dispatcher, &surfaces).is_empty());
+    assert!(
+        wm.windows
+            .get(&Window(0x50))
+            .unwrap()
+            .managed
+            .unwrap()
+            .resize_deferred
+    );
+
+    assert!(handle_event(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        WmEvent::Resize {
+            window: Window(0x50),
+            width: 180,
+            height: 130,
+            resizing: true
+        },
+    )
+    .is_empty());
+    assert_eq!(take_reconfigure_count(&mut dispatcher), 1);
+    note_surface(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        &SurfaceEvent::Committed { surface: dialog.surface },
+    );
+    assert_eq!(
+        dispatcher.test_count_queued_action(|action: &crate::io_uring::model::IoUringAction| {
+            matches!(action, crate::io_uring::model::IoUringAction::Write { .. })
+        }),
+        1
+    );
+    let sent = take_writes(&mut wm, &mut state, &mut dispatcher, &surfaces);
+    expect_requests(
+        sent,
+        vec![encoded_configure(
+            Window(0x50),
+            RectI { x: root.0, y: root.1, width: 180, height: 130 },
+        )],
+    );
+
+    let sent = handle_event(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        WmEvent::Resize {
+            window: Window(0x50),
+            width: 200,
+            height: 150,
+            resizing: false,
+        },
+    );
+    expect_requests(
+        sent,
+        vec![encoded_configure(
+            Window(0x50),
+            RectI { x: root.0, y: root.1, width: 200, height: 150 },
+        )],
+    );
+    assert!(wm
+        .windows
+        .get(&Window(0x50))
+        .unwrap()
+        .managed
+        .unwrap()
+        .resize_in_flight
+        .is_none());
+}
+
+#[test]
+fn floating_resize_throttle_releases_after_timeout() {
+    use std::time::{Duration, Instant};
+
+    let (mut wm, mut state, mut dispatcher, mut surfaces) = open_wm();
+    add_output(&mut state);
+    let dialog = floating_dialog(&mut wm, &mut state, &mut dispatcher, &mut surfaces);
+    let root = super::tests::root_position(&state, dialog.surface);
+    let t0 = Instant::now();
+
+    assert!(handle_event(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        WmEvent::Resize {
+            window: Window(0x50),
+            width: 120,
+            height: 100,
+            resizing: true
+        },
+    )
+    .is_empty());
+    assert_eq!(take_reconfigure_count(&mut dispatcher), 1);
+    {
+        let mut ctx = super::WmCtx {
+            run: 1,
+            state: &mut state,
+            dispatcher: &mut dispatcher,
+            surfaces: &surfaces,
+            client: None,
+        };
+        wm.reconfigure_window_at(Window(0x50), &mut ctx, true, t0)
+            .unwrap();
+    }
+    expect_requests(
+        take_writes(&mut wm, &mut state, &mut dispatcher, &surfaces),
+        vec![encoded_configure(
+            Window(0x50),
+            RectI { x: root.0, y: root.1, width: 120, height: 100 },
+        )],
+    );
+
+    assert!(handle_event(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        WmEvent::Resize {
+            window: Window(0x50),
+            width: 140,
+            height: 110,
+            resizing: true
+        },
+    )
+    .is_empty());
+    assert_eq!(take_reconfigure_count(&mut dispatcher), 1);
+    {
+        let mut ctx = super::WmCtx {
+            run: 1,
+            state: &mut state,
+            dispatcher: &mut dispatcher,
+            surfaces: &surfaces,
+            client: None,
+        };
+        wm.reconfigure_window_at(Window(0x50), &mut ctx, true, t0 + Duration::from_millis(49))
+            .unwrap();
+    }
+    assert!(take_writes(&mut wm, &mut state, &mut dispatcher, &surfaces).is_empty());
+
+    {
+        let mut ctx = super::WmCtx {
+            run: 1,
+            state: &mut state,
+            dispatcher: &mut dispatcher,
+            surfaces: &surfaces,
+            client: None,
+        };
+        wm.reconfigure_window_at(Window(0x50), &mut ctx, true, t0 + Duration::from_millis(50))
+            .unwrap();
+    }
+    expect_requests(
+        take_writes(&mut wm, &mut state, &mut dispatcher, &surfaces),
+        vec![encoded_configure(
+            Window(0x50),
+            RectI { x: root.0, y: root.1, width: 140, height: 110 },
+        )],
+    );
+}
+
+#[test]
+fn tiled_resize_throttles_while_split_grab_active_and_flushes_on_commit() {
+    let (mut wm, mut state, mut dispatcher, mut surfaces) = open_wm();
+    add_output(&mut state);
+    let first = manage(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &mut surfaces,
+        Window(0x50),
+        80,
+        1,
+        "One",
+        "App",
+    );
+    let second = manage(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &mut surfaces,
+        Window(0x51),
+        81,
+        2,
+        "Two",
+        "App",
+    );
+    let _ = reconfigure(&mut wm, &mut state, &mut dispatcher, &surfaces);
+
+    assert!(!super::window::window_is_interactively_resizing(
+        &state,
+        first.window,
+        Some(first.surface),
+    ));
+    let (workspace, drags) = state
+        .begin_window_edge_drags(first.window, crate::tiling::EDGE_RIGHT)
+        .expect("split drag");
+    state.seats.seat0.start_toplevel_tiled_resize(
+        workspace,
+        drags,
+        crate::tiling::EDGE_RIGHT,
+        Some(first.window),
+    );
+    assert!(super::window::window_is_interactively_resizing(
+        &state,
+        first.window,
+        Some(first.surface),
+    ));
+
+    assert!(state.apply_split_drags(workspace, &drags, 40, 0));
+    state.relayout_dirty_workspaces();
+    let first_rect = state
+        .tiled_window_geometry(first.window)
+        .expect("first tile")
+        .content_rect_global();
+    let second_rect = state
+        .tiled_window_geometry(second.window)
+        .expect("second tile")
+        .content_rect_global();
+    expect_requests(
+        reconfigure(&mut wm, &mut state, &mut dispatcher, &surfaces),
+        vec![
+            encoded_configure(Window(0x50), first_rect),
+            encoded_configure(Window(0x51), second_rect),
+        ],
+    );
+
+    assert!(state.apply_split_drags(workspace, &drags, 20, 0));
+    state.relayout_dirty_workspaces();
+    let newest_first_rect = state
+        .tiled_window_geometry(first.window)
+        .expect("newest first tile")
+        .content_rect_global();
+    assert_ne!(newest_first_rect, first_rect);
+    assert!(reconfigure(&mut wm, &mut state, &mut dispatcher, &surfaces).is_empty());
+    assert!(
+        wm.windows
+            .get(&Window(0x50))
+            .unwrap()
+            .managed
+            .unwrap()
+            .resize_deferred
+    );
+
+    note_surface(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        &SurfaceEvent::Committed { surface: first.surface },
+    );
+    expect_requests(
+        take_writes(&mut wm, &mut state, &mut dispatcher, &surfaces),
+        vec![encoded_configure(Window(0x50), newest_first_rect)],
+    );
+
+    state.seats.seat0.clear_pointer_interactive_grab();
+    assert!(!super::window::window_is_interactively_resizing(
+        &state,
+        first.window,
+        Some(first.surface),
+    ));
 }
 
 #[test]
