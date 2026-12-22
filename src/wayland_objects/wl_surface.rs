@@ -4690,6 +4690,12 @@ impl Resolved<WlSurfaceId> {
                 }
             }
         }
+        if has_xwayland_role && changed && is_mapped {
+            dispatcher.dispatch(crate::xwayland::XwaylandAction::Surface {
+                client: client.client_id(),
+                event: crate::xwayland::SurfaceEvent::Committed { surface: self },
+            });
+        }
 
         if changed || needs_frame {
             let bounds =

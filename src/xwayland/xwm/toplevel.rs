@@ -177,10 +177,15 @@ impl Toplevel for XToplevel {
         });
     }
 
-    fn interactive_resize(&self, dispatcher: &mut Dispatcher, size: (i32, i32), _resizing: bool) {
+    fn interactive_resize(&self, dispatcher: &mut Dispatcher, size: (i32, i32), resizing: bool) {
         dispatcher.dispatch(XwaylandAction::Wm {
             run: self.run,
-            event: WmEvent::Resize { window: self.x_window, width: size.0, height: size.1 },
+            event: WmEvent::Resize {
+                window: self.x_window,
+                width: size.0,
+                height: size.1,
+                resizing,
+            },
         });
     }
 
@@ -333,16 +338,18 @@ mod tests {
         toplevel.interactive_resize(&mut dispatcher, (320, 200), true);
         toplevel.interactive_resize(&mut dispatcher, (100, 80), false);
 
-        let mut sizes = Vec::new();
+        let mut resizes = Vec::new();
         dispatcher.test_for_each_queued_action(|action: &XwaylandAction| {
-            if let XwaylandAction::Wm { run: 7, event: WmEvent::Resize { window, width, height } } =
-                action
+            if let XwaylandAction::Wm {
+                run: 7,
+                event: WmEvent::Resize { window, width, height, resizing },
+            } = action
             {
                 assert_eq!(*window, Window(12));
-                sizes.push((*width, *height));
+                resizes.push((*width, *height, *resizing));
             }
         });
-        assert_eq!(sizes, vec![(320, 200), (100, 80)]);
+        assert_eq!(resizes, vec![(320, 200, true), (100, 80, false)]);
     }
 
     #[test]
