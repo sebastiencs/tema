@@ -3371,6 +3371,30 @@ impl State {
         })
     }
 
+    fn surface_uses_window_effects(&self, surface: Resolved<WlSurfaceId>) -> bool {
+        let Some(wl_surface) = surface.try_ref(self) else {
+            return false;
+        };
+        match wl_surface.role() {
+            crate::wayland_objects::wl_surface::Role::LayerSurface
+            | crate::wayland_objects::wl_surface::Role::LockSurface
+            | crate::wayland_objects::wl_surface::Role::InputPopup
+            | crate::wayland_objects::wl_surface::Role::Cursor
+            | crate::wayland_objects::wl_surface::Role::DndIcon => false,
+            crate::wayland_objects::wl_surface::Role::XwaylandSurface => {
+                self.managed_window(surface).is_some()
+            }
+            crate::wayland_objects::wl_surface::Role::XdgSurface => {
+                self.managed_window(surface).is_some()
+                    || self
+                        .committed_root_geometry(surface)
+                        .is_some_and(|geometry| geometry.decoration_mode.is_some())
+            }
+            crate::wayland_objects::wl_surface::Role::None
+            | crate::wayland_objects::wl_surface::Role::Subsurface => true,
+        }
+    }
+
     /// Rounded-rect clip applied to a window's client surfaces.
     ///
     /// The radius is `decorations.rounding` on the content rect. The kind still
@@ -3379,6 +3403,9 @@ impl State {
     /// - Client-side windows only lose the square corner pixels, so a client shadow
     ///   outside the box is kept.
     pub fn root_surface_window_clip(&self, surface: Resolved<WlSurfaceId>) -> Option<WindowClip> {
+        if !self.surface_uses_window_effects(surface) {
+            return None;
+        }
         let geometry = self.committed_root_geometry(surface)?;
         if geometry.fullscreen {
             return None;
@@ -4245,10 +4272,18 @@ impl State {
         let focused = self.focused_root_surface() == Some(surface);
         let border_config = self.config.decorations.border;
         let shadow_config = self.config.decorations.shadow;
-        let animated_values = self
-            .managed_window(surface)
-            .map(|managed| managed.focus_animation.current())
-            .unwrap_or_else(|| self.focus_visual_base(surface));
+        let animated_values = if self.surface_uses_window_effects(surface) {
+            self.managed_window(surface)
+                .map(|managed| managed.focus_animation.current())
+                .unwrap_or_else(|| self.focus_visual_base(surface))
+        } else {
+            WindowVisualBase {
+                content_alpha: u8::MAX,
+                dim_alpha: 0,
+                shadow_alpha: u8::MAX,
+                border_alpha: u8::MAX,
+            }
+        };
         let lifecycle = self
             .managed_window(surface)
             .map(|managed| managed.lifecycle_animation.sample())
@@ -7367,6 +7402,38 @@ mod tests {
             }),
         );
         assert_eq!(state.root_surface_window_clip(surface), None);
+    }
+
+    #[test]
+    fn layer_surface_skips_window_focus_dimming_opacity_and_rounding() {
+        let mut state = state_for_tests();
+        let object_id =
+            state.insert_object(WlSurface::new(WlSurfaceId::from(95u32), ClientId::from_raw(9), 6));
+        {
+            let client = crate::clients::Client::new_for_tests(ClientId::from_raw(9));
+            let mut root_dispatcher = crate::runner::Dispatcher::default();
+            let mut dispatcher = client.test_dispatcher(&mut root_dispatcher);
+            let surface = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
+            surface
+                .set_role(crate::wayland_objects::wl_surface::Role::LayerSurface, &mut dispatcher)
+                .unwrap();
+            surface.test_map(ObjectId::from(0usize), 0, 0, 2880, 409);
+        }
+        state.config.decorations.rounding = 20;
+        state.config.effects.opacity.active_alpha = 255;
+        state.config.effects.opacity.inactive_alpha = 230;
+        state.config.effects.opacity.inactive_dim = 24;
+        state.register_root_surface(root(&state, object_id));
+        let surface = root(&state, object_id);
+
+        assert_eq!(state.root_surface_window_clip(surface), None);
+        let visual = state.root_surface_visual_state(surface).unwrap();
+        assert_eq!(visual.clip, None);
+        assert_eq!(visual.effects.dim_alpha, 0);
+        assert_eq!(visual.effects.opacity_alpha, u8::MAX);
     }
 
     #[test]

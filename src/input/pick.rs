@@ -214,7 +214,10 @@ fn try_pick_root(
         .then(|| state.committed_root_geometry(root_surface))
         .flatten()
         .filter(|geometry| rect_contains_point(geometry.window_target_rect(), hit_pos))
-        .and_then(|_| build_window_target(state, root_surface));
+        .and_then(|_| build_window_target(state, root_surface))
+        .filter(|target| {
+            root_hit.is_some() || matches!(target.role, WindowRoleSnapshot::Toplevel { .. })
+        });
     if root_hit.is_none() && window_target_for_root.is_none() {
         return None;
     }
@@ -1636,6 +1639,87 @@ mod tests {
         assert!(
             super::active_split_handle_zone(&state, output, handle_logical_pt).is_none(),
             "untranslated logical split handle position should not hit during transition"
+        );
+    }
+
+    #[test]
+    fn layer_surface_passes_hits_outside_input_region_to_window_below() {
+        let mut state = state_for_tests();
+        let backend = crate::state::BackendOutputRef::new(crate::state::DrmId::from(0usize));
+        let output = state.insert_output(crate::test_support::test_output_with_crtc_name(
+            backend, 1, 0, 0, 2880, 1620,
+        ));
+        let ws = state.active_workspace_for_output(output).unwrap();
+
+        let window_obj =
+            state.insert_object(WlSurface::new(WlSurfaceId::from(10u32), ClientId::from_raw(1), 6));
+        {
+            let wl = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(window_obj)
+                .unwrap();
+            wl.test_map(ObjectId::from(100usize), 0, 38, 1440, 1582);
+        }
+        let window_surface =
+            Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(10u32), window_obj);
+        state.register_root_surface(window_surface);
+        crate::test_support::insert_window(&mut state, window_surface);
+        state.assign_root_surface_to_workspace(window_surface, ws);
+
+        let layer_obj =
+            state.insert_object(WlSurface::new(WlSurfaceId::from(52u32), ClientId::from_raw(2), 6));
+        let layer_surface =
+            Resolved::new(ClientId::from_raw(2), WlSurfaceId::from(52u32), layer_obj);
+        let manager = Resolved::new(
+            ClientId::from_raw(2),
+            crate::protocol_generated::ZwlrLayerShellV1Id::from(40u32),
+            ObjectId::from(0usize),
+        );
+        let mut layer = crate::wayland_objects::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1::new(
+            crate::protocol_generated::ZwlrLayerSurfaceV1Id::from(55u32),
+            manager,
+            4,
+            layer_surface,
+            Some(output),
+            crate::wayland_objects::zwlr_layer_surface_v1::LayerShellLayer::Top,
+            "pill".to_string(),
+        );
+        layer.test_set_mapped(true);
+        let layer_impl_obj = state.insert_object(layer);
+        let layer_impl = Resolved::new(
+            ClientId::from_raw(2),
+            crate::protocol_generated::ZwlrLayerSurfaceV1Id::from(55u32),
+            layer_impl_obj,
+        );
+        {
+            let client = crate::clients::Client::new_for_tests(ClientId::from_raw(2));
+            let mut root_dispatcher = crate::Dispatcher::default();
+            let mut dispatcher = client.test_dispatcher(&mut root_dispatcher);
+            let wl = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(layer_obj)
+                .unwrap();
+            wl.set_role(crate::wayland_objects::wl_surface::Role::LayerSurface, &mut dispatcher)
+                .unwrap();
+            wl.set_layer_surface_impl(layer_impl);
+            wl.test_map(ObjectId::from(101usize), 0, 0, 2880, 409);
+            let mut spec = crate::region::RegionSpec::default();
+            spec.add_rect(RectI::new(1350, 8, 180, 30).unwrap());
+            wl.test_set_input_region(crate::region::RegionValue::from_spec(spec));
+        }
+        state.register_root_surface(layer_surface);
+        state.register_layer_surface_object(layer_impl);
+
+        // Inside the pill's input_region (1350..1530, 8..38): hits the layer surface.
+        let pill_pick = scene_pick_at(&state, (1400.0, 20.0));
+        assert_eq!(pill_pick.surface_focus.map(|focus| focus.target.surface), Some(layer_surface));
+
+        // Inside the layer surface's 2880x409 bounds, outside its input_region:
+        // must fall through to the window underneath instead of returning None.
+        let below_pick = scene_pick_at(&state, (500.0, 200.0));
+        assert_eq!(
+            below_pick.surface_focus.map(|focus| focus.target.surface),
+            Some(window_surface)
         );
     }
 }
