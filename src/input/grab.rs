@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use crate::{
-    clients::{ClientAction, ClientId, ClientManagerAction, Resolved},
+    clients::{ClientAction, ClientId, Resolved},
     cursor::CursorSourceRef,
     drm::{
         kick_visual_animation_pump, request_active_output, request_active_output_for_seat,
@@ -247,10 +247,8 @@ pub(crate) fn apply_pointer_interactive_grab(
                 origin_window,
             });
             if changed {
-                let roots = tiled_resize_active_root_surfaces(state)
-                    .into_iter()
-                    .collect::<Vec<_>>();
-                dispatcher.dispatch(ClientManagerAction::TiledResizeStep { roots });
+                let roots = tiled_resize_active_root_surfaces(state);
+                state.schedule_tiled_resize_step(dispatcher, roots);
                 request_active_output_for_seat(state, seat, dispatcher);
             }
         }

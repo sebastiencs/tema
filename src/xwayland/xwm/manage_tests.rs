@@ -2546,10 +2546,7 @@ fn a_floating_move_sends_the_new_position() {
         .into_iter()
         .filter(|action| !matches!(action, crate::xwayland::XwaylandAction::KeyboardFocus))
         .collect::<Vec<_>>();
-    assert!(matches!(
-        queued.as_slice(),
-        [crate::xwayland::XwaylandAction::Wm { run: 1, event: WmEvent::Reconfigure }]
-    ));
+    assert!(matches!(queued.as_slice(), [crate::xwayland::XwaylandAction::Reconfigure]));
 
     let sent = handle_event(&mut wm, &mut state, &mut dispatcher, &surfaces, WmEvent::Reconfigure);
     expect_requests(

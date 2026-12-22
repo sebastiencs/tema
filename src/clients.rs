@@ -276,12 +276,11 @@ pub enum ClientManagerAction {
     DiscardSurfacePresentationFeedbacksForBackend {
         drm_id: DrmId,
     },
-    /// One step of a tiled resize: reconfigure the windows of `roots` only.
-    /// IPC, session, idle inhibit, output membership and workspace protocols
-    /// are left for the `ReconcileLayout` scheduled when the grab ends.
-    TiledResizeStep {
-        roots: Vec<Resolved<WlSurfaceId>>,
-    },
+    /// One step of a tiled resize: reconfigure the windows accumulated in
+    /// `state.pending_tiled_resize_roots`. IPC, session, idle inhibit, output
+    /// membership and workspace protocols are left for the `ReconcileLayout`
+    /// scheduled when the grab ends.
+    TiledResizeStep,
     ReconcileLayout,
     Close {
         id: ClientId,
@@ -297,13 +296,13 @@ pub enum ClientManagerAction {
 impl ModelAction for ClientManagerAction {
     fn phase(&self) -> Phase {
         match self {
-            Self::TiledResizeStep { .. } | Self::ReconcileLayout => Phase::Layout,
+            Self::TiledResizeStep | Self::ReconcileLayout => Phase::Layout,
             _ => Phase::EventHandling,
         }
     }
 
     fn coalesce(&self) -> bool {
-        matches!(self, Self::ReconcileLayout)
+        matches!(self, Self::ReconcileLayout | Self::TiledResizeStep)
     }
 }
 
@@ -824,7 +823,8 @@ impl Model for ClientManager {
                     );
                 }
             }
-            TiledResizeStep { roots } => {
+            TiledResizeStep => {
+                let roots = std::mem::take(&mut state.pending_tiled_resize_roots);
                 if roots.is_empty() {
                     return Ok(());
                 }
@@ -1429,7 +1429,7 @@ impl ModelAction for ClientAction {
     }
 
     fn coalesce(&self) -> bool {
-        matches!(self, Self::FlushCommitQueues)
+        matches!(self, Self::FlushCommitQueues | Self::Flush | Self::RefreshSurfaceOutputs)
     }
 }
 
@@ -6880,12 +6880,9 @@ mod socket_shutdown_tests {
         let root =
             Resolved::new(id_a, WlSurfaceId::from(1u32), crate::state::ObjectId::from(1usize));
 
+        state.pending_tiled_resize_roots.insert(root);
         manager
-            .process(
-                &mut state,
-                ClientManagerAction::TiledResizeStep { roots: vec![root] },
-                &mut dispatcher,
-            )
+            .process(&mut state, ClientManagerAction::TiledResizeStep, &mut dispatcher)
             .unwrap();
 
         assert!(dispatcher.test_has_queued_action_for::<ClientAction, ClientId>(id_a, |action| {
@@ -9137,13 +9134,20 @@ mod phase_routing_tests {
             vec![0]
         );
 
-        dispatcher.dispatch(ClientManagerAction::TiledResizeStep { roots: Vec::new() });
+        dispatcher.dispatch(ClientManagerAction::TiledResizeStep);
+        dispatcher.dispatch(ClientManagerAction::TiledResizeStep);
         dispatcher.dispatch(ClientManagerAction::Close { id: ClientId::from_raw(1) });
         assert_eq!(
             dispatcher.test_queued_phase::<ClientManagerAction>(|a| {
-                matches!(a, ClientManagerAction::TiledResizeStep { .. })
+                matches!(a, ClientManagerAction::TiledResizeStep)
             }),
             Some(Phase::Layout)
+        );
+        assert_eq!(
+            dispatcher.test_count_queued_action::<ClientManagerAction>(|a| {
+                matches!(a, ClientManagerAction::TiledResizeStep)
+            }),
+            1
         );
         assert_eq!(
             dispatcher.test_queued_phase::<ClientManagerAction>(|a| {

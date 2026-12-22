@@ -7339,19 +7339,13 @@ mod tests {
             crate::seats::SeatId::SEAT0
         ));
         let actions = dispatcher.test_take_queued_actions::<ClientManagerAction>();
-        let mut stepped = actions.iter().filter_map(|action| match action {
-            ClientManagerAction::TiledResizeStep { roots } => Some(roots.clone()),
-            _ => None,
-        });
-        let roots = stepped.next().expect("tiled resize step");
-        assert!(stepped.next().is_none());
-        assert_eq!(
-            roots
-                .iter()
-                .copied()
-                .collect::<std::collections::BTreeSet<_>>(),
-            [first_root, second_root].into_iter().collect()
-        );
+        let step_count = actions
+            .iter()
+            .filter(|action| matches!(action, ClientManagerAction::TiledResizeStep))
+            .count();
+        assert_eq!(step_count, 1);
+        let roots = std::mem::take(&mut state.pending_tiled_resize_roots);
+        assert_eq!(roots, [first_root, second_root].into_iter().collect());
         assert!(!actions
             .iter()
             .any(|action| matches!(action, ClientManagerAction::ReconcileLayout)));

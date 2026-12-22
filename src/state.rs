@@ -1250,6 +1250,7 @@ pub struct State {
     pub output_workspace_groups: BTreeMap<OutputId, WorkspaceGroupId>,
     pub root_surface_workspaces: BTreeMap<Resolved<WlSurfaceId>, WorkspaceId>,
     pub(crate) pending_layout: PendingLayoutReconcile,
+    pub(crate) pending_tiled_resize_roots: BTreeSet<Resolved<WlSurfaceId>>,
     /// Per-window layout state. Only a root that hosts a window has an entry.
     managed_windows: BTreeMap<WindowId, ManagedWindowState>,
     pub(crate) closing_snapshots: Vec<RetainedClosingSnapshot>,
@@ -1490,6 +1491,7 @@ impl State {
             output_workspace_groups: Default::default(),
             root_surface_workspaces: Default::default(),
             pending_layout: PendingLayoutReconcile::default(),
+            pending_tiled_resize_roots: BTreeSet::new(),
             managed_windows: Default::default(),
             closing_snapshots: Vec::new(),
             next_closing_snapshot_id: 1,
@@ -1550,6 +1552,21 @@ impl State {
 
     pub fn drain_pending_buffer_releases(&self, dispatcher: &mut crate::runner::Dispatcher) {
         self.pending_buffer_releases.drain_into(dispatcher);
+    }
+
+    pub(crate) fn schedule_tiled_resize_step(
+        &mut self,
+        dispatcher: &mut crate::runner::Dispatcher,
+        roots: impl IntoIterator<Item = Resolved<WlSurfaceId>>,
+    ) {
+        let mut any = false;
+        for root in roots {
+            self.pending_tiled_resize_roots.insert(root);
+            any = true;
+        }
+        if any {
+            dispatcher.dispatch(crate::clients::ClientManagerAction::TiledResizeStep);
+        }
     }
 
     pub(crate) fn schedule_workspace_reconcile(

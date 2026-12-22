@@ -190,7 +190,7 @@ impl Toplevel for XToplevel {
     }
 
     fn position_changed(&self, dispatcher: &mut Dispatcher) {
-        dispatcher.dispatch(XwaylandAction::Wm { run: self.run, event: WmEvent::Reconfigure });
+        dispatcher.dispatch(XwaylandAction::Reconfigure);
     }
 
     fn set_requested_fullscreen(&mut self, _fullscreen: bool) {}
