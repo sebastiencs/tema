@@ -1,17 +1,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     mem::ManuallyDrop,
-    num::NonZeroU32,
     os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
     rc::Rc,
     time::{Duration, Instant},
 };
 
-use drm::control::{
-    self, connector, crtc, encoder, plane,
-    property::{self, ValueType},
-    Device as CT, PlaneType, ResourceHandles,
-};
+use drm::control;
 
 use crate::{
     color::{ColorTransform, ColorTransformResult, ImageDescription, RenderIntent},
@@ -23,9 +18,11 @@ use crate::{
         ring::{PollCompleted, ReadWriteCompleted, RingId},
     },
     kms::{
-        parse_event, BlobId, ClientCap, ColorCtm, ColorLut, CrtcId, DriverCap, DriverInfo,
-        DrmEvent, DrmFourcc, FbCmd2Flags, FbParams, FormatModifierBlobHeader, FormatModifierEntry,
-        GemHandle, Mode, ModeRect, ModeTypeFlags,
+        parse_event, BlobId, ClientCap, ColorCtm, ColorLut, ConnectorId, ConnectorState, CrtcId,
+        DriverCap, DriverInfo, DrmEvent, DrmFourcc, EncoderId, FbCmd2Flags, FbId, FbParams,
+        FormatModifierBlobHeader, FormatModifierEntry, GemHandle, KmsObject, Mode, ModeRect,
+        ModeTypeFlags, PlaneId, PlaneType, PropId, PropertyInfo, PropertyValueType,
+        ResourceHandles,
     },
     object::Object,
     region::{DamageRegion, RectI},
@@ -591,18 +588,18 @@ fn probe_syncobj_eventfd_support(drm: &DrmFd) -> bool {
 #[derive(Debug)]
 struct DrmFrameBuffer {
     drm: DrmFd,
-    handle: control::framebuffer::Handle,
+    handle: FbId,
 }
 
 impl DrmFrameBuffer {
-    fn id(&self) -> control::framebuffer::Handle {
+    fn id(&self) -> FbId {
         self.handle
     }
 }
 
 impl Drop for DrmFrameBuffer {
     fn drop(&mut self) {
-        if let Err(err) = self.drm.destroy_framebuffer(self.handle) {
+        if let Err(err) = self.drm.kms().destroy_framebuffer(self.handle) {
             log::error!("Could not destroy DRM framebuffer {:?}: {:?}", self.handle, err);
         }
     }
@@ -610,10 +607,10 @@ impl Drop for DrmFrameBuffer {
 
 #[derive(Debug)]
 pub struct DrmResources {
-    planes: BTreeMap<plane::Handle, Plane>,
-    crtcs: BTreeMap<crtc::Handle, Crtc>,
-    encoders: BTreeMap<encoder::Handle, Encoder>,
-    connectors: BTreeMap<connector::Handle, Connector>,
+    planes: BTreeMap<PlaneId, Plane>,
+    crtcs: BTreeMap<CrtcId, Crtc>,
+    encoders: BTreeMap<EncoderId, Encoder>,
+    connectors: BTreeMap<ConnectorId, Connector>,
     cursor_height: u64,
     cursor_width: u64,
     resources: ResourceHandles,
@@ -983,8 +980,8 @@ fn content_type_write_plan(
 
 #[derive(Clone, Copy, Debug)]
 struct ScanoutMaxBpc {
-    connector: connector::Handle,
-    property: control::property::Handle,
+    connector: ConnectorId,
+    property: PropId,
     bits: u64,
 }
 
@@ -1041,10 +1038,10 @@ struct PendingCrtc {
 
 #[derive(Clone, Debug, Default)]
 struct CrtcColorProperties {
-    gamma_lut: Option<control::property::Handle>,
+    gamma_lut: Option<PropId>,
     gamma_lut_size: u32,
-    degamma_lut: Option<control::property::Handle>,
-    ctm: Option<control::property::Handle>,
+    degamma_lut: Option<PropId>,
+    ctm: Option<PropId>,
 }
 
 #[derive(Debug)]
@@ -1234,8 +1231,7 @@ impl ExternalScanoutFb {
     fn test_dummy(release_token: Option<BufferReleaseToken>) -> Self {
         let (read_fd, _write_fd) = nix::unistd::pipe().expect("pipe");
         let drm = DrmFd::from_owned(read_fd);
-        let handle =
-            control::framebuffer::Handle::from(std::num::NonZeroU32::new(1).expect("non-zero"));
+        let handle = FbId::new(1).expect("non-zero");
         Self {
             framebuffer: Rc::new(DrmFrameBuffer { drm, handle }),
             release_token,
@@ -1671,12 +1667,12 @@ fn primary_plane_geometry(width: u64, height: u64) -> PrimaryPlaneGeometry {
 /// avoiding cloning `Plane.formats` and `Plane.size_hints` on every frame.
 #[derive(Clone, Copy, Debug)]
 struct PrimaryPlaneProps {
-    handle: plane::Handle,
-    fb_id: control::property::Handle,
-    crtc_id: control::property::Handle,
-    in_fence_fd: Option<control::property::Handle>,
-    fb_damage_clips: Option<control::property::Handle>,
-    geometry_props: [control::property::Handle; 8],
+    handle: PlaneId,
+    fb_id: PropId,
+    crtc_id: PropId,
+    in_fence_fd: Option<PropId>,
+    fb_damage_clips: Option<PropId>,
+    geometry_props: [PropId; 8],
 }
 
 impl Plane {
@@ -2030,7 +2026,7 @@ fn log_async_flip_rejection(count: u64) -> bool {
 
 fn build_async_flip_request(
     plane: PrimaryPlaneProps,
-    fb: control::framebuffer::Handle,
+    fb: FbId,
     in_fence: Option<RawFd>,
     damage: Option<control::property::Value<'_>>,
 ) -> TaggedAtomicModeReq {
@@ -2043,7 +2039,7 @@ fn build_async_flip_request(
                 changes.add_property(
                     plane.handle,
                     plane.fb_id,
-                    control::property::Value::Object(Some(fb.into())),
+                    control::property::Value::Object(Some(fb.as_non_zero())),
                 );
             }
             AsyncFlipStep::InFence => {
@@ -2191,13 +2187,13 @@ fn take_retired_mode_for_rollback<M>(
 
 #[derive(Clone, Copy)]
 struct PendingCrtcCommit {
-    crtc: crtc::Handle,
-    active_prop: Option<control::property::Handle>,
-    mode_id_prop: Option<control::property::Handle>,
-    connector: connector::Handle,
-    connector_crtc_prop: Option<control::property::Handle>,
+    crtc: CrtcId,
+    active_prop: Option<PropId>,
+    mode_id_prop: Option<PropId>,
+    connector: ConnectorId,
+    connector_crtc_prop: Option<PropId>,
     mode_blob_id: u64,
-    link_status_good: Option<(control::property::Handle, u64)>,
+    link_status_good: Option<(PropId, u64)>,
 }
 
 fn append_pending_crtc_properties(changes: &mut TaggedAtomicModeReq, commit: PendingCrtcCommit) {
@@ -2215,7 +2211,9 @@ fn append_pending_crtc_properties(changes: &mut TaggedAtomicModeReq, commit: Pen
         changes.add_property(
             commit.connector,
             connector_crtc_prop,
-            control::property::Value::CRTC(Some(commit.crtc)),
+            control::property::Value::CRTC(Some(control::crtc::Handle::from(
+                commit.crtc.as_non_zero(),
+            ))),
         );
     }
     if let Some((handle, good)) = commit.link_status_good {
@@ -2225,9 +2223,9 @@ fn append_pending_crtc_properties(changes: &mut TaggedAtomicModeReq, commit: Pen
 
 fn detach_plane(
     changes: &mut TaggedAtomicModeReq,
-    handle: plane::Handle,
-    fb_id: control::property::Handle,
-    crtc_id: control::property::Handle,
+    handle: PlaneId,
+    fb_id: PropId,
+    crtc_id: PropId,
 ) {
     changes.add_property(handle, fb_id, control::property::Value::Object(None));
     changes.add_property(handle, crtc_id, control::property::Value::CRTC(None));
@@ -2800,13 +2798,13 @@ impl TaggedAtomicModeReq {
         }
     }
 
-    fn add_property<H: control::ResourceHandle>(
+    fn add_property(
         &mut self,
-        handle: H,
-        property: control::property::Handle,
+        handle: impl Into<KmsObject>,
+        property: PropId,
         value: control::property::Value<'_>,
     ) {
-        self.add_raw_property(handle.into(), property.into(), value.into());
+        self.add_raw_property(handle.into().id(), property.raw(), value.into());
     }
 
     fn as_ioctl_arg(&mut self, flags: u32, user_data: u64) -> drm_ffi::drm_mode_atomic {
@@ -2913,21 +2911,18 @@ fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {
     Ok(())
 }
 
-impl drm::Device for DrmFd {}
-impl drm::control::Device for DrmFd {}
-
 /// Outputs a connector re-probe no longer supports, by the rule the VT restore uses:
 /// the connector is gone or disconnected, or it stopped advertising the output's mode
 /// (another monitor was plugged into it).
 fn unplugged_outputs(
-    outputs: impl Iterator<Item = (u32, connector::Handle, Mode)>,
-    connectors: &BTreeMap<connector::Handle, Connector>,
+    outputs: impl Iterator<Item = (u32, ConnectorId, Mode)>,
+    connectors: &BTreeMap<ConnectorId, Connector>,
 ) -> Vec<u32> {
     outputs
         .filter(|(_, handle, mode)| {
             let connector = connectors.get(handle);
             let connected = connector.is_some_and(|connector| {
-                matches!(connector.state, connector::State::Connected) && !connector.non_desktop
+                matches!(connector.state, ConnectorState::Connected) && !connector.non_desktop
             });
             let advertised = connector.is_some_and(|connector| {
                 connector
@@ -2942,8 +2937,8 @@ fn unplugged_outputs(
 }
 
 fn resources_support_display(
-    crtcs: &BTreeMap<crtc::Handle, Crtc>,
-    connectors: &BTreeMap<connector::Handle, Connector>,
+    crtcs: &BTreeMap<CrtcId, Crtc>,
+    connectors: &BTreeMap<ConnectorId, Connector>,
 ) -> bool {
     !crtcs.is_empty() && !connectors.is_empty()
 }
@@ -2958,7 +2953,7 @@ fn apply_output_disables(crtc_ids: &[u32], mut disable: impl FnMut(u32) -> Resul
 
 fn append_crtc_color_clear_properties(
     changes: &mut TaggedAtomicModeReq,
-    crtc: crtc::Handle,
+    crtc: CrtcId,
     color: &CrtcColorProperties,
 ) -> bool {
     let mut added = false;
@@ -2979,7 +2974,7 @@ fn append_crtc_color_clear_properties(
 
 fn append_connector_hdr_off_properties(
     changes: &mut TaggedAtomicModeReq,
-    connector: connector::Handle,
+    connector: ConnectorId,
     hdr: Option<ConnectorHdrProperties>,
 ) -> bool {
     let Some(hdr) = hdr else {
@@ -3118,7 +3113,7 @@ fn color_matrix_fixed_point(value: f32) -> u64 {
 #[derive(Clone)]
 pub struct Property<T> {
     value: T,
-    handle: control::property::Handle,
+    handle: PropId,
 }
 
 impl<T> Property<T> {
@@ -3150,31 +3145,24 @@ impl std::fmt::Debug for Geometry {
 
 #[derive(Clone, Debug)]
 pub struct Plane {
-    pub handle: plane::Handle,
+    pub handle: PlaneId,
     pub kind: PlaneType,
     pub crtc: Geometry,
     pub src: Geometry,
     pub formats: HashMap<DrmFourcc, PlaneFormat>,
     pub possible_crtcs: u32,
-    pub crtc_handle: Option<control::crtc::Handle>,
-    pub fb_id: drm::control::property::Handle,
-    pub crtc_id: drm::control::property::Handle,
-    pub in_fence_fd: Option<control::property::Handle>,
-    pub fb_damage_clips: Option<control::property::Handle>,
-    pub fb_handle: Option<control::framebuffer::Handle>,
-    pub hotspot_x: Option<control::property::Handle>,
-    pub hotspot_y: Option<control::property::Handle>,
+    pub crtc_handle: Option<CrtcId>,
+    pub fb_id: PropId,
+    pub crtc_id: PropId,
+    pub in_fence_fd: Option<PropId>,
+    pub fb_damage_clips: Option<PropId>,
+    pub fb_handle: Option<FbId>,
+    pub hotspot_x: Option<PropId>,
+    pub hotspot_y: Option<PropId>,
     pub size_hints: Vec<(u32, u32)>,
 }
 
 impl Plane {
-    pub fn fb_handle(&self) -> Option<control::property::Handle> {
-        let handle = self.fb_handle?;
-        let handle: control::RawResourceHandle = handle.into();
-        let handle: control::property::Handle = handle.into();
-        Some(handle)
-    }
-
     fn supports_explicit_sync(&self) -> bool {
         self.in_fence_fd.is_some()
     }
@@ -3184,29 +3172,29 @@ pub use crate::render::RenderSyncMode;
 
 #[derive(Clone, Debug)]
 struct Crtc {
-    handle: crtc::Handle,
+    handle: CrtcId,
     index: usize,
-    possible_planes: HashSet<plane::Handle>,
+    possible_planes: HashSet<PlaneId>,
     active: bool,
-    active_prop: Option<control::property::Handle>,
+    active_prop: Option<PropId>,
     current_mode: Option<Mode>,
     /// MODE_ID blob created by this compositor. The blob inherited at startup is not ours.
     owned_mode_blob_id: Option<u64>,
-    mode_id_prop: Option<control::property::Handle>,
+    mode_id_prop: Option<PropId>,
     color: CrtcColorProperties,
-    vrr_enabled_prop: Option<control::property::Handle>,
+    vrr_enabled_prop: Option<PropId>,
     vrr_enabled: bool,
 }
 
 #[derive(Debug)]
 struct Encoder {
-    handle: encoder::Handle,
-    possible_crtcs: HashSet<crtc::Handle>,
+    handle: EncoderId,
+    possible_crtcs: HashSet<CrtcId>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct ConnectorMaxBpc {
-    pub handle: control::property::Handle,
+    pub handle: PropId,
     pub min: u64,
     pub max: u64,
 }
@@ -3222,7 +3210,7 @@ impl Connector {
         self.link_status.is_some_and(|ls| ls.is_bad)
     }
 
-    fn link_status_reset(&self) -> Option<(control::property::Handle, u64)> {
+    fn link_status_reset(&self) -> Option<(PropId, u64)> {
         self.link_status
             .filter(|ls| ls.is_bad)
             .map(|ls| (ls.handle, ls.good))
@@ -3252,39 +3240,35 @@ impl Connector {
     }
 }
 
-fn colorspace_enum(info: &control::property::Info, name: &[u8]) -> Option<u64> {
-    let control::property::ValueType::Enum(values) = info.value_type() else {
+fn colorspace_enum(info: &PropertyInfo, name: &[u8]) -> Option<u64> {
+    let PropertyValueType::Enum(values) = &info.value_type else {
         return None;
     };
     values
-        .values()
-        .1
         .iter()
-        .find(|value| value.name().to_bytes() == name)
-        .map(|value| value.value())
+        .find(|value| value.name.as_bytes() == name)
+        .map(|value| value.value)
 }
 
-fn decode_enum_property_name(value: u64, info: &control::property::Info) -> Option<String> {
-    let control::property::ValueType::Enum(values) = info.value_type() else {
+fn decode_enum_property_name(value: u64, info: &PropertyInfo) -> Option<String> {
+    let PropertyValueType::Enum(values) = &info.value_type else {
         return None;
     };
     values
-        .values()
-        .1
         .iter()
-        .find(|entry| entry.value() == value)
-        .map(|entry| entry.name().to_string_lossy().into_owned())
+        .find(|entry| entry.value == value)
+        .map(|entry| entry.name.clone())
 }
 
 #[derive(Clone, Debug)]
 pub struct Connector {
-    pub handler: connector::Handle,
+    pub handler: ConnectorId,
     pub edid: Option<edid_rs::EDID>,
-    pub crtcs: BTreeSet<crtc::Handle>,
+    pub crtcs: BTreeSet<CrtcId>,
     pub preferred_mode: Option<Mode>,
     /// Every mode the connector advertised when it was probed, in kernel order.
     pub modes: Vec<Mode>,
-    pub state: connector::State,
+    pub state: ConnectorState,
     pub mm_width: u32,
     pub mm_height: u32,
     pub model_name: Option<String>,
@@ -3293,9 +3277,9 @@ pub struct Connector {
     pub non_desktop: bool,
     pub panel_orientation: Option<String>,
     pub vrr_capable: bool,
-    pub crtc_id_prop: Option<control::property::Handle>,
+    pub crtc_id_prop: Option<PropId>,
     /// CRTC the connector was routed to when it was probed.
-    pub current_crtc: Option<crtc::Handle>,
+    pub current_crtc: Option<CrtcId>,
     /// Connector `"max bpc"` range. Absent when the driver does not expose it.
     pub max_bpc: Option<ConnectorMaxBpc>,
     /// CTA-861 colorimetry and HDR static metadata. Empty when the EDID has none.
@@ -3303,46 +3287,15 @@ pub struct Connector {
     /// Present when `Colorspace` has `Default` and `BT2020_RGB` and `HDR_OUTPUT_METADATA` exists.
     pub hdr: Option<ConnectorHdrProperties>,
     /// Connector `"content type"` enum property. Absent when the driver does not expose it.
-    pub content_type_prop: Option<control::property::Handle>,
+    pub content_type_prop: Option<PropId>,
     /// Connector `"link-status"` enum property (`Good` / `Bad`). Absent when the driver does not expose it.
     pub link_status: Option<ConnectorLinkStatus>,
-}
-
-/// Temporary M2 helper for `drm-rs` discovery sites — removed in Phase 3.
-fn drm_mode_to_kms(mode: &control::Mode) -> Mode {
-    let (hdisplay, vdisplay) = mode.size();
-    let (hsync_start, hsync_end, htotal) = mode.hsync();
-    let (vsync_start, vsync_end, vtotal) = mode.vsync();
-    let mut name = [0 as libc::c_char; 32];
-    let src = mode.name().to_bytes_with_nul();
-    let copy_len = src.len().min(name.len());
-    for (dst, &byte) in name.iter_mut().zip(&src[..copy_len]) {
-        *dst = byte as libc::c_char;
-    }
-    name[31] = 0;
-    crate::kms::Mode::from_raw(crate::kms::ModeInfo {
-        clock: mode.clock(),
-        hdisplay,
-        hsync_start,
-        hsync_end,
-        htotal,
-        hskew: mode.hskew(),
-        vdisplay,
-        vsync_start,
-        vsync_end,
-        vtotal,
-        vscan: mode.vscan(),
-        vrefresh: mode.vrefresh(),
-        flags: mode.flags().bits(),
-        type_: mode.mode_type().bits(),
-        name,
-    })
 }
 
 /// Connector `"link-status"` enum property handles and current link health.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConnectorLinkStatus {
-    pub handle: control::property::Handle,
+    pub handle: PropId,
     pub good: u64,
     pub bad: u64,
     pub is_bad: bool,
@@ -3351,10 +3304,10 @@ pub struct ConnectorLinkStatus {
 /// Connector properties used to enter and leave HDR.
 #[derive(Clone, Copy, Debug)]
 pub struct ConnectorHdrProperties {
-    pub colorspace: control::property::Handle,
+    pub colorspace: PropId,
     pub default_colorspace: u64,
     pub bt2020_rgb: u64,
-    pub metadata: control::property::Handle,
+    pub metadata: PropId,
 }
 
 #[derive(Debug)]
@@ -3381,8 +3334,7 @@ pub struct ConnectorInUse {
 
 impl ConnectorInUse {
     pub fn crtc_id(&self) -> u32 {
-        let handle: control::RawResourceHandle = self.crtc.handle.into();
-        handle.into()
+        self.crtc.handle.raw()
     }
 
     pub fn primary_plane(&self) -> (&Plane, &BTreeSet<Modifier>) {
@@ -3491,11 +3443,11 @@ fn assign_crtcs<H: Copy + Ord>(choices: &[CrtcChoice<H>]) -> Vec<Option<H>> {
 /// CRTCs outside `keep` that are still active, have a connector routed to them, or still
 /// have a plane attached.
 fn active_or_routed_crtcs_excluding(
-    crtcs: &BTreeMap<crtc::Handle, Crtc>,
-    connectors: &BTreeMap<connector::Handle, Connector>,
-    planes: &BTreeMap<plane::Handle, Plane>,
-    keep: &BTreeSet<crtc::Handle>,
-) -> BTreeSet<crtc::Handle> {
+    crtcs: &BTreeMap<CrtcId, Crtc>,
+    connectors: &BTreeMap<ConnectorId, Connector>,
+    planes: &BTreeMap<PlaneId, Plane>,
+    keep: &BTreeSet<CrtcId>,
+) -> BTreeSet<CrtcId> {
     crtcs
         .iter()
         .filter(|(handle, crtc)| {
@@ -3518,10 +3470,10 @@ fn active_or_routed_crtcs_excluding(
 /// to an existing output outside `free_crtcs`, is never in the set.
 fn crtcs_to_reset(
     selected: &[ConnectorInUse],
-    free_crtcs: &BTreeMap<crtc::Handle, Crtc>,
-    connectors: &BTreeMap<connector::Handle, Connector>,
-    planes: &BTreeMap<plane::Handle, Plane>,
-) -> BTreeSet<crtc::Handle> {
+    free_crtcs: &BTreeMap<CrtcId, Crtc>,
+    connectors: &BTreeMap<ConnectorId, Connector>,
+    planes: &BTreeMap<PlaneId, Plane>,
+) -> BTreeSet<CrtcId> {
     let inherited: BTreeSet<_> = selected
         .iter()
         .filter(|in_use| in_use.inherits_live_crtc())
@@ -3550,10 +3502,10 @@ fn crtcs_to_reset(
 /// Build an atomic commit request that disables every CRTC in `reset`, unroutes
 /// connectors pointing at them, and detaches planes bound to them.
 fn build_crtc_reset_request(
-    reset: &BTreeSet<crtc::Handle>,
-    crtcs: &BTreeMap<crtc::Handle, Crtc>,
-    connectors: &BTreeMap<connector::Handle, Connector>,
-    planes: &BTreeMap<plane::Handle, Plane>,
+    reset: &BTreeSet<CrtcId>,
+    crtcs: &BTreeMap<CrtcId, Crtc>,
+    connectors: &BTreeMap<ConnectorId, Connector>,
+    planes: &BTreeMap<PlaneId, Plane>,
 ) -> TaggedAtomicModeReq {
     let mut changes = TaggedAtomicModeReq::new();
     for handle in reset {
@@ -3594,10 +3546,10 @@ fn build_crtc_reset_request(
 /// Update cached `DrmResources` maps after a successful CRTC-disable atomic commit so
 /// subsequent output initialization does not see stale active/routed/plane state.
 fn mark_crtcs_disabled_in_resources(
-    crtcs: &mut BTreeMap<crtc::Handle, Crtc>,
-    connectors: &mut BTreeMap<connector::Handle, Connector>,
-    planes: &mut BTreeMap<plane::Handle, Plane>,
-    disabled: &BTreeSet<crtc::Handle>,
+    crtcs: &mut BTreeMap<CrtcId, Crtc>,
+    connectors: &mut BTreeMap<ConnectorId, Connector>,
+    planes: &mut BTreeMap<PlaneId, Plane>,
+    disabled: &BTreeSet<CrtcId>,
 ) {
     for handle in disabled {
         if let Some(crtc) = crtcs.get_mut(handle) {
@@ -3626,7 +3578,7 @@ fn mark_crtcs_disabled_in_resources(
 struct RestoreModesetTarget<'a> {
     in_use: &'a ConnectorInUse,
     mode_blob_id: u64,
-    fb: control::framebuffer::Handle,
+    fb: FbId,
     size: (u16, u16),
     max_bpc: Option<ScanoutMaxBpc>,
 }
@@ -3635,7 +3587,7 @@ fn append_modeset_request(
     changes: &mut TaggedAtomicModeReq,
     in_use: &ConnectorInUse,
     mode_blob_id: u64,
-    fb: control::framebuffer::Handle,
+    fb: FbId,
     (width, height): (u16, u16),
     max_bpc: Option<ScanoutMaxBpc>,
 ) {
@@ -3658,18 +3610,22 @@ fn append_modeset_request(
         changes.add_property(
             in_use.connector.handler,
             crtc_id_prop,
-            control::property::Value::CRTC(Some(in_use.crtc.handle)),
+            control::property::Value::CRTC(Some(control::crtc::Handle::from(
+                in_use.crtc.handle.as_non_zero(),
+            ))),
         );
     }
     changes.add_property(
         plane.handle,
         plane.fb_id,
-        control::property::Value::Object(Some(fb.into())),
+        control::property::Value::Object(Some(fb.as_non_zero())),
     );
     changes.add_property(
         plane.handle,
         plane.crtc_id,
-        control::property::Value::CRTC(Some(in_use.crtc.handle)),
+        control::property::Value::CRTC(Some(control::crtc::Handle::from(
+            in_use.crtc.handle.as_non_zero(),
+        ))),
     );
     append_primary_plane_geometry(
         changes,
@@ -3712,22 +3668,22 @@ fn append_modeset_request(
 ///    and whose `handle` is NOT in that CRTC's `in_use.planes`,
 /// 4. append `append_modeset_request` for every target in `restored` (overwriting any prior clear on restored objects).
 fn build_multi_crtc_restore_request(
-    crtcs: &BTreeMap<crtc::Handle, Crtc>,
-    connectors: &BTreeMap<connector::Handle, Connector>,
-    planes: &BTreeMap<plane::Handle, Plane>,
-    disabled_crtcs: &BTreeSet<crtc::Handle>,
+    crtcs: &BTreeMap<CrtcId, Crtc>,
+    connectors: &BTreeMap<ConnectorId, Connector>,
+    planes: &BTreeMap<PlaneId, Plane>,
+    disabled_crtcs: &BTreeSet<CrtcId>,
     restored: &[RestoreModesetTarget<'_>],
 ) -> TaggedAtomicModeReq {
     let mut changes = build_crtc_reset_request(disabled_crtcs, crtcs, connectors, planes);
-    let restored_crtcs: BTreeSet<crtc::Handle> = restored
+    let restored_crtcs: BTreeSet<CrtcId> = restored
         .iter()
         .map(|target| target.in_use.crtc.handle)
         .collect();
-    let restored_connectors: BTreeSet<connector::Handle> = restored
+    let restored_connectors: BTreeSet<ConnectorId> = restored
         .iter()
         .map(|target| target.in_use.connector.handler)
         .collect();
-    let restored_owned_planes: BTreeMap<crtc::Handle, HashSet<plane::Handle>> = restored
+    let restored_owned_planes: BTreeMap<CrtcId, HashSet<PlaneId>> = restored
         .iter()
         .map(|target| {
             (
@@ -3784,15 +3740,15 @@ fn build_multi_crtc_restore_request(
 /// - any restored CRTC whose connector is currently routed to a DIFFERENT CRTC in `connectors`,
 ///   or that currently has a DIFFERENT connector routed to it, or foreign planes attached (preventing cross-CRTC EINVAL on per-output commits).
 fn restore_crtcs_to_reset(
-    crtcs: &BTreeMap<crtc::Handle, Crtc>,
-    connectors: &BTreeMap<connector::Handle, Connector>,
-    planes: &BTreeMap<plane::Handle, Plane>,
-    restored_assignments: &[(crtc::Handle, connector::Handle)],
-    restored_owned_planes: &BTreeMap<crtc::Handle, HashSet<plane::Handle>>,
-) -> BTreeSet<crtc::Handle> {
-    let restored_crtcs: BTreeSet<crtc::Handle> =
+    crtcs: &BTreeMap<CrtcId, Crtc>,
+    connectors: &BTreeMap<ConnectorId, Connector>,
+    planes: &BTreeMap<PlaneId, Plane>,
+    restored_assignments: &[(CrtcId, ConnectorId)],
+    restored_owned_planes: &BTreeMap<CrtcId, HashSet<PlaneId>>,
+) -> BTreeSet<CrtcId> {
+    let restored_crtcs: BTreeSet<CrtcId> =
         restored_assignments.iter().map(|(crtc, _)| *crtc).collect();
-    let restored_by_crtc: BTreeMap<crtc::Handle, connector::Handle> =
+    let restored_by_crtc: BTreeMap<CrtcId, ConnectorId> =
         restored_assignments.iter().copied().collect();
     let mut reset = active_or_routed_crtcs_excluding(crtcs, connectors, planes, &restored_crtcs);
     for &(restored_crtc, restored_connector) in restored_assignments {
@@ -3838,7 +3794,7 @@ fn restore_crtcs_to_reset(
 fn stale_non_primary_planes(
     in_use: &ConnectorInUse,
     include_cursor: bool,
-) -> Vec<(plane::Handle, control::property::Handle, control::property::Handle)> {
+) -> Vec<(PlaneId, PropId, PropId)> {
     let primary_handle = in_use.planes[in_use.primary_plane_index].handle;
     let cursor_handle = in_use.cursor_plane().map(|plane| plane.handle);
     in_use
@@ -5167,7 +5123,7 @@ impl Drm {
         let passing = if candidates.is_empty() {
             Vec::new()
         } else {
-            let candidate_crtcs: BTreeSet<crtc::Handle> = candidates
+            let candidate_crtcs: BTreeSet<CrtcId> = candidates
                 .iter()
                 .map(|(crtc_id, _)| self.outputs[crtc_id].in_use.crtc.handle)
                 .collect();
@@ -5200,7 +5156,7 @@ impl Drm {
             } else {
                 let mut passing: Vec<(u32, PropertyBlobGuard)> = Vec::new();
                 for (crtc_id, guard) in candidates {
-                    let mut keep: BTreeSet<crtc::Handle> = passing
+                    let mut keep: BTreeSet<CrtcId> = passing
                         .iter()
                         .map(|(id, _)| self.outputs[id].in_use.crtc.handle)
                         .collect();
@@ -5244,14 +5200,14 @@ impl Drm {
         };
 
         // Phase C: reset unused or conflicting CRTCs before deferred per-output commits.
-        let passing_assignments: Vec<(crtc::Handle, connector::Handle)> = passing
+        let passing_assignments: Vec<(CrtcId, ConnectorId)> = passing
             .iter()
             .map(|(crtc_id, _)| {
                 let output = &self.outputs[crtc_id];
                 (output.in_use.crtc.handle, output.in_use.connector.handler)
             })
             .collect();
-        let passing_owned_planes: BTreeMap<crtc::Handle, HashSet<plane::Handle>> = passing
+        let passing_owned_planes: BTreeMap<CrtcId, HashSet<PlaneId>> = passing
             .iter()
             .map(|(crtc_id, _)| {
                 let output = &self.outputs[crtc_id];
@@ -5751,7 +5707,7 @@ impl Drm {
         };
         let connector = self.resources.connectors.get(&connector_handle);
         let connected = connector
-            .is_some_and(|c| matches!(c.state, connector::State::Connected) && !c.non_desktop);
+            .is_some_and(|c| matches!(c.state, ConnectorState::Connected) && !c.non_desktop);
         let advertised = connector.is_some_and(|c| {
             c.modes
                 .iter()
@@ -5826,23 +5782,21 @@ impl Drm {
         }
     }
 
-    fn readable_properties<T: control::ResourceHandle>(
+    fn readable_properties<T: Into<KmsObject>>(
         drm: &DrmFd,
         object: T,
-    ) -> Result<BTreeMap<String, (u64, property::Info)>, String> {
+    ) -> Result<BTreeMap<String, (u64, PropertyInfo)>, String> {
         let properties = drm
-            .get_properties(object)
+            .kms()
+            .properties(object)
             .map_err(|error| format!("properties: {error}"))?;
         let mut named = BTreeMap::new();
         for (prop, value) in properties {
             let info = drm
-                .get_property(prop)
+                .kms()
+                .property(prop)
                 .map_err(|error| format!("property: {error}"))?;
-            let name = info
-                .name()
-                .to_str()
-                .map_err(|_| "property name is not utf-8".to_string())?;
-            named.insert(name.to_string(), (value, info));
+            named.insert(info.name.clone(), (value, info));
         }
         Ok(named)
     }
@@ -5850,7 +5804,7 @@ impl Drm {
     fn modeset_request(
         output: &DrmOutput,
         mode_blob_id: u64,
-        fb: control::framebuffer::Handle,
+        fb: FbId,
         (width, height): (u16, u16),
         max_bpc: Option<ScanoutMaxBpc>,
     ) -> TaggedAtomicModeReq {
@@ -6124,9 +6078,11 @@ impl Drm {
                         .buffer
                         .framebuffer
                         .id()
-                        .into(),
+                        .as_non_zero(),
                 )),
-                control::property::Value::CRTC(Some(crtc)),
+                control::property::Value::CRTC(Some(control::crtc::Handle::from(
+                    crtc.as_non_zero(),
+                ))),
                 cursor.x as u64,
                 cursor.y as u64,
                 cursor_plane_width,
@@ -6317,7 +6273,7 @@ impl Drm {
         &mut self,
         drm_crtc_id: u32,
         plane: PrimaryPlaneProps,
-        fb: control::framebuffer::Handle,
+        fb: FbId,
         fence: Option<&OwnedFd>,
         damage_rects: Option<&Vec<ModeRect>>,
         submission_id: u64,
@@ -6596,12 +6552,14 @@ impl Drm {
             changes.add_property(
                 primary_plane.handle,
                 primary_plane.fb_id,
-                control::property::Value::Object(Some(fb.into())),
+                control::property::Value::Object(Some(fb.as_non_zero())),
             );
             changes.add_property(
                 primary_plane.handle,
                 primary_plane.crtc_id,
-                control::property::Value::CRTC(Some(crtc)),
+                control::property::Value::CRTC(Some(control::crtc::Handle::from(
+                    crtc.as_non_zero(),
+                ))),
             );
             if let Some(pending) = pending_modeset {
                 append_primary_plane_geometry(&mut changes, primary_plane, pending.geometry);
@@ -7000,12 +6958,12 @@ impl Drm {
         changes.add_property(
             primary_plane.handle,
             primary_plane.fb_id,
-            control::property::Value::Object(Some(candidate.framebuffer.id().into())),
+            control::property::Value::Object(Some(candidate.framebuffer.id().as_non_zero())),
         );
         changes.add_property(
             primary_plane.handle,
             primary_plane.crtc_id,
-            control::property::Value::CRTC(Some(crtc)),
+            control::property::Value::CRTC(Some(control::crtc::Handle::from(crtc.as_non_zero()))),
         );
         self.append_cursor_plane_changes(drm_crtc_id, &mut changes, cursor_plane.as_ref());
         append_primary_plane_geometry(&mut changes, primary_plane, scanout_geometry);
@@ -7460,7 +7418,8 @@ impl Drm {
 
     fn list_resources(drm: &DrmFd) -> Result<DrmResources, String> {
         let resources = drm
-            .resource_handles()
+            .kms()
+            .resources()
             .map_err(|error| format!("resource handles: {error}"))?;
 
         let (cursor_height, cursor_width) = {
@@ -7476,13 +7435,13 @@ impl Drm {
         };
 
         let plane_handles = drm
-            .plane_handles()
-            .map_err(|error| format!("plane handles: {error}"))?
-            .to_vec();
+            .kms()
+            .planes()
+            .map_err(|error| format!("plane handles: {error}"))?;
         log::info!("DRM plane handles reported by kernel: count={}", plane_handles.len());
 
-        let make_plane = |plane: plane::Handle| Self::make_plane(drm, plane);
-        let planes: BTreeMap<plane::Handle, Plane> = plane_handles
+        let make_plane = |plane: PlaneId| Self::make_plane(drm, plane);
+        let planes: BTreeMap<PlaneId, Plane> = plane_handles
             .iter()
             .copied()
             .filter_map(make_plane)
@@ -7506,8 +7465,8 @@ impl Drm {
         }
 
         let make_crtc = |(index, crtc)| Self::make_crtc(drm, index, crtc, &planes);
-        let crtcs: BTreeMap<crtc::Handle, Crtc> = resources
-            .crtcs()
+        let crtcs: BTreeMap<CrtcId, Crtc> = resources
+            .crtcs
             .iter()
             .copied()
             .enumerate()
@@ -7515,16 +7474,16 @@ impl Drm {
             .collect();
 
         let make_encoder = |encoder| Self::make_encoder(drm, encoder, &crtcs);
-        let encoders: BTreeMap<encoder::Handle, Encoder> = resources
-            .encoders()
+        let encoders: BTreeMap<EncoderId, Encoder> = resources
+            .encoders
             .iter()
             .copied()
             .filter_map(make_encoder)
             .collect();
 
         let make_connector = |connector| Self::make_connector(drm, connector, &encoders);
-        let connectors: BTreeMap<connector::Handle, Connector> = resources
-            .connectors()
+        let connectors: BTreeMap<ConnectorId, Connector> = resources
+            .connectors
             .iter()
             .copied()
             .filter_map(make_connector)
@@ -7635,7 +7594,7 @@ impl Drm {
             })
             .map(|(handle, crtc)| (*handle, crtc.clone()))
             .collect();
-        let mut claimed_planes: HashSet<plane::Handle> = HashSet::new();
+        let mut claimed_planes: HashSet<PlaneId> = HashSet::new();
         for output in existing.values() {
             claimed_planes.insert(output.in_use.planes[output.in_use.primary_plane_index].handle);
             if let Some(cursor) = output.in_use.cursor_plane() {
@@ -7945,12 +7904,14 @@ impl Drm {
             changes.add_property(
                 primary_plane.handle,
                 primary_plane.fb_id,
-                control::property::Value::Object(Some(buffers[0].drm_fb.id().into())),
+                control::property::Value::Object(Some(buffers[0].drm_fb.id().as_non_zero())),
             );
             changes.add_property(
                 primary_plane.handle,
                 primary_plane.crtc_id,
-                control::property::Value::CRTC(Some(in_use.crtc.handle)),
+                control::property::Value::CRTC(Some(control::crtc::Handle::from(
+                    in_use.crtc.handle.as_non_zero(),
+                ))),
             );
             append_primary_plane_geometry(&mut changes, primary_plane.commit_props(), geometry);
             if let Some(mode_blob_id) = mode_blob_id {
@@ -8186,19 +8147,16 @@ impl Drm {
         };
         close_imported_gem_handles(drm, &imported);
 
-        Ok(DrmFrameBuffer { drm: drm.clone(), handle: fb_id.as_non_zero().into() })
+        Ok(DrmFrameBuffer { drm: drm.clone(), handle: fb_id })
     }
 
     fn find_valid_connectors(
-        connectors: &BTreeMap<connector::Handle, Connector>,
-        crtcs: &BTreeMap<crtc::Handle, Crtc>,
-        planes: &BTreeMap<plane::Handle, Plane>,
-        claimed_planes: &HashSet<plane::Handle>,
+        connectors: &BTreeMap<ConnectorId, Connector>,
+        crtcs: &BTreeMap<CrtcId, Crtc>,
+        planes: &BTreeMap<PlaneId, Plane>,
+        claimed_planes: &HashSet<PlaneId>,
     ) -> Vec<ConnectorInUse> {
-        let plane_id = |handle: plane::Handle| -> u32 {
-            let raw: control::RawResourceHandle = handle.into();
-            raw.into()
-        };
+        let plane_id = |handle: PlaneId| handle.raw();
         let has_unclaimed_primary = |crtc: &Crtc| {
             crtc.possible_planes.iter().any(|handle| {
                 !claimed_planes.contains(handle)
@@ -8209,8 +8167,8 @@ impl Drm {
             })
         };
         let plane_choice =
-            |crtc: &Crtc, kind: PlaneType, fourcc: DrmFourcc, claimed: &HashSet<plane::Handle>| {
-                let mut candidates: Vec<plane::Handle> = crtc
+            |crtc: &Crtc, kind: PlaneType, fourcc: DrmFourcc, claimed: &HashSet<PlaneId>| {
+                let mut candidates: Vec<PlaneId> = crtc
                     .possible_planes
                     .iter()
                     .copied()
@@ -8239,7 +8197,7 @@ impl Drm {
 
         let connected: Vec<&Connector> = connectors
             .values()
-            .filter(|connector| matches!(connector.state, connector::State::Connected))
+            .filter(|connector| matches!(connector.state, ConnectorState::Connected))
             .filter(|connector| {
                 if connector.non_desktop {
                     log::info!("Skipping non-desktop connector {}", connector.interface_name);
@@ -8251,7 +8209,7 @@ impl Drm {
             .collect();
         // A CRTC that is off is as good as a lit one: the first commit is then a full
         // modeset. Only a CRTC without an unclaimed usable primary plane is left out.
-        let choices: Vec<CrtcChoice<crtc::Handle>> = connected
+        let choices: Vec<CrtcChoice<CrtcId>> = connected
             .iter()
             .map(|connector| CrtcChoice {
                 current: connector.current_crtc,
@@ -8274,14 +8232,14 @@ impl Drm {
             .collect();
 
         // Pass 1: Bipartite primary-plane matching so constrained CRTCs are not starved.
-        let primary_choices: Vec<CrtcChoice<plane::Handle>> = matched
+        let primary_choices: Vec<CrtcChoice<PlaneId>> = matched
             .iter()
             .map(|(_, crtc)| {
                 plane_choice(crtc, PlaneType::Primary, DrmFourcc::Xrgb8888, claimed_planes)
             })
             .collect();
         let mut claimed = claimed_planes.clone();
-        let with_primary: Vec<(&Connector, &Crtc, plane::Handle)> = matched
+        let with_primary: Vec<(&Connector, &Crtc, PlaneId)> = matched
             .into_iter()
             .zip(assign_crtcs(&primary_choices))
             .filter_map(|((connector, crtc), primary)| {
@@ -8293,7 +8251,7 @@ impl Drm {
             .collect();
 
         // Pass 2: Bipartite cursor-plane matching across surviving CRTCs.
-        let cursor_choices: Vec<CrtcChoice<plane::Handle>> = with_primary
+        let cursor_choices: Vec<CrtcChoice<PlaneId>> = with_primary
             .iter()
             .map(|(_, crtc, _)| {
                 plane_choice(crtc, PlaneType::Cursor, DrmFourcc::Argb8888, &claimed)
@@ -8351,7 +8309,7 @@ impl Drm {
     fn reset_stale_pipelines(
         drm: &DrmFd,
         drm_resources: &mut DrmResources,
-        free_crtcs: &BTreeMap<crtc::Handle, Crtc>,
+        free_crtcs: &BTreeMap<CrtcId, Crtc>,
         selected: &mut [ConnectorInUse],
     ) {
         let reset =
@@ -8389,9 +8347,9 @@ impl Drm {
     fn make_crtc(
         drm: &DrmFd,
         index: usize,
-        crtc: crtc::Handle,
-        planes: &BTreeMap<plane::Handle, Plane>,
-    ) -> Option<(crtc::Handle, Crtc)> {
+        crtc: CrtcId,
+        planes: &BTreeMap<PlaneId, Plane>,
+    ) -> Option<(CrtcId, Crtc)> {
         let possible_planes: HashSet<_> = planes
             .iter()
             .filter(|(_, plane)| plane.possible_crtcs & (1 << index) != 0)
@@ -8406,30 +8364,27 @@ impl Drm {
             }
         };
 
-        let current_mode = drm
-            .get_crtc(crtc)
-            .ok()
-            .and_then(|info| info.mode().as_ref().map(drm_mode_to_kms));
+        let current_mode = drm.kms().crtc(crtc).ok().and_then(|info| info.mode);
         let handle = crtc;
         let crtc = Crtc {
             handle,
             index,
             possible_planes,
             active: props.get("ACTIVE").map(|(v, _)| *v != 0).unwrap_or(false),
-            active_prop: props.get("ACTIVE").map(|(_, info)| info.handle()),
+            active_prop: props.get("ACTIVE").map(|(_, info)| info.id),
             current_mode,
             owned_mode_blob_id: None,
-            mode_id_prop: props.get("MODE_ID").map(|(_, info)| info.handle()),
+            mode_id_prop: props.get("MODE_ID").map(|(_, info)| info.id),
             color: CrtcColorProperties {
-                gamma_lut: props.get("GAMMA_LUT").map(|(_, info)| info.handle()),
+                gamma_lut: props.get("GAMMA_LUT").map(|(_, info)| info.id),
                 gamma_lut_size: props
                     .get("GAMMA_LUT_SIZE")
                     .map(|(value, _)| *value as u32)
                     .unwrap_or(0),
-                degamma_lut: props.get("DEGAMMA_LUT").map(|(_, info)| info.handle()),
-                ctm: props.get("CTM").map(|(_, info)| info.handle()),
+                degamma_lut: props.get("DEGAMMA_LUT").map(|(_, info)| info.id),
+                ctm: props.get("CTM").map(|(_, info)| info.id),
             },
-            vrr_enabled_prop: props.get("VRR_ENABLED").map(|(_, info)| info.handle()),
+            vrr_enabled_prop: props.get("VRR_ENABLED").map(|(_, info)| info.id),
             vrr_enabled: false,
         };
 
@@ -8438,13 +8393,13 @@ impl Drm {
 
     fn make_encoder(
         drm: &DrmFd,
-        encoder: encoder::Handle,
-        crtcs: &BTreeMap<crtc::Handle, Crtc>,
-    ) -> Option<(encoder::Handle, Encoder)> {
-        let info = drm.get_encoder(encoder).ok()?;
+        encoder: EncoderId,
+        crtcs: &BTreeMap<CrtcId, Crtc>,
+    ) -> Option<(EncoderId, Encoder)> {
+        let info = drm.kms().encoder(encoder).ok()?;
         let possible_crtcs: HashSet<_> = crtcs
             .iter()
-            .filter(|(_, crtc)| info.possible_crtcs().0 & (1 << crtc.index) != 0)
+            .filter(|(_, crtc)| info.possible_crtcs & (1 << crtc.index) != 0)
             .map(|(handle, _)| *handle)
             .collect();
 
@@ -8453,30 +8408,28 @@ impl Drm {
         Some((handle, encoder))
     }
 
-    fn make_plane(drm: &DrmFd, plane: plane::Handle) -> Option<(plane::Handle, Plane)> {
-        let get_kind = |props: &BTreeMap<String, (u64, property::Info)>| {
+    fn make_plane(drm: &DrmFd, plane: PlaneId) -> Option<(PlaneId, Plane)> {
+        let get_kind = |props: &BTreeMap<String, (u64, PropertyInfo)>| {
             let Some((value, prop)) = props.get("type") else {
                 return None;
             };
 
-            let ValueType::Enum(values) = prop.value_type() else {
+            let PropertyValueType::Enum(values) = &prop.value_type else {
                 return None;
             };
 
             values
-                .values()
-                .1
                 .iter()
-                .find(|v| v.value() == *value)
-                .and_then(|value| match value.name().to_bytes() {
-                    b"Primary" => Some(PlaneType::Primary),
-                    b"Cursor" => Some(PlaneType::Cursor),
-                    b"Overlay" => Some(PlaneType::Overlay),
+                .find(|v| v.value == *value)
+                .and_then(|value| match value.name.as_str() {
+                    "Primary" => Some(PlaneType::Primary),
+                    "Cursor" => Some(PlaneType::Cursor),
+                    "Overlay" => Some(PlaneType::Overlay),
                     _ => None,
                 })
         };
 
-        let info = match drm.get_plane(plane) {
+        let info = match drm.kms().plane(plane) {
             Ok(info) => info,
             Err(error) => {
                 log::warn!("skipping DRM plane {plane:?}: {error}");
@@ -8509,7 +8462,7 @@ impl Drm {
                 }
             },
             None => info
-                .formats()
+                .formats
                 .iter()
                 .filter_map(|id| DrmFourcc::try_from(*id).ok())
                 .filter_map(|id| known_format(id).map(|format| (id, format)))
@@ -8524,10 +8477,8 @@ impl Drm {
         };
 
         let get_geometry = |x: &str, y: &str, w: &str, h: &str| -> Option<Geometry> {
-            let get_prop = |(value, info): &(u64, property::Info)| Property {
-                value: *value,
-                handle: info.handle(),
-            };
+            let get_prop =
+                |(value, info): &(u64, PropertyInfo)| Property { value: *value, handle: info.id };
             Some(Geometry {
                 x: props.get(x).map(get_prop)?,
                 y: props.get(y).map(get_prop)?,
@@ -8535,18 +8486,18 @@ impl Drm {
                 height: props.get(h).map(get_prop)?,
             })
         };
-        let get_handle = |s: &str| props.get(s).map(|(_, info)| info.handle());
+        let get_handle = |s: &str| props.get(s).map(|(_, info)| info.id);
 
         let kind = get_kind(&props)?;
         let crtc_geometry = get_geometry("CRTC_X", "CRTC_Y", "CRTC_W", "CRTC_H")?;
         let src_geometry = get_geometry("SRC_X", "SRC_Y", "SRC_W", "SRC_H")?;
-        let possible_crtcs = info.possible_crtcs().0;
+        let possible_crtcs = info.possible_crtcs;
         let fb_id = get_handle("FB_ID")?;
         let crtc_id = get_handle("CRTC_ID")?;
-        let in_fence_fd = props.get("IN_FENCE_FD").map(|(_, info)| info.handle());
-        let fb_damage_clips = props.get("FB_DAMAGE_CLIPS").map(|(_, info)| info.handle());
-        let hotspot_x = props.get("HOTSPOT_X").map(|(_, info)| info.handle());
-        let hotspot_y = props.get("HOTSPOT_Y").map(|(_, info)| info.handle());
+        let in_fence_fd = props.get("IN_FENCE_FD").map(|(_, info)| info.id);
+        let fb_damage_clips = props.get("FB_DAMAGE_CLIPS").map(|(_, info)| info.id);
+        let hotspot_x = props.get("HOTSPOT_X").map(|(_, info)| info.id);
+        let hotspot_y = props.get("HOTSPOT_Y").map(|(_, info)| info.id);
         let size_hints = match props
             .get("SIZE_HINTS")
             .and_then(|&(blob_id, _)| u32::try_from(blob_id).ok().and_then(BlobId::new))
@@ -8572,8 +8523,8 @@ impl Drm {
             src: src_geometry,
             formats,
             possible_crtcs,
-            crtc_handle: info.crtc(),
-            fb_handle: info.framebuffer(),
+            crtc_handle: info.crtc,
+            fb_handle: info.fb,
             fb_id,
             crtc_id,
             in_fence_fd,
@@ -8586,13 +8537,12 @@ impl Drm {
         Some((handle, plane))
     }
 
-    // fn make_plane(drm: &DrmFd, plane: plane::Handle) -> (plane::Handle, Plane) {
     fn make_connector(
         drm: &DrmFd,
-        connector_handle: connector::Handle,
-        encoders: &BTreeMap<encoder::Handle, Encoder>,
-    ) -> Option<(connector::Handle, Connector)> {
-        let connector = match drm.get_connector(connector_handle, true) {
+        connector_handle: ConnectorId,
+        encoders: &BTreeMap<EncoderId, Encoder>,
+    ) -> Option<(ConnectorId, Connector)> {
+        let connector = match drm.kms().connector(connector_handle, true) {
             Ok(connector) => connector,
             Err(error) => {
                 log::warn!("skipping DRM connector {connector_handle:?}: {error}");
@@ -8621,18 +8571,17 @@ impl Drm {
             .and_then(|mut blob| edid_rs::parse(&mut blob).ok());
 
         let crtcs: BTreeSet<_> = connector
-            .encoders()
+            .encoders
             .iter()
             .filter_map(|encoder| encoders.get(encoder))
             .flat_map(|encoder| encoder.possible_crtcs.iter().copied())
             .collect();
 
-        let raw_modes: Vec<Mode> = connector.modes().iter().map(drm_mode_to_kms).collect();
-        let (modes, preferred_mode) = filter_supported_connector_modes(&raw_modes);
+        let (modes, preferred_mode) = filter_supported_connector_modes(&connector.modes);
 
-        let state = connector.state();
+        let state = connector.state;
 
-        let (mm_width, mm_height) = connector.size().unwrap_or((0, 0));
+        let (mm_width, mm_height) = connector.size.unwrap_or((0, 0));
 
         // dbg!(&edid);
 
@@ -8656,8 +8605,7 @@ impl Drm {
             }
         }
 
-        let interface_name =
-            format!("{}-{}", connector.interface().as_str(), connector.interface_id());
+        let interface_name = format!("{}-{}", connector.interface_name(), connector.interface_id);
         let non_desktop = props.get("non-desktop").is_some_and(|(v, _)| *v != 0);
         let panel_orientation = props
             .get("panel orientation")
@@ -8688,22 +8636,21 @@ impl Drm {
                 .get("vrr_capable")
                 .map(|(value, _)| *value != 0)
                 .unwrap_or(false),
-            crtc_id_prop: props.get("CRTC_ID").map(|(_, info)| info.handle()),
+            crtc_id_prop: props.get("CRTC_ID").map(|(_, info)| info.id),
             current_crtc: props
                 .get("CRTC_ID")
-                .and_then(|(value, _)| NonZeroU32::new(*value as u32))
-                .map(crtc::Handle::from),
+                .and_then(|(value, _)| CrtcId::new(*value as u32)),
             max_bpc: props
                 .get("max bpc")
-                .and_then(|(_, info)| match info.value_type() {
-                    control::property::ValueType::UnsignedRange(min, max) => {
-                        Some(ConnectorMaxBpc { handle: info.handle(), min, max })
+                .and_then(|(_, info)| match info.value_type {
+                    PropertyValueType::Range(min, max) => {
+                        Some(ConnectorMaxBpc { handle: info.id, min, max })
                     }
                     _ => None,
                 }),
             cta,
             hdr: connector_hdr_properties(&props),
-            content_type_prop: props.get("content type").map(|(_, info)| info.handle()),
+            content_type_prop: props.get("content type").map(|(_, info)| info.id),
             link_status: connector_link_status(&props),
         };
 
@@ -8759,25 +8706,25 @@ fn filter_supported_connector_modes(modes: &[Mode]) -> (Vec<Mode>, Option<Mode>)
 }
 
 fn connector_hdr_properties(
-    props: &BTreeMap<String, (u64, property::Info)>,
+    props: &BTreeMap<String, (u64, PropertyInfo)>,
 ) -> Option<ConnectorHdrProperties> {
     let (_, colorspace) = props.get("Colorspace")?;
     let (_, metadata) = props.get("HDR_OUTPUT_METADATA")?;
     Some(ConnectorHdrProperties {
-        colorspace: colorspace.handle(),
+        colorspace: colorspace.id,
         default_colorspace: colorspace_enum(colorspace, b"Default")?,
         bt2020_rgb: colorspace_enum(colorspace, b"BT2020_RGB")?,
-        metadata: metadata.handle(),
+        metadata: metadata.id,
     })
 }
 
 fn connector_link_status(
-    props: &BTreeMap<String, (u64, property::Info)>,
+    props: &BTreeMap<String, (u64, PropertyInfo)>,
 ) -> Option<ConnectorLinkStatus> {
     let (value, info) = props.get("link-status")?;
     let good = colorspace_enum(info, b"Good")?;
     let bad = colorspace_enum(info, b"Bad")?;
-    Some(ConnectorLinkStatus { handle: info.handle(), good, bad, is_bad: *value == bad })
+    Some(ConnectorLinkStatus { handle: info.id, good, bad, is_bad: *value == bad })
 }
 
 fn get_in_formats(drm: &DrmFd, prop: u64) -> std::io::Result<Vec<InFormat>> {
@@ -19734,6 +19681,7 @@ mod presentation_timing_tests {
             cursor::{CursorImage, CursorImageContentKey, CursorSurface},
             dmabuf::{DmaBuf, DmaBufId, DmaBufPlane},
             gbm::UseFlags,
+            kms::FbId,
             protocol_generated::{WlBufferId, WlSurfaceId, WpPresentationFeedbackId},
             region::{DamageRegion, RectI},
             render::{mock::MockRenderer, FrameElement, RenderCompletion},
@@ -21614,9 +21562,7 @@ mod presentation_timing_tests {
         let drm = DrmFd::from_owned(read_fd);
         let mut next_handle = 1u32;
         let mut make_fb = || {
-            let handle = drm::control::framebuffer::Handle::from(
-                std::num::NonZeroU32::new(next_handle).expect("non-zero"),
-            );
+            let handle = FbId::new(next_handle).expect("non-zero");
             next_handle += 1;
             DrmFrameBuffer { drm: drm.clone(), handle }
         };
@@ -22219,14 +22165,14 @@ mod output_disable_tests {
 
 #[cfg(test)]
 mod crtc_assignment_tests {
-    use std::{
-        collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-        num::NonZeroU32,
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+    use drm::control::AtomicCommitFlags;
+
+    use crate::kms::{
+        ConnectorId, ConnectorState, CrtcId, FbId, Mode, ModeFlags, ModeInfo, ModeTypeFlags,
+        PlaneId, PlaneType, PropId,
     };
-
-    use drm::control::{connector, crtc, framebuffer, plane, property, AtomicCommitFlags};
-
-    use crate::kms::{Mode, ModeFlags, ModeInfo, ModeTypeFlags};
 
     use super::{
         append_cursor_hotspot_properties, append_pending_crtc_properties, assign_crtcs,
@@ -22235,27 +22181,23 @@ mod crtc_assignment_tests {
         restore_crtcs_to_reset, scanout_max_bpc, stale_non_primary_planes, Connector,
         ConnectorHdrProperties, ConnectorInUse, ConnectorLinkStatus, ConnectorMaxBpc, Crtc,
         CrtcChoice, CrtcColorProperties, Drm, DrmFourcc, Geometry, Modifier, PendingCrtcCommit,
-        Plane, PlaneFormat, PlaneType, Property, RestoreModesetTarget, TaggedAtomicModeReq,
+        Plane, PlaneFormat, Property, RestoreModesetTarget, TaggedAtomicModeReq,
     };
 
-    fn raw(id: u32) -> NonZeroU32 {
-        NonZeroU32::new(id).unwrap()
+    fn crtc_handle(id: u32) -> CrtcId {
+        CrtcId::new(id).unwrap()
     }
 
-    fn crtc_handle(id: u32) -> crtc::Handle {
-        raw(id).into()
+    fn prop(id: u32) -> PropId {
+        PropId::new(id).unwrap()
     }
 
-    fn prop(id: u32) -> property::Handle {
-        raw(id).into()
-    }
-
-    fn test_crtc(id: u32, index: usize, active: bool, primary: u32) -> (crtc::Handle, Crtc) {
+    fn test_crtc(id: u32, index: usize, active: bool, primary: u32) -> (CrtcId, Crtc) {
         let handle = crtc_handle(id);
         let crtc = Crtc {
             handle,
             index,
-            possible_planes: HashSet::from([plane::Handle::from(raw(primary))]),
+            possible_planes: HashSet::from([PlaneId::new(primary).unwrap()]),
             active,
             active_prop: Some(prop(900)),
             current_mode: None,
@@ -22273,8 +22215,8 @@ mod crtc_assignment_tests {
         (handle, crtc)
     }
 
-    fn test_primary_plane(id: u32) -> (plane::Handle, Plane) {
-        let handle = plane::Handle::from(raw(id));
+    fn test_primary_plane(id: u32) -> (PlaneId, Plane) {
+        let handle = PlaneId::new(id).unwrap();
         let value = |id| Property { value: 0, handle: prop(id) };
         let geometry = || Geometry {
             x: value(910),
@@ -22308,11 +22250,11 @@ mod crtc_assignment_tests {
 
     fn test_connector(
         id: u32,
-        state: connector::State,
+        state: ConnectorState,
         crtcs: &[u32],
         current: Option<u32>,
-    ) -> (connector::Handle, Connector) {
-        let handle = connector::Handle::from(raw(id));
+    ) -> (ConnectorId, Connector) {
+        let handle = ConnectorId::new(id).unwrap();
         let connector = Connector {
             handler: handle,
             edid: None,
@@ -22341,7 +22283,7 @@ mod crtc_assignment_tests {
 
     /// (connector id, CRTC id) of every selected output.
     fn selection(
-        connectors: Vec<(connector::Handle, Connector)>,
+        connectors: Vec<(ConnectorId, Connector)>,
         crtcs: &[(u32, bool)],
     ) -> Vec<(u32, u32)> {
         let planes: BTreeMap<_, _> = crtcs
@@ -22356,17 +22298,13 @@ mod crtc_assignment_tests {
         let connectors: BTreeMap<_, _> = connectors.into_iter().collect();
         Drm::find_valid_connectors(&connectors, &crtcs, &planes, &HashSet::new())
             .iter()
-            .map(|in_use| (u32::from(raw_handle(in_use.connector.handler)), in_use.crtc_id()))
+            .map(|in_use| (in_use.connector.handler.raw(), in_use.crtc_id()))
             .collect()
-    }
-
-    fn raw_handle(handle: connector::Handle) -> NonZeroU32 {
-        handle.into()
     }
 
     #[test]
     fn a_connected_monitor_on_an_inactive_crtc_is_selected_and_needs_a_full_modeset() {
-        use connector::State::Connected;
+        use ConnectorState::Connected;
 
         let planes: BTreeMap<_, _> = [test_primary_plane(140)].into_iter().collect();
         let crtcs: BTreeMap<_, _> = [test_crtc(40, 0, false, 140)].into_iter().collect();
@@ -22394,7 +22332,7 @@ mod crtc_assignment_tests {
 
     #[test]
     fn a_monitor_already_lit_on_its_crtc_keeps_it_without_a_modeset() {
-        use connector::State::Connected;
+        use ConnectorState::Connected;
 
         let planes: BTreeMap<_, _> = [test_primary_plane(140), test_primary_plane(141)]
             .into_iter()
@@ -22417,13 +22355,13 @@ mod crtc_assignment_tests {
 
     #[test]
     fn a_disconnected_connector_is_not_selected() {
-        let connectors = vec![test_connector(7, connector::State::Disconnected, &[40], Some(40))];
+        let connectors = vec![test_connector(7, ConnectorState::Disconnected, &[40], Some(40))];
         assert!(selection(connectors, &[(40, true)]).is_empty());
     }
 
     #[test]
     fn an_earlier_connector_with_a_choice_does_not_starve_a_later_one() {
-        use connector::State::Connected;
+        use ConnectorState::Connected;
 
         // Connector 7 can use both CRTCs; connector 8 only the first.
         let connectors = vec![
@@ -22442,7 +22380,7 @@ mod crtc_assignment_tests {
 
     #[test]
     fn a_moved_connector_resets_the_crtc_it_leaves() {
-        use connector::State::Connected;
+        use ConnectorState::Connected;
 
         let planes: BTreeMap<_, _> = [test_primary_plane(140), test_primary_plane(141)]
             .into_iter()
@@ -22469,9 +22407,9 @@ mod crtc_assignment_tests {
 
     #[test]
     fn a_reprobe_reports_outputs_whose_monitor_left_or_changed() {
-        use connector::State::{Connected, Disconnected};
+        use ConnectorState::{Connected, Disconnected};
 
-        let with_modes = |(handle, mut connector): (connector::Handle, Connector),
+        let with_modes = |(handle, mut connector): (ConnectorId, Connector),
                           modes: &[(u16, u16)]| {
             connector.modes = modes.iter().map(|(w, h)| test_mode(*w, *h)).collect();
             (handle, connector)
@@ -22484,7 +22422,7 @@ mod crtc_assignment_tests {
         ]
         .into_iter()
         .collect();
-        let handle = |id| connector::Handle::from(raw(id));
+        let handle = |id| ConnectorId::new(id).unwrap();
         let outputs = [
             (40, handle(7), test_mode(1920, 1080)),
             (41, handle(8), test_mode(1920, 1080)),
@@ -22535,7 +22473,7 @@ mod crtc_assignment_tests {
             },
         );
         let (_, crtc) = test_crtc(40, 0, false, 140);
-        let (_, connector) = test_connector(7, connector::State::Connected, &[40], None);
+        let (_, connector) = test_connector(7, ConnectorState::Connected, &[40], None);
         let in_use = ConnectorInUse {
             crtc,
             connector,
@@ -22588,8 +22526,8 @@ mod crtc_assignment_tests {
         id: u32,
         kind: PlaneType,
         fourcc: DrmFourcc,
-        crtc_handle: Option<crtc::Handle>,
-    ) -> (plane::Handle, Plane) {
+        crtc_handle: Option<CrtcId>,
+    ) -> (PlaneId, Plane) {
         let (handle, mut plane) = test_primary_plane(id);
         plane.kind = kind;
         plane.crtc_handle = crtc_handle;
@@ -22605,12 +22543,12 @@ mod crtc_assignment_tests {
 
     #[test]
     fn shared_primary_and_cursor_planes_are_claimed_disjointly_across_crtcs() {
-        use connector::State::Connected;
+        use ConnectorState::Connected;
 
-        let p0 = plane::Handle::from(raw(100));
-        let p1 = plane::Handle::from(raw(101));
-        let c0 = plane::Handle::from(raw(200));
-        let o0 = plane::Handle::from(raw(300));
+        let p0 = PlaneId::new(100).unwrap();
+        let p1 = PlaneId::new(101).unwrap();
+        let c0 = PlaneId::new(200).unwrap();
+        let o0 = PlaneId::new(300).unwrap();
         let planes: BTreeMap<_, _> = [
             test_primary_plane(100),
             test_primary_plane(101),
@@ -22651,7 +22589,7 @@ mod crtc_assignment_tests {
         assert_eq!(out1.primary_plane().0.handle, p0);
 
         // Only one output can claim the single shared cursor plane.
-        let cursor_claims: Vec<plane::Handle> = selected
+        let cursor_claims: Vec<PlaneId> = selected
             .iter()
             .filter_map(|o| o.cursor_plane().map(|p| p.handle))
             .collect();
@@ -22659,8 +22597,8 @@ mod crtc_assignment_tests {
 
         // CRTC 1's planes must NOT include CRTC 0's primary, CRTC 0's attached overlay, or an
         // unclaimed cursor plane if CRTC 0 owns it (and vice versa).
-        let handles0: HashSet<plane::Handle> = out0.planes.iter().map(|p| p.handle).collect();
-        let handles1: HashSet<plane::Handle> = out1.planes.iter().map(|p| p.handle).collect();
+        let handles0: HashSet<PlaneId> = out0.planes.iter().map(|p| p.handle).collect();
+        let handles1: HashSet<PlaneId> = out1.planes.iter().map(|p| p.handle).collect();
         assert!(handles0.is_disjoint(&handles1));
         assert!(handles0.contains(&o0));
         assert!(!handles1.contains(&p1));
@@ -22669,12 +22607,12 @@ mod crtc_assignment_tests {
 
     #[test]
     fn hotplug_excludes_planes_already_claimed_by_existing_outputs() {
-        use connector::State::Connected;
+        use ConnectorState::Connected;
 
-        let p0 = plane::Handle::from(raw(100));
-        let p2 = plane::Handle::from(raw(102));
-        let c0 = plane::Handle::from(raw(200));
-        let c2 = plane::Handle::from(raw(202));
+        let p0 = PlaneId::new(100).unwrap();
+        let p2 = PlaneId::new(102).unwrap();
+        let c0 = PlaneId::new(200).unwrap();
+        let c2 = PlaneId::new(202).unwrap();
         let planes: BTreeMap<_, _> = [
             test_primary_plane(100),
             test_primary_plane(102),
@@ -22798,8 +22736,7 @@ mod crtc_assignment_tests {
     fn non_desktop_connector_is_skipped_by_find_valid_connectors() {
         let planes: BTreeMap<_, _> = [test_primary_plane(140)].into_iter().collect();
         let crtcs: BTreeMap<_, _> = [test_crtc(40, 0, false, 140)].into_iter().collect();
-        let (handle, mut connector) =
-            test_connector(7, connector::State::Connected, &[40], Some(40));
+        let (handle, mut connector) = test_connector(7, ConnectorState::Connected, &[40], Some(40));
         connector.non_desktop = true;
         let connectors: BTreeMap<_, _> = [(handle, connector)].into_iter().collect();
         assert!(
@@ -22811,7 +22748,7 @@ mod crtc_assignment_tests {
     fn scanout_max_bpc_normalizes_eight_bit_and_ten_bit() {
         let (_, plane) = test_primary_plane(140);
         let (_, crtc) = test_crtc(40, 0, false, 140);
-        let (_, mut connector) = test_connector(7, connector::State::Connected, &[40], None);
+        let (_, mut connector) = test_connector(7, ConnectorState::Connected, &[40], None);
         connector.max_bpc = Some(ConnectorMaxBpc { handle: prop(960), min: 6, max: 12 });
         let mut in_use = ConnectorInUse {
             crtc,
@@ -22837,7 +22774,7 @@ mod crtc_assignment_tests {
     fn output_disable_request_resets_vrr_max_bpc_hdr_and_crtc_color_props() {
         let (_, plane) = test_primary_plane(140);
         let (_, mut crtc) = test_crtc(40, 0, true, 140);
-        let (_, mut connector) = test_connector(7, connector::State::Connected, &[40], Some(40));
+        let (_, mut connector) = test_connector(7, ConnectorState::Connected, &[40], Some(40));
         let base_in_use = ConnectorInUse {
             crtc: crtc.clone(),
             connector: connector.clone(),
@@ -22896,7 +22833,7 @@ mod crtc_assignment_tests {
         let make_in_use = || {
             let (_, plane) = test_primary_plane(140);
             let (_, crtc) = test_crtc(40, 0, true, 140);
-            let (_, connector) = test_connector(7, connector::State::Connected, &[40], Some(40));
+            let (_, connector) = test_connector(7, ConnectorState::Connected, &[40], Some(40));
             ConnectorInUse {
                 crtc,
                 connector,
@@ -23065,7 +23002,7 @@ mod crtc_assignment_tests {
 
     #[test]
     fn unplugged_outputs_rejects_same_size_different_timing_and_non_desktop_swap() {
-        use connector::State::Connected;
+        use ConnectorState::Connected;
 
         let make_mode = |clock: u32, flags: u32| -> Mode {
             Mode::from_raw(ModeInfo {
@@ -23105,7 +23042,7 @@ mod crtc_assignment_tests {
     fn resources_support_display_requires_both_crtcs_and_connectors() {
         let crtcs: BTreeMap<_, _> = [test_crtc(40, 0, false, 140)].into_iter().collect();
         let connectors: BTreeMap<_, _> =
-            [test_connector(7, connector::State::Disconnected, &[40], None)]
+            [test_connector(7, ConnectorState::Disconnected, &[40], None)]
                 .into_iter()
                 .collect();
 
@@ -23131,7 +23068,7 @@ mod crtc_assignment_tests {
         let (_, plane) = test_primary_plane(140);
         let (_, mut crtc) = test_crtc(40, 0, true, 140);
         crtc.current_mode = Some(preferred);
-        let (_, mut connector) = test_connector(7, connector::State::Connected, &[40], Some(40));
+        let (_, mut connector) = test_connector(7, ConnectorState::Connected, &[40], Some(40));
         connector.preferred_mode = Some(preferred);
 
         let mut in_use = ConnectorInUse {
@@ -23155,7 +23092,7 @@ mod crtc_assignment_tests {
 
     #[test]
     fn crtcs_to_reset_includes_unused_active_and_routed_free_crtcs_without_touching_inherited() {
-        use connector::State::{Connected, Disconnected};
+        use ConnectorState::{Connected, Disconnected};
 
         let mode = test_mode(1920, 1080);
 
@@ -23224,7 +23161,7 @@ mod crtc_assignment_tests {
             test_typed_plane(340, PlaneType::Overlay, DrmFourcc::Xrgb8888, Some(crtc_handle(40)));
 
         let (_, crtc) = test_crtc(40, 0, true, 140);
-        let (_, connector) = test_connector(7, connector::State::Connected, &[40], Some(40));
+        let (_, connector) = test_connector(7, ConnectorState::Connected, &[40], Some(40));
         let in_use = ConnectorInUse {
             crtc,
             connector,
@@ -23255,7 +23192,7 @@ mod crtc_assignment_tests {
         let (_, plane) = test_primary_plane(140);
         let (_, mut crtc) = test_crtc(40, 0, true, 140);
         crtc.current_mode = Some(mode);
-        let (_, mut connector) = test_connector(7, connector::State::Connected, &[40], Some(40));
+        let (_, mut connector) = test_connector(7, ConnectorState::Connected, &[40], Some(40));
         connector.preferred_mode = Some(mode);
         connector.link_status =
             Some(ConnectorLinkStatus { handle: prop(990), good: 0, bad: 1, is_bad: false });
@@ -23276,7 +23213,7 @@ mod crtc_assignment_tests {
     #[test]
     fn append_pending_crtc_properties_writes_link_status_good_only_when_bad() {
         let crtc = crtc_handle(40);
-        let connector = connector::Handle::from(raw(7));
+        let connector = ConnectorId::new(7).unwrap();
         let link_status_prop = prop(990);
 
         let mut with_reset = TaggedAtomicModeReq::new();
@@ -23313,7 +23250,7 @@ mod crtc_assignment_tests {
     #[test]
     fn build_multi_crtc_restore_request_combines_restored_crtcs_and_disables_unused_and_foreign_planes(
     ) {
-        use connector::State::{Connected, Disconnected};
+        use ConnectorState::{Connected, Disconnected};
 
         // Restored CRTCs: 40 (primary 140, connector 7) and 41 (primary 141, connector 8).
         // Unused active CRTC: 42 (primary 142 attached, disconnected connector 9 routed).
@@ -23373,14 +23310,14 @@ mod crtc_assignment_tests {
             RestoreModesetTarget {
                 in_use: &in_use40,
                 mode_blob_id: 700,
-                fb: framebuffer::Handle::from(raw(501)),
+                fb: FbId::new(501).unwrap(),
                 size: (1920, 1080),
                 max_bpc: None,
             },
             RestoreModesetTarget {
                 in_use: &in_use41,
                 mode_blob_id: 701,
-                fb: framebuffer::Handle::from(raw(502)),
+                fb: FbId::new(502).unwrap(),
                 size: (2560, 1440),
                 max_bpc: None,
             },
@@ -23417,7 +23354,7 @@ mod crtc_assignment_tests {
 
     #[test]
     fn restore_crtcs_to_reset_detects_unused_active_swapped_routing_and_foreign_planes() {
-        use connector::State::Connected;
+        use ConnectorState::Connected;
 
         let (_, mut p40) = test_primary_plane(140);
         p40.crtc_handle = Some(crtc_handle(40));
@@ -24296,20 +24233,16 @@ mod overlay_tests {
 
 #[cfg(test)]
 mod property_blob_tests {
-    use std::num::NonZeroU32;
-
-    use drm::control::property;
-
     use {
         super::{
             rearm_output_color_and_vrr_for_restore, reusable_hdr_blob_id, CrtcColorProperties,
             DrmFd, HeldHdrBlob, OutputColorState, ProgrammedHdr, PropertyBlobGuard,
         },
-        crate::state::ColorTransformMatrix,
+        crate::{kms::PropId, state::ColorTransformMatrix},
     };
 
-    fn prop(id: u32) -> property::Handle {
-        NonZeroU32::new(id).unwrap().into()
+    fn prop(id: u32) -> PropId {
+        PropId::new(id).unwrap()
     }
 
     #[test]
