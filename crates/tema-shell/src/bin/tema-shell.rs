@@ -1,5 +1,5 @@
 use std::{
-    collections::{hash_map::DefaultHasher, HashMap},
+    collections::{hash_map::DefaultHasher, HashMap, HashSet},
     env,
     hash::{Hash, Hasher},
     io::Write,
@@ -25,6 +25,11 @@ use tema_shell::{
     dbus::DbusRuntime,
     ipc::{TemaIpcClient, TemaState},
     mpris::MediaCommand,
+    notifications::{
+        Notification, NotificationCommand, NotificationState, CLOSE_REASON_DISMISSED,
+        CLOSE_REASON_EXPIRED, MAX_VISIBLE_TOASTS,
+    },
+    polkit::{PolkitCommand, PolkitRequest, PolkitState},
     render::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, GlesTexture,
         RectF, SwapchainError, TextEngine,
@@ -32,9 +37,11 @@ use tema_shell::{
     telemetry::{ProcessSort, TelemetryCollector},
     tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem},
     ui::{
-        layout::HitId, BarAction, BarView, BentoMonitorView, MonitorAction, PopupBackdrop,
-        PreviewAction, PreviewCardData, TrayMenuAction, TrayMenuView, WallpaperRenderer,
-        WorkspacePreviewView, BENTO_LOGICAL_H, BENTO_LOGICAL_W,
+        layout::HitId, BarAction, BarView, BentoMonitorView, MonitorAction, NotificationStackView,
+        PasswordEvent, PasswordInput, PolkitModalAction, PolkitModalView, PopupBackdrop,
+        PreviewAction, PreviewCardData, ToastAction, TrayMenuAction, TrayMenuView,
+        WallpaperRenderer, WorkspacePreviewView, BENTO_LOGICAL_H, BENTO_LOGICAL_W,
+        POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
     },
     wayland::{
         client::{LayerSurfaceIds, ShellEvent, WaylandClient},
@@ -48,6 +55,7 @@ use tema_shell::{
 
 const PREVIEW_GRACE_DURATION: Duration = Duration::from_millis(180);
 const DEFAULT_PREVIEW_CARD_WIDTH: u32 = 248;
+const NOTIF_MARGIN_GAP: i32 = 12;
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -416,6 +424,45 @@ struct PreviewSurface {
     capture_jobs: Vec<CaptureJob>,
 }
 
+struct NotificationSurface {
+    output_id: Option<u32>,
+    output_name: Option<String>,
+    bar_position: BarPosition,
+    ids: LayerSurfaceIds,
+    configured: Option<(u32, u32)>,
+    logical_size: (u32, u32),
+    scale_120: u32,
+    icon_textures: HashMap<(u32, Instant), GlesTexture>,
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+    shm_buffers: Vec<ShmBuffer>,
+    view: NotificationStackView,
+    pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<u32>,
+    pointer_pos: Option<(f64, f64)>,
+    frame_pending: bool,
+}
+
+struct PolkitModalSurface {
+    request: PolkitRequest,
+    ids: LayerSurfaceIds,
+    configured: Option<(u32, u32)>,
+    scale_120: u32,
+    shm_buffers: Vec<ShmBuffer>,
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+    view: PolkitModalView,
+    password: PasswordInput,
+    last_error_seq: u64,
+    frame_pending: bool,
+    last_frame_at: Instant,
+    pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<u32>,
+    pointer_pos: Option<(f64, f64)>,
+}
+
 fn cleanup_bar(bar: &mut BarSurface, client: &mut WaylandClient) {
     bar.targets.clear();
     bar.swapchain.clear(client);
@@ -470,6 +517,25 @@ fn cleanup_preview(preview: &mut PreviewSurface, client: &mut WaylandClient) {
 fn close_preview_popup(preview_popup: &mut Option<PreviewSurface>, client: &mut WaylandClient) {
     if let Some(mut preview) = preview_popup.take() {
         cleanup_preview(&mut preview, client);
+    }
+}
+
+fn cleanup_notifications(notif: &mut NotificationSurface, client: &mut WaylandClient) {
+    notif.icon_textures.clear();
+    notif.targets.clear();
+    notif.swapchain.clear(client);
+    for buf in notif.shm_buffers.drain(..) {
+        client.destroy_buffer(buf.buffer_id);
+    }
+    client.destroy_layer_surface(&notif.ids);
+}
+
+fn close_notification_surface(
+    notif_surface: &mut Option<NotificationSurface>,
+    client: &mut WaylandClient,
+) {
+    if let Some(mut notif) = notif_surface.take() {
+        cleanup_notifications(&mut notif, client);
     }
 }
 
@@ -579,6 +645,26 @@ fn fit_icon_rect(bounds: RectF, tex_w: u32, tex_h: u32) -> RectF {
         y: bounds.y + (bounds.height - h) * 0.5,
         width: w,
         height: h,
+    }
+}
+
+fn cleanup_polkit_modal(modal: &mut PolkitModalSurface, client: &mut WaylandClient) {
+    modal.targets.clear();
+    modal.swapchain.clear(client);
+    for buf in modal.shm_buffers.drain(..) {
+        client.destroy_buffer(buf.buffer_id);
+    }
+    client.destroy_layer_surface(&modal.ids);
+}
+
+fn close_polkit_modal(
+    polkit_modal: &mut Option<PolkitModalSurface>,
+    backdrop: &mut PopupBackdrop,
+    client: &mut WaylandClient,
+) {
+    if let Some(mut modal) = polkit_modal.take() {
+        cleanup_polkit_modal(&mut modal, client);
+        backdrop.close(client);
     }
 }
 
@@ -1060,6 +1146,477 @@ fn present_preview(
     Ok(())
 }
 
+fn has_expiring_visible_toast(notifs: &NotificationState) -> bool {
+    notifs
+        .active
+        .iter()
+        .take(MAX_VISIBLE_TOASTS)
+        .any(|n| n.expires_at.is_some())
+}
+
+fn notification_anchor_and_margins(
+    config: &ShellConfig,
+    output_name: Option<&str>,
+) -> (BarPosition, Anchor, i32, i32) {
+    let bar_cfg = config.bar_for_output(output_name);
+    let clearance = bar_cfg.height as i32 + NOTIF_MARGIN_GAP;
+    let (anchor, top_margin, bottom_margin) = match bar_cfg.position {
+        BarPosition::Top => (Anchor::TOP | Anchor::RIGHT, clearance, 0),
+        BarPosition::Bottom => (Anchor::BOTTOM | Anchor::RIGHT, 0, clearance),
+    };
+    (bar_cfg.position, anchor, top_margin, bottom_margin)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_notifications(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    notif: &mut NotificationSurface,
+    config: &ShellConfig,
+    toasts: &[Notification],
+    now: Instant,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+    request_frame: bool,
+) -> Result<(), String> {
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+    let visible = &toasts[..toasts.len().min(MAX_VISIBLE_TOASTS)];
+
+    if let Some(gpu) = gpu {
+        let (scale, phys_w, phys_h) =
+            compute_surface_size(&notif.ids, notif.scale_120, logical_w, logical_h);
+
+        let Some(slot_idx) = acquire_gpu_slot(
+            client,
+            gpu.gbm(),
+            &gpu.renderer,
+            notif.ids.surface_id,
+            &mut notif.swapchain,
+            &mut notif.swapchain_generation,
+            &mut notif.targets,
+            phys_w,
+            phys_h,
+        )?
+        else {
+            return Ok(());
+        };
+
+        notif.icon_textures.retain(|&(id, created_at), _| {
+            visible
+                .iter()
+                .any(|n| n.id == id && n.created_at == created_at && n.icon_rgba.is_some())
+        });
+        for n in visible {
+            let key = (n.id, n.created_at);
+            if notif.icon_textures.contains_key(&key) {
+                continue;
+            }
+            if let Some((iw, ih, rgba)) = n.icon_rgba.as_ref() {
+                match gpu.renderer.upload_rgba_texture(*iw, *ih, rgba) {
+                    Ok(tex) => {
+                        notif.icon_textures.insert(key, tex);
+                    }
+                    Err(err) => {
+                        log::debug!("upload_rgba_texture(notif {}) failed: {err}", n.id);
+                    }
+                }
+            }
+        }
+
+        let target = notif.targets[slot_idx]
+            .as_ref()
+            .expect("render target initialized");
+
+        gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+        notif.view.build_and_render(
+            config,
+            toasts,
+            now,
+            phys_w as f32,
+            phys_h as f32,
+            scale,
+            &mut gpu.renderer,
+            &mut gpu.text,
+        );
+        for &(rect, id) in notif.view.icon_rects() {
+            if let Some(n) = visible.iter().find(|n| n.id == id) {
+                if let Some(tex) = notif.icon_textures.get(&(n.id, n.created_at)) {
+                    gpu.renderer.draw_texture(
+                        rect,
+                        8.0 * scale,
+                        tex,
+                        Rgba::new(255, 255, 255, 255),
+                    );
+                }
+            }
+        }
+        gpu.renderer.end_frame();
+
+        if request_frame && !notif.frame_pending {
+            client.request_frame(notif.ids.surface_id);
+            notif.frame_pending = true;
+        }
+
+        let wl_buffer_id = notif.swapchain.slot(slot_idx).wl_buffer_id;
+        client.present_buffer(
+            &notif.ids,
+            serial,
+            wl_buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+    } else {
+        if request_frame && !notif.frame_pending {
+            client.request_frame(notif.ids.surface_id);
+            notif.frame_pending = true;
+        }
+        let buf = client
+            .ack_and_present_solid(
+                &notif.ids,
+                serial,
+                logical_w,
+                logical_h,
+                notif.scale_120,
+                config.theme.surface,
+            )
+            .map_err(|e| format!("present solid notifications: {e}"))?;
+        notif.shm_buffers.push(buf);
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_polkit_modal(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    modal: &mut PolkitModalSurface,
+    config: &ShellConfig,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+    request_frame: bool,
+) -> Result<(), String> {
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+
+    if let Some(gpu) = gpu {
+        let (scale, phys_w, phys_h) =
+            compute_surface_size(&modal.ids, modal.scale_120, logical_w, logical_h);
+
+        let Some(slot_idx) = acquire_gpu_slot(
+            client,
+            gpu.gbm(),
+            &gpu.renderer,
+            modal.ids.surface_id,
+            &mut modal.swapchain,
+            &mut modal.swapchain_generation,
+            &mut modal.targets,
+            phys_w,
+            phys_h,
+        )?
+        else {
+            return Ok(());
+        };
+
+        let target = modal.targets[slot_idx]
+            .as_ref()
+            .expect("render target initialized");
+
+        gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+        modal.view.build_and_render(
+            config,
+            &modal.request,
+            &modal.password,
+            phys_w as f32,
+            phys_h as f32,
+            scale,
+            &mut gpu.renderer,
+            &mut gpu.text,
+        );
+        gpu.renderer.end_frame();
+
+        if request_frame && !modal.frame_pending {
+            client.request_frame(modal.ids.surface_id);
+            modal.frame_pending = true;
+            modal.last_frame_at = Instant::now();
+        }
+
+        let wl_buffer_id = modal.swapchain.slot(slot_idx).wl_buffer_id;
+        client.present_buffer(
+            &modal.ids,
+            serial,
+            wl_buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+    } else {
+        if request_frame && !modal.frame_pending {
+            client.request_frame(modal.ids.surface_id);
+            modal.frame_pending = true;
+            modal.last_frame_at = Instant::now();
+        }
+        let buf = client
+            .ack_and_present_solid(
+                &modal.ids,
+                serial,
+                logical_w,
+                logical_h,
+                modal.scale_120,
+                config.theme.background,
+            )
+            .map_err(|e| format!("present solid polkit modal: {e}"))?;
+        modal.shm_buffers.push(buf);
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_notification_surface(
+    notif_surface: &mut Option<NotificationSurface>,
+    notifs: &NotificationState,
+    config: &ShellConfig,
+    bars: &[BarSurface],
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    now: Instant,
+) -> Result<(), String> {
+    if notifs.dnd || notifs.active.is_empty() {
+        close_notification_surface(notif_surface, client);
+        return Ok(());
+    }
+
+    let logical_w = TOAST_LOGICAL_W;
+    let logical_h = NotificationStackView::preferred_height(&notifs.active).max(1);
+    let request_frame = has_expiring_visible_toast(notifs);
+
+    if let Some(notif) = notif_surface.as_mut() {
+        if notif.logical_size != (logical_w, logical_h) {
+            notif.logical_size = (logical_w, logical_h);
+            client.set_layer_size(notif.ids.layer_surface_id, logical_w, logical_h);
+            if notif.configured.is_some() {
+                notif.configured = Some((logical_w, logical_h));
+            }
+        }
+        if let Some((w, h)) = notif.configured {
+            present_notifications(
+                client,
+                gpu,
+                notif,
+                config,
+                &notifs.active,
+                now,
+                None,
+                w,
+                h,
+                request_frame,
+            )?;
+        }
+        return Ok(());
+    }
+
+    let (output_id, output_name, initial_scale_120) = bars
+        .first()
+        .map(|b| (Some(b.output_id), b.output_name.clone(), b.scale_120))
+        .or_else(|| {
+            client
+                .outputs()
+                .first()
+                .map(|o| (Some(o.wl_output_id), o.name.clone(), 120))
+        })
+        .unwrap_or((None, None, 120));
+
+    let (bar_position, anchor, top_margin, bottom_margin) =
+        notification_anchor_and_margins(config, output_name.as_deref());
+
+    let ids = client
+        .create_layer_surface(
+            output_id,
+            zwlr_layer_shell_v1::LAYER_OVERLAY,
+            "tema-shell-notifications",
+            logical_w,
+            logical_h,
+            anchor,
+            0,
+            zwlr_layer_surface_v1::KB_NONE,
+        )
+        .map_err(|e| format!("create_layer_surface notifications: {e}"))?;
+
+    client.set_layer_margins(ids.layer_surface_id, top_margin, NOTIF_MARGIN_GAP, bottom_margin, 0);
+
+    let swapchain = DmabufSwapchain::new();
+    let swapchain_generation = swapchain.generation();
+    *notif_surface = Some(NotificationSurface {
+        output_id,
+        output_name,
+        bar_position,
+        ids,
+        configured: None,
+        logical_size: (logical_w, logical_h),
+        scale_120: initial_scale_120,
+        icon_textures: HashMap::new(),
+        targets: Vec::new(),
+        swapchain,
+        swapchain_generation,
+        shm_buffers: Vec::new(),
+        view: NotificationStackView::new(),
+        pointer_enter_serial: None,
+        last_cursor_shape: None,
+        pointer_pos: None,
+        frame_pending: false,
+    });
+
+    Ok(())
+}
+
+fn sync_polkit_error(
+    password: &mut PasswordInput,
+    last_error_seq: &mut u64,
+    polkit: &PolkitState,
+) -> bool {
+    if polkit.error_seq == *last_error_seq {
+        return false;
+    }
+    *last_error_seq = polkit.error_seq;
+    if let Some(msg) = polkit.last_error.as_deref() {
+        password.trigger_error(msg);
+        return true;
+    }
+    false
+}
+
+fn polkit_hit_is_interactive(modal: &PolkitModalSurface, phys_x: f32, phys_y: f32) -> bool {
+    match modal.view.hit_test(phys_x, phys_y) {
+        Some(PolkitModalAction::Cancel) => true,
+        Some(PolkitModalAction::Submit) => {
+            !modal.password.is_submitting() && !modal.password.is_empty()
+        }
+        None => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_polkit_modal(
+    polkit_modal: &mut Option<PolkitModalSurface>,
+    cancelled_polkit_cookie: &mut Option<String>,
+    polkit: &PolkitState,
+    monitor_popup: &mut Option<MonitorSurface>,
+    preview_popup: &mut Option<PreviewSurface>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    backdrop: &mut PopupBackdrop,
+    collector: &mut TelemetryCollector,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    dbus: &DbusRuntime,
+) -> Result<(), String> {
+    let Some(req) = polkit.active.as_ref() else {
+        *cancelled_polkit_cookie = None;
+        close_polkit_modal(polkit_modal, backdrop, client);
+        return Ok(());
+    };
+
+    if cancelled_polkit_cookie.as_deref() == Some(req.cookie.as_str()) {
+        return Ok(());
+    }
+    *cancelled_polkit_cookie = None;
+
+    let same_cookie = polkit_modal
+        .as_ref()
+        .is_some_and(|m| m.request.cookie == req.cookie);
+
+    if !same_cookie {
+        close_polkit_modal(polkit_modal, backdrop, client);
+        close_preview_popup(preview_popup, client);
+        close_monitor_popup(monitor_popup, backdrop, collector, client);
+        close_tray_menu_popup(
+            tray_menu_popup,
+            backdrop,
+            client,
+            dbus,
+            pending_tray_menu_anchor,
+            true,
+        );
+
+        backdrop
+            .open(client, None)
+            .map_err(|e| format!("open polkit backdrop: {e}"))?;
+
+        let ids = match client.create_layer_surface(
+            None,
+            zwlr_layer_shell_v1::LAYER_OVERLAY,
+            "tema-shell-polkit",
+            POLKIT_LOGICAL_W,
+            POLKIT_LOGICAL_H,
+            Anchor::empty(),
+            0,
+            zwlr_layer_surface_v1::KB_EXCLUSIVE,
+        ) {
+            Ok(ids) => ids,
+            Err(err) => {
+                backdrop.close(client);
+                return Err(format!("create_layer_surface polkit: {err}"));
+            }
+        };
+
+        let swapchain = DmabufSwapchain::new();
+        let swapchain_generation = swapchain.generation();
+        *polkit_modal = Some(PolkitModalSurface {
+            request: req.clone(),
+            ids,
+            configured: None,
+            scale_120: 120,
+            shm_buffers: Vec::new(),
+            targets: Vec::new(),
+            swapchain,
+            swapchain_generation,
+            view: PolkitModalView::new(),
+            password: PasswordInput::new(),
+            last_error_seq: polkit.error_seq,
+            frame_pending: false,
+            last_frame_at: Instant::now(),
+            pointer_enter_serial: None,
+            last_cursor_shape: None,
+            pointer_pos: None,
+        });
+        log::info!(
+            "opened Polkit authentication modal for action={} user={}",
+            req.action_id,
+            req.username
+        );
+        return Ok(());
+    }
+
+    if let Some(modal) = polkit_modal.as_mut() {
+        modal.request = req.clone();
+        if sync_polkit_error(&mut modal.password, &mut modal.last_error_seq, polkit) {
+            modal.last_frame_at = Instant::now();
+            if let Some((w, h)) = modal.configured {
+                present_polkit_modal(
+                    client,
+                    gpu,
+                    modal,
+                    config,
+                    None,
+                    w,
+                    h,
+                    modal.password.is_animating(),
+                )?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn collect_preview_cards(
     tema: &TemaState,
     bar_output_name: Option<&str>,
@@ -1505,6 +2062,7 @@ fn apply_tray_menu_margins(menu: &TrayMenuSurface, client: &mut WaylandClient) {
 #[allow(clippy::too_many_arguments)]
 fn sync_open_tray_menu(
     open_menu: Option<OpenTrayMenu>,
+    polkit_modal: &Option<PolkitModalSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_anchor: &mut Option<TrayMenuAnchor>,
     monitor_popup: &mut Option<MonitorSurface>,
@@ -1517,6 +2075,9 @@ fn sync_open_tray_menu(
     bars: &[BarSurface],
     dbus: &DbusRuntime,
 ) -> Result<(), String> {
+    if polkit_modal.is_some() {
+        return Ok(());
+    }
     let Some(open_menu) = open_menu else {
         close_tray_menu_popup(tray_menu_popup, backdrop, client, dbus, pending_anchor, false);
         return Ok(());
@@ -1651,6 +2212,8 @@ fn reload_config(
     dbus: &DbusRuntime,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     tray_icon_textures: &HashMap<String, GlesTexture>,
+    notif_surface: &mut Option<NotificationSurface>,
+    notifs: &NotificationState,
     tema: &TemaState,
 ) -> Result<bool, String> {
     match config::load_from_path(config_path) {
@@ -1755,6 +2318,44 @@ fn reload_config(
                     }
                 }
             }
+            if let Some(notif) = notif_surface.as_mut() {
+                let (bar_position, _, top_margin, bottom_margin) =
+                    notification_anchor_and_margins(config, notif.output_name.as_deref());
+                if bar_position != notif.bar_position {
+                    close_notification_surface(notif_surface, client);
+                    sync_notification_surface(
+                        notif_surface,
+                        notifs,
+                        config,
+                        bars,
+                        client,
+                        gpu.as_deref_mut(),
+                        Instant::now(),
+                    )?;
+                } else {
+                    client.set_layer_margins(
+                        notif.ids.layer_surface_id,
+                        top_margin,
+                        NOTIF_MARGIN_GAP,
+                        bottom_margin,
+                        0,
+                    );
+                    if let Some((w, h)) = notif.configured {
+                        present_notifications(
+                            client,
+                            gpu.as_deref_mut(),
+                            notif,
+                            config,
+                            &notifs.active,
+                            Instant::now(),
+                            None,
+                            w,
+                            h,
+                            has_expiring_visible_toast(notifs),
+                        )?;
+                    }
+                }
+            }
             Ok(true)
         }
         Err(err) => {
@@ -1791,6 +2392,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         .map_err(|e| format!("ctl socket bind: {e}"))?;
     let audio = AudioBackend::start();
     let dbus = DbusRuntime::start();
+    let mut dbus_snap = dbus.snapshot();
+    let mut pending_expired: HashSet<u32> = HashSet::new();
 
     let mut client = WaylandClient::connect().map_err(|e| format!("Wayland connect: {e}"))?;
     let mut gpu = init_gpu(&client, &config.wallpaper);
@@ -1811,6 +2414,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut pending_tray_menu_anchor: Option<TrayMenuAnchor> = None;
     let mut tray_icon_textures: HashMap<String, GlesTexture> = HashMap::new();
     let mut tray_icon_hashes: HashMap<String, u64> = HashMap::new();
+    let mut notif_surface: Option<NotificationSurface> = None;
+    let mut polkit_modal: Option<PolkitModalSurface> = None;
+    let mut cancelled_polkit_cookie: Option<String> = None;
 
     let initial_outputs = client.outputs().to_vec();
     for output in initial_outputs {
@@ -1884,6 +2490,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         }
         if let Some(close_at) = preview_popup.as_ref().and_then(|p| p.close_at) {
             timeout_ms = timeout_ms.min(ms_until_deadline(close_at, now));
+        }
+        if let Some(expiry) = dbus_snap.notifications.next_expiry(&pending_expired) {
+            timeout_ms = timeout_ms.min(ms_until_deadline(expiry, now));
         }
         let poll_timeout = PollTimeout::try_from(timeout_ms).unwrap_or(PollTimeout::MAX);
 
@@ -2013,6 +2622,17 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         bar.view.set_telemetry(collector.snapshot().clone());
                         bars.push(bar);
                     }
+                    if notif_surface.is_none() {
+                        sync_notification_surface(
+                            &mut notif_surface,
+                            &dbus_snap.notifications,
+                            &config,
+                            &bars,
+                            &mut client,
+                            gpu.as_mut(),
+                            Instant::now(),
+                        )?;
+                    }
                 }
                 ShellEvent::OutputRemoved { wl_output_id } => {
                     log::info!("output removed: id={wl_output_id}");
@@ -2046,6 +2666,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             true,
                         );
                     }
+                    let removed_notif_output = notif_surface
+                        .as_ref()
+                        .is_some_and(|n| n.output_id == Some(wl_output_id));
+                    if removed_notif_output {
+                        close_notification_surface(&mut notif_surface, &mut client);
+                    }
                     let mut idx = 0;
                     while idx < bars.len() {
                         if bars[idx].output_id == wl_output_id {
@@ -2063,6 +2689,17 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         } else {
                             idx += 1;
                         }
+                    }
+                    if removed_notif_output && !bars.is_empty() {
+                        sync_notification_surface(
+                            &mut notif_surface,
+                            &dbus_snap.notifications,
+                            &config,
+                            &bars,
+                            &mut client,
+                            gpu.as_mut(),
+                            Instant::now(),
+                        )?;
                     }
                 }
                 ShellEvent::LayerConfigured { surface_id, serial, width, height } => {
@@ -2155,10 +2792,57 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             h,
                             preview.view.has_active_animations(),
                         )?;
+                    } else if let Some(notif) = notif_surface
+                        .as_mut()
+                        .filter(|n| n.ids.surface_id == surface_id)
+                    {
+                        let w = if width == 0 { notif.logical_size.0 } else { width };
+                        let h = if height == 0 { notif.logical_size.1 } else { height };
+                        notif.configured = Some((w, h));
+                        present_notifications(
+                            &mut client,
+                            gpu.as_mut(),
+                            notif,
+                            &config,
+                            &dbus_snap.notifications.active,
+                            Instant::now(),
+                            Some(serial),
+                            w,
+                            h,
+                            has_expiring_visible_toast(&dbus_snap.notifications),
+                        )?;
+                    } else if let Some(modal) = polkit_modal
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        let w = if width == 0 { POLKIT_LOGICAL_W } else { width };
+                        let h = if height == 0 { POLKIT_LOGICAL_H } else { height };
+                        modal.configured = Some((w, h));
+                        present_polkit_modal(
+                            &mut client,
+                            gpu.as_mut(),
+                            modal,
+                            &config,
+                            Some(serial),
+                            w,
+                            h,
+                            modal.password.is_animating(),
+                        )?;
                     }
                 }
                 ShellEvent::LayerClosed { surface_id } => {
                     log::info!("layer closed: surface={surface_id}");
+                    if let Some(modal) = polkit_modal.as_ref() {
+                        if backdrop.surface_id() == Some(surface_id)
+                            || modal.ids.surface_id == surface_id
+                        {
+                            let cookie = modal.request.cookie.clone();
+                            dbus.send_polkit(PolkitCommand::Cancel { cookie: cookie.clone() });
+                            cancelled_polkit_cookie = Some(cookie);
+                            close_polkit_modal(&mut polkit_modal, &mut backdrop, &mut client);
+                            continue;
+                        }
+                    }
                     if backdrop.surface_id() == Some(surface_id) {
                         if monitor_popup.is_some() {
                             close_monitor_popup(
@@ -2214,6 +2898,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .is_some_and(|p| p.ids.surface_id == surface_id)
                     {
                         close_preview_popup(&mut preview_popup, &mut client);
+                        continue;
+                    }
+                    if notif_surface
+                        .as_ref()
+                        .is_some_and(|n| n.ids.surface_id == surface_id)
+                    {
+                        close_notification_surface(&mut notif_surface, &mut client);
                         continue;
                     }
                     let mut idx = 0;
@@ -2314,12 +3005,50 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 preview.view.has_active_animations(),
                             )?;
                         }
+                    } else if let Some(notif) = notif_surface
+                        .as_mut()
+                        .filter(|n| n.ids.surface_id == surface_id)
+                    {
+                        notif.scale_120 = scale_120;
+                        if let Some((w, h)) = notif.configured {
+                            present_notifications(
+                                &mut client,
+                                gpu.as_mut(),
+                                notif,
+                                &config,
+                                &dbus_snap.notifications.active,
+                                Instant::now(),
+                                None,
+                                w,
+                                h,
+                                has_expiring_visible_toast(&dbus_snap.notifications),
+                            )?;
+                        }
+                    } else if let Some(modal) = polkit_modal
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        modal.scale_120 = scale_120;
+                        if let Some((w, h)) = modal.configured {
+                            present_polkit_modal(
+                                &mut client,
+                                gpu.as_mut(),
+                                modal,
+                                &config,
+                                None,
+                                w,
+                                h,
+                                modal.password.is_animating(),
+                            )?;
+                        }
                     }
                 }
                 ShellEvent::BufferReleased { buffer_id } => {
                     let mut handled = false;
                     let mut released_bar_idx = None;
                     let mut released_preview = false;
+                    let mut released_notif = false;
+                    let mut released_polkit = false;
                     if gpu.is_some() {
                         for (idx, bar) in bars.iter_mut().enumerate() {
                             if bar.swapchain.mark_released(buffer_id) {
@@ -2355,6 +3084,22 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 if preview.swapchain.mark_released(buffer_id) {
                                     handled = true;
                                     released_preview = true;
+                                }
+                            }
+                        }
+                        if !handled {
+                            if let Some(notif) = notif_surface.as_mut() {
+                                if notif.swapchain.mark_released(buffer_id) {
+                                    handled = true;
+                                    released_notif = true;
+                                }
+                            }
+                        }
+                        if !handled {
+                            if let Some(modal) = polkit_modal.as_mut() {
+                                if modal.swapchain.mark_released(buffer_id) {
+                                    handled = true;
+                                    released_polkit = true;
                                 }
                             }
                         }
@@ -2423,7 +3168,35 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             {
                                 preview.shm_buffers.remove(pos);
                                 client.destroy_buffer(buffer_id);
+                                handled = true;
                                 released_preview = true;
+                            }
+                        }
+                    }
+                    if !handled {
+                        if let Some(notif) = notif_surface.as_mut() {
+                            if let Some(pos) = notif
+                                .shm_buffers
+                                .iter()
+                                .position(|buf| buf.buffer_id == buffer_id)
+                            {
+                                notif.shm_buffers.remove(pos);
+                                client.destroy_buffer(buffer_id);
+                                handled = true;
+                                released_notif = true;
+                            }
+                        }
+                    }
+                    if !handled {
+                        if let Some(modal) = polkit_modal.as_mut() {
+                            if let Some(pos) = modal
+                                .shm_buffers
+                                .iter()
+                                .position(|buf| buf.buffer_id == buffer_id)
+                            {
+                                modal.shm_buffers.remove(pos);
+                                client.destroy_buffer(buffer_id);
+                                released_polkit = true;
                             }
                         }
                     }
@@ -2462,6 +3235,57 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             &mut client,
                                             gpu.as_mut(),
                                             preview,
+                                            &config,
+                                            None,
+                                            w,
+                                            h,
+                                            active,
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if released_notif {
+                        if let Some(notif) = notif_surface.as_mut() {
+                            if !dbus_snap.notifications.dnd
+                                && has_expiring_visible_toast(&dbus_snap.notifications)
+                                && !notif.frame_pending
+                            {
+                                if let Some((w, h)) = notif.configured {
+                                    present_notifications(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        notif,
+                                        &config,
+                                        &dbus_snap.notifications.active,
+                                        Instant::now(),
+                                        None,
+                                        w,
+                                        h,
+                                        true,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    if released_polkit {
+                        if let Some(modal) = polkit_modal.as_mut() {
+                            if modal.password.is_animating() && !modal.frame_pending {
+                                let release_now = Instant::now();
+                                let dt = release_now
+                                    .saturating_duration_since(modal.last_frame_at)
+                                    .as_secs_f32()
+                                    .clamp(0.001, 0.05);
+                                modal.last_frame_at = release_now;
+                                let changed = modal.password.step_animation(dt);
+                                let active = modal.password.is_animating();
+                                if changed || active {
+                                    if let Some((w, h)) = modal.configured {
+                                        present_polkit_modal(
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            modal,
                                             &config,
                                             None,
                                             w,
@@ -2583,6 +3407,39 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         };
                         client.set_cursor_shape(serial, shape);
                         preview.last_cursor_shape = Some(shape);
+                    } else if let Some(notif) = notif_surface
+                        .as_mut()
+                        .filter(|n| n.ids.surface_id == surface_id)
+                    {
+                        notif.pointer_enter_serial = Some(serial);
+                        notif.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&notif.ids, notif.scale_120);
+                        let hit = notif.view.hit_test((x as f32) * scale, (y as f32) * scale);
+                        let shape = if hit.is_some() {
+                            wp_cursor_shape_device_v1::SHAPE_POINTER
+                        } else {
+                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                        };
+                        client.set_cursor_shape(serial, shape);
+                        notif.last_cursor_shape = Some(shape);
+                    } else if let Some(modal) = polkit_modal
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        modal.pointer_enter_serial = Some(serial);
+                        modal.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&modal.ids, modal.scale_120);
+                        let shape = if polkit_hit_is_interactive(
+                            modal,
+                            (x as f32) * scale,
+                            (y as f32) * scale,
+                        ) {
+                            wp_cursor_shape_device_v1::SHAPE_POINTER
+                        } else {
+                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                        };
+                        client.set_cursor_shape(serial, shape);
+                        modal.last_cursor_shape = Some(shape);
                     } else {
                         client.set_cursor_shape(serial, wp_cursor_shape_device_v1::SHAPE_DEFAULT);
                     }
@@ -2654,6 +3511,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         preview
                             .close_at
                             .get_or_insert(leave_now + PREVIEW_GRACE_DURATION);
+                    } else if let Some(notif) = notif_surface
+                        .as_mut()
+                        .filter(|n| n.ids.surface_id == surface_id)
+                    {
+                        notif.pointer_enter_serial = None;
+                        notif.last_cursor_shape = None;
+                        notif.pointer_pos = None;
+                    } else if let Some(modal) = polkit_modal
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        modal.pointer_enter_serial = None;
+                        modal.last_cursor_shape = None;
+                        modal.pointer_pos = None;
                     }
                 }
                 ShellEvent::PointerMotion { surface_id, x, y } => {
@@ -2772,6 +3643,45 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 preview.last_cursor_shape = Some(shape);
                             }
                         }
+                    } else if let Some(notif) = notif_surface
+                        .as_mut()
+                        .filter(|n| n.ids.surface_id == surface_id)
+                    {
+                        notif.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&notif.ids, notif.scale_120);
+                        let hit = notif.view.hit_test((x as f32) * scale, (y as f32) * scale);
+                        if let Some(serial) = notif.pointer_enter_serial {
+                            let shape = if hit.is_some() {
+                                wp_cursor_shape_device_v1::SHAPE_POINTER
+                            } else {
+                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                            };
+                            if notif.last_cursor_shape != Some(shape) {
+                                client.set_cursor_shape(serial, shape);
+                                notif.last_cursor_shape = Some(shape);
+                            }
+                        }
+                    } else if let Some(modal) = polkit_modal
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        modal.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&modal.ids, modal.scale_120);
+                        if let Some(serial) = modal.pointer_enter_serial {
+                            let shape = if polkit_hit_is_interactive(
+                                modal,
+                                (x as f32) * scale,
+                                (y as f32) * scale,
+                            ) {
+                                wp_cursor_shape_device_v1::SHAPE_POINTER
+                            } else {
+                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                            };
+                            if modal.last_cursor_shape != Some(shape) {
+                                client.set_cursor_shape(serial, shape);
+                                modal.last_cursor_shape = Some(shape);
+                            }
+                        }
                     }
                 }
                 ShellEvent::PointerButton { surface_id, button, pressed } => {
@@ -2779,29 +3689,88 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         "pointer button: surface={surface_id} button={button} pressed={pressed}"
                     );
                     if pressed && backdrop.surface_id() == Some(surface_id) {
-                        if monitor_popup.is_some() {
-                            close_monitor_popup(
-                                &mut monitor_popup,
-                                &mut backdrop,
-                                &mut collector,
-                                &mut client,
-                            );
-                        }
-                        if tray_menu_popup.is_some() || pending_tray_menu_anchor.is_some() {
-                            close_tray_menu_popup(
-                                &mut tray_menu_popup,
-                                &mut backdrop,
-                                &mut client,
-                                &dbus,
-                                &mut pending_tray_menu_anchor,
-                                true,
-                            );
-                        }
-                        if backdrop.is_open() {
-                            backdrop.close(&mut client);
+                        if let Some(modal) = polkit_modal.as_ref() {
+                            let cookie = modal.request.cookie.clone();
+                            dbus.send_polkit(PolkitCommand::Cancel { cookie: cookie.clone() });
+                            cancelled_polkit_cookie = Some(cookie);
+                            close_polkit_modal(&mut polkit_modal, &mut backdrop, &mut client);
+                        } else {
+                            if monitor_popup.is_some() {
+                                close_monitor_popup(
+                                    &mut monitor_popup,
+                                    &mut backdrop,
+                                    &mut collector,
+                                    &mut client,
+                                );
+                            }
+                            if tray_menu_popup.is_some() || pending_tray_menu_anchor.is_some() {
+                                close_tray_menu_popup(
+                                    &mut tray_menu_popup,
+                                    &mut backdrop,
+                                    &mut client,
+                                    &dbus,
+                                    &mut pending_tray_menu_anchor,
+                                    true,
+                                );
+                            }
+                            if backdrop.is_open() {
+                                backdrop.close(&mut client);
+                            }
                         }
                     } else if pressed {
-                        if let Some(monitor) = monitor_popup
+                        if let Some(modal) = polkit_modal
+                            .as_mut()
+                            .filter(|m| m.ids.surface_id == surface_id)
+                        {
+                            if button == wl_pointer::BTN_LEFT {
+                                if let Some((x, y)) = modal.pointer_pos {
+                                    let scale = effective_scale(&modal.ids, modal.scale_120);
+                                    match modal
+                                        .view
+                                        .hit_test((x as f32) * scale, (y as f32) * scale)
+                                    {
+                                        Some(PolkitModalAction::Cancel) => {
+                                            let cookie = modal.request.cookie.clone();
+                                            dbus.send_polkit(PolkitCommand::Cancel {
+                                                cookie: cookie.clone(),
+                                            });
+                                            cancelled_polkit_cookie = Some(cookie);
+                                            close_polkit_modal(
+                                                &mut polkit_modal,
+                                                &mut backdrop,
+                                                &mut client,
+                                            );
+                                        }
+                                        Some(PolkitModalAction::Submit) => {
+                                            if !modal.password.is_submitting()
+                                                && !modal.password.is_empty()
+                                            {
+                                                modal.password.set_submitting(true);
+                                                let pw = modal.password.take_password();
+                                                let cookie = modal.request.cookie.clone();
+                                                dbus.send_polkit(PolkitCommand::Submit {
+                                                    cookie,
+                                                    password: pw,
+                                                });
+                                                if let Some((w, h)) = modal.configured {
+                                                    present_polkit_modal(
+                                                        &mut client,
+                                                        gpu.as_mut(),
+                                                        modal,
+                                                        &config,
+                                                        None,
+                                                        w,
+                                                        h,
+                                                        modal.password.is_animating(),
+                                                    )?;
+                                                }
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                }
+                            }
+                        } else if let Some(monitor) = monitor_popup
                             .as_mut()
                             .filter(|m| m.ids.surface_id == surface_id)
                         {
@@ -2883,6 +3852,37 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     close_preview_popup(&mut preview_popup, &mut client);
                                 }
                             }
+                        } else if let Some(notif) = notif_surface
+                            .as_ref()
+                            .filter(|n| n.ids.surface_id == surface_id)
+                        {
+                            if button == wl_pointer::BTN_LEFT {
+                                if let Some((x, y)) = notif.pointer_pos {
+                                    let scale = effective_scale(&notif.ids, notif.scale_120);
+                                    if let Some(action) =
+                                        notif.view.hit_test((x as f32) * scale, (y as f32) * scale)
+                                    {
+                                        match action {
+                                            ToastAction::Dismiss(id) => {
+                                                dbus.send_notification(
+                                                    NotificationCommand::Dismiss {
+                                                        id,
+                                                        reason: CLOSE_REASON_DISMISSED,
+                                                    },
+                                                );
+                                            }
+                                            ToastAction::Invoke { id, key } => {
+                                                dbus.send_notification(
+                                                    NotificationCommand::InvokeAction {
+                                                        id,
+                                                        action_key: key,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         } else {
                             let bar_click = bars
                                 .iter()
@@ -2961,6 +3961,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             });
                                         }
                                         0x111 => {
+                                            if polkit_modal.is_some() {
+                                                continue;
+                                            }
                                             if let Some(menu_path) = item.menu_path {
                                                 close_preview_popup(
                                                     &mut preview_popup,
@@ -3013,6 +4016,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 }
                                             }
                                             BarAction::ToggleStats => {
+                                                if polkit_modal.is_some() {
+                                                    continue;
+                                                }
                                                 close_preview_popup(
                                                     &mut preview_popup,
                                                     &mut client,
@@ -3063,6 +4069,50 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     }
                 }
                 ShellEvent::Key { keysym, utf8, pressed } => {
+                    if let Some(modal) = polkit_modal.as_mut() {
+                        if pressed && keysym == 0xff1b {
+                            let cookie = modal.request.cookie.clone();
+                            dbus.send_polkit(PolkitCommand::Cancel { cookie: cookie.clone() });
+                            cancelled_polkit_cookie = Some(cookie);
+                            close_polkit_modal(&mut polkit_modal, &mut backdrop, &mut client);
+                            continue;
+                        }
+                        match modal.password.handle_key(keysym, &utf8, pressed) {
+                            PasswordEvent::Changed | PasswordEvent::Cleared => {
+                                if let Some((w, h)) = modal.configured {
+                                    present_polkit_modal(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        modal,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        modal.password.is_animating(),
+                                    )?;
+                                }
+                            }
+                            PasswordEvent::Submit => {
+                                let pw = modal.password.take_password();
+                                let cookie = modal.request.cookie.clone();
+                                dbus.send_polkit(PolkitCommand::Submit { cookie, password: pw });
+                                if let Some((w, h)) = modal.configured {
+                                    present_polkit_modal(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        modal,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        modal.password.is_animating(),
+                                    )?;
+                                }
+                            }
+                            PasswordEvent::None => {}
+                        }
+                        continue;
+                    }
                     log::info!("key: keysym=0x{keysym:04x} utf8={utf8:?} pressed={pressed}");
                     if pressed && keysym == 0xff1b {
                         if monitor_popup.is_some() {
@@ -3127,6 +4177,56 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     &mut client,
                                     gpu.as_mut(),
                                     preview,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    active,
+                                )?;
+                            }
+                        }
+                    } else if let Some(notif) = notif_surface
+                        .as_mut()
+                        .filter(|n| n.ids.surface_id == surface_id)
+                    {
+                        notif.frame_pending = false;
+                        if !dbus_snap.notifications.dnd
+                            && has_expiring_visible_toast(&dbus_snap.notifications)
+                        {
+                            if let Some((w, h)) = notif.configured {
+                                present_notifications(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    notif,
+                                    &config,
+                                    &dbus_snap.notifications.active,
+                                    Instant::now(),
+                                    None,
+                                    w,
+                                    h,
+                                    true,
+                                )?;
+                            }
+                        }
+                    } else if let Some(modal) = polkit_modal
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        modal.frame_pending = false;
+                        let frame_now = Instant::now();
+                        let dt = frame_now
+                            .saturating_duration_since(modal.last_frame_at)
+                            .as_secs_f32()
+                            .clamp(0.001, 0.05);
+                        modal.last_frame_at = frame_now;
+                        let changed = modal.password.step_animation(dt);
+                        let active = modal.password.is_animating();
+                        if changed || active {
+                            if let Some((w, h)) = modal.configured {
+                                present_polkit_modal(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    modal,
                                     &config,
                                     None,
                                     w,
@@ -3315,16 +4415,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         }
 
         if dbus.drain_wakeup() {
-            let snap = dbus.snapshot();
+            dbus_snap = dbus.snapshot();
+            let wakeup_now = Instant::now();
+            pending_expired.retain(|id| {
+                dbus_snap
+                    .notifications
+                    .active
+                    .iter()
+                    .any(|n| n.id == *id && n.expires_at.is_some_and(|exp| exp <= wakeup_now))
+            });
             sync_tray_icon_textures(
                 gpu.as_mut(),
-                &snap.tray.items,
+                &dbus_snap.tray.items,
                 &mut tray_icon_textures,
                 &mut tray_icon_hashes,
             );
-            let open_menu = snap.tray.open_menu.clone();
+            let open_menu = dbus_snap.tray.open_menu.clone();
             for bar in &mut bars {
-                bar.view.set_dbus_snapshot(snap.clone());
+                bar.view.set_dbus_snapshot(dbus_snap.clone());
                 if let Some((w, h)) = bar.configured {
                     present_bar(
                         &mut client,
@@ -3340,8 +4448,33 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     )?;
                 }
             }
+            sync_notification_surface(
+                &mut notif_surface,
+                &dbus_snap.notifications,
+                &config,
+                &bars,
+                &mut client,
+                gpu.as_mut(),
+                wakeup_now,
+            )?;
+            sync_polkit_modal(
+                &mut polkit_modal,
+                &mut cancelled_polkit_cookie,
+                &dbus_snap.polkit,
+                &mut monitor_popup,
+                &mut preview_popup,
+                &mut tray_menu_popup,
+                &mut pending_tray_menu_anchor,
+                &mut backdrop,
+                &mut collector,
+                &mut client,
+                gpu.as_mut(),
+                &config,
+                &dbus,
+            )?;
             sync_open_tray_menu(
                 open_menu,
+                &polkit_modal,
                 &mut tray_menu_popup,
                 &mut pending_tray_menu_anchor,
                 &mut monitor_popup,
@@ -3354,6 +4487,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &bars,
                 &dbus,
             )?;
+        }
+
+        let expire_now = Instant::now();
+        for n in &dbus_snap.notifications.active {
+            if n.expires_at.is_some_and(|exp| exp <= expire_now) && pending_expired.insert(n.id) {
+                dbus.send_notification(NotificationCommand::Dismiss {
+                    id: n.id,
+                    reason: CLOSE_REASON_EXPIRED,
+                });
+            }
         }
 
         if watcher.drain_changed()
@@ -3370,6 +4513,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &dbus,
                 &mut pending_tray_menu_anchor,
                 &tray_icon_textures,
+                &mut notif_surface,
+                &dbus_snap.notifications,
                 tema_ipc.state(),
             )?
         {
@@ -3388,6 +4533,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         None,
                         w,
                         h,
+                    )?;
+                }
+            }
+            if let Some(modal) = polkit_modal.as_mut() {
+                if let Some((w, h)) = modal.configured {
+                    present_polkit_modal(
+                        &mut client,
+                        gpu.as_mut(),
+                        modal,
+                        &config,
+                        None,
+                        w,
+                        h,
+                        modal.password.is_animating(),
                     )?;
                 }
             }
@@ -3411,6 +4570,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &dbus,
                         &mut pending_tray_menu_anchor,
                         &tray_icon_textures,
+                        &mut notif_surface,
+                        &dbus_snap.notifications,
                         tema_ipc.state(),
                     )? {
                         let now = Instant::now();
@@ -3433,10 +4594,28 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 )?;
                             }
                         }
+                        if let Some(modal) = polkit_modal.as_mut() {
+                            if let Some((w, h)) = modal.configured {
+                                present_polkit_modal(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    modal,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    modal.password.is_animating(),
+                                )?;
+                            }
+                        }
                         bars_dirty = false;
                     }
                 }
                 CtlRequest::ToggleStats => {
+                    if polkit_modal.is_some() {
+                        log::debug!("ignoring ctl toggle-stats while polkit modal is open");
+                        continue;
+                    }
                     close_preview_popup(&mut preview_popup, &mut client);
                     close_tray_menu_popup(
                         &mut tray_menu_popup,
@@ -3467,7 +4646,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut bars_dirty,
                     )?;
                 }
-                CtlRequest::ToggleControlCenter | CtlRequest::ToggleDnd => {
+                CtlRequest::ToggleDnd => {
+                    log::info!("ctl toggle-dnd requested");
+                    dbus.send_notification(NotificationCommand::ToggleDnd);
+                }
+                CtlRequest::ToggleControlCenter => {
                     log::info!("ctl command {req:?} received");
                 }
                 CtlRequest::Quit => {
@@ -3498,6 +4681,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     }
 
     log::info!("shutting down");
+    close_polkit_modal(&mut polkit_modal, &mut backdrop, &mut client);
     close_preview_popup(&mut preview_popup, &mut client);
     close_monitor_popup(&mut monitor_popup, &mut backdrop, &mut collector, &mut client);
     close_tray_menu_popup(
@@ -3508,6 +4692,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         &mut pending_tray_menu_anchor,
         false,
     );
+    close_notification_surface(&mut notif_surface, &mut client);
     tray_icon_textures.clear();
     for bar in &mut bars {
         cleanup_bar(bar, &mut client);
@@ -3518,8 +4703,10 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let _ = client.flush();
     drop(tray_icon_textures);
     drop(tray_menu_popup);
+    drop(polkit_modal);
     drop(preview_popup);
     drop(monitor_popup);
+    drop(notif_surface);
     drop(bars);
     drop(wallpapers);
     drop(ctl_server);
@@ -3672,5 +4859,88 @@ mod tests {
 
         let unnamed_bar_cards = collect_preview_cards(&state, None, 2);
         assert_eq!(unnamed_bar_cards.len(), 3);
+    }
+
+    #[test]
+    fn notification_helpers_detect_expiring_toasts_and_compute_anchor_margins() {
+        use tema_shell::notifications::Urgency;
+
+        let t0 = Instant::now();
+        let mut state = NotificationState::default();
+        assert!(!has_expiring_visible_toast(&state));
+
+        state.push_or_replace(
+            0,
+            "app".to_string(),
+            "Critical".to_string(),
+            String::new(),
+            Urgency::Critical,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        assert!(!has_expiring_visible_toast(&state));
+
+        state.push_or_replace(
+            0,
+            "app".to_string(),
+            "Normal".to_string(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            5_000,
+            t0,
+        );
+        assert!(has_expiring_visible_toast(&state));
+
+        let mut cfg = ShellConfig::default();
+        cfg.bar.position = BarPosition::Top;
+        cfg.bar.height = 36;
+        let (pos, anchor, top_m, bottom_m) = notification_anchor_and_margins(&cfg, None);
+        assert_eq!(pos, BarPosition::Top);
+        assert_eq!(anchor, Anchor::TOP | Anchor::RIGHT);
+        assert_eq!(top_m, 48);
+        assert_eq!(bottom_m, 0);
+
+        cfg.bar.position = BarPosition::Bottom;
+        cfg.bar.height = 40;
+        let (pos, anchor, top_m, bottom_m) = notification_anchor_and_margins(&cfg, None);
+        assert_eq!(pos, BarPosition::Bottom);
+        assert_eq!(anchor, Anchor::BOTTOM | Anchor::RIGHT);
+        assert_eq!(top_m, 0);
+        assert_eq!(bottom_m, 52);
+    }
+
+    #[test]
+    fn sync_polkit_error_ignores_stale_seq_and_triggers_only_on_increment() {
+        let mut pw = PasswordInput::new();
+        let mut polkit = PolkitState {
+            active: Some(PolkitRequest {
+                cookie: "cookie-1".to_string(),
+                action_id: "org.example.action".to_string(),
+                message: "Auth required".to_string(),
+                username: "alice".to_string(),
+            }),
+            last_error: Some("stale error".to_string()),
+            error_seq: 7,
+        };
+
+        // Initializing last_error_seq from snapshot prevents spurious shake on open.
+        let mut last_error_seq = polkit.error_seq;
+        assert!(!sync_polkit_error(&mut pw, &mut last_error_seq, &polkit));
+        assert_eq!(pw.error_message(), None);
+        assert!(!pw.is_animating());
+
+        // Incrementing error_seq triggers shake and records the new message.
+        polkit.error_seq = 8;
+        polkit.last_error = Some("Incorrect password".to_string());
+        assert!(sync_polkit_error(&mut pw, &mut last_error_seq, &polkit));
+        assert_eq!(last_error_seq, 8);
+        assert_eq!(pw.error_message(), Some("Incorrect password"));
+        assert!(pw.is_animating());
     }
 }
