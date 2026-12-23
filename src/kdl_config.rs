@@ -1,4 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
 use {
     anyhow::bail,
@@ -19,59 +23,159 @@ use crate::{
     },
 };
 
+const MAX_INCLUDE_DEPTH: usize = 16;
+
 pub(crate) fn parse_config_file(input: &str) -> anyhow::Result<ConfigFile> {
     let doc = parse_doc(input)?;
     let mut config = ConfigFile::default();
+    apply_doc(&doc, &mut config, IncludeContext::Disabled)?;
+    Ok(config)
+}
+
+/// Parse a root config file's already-read `input` with `path` as the base for
+/// resolving relative `include` paths. Returns the merged `ConfigFile` and the
+/// deduplicated list of all included paths (including missing `optional=#true`
+/// paths so `ConfigWatcher` can watch for their creation).
+pub(crate) fn parse_config_file_from_path(
+    path: &Path,
+    input: &str,
+) -> anyhow::Result<(ConfigFile, Vec<PathBuf>)> {
+    let mut config = ConfigFile::default();
+    let mut active_stack = Vec::new();
+    let mut included_paths = Vec::new();
+    apply_file_recursive(path, input, 0, &mut active_stack, &mut included_paths, &mut config)?;
+    Ok((config, included_paths))
+}
+
+enum IncludeContext<'a> {
+    Disabled,
+    Active {
+        base_file: &'a Path,
+        depth: usize,
+        active_stack: &'a mut Vec<PathBuf>,
+        included_paths: &'a mut Vec<PathBuf>,
+    },
+}
+
+fn apply_file_recursive(
+    path: &Path,
+    input: &str,
+    depth: usize,
+    active_stack: &mut Vec<PathBuf>,
+    included_paths: &mut Vec<PathBuf>,
+    config: &mut ConfigFile,
+) -> anyhow::Result<()> {
+    if depth > MAX_INCLUDE_DEPTH {
+        bail!("include depth exceeded maximum ({MAX_INCLUDE_DEPTH})");
+    }
+
+    let canonical_key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if active_stack.contains(&canonical_key) {
+        bail!("circular config include detected: `{}`", path.display());
+    }
+
+    active_stack.push(canonical_key);
+    let result = (|| {
+        let doc = parse_doc(input)?;
+        apply_doc(
+            &doc,
+            config,
+            IncludeContext::Active { base_file: path, depth, active_stack, included_paths },
+        )
+    })();
+    active_stack.pop();
+    result
+}
+
+fn apply_doc(
+    doc: &KdlDocument,
+    config: &mut ConfigFile,
+    mut include_ctx: IncludeContext<'_>,
+) -> anyhow::Result<()> {
     let mut seen_sections = BTreeSet::new();
     let mut seen_outputs = BTreeSet::new();
+    let mut seen_seats = BTreeSet::new();
 
     for node in doc.nodes() {
         let name = node.name().value();
         match name {
+            "include" => match &mut include_ctx {
+                IncludeContext::Disabled => {
+                    bail!("`include` directive requires loading config from a file path");
+                }
+                IncludeContext::Active { base_file, depth, active_stack, included_paths } => {
+                    let (raw_path, optional) = parse_include_node(node)?;
+                    let target_path = resolve_include_path(base_file, &raw_path)?;
+                    if !included_paths.iter().any(|p| p == &target_path) {
+                        included_paths.push(target_path.clone());
+                    }
+                    let child_input = match std::fs::read_to_string(&target_path) {
+                        Ok(contents) => contents,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound && optional => {
+                            continue;
+                        }
+                        Err(err) => {
+                            bail!(
+                                "failed to read config include `{}` (included from `{}`): {err}",
+                                target_path.display(),
+                                base_file.display()
+                            );
+                        }
+                    };
+                    apply_file_recursive(
+                        &target_path,
+                        &child_input,
+                        *depth + 1,
+                        active_stack,
+                        included_paths,
+                        config,
+                    )?;
+                }
+            },
             "general" => {
                 mark_seen(&mut seen_sections, name, "config")?;
                 let children = require_block(node, "general")?;
-                config.general = parse_general(children)?;
+                parse_general(children, &mut config.general)?;
             }
             "xwayland" => {
                 mark_seen(&mut seen_sections, name, "config")?;
                 let children = require_block(node, "xwayland")?;
-                config.xwayland = parse_xwayland(children)?;
+                parse_xwayland(children, &mut config.xwayland)?;
             }
             "session-management" => {
                 mark_seen(&mut seen_sections, name, "config")?;
                 let children = require_block(node, "session-management")?;
-                config.session_management = parse_session_management(children)?;
+                parse_session_management(children, &mut config.session_management)?;
             }
             "color-management" => {
                 mark_seen(&mut seen_sections, name, "config")?;
                 let children = require_block(node, "color-management")?;
-                config.color_management = parse_color_management(children)?;
+                parse_color_management(children, &mut config.color_management)?;
             }
             "night-light" => {
                 mark_seen(&mut seen_sections, name, "config")?;
                 let children = require_block(node, "night-light")?;
-                config.night_light = parse_night_light(children)?;
+                parse_night_light(children, &mut config.night_light)?;
             }
             "tiling" => {
                 mark_seen(&mut seen_sections, name, "config")?;
                 let children = require_block(node, "tiling")?;
-                config.tiling = parse_tiling(children)?;
+                parse_tiling(children, &mut config.tiling)?;
             }
             "decorations" => {
                 mark_seen(&mut seen_sections, name, "config")?;
                 let children = require_block(node, "decorations")?;
-                config.decorations = parse_decorations(children)?;
+                parse_decorations(children, &mut config.decorations)?;
             }
             "effects" => {
                 mark_seen(&mut seen_sections, name, "config")?;
                 let children = require_block(node, "effects")?;
-                config.effects = parse_effects(children)?;
+                parse_effects(children, &mut config.effects)?;
             }
             "animations" => {
                 mark_seen(&mut seen_sections, name, "config")?;
                 let children = require_block(node, "animations")?;
-                config.animations = parse_animations_doc(children)?;
+                parse_animations_doc(children, &mut config.animations)?;
             }
             "output" => {
                 let connector = single_positional_string(node, "output")?;
@@ -83,50 +187,125 @@ pub(crate) fn parse_config_file(input: &str) -> anyhow::Result<ConfigFile> {
             "input" => {
                 mark_seen(&mut seen_sections, name, "config")?;
                 let children = require_block(node, "input")?;
-                config.input = parse_input(children)?;
+                parse_input(children, &mut config.input)?;
             }
             "seat" => {
                 let seat_name = single_positional_string(node, "seat")?;
+                if !seen_seats.insert(seat_name.clone()) {
+                    bail!("duplicate [[seat]] `{seat_name}`");
+                }
                 let seat_ctx = format!("seat.{seat_name}");
                 let devices = match node.children() {
                     Some(children) => parse_seat_devices(children, &seat_ctx)?,
                     None => Vec::new(),
                 };
-                config
-                    .seat
-                    .push(SeatConfigFile { name: seat_name, devices });
+                let entry = SeatConfigFile { name: seat_name.clone(), devices };
+                if let Some(existing) = config.seat.iter_mut().find(|s| s.name == seat_name) {
+                    *existing = entry;
+                } else {
+                    config.seat.push(entry);
+                }
             }
             "binds" => {
                 mark_seen(&mut seen_sections, name, "config")?;
                 let children = require_block(node, "binds")?;
-                config.bindings = parse_action_bindings_map(children, "binds")?;
+                parse_action_bindings_map(children, "binds", &mut config.bindings)?;
             }
             "mouse-binds" => {
                 mark_seen(&mut seen_sections, name, "config")?;
                 let children = require_block(node, "mouse-binds")?;
-                config.mouse_bindings = parse_mouse_binds(children)?;
+                parse_mouse_binds(children, &mut config.mouse_bindings)?;
             }
             "gestures" => {
                 mark_seen(&mut seen_sections, name, "config")?;
                 let children = require_block(node, "gestures")?;
-                config.gestures = parse_action_bindings_map(children, "gestures")?;
+                parse_action_bindings_map(children, "gestures", &mut config.gestures)?;
             }
             "idle" => {
                 mark_seen(&mut seen_sections, name, "config")?;
                 let children = require_block(node, "idle")?;
-                config.idle = parse_idle(children)?;
+                parse_idle(children, &mut config.idle)?;
             }
             other => bail!("unknown top-level config section `{other}`"),
         }
     }
 
-    Ok(config)
+    Ok(())
+}
+
+fn parse_include_node(node: &KdlNode) -> anyhow::Result<(String, bool)> {
+    let ctx = "include";
+    reject_children(node, ctx)?;
+    let args = positional_values(node);
+    if args.len() != 1 {
+        bail!("expected exactly 1 positional argument in `{ctx}`, got {}", args.len());
+    }
+    let raw_path = args[0]
+        .as_string()
+        .ok_or_else(|| anyhow::anyhow!("expected string in `{ctx}`"))?;
+    if raw_path.is_empty() {
+        bail!("`include` path must not be empty");
+    }
+
+    let mut optional = false;
+    let mut seen_props = BTreeSet::new();
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            continue;
+        };
+        let key = prop.value();
+        mark_seen(&mut seen_props, key, ctx)?;
+        match key {
+            "optional" => {
+                optional = entry.value().as_bool().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "expected boolean (#true or #false) for property `{key}` in `{ctx}`"
+                    )
+                })?;
+            }
+            other => bail!("unknown property `{other}` in `{ctx}`"),
+        }
+    }
+
+    Ok((raw_path.to_string(), optional))
+}
+
+fn resolve_include_path(base_file: &Path, raw: &str) -> anyhow::Result<PathBuf> {
+    let home = std::env::var_os("HOME");
+    resolve_include_path_with_home(base_file, raw, home.as_deref())
+}
+
+fn resolve_include_path_with_home(
+    base_file: &Path,
+    raw: &str,
+    home: Option<&OsStr>,
+) -> anyhow::Result<PathBuf> {
+    if raw == "~" || raw.starts_with("~/") {
+        let home = home.filter(|h| !h.is_empty()).ok_or_else(|| {
+            anyhow::anyhow!("cannot expand `~` in include `{raw}`: HOME is not set")
+        })?;
+        let home_path = Path::new(home);
+        if raw == "~" {
+            Ok(home_path.to_path_buf())
+        } else {
+            Ok(home_path.join(&raw[2..]))
+        }
+    } else if Path::new(raw).is_absolute() {
+        Ok(PathBuf::from(raw))
+    } else {
+        Ok(base_file
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(raw))
+    }
 }
 
 #[cfg(test)]
 pub(crate) fn parse_animations_config_file(input: &str) -> anyhow::Result<AnimationsConfigFile> {
     let doc = parse_doc(input)?;
-    parse_animations_doc(&doc)
+    let mut out = AnimationsConfigFile::default();
+    parse_animations_doc(&doc, &mut out)?;
+    Ok(out)
 }
 
 fn parse_doc(input: &str) -> anyhow::Result<KdlDocument> {
@@ -293,8 +472,7 @@ fn mark_seen(seen: &mut BTreeSet<String>, key: &str, ctx: &str) -> anyhow::Resul
     Ok(())
 }
 
-fn parse_general(doc: &KdlDocument) -> anyhow::Result<GeneralConfigFile> {
-    let mut out = GeneralConfigFile::default();
+fn parse_general(doc: &KdlDocument, out: &mut GeneralConfigFile) -> anyhow::Result<()> {
     let mut seen = BTreeSet::new();
 
     for node in doc.nodes() {
@@ -359,11 +537,10 @@ fn parse_general(doc: &KdlDocument) -> anyhow::Result<GeneralConfigFile> {
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
-fn parse_xwayland(doc: &KdlDocument) -> anyhow::Result<XwaylandConfigFile> {
-    let mut out = XwaylandConfigFile::default();
+fn parse_xwayland(doc: &KdlDocument, out: &mut XwaylandConfigFile) -> anyhow::Result<()> {
     let mut seen = BTreeSet::new();
 
     for node in doc.nodes() {
@@ -377,11 +554,13 @@ fn parse_xwayland(doc: &KdlDocument) -> anyhow::Result<XwaylandConfigFile> {
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
-fn parse_session_management(doc: &KdlDocument) -> anyhow::Result<SessionManagementConfigFile> {
-    let mut out = SessionManagementConfigFile::default();
+fn parse_session_management(
+    doc: &KdlDocument,
+    out: &mut SessionManagementConfigFile,
+) -> anyhow::Result<()> {
     let mut seen = BTreeSet::new();
 
     for node in doc.nodes() {
@@ -394,11 +573,13 @@ fn parse_session_management(doc: &KdlDocument) -> anyhow::Result<SessionManageme
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
-fn parse_color_management(doc: &KdlDocument) -> anyhow::Result<ColorManagementConfigFile> {
-    let mut out = ColorManagementConfigFile::default();
+fn parse_color_management(
+    doc: &KdlDocument,
+    out: &mut ColorManagementConfigFile,
+) -> anyhow::Result<()> {
     let mut seen = BTreeSet::new();
 
     for node in doc.nodes() {
@@ -411,11 +592,10 @@ fn parse_color_management(doc: &KdlDocument) -> anyhow::Result<ColorManagementCo
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
-fn parse_night_light(doc: &KdlDocument) -> anyhow::Result<NightLightConfigFile> {
-    let mut out = NightLightConfigFile::default();
+fn parse_night_light(doc: &KdlDocument, out: &mut NightLightConfigFile) -> anyhow::Result<()> {
     let mut seen = BTreeSet::new();
 
     for node in doc.nodes() {
@@ -430,11 +610,10 @@ fn parse_night_light(doc: &KdlDocument) -> anyhow::Result<NightLightConfigFile> 
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
-fn parse_tiling(doc: &KdlDocument) -> anyhow::Result<TilingConfigFile> {
-    let mut out = TilingConfigFile::default();
+fn parse_tiling(doc: &KdlDocument, out: &mut TilingConfigFile) -> anyhow::Result<()> {
     let mut seen = BTreeSet::new();
 
     for node in doc.nodes() {
@@ -443,17 +622,16 @@ fn parse_tiling(doc: &KdlDocument) -> anyhow::Result<TilingConfigFile> {
         match name {
             "drag" => {
                 let children = require_block(node, "tiling.drag")?;
-                out.drag = parse_tiling_drag(children)?;
+                parse_tiling_drag(children, &mut out.drag)?;
             }
             other => bail!("unknown node `{other}` in `tiling`"),
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
-fn parse_tiling_drag(doc: &KdlDocument) -> anyhow::Result<TilingDragConfigFile> {
-    let mut out = TilingDragConfigFile::default();
+fn parse_tiling_drag(doc: &KdlDocument, out: &mut TilingDragConfigFile) -> anyhow::Result<()> {
     let mut seen = BTreeSet::new();
 
     for node in doc.nodes() {
@@ -469,11 +647,10 @@ fn parse_tiling_drag(doc: &KdlDocument) -> anyhow::Result<TilingDragConfigFile> 
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
-fn parse_decorations(doc: &KdlDocument) -> anyhow::Result<DecorationsConfigFile> {
-    let mut out = DecorationsConfigFile::default();
+fn parse_decorations(doc: &KdlDocument, out: &mut DecorationsConfigFile) -> anyhow::Result<()> {
     let mut seen = BTreeSet::new();
 
     for node in doc.nodes() {
@@ -486,21 +663,20 @@ fn parse_decorations(doc: &KdlDocument) -> anyhow::Result<DecorationsConfigFile>
             "resize-grab-extent" => out.resize_grab_extent = single_i32(node, &ctx)?,
             "border" => {
                 let children = require_block(node, "decorations.border")?;
-                out.border = parse_border(children)?;
+                parse_border(children, &mut out.border)?;
             }
             "shadow" => {
                 let children = require_block(node, "decorations.shadow")?;
-                out.shadow = parse_shadow(children)?;
+                parse_shadow(children, &mut out.shadow)?;
             }
             other => bail!("unknown node `{other}` in `decorations`"),
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
-fn parse_border(doc: &KdlDocument) -> anyhow::Result<BorderDecorationConfigFile> {
-    let mut out = BorderDecorationConfigFile::default();
+fn parse_border(doc: &KdlDocument, out: &mut BorderDecorationConfigFile) -> anyhow::Result<()> {
     let mut seen = BTreeSet::new();
 
     for node in doc.nodes() {
@@ -518,11 +694,10 @@ fn parse_border(doc: &KdlDocument) -> anyhow::Result<BorderDecorationConfigFile>
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
-fn parse_shadow(doc: &KdlDocument) -> anyhow::Result<ShadowDecorationConfigFile> {
-    let mut out = ShadowDecorationConfigFile::default();
+fn parse_shadow(doc: &KdlDocument, out: &mut ShadowDecorationConfigFile) -> anyhow::Result<()> {
     let mut seen = BTreeSet::new();
 
     for node in doc.nodes() {
@@ -539,11 +714,10 @@ fn parse_shadow(doc: &KdlDocument) -> anyhow::Result<ShadowDecorationConfigFile>
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
-fn parse_effects(doc: &KdlDocument) -> anyhow::Result<EffectsConfigFile> {
-    let mut out = EffectsConfigFile::default();
+fn parse_effects(doc: &KdlDocument, out: &mut EffectsConfigFile) -> anyhow::Result<()> {
     let mut seen = BTreeSet::new();
 
     for node in doc.nodes() {
@@ -552,21 +726,20 @@ fn parse_effects(doc: &KdlDocument) -> anyhow::Result<EffectsConfigFile> {
         match name {
             "blur" => {
                 let children = require_block(node, "effects.blur")?;
-                out.blur = parse_blur(children)?;
+                parse_blur(children, &mut out.blur)?;
             }
             "opacity" => {
                 let children = require_block(node, "effects.opacity")?;
-                out.opacity = parse_opacity(children)?;
+                parse_opacity(children, &mut out.opacity)?;
             }
             other => bail!("unknown node `{other}` in `effects`"),
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
-fn parse_blur(doc: &KdlDocument) -> anyhow::Result<BlurConfigFile> {
-    let mut out = BlurConfigFile::default();
+fn parse_blur(doc: &KdlDocument, out: &mut BlurConfigFile) -> anyhow::Result<()> {
     let mut seen = BTreeSet::new();
 
     for node in doc.nodes() {
@@ -581,11 +754,10 @@ fn parse_blur(doc: &KdlDocument) -> anyhow::Result<BlurConfigFile> {
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
-fn parse_opacity(doc: &KdlDocument) -> anyhow::Result<OpacityConfigFile> {
-    let mut out = OpacityConfigFile::default();
+fn parse_opacity(doc: &KdlDocument, out: &mut OpacityConfigFile) -> anyhow::Result<()> {
     let mut seen = BTreeSet::new();
 
     for node in doc.nodes() {
@@ -600,11 +772,10 @@ fn parse_opacity(doc: &KdlDocument) -> anyhow::Result<OpacityConfigFile> {
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
-fn parse_animations_doc(doc: &KdlDocument) -> anyhow::Result<AnimationsConfigFile> {
-    let mut out = AnimationsConfigFile::default();
+fn parse_animations_doc(doc: &KdlDocument, out: &mut AnimationsConfigFile) -> anyhow::Result<()> {
     let mut seen_beziers = BTreeSet::new();
     let mut seen_nodes = BTreeSet::new();
 
@@ -637,32 +808,36 @@ fn parse_animations_doc(doc: &KdlDocument) -> anyhow::Result<AnimationsConfigFil
             "global" | "windows" | "windows-in" | "windows-out" | "windows-move" | "fade"
             | "fade-in" | "fade-out" | "workspaces" | "workspaces-in" | "workspaces-out" => {
                 mark_seen(&mut seen_nodes, name, "animations")?;
-                let parsed = parse_animation_node(node, &format!("animations.{name}"))?;
-                match name {
-                    "global" => out.global = Some(parsed),
-                    "windows" => out.windows = Some(parsed),
-                    "windows-in" => out.windows_in = Some(parsed),
-                    "windows-out" => out.windows_out = Some(parsed),
-                    "windows-move" => out.windows_move = Some(parsed),
-                    "fade" => out.fade = Some(parsed),
-                    "fade-in" => out.fade_in = Some(parsed),
-                    "fade-out" => out.fade_out = Some(parsed),
-                    "workspaces" => out.workspaces = Some(parsed),
-                    "workspaces-in" => out.workspaces_in = Some(parsed),
-                    "workspaces-out" => out.workspaces_out = Some(parsed),
+                let slot = match name {
+                    "global" => &mut out.global,
+                    "windows" => &mut out.windows,
+                    "windows-in" => &mut out.windows_in,
+                    "windows-out" => &mut out.windows_out,
+                    "windows-move" => &mut out.windows_move,
+                    "fade" => &mut out.fade,
+                    "fade-in" => &mut out.fade_in,
+                    "fade-out" => &mut out.fade_out,
+                    "workspaces" => &mut out.workspaces,
+                    "workspaces-in" => &mut out.workspaces_in,
+                    "workspaces-out" => &mut out.workspaces_out,
                     _ => unreachable!(),
-                }
+                };
+                let anim = slot.get_or_insert_with(Default::default);
+                parse_animation_node(node, &format!("animations.{name}"), anim)?;
             }
             other => bail!("unknown node `{other}` in `animations`"),
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
-fn parse_animation_node(node: &KdlNode, ctx: &str) -> anyhow::Result<AnimationNodeFile> {
+fn parse_animation_node(
+    node: &KdlNode,
+    ctx: &str,
+    anim: &mut AnimationNodeFile,
+) -> anyhow::Result<()> {
     reject_args(node, ctx)?;
-    let mut anim = AnimationNodeFile::default();
     let mut seen_fields = BTreeSet::new();
 
     for entry in node.entries() {
@@ -728,7 +903,7 @@ fn parse_animation_node(node: &KdlNode, ctx: &str) -> anyhow::Result<AnimationNo
         }
     }
 
-    Ok(anim)
+    Ok(())
 }
 
 fn parse_output(
@@ -764,8 +939,8 @@ fn parse_output(
             }
             "color" => {
                 let children = require_block(node, &ctx)?;
-                let color = parse_output_color(children, &ctx)?;
-                out.color.insert(connector.to_string(), color);
+                let color = out.color.entry(connector.to_string()).or_default();
+                parse_output_color(children, &ctx, color)?;
             }
             other => bail!("unknown node `{other}` in `{parent_ctx}`"),
         }
@@ -774,8 +949,11 @@ fn parse_output(
     Ok(())
 }
 
-fn parse_output_color(doc: &KdlDocument, parent_ctx: &str) -> anyhow::Result<OutputColorFile> {
-    let mut out = OutputColorFile::default();
+fn parse_output_color(
+    doc: &KdlDocument,
+    parent_ctx: &str,
+    out: &mut OutputColorFile,
+) -> anyhow::Result<()> {
     let mut seen = BTreeSet::new();
 
     for node in doc.nodes() {
@@ -795,11 +973,10 @@ fn parse_output_color(doc: &KdlDocument, parent_ctx: &str) -> anyhow::Result<Out
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
-fn parse_input(doc: &KdlDocument) -> anyhow::Result<InputConfigFile> {
-    let mut out = InputConfigFile::default();
+fn parse_input(doc: &KdlDocument, out: &mut InputConfigFile) -> anyhow::Result<()> {
     let mut seen = BTreeSet::new();
 
     for node in doc.nodes() {
@@ -808,19 +985,19 @@ fn parse_input(doc: &KdlDocument) -> anyhow::Result<InputConfigFile> {
             "touchpad" => {
                 mark_seen(&mut seen, name, "input")?;
                 let children = require_block(node, "input.touchpad")?;
-                out.touchpad = parse_pointer_device_children(children, "input.touchpad")?;
+                parse_pointer_device_children(children, "input.touchpad", &mut out.touchpad)?;
             }
             "mouse" => {
                 mark_seen(&mut seen, name, "input")?;
                 let children = require_block(node, "input.mouse")?;
-                out.mouse = parse_pointer_device_children(children, "input.mouse")?;
+                parse_pointer_device_children(children, "input.mouse", &mut out.mouse)?;
             }
             "device" => {
                 let matched = parse_device_match_properties(node, "input.device")?;
-                let settings = match node.children() {
-                    Some(children) => parse_pointer_device_children(children, "input.device")?,
-                    None => PointerDeviceConfigFile::default(),
-                };
+                let mut settings = PointerDeviceConfigFile::default();
+                if let Some(children) = node.children() {
+                    parse_pointer_device_children(children, "input.device", &mut settings)?;
+                }
                 out.devices.push(InputDeviceConfigFile {
                     name: matched.name,
                     sysname: matched.sysname,
@@ -832,7 +1009,7 @@ fn parse_input(doc: &KdlDocument) -> anyhow::Result<InputConfigFile> {
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
 fn parse_device_match_properties(node: &KdlNode, ctx: &str) -> anyhow::Result<DeviceMatchFile> {
@@ -866,8 +1043,8 @@ fn parse_device_match_properties(node: &KdlNode, ctx: &str) -> anyhow::Result<De
 fn parse_pointer_device_children(
     doc: &KdlDocument,
     parent_ctx: &str,
-) -> anyhow::Result<PointerDeviceConfigFile> {
-    let mut out = PointerDeviceConfigFile::default();
+    out: &mut PointerDeviceConfigFile,
+) -> anyhow::Result<()> {
     let mut seen = BTreeSet::new();
 
     for node in doc.nodes() {
@@ -932,7 +1109,7 @@ fn parse_pointer_device_children(
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
 fn parse_seat_devices(doc: &KdlDocument, parent_ctx: &str) -> anyhow::Result<Vec<DeviceMatchFile>> {
@@ -1024,31 +1201,47 @@ fn parse_action_block(node: &KdlNode, ctx: &str) -> anyhow::Result<ActionFile> {
     }
 }
 
+fn is_null_unbind(node: &KdlNode) -> bool {
+    node.children().is_none()
+        && node.entries().iter().all(|e| e.name().is_none())
+        && matches!(positional_values(node).as_slice(), [KdlValue::Null])
+}
+
 fn parse_action_bindings_map(
     doc: &KdlDocument,
     section: &str,
-) -> anyhow::Result<BTreeMap<String, ActionFile>> {
-    let mut map = BTreeMap::new();
+    out: &mut BTreeMap<String, ActionFile>,
+) -> anyhow::Result<()> {
     let mut seen = BTreeSet::new();
 
     for child in doc.nodes() {
         let key = child.name().value();
         mark_seen(&mut seen, key, section)?;
+        if is_null_unbind(child) {
+            out.remove(key);
+            continue;
+        }
         let ctx = format!("{section}.{key}");
         let action = parse_action_block(child, &ctx)?;
-        map.insert(key.to_string(), action);
+        out.insert(key.to_string(), action);
     }
 
-    Ok(map)
+    Ok(())
 }
 
-fn parse_mouse_binds(doc: &KdlDocument) -> anyhow::Result<BTreeMap<String, MouseBindingAction>> {
-    let mut map = BTreeMap::new();
+fn parse_mouse_binds(
+    doc: &KdlDocument,
+    out: &mut BTreeMap<String, MouseBindingAction>,
+) -> anyhow::Result<()> {
     let mut seen = BTreeSet::new();
 
     for child in doc.nodes() {
         let key = child.name().value();
         mark_seen(&mut seen, key, "mouse-binds")?;
+        if is_null_unbind(child) {
+            out.remove(key);
+            continue;
+        }
         let ctx = format!("mouse-binds.{key}");
         let block = require_block(child, &ctx)?;
         let nodes = block.nodes();
@@ -1066,15 +1259,15 @@ fn parse_mouse_binds(doc: &KdlDocument) -> anyhow::Result<BTreeMap<String, Mouse
             "resize-window" => MouseBindingAction::ResizeWindow,
             other => bail!("unknown mouse binding action `{other}` in `{ctx}`"),
         };
-        map.insert(key.to_string(), action);
+        out.insert(key.to_string(), action);
     }
 
-    Ok(map)
+    Ok(())
 }
 
-fn parse_idle(doc: &KdlDocument) -> anyhow::Result<IdleConfigFile> {
-    let mut out = IdleConfigFile::default();
+fn parse_idle(doc: &KdlDocument, out: &mut IdleConfigFile) -> anyhow::Result<()> {
     let mut seen = BTreeSet::new();
+    let mut file_timeouts = Vec::new();
 
     for node in doc.nodes() {
         let name = node.name().value();
@@ -1096,12 +1289,16 @@ fn parse_idle(doc: &KdlDocument) -> anyhow::Result<IdleConfigFile> {
                 mark_seen(&mut seen, name, "idle")?;
                 out.on_unlock = Some(parse_action_block(node, &ctx)?);
             }
-            "timeout" => out.timeouts.push(parse_idle_timeout(node)?),
+            "timeout" => file_timeouts.push(parse_idle_timeout(node)?),
             other => bail!("unknown node `{other}` in `idle`"),
         }
     }
 
-    Ok(out)
+    if !file_timeouts.is_empty() {
+        out.timeouts = file_timeouts;
+    }
+
+    Ok(())
 }
 
 fn parse_idle_timeout(node: &KdlNode) -> anyhow::Result<IdleTimeoutFile> {
@@ -2256,5 +2453,457 @@ mod tests {
         assert_eq!(compiled.bindings.len(), 19);
         assert_eq!(compiled.mouse_bindings.len(), 2);
         assert_eq!(compiled.gesture_bindings.len(), 2);
+    }
+
+    #[test]
+    fn include_overlays_scalars_maps_outputs_animations_idle_and_seats() {
+        let dir = mktemp::Temp::new_dir().unwrap();
+        let root_dir = dir.to_path_buf();
+        let base_path = root_dir.join("base.kdl");
+        let hooks_path = root_dir.join("idle-hooks.kdl");
+        let override_path = root_dir.join("override.kdl");
+        let empty_path = root_dir.join("empty.kdl");
+        let root_path = root_dir.join("config.kdl");
+
+        std::fs::write(
+            &base_path,
+            r##"
+            general {
+                cursor-theme "Adwaita"
+                outer-gap 12
+                inner-gap 4
+                exec-once "waybar"
+            }
+
+            decorations {
+                rounding 8
+                border {
+                    size 2
+                    active-start-color "#112233ff"
+                }
+            }
+
+            input {
+                touchpad {
+                    tap #true
+                    natural-scroll #false
+                }
+                device name="Base Mouse" {
+                    accel-speed 0.2
+                }
+            }
+
+            binds {
+                Super+Return { spawn "foot"; }
+                Super+Escape { toggle-shortcuts-inhibit; }
+                Super+Q { close; }
+            }
+
+            mouse-binds {
+                Super+mouse:left { move-window; }
+                Super+mouse:right { resize-window; }
+            }
+
+            gestures {
+                swipe:3:left { workspace-next; }
+                swipe:3:right { workspace-previous; }
+            }
+
+            output "DP-1" {
+                scale 1.5
+                vrr "auto"
+                color {
+                    mode "hdr"
+                    tf "srgb"
+                    primaries "edid"
+                    bitdepth 8
+                }
+            }
+
+            animations {
+                bezier "a" 0.1 0.2 0.3 0.4
+                bezier "b" 0 0 1 1
+                windows enabled=#true speed=2.0 bezier="a" style="slide"
+            }
+
+            idle {
+                before-sleep { spawn "swaylock"; }
+                on-lock { dim 0.2; }
+                timeout 100 { on-timeout { dim 0.5; } }
+                timeout 200 { on-timeout { power-off-outputs; } }
+            }
+
+            seat "seat1" {
+                device name="Base Keyboard"
+            }
+            seat "seat2" {
+                device name="Aux Mouse"
+            }
+            "##,
+        )
+        .unwrap();
+
+        // File with only idle hook (no timeouts) must preserve inherited timeouts.
+        std::fs::write(
+            &hooks_path,
+            r#"
+            idle {
+                on-unlock { undim; }
+            }
+            "#,
+        )
+        .unwrap();
+
+        std::fs::write(&empty_path, "").unwrap();
+
+        std::fs::write(
+            &override_path,
+            r#"
+            general {
+                inner-gap 8
+                exec-once "mako"
+            }
+
+            decorations {
+                border {
+                    size 4
+                }
+            }
+
+            input {
+                touchpad {
+                    natural-scroll #true
+                }
+                device name="Override Mouse" {
+                    accel-speed -0.5
+                }
+            }
+
+            binds {
+                Super+Return { spawn "alacritty"; }
+                Super+Escape #null
+                Super+NonExistent #null
+            }
+
+            mouse-binds {
+                Super+mouse:right #null
+            }
+
+            gestures {
+                swipe:3:right #null
+                swipe:4:up { toggle-fullscreen; }
+            }
+
+            output "DP-1" {
+                color {
+                    bitdepth 10
+                }
+            }
+
+            animations {
+                bezier "b" 0.25 1 0.5 1
+                windows speed=3.5
+            }
+
+            idle {
+                timeout 300 { on-timeout { power-off-outputs; } }
+            }
+
+            seat "seat1" {
+                device name="Override Keyboard"
+            }
+            seat "seat3" {
+                device name="Tablet"
+            }
+            "#,
+        )
+        .unwrap();
+
+        let root_kdl = r#"
+            include "base.kdl"
+            include "empty.kdl"
+            general {
+                outer-gap 16
+            }
+            include "idle-hooks.kdl"
+            include "override.kdl"
+            include "empty.kdl"
+        "#;
+        std::fs::write(&root_path, root_kdl).unwrap();
+
+        let (parsed, included) =
+            parse_config_file_from_path(&root_path, root_kdl).expect("includes should merge");
+
+        assert_eq!(included, vec![base_path, empty_path, hooks_path, override_path]);
+
+        // Scalar overlay preserves sibling fields; root between base and override works in order.
+        assert_eq!(parsed.general.cursor_theme, "Adwaita");
+        assert_eq!(parsed.general.outer_gap, 16);
+        assert_eq!(parsed.general.inner_gap, 8);
+        assert_eq!(parsed.general.exec_once, vec!["waybar", "mako"]);
+
+        assert_eq!(parsed.decorations.rounding, 8);
+        assert_eq!(parsed.decorations.border.size, 4);
+        assert_eq!(parsed.decorations.border.active_start_color, "#112233ff");
+
+        assert_eq!(parsed.input.touchpad.tap, Some(true));
+        assert_eq!(parsed.input.touchpad.natural_scroll, Some(true));
+        assert_eq!(parsed.input.devices.len(), 2);
+        assert_eq!(parsed.input.devices[0].name.as_deref(), Some("Base Mouse"));
+        assert_eq!(parsed.input.devices[1].name.as_deref(), Some("Override Mouse"));
+
+        // Binds, mouse-binds, gestures: override + #null unbind (idempotent for absent keys).
+        assert_eq!(
+            parsed
+                .bindings
+                .get("Super+Return")
+                .and_then(|a| a.command.as_deref()),
+            Some("alacritty")
+        );
+        assert!(!parsed.bindings.contains_key("Super+Escape"));
+        assert!(!parsed.bindings.contains_key("Super+NonExistent"));
+        assert_eq!(parsed.bindings.get("Super+Q").map(|a| a.action.as_str()), Some("close"));
+
+        assert_eq!(
+            parsed.mouse_bindings.get("Super+mouse:left"),
+            Some(&MouseBindingAction::MoveWindow)
+        );
+        assert!(!parsed.mouse_bindings.contains_key("Super+mouse:right"));
+
+        assert_eq!(
+            parsed
+                .gestures
+                .get("swipe:3:left")
+                .map(|a| a.action.as_str()),
+            Some("workspace-next")
+        );
+        assert!(!parsed.gestures.contains_key("swipe:3:right"));
+        assert_eq!(
+            parsed.gestures.get("swipe:4:up").map(|a| a.action.as_str()),
+            Some("toggle-fullscreen")
+        );
+
+        // Output color merges per-field and preserves output-level scale/vrr.
+        assert!(matches!(
+            parsed.output.scales.get("DP-1"),
+            Some(OutputScaleSettingFile::Number(n)) if (*n - 1.5).abs() < f64::EPSILON
+        ));
+        assert_eq!(parsed.output.vrr.get("DP-1").map(String::as_str), Some("auto"));
+        let dp1_color = parsed.output.color.get("DP-1").expect("DP-1 color present");
+        assert_eq!(dp1_color.mode, "hdr");
+        assert_eq!(dp1_color.tf, "srgb");
+        assert_eq!(dp1_color.primaries, "edid");
+        assert_eq!(dp1_color.bitdepth, 10);
+
+        // Animations merge beziers by key and overlay Option fields per node.
+        assert_eq!(
+            parsed.animations.bezier.get("a").and_then(|b| b.points),
+            Some([0.1, 0.2, 0.3, 0.4])
+        );
+        assert_eq!(
+            parsed.animations.bezier.get("b").and_then(|b| b.points),
+            Some([0.25, 1.0, 0.5, 1.0])
+        );
+        let windows_anim = parsed.animations.windows.as_ref().expect("windows anim");
+        assert_eq!(windows_anim.enabled, Some(true));
+        assert_eq!(windows_anim.speed, Some(3.5));
+        assert_eq!(windows_anim.bezier.as_deref(), Some("a"));
+        assert_eq!(windows_anim.style.as_deref(), Some("slide"));
+
+        // Idle: hooks preserved across files; timeouts preserved when omitted, replaced when defined.
+        assert_eq!(
+            parsed
+                .idle
+                .before_sleep
+                .as_ref()
+                .and_then(|a| a.command.as_deref()),
+            Some("swaylock")
+        );
+        assert_eq!(parsed.idle.on_lock.as_ref().map(|a| a.action.as_str()), Some("dim"));
+        assert_eq!(parsed.idle.on_unlock.as_ref().map(|a| a.action.as_str()), Some("undim"));
+        assert_eq!(parsed.idle.timeouts.len(), 1);
+        assert_eq!(parsed.idle.timeouts[0].timeout, 300);
+
+        // Seat: same-name replacement in place, new seats appended.
+        assert_eq!(parsed.seat.len(), 3);
+        assert_eq!(parsed.seat[0].name, "seat1");
+        assert_eq!(parsed.seat[0].devices[0].name.as_deref(), Some("Override Keyboard"));
+        assert_eq!(parsed.seat[1].name, "seat2");
+        assert_eq!(parsed.seat[2].name, "seat3");
+    }
+
+    #[test]
+    fn include_optional_missing_file_is_skipped_and_recorded_for_watching() {
+        let dir = mktemp::Temp::new_dir().unwrap();
+        let root_dir = dir.to_path_buf();
+        let root_path = root_dir.join("config.kdl");
+        let missing_one = root_dir.join("missing.kdl");
+        let missing_two = root_dir.join("sub/also-missing.kdl");
+
+        let root_kdl = r#"
+            include optional=#true "missing.kdl"
+            include optional=#true "sub/also-missing.kdl"
+            include optional=#true "missing.kdl"
+            general {
+                outer-gap 10
+            }
+        "#;
+
+        let (parsed, included) = parse_config_file_from_path(&root_path, root_kdl)
+            .expect("optional missing should skip");
+        assert_eq!(parsed.general.outer_gap, 10);
+        assert_eq!(included, vec![missing_one, missing_two]);
+    }
+
+    #[test]
+    fn include_rejects_missing_required_file_cycles_depth_limit_and_same_file_duplicates() {
+        // In-memory parse_config_file rejects include.
+        let no_path_err = parse_config_file("include \"base.kdl\"").unwrap_err();
+        assert!(no_path_err.to_string().contains("file path"));
+
+        let dir = mktemp::Temp::new_dir().unwrap();
+        let root_dir = dir.to_path_buf();
+        let root_path = root_dir.join("config.kdl");
+
+        // Missing required include names both including file and target.
+        let missing_target = root_dir.join("missing.kdl");
+        let missing_err =
+            parse_config_file_from_path(&root_path, "include \"missing.kdl\"").unwrap_err();
+        let missing_msg = missing_err.to_string();
+        assert!(missing_msg.contains(&root_path.display().to_string()), "{missing_msg}");
+        assert!(missing_msg.contains(&missing_target.display().to_string()), "{missing_msg}");
+
+        let explicit_req_err =
+            parse_config_file_from_path(&root_path, "include optional=#false \"missing.kdl\"")
+                .unwrap_err();
+        assert!(explicit_req_err
+            .to_string()
+            .contains(&missing_target.display().to_string()));
+
+        // Invalid include node syntax.
+        for bad_include in [
+            "include",
+            "include \"\"",
+            "include 1",
+            "include \"a.kdl\" \"b.kdl\"",
+            "include \"a.kdl\" unknown=#true",
+            "include \"a.kdl\" optional=\"yes\"",
+            "include \"a.kdl\" optional=#true optional=#false",
+            "include \"a.kdl\" { child; }",
+        ] {
+            assert!(
+                parse_config_file_from_path(&root_path, bad_include).is_err(),
+                "expected error for `{bad_include}`"
+            );
+        }
+
+        // Direct self-cycle.
+        let self_path = root_dir.join("self.kdl");
+        std::fs::write(&self_path, "include \"self.kdl\"").unwrap();
+        let self_cycle_err =
+            parse_config_file_from_path(&root_path, "include \"self.kdl\"").unwrap_err();
+        assert!(self_cycle_err
+            .to_string()
+            .contains("circular config include detected"));
+
+        // Indirect cycle a -> b -> a.
+        let a_path = root_dir.join("a.kdl");
+        let b_path = root_dir.join("b.kdl");
+        std::fs::write(&a_path, "include \"b.kdl\"").unwrap();
+        std::fs::write(&b_path, "include \"a.kdl\"").unwrap();
+        let indirect_err =
+            parse_config_file_from_path(&root_path, "include \"a.kdl\"").unwrap_err();
+        assert!(indirect_err
+            .to_string()
+            .contains("circular config include detected"));
+
+        // Depth limit: 16 nested includes allowed, 17th rejected.
+        let depth_dir = root_dir.join("depth");
+        std::fs::create_dir_all(&depth_dir).unwrap();
+        for level in 1..=17 {
+            let file = depth_dir.join(format!("l{level}.kdl"));
+            if level < 17 {
+                std::fs::write(&file, format!("include \"l{}.kdl\"", level + 1)).unwrap();
+            } else {
+                std::fs::write(&file, "general { outer-gap 42; }").unwrap();
+            }
+        }
+        // Starting at l1 (depth 0) reaches l17 at depth 16 -> allowed.
+        let l1_path = depth_dir.join("l1.kdl");
+        let l1_input = std::fs::read_to_string(&l1_path).unwrap();
+        let (ok_depth, _) =
+            parse_config_file_from_path(&l1_path, &l1_input).expect("depth 16 should succeed");
+        assert_eq!(ok_depth.general.outer_gap, 42);
+
+        // Including l1 from root_path puts l17 at depth 17 -> rejected.
+        let depth_err =
+            parse_config_file_from_path(&root_path, "include \"depth/l1.kdl\"").unwrap_err();
+        assert!(depth_err
+            .to_string()
+            .contains("include depth exceeded maximum (16)"));
+
+        // Same-file duplicate rejection is preserved (including seats & #null unbind).
+        let dup_seat_path = root_dir.join("dup-seat.kdl");
+        std::fs::write(&dup_seat_path, "seat \"seat1\"\nseat \"seat1\"\n").unwrap();
+        let dup_seat_err =
+            parse_config_file_from_path(&root_path, "include \"dup-seat.kdl\"").unwrap_err();
+        assert!(dup_seat_err
+            .to_string()
+            .contains("duplicate [[seat]] `seat1`"));
+
+        for dup_kdl in [
+            "general {}\ngeneral {}",
+            "binds { Super+Q { close; }; Super+Q #null; }",
+            "binds { Super+Q #null { close; }; }",
+            "binds { Super+Q #null p=1; }",
+            "mouse-binds { Super+mouse:left #null { move-window; }; }",
+            "output \"DP-1\" {}\noutput \"DP-1\" {}",
+        ] {
+            assert!(
+                parse_config_file_from_path(&root_path, dup_kdl).is_err(),
+                "expected error for `{dup_kdl}`"
+            );
+        }
+    }
+
+    #[test]
+    fn include_resolves_relative_and_tilde_paths() {
+        let base_file = Path::new("/home/alice/.config/tema/config.kdl");
+        let home = Some(OsStr::new("/home/alice"));
+
+        assert_eq!(
+            resolve_include_path_with_home(base_file, "~", home).unwrap(),
+            PathBuf::from("/home/alice")
+        );
+        assert_eq!(
+            resolve_include_path_with_home(base_file, "~/extra.kdl", home).unwrap(),
+            PathBuf::from("/home/alice/extra.kdl")
+        );
+        assert_eq!(
+            resolve_include_path_with_home(base_file, "~/.config/tema/local.kdl", home).unwrap(),
+            PathBuf::from("/home/alice/.config/tema/local.kdl")
+        );
+        assert!(resolve_include_path_with_home(base_file, "~/extra.kdl", None).is_err());
+        assert!(
+            resolve_include_path_with_home(base_file, "~/extra.kdl", Some(OsStr::new(""))).is_err()
+        );
+
+        assert_eq!(
+            resolve_include_path_with_home(base_file, "/etc/tema/base.kdl", home).unwrap(),
+            PathBuf::from("/etc/tema/base.kdl")
+        );
+        assert_eq!(
+            resolve_include_path_with_home(base_file, "sub/extra.kdl", home).unwrap(),
+            PathBuf::from("/home/alice/.config/tema/sub/extra.kdl")
+        );
+        assert_eq!(
+            resolve_include_path_with_home(
+                Path::new("/home/alice/.config/tema/sub/c.kdl"),
+                "../shared.kdl",
+                home,
+            )
+            .unwrap(),
+            PathBuf::from("/home/alice/.config/tema/sub/../shared.kdl")
+        );
     }
 }
