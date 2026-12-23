@@ -472,7 +472,7 @@ impl Output {
         let connector = &in_use.connector;
 
         let preferred_mode = connector
-            .preferred_kms_mode()
+            .preferred_mode
             .as_ref()
             .and_then(OutputMode::from_drm_mode);
         // `current_output_mode` is the mode this compositor has chosen to program.
@@ -512,11 +512,7 @@ impl Output {
         self.vrr_enabled = drm.output_vrr_enabled(self.drm_crtc_id);
         self.vrr_range = drm.output_vrr_range(self.drm_crtc_id);
         let mut modes: Vec<OutputMode> = Vec::new();
-        for mode in connector
-            .kms_modes()
-            .iter()
-            .filter_map(OutputMode::from_drm_mode)
-        {
+        for mode in connector.modes.iter().filter_map(OutputMode::from_drm_mode) {
             if !modes.contains(&mode) {
                 modes.push(mode);
             }

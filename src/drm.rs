@@ -10,7 +10,7 @@ use std::{
 use drm::control::{
     self, connector, crtc, encoder, plane,
     property::{self, ValueType},
-    Device as CT, ModeTypeFlags, PlaneType, ResourceHandles,
+    Device as CT, PlaneType, ResourceHandles,
 };
 
 use crate::{
@@ -25,7 +25,7 @@ use crate::{
     kms::{
         parse_event, BlobId, ClientCap, ColorCtm, ColorLut, CrtcId, DriverCap, DriverInfo,
         DrmEvent, DrmFourcc, FbCmd2Flags, FbParams, FormatModifierBlobHeader, FormatModifierEntry,
-        GemHandle, ModeRect,
+        GemHandle, Mode, ModeRect, ModeTypeFlags,
     },
     object::Object,
     region::{DamageRegion, RectI},
@@ -708,11 +708,11 @@ pub struct DrmOutput {
     /// Mode this compositor intends to program. Independent of the kernel MODE_ID blob.
     configured_mode: OutputMode,
     /// DRM mode this output programs (startup: the connector's preferred mode).
-    drm_mode: control::Mode,
+    drm_mode: Mode,
     /// Mode most recently committed to KMS (rollback target if a staged modeset fails).
     committed_configured_mode: OutputMode,
     /// DRM mode most recently committed to KMS.
-    committed_drm_mode: control::Mode,
+    committed_drm_mode: Mode,
     /// Mode change waiting for the next frame start (or restore) to install it.
     staged_mode: Option<PreparedOutputMode>,
     /// Last mode a `test` prepared; reused by a later test or apply of the same mode.
@@ -997,7 +997,7 @@ pub(crate) struct ReprobeOutcome {
 /// A tested mode change: buffers at the new size and its MODE_ID blob.
 #[derive(Debug)]
 pub(crate) struct PreparedOutputMode {
-    drm_mode: control::Mode,
+    drm_mode: Mode,
     configured_mode: OutputMode,
     buffers: [RenderBuffer; 2],
     mode_blob_id: u64,
@@ -1009,13 +1009,13 @@ pub(crate) struct PreparedOutputMode {
 struct RetiredOutputMode {
     buffers: [RenderBuffer; 2],
     displayed_buffer_index: usize,
-    drm_mode: control::Mode,
+    drm_mode: Mode,
     configured_mode: OutputMode,
     geometry: Option<PrimaryPlaneGeometry>,
     scanout_max_bpc: Option<ScanoutMaxBpc>,
 }
 
-fn same_drm_mode(a: &control::Mode, b: &control::Mode) -> bool {
+fn same_drm_mode(a: &Mode, b: &Mode) -> bool {
     a.size() == b.size()
         && a.clock() == b.clock()
         && a.hsync() == b.hsync()
@@ -2920,7 +2920,7 @@ impl drm::control::Device for DrmFd {}
 /// the connector is gone or disconnected, or it stopped advertising the output's mode
 /// (another monitor was plugged into it).
 fn unplugged_outputs(
-    outputs: impl Iterator<Item = (u32, connector::Handle, control::Mode)>,
+    outputs: impl Iterator<Item = (u32, connector::Handle, Mode)>,
     connectors: &BTreeMap<connector::Handle, Connector>,
 ) -> Vec<u32> {
     outputs
@@ -3189,7 +3189,7 @@ struct Crtc {
     possible_planes: HashSet<plane::Handle>,
     active: bool,
     active_prop: Option<control::property::Handle>,
-    current_mode: Option<control::Mode>,
+    current_mode: Option<Mode>,
     /// MODE_ID blob created by this compositor. The blob inherited at startup is not ours.
     owned_mode_blob_id: Option<u64>,
     mode_id_prop: Option<control::property::Handle>,
@@ -3281,9 +3281,9 @@ pub struct Connector {
     pub handler: connector::Handle,
     pub edid: Option<edid_rs::EDID>,
     pub crtcs: BTreeSet<crtc::Handle>,
-    pub preferred_mode: Option<control::Mode>,
+    pub preferred_mode: Option<Mode>,
     /// Every mode the connector advertised when it was probed, in kernel order.
-    pub modes: Vec<control::Mode>,
+    pub modes: Vec<Mode>,
     pub state: connector::State,
     pub mm_width: u32,
     pub mm_height: u32,
@@ -3308,8 +3308,8 @@ pub struct Connector {
     pub link_status: Option<ConnectorLinkStatus>,
 }
 
-/// Temporary M2 bridge — removed in M3.
-pub(crate) fn drm_mode_to_kms(mode: &control::Mode) -> crate::kms::Mode {
+/// Temporary M2 helper for `drm-rs` discovery sites — removed in Phase 3.
+fn drm_mode_to_kms(mode: &control::Mode) -> Mode {
     let (hdisplay, vdisplay) = mode.size();
     let (hsync_start, hsync_end, htotal) = mode.hsync();
     let (vsync_start, vsync_end, vtotal) = mode.vsync();
@@ -3337,18 +3337,6 @@ pub(crate) fn drm_mode_to_kms(mode: &control::Mode) -> crate::kms::Mode {
         type_: mode.mode_type().bits(),
         name,
     })
-}
-
-impl Connector {
-    /// Temporary M2 bridge — removed in M3.
-    pub(crate) fn preferred_kms_mode(&self) -> Option<crate::kms::Mode> {
-        self.preferred_mode.as_ref().map(drm_mode_to_kms)
-    }
-
-    /// Temporary M2 bridge — removed in M3.
-    pub(crate) fn kms_modes(&self) -> Vec<crate::kms::Mode> {
-        self.modes.iter().map(drm_mode_to_kms).collect()
-    }
 }
 
 /// Connector `"link-status"` enum property handles and current link health.
@@ -3424,7 +3412,7 @@ impl ConnectorInUse {
 
     /// The connector was already lit on this CRTC with `mode` when it was probed, so the
     /// first frame only has to replace the primary plane. Anything else needs a full modeset.
-    fn inherits_live_crtc_mode(&self, mode: control::Mode) -> bool {
+    fn inherits_live_crtc_mode(&self, mode: Mode) -> bool {
         self.crtc.active
             && self.connector.current_crtc == Some(self.crtc.handle)
             && !self.connector.link_status_is_bad()
@@ -4161,9 +4149,13 @@ impl Drm {
             let mode_blob_id = match existing_mode_blob_id {
                 Some(id) => id,
                 None => {
-                    let raw_mode = Self::modeinfo_from_mode(drm_mode);
-                    let blob = match self.fd.create_property_blob(&raw_mode) {
-                        Ok(blob) => blob,
+                    let id = match self
+                        .fd
+                        .kms()
+                        .create_blob_typed(drm_mode.raw())
+                        .map(|id| u64::from(id.raw()))
+                    {
+                        Ok(id) => id,
                         Err(err) => {
                             if matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM)) {
                                 log::debug!("HDR TEST_ONLY mode blob deferred: {err}");
@@ -4175,10 +4167,6 @@ impl Drm {
                             );
                             return HdrSetOutcome::Rejected;
                         }
-                    };
-                    let Some(id) = blob.as_blob() else {
-                        self.note_hdr_rejected(drm_crtc_id, "HDR TEST_ONLY mode blob id missing");
-                        return HdrSetOutcome::Rejected;
                     };
                     temp_mode_blob_guard = Some(PropertyBlobGuard::new(self.fd.clone(), id));
                     id
@@ -4824,14 +4812,12 @@ impl Drm {
             return Ok(());
         }
         let (w, h) = mode.size();
-        let blob = self
+        let mode_blob_id = self
             .fd
-            .create_property_blob(&Self::modeinfo_from_mode(mode))
+            .kms()
+            .create_blob_typed(mode.raw())
+            .map(|id| u64::from(id.raw()))
             .map_err(|e| format!("mode blob: {e}"))?;
-        let mode_blob_id = match blob {
-            control::property::Value::Blob(id) => id,
-            _ => return Err("mode blob id missing".into()),
-        };
         let Some(output) = self.output_mut(drm_crtc_id) else {
             self.fd.destroy_blob_u64(mode_blob_id);
             return Err(format!("missing DRM output for CRTC {drm_crtc_id}"));
@@ -5142,18 +5128,20 @@ impl Drm {
                     .and_then(|d| scanout_max_bpc(&output.in_use, d.format.drm));
                 output.drm_mode
             };
-            if OutputMode::from_drm_mode(&drm_mode_to_kms(&drm_mode)).is_none() {
+            if OutputMode::from_drm_mode(&drm_mode).is_none() {
                 results.insert(
                     crtc_id,
                     Err(OutputRestoreError::Refresh("unsupported retained DRM mode".into())),
                 );
                 continue;
             }
-            let blob = match self
+            let mode_blob_id = match self
                 .fd
-                .create_property_blob(&Self::modeinfo_from_mode(drm_mode))
+                .kms()
+                .create_blob_typed(drm_mode.raw())
+                .map(|id| u64::from(id.raw()))
             {
-                Ok(blob) => blob,
+                Ok(id) => id,
                 Err(err) => {
                     results.insert(
                         crtc_id,
@@ -5161,13 +5149,6 @@ impl Drm {
                     );
                     continue;
                 }
-            };
-            let control::property::Value::Blob(mode_blob_id) = blob else {
-                results.insert(
-                    crtc_id,
-                    Err(OutputRestoreError::Refresh("mode blob id missing".into())),
-                );
-                continue;
             };
             candidates.push((crtc_id, PropertyBlobGuard::new(self.fd.clone(), mode_blob_id)));
         }
@@ -5326,16 +5307,12 @@ impl Drm {
     }
 
     /// The connector mode matching `mode`, preferring the one flagged preferred.
-    pub(crate) fn drm_mode_for(
-        &self,
-        drm_crtc_id: u32,
-        mode: &OutputMode,
-    ) -> Option<control::Mode> {
+    pub(crate) fn drm_mode_for(&self, drm_crtc_id: u32, mode: &OutputMode) -> Option<Mode> {
         let modes = &self.output(drm_crtc_id)?.in_use.connector.modes;
         let matching = || {
-            modes.iter().filter(|candidate| {
-                OutputMode::from_drm_mode(&drm_mode_to_kms(candidate)).as_ref() == Some(mode)
-            })
+            modes
+                .iter()
+                .filter(|candidate| OutputMode::from_drm_mode(candidate).as_ref() == Some(mode))
         };
         matching()
             .find(|candidate| candidate.mode_type().contains(ModeTypeFlags::PREFERRED))
@@ -5349,7 +5326,7 @@ impl Drm {
     pub(crate) fn prepare_output_mode(
         &mut self,
         drm_crtc_id: u32,
-        mode: control::Mode,
+        mode: Mode,
     ) -> Result<PreparedOutputMode, String> {
         let fourcc = {
             let output = self
@@ -5373,11 +5350,11 @@ impl Drm {
     fn prepare_output_mode_with_fourcc(
         &mut self,
         drm_crtc_id: u32,
-        mode: control::Mode,
+        mode: Mode,
         fourcc: DrmFourcc,
         hdr_test_metadata: Option<&[u8; 32]>,
     ) -> Result<PreparedOutputMode, PrepareModeError> {
-        let configured_mode = OutputMode::from_drm_mode(&drm_mode_to_kms(&mode))
+        let configured_mode = OutputMode::from_drm_mode(&mode)
             .ok_or_else(|| PrepareModeError::Other("mode is not usable".to_string()))?;
         // Checked before the tested-mode cache is taken: an early return after that
         // would leak the cached blob.
@@ -5441,13 +5418,12 @@ impl Drm {
                     )
                     .map_err(|error| PrepareModeError::from_io("render buffer #1", error))?,
                 ];
-                let raw_mode = Self::modeinfo_from_mode(mode);
                 let mode_blob_id = self
                     .fd
-                    .create_property_blob(&raw_mode)
-                    .map_err(|error| PrepareModeError::from_io("mode blob", error))?
-                    .as_blob()
-                    .ok_or_else(|| PrepareModeError::Other("mode blob id missing".to_string()))?;
+                    .kms()
+                    .create_blob_typed(mode.raw())
+                    .map(|id| u64::from(id.raw()))
+                    .map_err(|error| PrepareModeError::from_io("mode blob", error))?;
                 (buffers, mode_blob_id)
             }
         };
@@ -5657,16 +5633,14 @@ impl Drm {
             .output(drm_crtc_id)
             .map(|output| output.drm_mode)
             .ok_or_else(|| OutputRestoreError::Refresh("connector has no retained mode".into()))?;
-        OutputMode::from_drm_mode(&drm_mode_to_kms(&mode))
+        OutputMode::from_drm_mode(&mode)
             .ok_or_else(|| OutputRestoreError::Refresh("retained mode is not usable".into()))?;
-        let raw_mode = Self::modeinfo_from_mode(mode);
-        let mode_blob = self
+        let mode_blob_id = self
             .fd
-            .create_property_blob(&raw_mode)
+            .kms()
+            .create_blob_typed(mode.raw())
+            .map(|id| u64::from(id.raw()))
             .map_err(|error| OutputRestoreError::Refresh(format!("mode blob: {error}")))?;
-        let mode_blob_id = mode_blob
-            .as_blob()
-            .ok_or_else(|| OutputRestoreError::Refresh("mode blob id missing".into()))?;
         let changes = {
             let Some(output) = self.output(drm_crtc_id) else {
                 self.fd.destroy_blob_u64(mode_blob_id);
@@ -5701,7 +5675,7 @@ impl Drm {
             .output(drm_crtc_id)
             .map(|output| output.drm_mode)
             .as_ref()
-            .and_then(|mode| OutputMode::from_drm_mode(&drm_mode_to_kms(mode)));
+            .and_then(OutputMode::from_drm_mode);
         let Some(configured_mode) = configured_mode else {
             self.fd.destroy_blob_u64(mode_blob_id);
             return Err(OutputRestoreError::Refresh("retained mode is not usable".into()));
@@ -5834,33 +5808,6 @@ impl Drm {
             output.in_use.planes[cursor_idx] = cursor_plane;
         }
         Ok(())
-    }
-
-    fn modeinfo_from_mode(mode: control::Mode) -> drm_ffi::drm_sys::drm_mode_modeinfo {
-        let mut raw: drm_ffi::drm_sys::drm_mode_modeinfo = unsafe { std::mem::zeroed() };
-        raw.clock = mode.clock();
-        let (hdisplay, vdisplay) = mode.size();
-        raw.hdisplay = hdisplay;
-        raw.vdisplay = vdisplay;
-        let (start, end, total) = mode.hsync();
-        raw.hsync_start = start;
-        raw.hsync_end = end;
-        raw.htotal = total;
-        let (start, end, total) = mode.vsync();
-        raw.vsync_start = start;
-        raw.vsync_end = end;
-        raw.vtotal = total;
-        raw.hskew = mode.hskew();
-        raw.vscan = mode.vscan();
-        raw.vrefresh = mode.vrefresh();
-        raw.flags = mode.flags().bits();
-        raw.type_ = mode.mode_type().bits();
-        let name = mode.name().to_bytes();
-        let len = name.len().min(raw.name.len().saturating_sub(1));
-        for (slot, byte) in raw.name[..len].iter_mut().zip(name[..len].iter()) {
-            *slot = *byte as std::ffi::c_char;
-        }
-        raw
     }
 
     fn retained_assignment_failure(
@@ -7812,8 +7759,7 @@ impl Drm {
         let mut chosen = None;
         let mut last_error = String::new();
         for drm_mode in candidate_modes {
-            let Some(configured_mode) = OutputMode::from_drm_mode(&drm_mode_to_kms(&drm_mode))
-            else {
+            let Some(configured_mode) = OutputMode::from_drm_mode(&drm_mode) else {
                 last_error =
                     format!("connector {} mode is not usable", in_use.connector.interface_name);
                 continue;
@@ -7824,14 +7770,12 @@ impl Drm {
             let mode_blob_id = if in_use.inherits_live_crtc_mode(drm_mode) {
                 None
             } else {
-                let raw_mode = Self::modeinfo_from_mode(drm_mode);
-                let blob = drm
-                    .create_property_blob(&raw_mode)
+                let id = drm
+                    .kms()
+                    .create_blob_typed(drm_mode.raw())
+                    .map(|id| u64::from(id.raw()))
                     .map_err(|error| format!("mode blob: {error}"))?;
-                Some(
-                    blob.as_blob()
-                        .ok_or_else(|| "mode blob id missing".to_string())?,
-                )
+                Some(id)
             };
             let mut programmed = None;
             let mut programmed_metadata = None;
@@ -7964,7 +7908,7 @@ impl Drm {
         renderer: &mut dyn Renderer,
         gbm: &GbmDevice,
         in_use: &ConnectorInUse,
-        mode: &control::Mode,
+        mode: &Mode,
         mode_blob_id: Option<u64>,
         fourcc: DrmFourcc,
         hdisplay: u16,
@@ -8124,7 +8068,7 @@ impl Drm {
         renderer: &mut dyn Renderer,
         gbm: &GbmDevice,
         in_use: &ConnectorInUse,
-        mode: &control::Mode,
+        mode: &Mode,
         fourcc: DrmFourcc,
         is_cursor: bool,
     ) -> std::io::Result<RenderBuffer> {
@@ -8144,8 +8088,7 @@ impl Drm {
             flags |= UseFlags::LINEAR;
         }
 
-        let Some(bo) = gbm.try_create_scanout_bo(&drm_mode_to_kms(mode), fourcc, flags, &modifiers)
-        else {
+        let Some(bo) = gbm.try_create_scanout_bo(mode, fourcc, flags, &modifiers) else {
             return Err(std::io::Error::other(format!(
                 "GBM could not allocate a {fourcc:?} scanout buffer"
             )));
@@ -8463,7 +8406,10 @@ impl Drm {
             }
         };
 
-        let current_mode = drm.get_crtc(crtc).ok().and_then(|info| info.mode());
+        let current_mode = drm
+            .get_crtc(crtc)
+            .ok()
+            .and_then(|info| info.mode().as_ref().map(drm_mode_to_kms));
         let handle = crtc;
         let crtc = Crtc {
             handle,
@@ -8681,7 +8627,8 @@ impl Drm {
             .flat_map(|encoder| encoder.possible_crtcs.iter().copied())
             .collect();
 
-        let (modes, preferred_mode) = filter_supported_connector_modes(connector.modes());
+        let raw_modes: Vec<Mode> = connector.modes().iter().map(drm_mode_to_kms).collect();
+        let (modes, preferred_mode) = filter_supported_connector_modes(&raw_modes);
 
         let state = connector.state();
 
@@ -8766,11 +8713,11 @@ impl Drm {
 
 /// All supported modes at the connector's preferred (native) resolution, ordered
 /// by highest refresh rate first (ties prefer `PREFERRED`, then kernel order).
-fn preferred_resolution_modes_by_refresh(modes: &[drm::control::Mode]) -> Vec<drm::control::Mode> {
-    let supported: Vec<drm::control::Mode> = modes
+fn preferred_resolution_modes_by_refresh(modes: &[Mode]) -> Vec<Mode> {
+    let supported: Vec<Mode> = modes
         .iter()
         .copied()
-        .filter(|mode| drm_mode_is_supported(&drm_mode_to_kms(mode)))
+        .filter(|mode| drm_mode_is_supported(mode))
         .collect();
     let Some(anchor) = supported
         .iter()
@@ -8781,16 +8728,14 @@ fn preferred_resolution_modes_by_refresh(modes: &[drm::control::Mode]) -> Vec<dr
         return Vec::new();
     };
     let target_size = anchor.size();
-    let mut candidates: Vec<(usize, drm::control::Mode)> = supported
+    let mut candidates: Vec<(usize, Mode)> = supported
         .into_iter()
         .enumerate()
         .filter(|(_, mode)| mode.size() == target_size)
         .collect();
     candidates.sort_by(|(idx_a, a), (idx_b, b)| {
-        let refresh_a =
-            OutputMode::from_drm_mode(&drm_mode_to_kms(a)).map_or(0, |m| m.refresh_millihz);
-        let refresh_b =
-            OutputMode::from_drm_mode(&drm_mode_to_kms(b)).map_or(0, |m| m.refresh_millihz);
+        let refresh_a = OutputMode::from_drm_mode(a).map_or(0, |m| m.refresh_millihz);
+        let refresh_b = OutputMode::from_drm_mode(b).map_or(0, |m| m.refresh_millihz);
         let pref_a = a.mode_type().contains(ModeTypeFlags::PREFERRED);
         let pref_b = b.mode_type().contains(ModeTypeFlags::PREFERRED);
         refresh_b
@@ -8801,13 +8746,11 @@ fn preferred_resolution_modes_by_refresh(modes: &[drm::control::Mode]) -> Vec<dr
     candidates.into_iter().map(|(_, mode)| mode).collect()
 }
 
-fn filter_supported_connector_modes(
-    modes: &[drm::control::Mode],
-) -> (Vec<drm::control::Mode>, Option<drm::control::Mode>) {
-    let supported: Vec<drm::control::Mode> = modes
+fn filter_supported_connector_modes(modes: &[Mode]) -> (Vec<Mode>, Option<Mode>) {
+    let supported: Vec<Mode> = modes
         .iter()
         .copied()
-        .filter(|mode| drm_mode_is_supported(&drm_mode_to_kms(mode)))
+        .filter(|mode| drm_mode_is_supported(mode))
         .collect();
     let preferred = preferred_resolution_modes_by_refresh(&supported)
         .into_iter()
@@ -22281,9 +22224,9 @@ mod crtc_assignment_tests {
         num::NonZeroU32,
     };
 
-    use drm::control::{
-        connector, crtc, framebuffer, plane, property, AtomicCommitFlags, ModeTypeFlags,
-    };
+    use drm::control::{connector, crtc, framebuffer, plane, property, AtomicCommitFlags};
+
+    use crate::kms::{Mode, ModeFlags, ModeInfo, ModeTypeFlags};
 
     use super::{
         append_cursor_hotspot_properties, append_pending_crtc_properties, assign_crtcs,
@@ -22520,12 +22463,8 @@ mod crtc_assignment_tests {
         );
     }
 
-    fn test_mode(width: u16, height: u16) -> drm::control::Mode {
-        let mut raw: drm_ffi::drm_sys::drm_mode_modeinfo = unsafe { std::mem::zeroed() };
-        raw.hdisplay = width;
-        raw.vdisplay = height;
-        // `Mode` wraps the same C struct from the drm crate's own bindings.
-        unsafe { std::mem::transmute::<_, drm::control::Mode>(raw) }
+    fn test_mode(width: u16, height: u16) -> Mode {
+        Mode::from_raw(ModeInfo { hdisplay: width, vdisplay: height, ..ModeInfo::default() })
     }
 
     #[test]
@@ -22806,25 +22745,21 @@ mod crtc_assignment_tests {
 
     #[test]
     fn filter_supported_connector_modes_skips_interlaced_preferred_and_picks_progressive() {
-        let make_mode =
-            |width: u16, height: u16, flags: u32, mode_type: u32| -> drm::control::Mode {
-                let mut raw: drm_ffi::drm_sys::drm_mode_modeinfo = unsafe { std::mem::zeroed() };
-                raw.clock = 148_500;
-                raw.hdisplay = width;
-                raw.vdisplay = height;
-                raw.htotal = width + 280;
-                raw.vtotal = height + 45;
-                raw.flags = flags;
-                raw.type_ = mode_type;
-                unsafe { std::mem::transmute::<_, drm::control::Mode>(raw) }
-            };
+        let make_mode = |width: u16, height: u16, flags: u32, mode_type: u32| -> Mode {
+            Mode::from_raw(ModeInfo {
+                clock: 148_500,
+                hdisplay: width,
+                vdisplay: height,
+                htotal: width + 280,
+                vtotal: height + 45,
+                flags,
+                type_: mode_type,
+                ..ModeInfo::default()
+            })
+        };
 
-        let interlaced_preferred = make_mode(
-            1920,
-            1080,
-            drm::control::ModeFlags::INTERLACE.bits(),
-            ModeTypeFlags::PREFERRED.bits(),
-        );
+        let interlaced_preferred =
+            make_mode(1920, 1080, ModeFlags::INTERLACE.bits(), ModeTypeFlags::PREFERRED.bits());
         let progressive = make_mode(1920, 1080, 0, 0);
         let (modes, preferred) =
             filter_supported_connector_modes(&[interlaced_preferred, progressive]);
@@ -22834,17 +22769,17 @@ mod crtc_assignment_tests {
 
     #[test]
     fn filter_supported_connector_modes_picks_highest_refresh_at_preferred_resolution() {
-        let make_mode =
-            |width: u16, height: u16, clock_khz: u32, mode_type: u32| -> drm::control::Mode {
-                let mut raw: drm_ffi::drm_sys::drm_mode_modeinfo = unsafe { std::mem::zeroed() };
-                raw.clock = clock_khz;
-                raw.hdisplay = width;
-                raw.vdisplay = height;
-                raw.htotal = width + 160;
-                raw.vtotal = height + 62;
-                raw.type_ = mode_type;
-                unsafe { std::mem::transmute::<_, drm::control::Mode>(raw) }
-            };
+        let make_mode = |width: u16, height: u16, clock_khz: u32, mode_type: u32| -> Mode {
+            Mode::from_raw(ModeInfo {
+                clock: clock_khz,
+                hdisplay: width,
+                vdisplay: height,
+                htotal: width + 160,
+                vtotal: height + 62,
+                type_: mode_type,
+                ..ModeInfo::default()
+            })
+        };
 
         let uhd_60_preferred = make_mode(3840, 2160, 533_250, ModeTypeFlags::PREFERRED.bits());
         let uhd_120 = make_mode(3840, 2160, 1_066_500, 0);
@@ -23091,22 +23026,24 @@ mod crtc_assignment_tests {
 
     #[test]
     fn same_drm_mode_distinguishes_timings_hskew_vscan_and_flags() {
-        let mode_with = |edit: fn(&mut drm_ffi::drm_sys::drm_mode_modeinfo)| -> drm::control::Mode {
-            let mut raw: drm_ffi::drm_sys::drm_mode_modeinfo = unsafe { std::mem::zeroed() };
-            raw.clock = 148_500;
-            raw.hdisplay = 1920;
-            raw.hsync_start = 2008;
-            raw.hsync_end = 2052;
-            raw.htotal = 2200;
-            raw.vdisplay = 1080;
-            raw.vsync_start = 1084;
-            raw.vsync_end = 1089;
-            raw.vtotal = 1125;
-            raw.hskew = 0;
-            raw.vscan = 0;
-            raw.flags = drm::control::ModeFlags::PHSYNC.bits();
+        let mode_with = |edit: fn(&mut ModeInfo)| -> Mode {
+            let mut raw = ModeInfo {
+                clock: 148_500,
+                hdisplay: 1920,
+                hsync_start: 2008,
+                hsync_end: 2052,
+                htotal: 2200,
+                vdisplay: 1080,
+                vsync_start: 1084,
+                vsync_end: 1089,
+                vtotal: 1125,
+                hskew: 0,
+                vscan: 0,
+                flags: ModeFlags::PHSYNC.bits(),
+                ..ModeInfo::default()
+            };
             edit(&mut raw);
-            unsafe { std::mem::transmute::<_, drm::control::Mode>(raw) }
+            Mode::from_raw(raw)
         };
 
         let base = mode_with(|_| {});
@@ -23118,7 +23055,7 @@ mod crtc_assignment_tests {
         let diff_vsync = mode_with(|raw| raw.vtotal = 1126);
         let diff_hskew = mode_with(|raw| raw.hskew = 1);
         let diff_vscan = mode_with(|raw| raw.vscan = 2);
-        let diff_flags = mode_with(|raw| raw.flags = drm::control::ModeFlags::NHSYNC.bits());
+        let diff_flags = mode_with(|raw| raw.flags = ModeFlags::NHSYNC.bits());
 
         for variant in [diff_clock, diff_hsync, diff_vsync, diff_hskew, diff_vscan, diff_flags] {
             assert_eq!(variant.size(), base.size());
@@ -23130,23 +23067,24 @@ mod crtc_assignment_tests {
     fn unplugged_outputs_rejects_same_size_different_timing_and_non_desktop_swap() {
         use connector::State::Connected;
 
-        let make_mode = |clock: u32, flags: u32| -> drm::control::Mode {
-            let mut raw: drm_ffi::drm_sys::drm_mode_modeinfo = unsafe { std::mem::zeroed() };
-            raw.clock = clock;
-            raw.hdisplay = 1920;
-            raw.hsync_start = 2008;
-            raw.hsync_end = 2052;
-            raw.htotal = 2200;
-            raw.vdisplay = 1080;
-            raw.vsync_start = 1084;
-            raw.vsync_end = 1089;
-            raw.vtotal = 1125;
-            raw.flags = flags;
-            unsafe { std::mem::transmute::<_, drm::control::Mode>(raw) }
+        let make_mode = |clock: u32, flags: u32| -> Mode {
+            Mode::from_raw(ModeInfo {
+                clock,
+                hdisplay: 1920,
+                hsync_start: 2008,
+                hsync_end: 2052,
+                htotal: 2200,
+                vdisplay: 1080,
+                vsync_start: 1084,
+                vsync_end: 1089,
+                vtotal: 1125,
+                flags,
+                ..ModeInfo::default()
+            })
         };
 
-        let old_mode = make_mode(148_500, drm::control::ModeFlags::PHSYNC.bits());
-        let diff_timing = make_mode(297_000, drm::control::ModeFlags::NHSYNC.bits());
+        let old_mode = make_mode(148_500, ModeFlags::PHSYNC.bits());
+        let diff_timing = make_mode(297_000, ModeFlags::NHSYNC.bits());
 
         let (h7, mut c7) = test_connector(7, Connected, &[40], Some(40));
         c7.modes = vec![diff_timing];
@@ -23179,16 +23117,17 @@ mod crtc_assignment_tests {
 
     #[test]
     fn inherits_live_crtc_requires_matching_current_mode_timings() {
-        let mode_with = |width: u16, height: u16, clock: u32, flags: u32| -> drm::control::Mode {
-            let mut raw: drm_ffi::drm_sys::drm_mode_modeinfo = unsafe { std::mem::zeroed() };
-            raw.clock = clock;
-            raw.hdisplay = width;
-            raw.vdisplay = height;
-            raw.flags = flags;
-            unsafe { std::mem::transmute::<_, drm::control::Mode>(raw) }
+        let mode_with = |width: u16, height: u16, clock: u32, flags: u32| -> Mode {
+            Mode::from_raw(ModeInfo {
+                clock,
+                hdisplay: width,
+                vdisplay: height,
+                flags,
+                ..ModeInfo::default()
+            })
         };
 
-        let preferred = mode_with(1920, 1080, 148_500, drm::control::ModeFlags::PHSYNC.bits());
+        let preferred = mode_with(1920, 1080, 148_500, ModeFlags::PHSYNC.bits());
         let (_, plane) = test_primary_plane(140);
         let (_, mut crtc) = test_crtc(40, 0, true, 140);
         crtc.current_mode = Some(preferred);
@@ -23207,12 +23146,10 @@ mod crtc_assignment_tests {
         in_use.crtc.current_mode = None;
         assert!(!in_use.inherits_live_crtc());
 
-        in_use.crtc.current_mode =
-            Some(mode_with(1280, 720, 148_500, drm::control::ModeFlags::PHSYNC.bits()));
+        in_use.crtc.current_mode = Some(mode_with(1280, 720, 148_500, ModeFlags::PHSYNC.bits()));
         assert!(!in_use.inherits_live_crtc());
 
-        in_use.crtc.current_mode =
-            Some(mode_with(1920, 1080, 148_350, drm::control::ModeFlags::NHSYNC.bits()));
+        in_use.crtc.current_mode = Some(mode_with(1920, 1080, 148_350, ModeFlags::NHSYNC.bits()));
         assert!(!in_use.inherits_live_crtc());
     }
 
