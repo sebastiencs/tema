@@ -436,7 +436,7 @@ mod tests {
         assert_eq!(r.str().unwrap(), "abc");
         assert_eq!(r.str().unwrap(), "wayland");
         assert_eq!(r.array().unwrap(), &[1, 2, 3]);
-        assert_eq!(r.array().unwrap(), &[]);
+        assert_eq!(r.array().unwrap(), &[] as &[u8]);
         assert_eq!(r.remaining(), 0);
     }
 
