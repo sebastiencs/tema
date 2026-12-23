@@ -184,6 +184,7 @@ mod drm;
 mod gbm;
 mod globals;
 mod idle_inhibit;
+mod idle_policy;
 mod indexmap;
 mod input;
 mod io_uring;

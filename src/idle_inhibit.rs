@@ -98,6 +98,7 @@ pub(crate) fn refresh(state: &mut State, dispatcher: &mut Dispatcher, now: Insta
             notification.resume_after_inhibition(dispatcher, now);
         }
     }
+    crate::idle_policy::on_inhibit_changed(state, dispatcher, now);
 }
 
 fn layer_is_honored(state: &State, root: Resolved<WlSurfaceId>) -> bool {

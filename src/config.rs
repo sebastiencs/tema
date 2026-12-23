@@ -1049,7 +1049,7 @@ impl RuntimeConfig {
         }
     }
 
-    fn load_from_path(path: &Path, xkb: &Xkb) -> anyhow::Result<Self> {
+    pub(crate) fn load_from_path(path: &Path, xkb: &Xkb) -> anyhow::Result<Self> {
         let file = match fs::read_to_string(path) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -1997,6 +1997,7 @@ pub fn reload_from_disk(
         || fullscreen_layer_changed;
     let previous_blur = state.config.effects.blur;
     let night_light_changed = next.night_light != state.config.night_light;
+    let idle_timeouts_changed = state.config.idle.timeouts != next.idle.timeouts;
     let changed = state.config != next;
     let previous_config = state.config.clone();
     state.config = next;
@@ -2024,6 +2025,9 @@ pub fn reload_from_disk(
     apply_output_settings(state, dispatcher);
     if night_light_changed {
         state.apply_night_light_config(state.config.night_light, dispatcher);
+    }
+    if idle_timeouts_changed {
+        crate::idle_policy::sync_config(state, dispatcher, std::time::Instant::now());
     }
     crate::seats::apply_seat_config(state, dispatcher, previous_config.seats != state.config.seats);
     if fullscreen_layer_changed {

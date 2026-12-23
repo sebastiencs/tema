@@ -1342,6 +1342,7 @@ pub struct State {
     hdr_rejected_logged: BTreeSet<String>,
     pub night_light: crate::night_light::NightLightState,
     pub dim_brightness: Option<crate::night_light::NightBrightness>,
+    pub(crate) idle_policy: crate::idle_policy::IdlePolicyState,
 }
 
 const INITIAL_WORKSPACES_PER_OUTPUT: usize = 4;
@@ -1549,6 +1550,7 @@ impl State {
             hdr_rejected_logged: BTreeSet::new(),
             night_light,
             dim_brightness: None,
+            idle_policy: crate::idle_policy::IdlePolicyState::default(),
         }
     }
 

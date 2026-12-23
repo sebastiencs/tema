@@ -409,6 +409,7 @@ pub(crate) fn note_seat_activity(
             now,
         );
     }
+    crate::idle_policy::on_activity(state, dispatcher, now);
 }
 
 /// A pointer device of `seat` went away. When it was the last pointer of the seat,

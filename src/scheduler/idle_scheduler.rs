@@ -27,17 +27,26 @@ use crate::{
     state::State,
 };
 
-/// Identity of one registered deadline. Phase 2 mints one per notification.
+/// Identity of one registered deadline across protocol notifications,
+/// built-in idle policy stages, and the `before_sleep` safety cap.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct IdleDeadlineId(u64);
+pub enum IdleDeadlineId {
+    ExtNotification(u64),
+    PolicyTimeout(usize),
+    SleepDelayCap,
+}
 
 impl IdleDeadlineId {
     pub const fn from_raw(raw: u64) -> Self {
-        Self(raw)
+        Self::ExtNotification(raw)
     }
 
     pub const fn raw(self) -> u64 {
-        self.0
+        match self {
+            Self::ExtNotification(raw) => raw,
+            Self::PolicyTimeout(idx) => idx as u64,
+            Self::SleepDelayCap => u64::MAX,
+        }
     }
 }
 
@@ -192,15 +201,16 @@ impl Model for IdleScheduler {
         dispatcher: &mut Dispatcher,
     ) -> std::result::Result<(), crate::runner::ModelFailure> {
         match action {
-            IdleSchedulerAction::Start => self.arm(dispatcher),
+            IdleSchedulerAction::Start => {
+                self.arm(dispatcher);
+                crate::idle_policy::sync_config(state, dispatcher, Instant::now());
+            }
             IdleSchedulerAction::SetDeadline { id, at } => {
                 self.deadlines.insert(id, at);
                 self.arm(dispatcher);
-                crate::wayland_objects::ext_idle_notification_v1::evaluate(
-                    state,
-                    dispatcher,
-                    Instant::now(),
-                );
+                let now = Instant::now();
+                crate::wayland_objects::ext_idle_notification_v1::evaluate(state, dispatcher, now);
+                crate::idle_policy::evaluate(state, dispatcher, now);
             }
             IdleSchedulerAction::ClearDeadline { id } => {
                 self.deadlines.remove(&id);
@@ -210,6 +220,7 @@ impl Model for IdleScheduler {
                 self.expire(now);
                 self.arm(dispatcher);
                 crate::wayland_objects::ext_idle_notification_v1::evaluate(state, dispatcher, now);
+                crate::idle_policy::evaluate(state, dispatcher, now);
             }
             IdleSchedulerAction::Fired => {
                 self.read_op_id = None;
@@ -217,6 +228,7 @@ impl Model for IdleScheduler {
                 self.expire(now);
                 self.arm(dispatcher);
                 crate::wayland_objects::ext_idle_notification_v1::evaluate(state, dispatcher, now);
+                crate::idle_policy::evaluate(state, dispatcher, now);
             }
             IdleSchedulerAction::Failed { error } => {
                 self.read_op_id = None;
