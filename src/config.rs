@@ -4188,14 +4188,14 @@ mod tests {
                 .enabled
         );
         assert!(
-            RuntimeConfig::parse_for_test("[xwayland]\nenabled = true\n", &xkb)
+            RuntimeConfig::parse_for_test("xwayland {\n    enabled #true\n}\n", &xkb)
                 .unwrap()
                 .xwayland
                 .enabled
         );
 
         let disabled =
-            RuntimeConfig::parse_for_test("[xwayland]\nenabled = false\n", &xkb).unwrap();
+            RuntimeConfig::parse_for_test("xwayland {\n    enabled #false\n}\n", &xkb).unwrap();
         assert!(!disabled.xwayland.enabled);
     }
 
@@ -4212,21 +4212,21 @@ mod tests {
             XwaylandScalingMode::Default,
         );
         assert_eq!(
-            RuntimeConfig::parse_for_test("[xwayland]\nscaling_mode = \"default\"\n", &xkb)
+            RuntimeConfig::parse_for_test("xwayland {\n    scaling-mode \"default\"\n}\n", &xkb)
                 .unwrap()
                 .xwayland
                 .scaling_mode,
             XwaylandScalingMode::Default,
         );
         assert_eq!(
-            RuntimeConfig::parse_for_test("[xwayland]\nscaling_mode = \"downscaled\"\n", &xkb)
+            RuntimeConfig::parse_for_test("xwayland {\n    scaling-mode \"downscaled\"\n}\n", &xkb)
                 .unwrap()
                 .xwayland
                 .scaling_mode,
             XwaylandScalingMode::Downscaled,
         );
         assert_eq!(
-            RuntimeConfig::parse_for_test("[xwayland]\nscaling_mode = \"Downscaled\"\n", &xkb)
+            RuntimeConfig::parse_for_test("xwayland {\n    scaling-mode \"Downscaled\"\n}\n", &xkb)
                 .unwrap()
                 .xwayland
                 .scaling_mode,
@@ -4237,17 +4237,19 @@ mod tests {
 
     #[test]
     fn rejects_an_unknown_xwayland_scaling_mode() {
-        let error =
-            RuntimeConfig::parse_for_test("[xwayland]\nscaling_mode = \"blurry\"\n", &Xkb::new())
-                .unwrap_err();
+        let error = RuntimeConfig::parse_for_test(
+            "xwayland {\n    scaling-mode \"blurry\"\n}\n",
+            &Xkb::new(),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("invalid xwayland.scaling_mode"), "{error:#}");
     }
 
     #[test]
     fn rejects_unknown_xwayland_keys() {
         let error =
-            RuntimeConfig::parse_for_test("[xwayland]\nbogus = 1\n", &Xkb::new()).unwrap_err();
-        assert!(error.to_string().contains("unknown field"), "{error:#}");
+            RuntimeConfig::parse_for_test("xwayland {\n    bogus 1\n}\n", &Xkb::new()).unwrap_err();
+        assert!(error.to_string().contains("unknown node"), "{error:#}");
     }
 
     #[test]
@@ -4261,27 +4263,27 @@ mod tests {
                 .enabled
         );
         assert!(
-            RuntimeConfig::parse_for_test("[session_management]\nenabled = true\n", &xkb)
+            RuntimeConfig::parse_for_test("session-management {\n    enabled #true\n}\n", &xkb)
                 .unwrap()
                 .session_management
                 .enabled
         );
         assert!(
-            !RuntimeConfig::parse_for_test("[session_management]\nenabled = false\n", &xkb)
+            !RuntimeConfig::parse_for_test("session-management {\n    enabled #false\n}\n", &xkb)
                 .unwrap()
                 .session_management
                 .enabled
         );
-        let error =
-            RuntimeConfig::parse_for_test("[session_management]\nbogus = 1\n", &xkb).unwrap_err();
-        assert!(error.to_string().contains("unknown field"), "{error:#}");
+        let error = RuntimeConfig::parse_for_test("session-management {\n    bogus 1\n}\n", &xkb)
+            .unwrap_err();
+        assert!(error.to_string().contains("unknown node"), "{error:#}");
     }
 
     #[test]
     fn reload_toggles_the_session_manager_global() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[session_management]\nenabled = true\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "session-management {\n    enabled #true\n}\n").unwrap();
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
         let mut state = state_for_tests_with_config(config);
@@ -4293,7 +4295,7 @@ mod tests {
         crate::session::sync_session_manager_global(&mut state, &mut dispatcher);
         let name = state.session_manager_global.unwrap();
 
-        fs::write(&path, "[session_management]\nenabled = false\n").unwrap();
+        fs::write(&path, "session-management {\n    enabled #false\n}\n").unwrap();
         reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
         assert!(state.session_manager_global.is_none());
         assert!(dispatcher.test_has_queued_action(
@@ -4306,7 +4308,7 @@ mod tests {
             }
         ));
 
-        fs::write(&path, "[session_management]\nenabled = true\n").unwrap();
+        fs::write(&path, "session-management {\n    enabled #true\n}\n").unwrap();
         reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
         let added = state.session_manager_global.unwrap();
         assert!(dispatcher.test_has_queued_action(
@@ -4327,15 +4329,17 @@ mod tests {
     #[test]
     fn reload_applies_a_changed_xwayland_enabled() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
+        let path = temp_dir.to_path_buf().join("config.kdl");
         fs::write(
             &path,
             r#"
-            [general]
-            outer_gap = 4
+            general {
+                outer-gap 4
+            }
 
-            [xwayland]
-            enabled = true
+            xwayland {
+                enabled #true
+            }
             "#,
         )
         .unwrap();
@@ -4349,11 +4353,13 @@ mod tests {
         fs::write(
             &path,
             r#"
-            [general]
-            outer_gap = 16
+            general {
+                outer-gap 16
+            }
 
-            [xwayland]
-            enabled = false
+            xwayland {
+                enabled #false
+            }
             "#,
         )
         .unwrap();
@@ -4375,8 +4381,9 @@ mod tests {
     #[test]
     fn reload_applies_a_changed_scaling_mode_and_enabled() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[xwayland]\nenabled = false\nscaling_mode = \"default\"\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "xwayland {\n    enabled #false\n    scaling-mode \"default\"\n}\n")
+            .unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -4384,7 +4391,8 @@ mod tests {
         state.config.path = path.clone();
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[xwayland]\nenabled = true\nscaling_mode = \"downscaled\"\n").unwrap();
+        fs::write(&path, "xwayland {\n    enabled #true\n    scaling-mode \"downscaled\"\n}\n")
+            .unwrap();
 
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
@@ -4418,8 +4426,8 @@ mod tests {
         };
 
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[xwayland]\nscaling_mode = \"default\"\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "xwayland {\n    scaling-mode \"default\"\n}\n").unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -4448,7 +4456,7 @@ mod tests {
 
         fs::write(
             &path,
-            "[output.scales]\ntest-output = 2\n\n[xwayland]\nscaling_mode = \"downscaled\"\n",
+            "output \"test-output\" {\n    scale 2\n}\n\nxwayland {\n    scaling-mode \"downscaled\"\n}\n",
         )
         .unwrap();
         reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
@@ -4488,8 +4496,8 @@ mod tests {
     #[test]
     fn reload_applies_an_xwayland_only_change() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[xwayland]\nenabled = false\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "xwayland {\n    enabled #false\n}\n").unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -4497,7 +4505,7 @@ mod tests {
         state.config.path = path.clone();
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[xwayland]\nenabled = true\n").unwrap();
+        fs::write(&path, "xwayland {\n    enabled #true\n}\n").unwrap();
 
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
@@ -4515,15 +4523,17 @@ mod tests {
     #[test]
     fn reload_leaves_an_unchanged_xwayland_enabled_alone() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
+        let path = temp_dir.to_path_buf().join("config.kdl");
         fs::write(
             &path,
             r#"
-            [general]
-            outer_gap = 4
+            general {
+                outer-gap 4
+            }
 
-            [xwayland]
-            enabled = true
+            xwayland {
+                enabled #true
+            }
             "#,
         )
         .unwrap();
@@ -4537,11 +4547,13 @@ mod tests {
         fs::write(
             &path,
             r#"
-            [general]
-            outer_gap = 16
+            general {
+                outer-gap 16
+            }
 
-            [xwayland]
-            enabled = true
+            xwayland {
+                enabled #true
+            }
             "#,
         )
         .unwrap();
@@ -4563,15 +4575,17 @@ mod tests {
     #[test]
     fn reload_keeps_last_good_config_when_new_file_is_invalid() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
+        let path = temp_dir.to_path_buf().join("config.kdl");
         fs::write(
             &path,
             r#"
-            [general]
-            cursor_theme = "Adwaita"
+            general {
+                cursor-theme "Adwaita"
+            }
 
-            [bindings]
-            "Super+Return" = { action = "reload-config" }
+            binds {
+                "Super+Return" { reload-config; }
+            }
             "#,
         )
         .unwrap();
@@ -4582,7 +4596,7 @@ mod tests {
         state.config.path = path.clone();
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[bindings\n").unwrap();
+        fs::write(&path, "binds {\n").unwrap();
 
         let error = reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding)
             .unwrap_err();
@@ -4599,7 +4613,7 @@ mod tests {
         };
         let xkb = Xkb::new();
         let mut state = state_for_tests_with_config(
-            RuntimeConfig::parse_for_test("[output.scales]\n\"DP-1\" = 1.0\n", &xkb).unwrap(),
+            RuntimeConfig::parse_for_test("output \"DP-1\" {\n    scale 1.0\n}\n", &xkb).unwrap(),
         );
         let output_id = state.insert_output(test_output(
             BackendOutputRef::new(DrmId::from(0usize)),
@@ -4634,8 +4648,12 @@ mod tests {
             test_support::test_output,
         };
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[output.scales]\n\"DP-1\" = 1.0\n\"HDMI-A-1\" = 1.0\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(
+            &path,
+            "output \"DP-1\" {\n    scale 1.0\n}\noutput \"HDMI-A-1\" {\n    scale 1.0\n}\n",
+        )
+        .unwrap();
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
         let mut state = state_for_tests_with_config(config);
@@ -4647,7 +4665,11 @@ mod tests {
             state.outputs[output_id].management.scale_override = Some(FractionalScale::TWO);
             state.outputs[output_id].scale = FractionalScale::TWO;
         }
-        fs::write(&path, "[output.scales]\n\"DP-1\" = 1.5\n\"HDMI-A-1\" = 1.0\n").unwrap();
+        fs::write(
+            &path,
+            "output \"DP-1\" {\n    scale 1.5\n}\noutput \"HDMI-A-1\" {\n    scale 1.0\n}\n",
+        )
+        .unwrap();
         let mut dispatcher = Dispatcher::default();
 
         reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
@@ -4671,11 +4693,13 @@ mod tests {
 
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [general]
-            allow_tearing = false
+            general {
+                allow-tearing #false
+            }
 
-            [output.tearing]
-            "DP-1" = true
+            output "DP-1" {
+                tearing #true
+            }
             "#,
             &xkb,
         )
@@ -4700,9 +4724,18 @@ mod tests {
 
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [output.color]
-            "DP-1" = { tf = "srgb", primaries = "edid", sdr_white = 100 }
-            "DP-2" = { tf = "gamma22" }
+            output "DP-1" {
+                color {
+                    tf "srgb"
+                    primaries "edid"
+                    sdr-white 100
+                }
+            }
+            output "DP-2" {
+                color {
+                    tf "gamma22"
+                }
+            }
             "#,
             &xkb,
         )
@@ -4740,8 +4773,11 @@ mod tests {
 
         let ten_bit = RuntimeConfig::parse_for_test(
             r#"
-            [output.color]
-            "DP-1" = { bitdepth = 10 }
+            output "DP-1" {
+                color {
+                    bitdepth 10
+                }
+            }
             "#,
             &xkb,
         )
@@ -4753,9 +4789,20 @@ mod tests {
 
         let hdr = RuntimeConfig::parse_for_test(
             r#"
-            [output.color]
-            "DP-1" = { mode = "hdr" }
-            "DP-2" = { mode = "hdr", sdr_white = 120, min_luminance = 0.01, max_luminance = 600, max_fall = 200 }
+            output "DP-1" {
+                color {
+                    mode "hdr"
+                }
+            }
+            output "DP-2" {
+                color {
+                    mode "hdr"
+                    sdr-white 120
+                    min-luminance 0.01
+                    max-luminance 600
+                    max-fall 200
+                }
+            }
             "#,
             &xkb,
         )
@@ -4775,20 +4822,13 @@ mod tests {
 
         let xkb = Xkb::new();
         for source in [
-            r#"[output.color]
-            "DP-1" = { tf = "pq" }"#,
-            r#"[output.color]
-            "DP-1" = { primaries = "bt2020" }"#,
-            r#"[output.color]
-            "DP-1" = { sdr_white = 0.2 }"#,
-            r#"[output.color]
-            "DP-1" = { hdr = true }"#,
-            r#"[output.color]
-            "DP-1" = { mode = "pq" }"#,
-            r#"[output.color]
-            "DP-1" = { bitdepth = 12 }"#,
-            r#"[output.color]
-            "DP-1" = { mode = "hdr", max_luminance = 10, max_fall = 20 }"#,
+            r#"output "DP-1" { color { tf "pq"; }; }"#,
+            r#"output "DP-1" { color { primaries "bt2020"; }; }"#,
+            r#"output "DP-1" { color { sdr-white 0.2; }; }"#,
+            r#"output "DP-1" { color { hdr #true; }; }"#,
+            r#"output "DP-1" { color { mode "pq"; }; }"#,
+            r#"output "DP-1" { color { bitdepth 12; }; }"#,
+            r#"output "DP-1" { color { mode "hdr"; max-luminance 10; max-fall 20; }; }"#,
         ] {
             assert!(RuntimeConfig::parse_for_test(source, &xkb).is_err(), "{source}");
         }
@@ -4801,19 +4841,24 @@ mod tests {
         assert!(defaults.color_management.enabled);
 
         let disabled =
-            RuntimeConfig::parse_for_test("[color_management]\nenabled = false\n", &xkb).unwrap();
+            RuntimeConfig::parse_for_test("color-management {\n    enabled #false\n}\n", &xkb)
+                .unwrap();
         assert!(!disabled.color_management.enabled);
 
-        let error =
-            RuntimeConfig::parse_for_test("[color_management]\nicc = true\n", &xkb).unwrap_err();
+        let error = RuntimeConfig::parse_for_test("color-management {\n    icc #true\n}\n", &xkb)
+            .unwrap_err();
         assert!(error.to_string().contains("icc"), "{error}");
     }
 
     #[test]
     fn reload_keeps_the_running_color_management_switch() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[color_management]\nenabled = true\n[general]\nouter_gap = 4\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(
+            &path,
+            "color-management {\n    enabled #true\n}\ngeneral {\n    outer-gap 4\n}\n",
+        )
+        .unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -4821,15 +4866,21 @@ mod tests {
         state.config.path = path.clone();
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[color_management]\nenabled = false\n[general]\nouter_gap = 4\n")
-            .unwrap();
+        fs::write(
+            &path,
+            "color-management {\n    enabled #false\n}\ngeneral {\n    outer-gap 4\n}\n",
+        )
+        .unwrap();
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
         assert!(!changed);
         assert!(state.config.color_management.enabled);
 
-        fs::write(&path, "[color_management]\nenabled = false\n[general]\nouter_gap = 12\n")
-            .unwrap();
+        fs::write(
+            &path,
+            "color-management {\n    enabled #false\n}\ngeneral {\n    outer-gap 12\n}\n",
+        )
+        .unwrap();
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
         assert!(changed);
@@ -4840,15 +4891,17 @@ mod tests {
     #[test]
     fn reload_keeps_last_good_config_when_tearing_value_has_the_wrong_type() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
+        let path = temp_dir.to_path_buf().join("config.kdl");
         fs::write(
             &path,
             r#"
-            [general]
-            allow_tearing = false
+            general {
+                allow-tearing #false
+            }
 
-            [output.tearing]
-            "DP-1" = true
+            output "DP-1" {
+                tearing #true
+            }
             "#,
         )
         .unwrap();
@@ -4859,7 +4912,7 @@ mod tests {
         state.config.path = path.clone();
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[output.tearing]\n\"DP-1\" = \"yes\"\n").unwrap();
+        fs::write(&path, "output \"DP-1\" {\n    tearing \"yes\"\n}\n").unwrap();
 
         let error = reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding)
             .unwrap_err();
@@ -4871,8 +4924,8 @@ mod tests {
     #[test]
     fn reload_requests_a_frame_when_tearing_changes() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[general]\nallow_tearing = true\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "general {\n    allow-tearing #true\n}\n").unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -4882,8 +4935,11 @@ mod tests {
         let output_id = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, "DP-1"));
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[general]\nallow_tearing = true\n\n[output.tearing]\n\"DP-1\" = false\n")
-            .unwrap();
+        fs::write(
+            &path,
+            "general {\n    allow-tearing #true\n}\n\noutput \"DP-1\" {\n    tearing #false\n}\n",
+        )
+        .unwrap();
 
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
@@ -4903,7 +4959,7 @@ mod tests {
                 .send_content_type
         );
         assert!(
-            !RuntimeConfig::parse_for_test("[general]\nsend_content_type = false\n", &xkb)
+            !RuntimeConfig::parse_for_test("general {\n    send-content-type #false\n}\n", &xkb)
                 .unwrap()
                 .general
                 .send_content_type
@@ -4913,8 +4969,8 @@ mod tests {
     #[test]
     fn reload_requests_a_frame_when_send_content_type_changes() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[general]\nsend_content_type = true\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "general {\n    send-content-type #true\n}\n").unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -4924,7 +4980,7 @@ mod tests {
         let output_id = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, "DP-1"));
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[general]\nsend_content_type = false\n").unwrap();
+        fs::write(&path, "general {\n    send-content-type #false\n}\n").unwrap();
 
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
@@ -4944,21 +5000,27 @@ mod tests {
                 .fullscreen_hides_top_layer
         );
         assert!(
-            !RuntimeConfig::parse_for_test("[general]\nfullscreen_hides_top_layer = false\n", &xkb)
-                .unwrap()
-                .general
-                .fullscreen_hides_top_layer
+            !RuntimeConfig::parse_for_test(
+                "general {\n    fullscreen-hides-top-layer #false\n}\n",
+                &xkb,
+            )
+            .unwrap()
+            .general
+            .fullscreen_hides_top_layer
         );
         assert!(
-            RuntimeConfig::parse_for_test("[general]\nfullscreen_hides_top_layer = true\n", &xkb)
-                .unwrap()
-                .general
-                .fullscreen_hides_top_layer
+            RuntimeConfig::parse_for_test(
+                "general {\n    fullscreen-hides-top-layer #true\n}\n",
+                &xkb,
+            )
+            .unwrap()
+            .general
+            .fullscreen_hides_top_layer
         );
 
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[general]\nfullscreen_hides_top_layer = true\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "general {\n    fullscreen-hides-top-layer #true\n}\n").unwrap();
 
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
         let mut state = state_for_tests_with_config(config);
@@ -4967,7 +5029,7 @@ mod tests {
         let output_id = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, "DP-1"));
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[general]\nfullscreen_hides_top_layer = false\n").unwrap();
+        fs::write(&path, "general {\n    fullscreen-hides-top-layer #false\n}\n").unwrap();
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
 
@@ -4984,7 +5046,7 @@ mod tests {
         assert_eq!(defaults.output_vrr("DP-1"), VrrMode::On);
 
         let config = RuntimeConfig::parse_for_test(
-            "[general]\nvrr = \"auto\"\n\n[output.vrr]\n\"DP-1\" = \"OFF\"\n",
+            "general {\n    vrr \"auto\"\n}\n\noutput \"DP-1\" {\n    vrr \"OFF\"\n}\n",
             &xkb,
         )
         .unwrap();
@@ -4997,12 +5059,12 @@ mod tests {
     #[test]
     fn an_unknown_vrr_value_is_an_error() {
         let xkb = Xkb::new();
-        let error = RuntimeConfig::parse_for_test("[general]\nvrr = \"maybe\"\n", &xkb)
+        let error = RuntimeConfig::parse_for_test("general {\n    vrr \"maybe\"\n}\n", &xkb)
             .err()
             .expect("unknown general.vrr");
         assert!(format!("{error:#}").contains("invalid general.vrr `maybe`"));
 
-        let error = RuntimeConfig::parse_for_test("[output.vrr]\n\"DP-1\" = \"fast\"\n", &xkb)
+        let error = RuntimeConfig::parse_for_test("output \"DP-1\" {\n    vrr \"fast\"\n}\n", &xkb)
             .err()
             .expect("unknown output.vrr");
         assert!(format!("{error:#}").contains("`DP-1`"));
@@ -5011,8 +5073,8 @@ mod tests {
     #[test]
     fn reload_requests_a_frame_when_vrr_changes() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[general]\nvrr = \"on\"\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "general {\n    vrr \"on\"\n}\n").unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -5022,7 +5084,11 @@ mod tests {
         let output_id = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, "DP-1"));
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[general]\nvrr = \"on\"\n\n[output.vrr]\n\"DP-1\" = \"auto\"\n").unwrap();
+        fs::write(
+            &path,
+            "general {\n    vrr \"on\"\n}\n\noutput \"DP-1\" {\n    vrr \"auto\"\n}\n",
+        )
+        .unwrap();
 
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
@@ -5035,8 +5101,8 @@ mod tests {
     #[test]
     fn reload_requests_a_frame_when_general_vrr_changes_alone() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[general]\nvrr = \"on\"\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "general {\n    vrr \"on\"\n}\n").unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -5046,7 +5112,7 @@ mod tests {
         let output_id = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, "DP-1"));
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[general]\nvrr = \"auto\"\n").unwrap();
+        fs::write(&path, "general {\n    vrr \"auto\"\n}\n").unwrap();
 
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
@@ -5059,8 +5125,8 @@ mod tests {
     #[test]
     fn reload_with_unchanged_vrr_requests_no_frame() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[general]\nvrr = \"auto\"\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "general {\n    vrr \"auto\"\n}\n").unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -5080,16 +5146,18 @@ mod tests {
     #[test]
     fn reload_dispatches_workspace_state_changed_when_config_changes() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
+        let path = temp_dir.to_path_buf().join("config.kdl");
         fs::write(
             &path,
             r#"
-            [general]
-            cursor_theme = "Adwaita"
-            outer_gap = 4
+            general {
+                cursor-theme "Adwaita"
+                outer-gap 4
+            }
 
-            [bindings]
-            "Super+Return" = { action = "reload-config" }
+            binds {
+                "Super+Return" { reload-config; }
+            }
             "#,
         )
         .unwrap();
@@ -5103,12 +5171,14 @@ mod tests {
         fs::write(
             &path,
             r#"
-            [general]
-            cursor_theme = "Adwaita"
-            outer_gap = 16
+            general {
+                cursor-theme "Adwaita"
+                outer-gap 16
+            }
 
-            [bindings]
-            "Super+Return" = { action = "reload-config" }
+            binds {
+                "Super+Return" { reload-config; }
+            }
             "#,
         )
         .unwrap();
@@ -5127,16 +5197,18 @@ mod tests {
     #[test]
     fn reload_marks_all_workspaces_dirty_when_config_changes() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
+        let path = temp_dir.to_path_buf().join("config.kdl");
         fs::write(
             &path,
             r#"
-            [general]
-            cursor_theme = "Adwaita"
-            outer_gap = 4
+            general {
+                cursor-theme "Adwaita"
+                outer-gap 4
+            }
 
-            [bindings]
-            "Super+Return" = { action = "reload-config" }
+            binds {
+                "Super+Return" { reload-config; }
+            }
             "#,
         )
         .unwrap();
@@ -5164,12 +5236,14 @@ mod tests {
         fs::write(
             &path,
             r#"
-            [general]
-            cursor_theme = "Adwaita"
-            outer_gap = 16
+            general {
+                cursor-theme "Adwaita"
+                outer-gap 16
+            }
 
-            [bindings]
-            "Super+Return" = { action = "reload-config" }
+            binds {
+                "Super+Return" { reload-config; }
+            }
             "#,
         )
         .unwrap();
