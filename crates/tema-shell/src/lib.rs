@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod battery;
+pub mod bluetooth;
 pub mod clock;
 pub mod config;
 pub mod ctl;
@@ -8,6 +9,7 @@ pub mod greetd;
 pub mod icons;
 pub mod ipc;
 pub mod mpris;
+pub mod network;
 pub mod notifications;
 pub mod pam;
 pub mod polkit;
