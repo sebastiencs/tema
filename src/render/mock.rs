@@ -7,11 +7,10 @@ use std::{
     rc::Rc,
 };
 
-use drm::buffer::DrmFourcc;
-
 use crate::{
     dmabuf::{DmaBuf, DmaBufId, DmaBufPlane},
     drm::{Modifier, ARGB8888},
+    kms::DrmFourcc,
     region::{DamageRegion, RectI},
     render::{
         BoundedLruCache, FrameElement, FramePhase, GraphicsApi, OffscreenTarget, OutputFrameRecipe,

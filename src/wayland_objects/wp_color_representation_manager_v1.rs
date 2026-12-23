@@ -458,7 +458,7 @@ mod tests {
             Some(crate::color::yuv::CoefficientKind::Identity)
         );
 
-        let nv12 = crate::drm::client_format(drm::buffer::DrmFourcc::Nv12).unwrap();
+        let nv12 = crate::drm::client_format(crate::kms::DrmFourcc::Nv12).unwrap();
         attach(&mut client, &mut state, &mut dispatcher, surface, nv12, 21);
         commit(&mut client, &mut state, &mut dispatcher, surface);
         assert_eq!(

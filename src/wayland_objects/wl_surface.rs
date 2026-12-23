@@ -414,7 +414,7 @@ impl Default for LatestCommitted {
 
 #[derive(Clone, Debug, Default)]
 struct SurfaceShmUploadState {
-    format_key: Option<(i32, i32, drm::buffer::DrmFourcc)>,
+    format_key: Option<(i32, i32, crate::kms::DrmFourcc)>,
     revision: u64,
     damage_history: VecDeque<(u64, DamageRegion)>,
     evicted_revision: u64,

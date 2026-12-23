@@ -2,9 +2,10 @@
 
 use std::rc::Rc;
 
-use drm::buffer::DrmFourcc;
-
-use crate::render::{Renderer, RendererError, ShmImage, Texture};
+use crate::{
+    kms::DrmFourcc,
+    render::{Renderer, RendererError, ShmImage, Texture},
+};
 
 /// Distinct colors kept per renderer. A client cycling colors cannot grow it.
 pub(crate) const SINGLE_PIXEL_TEXTURE_CAPACITY: usize = 64;

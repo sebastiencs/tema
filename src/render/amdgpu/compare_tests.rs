@@ -7,8 +7,6 @@ use std::{
     time::Duration,
 };
 
-use drm::buffer::DrmFourcc;
-
 use crate::{
     color::{
         yuv::{apply_rows, bt709_limited_rgb, encode_byte, CoefficientKind, VideoRange},
@@ -21,6 +19,7 @@ use crate::{
     },
     drm::{node::open_matching_render_node, DrmFd, Modifier},
     gbm::{BufferObject, GbmDevice, UseFlags},
+    kms::DrmFourcc,
     region::{DamageRegion, RectI},
     render::{
         inert_texture, vulkan::VulkanRenderer, BlurRegion, BlurVisualStyle, BorderGradient,

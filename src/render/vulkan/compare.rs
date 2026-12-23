@@ -1,7 +1,5 @@
 use std::{fs::OpenOptions, os::fd::OwnedFd, path::PathBuf, rc::Rc};
 
-use drm::buffer::DrmFourcc;
-
 use crate::{
     color::{
         ColorManager, ColorTransform, ImageDescriptionParams, Luminances, NamedPrimaries,
@@ -10,6 +8,7 @@ use crate::{
     config::{RendererSelection, RgbaColor, RoundingPower, ShadowPower},
     drm::DrmFd,
     gbm::{GbmDevice, UseFlags},
+    kms::DrmFourcc,
     region::{DamageRegion, RectI},
     render::{
         create_renderer, BlurVisualStyle, BorderGradient, EffectElement, FrameElement, FramePhase,

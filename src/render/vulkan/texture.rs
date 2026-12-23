@@ -287,8 +287,8 @@ impl VulkanTexture {
             }
         };
         let yuv_mode = match source.format.drm {
-            drm::buffer::DrmFourcc::P010 => crate::render::color_pipeline::YUV_BT709_LIMITED_10,
-            drm::buffer::DrmFourcc::Nv12 => crate::render::color_pipeline::YUV_BT709_LIMITED_8,
+            crate::kms::DrmFourcc::P010 => crate::render::color_pipeline::YUV_BT709_LIMITED_10,
+            crate::kms::DrmFourcc::Nv12 => crate::render::color_pipeline::YUV_BT709_LIMITED_8,
             _ => 0,
         };
         Ok(Self {
@@ -1030,10 +1030,10 @@ mod tests {
     use {
         super::{checked_rows, pack_shm_subrects},
         crate::{
+            kms::DrmFourcc,
             region::RectI,
             render::{RendererError, ShmImage},
         },
-        drm::buffer::DrmFourcc,
     };
 
     #[test]

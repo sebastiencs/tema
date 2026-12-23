@@ -4,15 +4,13 @@ use std::{
     rc::Rc,
 };
 
-use {
-    drm::buffer::DrmFourcc,
-    khronos_types::{egl, gl},
-};
+use khronos_types::{egl, gl};
 
 use {
     super::{context::EglContextHandle, loader::ImageKHR},
     crate::{
         drm::{client_format, Format, FormatKind, Modifier},
+        kms::DrmFourcc,
         region::RectI,
         render::{RenderDeviceId, ShmImage, Texture},
     },
@@ -661,11 +659,11 @@ impl GlTexture {
 
 #[cfg(test)]
 mod tests {
-    use {drm::buffer::DrmFourcc, khronos_types::gl};
+    use khronos_types::gl;
 
     use {
         super::{clamp_shm_damage_rects, gl_upload_format},
-        crate::region::RectI,
+        crate::{kms::DrmFourcc, region::RectI},
     };
 
     #[test]

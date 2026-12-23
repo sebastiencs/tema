@@ -8,11 +8,10 @@ use std::{
     time::Duration,
 };
 
-use drm::buffer::DrmFourcc;
-
 use crate::{
     color::{ColorRepresentation, ColorTransform, TransferFunction, YuvConversion},
     dmabuf::{DmaBuf, DmaBufId, DMA_BUF_SYNC_READ, DMA_BUF_SYNC_WRITE},
+    kms::DrmFourcc,
     region::{DamageRegion, RectI},
     render::{
         blend::{create_regions, encode_from_linear, intersect_damage, retarget_elements},

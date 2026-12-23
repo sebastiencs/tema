@@ -15,10 +15,11 @@ mod texture;
 
 use std::{fmt, os::fd::AsFd, rc::Rc};
 
-use {ash::vk, drm::buffer::DrmFourcc};
+use ash::vk;
 
 use crate::{
     dmabuf::{DmaBuf, DmaBufId},
+    kms::DrmFourcc,
     region::{DamageRegion, RectI},
     render::{
         BoundedLruCache, FrameElement, GraphicsApi, OffscreenTarget, OutputFrameRecipe,
@@ -571,12 +572,11 @@ mod compare;
 mod tests {
     use std::{fs::OpenOptions, os::fd::OwnedFd, path::PathBuf, rc::Rc};
 
-    use drm::buffer::DrmFourcc;
-
     use crate::{
         config::RendererSelection,
         drm::DrmFd,
         gbm::{GbmDevice, UseFlags},
+        kms::DrmFourcc,
         region::{DamageRegion, RectI},
         render::{create_renderer, OutputFrameRecipe, RenderFrame, RenderSyncMode, Renderer},
         transform::OutputPresentationTransform,

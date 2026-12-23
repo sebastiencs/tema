@@ -8,7 +8,6 @@ use std::{
 
 use {
     ash::{vk, Device},
-    drm::buffer::DrmFourcc,
     gpu_alloc::{Config, GpuAllocator},
     gpu_alloc_ash::AshMemoryDevice,
 };
@@ -20,7 +19,10 @@ use {
         instance::VulkanInstance,
         sync,
     },
-    crate::render::{RenderDeviceId, RendererError},
+    crate::{
+        kms::DrmFourcc,
+        render::{RenderDeviceId, RendererError},
+    },
 };
 
 pub(super) const FENCE_WAIT_TIMEOUT_NS: u64 = 2_000_000_000;

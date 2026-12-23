@@ -10,7 +10,6 @@ use std::{
 use drm::control::FbCmd2Flags;
 
 use drm::{
-    buffer::DrmFourcc,
     control::{
         self, connector, crtc, encoder, plane,
         property::{self, ValueType},
@@ -28,6 +27,7 @@ use crate::{
         model::IoUringAction,
         ring::{PollCompleted, ReadWriteCompleted, RingId},
     },
+    kms::DrmFourcc,
     object::Object,
     region::{DamageRegion, RectI},
     render::{
@@ -303,7 +303,7 @@ pub fn renderer_query_fourccs() -> Vec<DrmFourcc> {
 
 #[cfg(test)]
 mod format_table_tests {
-    use drm::buffer::DrmFourcc;
+    use crate::kms::DrmFourcc;
 
     use super::{
         client_format, is_ten_bit_scanout_fourcc, known_format, output_format,

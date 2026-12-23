@@ -2,9 +2,7 @@
 
 #![allow(dead_code)]
 
-use drm::buffer::DrmFourcc;
-
-use crate::render::amdgpu::regs::SPI_SHADER_COL_FORMAT_FP16_ABGR;
+use crate::{kms::DrmFourcc, render::amdgpu::regs::SPI_SHADER_COL_FORMAT_FP16_ABGR};
 
 pub const GFX11_LINEAR_ALIGN_BYTES: u64 = 256;
 pub const GFX11_MAX_DIM: u32 = 16384;

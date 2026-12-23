@@ -160,7 +160,7 @@ impl GbmDevice {
     pub fn create_bo(
         &self,
         mode: &crate::kms::Mode,
-        format: drm::buffer::DrmFourcc,
+        format: crate::kms::DrmFourcc,
         flags: UseFlags,
         modifiers: &[Modifier],
     ) -> BufferObject {
@@ -172,7 +172,7 @@ impl GbmDevice {
     pub fn try_create_scanout_bo(
         &self,
         mode: &crate::kms::Mode,
-        format: drm::buffer::DrmFourcc,
+        format: crate::kms::DrmFourcc,
         flags: UseFlags,
         modifiers: &[Modifier],
     ) -> Option<BufferObject> {
@@ -187,7 +187,7 @@ impl GbmDevice {
         &self,
         width: u32,
         height: u32,
-        format: drm::buffer::DrmFourcc,
+        format: crate::kms::DrmFourcc,
         flags: UseFlags,
         modifiers: &[Modifier],
     ) -> BufferObject {
@@ -200,7 +200,7 @@ impl GbmDevice {
         &self,
         width: u32,
         height: u32,
-        format: drm::buffer::DrmFourcc,
+        format: crate::kms::DrmFourcc,
         flags: UseFlags,
     ) -> Option<BufferObject> {
         let bo = unsafe {
@@ -218,7 +218,7 @@ impl GbmDevice {
         height: u32,
         explicit_flags: Option<UseFlags>,
     ) -> Option<BufferObject> {
-        let format = drm::buffer::DrmFourcc::Argb8888;
+        let format = crate::kms::DrmFourcc::Argb8888;
         match explicit_flags {
             Some(flags) => {
                 log::debug!(
@@ -240,7 +240,7 @@ impl GbmDevice {
         &self,
         width: u32,
         height: u32,
-        format: drm::buffer::DrmFourcc,
+        format: crate::kms::DrmFourcc,
         flags: UseFlags,
         modifiers: &[Modifier],
     ) -> Option<BufferObject> {
@@ -266,7 +266,7 @@ impl GbmDevice {
         &self,
         width: u32,
         height: u32,
-        format: drm::buffer::DrmFourcc,
+        format: crate::kms::DrmFourcc,
         flags: UseFlags,
         modifiers: &[Modifier],
     ) -> *mut gbm_bo {
@@ -279,7 +279,7 @@ impl GbmDevice {
         &self,
         width: u32,
         height: u32,
-        format: drm::buffer::DrmFourcc,
+        format: crate::kms::DrmFourcc,
         flags: UseFlags,
         modifiers: &[Modifier],
     ) -> *mut gbm_bo {
@@ -349,7 +349,7 @@ fn probe_rendering_export(device: *mut sys::gbm_device) -> bool {
             device,
             1,
             1,
-            drm::buffer::DrmFourcc::Xrgb8888 as u32,
+            crate::kms::DrmFourcc::Xrgb8888 as u32,
             UseFlags::RENDERING.bits(),
         )
     };
@@ -386,7 +386,7 @@ fn try_export_dmabuf(bo: *mut libc::c_void) -> Option<DmaBuf> {
         if nplanes <= 0 || nplanes > 4 {
             return None;
         }
-        let format = drm_fourcc::DrmFourcc::try_from(sys::gbm_bo_get_format(bo)).ok()?;
+        let format = crate::kms::DrmFourcc::try_from(sys::gbm_bo_get_format(bo)).ok()?;
         let format = known_format(format)?;
         let mut planes = Vec::with_capacity(nplanes as usize);
         for index in 0..nplanes {
@@ -504,7 +504,7 @@ mod tests {
         let bo = gbm.create_bo_with_size(
             64,
             64,
-            drm::buffer::DrmFourcc::Xrgb8888,
+            crate::kms::DrmFourcc::Xrgb8888,
             super::UseFlags::RENDERING | super::UseFlags::SCANOUT,
             &[crate::drm::Modifier::LINEAR],
         );
@@ -524,7 +524,7 @@ mod tests {
         let bo = gbm.create_bo_with_size(
             64,
             64,
-            drm::buffer::DrmFourcc::Xrgb8888,
+            crate::kms::DrmFourcc::Xrgb8888,
             super::UseFlags::RENDERING | super::UseFlags::SCANOUT,
             &[crate::drm::Modifier::LINEAR],
         );

@@ -13,14 +13,13 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use drm::buffer::DrmFourcc;
-
 use crate::{
     buffer_content::BufferContent,
     capture::{CaptureCursorImage, CaptureJobId, CapturePixelRect, CaptureTarget, ToplevelKey},
     dmabuf::{DmaBuf, DmaBufId},
     drm::FormatKind,
     io_uring::{model::IoUringAction, ring::RingId},
+    kms::DrmFourcc,
     protocol_generated::Array,
     region::{DamageRegion, RectI},
     render::{

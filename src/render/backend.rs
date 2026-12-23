@@ -16,10 +16,9 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use drm::buffer::DrmFourcc;
-
 use crate::{
     dmabuf::{DmaBuf, DmaBufId},
+    kms::DrmFourcc,
     region::{DamageRegion, RectI},
     render::{FrameElement, OutputFrameRecipe},
     sync::AcquireSync,

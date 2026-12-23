@@ -10,14 +10,13 @@ use std::{
     rc::Rc,
 };
 
-use drm::buffer::DrmFourcc;
-
 use crate::{
     dmabuf::{
         export_sync_file, import_sync_file, sync_file_export_unsupported, DmaBuf, DmaBufPlane,
         DMA_BUF_SYNC_READ,
     },
     drm::Modifier,
+    kms::DrmFourcc,
     region::RectI,
     render::{
         color_pipeline::{YUV_BT709_LIMITED_10, YUV_BT709_LIMITED_8},
