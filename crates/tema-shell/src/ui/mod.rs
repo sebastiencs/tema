@@ -5,6 +5,7 @@ pub mod layout;
 pub mod monitor;
 pub mod password;
 pub mod preview;
+pub mod tray_menu;
 pub mod wallpaper;
 
 pub use {
@@ -18,5 +19,6 @@ pub use {
     monitor::{BentoMonitorView, MonitorAction, BENTO_LOGICAL_H, BENTO_LOGICAL_W},
     password::{PasswordEvent, PasswordInput},
     preview::{PreviewAction, PreviewCardData, WorkspacePreviewView},
+    tray_menu::{TrayMenuAction, TrayMenuView},
     wallpaper::{DecodedImage, WallpaperRenderer, WallpaperSource},
 };
