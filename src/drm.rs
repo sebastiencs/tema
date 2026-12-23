@@ -14867,7 +14867,7 @@ fn output_shader_night_light_matrix(state: &State, output_id: OutputId) -> Optio
     if output.ctm_supported {
         return None;
     }
-    state.night_light.linear_matrix()
+    state.effective_night_light_linear_matrix()
 }
 
 /// `Identity` uses the identity shader. An absent output description (an offscreen

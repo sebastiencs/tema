@@ -173,7 +173,25 @@ pub struct RuntimeConfig {
     output_color: BTreeMap<String, OutputColorConfig>,
     pub color_management: ColorManagementConfig,
     pub night_light: crate::night_light::NightLightConfig,
+    pub idle: IdleConfig,
     pub seats: Vec<SeatConfig>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IdleConfig {
+    pub before_sleep: Option<CompositorAction>,
+    pub after_sleep: Option<CompositorAction>,
+    pub on_lock: Option<CompositorAction>,
+    pub on_unlock: Option<CompositorAction>,
+    pub timeouts: Vec<IdleTimeoutConfig>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdleTimeoutConfig {
+    pub timeout_secs: u64,
+    pub on_timeout: CompositorAction,
+    pub on_resume: Option<CompositorAction>,
+    pub ignore_inhibitors: bool,
 }
 
 /// Identity of one input device, used to match `[[seat]]` rules.
@@ -621,6 +639,10 @@ pub enum CompositorAction {
     /// Turn every enabled output back on.
     PowerOnOutputs,
     ToggleNightLight,
+    Dim {
+        brightness: crate::night_light::NightBrightness,
+    },
+    Undim,
     /// One-based workspace on the active output's group.
     WorkspaceIndex {
         index: u32,
@@ -642,6 +664,8 @@ struct ActionFile {
     command: Option<String>,
     #[serde(default)]
     index: Option<u32>,
+    #[serde(default)]
+    brightness: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -700,7 +724,29 @@ struct ConfigFile {
     output: OutputConfigFile,
     color_management: ColorManagementConfigFile,
     night_light: NightLightConfigFile,
+    idle: IdleConfigFile,
     seat: Vec<SeatConfigFile>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct IdleConfigFile {
+    before_sleep: Option<ActionFile>,
+    after_sleep: Option<ActionFile>,
+    on_lock: Option<ActionFile>,
+    on_unlock: Option<ActionFile>,
+    timeouts: Vec<IdleTimeoutFile>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdleTimeoutFile {
+    timeout: u64,
+    on_timeout: ActionFile,
+    #[serde(default)]
+    on_resume: Option<ActionFile>,
+    #[serde(default)]
+    ignore_inhibitors: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1133,6 +1179,7 @@ impl RuntimeConfig {
                 .map_err(|error| anyhow!(error))?
                 .unwrap_or_default(),
         };
+        let idle = parse_idle_config(parsed.idle)?;
         let mut seats = Vec::with_capacity(parsed.seat.len());
         let mut seen_seats = BTreeSet::new();
         for seat in parsed.seat {
@@ -1215,6 +1262,7 @@ impl RuntimeConfig {
             output_color: output_colors_from_file(parsed.output.color)?,
             color_management: ColorManagementConfig { enabled: parsed.color_management.enabled },
             night_light,
+            idle,
             seats,
         })
     }
@@ -1250,6 +1298,7 @@ impl RuntimeConfig {
             output_color: BTreeMap::new(),
             color_management: ColorManagementConfig::default(),
             night_light: crate::night_light::NightLightConfig::default(),
+            idle: IdleConfig::default(),
             seats: Vec::new(),
         }
     }
@@ -2173,6 +2222,12 @@ pub fn execute_action(
             let enabled = state.toggle_night_light(dispatcher);
             log::info!("night-light toggled: enabled={enabled}");
         }
+        CompositorAction::Dim { brightness } => {
+            state.set_dim_brightness(Some(brightness), dispatcher);
+        }
+        CompositorAction::Undim => {
+            state.set_dim_brightness(None, dispatcher);
+        }
         CompositorAction::WorkspaceIndex { index } => {
             select_workspace_index(state, dispatcher, seat, index);
         }
@@ -2186,62 +2241,178 @@ fn compositor_action_from_file(
     description: &str,
     file: ActionFile,
 ) -> anyhow::Result<CompositorAction> {
-    let ActionFile { action, command, index } = file;
+    let ActionFile { action, command, index, brightness } = file;
     match action.as_str() {
         "spawn" => {
             reject_index(description, &action, index)?;
+            reject_brightness(description, &action, brightness)?;
             let Some(command) = command.filter(|command| !command.is_empty()) else {
                 bail!("binding `{description}` action `spawn` requires `command`");
             };
             Ok(CompositorAction::Spawn { command })
         }
-        "quit" => unit_action(description, &action, command, index, CompositorAction::Quit),
-        "reload-config" => {
-            unit_action(description, &action, command, index, CompositorAction::ReloadConfig)
+        "quit" => {
+            unit_action(description, &action, command, index, brightness, CompositorAction::Quit)
         }
-        "workspace-next" => {
-            unit_action(description, &action, command, index, CompositorAction::WorkspaceNext)
+        "reload-config" => unit_action(
+            description,
+            &action,
+            command,
+            index,
+            brightness,
+            CompositorAction::ReloadConfig,
+        ),
+        "workspace-next" => unit_action(
+            description,
+            &action,
+            command,
+            index,
+            brightness,
+            CompositorAction::WorkspaceNext,
+        ),
+        "workspace-previous" => unit_action(
+            description,
+            &action,
+            command,
+            index,
+            brightness,
+            CompositorAction::WorkspacePrevious,
+        ),
+        "close" => {
+            unit_action(description, &action, command, index, brightness, CompositorAction::Close)
         }
-        "workspace-previous" => {
-            unit_action(description, &action, command, index, CompositorAction::WorkspacePrevious)
-        }
-        "close" => unit_action(description, &action, command, index, CompositorAction::Close),
-        "focus-next" => {
-            unit_action(description, &action, command, index, CompositorAction::FocusNext)
-        }
-        "focus-previous" => {
-            unit_action(description, &action, command, index, CompositorAction::FocusPrevious)
-        }
-        "toggle-floating" => {
-            unit_action(description, &action, command, index, CompositorAction::ToggleFloating)
-        }
-        "toggle-fullscreen" => {
-            unit_action(description, &action, command, index, CompositorAction::ToggleFullscreen)
-        }
+        "focus-next" => unit_action(
+            description,
+            &action,
+            command,
+            index,
+            brightness,
+            CompositorAction::FocusNext,
+        ),
+        "focus-previous" => unit_action(
+            description,
+            &action,
+            command,
+            index,
+            brightness,
+            CompositorAction::FocusPrevious,
+        ),
+        "toggle-floating" => unit_action(
+            description,
+            &action,
+            command,
+            index,
+            brightness,
+            CompositorAction::ToggleFloating,
+        ),
+        "toggle-fullscreen" => unit_action(
+            description,
+            &action,
+            command,
+            index,
+            brightness,
+            CompositorAction::ToggleFullscreen,
+        ),
         "toggle-shortcuts-inhibit" => unit_action(
             description,
             &action,
             command,
             index,
+            brightness,
             CompositorAction::ToggleShortcutsInhibit,
         ),
-        "power-off-outputs" => {
-            unit_action(description, &action, command, index, CompositorAction::PowerOffOutputs)
+        "power-off-outputs" => unit_action(
+            description,
+            &action,
+            command,
+            index,
+            brightness,
+            CompositorAction::PowerOffOutputs,
+        ),
+        "power-on-outputs" => unit_action(
+            description,
+            &action,
+            command,
+            index,
+            brightness,
+            CompositorAction::PowerOnOutputs,
+        ),
+        "toggle-night-light" => unit_action(
+            description,
+            &action,
+            command,
+            index,
+            brightness,
+            CompositorAction::ToggleNightLight,
+        ),
+        "dim" => {
+            reject_command(description, &action, command)?;
+            reject_index(description, &action, index)?;
+            let brightness = match brightness {
+                Some(v) => crate::night_light::NightBrightness::from_f32(v).map_err(|_| {
+                    anyhow!("binding `{description}` action `dim` brightness must be in 0.1..=1.0")
+                })?,
+                None => crate::night_light::DEFAULT_DIM_BRIGHTNESS,
+            };
+            Ok(CompositorAction::Dim { brightness })
         }
-        "power-on-outputs" => {
-            unit_action(description, &action, command, index, CompositorAction::PowerOnOutputs)
+        "undim" => {
+            unit_action(description, &action, command, index, brightness, CompositorAction::Undim)
         }
-        "toggle-night-light" => {
-            unit_action(description, &action, command, index, CompositorAction::ToggleNightLight)
+        "workspace-index" => {
+            indexed_action(description, &action, command, index, brightness, |index| {
+                CompositorAction::WorkspaceIndex { index }
+            })
         }
-        "workspace-index" => indexed_action(description, &action, command, index, |index| {
-            CompositorAction::WorkspaceIndex { index }
-        }),
-        "move-to-workspace" => indexed_action(description, &action, command, index, |index| {
-            CompositorAction::MoveToWorkspace { index }
-        }),
+        "move-to-workspace" => {
+            indexed_action(description, &action, command, index, brightness, |index| {
+                CompositorAction::MoveToWorkspace { index }
+            })
+        }
         other => bail!("binding `{description}` has unknown action `{other}`"),
     }
+}
+
+fn parse_idle_config(file: IdleConfigFile) -> anyhow::Result<IdleConfig> {
+    let before_sleep = file
+        .before_sleep
+        .map(|action| compositor_action_from_file("idle.before_sleep", action))
+        .transpose()?;
+    let after_sleep = file
+        .after_sleep
+        .map(|action| compositor_action_from_file("idle.after_sleep", action))
+        .transpose()?;
+    let on_lock = file
+        .on_lock
+        .map(|action| compositor_action_from_file("idle.on_lock", action))
+        .transpose()?;
+    let on_unlock = file
+        .on_unlock
+        .map(|action| compositor_action_from_file("idle.on_unlock", action))
+        .transpose()?;
+    let mut timeouts = Vec::with_capacity(file.timeouts.len());
+    for (idx, timeout) in file.timeouts.into_iter().enumerate() {
+        if timeout.timeout == 0 {
+            bail!("idle.timeouts[{idx}].timeout must be greater than 0");
+        }
+        let on_timeout = compositor_action_from_file(
+            &format!("idle.timeouts[{idx}].on_timeout"),
+            timeout.on_timeout,
+        )?;
+        let on_resume = timeout
+            .on_resume
+            .map(|action| {
+                compositor_action_from_file(&format!("idle.timeouts[{idx}].on_resume"), action)
+            })
+            .transpose()?;
+        timeouts.push(IdleTimeoutConfig {
+            timeout_secs: timeout.timeout,
+            on_timeout,
+            on_resume,
+            ignore_inhibitors: timeout.ignore_inhibitors,
+        });
+    }
+    Ok(IdleConfig { before_sleep, after_sleep, on_lock, on_unlock, timeouts })
 }
 
 fn unit_action(
@@ -2249,10 +2420,12 @@ fn unit_action(
     action: &str,
     command: Option<String>,
     index: Option<u32>,
+    brightness: Option<f32>,
     value: CompositorAction,
 ) -> anyhow::Result<CompositorAction> {
     reject_command(description, action, command)?;
     reject_index(description, action, index)?;
+    reject_brightness(description, action, brightness)?;
     Ok(value)
 }
 
@@ -2261,9 +2434,11 @@ fn indexed_action(
     action: &str,
     command: Option<String>,
     index: Option<u32>,
+    brightness: Option<f32>,
     build: impl FnOnce(u32) -> CompositorAction,
 ) -> anyhow::Result<CompositorAction> {
     reject_command(description, action, command)?;
+    reject_brightness(description, action, brightness)?;
     let Some(index) = index else {
         bail!("binding `{description}` action `{action}` requires `index`");
     };
@@ -2283,6 +2458,17 @@ fn reject_command(description: &str, action: &str, command: Option<String>) -> a
 fn reject_index(description: &str, action: &str, index: Option<u32>) -> anyhow::Result<()> {
     if index.is_some() {
         bail!("binding `{description}` action `{action}` does not take `index`");
+    }
+    Ok(())
+}
+
+fn reject_brightness(
+    description: &str,
+    action: &str,
+    brightness: Option<f32>,
+) -> anyhow::Result<()> {
+    if brightness.is_some() {
+        bail!("binding `{description}` action `{action}` does not take `brightness`");
     }
     Ok(())
 }
@@ -6068,5 +6254,121 @@ mod tests {
             }),
             1
         );
+    }
+
+    #[test]
+    fn idle_config_defaults_and_parses_timeouts_and_hooks() {
+        let xkb = Xkb::new();
+
+        let defaults = RuntimeConfig::parse_for_test("", &xkb).unwrap();
+        assert_eq!(defaults.idle, IdleConfig::default());
+
+        let parsed = RuntimeConfig::parse_for_test(
+            r#"
+            [idle]
+            before_sleep = { action = "spawn", command = "swaylock -f" }
+            after_sleep = { action = "power-on-outputs" }
+            on_lock = { action = "dim", brightness = 0.25 }
+            on_unlock = { action = "undim" }
+
+            [[idle.timeouts]]
+            timeout = 180
+            on_timeout = { action = "dim" }
+            on_resume = { action = "undim" }
+
+            [[idle.timeouts]]
+            timeout = 300
+            on_timeout = { action = "power-off-outputs" }
+            on_resume = { action = "power-on-outputs" }
+            ignore_inhibitors = true
+            "#,
+            &xkb,
+        )
+        .unwrap();
+
+        assert_eq!(
+            parsed.idle.before_sleep,
+            Some(CompositorAction::Spawn { command: "swaylock -f".to_string() })
+        );
+        assert_eq!(parsed.idle.after_sleep, Some(CompositorAction::PowerOnOutputs));
+        assert_eq!(
+            parsed.idle.on_lock,
+            Some(CompositorAction::Dim {
+                brightness: crate::night_light::NightBrightness::from_f32(0.25).unwrap(),
+            })
+        );
+        assert_eq!(parsed.idle.on_unlock, Some(CompositorAction::Undim));
+        assert_eq!(parsed.idle.timeouts.len(), 2);
+        assert_eq!(
+            parsed.idle.timeouts[0],
+            IdleTimeoutConfig {
+                timeout_secs: 180,
+                on_timeout: CompositorAction::Dim {
+                    brightness: crate::night_light::DEFAULT_DIM_BRIGHTNESS,
+                },
+                on_resume: Some(CompositorAction::Undim),
+                ignore_inhibitors: false,
+            }
+        );
+        assert_eq!(
+            parsed.idle.timeouts[1],
+            IdleTimeoutConfig {
+                timeout_secs: 300,
+                on_timeout: CompositorAction::PowerOffOutputs,
+                on_resume: Some(CompositorAction::PowerOnOutputs),
+                ignore_inhibitors: true,
+            }
+        );
+    }
+
+    #[test]
+    fn idle_config_rejects_zero_timeout_and_invalid_dim_brightness() {
+        let xkb = Xkb::new();
+
+        let zero_timeout = r#"
+            [[idle.timeouts]]
+            timeout = 0
+            on_timeout = { action = "dim" }
+        "#;
+        let err = RuntimeConfig::parse_for_test(zero_timeout, &xkb).unwrap_err();
+        assert!(err.to_string().contains("idle.timeouts[0].timeout"), "{err:#}");
+
+        for bad_brightness in [0.05, 1.5] {
+            let toml = format!(
+                r#"
+                [[idle.timeouts]]
+                timeout = 60
+                on_timeout = {{ action = "dim", brightness = {bad_brightness} }}
+                "#
+            );
+            let err = RuntimeConfig::parse_for_test(&toml, &xkb).unwrap_err();
+            assert!(err.to_string().contains("brightness"), "{err:#}");
+        }
+
+        let unknown_idle_field = r#"
+            [idle]
+            bogus = true
+        "#;
+        assert!(RuntimeConfig::parse_for_test(unknown_idle_field, &xkb).is_err());
+
+        let unknown_timeout_field = r#"
+            [[idle.timeouts]]
+            timeout = 60
+            on_timeout = { action = "dim" }
+            bogus = true
+        "#;
+        assert!(RuntimeConfig::parse_for_test(unknown_timeout_field, &xkb).is_err());
+
+        for non_dim in [
+            r#"[bindings]
+               "Super+A" = { action = "undim", brightness = 0.5 }"#,
+            r#"[bindings]
+               "Super+B" = { action = "spawn", command = "true", brightness = 0.5 }"#,
+            r#"[bindings]
+               "Super+C" = { action = "workspace-index", index = 1, brightness = 0.5 }"#,
+        ] {
+            let err = RuntimeConfig::parse_for_test(non_dim, &xkb).unwrap_err();
+            assert!(err.to_string().contains("brightness"), "{err:#}");
+        }
     }
 }

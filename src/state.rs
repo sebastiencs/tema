@@ -1341,6 +1341,7 @@ pub struct State {
     edid_fallback_logged: BTreeSet<String>,
     hdr_rejected_logged: BTreeSet<String>,
     pub night_light: crate::night_light::NightLightState,
+    pub dim_brightness: Option<crate::night_light::NightBrightness>,
 }
 
 const INITIAL_WORKSPACES_PER_OUTPUT: usize = 4;
@@ -1547,6 +1548,7 @@ impl State {
             edid_fallback_logged: BTreeSet::new(),
             hdr_rejected_logged: BTreeSet::new(),
             night_light,
+            dim_brightness: None,
         }
     }
 
@@ -5469,7 +5471,7 @@ impl State {
         let output_id = self.outputs.insert(output);
         self.active_output.get_or_insert(output_id);
         self.create_workspace_group_for_output(output_id);
-        if apply_night_light && self.night_light.ctm().is_some() {
+        if apply_night_light && self.effective_night_light_ctm().is_some() {
             let _ = self.apply_effective_output_ctm(output_id);
         }
         output_id
@@ -5821,7 +5823,7 @@ impl State {
         };
         let backend = output.backend;
         let drm_crtc_id = output.drm_crtc_id;
-        let effective = crate::night_light::compose_ctm(ctm, self.night_light.ctm());
+        let effective = crate::night_light::compose_ctm(ctm, self.effective_night_light_ctm());
         let Some(drm) = self.drm.try_get_mut(backend.drm_id) else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -5845,7 +5847,7 @@ impl State {
         let backend = output.backend;
         let drm_crtc_id = output.drm_crtc_id;
         let effective =
-            crate::night_light::compose_ctm(output.external_ctm, self.night_light.ctm());
+            crate::night_light::compose_ctm(output.external_ctm, self.effective_night_light_ctm());
         let Some(drm) = self.drm.try_get_mut(backend.drm_id) else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -5853,6 +5855,28 @@ impl State {
             ));
         };
         drm.set_output_ctm(drm_crtc_id, effective)
+    }
+
+    pub fn effective_night_light_ctm(&self) -> Option<ColorTransformMatrix> {
+        self.night_light.effective_ctm(self.dim_brightness)
+    }
+
+    pub fn effective_night_light_linear_matrix(&self) -> Option<[[f64; 3]; 3]> {
+        self.night_light
+            .effective_linear_matrix(self.dim_brightness)
+    }
+
+    pub fn set_dim_brightness(
+        &mut self,
+        brightness: Option<crate::night_light::NightBrightness>,
+        dispatcher: &mut crate::runner::Dispatcher,
+    ) {
+        let normalized = brightness.filter(|b| b.as_per_mille() < 1000);
+        if self.dim_brightness == normalized {
+            return;
+        }
+        self.dim_brightness = normalized;
+        self.sync_night_light_outputs(dispatcher);
     }
 
     pub(crate) fn sync_night_light_outputs(&mut self, dispatcher: &mut crate::runner::Dispatcher) {
@@ -9541,5 +9565,55 @@ mod tests {
             )),
             1
         );
+    }
+
+    #[test]
+    fn set_dim_brightness_updates_outputs_without_mutating_night_light() {
+        use crate::{
+            night_light::NightBrightness,
+            scheduler::output_scheduler::{output_scheduler_id, OutputSchedulerAction},
+        };
+
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(crate::test_support::test_output_drm1(0, 0, 1280, 720));
+        state.night_light.enabled = true;
+        state.night_light.temperature = 4000;
+        state.night_light.brightness = NightBrightness::from_f32(0.8).unwrap();
+        let initial_nl = state.night_light;
+        let base_ctm = state.night_light.ctm().unwrap();
+
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        let half = NightBrightness::from_f32(0.5).unwrap();
+        state.set_dim_brightness(Some(half), &mut dispatcher);
+
+        assert_eq!(state.night_light, initial_nl);
+        assert_eq!(state.dim_brightness, Some(half));
+        let dimmed_ctm = state.effective_night_light_ctm().unwrap();
+        assert!((dimmed_ctm.values[0] - base_ctm.values[0] * 0.5).abs() < 1e-6);
+        assert!((dimmed_ctm.values[4] - base_ctm.values[4] * 0.5).abs() < 1e-6);
+        assert!((dimmed_ctm.values[8] - base_ctm.values[8] * 0.5).abs() < 1e-6);
+        assert!(dispatcher.test_has_queued_action_for::<OutputSchedulerAction, _>(
+            output_scheduler_id(output_id),
+            |action| matches!(action, OutputSchedulerAction::RequestFrame { .. }),
+        ));
+
+        // Setting 1.0 normalizes to None and restores the Night Light CTM.
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        state.set_dim_brightness(Some(NightBrightness::from_f32(1.0).unwrap()), &mut dispatcher);
+        assert_eq!(state.night_light, initial_nl);
+        assert_eq!(state.dim_brightness, None);
+        assert_eq!(state.effective_night_light_ctm(), Some(base_ctm));
+        assert!(dispatcher.test_has_queued_action_for::<OutputSchedulerAction, _>(
+            output_scheduler_id(output_id),
+            |action| matches!(action, OutputSchedulerAction::RequestFrame { .. }),
+        ));
+
+        // Explicit None clears dim_brightness as well.
+        state.set_dim_brightness(Some(half), &mut dispatcher);
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        state.set_dim_brightness(None, &mut dispatcher);
+        assert_eq!(state.night_light, initial_nl);
+        assert_eq!(state.dim_brightness, None);
+        assert_eq!(state.effective_night_light_ctm(), Some(base_ctm));
     }
 }

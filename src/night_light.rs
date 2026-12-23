@@ -6,6 +6,8 @@ pub const NEUTRAL_TEMPERATURE_KELVIN: u32 = 6_500;
 pub const DEFAULT_NIGHT_TEMPERATURE_KELVIN: u32 = 3_500;
 pub const MIN_BRIGHTNESS_PER_MILLE: u16 = 100;
 pub const MAX_BRIGHTNESS_PER_MILLE: u16 = 1_000;
+/// Default brightness used by `{ action = "dim" }` when `brightness` is omitted.
+pub const DEFAULT_DIM_BRIGHTNESS: NightBrightness = NightBrightness(300); // 0.3
 
 /// Night brightness scale in `0.1..=1.0`, stored as per-mille `100..=1000`
 /// so `RuntimeConfig` preserves `Eq`.
@@ -97,12 +99,34 @@ impl NightLightState {
     /// Diagonal 3×3 linear-light matrix for the shader fallback (`ColorTransform`),
     /// which decodes sRGB → linear before multiplying and re-encodes linear → sRGB.
     pub fn linear_matrix(self) -> Option<[[f64; 3]; 3]> {
-        if self.is_noop() {
+        self.effective_linear_matrix(None)
+    }
+
+    /// Effective linear-space 3x3 matrix for shader fallback combining Night Light (if enabled)
+    /// with an optional display dim multiplier (`dim_brightness`). Returns `None` when identity.
+    pub fn effective_linear_matrix(
+        self,
+        dim_brightness: Option<NightBrightness>,
+    ) -> Option<[[f64; 3]; 3]> {
+        if self.is_noop()
+            && dim_brightness.is_none_or(|d| d.as_per_mille() == MAX_BRIGHTNESS_PER_MILLE)
+        {
             return None;
         }
-        let rgb = kelvin_to_linear_rgb(self.temperature);
-        let scale = srgb_to_linear(self.brightness.as_f64());
-        Some([[rgb[0] * scale, 0.0, 0.0], [0.0, rgb[1] * scale, 0.0], [0.0, 0.0, rgb[2] * scale]])
+        let [mut r, mut g, mut b] = if self.enabled {
+            let rgb = kelvin_to_linear_rgb(self.temperature);
+            let scale = srgb_to_linear(self.brightness.as_f64());
+            [rgb[0] * scale, rgb[1] * scale, rgb[2] * scale]
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+        if let Some(dim) = dim_brightness {
+            let dim_scale = srgb_to_linear(dim.as_f64());
+            r *= dim_scale;
+            g *= dim_scale;
+            b *= dim_scale;
+        }
+        Some([[r, 0.0, 0.0], [0.0, g, 0.0], [0.0, 0.0, b]])
     }
 
     /// Diagonal 3×3 matrix for DRM hardware `CTM`.
@@ -112,23 +136,35 @@ impl NightLightState {
     /// double-applying gamma and matches `redshift` / `hyprsunset` as well as the linear
     /// shader fallback.
     pub fn ctm(self) -> Option<ColorTransformMatrix> {
-        if self.is_noop() {
+        self.effective_ctm(None)
+    }
+
+    /// Effective sRGB-space CTM combining Night Light (if enabled) with an optional
+    /// display dim multiplier (`dim_brightness`). Returns `None` when both are identity.
+    pub fn effective_ctm(
+        self,
+        dim_brightness: Option<NightBrightness>,
+    ) -> Option<ColorTransformMatrix> {
+        if self.is_noop()
+            && dim_brightness.is_none_or(|d| d.as_per_mille() == MAX_BRIGHTNESS_PER_MILLE)
+        {
             return None;
         }
-        let rgb = kelvin_to_srgb(self.temperature);
-        let scale = self.brightness.as_f64();
+        let [mut r, mut g, mut b] = if self.enabled {
+            let rgb = kelvin_to_srgb(self.temperature);
+            let scale = self.brightness.as_f64();
+            [rgb[0] * scale, rgb[1] * scale, rgb[2] * scale]
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+        if let Some(dim) = dim_brightness {
+            let dim_scale = dim.as_f64();
+            r *= dim_scale;
+            g *= dim_scale;
+            b *= dim_scale;
+        }
         Some(ColorTransformMatrix {
-            values: [
-                (rgb[0] * scale) as f32,
-                0.0,
-                0.0,
-                0.0,
-                (rgb[1] * scale) as f32,
-                0.0,
-                0.0,
-                0.0,
-                (rgb[2] * scale) as f32,
-            ],
+            values: [r as f32, 0.0, 0.0, 0.0, g as f32, 0.0, 0.0, 0.0, b as f32],
         })
     }
 }
@@ -317,5 +353,45 @@ mod tests {
         assert!(NightBrightness::from_f32(f32::NAN).is_err());
         assert_eq!(NightBrightness::from_f32(0.1).unwrap().as_per_mille(), 100);
         assert_eq!(NightBrightness::from_f32(1.0).unwrap().as_per_mille(), 1000);
+    }
+
+    #[test]
+    fn effective_ctm_and_linear_matrix_apply_dim_with_and_without_night_light() {
+        let disabled = NightLightState::default();
+        let full = NightBrightness::from_f32(1.0).unwrap();
+        assert_eq!(disabled.effective_ctm(Some(full)), None);
+        assert_eq!(disabled.effective_linear_matrix(Some(full)), None);
+
+        let dim_03 = DEFAULT_DIM_BRIGHTNESS;
+        assert_eq!(
+            disabled.effective_ctm(Some(dim_03)),
+            Some(ColorTransformMatrix { values: [0.3, 0.0, 0.0, 0.0, 0.3, 0.0, 0.0, 0.0, 0.3] })
+        );
+        let lin_03 = srgb_to_linear(0.3);
+        assert_eq!(
+            disabled.effective_linear_matrix(Some(dim_03)),
+            Some([[lin_03, 0.0, 0.0], [0.0, lin_03, 0.0], [0.0, 0.0, lin_03]])
+        );
+
+        let warm = NightLightState {
+            enabled: true,
+            temperature: 4000,
+            brightness: NightBrightness::from_f32(0.8).unwrap(),
+        };
+        let dim_05 = NightBrightness::from_f32(0.5).unwrap();
+        let rgb_srgb = kelvin_to_srgb(4000);
+        let ctm = warm.effective_ctm(Some(dim_05)).unwrap();
+        assert!((ctm.values[0] - (rgb_srgb[0] * 0.8 * 0.5) as f32).abs() < 1e-6);
+        assert!((ctm.values[4] - (rgb_srgb[1] * 0.8 * 0.5) as f32).abs() < 1e-6);
+        assert!((ctm.values[8] - (rgb_srgb[2] * 0.8 * 0.5) as f32).abs() < 1e-6);
+        assert_eq!(ctm.values[1], 0.0);
+
+        let rgb_lin = kelvin_to_linear_rgb(4000);
+        let scale_lin = srgb_to_linear(0.8) * srgb_to_linear(0.5);
+        let matrix = warm.effective_linear_matrix(Some(dim_05)).unwrap();
+        assert!((matrix[0][0] - rgb_lin[0] * scale_lin).abs() < 1e-12);
+        assert!((matrix[1][1] - rgb_lin[1] * scale_lin).abs() < 1e-12);
+        assert!((matrix[2][2] - rgb_lin[2] * scale_lin).abs() < 1e-12);
+        assert_eq!(matrix[0][1], 0.0);
     }
 }
