@@ -1,4 +1,7 @@
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use taffy::{
     prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
@@ -6,11 +9,17 @@ use taffy::{
 };
 
 use crate::{
-    config::{Rgba, ShellConfig, ThemeConfig},
+    config::{AnimationStyle, BarPosition, Rgba, ShellConfig, ThemeConfig},
     render::{GlesRenderer, RoundedRectStyle, TextEngine},
     tray::MenuItem,
-    ui::layout::{compute_layout, HitId, LayoutOutput, TextSpec, UiBackground, UiContent, UiNode},
+    ui::{
+        anim::MotionFloat,
+        layout::{compute_layout, HitId, LayoutOutput, TextSpec, UiBackground, UiContent, UiNode},
+    },
 };
+
+const OPEN_DURATION: Duration = Duration::from_millis(180);
+const CLOSE_DURATION: Duration = Duration::from_millis(130);
 
 const MENU_PAD_LOGICAL: u32 = 8;
 const ROW_HEIGHT_LOGICAL: u32 = 28;
@@ -30,6 +39,8 @@ pub enum TrayMenuAction {
 /// Themed right-click `com.canonical.dbusmenu` popup view backed by `taffy`.
 #[derive(Debug)]
 pub struct TrayMenuView {
+    opened: bool,
+    open_anim: MotionFloat,
     hovered: Option<i32>,
     last_layout: LayoutOutput,
     hit_actions: HashMap<HitId, TrayMenuAction>,
@@ -50,10 +61,50 @@ impl TrayMenuView {
     /// Create a new unhovered [`TrayMenuView`].
     pub fn new() -> Self {
         Self {
+            opened: false,
+            open_anim: MotionFloat::new(1.0, AnimationStyle::Smooth, OPEN_DURATION, CLOSE_DURATION),
             hovered: None,
             last_layout: LayoutOutput::default(),
             hit_actions: HashMap::new(),
         }
+    }
+
+    /// Start opening or closing the popup with `style`, smoothly reversing if already in flight.
+    pub fn set_open(&mut self, open: bool, style: AnimationStyle, now: Instant) {
+        self.open_anim.set_style(style);
+        if open && !self.opened {
+            self.opened = true;
+            self.open_anim.snap(0.0);
+            self.open_anim.set_target(1.0, now);
+        } else if open {
+            self.open_anim.set_target(1.0, now);
+        } else {
+            self.opened = true;
+            self.open_anim.set_target(0.0, now);
+        }
+    }
+
+    /// Advance open/close animation to `now`, returning `true` if the value changed.
+    pub fn step_animations(&mut self, now: Instant) -> bool {
+        self.open_anim.step(now)
+    }
+
+    /// Whether the open/close animation is currently active.
+    pub fn has_active_animations(&self) -> bool {
+        self.open_anim.is_active()
+    }
+
+    /// Current normalized open animation progress in `[0.0, 1.0]`.
+    pub fn open_progress(&self) -> f32 {
+        self.open_anim.value().clamp(0.0, 1.0)
+    }
+
+    /// Whether the view was closed and its close animation has fully settled at `0.0`.
+    pub fn is_fully_closed(&self) -> bool {
+        self.opened
+            && !self.open_anim.is_active()
+            && self.open_anim.target() <= 0.0
+            && self.open_anim.value() <= 0.001
     }
 
     /// Return the currently hovered DBusMenu item ID, if any.
@@ -178,6 +229,24 @@ impl TrayMenuView {
         };
 
         self.last_layout = compute_layout(&root, w, h, text);
+
+        let p = self.open_anim.value();
+        if (p - 1.0).abs() > 1e-4 {
+            let dir = match config.bar.position {
+                BarPosition::Top => -1.0_f32,
+                BarPosition::Bottom => 1.0_f32,
+            };
+            let offset_y = dir * 12.0 * s * (1.0 - p);
+            let anim_scale = (0.95 + 0.05 * p).max(0.0);
+            self.last_layout.apply_motion_transform(
+                w,
+                h,
+                0.0,
+                offset_y,
+                anim_scale,
+                p.clamp(0.0, 1.0),
+            );
+        }
     }
 
     /// Recompute layout and paint all menu nodes to `renderer`.
@@ -557,5 +626,82 @@ mod tests {
         assert_eq!(view.hit_test(mid_x, texts[2].1 + 4.0), None);
         assert_eq!(view.hit_test(mid_x, texts[3].1 + 4.0), Some(TrayMenuAction::ClickItem(7)));
         assert_eq!(view.hit_test(2.0, 2.0), None);
+    }
+
+    #[test]
+    fn tray_menu_view_open_and_close_animations_in_smooth_and_spring_modes() {
+        let mut config = ShellConfig::default();
+        let items = sample_menu();
+        let (w, h) = TrayMenuView::preferred_size(&items);
+        let phys_w = w as f32;
+        let phys_h = h as f32;
+        let mut text = TextEngine::new();
+        let mut view = TrayMenuView::new();
+
+        assert_eq!(view.open_progress(), 1.0);
+        assert!(!view.has_active_animations());
+        assert!(!view.is_fully_closed());
+
+        let t0 = Instant::now();
+        view.set_open(true, AnimationStyle::Smooth, t0);
+        assert_eq!(view.open_progress(), 0.0);
+        assert!(view.has_active_animations());
+        assert!(!view.is_fully_closed());
+
+        // Top bar slides downward from negative offset_y; Bottom bar slides upward from positive offset_y.
+        config.bar.position = BarPosition::Top;
+        view.layout(&config, &items, phys_w, phys_h, 1.0, &mut text);
+        let top_root = match view.last_layout().draw_ops.first() {
+            Some(DrawOp::RoundedRect { rect, style }) => {
+                assert_eq!(style.fill.a, 0);
+                *rect
+            }
+            _ => panic!("expected root RoundedRect"),
+        };
+        assert!(top_root.y < 0.0);
+
+        config.bar.position = BarPosition::Bottom;
+        view.layout(&config, &items, phys_w, phys_h, 1.0, &mut text);
+        let bottom_root = match view.last_layout().draw_ops.first() {
+            Some(DrawOp::RoundedRect { rect, .. }) => *rect,
+            _ => panic!("expected root RoundedRect"),
+        };
+        assert!(bottom_root.y > top_root.y);
+
+        assert!(view.step_animations(t0 + Duration::from_millis(180)));
+        assert_eq!(view.open_progress(), 1.0);
+        assert!(!view.has_active_animations());
+
+        let t1 = t0 + Duration::from_millis(220);
+        view.set_open(false, AnimationStyle::Smooth, t1);
+        assert!(view.has_active_animations());
+        assert!(!view.is_fully_closed());
+
+        assert!(view.step_animations(t1 + Duration::from_millis(130)));
+        assert_eq!(view.open_progress(), 0.0);
+        assert!(!view.has_active_animations());
+        assert!(view.is_fully_closed());
+
+        // Spring mode: overshoot (> 1.0) still transforms geometry while open_progress clamps to 1.0.
+        let t2 = t1 + Duration::from_millis(200);
+        view.set_open(false, AnimationStyle::Spring, t2);
+        view.set_open(true, AnimationStyle::Spring, t2);
+        let mut now = t2;
+        let mut saw_overshoot = false;
+        for _ in 0..30 {
+            now += Duration::from_millis(16);
+            view.step_animations(now);
+            if view.open_anim.value() > 1.001 {
+                saw_overshoot = true;
+                assert_eq!(view.open_progress(), 1.0);
+                view.layout(&config, &items, phys_w, phys_h, 1.0, &mut text);
+                if let Some(DrawOp::RoundedRect { rect, .. }) = view.last_layout().draw_ops.first()
+                {
+                    assert!(rect.width > phys_w);
+                }
+                break;
+            }
+        }
+        assert!(saw_overshoot, "expected spring open animation to overshoot 1.0");
     }
 }
