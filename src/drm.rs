@@ -6,8 +6,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use drm::control;
-
 use crate::{
     color::{ColorTransform, ColorTransformResult, ImageDescription, RenderIntent},
     cursor::{CursorImage, CursorImageContentKey, CursorSourceRef},
@@ -18,11 +16,11 @@ use crate::{
         ring::{PollCompleted, ReadWriteCompleted, RingId},
     },
     kms::{
-        parse_event, BlobId, ClientCap, ColorCtm, ColorLut, ConnectorId, ConnectorState, CrtcId,
-        DriverCap, DriverInfo, DrmEvent, DrmFourcc, EncoderId, FbCmd2Flags, FbId, FbParams,
-        FormatModifierBlobHeader, FormatModifierEntry, GemHandle, KmsObject, Mode, ModeRect,
-        ModeTypeFlags, PlaneId, PlaneType, PropId, PropertyInfo, PropertyValueType,
-        ResourceHandles,
+        parse_event, AtomicCommitFlags, AtomicReq, BlobId, ClientCap, ColorCtm, ColorLut,
+        ConnectorId, ConnectorState, CrtcId, DriverCap, DriverInfo, DrmEvent, DrmFourcc, EncoderId,
+        FbCmd2Flags, FbId, FbParams, FormatModifierBlobHeader, FormatModifierEntry, GemHandle,
+        KmsObject, Mode, ModeRect, ModeTypeFlags, PlaneId, PlaneType, PropId, PropertyInfo,
+        PropertyValueType, ResourceHandles,
     },
     object::Object,
     region::{DamageRegion, RectI},
@@ -944,9 +942,9 @@ fn render_commit_attempts(
 /// commit: async commits never write `content type`.
 fn einval_counts_as_content_type_rejection(
     content_type_landed: bool,
-    flags: control::AtomicCommitFlags,
+    flags: AtomicCommitFlags,
 ) -> bool {
-    content_type_landed && !flags.contains(control::AtomicCommitFlags::PAGE_FLIP_ASYNC)
+    content_type_landed && !flags.contains(AtomicCommitFlags::PAGE_FLIP_ASYNC)
 }
 
 /// Minimum time between two writes of `content type` on one output. Each write is a
@@ -1850,34 +1848,29 @@ enum DirectScanoutSubmitError {
 }
 
 fn append_primary_plane_geometry(
-    changes: &mut TaggedAtomicModeReq,
+    changes: &mut AtomicReq,
     plane: PrimaryPlaneProps,
     geometry: PrimaryPlaneGeometry,
 ) {
     for (property, value) in plane.geometry_props.into_iter().zip(geometry.values()) {
-        changes.add_property(
-            plane.handle,
-            property,
-            control::property::Value::UnsignedRange(value),
-        );
+        changes.set(plane.handle, property, value);
     }
 }
 
-fn render_buffer_commit_flags(pending_modeset: bool) -> control::AtomicCommitFlags {
-    let mut flags =
-        control::AtomicCommitFlags::PAGE_FLIP_EVENT | control::AtomicCommitFlags::NONBLOCK;
+fn render_buffer_commit_flags(pending_modeset: bool) -> AtomicCommitFlags {
+    let mut flags = AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK;
     if pending_modeset {
-        flags |= control::AtomicCommitFlags::ALLOW_MODESET;
+        flags |= AtomicCommitFlags::ALLOW_MODESET;
     }
     flags
 }
 
 /// `PAGE_FLIP_EVENT | NONBLOCK | PAGE_FLIP_ASYNC`. The sync retry uses
 /// [`render_buffer_commit_flags`] and never sets `PAGE_FLIP_ASYNC`.
-fn async_page_flip_flags() -> control::AtomicCommitFlags {
-    control::AtomicCommitFlags::PAGE_FLIP_EVENT
-        | control::AtomicCommitFlags::NONBLOCK
-        | control::AtomicCommitFlags::PAGE_FLIP_ASYNC
+fn async_page_flip_flags() -> AtomicCommitFlags {
+    AtomicCommitFlags::PAGE_FLIP_EVENT
+        | AtomicCommitFlags::NONBLOCK
+        | AtomicCommitFlags::PAGE_FLIP_ASYNC
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2028,33 +2021,27 @@ fn build_async_flip_request(
     plane: PrimaryPlaneProps,
     fb: FbId,
     in_fence: Option<RawFd>,
-    damage: Option<control::property::Value<'_>>,
-) -> TaggedAtomicModeReq {
-    let mut changes = TaggedAtomicModeReq::new();
+    damage: Option<u64>,
+) -> AtomicReq {
+    let mut changes = AtomicReq::new();
     let include_fence = in_fence.is_some() && plane.in_fence_fd.is_some();
     let include_damage = damage.is_some() && plane.fb_damage_clips.is_some();
     for step in async_flip_steps(include_fence, include_damage) {
         match step {
             AsyncFlipStep::Framebuffer => {
-                changes.add_property(
-                    plane.handle,
-                    plane.fb_id,
-                    control::property::Value::Object(Some(fb.as_non_zero())),
-                );
+                changes.set(plane.handle, plane.fb_id, Some(fb));
             }
             AsyncFlipStep::InFence => {
-                changes.add_property(
+                changes.set(
                     plane.handle,
                     plane
                         .in_fence_fd
                         .expect("IN_FENCE_FD step requires the property"),
-                    control::property::Value::SignedRange(
-                        in_fence.expect("in-fence step requires a fence") as i64,
-                    ),
+                    in_fence.expect("in-fence step requires a fence") as i64,
                 );
             }
             AsyncFlipStep::DamageClips => {
-                changes.add_property(
+                changes.set(
                     plane.handle,
                     plane
                         .fb_damage_clips
@@ -2196,60 +2183,37 @@ struct PendingCrtcCommit {
     link_status_good: Option<(PropId, u64)>,
 }
 
-fn append_pending_crtc_properties(changes: &mut TaggedAtomicModeReq, commit: PendingCrtcCommit) {
+fn append_pending_crtc_properties(changes: &mut AtomicReq, commit: PendingCrtcCommit) {
     if let Some(active_prop) = commit.active_prop {
-        changes.add_property(commit.crtc, active_prop, control::property::Value::UnsignedRange(1));
+        changes.set(commit.crtc, active_prop, 1u64);
     }
     if let Some(mode_id_prop) = commit.mode_id_prop {
-        changes.add_property(
-            commit.crtc,
-            mode_id_prop,
-            control::property::Value::Blob(commit.mode_blob_id),
-        );
+        changes.set(commit.crtc, mode_id_prop, commit.mode_blob_id);
     }
     if let Some(connector_crtc_prop) = commit.connector_crtc_prop {
-        changes.add_property(
-            commit.connector,
-            connector_crtc_prop,
-            control::property::Value::CRTC(Some(control::crtc::Handle::from(
-                commit.crtc.as_non_zero(),
-            ))),
-        );
+        changes.set(commit.connector, connector_crtc_prop, Some(commit.crtc));
     }
     if let Some((handle, good)) = commit.link_status_good {
-        changes.add_property(commit.connector, handle, control::property::Value::Unknown(good));
+        changes.set(commit.connector, handle, good);
     }
 }
 
-fn detach_plane(
-    changes: &mut TaggedAtomicModeReq,
-    handle: PlaneId,
-    fb_id: PropId,
-    crtc_id: PropId,
-) {
-    changes.add_property(handle, fb_id, control::property::Value::Object(None));
-    changes.add_property(handle, crtc_id, control::property::Value::CRTC(None));
+fn detach_plane(changes: &mut AtomicReq, handle: PlaneId, fb_id: PropId, crtc_id: PropId) {
+    changes.set(handle, fb_id, None::<FbId>);
+    changes.set(handle, crtc_id, None::<CrtcId>);
 }
 
 fn append_cursor_hotspot_properties(
-    changes: &mut TaggedAtomicModeReq,
+    changes: &mut AtomicReq,
     plane: &Plane,
     hotspot: Option<(i32, i32)>,
 ) {
     let (hx, hy) = hotspot.unwrap_or((0, 0));
     if let Some(prop) = plane.hotspot_x {
-        changes.add_property(
-            plane.handle,
-            prop,
-            control::property::Value::SignedRange(i64::from(hx)),
-        );
+        changes.set(plane.handle, prop, i64::from(hx));
     }
     if let Some(prop) = plane.hotspot_y {
-        changes.add_property(
-            plane.handle,
-            prop,
-            control::property::Value::SignedRange(i64::from(hy)),
-        );
+        changes.set(plane.handle, prop, i64::from(hy));
     }
 }
 
@@ -2760,67 +2724,6 @@ impl DrmOutput {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-struct TaggedAtomicModeReq {
-    objects: Vec<u32>,
-    count_props_per_object: Vec<u32>,
-    props: Vec<u32>,
-    values: Vec<u64>,
-}
-
-impl TaggedAtomicModeReq {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn add_raw_property(&mut self, obj_id: u32, prop_id: u32, value: u64) {
-        if let Some(pos) = self.objects.iter().position(|&id| id == obj_id) {
-            let prop_offset: usize = self.count_props_per_object[..=pos]
-                .iter()
-                .map(|&c| c as usize)
-                .sum();
-            let start = prop_offset - self.count_props_per_object[pos] as usize;
-            if let Some(existing) = self.props[start..prop_offset]
-                .iter()
-                .position(|&p| p == prop_id)
-            {
-                self.values[start + existing] = value;
-                return;
-            }
-            self.props.insert(prop_offset, prop_id);
-            self.values.insert(prop_offset, value);
-            self.count_props_per_object[pos] += 1;
-        } else {
-            self.objects.push(obj_id);
-            self.count_props_per_object.push(1);
-            self.props.push(prop_id);
-            self.values.push(value);
-        }
-    }
-
-    fn add_property(
-        &mut self,
-        handle: impl Into<KmsObject>,
-        property: PropId,
-        value: control::property::Value<'_>,
-    ) {
-        self.add_raw_property(handle.into().id(), property.raw(), value.into());
-    }
-
-    fn as_ioctl_arg(&mut self, flags: u32, user_data: u64) -> drm_ffi::drm_mode_atomic {
-        drm_ffi::drm_mode_atomic {
-            flags,
-            count_objs: self.objects.len() as u32,
-            objs_ptr: self.objects.as_mut_ptr() as u64,
-            count_props_ptr: self.count_props_per_object.as_mut_ptr() as u64,
-            props_ptr: self.props.as_mut_ptr() as u64,
-            prop_values_ptr: self.values.as_mut_ptr() as u64,
-            reserved: 0,
-            user_data,
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct DrmFd {
     fd: Rc<OwnedFd>,
@@ -2873,26 +2776,6 @@ impl DrmFd {
         self.kms()
             .create_lease(&[], libc::O_CLOEXEC as u32)
             .map(DrmFd::from_owned)
-    }
-
-    fn atomic_commit_tagged(
-        &self,
-        flags: control::AtomicCommitFlags,
-        mut req: TaggedAtomicModeReq,
-        user_data: u64,
-    ) -> std::io::Result<()> {
-        const DRM_IOCTL_MODE_ATOMIC: usize = 0xBC;
-        nix::ioctl_readwrite!(
-            drm_mode_atomic_ioctl,
-            drm_ffi::DRM_IOCTL_BASE,
-            DRM_IOCTL_MODE_ATOMIC,
-            drm_ffi::drm_mode_atomic
-        );
-        let mut params = req.as_ioctl_arg(flags.bits(), user_data);
-        unsafe {
-            drm_mode_atomic_ioctl(self.fd.as_raw_fd(), &mut params)?;
-        }
-        Ok(())
     }
 }
 
@@ -2952,71 +2835,55 @@ fn apply_output_disables(crtc_ids: &[u32], mut disable: impl FnMut(u32) -> Resul
 }
 
 fn append_crtc_color_clear_properties(
-    changes: &mut TaggedAtomicModeReq,
+    changes: &mut AtomicReq,
     crtc: CrtcId,
     color: &CrtcColorProperties,
 ) -> bool {
     let mut added = false;
     if let Some(gamma_lut) = color.gamma_lut {
-        changes.add_property(crtc, gamma_lut, control::property::Value::Blob(0));
+        changes.set(crtc, gamma_lut, 0u64);
         added = true;
     }
     if let Some(degamma_lut) = color.degamma_lut {
-        changes.add_property(crtc, degamma_lut, control::property::Value::Blob(0));
+        changes.set(crtc, degamma_lut, 0u64);
         added = true;
     }
     if let Some(ctm) = color.ctm {
-        changes.add_property(crtc, ctm, control::property::Value::Blob(0));
+        changes.set(crtc, ctm, 0u64);
         added = true;
     }
     added
 }
 
 fn append_connector_hdr_off_properties(
-    changes: &mut TaggedAtomicModeReq,
+    changes: &mut AtomicReq,
     connector: ConnectorId,
     hdr: Option<ConnectorHdrProperties>,
 ) -> bool {
     let Some(hdr) = hdr else {
         return false;
     };
-    changes.add_property(
-        connector,
-        hdr.colorspace,
-        control::property::Value::Unknown(hdr.default_colorspace),
-    );
-    changes.add_property(connector, hdr.metadata, control::property::Value::Blob(0));
+    changes.set(connector, hdr.colorspace, hdr.default_colorspace);
+    changes.set(connector, hdr.metadata, 0u64);
     true
 }
 
-fn output_disable_request(in_use: &ConnectorInUse) -> TaggedAtomicModeReq {
-    let mut changes = TaggedAtomicModeReq::new();
+fn output_disable_request(in_use: &ConnectorInUse) -> AtomicReq {
+    let mut changes = AtomicReq::new();
     if let Some(active_prop) = in_use.crtc.active_prop {
-        changes.add_property(
-            in_use.crtc.handle,
-            active_prop,
-            control::property::Value::UnsignedRange(0),
-        );
+        changes.set(in_use.crtc.handle, active_prop, 0u64);
     } else {
         log::warn!("CRTC {:?} has no ACTIVE property", in_use.crtc.handle);
     }
     if let Some(mode_id_prop) = in_use.crtc.mode_id_prop {
-        changes.add_property(in_use.crtc.handle, mode_id_prop, control::property::Value::Blob(0));
+        changes.set(in_use.crtc.handle, mode_id_prop, 0u64);
     }
     if let Some(vrr_prop) = in_use.crtc.vrr_enabled_prop {
-        changes.add_property(
-            in_use.crtc.handle,
-            vrr_prop,
-            control::property::Value::Boolean(false),
-        );
+        changes.set(in_use.crtc.handle, vrr_prop, false);
     }
     append_crtc_color_clear_properties(&mut changes, in_use.crtc.handle, &in_use.crtc.color);
     if let Some(crtc_id_prop) = in_use.connector.crtc_id_prop {
-        changes.add_property(
-            in_use.connector.handler,
-            crtc_id_prop,
-            control::property::Value::CRTC(None),
-        );
+        changes.set(in_use.connector.handler, crtc_id_prop, None::<CrtcId>);
     }
     append_connector_hdr_off_properties(
         &mut changes,
@@ -3025,16 +2892,16 @@ fn output_disable_request(in_use: &ConnectorInUse) -> TaggedAtomicModeReq {
     );
     if let Some(max_bpc) = in_use.connector.max_bpc {
         if max_bpc.min <= max_bpc.max {
-            changes.add_property(
+            changes.set(
                 in_use.connector.handler,
                 max_bpc.handle,
-                control::property::Value::UnsignedRange(8u64.clamp(max_bpc.min, max_bpc.max)),
+                8u64.clamp(max_bpc.min, max_bpc.max),
             );
         }
     }
     for plane in &in_use.planes {
-        changes.add_property(plane.handle, plane.fb_id, control::property::Value::Object(None));
-        changes.add_property(plane.handle, plane.crtc_id, control::property::Value::CRTC(None));
+        changes.set(plane.handle, plane.fb_id, None::<FbId>);
+        changes.set(plane.handle, plane.crtc_id, None::<CrtcId>);
     }
     changes
 }
@@ -3042,23 +2909,19 @@ fn output_disable_request(in_use: &ConnectorInUse) -> TaggedAtomicModeReq {
 #[derive(Debug)]
 struct PauseResetPlan {
     /// Full reset including modeset-capable props (`Colorspace`, `HDR_OUTPUT_METADATA`, `max bpc`).
-    full: TaggedAtomicModeReq,
-    full_flags: control::AtomicCommitFlags,
+    full: AtomicReq,
+    full_flags: AtomicCommitFlags,
     /// Optional non-modeset fallback (`VRR_ENABLED`, `GAMMA_LUT`, `DEGAMMA_LUT`, `CTM`) used only
     /// if `full` needed `ALLOW_MODESET` and failed with a non-permission error.
-    nonmodeset_fallback: Option<TaggedAtomicModeReq>,
-    nonmodeset_flags: control::AtomicCommitFlags,
+    nonmodeset_fallback: Option<AtomicReq>,
+    nonmodeset_flags: AtomicCommitFlags,
 }
 
 fn output_pause_reset_plan(in_use: &ConnectorInUse, blocking: bool) -> Option<PauseResetPlan> {
-    let mut nonmodeset = TaggedAtomicModeReq::new();
+    let mut nonmodeset = AtomicReq::new();
     let mut has_nonmodeset = false;
     if let Some(vrr_prop) = in_use.crtc.vrr_enabled_prop {
-        nonmodeset.add_property(
-            in_use.crtc.handle,
-            vrr_prop,
-            control::property::Value::Boolean(false),
-        );
+        nonmodeset.set(in_use.crtc.handle, vrr_prop, false);
         has_nonmodeset = true;
     }
     if append_crtc_color_clear_properties(&mut nonmodeset, in_use.crtc.handle, &in_use.crtc.color) {
@@ -3073,10 +2936,10 @@ fn output_pause_reset_plan(in_use: &ConnectorInUse, blocking: bool) -> Option<Pa
     );
     if let Some(max_bpc) = in_use.connector.max_bpc {
         if max_bpc.min <= max_bpc.max {
-            full.add_property(
+            full.set(
                 in_use.connector.handler,
                 max_bpc.handle,
-                control::property::Value::UnsignedRange(8u64.clamp(max_bpc.min, max_bpc.max)),
+                8u64.clamp(max_bpc.min, max_bpc.max),
             );
             has_modeset = true;
         }
@@ -3086,13 +2949,10 @@ fn output_pause_reset_plan(in_use: &ConnectorInUse, blocking: bool) -> Option<Pa
         return None;
     }
 
-    let nonmodeset_flags = if blocking {
-        control::AtomicCommitFlags::empty()
-    } else {
-        control::AtomicCommitFlags::NONBLOCK
-    };
+    let nonmodeset_flags =
+        if blocking { AtomicCommitFlags::empty() } else { AtomicCommitFlags::NONBLOCK };
     let full_flags = if has_modeset {
-        nonmodeset_flags | control::AtomicCommitFlags::ALLOW_MODESET
+        nonmodeset_flags | AtomicCommitFlags::ALLOW_MODESET
     } else {
         nonmodeset_flags
     };
@@ -3506,21 +3366,17 @@ fn build_crtc_reset_request(
     crtcs: &BTreeMap<CrtcId, Crtc>,
     connectors: &BTreeMap<ConnectorId, Connector>,
     planes: &BTreeMap<PlaneId, Plane>,
-) -> TaggedAtomicModeReq {
-    let mut changes = TaggedAtomicModeReq::new();
+) -> AtomicReq {
+    let mut changes = AtomicReq::new();
     for handle in reset {
         let Some(crtc) = crtcs.get(handle) else {
             continue;
         };
         if let Some(active_prop) = crtc.active_prop {
-            changes.add_property(
-                crtc.handle,
-                active_prop,
-                control::property::Value::UnsignedRange(0),
-            );
+            changes.set(crtc.handle, active_prop, 0u64);
         }
         if let Some(mode_id_prop) = crtc.mode_id_prop {
-            changes.add_property(crtc.handle, mode_id_prop, control::property::Value::Blob(0));
+            changes.set(crtc.handle, mode_id_prop, 0u64);
         }
     }
     for connector in connectors.values() {
@@ -3528,11 +3384,7 @@ fn build_crtc_reset_request(
             .current_crtc
             .is_some_and(|crtc| reset.contains(&crtc));
         if let (true, Some(crtc_id_prop)) = (routed, connector.crtc_id_prop) {
-            changes.add_property(
-                connector.handler,
-                crtc_id_prop,
-                control::property::Value::CRTC(None),
-            );
+            changes.set(connector.handler, crtc_id_prop, None::<CrtcId>);
         }
     }
     for plane in planes.values() {
@@ -3584,7 +3436,7 @@ struct RestoreModesetTarget<'a> {
 }
 
 fn append_modeset_request(
-    changes: &mut TaggedAtomicModeReq,
+    changes: &mut AtomicReq,
     in_use: &ConnectorInUse,
     mode_blob_id: u64,
     fb: FbId,
@@ -3593,50 +3445,26 @@ fn append_modeset_request(
 ) {
     let (plane, _) = in_use.primary_plane();
     if let Some(active_prop) = in_use.crtc.active_prop {
-        changes.add_property(
-            in_use.crtc.handle,
-            active_prop,
-            control::property::Value::UnsignedRange(1),
-        );
+        changes.set(in_use.crtc.handle, active_prop, 1u64);
     }
     if let Some(mode_id_prop) = in_use.crtc.mode_id_prop {
-        changes.add_property(
-            in_use.crtc.handle,
-            mode_id_prop,
-            control::property::Value::Blob(mode_blob_id),
-        );
+        changes.set(in_use.crtc.handle, mode_id_prop, mode_blob_id);
     }
     if let Some(crtc_id_prop) = in_use.connector.crtc_id_prop {
-        changes.add_property(
-            in_use.connector.handler,
-            crtc_id_prop,
-            control::property::Value::CRTC(Some(control::crtc::Handle::from(
-                in_use.crtc.handle.as_non_zero(),
-            ))),
-        );
+        changes.set(in_use.connector.handler, crtc_id_prop, Some(in_use.crtc.handle));
     }
-    changes.add_property(
-        plane.handle,
-        plane.fb_id,
-        control::property::Value::Object(Some(fb.as_non_zero())),
-    );
-    changes.add_property(
-        plane.handle,
-        plane.crtc_id,
-        control::property::Value::CRTC(Some(control::crtc::Handle::from(
-            in_use.crtc.handle.as_non_zero(),
-        ))),
-    );
+    changes.set(plane.handle, plane.fb_id, Some(fb));
+    changes.set(plane.handle, plane.crtc_id, Some(in_use.crtc.handle));
     append_primary_plane_geometry(
         changes,
         plane.commit_props(),
         primary_plane_geometry(u64::from(width), u64::from(height)),
     );
     if let Some(property) = plane.in_fence_fd {
-        changes.add_property(plane.handle, property, control::property::Value::SignedRange(-1));
+        changes.set(plane.handle, property, -1i64);
     }
     if let Some(property) = plane.fb_damage_clips {
-        changes.add_property(plane.handle, property, control::property::Value::Blob(0));
+        changes.set(plane.handle, property, 0u64);
     }
     for extra in &in_use.planes {
         if extra.handle == plane.handle {
@@ -3645,22 +3473,14 @@ fn append_modeset_request(
         detach_plane(changes, extra.handle, extra.fb_id, extra.crtc_id);
     }
     if let Some(setting) = max_bpc {
-        changes.add_property(
-            setting.connector,
-            setting.property,
-            control::property::Value::UnsignedRange(setting.bits),
-        );
+        changes.set(setting.connector, setting.property, setting.bits);
     }
     if let Some((prop, good)) = in_use.connector.link_status_reset() {
-        changes.add_property(
-            in_use.connector.handler,
-            prop,
-            control::property::Value::Unknown(good),
-        );
+        changes.set(in_use.connector.handler, prop, good);
     }
 }
 
-/// Build a combined multi-CRTC restore `TaggedAtomicModeReq` in exact overwrite order:
+/// Build a combined multi-CRTC restore `AtomicReq` in exact overwrite order:
 /// 1. `build_crtc_reset_request(disabled_crtcs, crtcs, connectors, planes)` (switches off unused/disabled CRTCs),
 /// 2. unroute (`CRTC_ID = None`) every connector in `connectors` whose `current_crtc` is in `restored_crtcs`
 ///    and whose `handler` is NOT in `restored_connectors` (prevents EINVAL from foreign connectors left on a restored CRTC),
@@ -3673,7 +3493,7 @@ fn build_multi_crtc_restore_request(
     planes: &BTreeMap<PlaneId, Plane>,
     disabled_crtcs: &BTreeSet<CrtcId>,
     restored: &[RestoreModesetTarget<'_>],
-) -> TaggedAtomicModeReq {
+) -> AtomicReq {
     let mut changes = build_crtc_reset_request(disabled_crtcs, crtcs, connectors, planes);
     let restored_crtcs: BTreeSet<CrtcId> = restored
         .iter()
@@ -3703,11 +3523,7 @@ fn build_multi_crtc_restore_request(
             .is_some_and(|crtc| restored_crtcs.contains(&crtc))
             && !restored_connectors.contains(&connector.handler);
         if let (true, Some(crtc_id_prop)) = (foreign_on_restored, connector.crtc_id_prop) {
-            changes.add_property(
-                connector.handler,
-                crtc_id_prop,
-                control::property::Value::CRTC(None),
-            );
+            changes.set(connector.handler, crtc_id_prop, None::<CrtcId>);
         }
     }
     for plane in planes.values() {
@@ -4153,19 +3969,11 @@ impl Drm {
                 let output = self.outputs.get(&drm_crtc_id).unwrap();
                 Self::modeset_request(output, mode_blob_id, fb, mode_size, max_bpc)
             };
-            changes.add_property(
-                connector_handler,
-                hdr_props.colorspace,
-                control::property::Value::Unknown(hdr_props.bt2020_rgb),
-            );
-            changes.add_property(
-                connector_handler,
-                hdr_props.metadata,
-                control::property::Value::Blob(hdr_blob_id),
-            );
-            let test_result = self.fd.atomic_commit_tagged(
-                control::AtomicCommitFlags::ALLOW_MODESET | control::AtomicCommitFlags::TEST_ONLY,
-                changes,
+            changes.set(connector_handler, hdr_props.colorspace, hdr_props.bt2020_rgb);
+            changes.set(connector_handler, hdr_props.metadata, hdr_blob_id);
+            let test_result = self.fd.kms().atomic_commit(
+                &changes,
+                AtomicCommitFlags::ALLOW_MODESET | AtomicCommitFlags::TEST_ONLY,
                 0,
             );
             drop(hdr_blob_guard);
@@ -4279,7 +4087,7 @@ impl Drm {
     fn append_output_color_changes(
         &mut self,
         drm_crtc_id: u32,
-        changes: &mut TaggedAtomicModeReq,
+        changes: &mut AtomicReq,
         include_hdr: bool,
         include_content_type: bool,
         now: Instant,
@@ -4322,21 +4130,17 @@ impl Drm {
                         .create_blob_slice(&lut)
                         .map(|id| u64::from(id.raw()))?;
                     pending.gamma_blob = Some(PropertyBlobGuard::new(self.fd.clone(), blob_id));
-                    changes.add_property(
-                        crtc_handle,
-                        property,
-                        control::property::Value::Blob(blob_id),
-                    );
+                    changes.set(crtc_handle, property, blob_id);
                 }
                 None => {
-                    changes.add_property(crtc_handle, property, control::property::Value::Blob(0));
+                    changes.set(crtc_handle, property, 0u64);
                 }
             }
         }
 
         if degamma_dirty {
             if let Some(property) = color_props.degamma_lut {
-                changes.add_property(crtc_handle, property, control::property::Value::Blob(0));
+                changes.set(crtc_handle, property, 0u64);
                 pending.degamma_applied = true;
             }
         }
@@ -4361,23 +4165,17 @@ impl Drm {
                             .create_blob_typed(&raw)
                             .map(|id| u64::from(id.raw()))?;
                         pending.ctm_blob = Some(PropertyBlobGuard::new(self.fd.clone(), blob_id));
-                        changes.add_property(
-                            crtc_handle,
-                            property,
-                            control::property::Value::Blob(blob_id),
-                        );
+                        changes.set(crtc_handle, property, blob_id);
                     } else {
-                        changes.add_property(
+                        changes.set(
                             crtc_handle,
                             property,
-                            control::property::Value::Blob(
-                                ctm_blob_id.expect("non-dirty CTM must have an existing blob id"),
-                            ),
+                            ctm_blob_id.expect("non-dirty CTM must have an existing blob id"),
                         );
                     }
                 }
                 None => {
-                    changes.add_property(crtc_handle, property, control::property::Value::Blob(0));
+                    changes.set(crtc_handle, property, 0u64);
                 }
             }
         }
@@ -4390,11 +4188,7 @@ impl Drm {
                 if let (Some(value), Some(property)) =
                     (output.content_type_update(now), output.in_use.connector.content_type_prop)
                 {
-                    changes.add_property(
-                        output.in_use.connector.handler,
-                        property,
-                        control::property::Value::Unknown(value),
-                    );
+                    changes.set(output.in_use.connector.handler, property, value);
                     pending.content_type_applied = Some(value);
                 }
             }
@@ -4409,7 +4203,7 @@ impl Drm {
     fn append_hdr_metadata(
         &mut self,
         drm_crtc_id: u32,
-        changes: &mut TaggedAtomicModeReq,
+        changes: &mut AtomicReq,
         pending: &mut PendingColorBlobs,
     ) -> std::io::Result<()> {
         let (update, properties, connector, held) = {
@@ -4431,16 +4225,8 @@ impl Drm {
         };
         match update {
             ProgrammedHdr::Off => {
-                changes.add_property(
-                    connector,
-                    properties.colorspace,
-                    control::property::Value::Unknown(properties.default_colorspace),
-                );
-                changes.add_property(
-                    connector,
-                    properties.metadata,
-                    control::property::Value::Blob(0),
-                );
+                changes.set(connector, properties.colorspace, properties.default_colorspace);
+                changes.set(connector, properties.metadata, 0u64);
             }
             ProgrammedHdr::On(bytes) => {
                 let blob_id = if let Some(id) = reusable_hdr_blob_id(held, bytes) {
@@ -4454,16 +4240,8 @@ impl Drm {
                     pending.new_hdr_blob = Some(PropertyBlobGuard::new(self.fd.clone(), blob_id));
                     blob_id
                 };
-                changes.add_property(
-                    connector,
-                    properties.colorspace,
-                    control::property::Value::Unknown(properties.bt2020_rgb),
-                );
-                changes.add_property(
-                    connector,
-                    properties.metadata,
-                    control::property::Value::Blob(blob_id),
-                );
+                changes.set(connector, properties.colorspace, properties.bt2020_rgb);
+                changes.set(connector, properties.metadata, blob_id);
             }
         }
         pending.hdr_applied = Some(update);
@@ -4473,7 +4251,7 @@ impl Drm {
     fn append_output_vrr_change(
         &self,
         drm_crtc_id: u32,
-        changes: &mut TaggedAtomicModeReq,
+        changes: &mut AtomicReq,
     ) -> std::io::Result<()> {
         let Some(output) = self.output(drm_crtc_id) else {
             return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing DRM output"));
@@ -4481,11 +4259,7 @@ impl Drm {
         let Some(property) = output.in_use.crtc.vrr_enabled_prop else {
             return Ok(());
         };
-        changes.add_property(
-            output.in_use.crtc.handle,
-            property,
-            control::property::Value::Boolean(output.in_use.crtc.vrr_enabled),
-        );
+        changes.set(output.in_use.crtc.handle, property, output.in_use.crtc.vrr_enabled);
         Ok(())
     }
 
@@ -4879,7 +4653,8 @@ impl Drm {
             output_disable_request(&output.in_use)
         };
         self.fd
-            .atomic_commit_tagged(control::AtomicCommitFlags::ALLOW_MODESET, changes, 0)
+            .kms()
+            .atomic_commit(&changes, AtomicCommitFlags::ALLOW_MODESET, 0)
             .map_err(|error| format!("{error:?}"))
     }
 
@@ -4890,7 +4665,7 @@ impl Drm {
         let Some(plan) = output_pause_reset_plan(&output.in_use, blocking) else {
             return;
         };
-        if let Err(err) = self.fd.atomic_commit_tagged(plan.full_flags, plan.full, 0) {
+        if let Err(err) = self.fd.kms().atomic_commit(&plan.full, plan.full_flags, 0) {
             log::debug!(
                 "best-effort pause reset failed for {}: {err:?}",
                 output.in_use.connector.interface_name
@@ -4900,7 +4675,8 @@ impl Drm {
                 if let Some(fallback) = plan.nonmodeset_fallback {
                     if let Err(fallback_err) =
                         self.fd
-                            .atomic_commit_tagged(plan.nonmodeset_flags, fallback, 0)
+                            .kms()
+                            .atomic_commit(&fallback, plan.nonmodeset_flags, 0)
                     {
                         log::debug!(
                             "best-effort non-modeset pause fallback failed for {}: {fallback_err:?}",
@@ -4959,16 +4735,13 @@ impl Drm {
                 .crtc
                 .active_prop
                 .ok_or_else(|| "CRTC has no ACTIVE property".to_string())?;
-            let mut changes = TaggedAtomicModeReq::new();
-            changes.add_property(
-                output.in_use.crtc.handle,
-                active_prop,
-                control::property::Value::UnsignedRange(0),
-            );
+            let mut changes = AtomicReq::new();
+            changes.set(output.in_use.crtc.handle, active_prop, 0u64);
             changes
         };
         self.fd
-            .atomic_commit_tagged(control::AtomicCommitFlags::ALLOW_MODESET, changes, 0)
+            .kms()
+            .atomic_commit(&changes, AtomicCommitFlags::ALLOW_MODESET, 0)
             .map_err(|error| format!("{error:?}"))?;
         if let Some(output) = self.output_mut(drm_crtc_id) {
             output.crtc_powered = false;
@@ -5146,9 +4919,9 @@ impl Drm {
                 &disabled_crtcs,
                 &targets,
             );
-            let combined = self.fd.atomic_commit_tagged(
-                control::AtomicCommitFlags::ALLOW_MODESET | control::AtomicCommitFlags::TEST_ONLY,
-                req,
+            let combined = self.fd.kms().atomic_commit(
+                &req,
+                AtomicCommitFlags::ALLOW_MODESET | AtomicCommitFlags::TEST_ONLY,
                 0,
             );
             if combined.is_ok() {
@@ -5182,10 +4955,9 @@ impl Drm {
                         &disabled,
                         &trial_targets,
                     );
-                    match self.fd.atomic_commit_tagged(
-                        control::AtomicCommitFlags::ALLOW_MODESET
-                            | control::AtomicCommitFlags::TEST_ONLY,
-                        req,
+                    match self.fd.kms().atomic_commit(
+                        &req,
+                        AtomicCommitFlags::ALLOW_MODESET | AtomicCommitFlags::TEST_ONLY,
                         0,
                     ) {
                         Ok(()) => passing.push((crtc_id, guard)),
@@ -5230,7 +5002,8 @@ impl Drm {
             );
             match self
                 .fd
-                .atomic_commit_tagged(control::AtomicCommitFlags::ALLOW_MODESET, req, 0)
+                .kms()
+                .atomic_commit(&req, AtomicCommitFlags::ALLOW_MODESET, 0)
             {
                 Ok(()) => mark_crtcs_disabled_in_resources(
                     &mut self.resources.crtcs,
@@ -5406,23 +5179,19 @@ impl Drm {
                 .map(|id| u64::from(id.raw()))
                 .map_err(|error| PrepareModeError::from_io("HDR metadata blob", error))?;
             let guard = PropertyBlobGuard::new(self.fd.clone(), hdr_blob_id);
-            changes.add_property(
+            changes.set(
                 output.in_use.connector.handler,
                 hdr_props.colorspace,
-                control::property::Value::Unknown(hdr_props.bt2020_rgb),
+                hdr_props.bt2020_rgb,
             );
-            changes.add_property(
-                output.in_use.connector.handler,
-                hdr_props.metadata,
-                control::property::Value::Blob(hdr_blob_id),
-            );
+            changes.set(output.in_use.connector.handler, hdr_props.metadata, hdr_blob_id);
             Some(guard)
         } else {
             None
         };
-        let test_result = self.fd.atomic_commit_tagged(
-            control::AtomicCommitFlags::ALLOW_MODESET | control::AtomicCommitFlags::TEST_ONLY,
-            changes,
+        let test_result = self.fd.kms().atomic_commit(
+            &changes,
+            AtomicCommitFlags::ALLOW_MODESET | AtomicCommitFlags::TEST_ONLY,
             0,
         );
         drop(hdr_blob_guard);
@@ -5610,9 +5379,9 @@ impl Drm {
                 output.scanout_max_bpc,
             )
         };
-        if let Err(error) = self.fd.atomic_commit_tagged(
-            control::AtomicCommitFlags::ALLOW_MODESET | control::AtomicCommitFlags::TEST_ONLY,
-            changes,
+        if let Err(error) = self.fd.kms().atomic_commit(
+            &changes,
+            AtomicCommitFlags::ALLOW_MODESET | AtomicCommitFlags::TEST_ONLY,
             0,
         ) {
             self.fd.destroy_blob_u64(mode_blob_id);
@@ -5807,8 +5576,8 @@ impl Drm {
         fb: FbId,
         (width, height): (u16, u16),
         max_bpc: Option<ScanoutMaxBpc>,
-    ) -> TaggedAtomicModeReq {
-        let mut changes = TaggedAtomicModeReq::new();
+    ) -> AtomicReq {
+        let mut changes = AtomicReq::new();
         append_modeset_request(
             &mut changes,
             &output.in_use,
@@ -6057,7 +5826,7 @@ impl Drm {
     fn append_cursor_plane_changes(
         &self,
         drm_crtc_id: u32,
-        changes: &mut TaggedAtomicModeReq,
+        changes: &mut AtomicReq,
         cursor: Option<&CursorPlaneCandidate>,
     ) {
         let Some(output) = self.output(drm_crtc_id) else {
@@ -6071,18 +5840,15 @@ impl Drm {
             cursor_plane_commit_dimensions(self.cursor_plane_size_for_crtc(drm_crtc_id));
         let (fb, crtc_value, x, y, width, height, src_width, src_height) = match cursor {
             Some(cursor) => (
-                control::property::Value::Object(Some(
+                Some(
                     output
                         .cursor_slot(cursor.slot)
                         .expect("cursor plane slot missing during atomic commit")
                         .buffer
                         .framebuffer
-                        .id()
-                        .as_non_zero(),
-                )),
-                control::property::Value::CRTC(Some(control::crtc::Handle::from(
-                    crtc.as_non_zero(),
-                ))),
+                        .id(),
+                ),
+                Some(crtc),
                 cursor.x as u64,
                 cursor.y as u64,
                 cursor_plane_width,
@@ -6090,71 +5856,26 @@ impl Drm {
                 cursor_src_width,
                 cursor_src_height,
             ),
-            None => (
-                control::property::Value::Object(None),
-                control::property::Value::CRTC(None),
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ),
+            None => (None, None, 0, 0, 0, 0, 0, 0),
         };
-        changes.add_property(plane.handle, plane.fb_id, fb);
-        changes.add_property(plane.handle, plane.crtc_id, crtc_value);
-        changes.add_property(
-            plane.handle,
-            plane.crtc.x.handle,
-            control::property::Value::UnsignedRange(x),
-        );
-        changes.add_property(
-            plane.handle,
-            plane.crtc.y.handle,
-            control::property::Value::UnsignedRange(y),
-        );
-        changes.add_property(
-            plane.handle,
-            plane.crtc.width.handle,
-            control::property::Value::UnsignedRange(width),
-        );
-        changes.add_property(
-            plane.handle,
-            plane.crtc.height.handle,
-            control::property::Value::UnsignedRange(height),
-        );
-        changes.add_property(
-            plane.handle,
-            plane.src.x.handle,
-            control::property::Value::UnsignedRange(0),
-        );
-        changes.add_property(
-            plane.handle,
-            plane.src.y.handle,
-            control::property::Value::UnsignedRange(0),
-        );
-        changes.add_property(
-            plane.handle,
-            plane.src.width.handle,
-            control::property::Value::UnsignedRange(src_width),
-        );
-        changes.add_property(
-            plane.handle,
-            plane.src.height.handle,
-            control::property::Value::UnsignedRange(src_height),
-        );
+        changes.set(plane.handle, plane.fb_id, fb);
+        changes.set(plane.handle, plane.crtc_id, crtc_value);
+        changes.set(plane.handle, plane.crtc.x.handle, x);
+        changes.set(plane.handle, plane.crtc.y.handle, y);
+        changes.set(plane.handle, plane.crtc.width.handle, width);
+        changes.set(plane.handle, plane.crtc.height.handle, height);
+        changes.set(plane.handle, plane.src.x.handle, 0u64);
+        changes.set(plane.handle, plane.src.y.handle, 0u64);
+        changes.set(plane.handle, plane.src.width.handle, src_width);
+        changes.set(plane.handle, plane.src.height.handle, src_height);
         if let Some(property) = plane.in_fence_fd {
             let fence = cursor
                 .map(|cursor| cursor_in_fence_value(&cursor.completion))
                 .unwrap_or(-1);
-            changes.add_property(
-                plane.handle,
-                property,
-                control::property::Value::SignedRange(fence),
-            );
+            changes.set(plane.handle, property, fence);
         }
         if let Some(property) = plane.fb_damage_clips {
-            changes.add_property(plane.handle, property, control::property::Value::Blob(0));
+            changes.set(plane.handle, property, 0u64);
         }
         append_cursor_hotspot_properties(
             changes,
@@ -6293,9 +6014,7 @@ impl Drm {
         };
         let (damage, mut damage_blob_guard) = match damage_rects {
             None => (None, None),
-            Some(rects) if rects.is_empty() || plane.fb_damage_clips.is_none() => {
-                (Some(control::property::Value::Blob(0)), None)
-            }
+            Some(rects) if rects.is_empty() || plane.fb_damage_clips.is_none() => (Some(0), None),
             Some(rects) => {
                 match self
                     .fd
@@ -6305,7 +6024,7 @@ impl Drm {
                 {
                     Ok(blob_id) => {
                         let guard = Some(PropertyBlobGuard::new(self.fd.clone(), blob_id));
-                        (Some(control::property::Value::Blob(blob_id)), guard)
+                        (Some(blob_id), guard)
                     }
                     Err(error) => {
                         log::debug!("async page flip omitted FB_DAMAGE_CLIPS: {error}");
@@ -6316,7 +6035,8 @@ impl Drm {
         };
         let changes = build_async_flip_request(plane, fb, programmed_fence, damage);
         self.fd
-            .atomic_commit_tagged(async_page_flip_flags(), changes, submission_id)?;
+            .kms()
+            .atomic_commit(&changes, async_page_flip_flags(), submission_id)?;
         Ok(damage_blob_guard
             .as_mut()
             .and_then(PropertyBlobGuard::disarm))
@@ -6548,30 +6268,16 @@ impl Drm {
                     }
                 }
             }
-            let mut changes = TaggedAtomicModeReq::new();
-            changes.add_property(
-                primary_plane.handle,
-                primary_plane.fb_id,
-                control::property::Value::Object(Some(fb.as_non_zero())),
-            );
-            changes.add_property(
-                primary_plane.handle,
-                primary_plane.crtc_id,
-                control::property::Value::CRTC(Some(control::crtc::Handle::from(
-                    crtc.as_non_zero(),
-                ))),
-            );
+            let mut changes = AtomicReq::new();
+            changes.set(primary_plane.handle, primary_plane.fb_id, Some(fb));
+            changes.set(primary_plane.handle, primary_plane.crtc_id, Some(crtc));
             if let Some(pending) = pending_modeset {
                 append_primary_plane_geometry(&mut changes, primary_plane, pending.geometry);
                 if let Some(setting) = self
                     .output(drm_crtc_id)
                     .and_then(|output| output.scanout_max_bpc)
                 {
-                    changes.add_property(
-                        setting.connector,
-                        setting.property,
-                        control::property::Value::UnsignedRange(setting.bits),
-                    );
+                    changes.set(setting.connector, setting.property, setting.bits);
                 }
                 if pending_modeset_scope(pending.crtc.is_some())
                     == PendingModesetScope::PlaneCrtcConnector
@@ -6596,11 +6302,7 @@ impl Drm {
                 } else {
                     -1
                 };
-                changes.add_property(
-                    primary_plane.handle,
-                    property,
-                    control::property::Value::SignedRange(fence_fd),
-                );
+                changes.set(primary_plane.handle, property, fence_fd);
             }
 
             let mut damage_blob_guard = None;
@@ -6612,28 +6314,16 @@ impl Drm {
                         .create_blob_slice(&rects)
                         .map(|id| u64::from(id.raw()))
                     {
-                        changes.add_property(
-                            primary_plane.handle,
-                            property,
-                            control::property::Value::Blob(blob_id),
-                        );
+                        changes.set(primary_plane.handle, property, blob_id);
                         damage_blob_guard = Some(PropertyBlobGuard::new(self.fd.clone(), blob_id));
                     } else {
                         log::warn!(
                             "drm submit_render_buffer: failed to create FB_DAMAGE_CLIPS blob, falling back to Blob(0)"
                         );
-                        changes.add_property(
-                            primary_plane.handle,
-                            property,
-                            control::property::Value::Blob(0),
-                        );
+                        changes.set(primary_plane.handle, property, 0u64);
                     }
                 } else {
-                    changes.add_property(
-                        primary_plane.handle,
-                        property,
-                        control::property::Value::Blob(0),
-                    );
+                    changes.set(primary_plane.handle, property, 0u64);
                 }
             }
 
@@ -6667,7 +6357,8 @@ impl Drm {
             let commit_started_at = Instant::now();
             let commit_result = self
                 .fd
-                .atomic_commit_tagged(commit_flags, changes, submission_id);
+                .kms()
+                .atomic_commit(&changes, commit_flags, submission_id);
             match commit_result {
                 Ok(()) => {
                     let damage_blob = damage_blob_guard
@@ -6800,8 +6491,7 @@ impl Drm {
                         zero_copy: false,
                         presentation_feedbacks,
                         async_flip: false,
-                        is_modeset: commit_flags
-                            .contains(control::AtomicCommitFlags::ALLOW_MODESET),
+                        is_modeset: commit_flags.contains(AtomicCommitFlags::ALLOW_MODESET),
                         hdr_rejected,
                     });
                 }
@@ -6954,38 +6644,22 @@ impl Drm {
             }
         }
 
-        let mut changes = TaggedAtomicModeReq::new();
-        changes.add_property(
-            primary_plane.handle,
-            primary_plane.fb_id,
-            control::property::Value::Object(Some(candidate.framebuffer.id().as_non_zero())),
-        );
-        changes.add_property(
-            primary_plane.handle,
-            primary_plane.crtc_id,
-            control::property::Value::CRTC(Some(control::crtc::Handle::from(crtc.as_non_zero()))),
-        );
+        let mut changes = AtomicReq::new();
+        changes.set(primary_plane.handle, primary_plane.fb_id, Some(candidate.framebuffer.id()));
+        changes.set(primary_plane.handle, primary_plane.crtc_id, Some(crtc));
         self.append_cursor_plane_changes(drm_crtc_id, &mut changes, cursor_plane.as_ref());
         append_primary_plane_geometry(&mut changes, primary_plane, scanout_geometry);
         if let Some(property) = primary_plane.fb_damage_clips {
-            changes.add_property(primary_plane.handle, property, control::property::Value::Blob(0));
+            changes.set(primary_plane.handle, property, 0u64);
         }
         if let Some(fence_fd) = acquire_fence.as_fd() {
             let property = primary_plane
                 .in_fence_fd
                 .expect("resolve_scanout_acquire_fence verified IN_FENCE_FD support");
-            changes.add_property(
-                primary_plane.handle,
-                property,
-                control::property::Value::SignedRange(fence_fd.as_raw_fd() as i64),
-            );
+            changes.set(primary_plane.handle, property, fence_fd.as_raw_fd() as i64);
         } else if primary_allows_in_fence_fd {
             if let Some(property) = primary_plane.in_fence_fd {
-                changes.add_property(
-                    primary_plane.handle,
-                    property,
-                    control::property::Value::SignedRange(-1),
-                );
+                changes.set(primary_plane.handle, property, -1i64);
             }
         }
 
@@ -7001,10 +6675,9 @@ impl Drm {
             self.wait_cursor_render_from(cursor_plane.take());
             return Err(DirectScanoutSubmitError::Commit(error));
         }
-        let mut scanout_flags =
-            control::AtomicCommitFlags::PAGE_FLIP_EVENT | control::AtomicCommitFlags::NONBLOCK;
+        let mut scanout_flags = AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK;
         if color_blobs.hdr_applied.is_some() || color_blobs.content_type_applied.is_some() {
-            scanout_flags |= control::AtomicCommitFlags::ALLOW_MODESET;
+            scanout_flags |= AtomicCommitFlags::ALLOW_MODESET;
         }
         let submission_id = self
             .output_mut(drm_crtc_id)
@@ -7013,7 +6686,8 @@ impl Drm {
         let commit_started_at = Instant::now();
         let commit_result = self
             .fd
-            .atomic_commit_tagged(scanout_flags, changes, submission_id);
+            .kms()
+            .atomic_commit(&changes, scanout_flags, submission_id);
         drop(acquire_fence);
         if let Err(error) = commit_result {
             drop(color_blobs);
@@ -7065,7 +6739,7 @@ impl Drm {
             zero_copy: true,
             presentation_feedbacks,
             async_flip: false,
-            is_modeset: scanout_flags.contains(control::AtomicCommitFlags::ALLOW_MODESET),
+            is_modeset: scanout_flags.contains(AtomicCommitFlags::ALLOW_MODESET),
             hdr_rejected: false,
         })
     }
@@ -7628,11 +7302,10 @@ impl Drm {
                             &drm_resources.connectors,
                             &drm_resources.planes,
                         );
-                        match drm.atomic_commit_tagged(
-                            control::AtomicCommitFlags::ALLOW_MODESET,
-                            changes,
-                            0,
-                        ) {
+                        match drm
+                            .kms()
+                            .atomic_commit(&changes, AtomicCommitFlags::ALLOW_MODESET, 0)
+                        {
                             Ok(()) => mark_crtcs_disabled_in_resources(
                                 &mut drm_resources.crtcs,
                                 &mut drm_resources.connectors,
@@ -7899,20 +7572,10 @@ impl Drm {
             }
             None => None,
         };
-        let build_request = |include_hdr_off: bool| -> TaggedAtomicModeReq {
-            let mut changes = TaggedAtomicModeReq::new();
-            changes.add_property(
-                primary_plane.handle,
-                primary_plane.fb_id,
-                control::property::Value::Object(Some(buffers[0].drm_fb.id().as_non_zero())),
-            );
-            changes.add_property(
-                primary_plane.handle,
-                primary_plane.crtc_id,
-                control::property::Value::CRTC(Some(control::crtc::Handle::from(
-                    in_use.crtc.handle.as_non_zero(),
-                ))),
-            );
+        let build_request = |include_hdr_off: bool| -> AtomicReq {
+            let mut changes = AtomicReq::new();
+            changes.set(primary_plane.handle, primary_plane.fb_id, Some(buffers[0].drm_fb.id()));
+            changes.set(primary_plane.handle, primary_plane.crtc_id, Some(in_use.crtc.handle));
             append_primary_plane_geometry(&mut changes, primary_plane.commit_props(), geometry);
             if let Some(mode_blob_id) = mode_blob_id {
                 // The same CRTC, connector and plane writes the first frame commits.
@@ -7933,18 +7596,10 @@ impl Drm {
                 detach_plane(&mut changes, handle, fb_id, crtc_id);
             }
             if let Some(setting) = max_bpc {
-                changes.add_property(
-                    setting.connector,
-                    setting.property,
-                    control::property::Value::UnsignedRange(setting.bits),
-                );
+                changes.set(setting.connector, setting.property, setting.bits);
             }
             if let Some(vrr_prop) = in_use.crtc.vrr_enabled_prop {
-                changes.add_property(
-                    in_use.crtc.handle,
-                    vrr_prop,
-                    control::property::Value::Boolean(false),
-                );
+                changes.set(in_use.crtc.handle, vrr_prop, false);
             }
             append_crtc_color_clear_properties(
                 &mut changes,
@@ -7956,16 +7611,8 @@ impl Drm {
                     .connector
                     .hdr
                     .expect("connector HDR properties checked when creating hdr_blob");
-                changes.add_property(
-                    in_use.connector.handler,
-                    properties.colorspace,
-                    control::property::Value::Unknown(properties.bt2020_rgb),
-                );
-                changes.add_property(
-                    in_use.connector.handler,
-                    properties.metadata,
-                    control::property::Value::Blob(blob_id),
-                );
+                changes.set(in_use.connector.handler, properties.colorspace, properties.bt2020_rgb);
+                changes.set(in_use.connector.handler, properties.metadata, blob_id);
             } else if include_hdr_off {
                 append_connector_hdr_off_properties(
                     &mut changes,
@@ -7977,9 +7624,8 @@ impl Drm {
         };
         // Test the plane state without replacing the framebuffer already on screen.
         // The first rendered frame commits the same geometry with ALLOW_MODESET.
-        let test_flags =
-            control::AtomicCommitFlags::ALLOW_MODESET | control::AtomicCommitFlags::TEST_ONLY;
-        match drm.atomic_commit_tagged(test_flags, build_request(true), 0) {
+        let test_flags = AtomicCommitFlags::ALLOW_MODESET | AtomicCommitFlags::TEST_ONLY;
+        match drm.kms().atomic_commit(&build_request(true), test_flags, 0) {
             Ok(()) => Ok(ProgrammedScanout {
                 buffers,
                 geometry,
@@ -7992,7 +7638,7 @@ impl Drm {
                     && in_use.connector.hdr.is_some()
                     && error.raw_os_error() == Some(libc::EINVAL) =>
             {
-                match drm.atomic_commit_tagged(test_flags, build_request(false), 0) {
+                match drm.kms().atomic_commit(&build_request(false), test_flags, 0) {
                     Ok(()) => {
                         log::warn!(
                             "initial modeset for {} rejected SDR HDR-off normalization (EINVAL); leaving HDR properties untouched",
@@ -8323,7 +7969,10 @@ impl Drm {
             &drm_resources.connectors,
             &drm_resources.planes,
         );
-        match drm.atomic_commit_tagged(control::AtomicCommitFlags::ALLOW_MODESET, changes, 0) {
+        match drm
+            .kms()
+            .atomic_commit(&changes, AtomicCommitFlags::ALLOW_MODESET, 0)
+        {
             Ok(()) => {
                 mark_crtcs_disabled_in_resources(
                     &mut drm_resources.crtcs,
@@ -15469,21 +15118,23 @@ mod drm_event_tests {
 
     #[test]
     fn tagged_atomic_mode_req_groups_and_deduplicates_properties_with_user_data() {
-        let mut req = super::TaggedAtomicModeReq::new();
-        req.add_raw_property(10, 100, 1);
-        req.add_raw_property(20, 200, 2);
-        req.add_raw_property(10, 101, 3);
-        req.add_raw_property(10, 100, 99);
+        use crate::kms::{AtomicReq, CrtcId, PropId};
 
-        assert_eq!(req.objects, vec![10, 20]);
-        assert_eq!(req.count_props_per_object, vec![2, 1]);
-        assert_eq!(req.props, vec![100, 101, 200]);
-        assert_eq!(req.values, vec![99, 3, 2]);
+        let mut req = AtomicReq::new();
+        let obj10 = CrtcId::new(10).unwrap();
+        let obj20 = CrtcId::new(20).unwrap();
+        let p100 = PropId::new(100).unwrap();
+        let p101 = PropId::new(101).unwrap();
+        let p200 = PropId::new(200).unwrap();
+        req.set(obj10, p100, 1u64);
+        req.set(obj20, p200, 2u64);
+        req.set(obj10, p101, 3u64);
+        req.set(obj10, p100, 99u64);
 
-        let arg = req.as_ioctl_arg(0x5, 0xdeadbeef);
-        assert_eq!(arg.flags, 0x5);
-        assert_eq!(arg.count_objs, 2);
-        assert_eq!(arg.user_data, 0xdeadbeef);
+        assert_eq!(req.objects(), &[10, 20]);
+        assert_eq!(req.count_props_per_object(), &[2, 1]);
+        assert_eq!(req.props(), &[100, 101, 200]);
+        assert_eq!(req.values(), &[99, 3, 2]);
     }
 
     #[test]
@@ -19681,7 +19332,7 @@ mod presentation_timing_tests {
             cursor::{CursorImage, CursorImageContentKey, CursorSurface},
             dmabuf::{DmaBuf, DmaBufId, DmaBufPlane},
             gbm::UseFlags,
-            kms::FbId,
+            kms::{AtomicCommitFlags, FbId},
             protocol_generated::{WlBufferId, WlSurfaceId, WpPresentationFeedbackId},
             region::{DamageRegion, RectI},
             render::{mock::MockRenderer, FrameElement, RenderCompletion},
@@ -20349,8 +20000,8 @@ mod presentation_timing_tests {
 
     #[test]
     fn an_async_flip_einval_is_not_a_content_type_rejection() {
-        let async_flags = drm::control::AtomicCommitFlags::PAGE_FLIP_ASYNC;
-        let empty = drm::control::AtomicCommitFlags::empty();
+        let async_flags = AtomicCommitFlags::PAGE_FLIP_ASYNC;
+        let empty = AtomicCommitFlags::empty();
         assert!(!einval_counts_as_content_type_rejection(true, async_flags));
         assert!(einval_counts_as_content_type_rejection(true, empty));
         assert!(!einval_counts_as_content_type_rejection(false, empty));
@@ -20503,14 +20154,12 @@ mod presentation_timing_tests {
     #[test]
     fn async_page_flip_flags_include_async_only_on_that_attempt() {
         let async_flags = async_page_flip_flags();
-        assert!(async_flags.contains(drm::control::AtomicCommitFlags::PAGE_FLIP_ASYNC));
-        assert!(async_flags.contains(drm::control::AtomicCommitFlags::PAGE_FLIP_EVENT));
-        assert!(async_flags.contains(drm::control::AtomicCommitFlags::NONBLOCK));
-        assert!(!async_flags.contains(drm::control::AtomicCommitFlags::ALLOW_MODESET));
-        assert!(!render_buffer_commit_flags(false)
-            .contains(drm::control::AtomicCommitFlags::PAGE_FLIP_ASYNC));
-        assert!(!render_buffer_commit_flags(true)
-            .contains(drm::control::AtomicCommitFlags::PAGE_FLIP_ASYNC));
+        assert!(async_flags.contains(AtomicCommitFlags::PAGE_FLIP_ASYNC));
+        assert!(async_flags.contains(AtomicCommitFlags::PAGE_FLIP_EVENT));
+        assert!(async_flags.contains(AtomicCommitFlags::NONBLOCK));
+        assert!(!async_flags.contains(AtomicCommitFlags::ALLOW_MODESET));
+        assert!(!render_buffer_commit_flags(false).contains(AtomicCommitFlags::PAGE_FLIP_ASYNC));
+        assert!(!render_buffer_commit_flags(true).contains(AtomicCommitFlags::PAGE_FLIP_ASYNC));
     }
 
     #[test]
@@ -20528,14 +20177,13 @@ mod presentation_timing_tests {
     fn pending_modeset_sets_allow_modeset_and_full_plane_geometry() {
         assert_eq!(
             render_buffer_commit_flags(false),
-            drm::control::AtomicCommitFlags::PAGE_FLIP_EVENT
-                | drm::control::AtomicCommitFlags::NONBLOCK
+            AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK
         );
         assert_eq!(
             render_buffer_commit_flags(true),
-            drm::control::AtomicCommitFlags::PAGE_FLIP_EVENT
-                | drm::control::AtomicCommitFlags::NONBLOCK
-                | drm::control::AtomicCommitFlags::ALLOW_MODESET
+            AtomicCommitFlags::PAGE_FLIP_EVENT
+                | AtomicCommitFlags::NONBLOCK
+                | AtomicCommitFlags::ALLOW_MODESET
         );
         assert!(direct_scanout_blocked(true, false));
         assert!(direct_scanout_blocked(false, true));
@@ -22167,11 +21815,9 @@ mod output_disable_tests {
 mod crtc_assignment_tests {
     use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-    use drm::control::AtomicCommitFlags;
-
     use crate::kms::{
-        ConnectorId, ConnectorState, CrtcId, FbId, Mode, ModeFlags, ModeInfo, ModeTypeFlags,
-        PlaneId, PlaneType, PropId,
+        AtomicCommitFlags, AtomicReq, ConnectorId, ConnectorState, CrtcId, FbId, Mode, ModeFlags,
+        ModeInfo, ModeTypeFlags, PlaneId, PlaneType, PropId,
     };
 
     use super::{
@@ -22181,7 +21827,7 @@ mod crtc_assignment_tests {
         restore_crtcs_to_reset, scanout_max_bpc, stale_non_primary_planes, Connector,
         ConnectorHdrProperties, ConnectorInUse, ConnectorLinkStatus, ConnectorMaxBpc, Crtc,
         CrtcChoice, CrtcColorProperties, Drm, DrmFourcc, Geometry, Modifier, PendingCrtcCommit,
-        Plane, PlaneFormat, Property, RestoreModesetTarget, TaggedAtomicModeReq,
+        Plane, PlaneFormat, Property, RestoreModesetTarget,
     };
 
     fn crtc_handle(id: u32) -> CrtcId {
@@ -22649,36 +22295,36 @@ mod crtc_assignment_tests {
         plane.hotspot_x = Some(prop(950));
         plane.hotspot_y = Some(prop(951));
 
-        let mut shown = TaggedAtomicModeReq::new();
+        let mut shown = AtomicReq::new();
         append_cursor_hotspot_properties(&mut shown, &plane, Some((12, 18)));
-        assert_eq!(shown.objects, vec![200]);
-        assert_eq!(shown.count_props_per_object, vec![2]);
-        assert_eq!(shown.props, vec![950, 951]);
-        assert_eq!(shown.values, vec![12, 18]);
+        assert_eq!(shown.objects(), &[200]);
+        assert_eq!(shown.count_props_per_object(), &[2]);
+        assert_eq!(shown.props(), &[950, 951]);
+        assert_eq!(shown.values(), &[12, 18]);
 
-        let mut signed = TaggedAtomicModeReq::new();
+        let mut signed = AtomicReq::new();
         append_cursor_hotspot_properties(&mut signed, &plane, Some((-3, 7)));
-        assert_eq!(signed.values, vec![(-3i64) as u64, 7]);
+        assert_eq!(signed.values(), &[(-3i64) as u64, 7]);
 
-        let mut hidden = TaggedAtomicModeReq::new();
+        let mut hidden = AtomicReq::new();
         append_cursor_hotspot_properties(&mut hidden, &plane, None);
-        assert_eq!(hidden.objects, vec![200]);
-        assert_eq!(hidden.count_props_per_object, vec![2]);
-        assert_eq!(hidden.props, vec![950, 951]);
-        assert_eq!(hidden.values, vec![0, 0]);
+        assert_eq!(hidden.objects(), &[200]);
+        assert_eq!(hidden.count_props_per_object(), &[2]);
+        assert_eq!(hidden.props(), &[950, 951]);
+        assert_eq!(hidden.values(), &[0, 0]);
     }
 
-    fn req_prop_value(req: &TaggedAtomicModeReq, obj_id: u32, prop_id: u32) -> Option<u64> {
-        let pos = req.objects.iter().position(|&id| id == obj_id)?;
-        let start: usize = req.count_props_per_object[..pos]
+    fn req_prop_value(req: &AtomicReq, obj_id: u32, prop_id: u32) -> Option<u64> {
+        let pos = req.objects().iter().position(|&id| id == obj_id)?;
+        let start: usize = req.count_props_per_object()[..pos]
             .iter()
             .map(|&count| count as usize)
             .sum();
-        let end = start + req.count_props_per_object[pos] as usize;
-        req.props[start..end]
+        let end = start + req.count_props_per_object()[pos] as usize;
+        req.props()[start..end]
             .iter()
             .position(|&prop| prop == prop_id)
-            .map(|idx| req.values[start + idx])
+            .map(|idx| req.values()[start + idx])
     }
 
     #[test]
@@ -23216,7 +22862,7 @@ mod crtc_assignment_tests {
         let connector = ConnectorId::new(7).unwrap();
         let link_status_prop = prop(990);
 
-        let mut with_reset = TaggedAtomicModeReq::new();
+        let mut with_reset = AtomicReq::new();
         append_pending_crtc_properties(
             &mut with_reset,
             PendingCrtcCommit {
@@ -23231,7 +22877,7 @@ mod crtc_assignment_tests {
         );
         assert_eq!(req_prop_value(&with_reset, 7, 990), Some(0));
 
-        let mut without_reset = TaggedAtomicModeReq::new();
+        let mut without_reset = AtomicReq::new();
         append_pending_crtc_properties(
             &mut without_reset,
             PendingCrtcCommit {
