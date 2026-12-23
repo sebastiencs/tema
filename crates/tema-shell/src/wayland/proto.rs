@@ -548,6 +548,7 @@ pub mod wl_pointer {
     pub const BUTTON_PRESSED: u32 = 1;
     pub const AXIS_VERTICAL_SCROLL: u32 = 0;
     pub const BTN_LEFT: u32 = 0x110;
+    pub const BTN_RIGHT: u32 = 0x111;
 
     pub mod req {
         pub const SET_CURSOR: u16 = 0;
@@ -744,6 +745,7 @@ pub mod wp_cursor_shape_device_v1 {
     pub const INTERFACE: &str = "wp_cursor_shape_device_v1";
     pub const SHAPE_DEFAULT: u32 = 1;
     pub const SHAPE_POINTER: u32 = 4;
+    pub const SHAPE_CROSSHAIR: u32 = 8;
 
     pub mod req {
         pub const DESTROY: u16 = 0;
@@ -1435,6 +1437,27 @@ pub mod ext_foreign_toplevel_image_capture_source_manager_v1 {
     ) -> EncodedMessage {
         let mut b = MsgBuilder::new();
         b.u32(source_id).u32(toplevel_handle_id);
+        b.finish(manager_id, req::CREATE_SOURCE)
+    }
+
+    pub fn destroy(manager_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(manager_id, req::DESTROY)
+    }
+}
+
+pub mod ext_output_image_capture_source_manager_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "ext_output_image_capture_source_manager_v1";
+
+    pub mod req {
+        pub const CREATE_SOURCE: u16 = 0;
+        pub const DESTROY: u16 = 1;
+    }
+
+    pub fn create_source(manager_id: u32, source_id: u32, output_id: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(source_id).u32(output_id);
         b.finish(manager_id, req::CREATE_SOURCE)
     }
 
@@ -2197,5 +2220,34 @@ mod tests {
             })
         );
         assert_eq!(ext_image_copy_capture_frame_v1::decode(99, &[]).unwrap(), None);
+    }
+
+    #[test]
+    fn proto_encodes_output_image_capture_source_manager() {
+        assert_eq!(wl_pointer::BTN_RIGHT, 0x111);
+        assert_eq!(wp_cursor_shape_device_v1::SHAPE_CROSSHAIR, 8);
+        assert_eq!(
+            ext_output_image_capture_source_manager_v1::INTERFACE,
+            "ext_output_image_capture_source_manager_v1"
+        );
+
+        let cs_msg = ext_output_image_capture_source_manager_v1::create_source(51, 52, 7);
+        let word1 = u32::from_ne_bytes(cs_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!(
+            (word1 & 0xFFFF) as u16,
+            ext_output_image_capture_source_manager_v1::req::CREATE_SOURCE
+        );
+        let mut r = MsgReader::new(&cs_msg.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 52);
+        assert_eq!(r.u32().unwrap(), 7);
+        assert_eq!(r.remaining(), 0);
+
+        let destroy_msg = ext_output_image_capture_source_manager_v1::destroy(51);
+        let word1 = u32::from_ne_bytes(destroy_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!(
+            (word1 & 0xFFFF) as u16,
+            ext_output_image_capture_source_manager_v1::req::DESTROY
+        );
+        assert_eq!(MsgReader::new(&destroy_msg.bytes[8..]).remaining(), 0);
     }
 }
