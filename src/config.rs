@@ -3359,41 +3359,46 @@ mod tests {
     #[test]
     fn parses_toml_binding_with_aliases() {
         let xkb = Xkb::new();
-        let parsed: ConfigFile = toml::from_str(
+        let parsed: ConfigFile = crate::kdl_config::parse_config_file(
             r##"
-            [general]
-            cursor_theme = "Adwaita"
-            cursor_size = 32
-            outer_gap = 12
-            inner_gap = 6
+            general {
+                cursor-theme "Adwaita"
+                cursor-size 32
+                outer-gap 12
+                inner-gap 6
+            }
 
-            [decorations]
-            rounding = 7
-            rounding_power = 3.5
+            decorations {
+                rounding 7
+                rounding-power 3.5
 
-            [decorations.border]
-            size = 4
-            active_start_color = "#11223344"
-            active_end_color = "#22334455"
-            inactive_start_color = "rgba(55667788)"
-            inactive_end_color = "#66778899"
-            gradient_angle_degrees = 15
+                border {
+                    size 4
+                    active-start-color "#11223344"
+                    active-end-color "#22334455"
+                    inactive-start-color "rgba(55667788)"
+                    inactive-end-color "#66778899"
+                    gradient-angle-degrees 15
+                }
 
-            [decorations.shadow]
-            radius = 18
-            offset_x = 2
-            offset_y = 9
-            color = "#01020380"
-            power = 2.5
+                shadow {
+                    radius 18
+                    offset-x 2
+                    offset-y 9
+                    color "#01020380"
+                    power 2.5
+                }
+            }
 
-            [bindings]
-            "Super+Enter" = { action = "spawn", command = "alacritty" }
-            "Ctrl+Shift+Esc" = { action = "reload-config" }
+            binds {
+                "Super+Enter" { spawn "alacritty"; }
+                "Ctrl+Shift+Esc" { reload-config; }
+            }
             "##,
         )
         .unwrap();
 
-        let config = RuntimeConfig::compile(PathBuf::from("config.toml"), parsed, &xkb).unwrap();
+        let config = RuntimeConfig::compile(PathBuf::from("config.kdl"), parsed, &xkb).unwrap();
         assert_eq!(config.general.cursor_theme, "Adwaita");
         assert_eq!(config.general.cursor_size, 32);
         assert_eq!(config.general.outer_gap, 12);
@@ -3441,17 +3446,20 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [general]
-            outer_gap = -5
-            inner_gap = -7
+            general {
+                outer-gap -5
+                inner-gap -7
+            }
 
-            [decorations]
-            rounding = -5
-            rounding_power = 0.0
-            resize_grab_extent = -4
+            decorations {
+                rounding -5
+                rounding-power 0.0
+                resize-grab-extent -4
 
-            [decorations.border]
-            size = -9
+                border {
+                    size -9
+                }
+            }
             "#,
             &xkb,
         )
@@ -3491,14 +3499,14 @@ mod tests {
     fn rejects_removed_decoration_config_keys() {
         let xkb = Xkb::new();
         for source in [
-            "[decorations.xdg]\nno_protocol = \"client\"\n",
-            "[decorations.border]\nthickness = 2\n",
-            "[general.decoration_insets]\ntop = 5\n",
-            "[decorations.border]\nrounding = 8\n",
+            "decorations {\n    xdg {\n        no-protocol \"client\"\n    }\n}\n",
+            "decorations {\n    border {\n        thickness 2\n    }\n}\n",
+            "general {\n    decoration-insets {\n        top 5\n    }\n}\n",
+            "decorations {\n    border {\n        rounding 8\n    }\n}\n",
         ] {
             let error = RuntimeConfig::parse_for_test(source, &xkb).unwrap_err();
             assert!(
-                error.to_string().contains("unknown field"),
+                error.to_string().contains("unknown node"),
                 "expected `{source}` to be rejected, got {error:#}"
             );
         }
@@ -3519,9 +3527,10 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [decorations]
-            rounding = 8
-            rounding_power = -1.0
+            decorations {
+                rounding 8
+                rounding-power -1.0
+            }
             "#,
             &xkb,
         )
@@ -3536,8 +3545,11 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [decorations.shadow]
-            power = 0.0
+            decorations {
+                shadow {
+                    power 0.0
+                }
+            }
             "#,
             &xkb,
         )
@@ -3549,32 +3561,33 @@ mod tests {
     #[test]
     fn rejects_duplicate_compiled_bindings() {
         let xkb = Xkb::new();
-        let parsed: ConfigFile = toml::from_str(
+        let parsed: ConfigFile = crate::kdl_config::parse_config_file(
             r#"
-            [bindings]
-            "Super+Enter" = { action = "reload-config" }
-            "Mod4+Return" = { action = "spawn", command = "alacritty" }
+            binds {
+                "Super+Enter" { reload-config; }
+                "Mod4+Return" { spawn "alacritty"; }
+            }
             "#,
         )
         .unwrap();
 
-        let error = RuntimeConfig::compile(PathBuf::from("config.toml"), parsed, &xkb).unwrap_err();
+        let error = RuntimeConfig::compile(PathBuf::from("config.kdl"), parsed, &xkb).unwrap_err();
         assert!(error.to_string().contains("duplicate binding"));
     }
 
     #[test]
     fn seat_rules_reject_reserved_transient_names() {
         let xkb = Xkb::new();
-        let parsed: ConfigFile = toml::from_str(
+        let parsed: ConfigFile = crate::kdl_config::parse_config_file(
             r#"
-            [[seat]]
-            name = "transient-1"
-            devices = [{ sysname = "event7" }]
+            seat "transient-1" {
+                device sysname="event7"
+            }
             "#,
         )
         .unwrap();
 
-        let error = RuntimeConfig::compile(PathBuf::from("config.toml"), parsed, &xkb).unwrap_err();
+        let error = RuntimeConfig::compile(PathBuf::from("config.kdl"), parsed, &xkb).unwrap_err();
         assert!(error.to_string().contains("reserved for transient seats"), "{error}");
     }
 
@@ -3609,9 +3622,10 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [bindings]
-            "Ctrl+Alt+F1" = { action = "quit" }
-            "Ctrl+Alt+XF86Switch_VT_2" = { action = "close" }
+            binds {
+                "Ctrl+Alt+F1" { quit; }
+                "Ctrl+Alt+XF86Switch_VT_2" { close; }
+            }
             "#,
             &xkb,
         )
@@ -3624,9 +3638,10 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [mouse_bindings]
-            "Super+mouse:left" = { action = "move-window" }
-            "Alt+mouse:273" = { action = "resize-window" }
+            mouse-binds {
+                "Super+mouse:left" { move-window; }
+                "Alt+mouse:273" { resize-window; }
+            }
             "#,
             &xkb,
         )
@@ -3654,8 +3669,9 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [mouse_bindings]
-            "Super+mouse:left" = { action = "move-window" }
+            mouse-binds {
+                "Super+mouse:left" { move-window; }
+            }
             "#,
             &xkb,
         )
@@ -3675,9 +3691,10 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [mouse_bindings]
-            "Super+mouse:left" = { action = "move-window" }
-            "Mod4+mouse:272" = { action = "resize-window" }
+            mouse-binds {
+                "Super+mouse:left" { move-window; }
+                "Mod4+mouse:272" { resize-window; }
+            }
             "#,
             &xkb,
         );
@@ -3691,9 +3708,10 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [gestures]
-            "swipe:3:left" = { action = "workspace-next" }
-            " Swipe : 4 : UP " = { action = "spawn", command = "foo" }
+            gestures {
+                "swipe:3:left" { workspace-next; }
+                " Swipe : 4 : UP " { spawn "foo"; }
+            }
             "#,
             &xkb,
         )
@@ -3716,7 +3734,7 @@ mod tests {
     fn rejects_pinch_and_hold_gesture_bindings() {
         let xkb = Xkb::new();
         for key in ["pinch:3:in", "hold:3:left"] {
-            let input = format!("[gestures]\n\"{key}\" = {{ action = \"quit\" }}\n");
+            let input = format!("gestures {{\n    \"{key}\" {{ quit; }}\n}}\n");
             let error = RuntimeConfig::parse_for_test(&input, &xkb).unwrap_err();
             assert!(format!("{error:#}").contains("only swipe gestures can be bound"), "{key}");
         }
@@ -3734,7 +3752,7 @@ mod tests {
             ("swipe:3:left:extra", "must look like swipe:<fingers>:<direction>"),
         ];
         for (key, message) in cases {
-            let input = format!("[gestures]\n\"{key}\" = {{ action = \"quit\" }}\n");
+            let input = format!("gestures {{\n    \"{key}\" {{ quit; }}\n}}\n");
             let error = RuntimeConfig::parse_for_test(&input, &xkb).unwrap_err();
             assert!(format!("{error:#}").contains(message), "{key}: {error:#}");
         }
@@ -3745,9 +3763,10 @@ mod tests {
         let xkb = Xkb::new();
         let error = RuntimeConfig::parse_for_test(
             r#"
-            [gestures]
-            "swipe:3:left" = { action = "quit" }
-            "swipe:3:LEFT" = { action = "close" }
+            gestures {
+                "swipe:3:left" { quit; }
+                "swipe:3:LEFT" { close; }
+            }
             "#,
             &xkb,
         )
@@ -3758,7 +3777,7 @@ mod tests {
     #[test]
     fn example_config_ships_three_finger_workspace_swipes() {
         let xkb = Xkb::new();
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.toml.example");
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.kdl.example");
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
         let gestures: Vec<_> = config
             .gesture_bindings
@@ -3779,13 +3798,13 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [[seat]]
-            name = "seat1"
-            devices = [{ sysname = "event7" }]
+            seat "seat1" {
+                device sysname="event7"
+            }
 
-            [[seat]]
-            name = "seat2"
-            devices = [{ name = "Kbd" }]
+            seat "seat2" {
+                device name="Kbd"
+            }
             "#,
             &xkb,
         )
@@ -3806,9 +3825,9 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [[seat]]
-            name = "seat1"
-            devices = [{ name = "Kbd", sysname = "event7" }]
+            seat "seat1" {
+                device name="Kbd" sysname="event7"
+            }
             "#,
             &xkb,
         )
@@ -3828,9 +3847,9 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [[seat]]
-            name = "seat1"
-            devices = [{ id_path = "x" }]
+            seat "seat1" {
+                device id-path="x"
+            }
             "#,
             &xkb,
         )
@@ -3846,12 +3865,9 @@ mod tests {
     fn seat_rules_reject_bad_names_empty_rules_and_duplicates() {
         let xkb = Xkb::new();
         for (source, message) in [
-            ("[[seat]]\nname = \"a b\"\n", "invalid seat name"),
-            ("[[seat]]\nname = \"seat1\"\ndevices = [{}]\n", "names no name, sysname or id_path"),
-            (
-                "[[seat]]\nname = \"seat1\"\n[[seat]]\nname = \"seat1\"\n",
-                "duplicate [[seat]] `seat1`",
-            ),
+            ("seat \"a b\" {}\n", "invalid seat name"),
+            ("seat \"seat1\" {\n    device\n}\n", "names no name, sysname or id_path"),
+            ("seat \"seat1\"\nseat \"seat1\"\n", "duplicate [[seat]] `seat1`"),
         ] {
             let error = RuntimeConfig::parse_for_test(source, &xkb).unwrap_err();
             assert!(format!("{error:#}").contains(message), "{source}: {error:#}");
@@ -3863,9 +3879,10 @@ mod tests {
         let xkb = Xkb::new();
         let config = RuntimeConfig::parse_for_test(
             r#"
-            [gestures]
-            "swipe:3:left" = { action = "workspace-next" }
-            "swipe:3:right" = { action = "workspace-previous" }
+            gestures {
+                "swipe:3:left" { workspace-next; }
+                "swipe:3:right" { workspace-previous; }
+            }
             "#,
             &xkb,
         )
@@ -3883,39 +3900,42 @@ mod tests {
     #[test]
     fn renderer_defaults_to_opengl_and_accepts_auto_and_vulkan() {
         let xkb = Xkb::new();
-        let omitted = RuntimeConfig::parse_for_test("[general]\ncursor_size = 24\n", &xkb).unwrap();
+        let omitted =
+            RuntimeConfig::parse_for_test("general {\n    cursor-size 24\n}\n", &xkb).unwrap();
         assert_eq!(omitted.general.renderer, RendererSelection::OpenGl);
 
-        let auto = RuntimeConfig::parse_for_test("[general]\nrenderer = \"AuTo\"\n", &xkb).unwrap();
+        let auto =
+            RuntimeConfig::parse_for_test("general {\n    renderer \"AuTo\"\n}\n", &xkb).unwrap();
         assert_eq!(auto.general.renderer, RendererSelection::Auto);
 
         let vulkan =
-            RuntimeConfig::parse_for_test("[general]\nrenderer = \"vulkan\"\n", &xkb).unwrap();
+            RuntimeConfig::parse_for_test("general {\n    renderer \"vulkan\"\n}\n", &xkb).unwrap();
         assert_eq!(vulkan.general.renderer, RendererSelection::Vulkan);
 
         let amdgpu =
-            RuntimeConfig::parse_for_test("[general]\nrenderer = \"amdgpu\"\n", &xkb).unwrap();
+            RuntimeConfig::parse_for_test("general {\n    renderer \"amdgpu\"\n}\n", &xkb).unwrap();
         assert_eq!(amdgpu.general.renderer, RendererSelection::AmdGpu);
 
         let amdgpu_mixed =
-            RuntimeConfig::parse_for_test("[general]\nrenderer = \"AmDgPu\"\n", &xkb).unwrap();
+            RuntimeConfig::parse_for_test("general {\n    renderer \"AmDgPu\"\n}\n", &xkb).unwrap();
         assert_eq!(amdgpu_mixed.general.renderer, RendererSelection::AmdGpu);
 
-        let error =
-            RuntimeConfig::parse_for_test("[general]\nrenderer = \"metal\"\n", &xkb).unwrap_err();
+        let error = RuntimeConfig::parse_for_test("general {\n    renderer \"metal\"\n}\n", &xkb)
+            .unwrap_err();
         assert!(error.to_string().contains("general.renderer"));
     }
 
     #[test]
     fn reload_keeps_running_renderer_and_applies_other_settings() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
+        let path = temp_dir.to_path_buf().join("config.kdl");
         fs::write(
             &path,
             r#"
-            [general]
-            renderer = "opengl"
-            outer_gap = 4
+            general {
+                renderer "opengl"
+                outer-gap 4
+            }
             "#,
         )
         .unwrap();
@@ -3929,9 +3949,10 @@ mod tests {
         fs::write(
             &path,
             r#"
-            [general]
-            renderer = "vulkan"
-            outer_gap = 16
+            general {
+                renderer "vulkan"
+                outer-gap 16
+            }
             "#,
         )
         .unwrap();
@@ -3947,8 +3968,8 @@ mod tests {
     #[test]
     fn reload_ignores_a_renderer_only_change() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[general]\nrenderer = \"auto\"\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "general {\n    renderer \"auto\"\n}\n").unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -3956,7 +3977,7 @@ mod tests {
         state.config.path = path.clone();
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[general]\nrenderer = \"vulkan\"\n").unwrap();
+        fs::write(&path, "general {\n    renderer \"vulkan\"\n}\n").unwrap();
 
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
@@ -3976,19 +3997,20 @@ mod tests {
                 .import_environment
         );
         assert!(
-            RuntimeConfig::parse_for_test("[general]\nimport_environment = true\n", &xkb)
+            RuntimeConfig::parse_for_test("general {\n    import-environment #true\n}\n", &xkb)
                 .unwrap()
                 .general
                 .import_environment
         );
         let disabled =
-            RuntimeConfig::parse_for_test("[general]\nimport_environment = false\n", &xkb).unwrap();
+            RuntimeConfig::parse_for_test("general {\n    import-environment #false\n}\n", &xkb)
+                .unwrap();
         assert!(!disabled.general.import_environment);
 
         let error =
-            RuntimeConfig::parse_for_test("[general]\nimport_environment = \"yes\"\n", &xkb)
+            RuntimeConfig::parse_for_test("general {\n    import-environment \"yes\"\n}\n", &xkb)
                 .unwrap_err();
-        assert!(error.to_string().contains("import_environment"), "{error:#}");
+        assert!(error.to_string().contains("import-environment"), "{error:#}");
     }
 
     #[test]
@@ -4001,7 +4023,7 @@ mod tests {
             .exec_once
             .is_empty());
         let parsed = RuntimeConfig::parse_for_test(
-            "[general]\nexec_once = [\"quickshell\", \"wl-paste --watch cliphist store\"]\n",
+            "general {\n    exec-once \"quickshell\" \"wl-paste --watch cliphist store\"\n}\n",
             &xkb,
         )
         .unwrap();
@@ -4010,8 +4032,8 @@ mod tests {
             vec!["quickshell".to_string(), "wl-paste --watch cliphist store".to_string()]
         );
 
-        let err =
-            RuntimeConfig::parse_for_test("[general]\nexec_once = [\"  \"]\n", &xkb).unwrap_err();
+        let err = RuntimeConfig::parse_for_test("general {\n    exec-once \"  \"\n}\n", &xkb)
+            .unwrap_err();
         assert!(err.to_string().contains("general.exec_once"), "{err:#}");
     }
 
@@ -4041,8 +4063,8 @@ mod tests {
     #[test]
     fn reload_applies_a_changed_import_environment() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[general]\nimport_environment = true\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "general {\n    import-environment #true\n}\n").unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -4050,7 +4072,7 @@ mod tests {
         state.config.path = path.clone();
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[general]\nimport_environment = false\n").unwrap();
+        fs::write(&path, "general {\n    import-environment #false\n}\n").unwrap();
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
 
@@ -4067,8 +4089,8 @@ mod tests {
     #[test]
     fn reload_enables_import_environment() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[general]\nimport_environment = false\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "general {\n    import-environment #false\n}\n").unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -4076,7 +4098,7 @@ mod tests {
         state.config.path = path.clone();
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[general]\nimport_environment = true\n").unwrap();
+        fs::write(&path, "general {\n    import-environment #true\n}\n").unwrap();
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
 
@@ -4093,8 +4115,8 @@ mod tests {
     #[test]
     fn reload_leaves_an_unchanged_import_environment_alone() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[general]\nimport_environment = true\nouter_gap = 4\n").unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "general {\n    import-environment #true\n    outer-gap 4\n}\n").unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -4102,7 +4124,7 @@ mod tests {
         state.config.path = path.clone();
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[general]\nimport_environment = true\nouter_gap = 16\n").unwrap();
+        fs::write(&path, "general {\n    import-environment #true\n    outer-gap 16\n}\n").unwrap();
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
 
@@ -4120,9 +4142,12 @@ mod tests {
     #[test]
     fn reload_dispatches_import_environment_before_xwayland_enabled() {
         let temp_dir = mktemp::Temp::new_dir().unwrap();
-        let path = temp_dir.to_path_buf().join("config.toml");
-        fs::write(&path, "[general]\nimport_environment = true\n\n[xwayland]\nenabled = true\n")
-            .unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(
+            &path,
+            "general {\n    import-environment #true\n}\n\nxwayland {\n    enabled #true\n}\n",
+        )
+        .unwrap();
 
         let xkb = Xkb::new();
         let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
@@ -4130,8 +4155,11 @@ mod tests {
         state.config.path = path.clone();
         let mut dispatcher = Dispatcher::default();
 
-        fs::write(&path, "[general]\nimport_environment = false\n\n[xwayland]\nenabled = false\n")
-            .unwrap();
+        fs::write(
+            &path,
+            "general {\n    import-environment #false\n}\n\nxwayland {\n    enabled #false\n}\n",
+        )
+        .unwrap();
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
 
