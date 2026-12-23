@@ -3,6 +3,7 @@ pub mod backdrop;
 pub mod bar;
 pub mod layout;
 pub mod monitor;
+pub mod password;
 pub mod wallpaper;
 
 pub use {
@@ -14,5 +15,6 @@ pub use {
         UiNode,
     },
     monitor::{BentoMonitorView, MonitorAction, BENTO_LOGICAL_H, BENTO_LOGICAL_W},
+    password::{PasswordEvent, PasswordInput},
     wallpaper::{DecodedImage, WallpaperRenderer, WallpaperSource},
 };
