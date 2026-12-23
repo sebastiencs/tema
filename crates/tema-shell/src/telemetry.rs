@@ -72,17 +72,26 @@ pub struct TelemetrySnapshot {
     pub ram_pct: f32,
     pub ram_used_gb: f32,
     pub ram_total_gb: f32,
+    pub ram_cache_gb: f32,
     pub swap_pct: f32,
     pub temp_c: Option<f32>,
     pub net_rx_bps: u64,
     pub net_tx_bps: u64,
+    pub net_iface: String,
     pub cpu_history: Vec<f32>,
     pub ram_history: Vec<f32>,
+    pub net_history: Vec<f32>,
     // Full-tier fields (populated only when full_mode = true):
+    pub cpu_freq_ghz: Option<f32>,
+    pub zram_used_gb: f32,
+    pub zram_total_gb: f32,
+    pub disk_read_mb_s: f32,
+    pub disk_write_mb_s: f32,
     pub per_core_pct: Vec<f32>,
     pub load_avg: [f32; 3],
     pub uptime_secs: u64,
     pub gpu: Option<GpuMetrics>,
+    pub gpu_history: Vec<f32>,
     pub mounts: Vec<MountMetrics>,
     pub top_processes: Vec<ProcessEntry>,
 }
@@ -130,16 +139,17 @@ fn parse_cpu_tick_cols<'a>(parts: impl Iterator<Item = &'a str>) -> Option<CpuTi
 
 /// Parse `/proc/meminfo` returning `(used_gib, total_gib, ram_pct, swap_pct)`.
 pub fn parse_proc_meminfo(content: &str) -> (f32, f32, f32, f32) {
-    let (used_gib, total_gib, ram_pct, swap_pct, _) = parse_proc_meminfo_raw(content);
+    let (used_gib, total_gib, _cache_gib, ram_pct, swap_pct, _) = parse_proc_meminfo_raw(content);
     (used_gib, total_gib, ram_pct, swap_pct)
 }
 
-fn parse_proc_meminfo_raw(content: &str) -> (f32, f32, f32, f32, u64) {
+fn parse_proc_meminfo_raw(content: &str) -> (f32, f32, f32, f32, f32, u64) {
     let mut mem_total = 0u64;
     let mut mem_free = 0u64;
     let mut mem_available: Option<u64> = None;
     let mut buffers = 0u64;
     let mut cached = 0u64;
+    let mut sreclaimable = 0u64;
     let mut swap_total = 0u64;
     let mut swap_free = 0u64;
 
@@ -160,6 +170,7 @@ fn parse_proc_meminfo_raw(content: &str) -> (f32, f32, f32, f32, u64) {
             "MemAvailable" => mem_available = Some(val),
             "Buffers" => buffers = val,
             "Cached" => cached = val,
+            "SReclaimable" => sreclaimable = val,
             "SwapTotal" => swap_total = val,
             "SwapFree" => swap_free = val,
             _ => {}
@@ -170,8 +181,10 @@ fn parse_proc_meminfo_raw(content: &str) -> (f32, f32, f32, f32, u64) {
         .unwrap_or_else(|| mem_free.saturating_add(buffers).saturating_add(cached))
         .min(mem_total);
     let used_kib = mem_total.saturating_sub(avail);
+    let cache_kib = cached.saturating_add(buffers).saturating_add(sreclaimable);
     let used_gib = (used_kib as f64 / GIB_KIB) as f32;
     let total_gib = (mem_total as f64 / GIB_KIB) as f32;
+    let cache_gib = (cache_kib as f64 / GIB_KIB) as f32;
     let ram_pct = if mem_total == 0 {
         0.0
     } else {
@@ -185,13 +198,21 @@ fn parse_proc_meminfo_raw(content: &str) -> (f32, f32, f32, f32, u64) {
         ((swap_used_kib as f64 / swap_total as f64) * 100.0).clamp(0.0, 100.0) as f32
     };
 
-    (used_gib, total_gib, ram_pct, swap_pct, mem_total)
+    (used_gib, total_gib, cache_gib, ram_pct, swap_pct, mem_total)
 }
 
 /// Parse `/proc/net/dev` summing RX and TX byte counters across all non-loopback interfaces.
 pub fn parse_proc_net_dev(content: &str) -> (u64, u64) {
+    let (rx_total, tx_total, _) = parse_proc_net_dev_with_iface(content);
+    (rx_total, tx_total)
+}
+
+/// Parse `/proc/net/dev` returning `(rx_total, tx_total, primary_iface)`.
+pub fn parse_proc_net_dev_with_iface(content: &str) -> (u64, u64, String) {
     let mut rx_total = 0u64;
     let mut tx_total = 0u64;
+    let mut first_iface: Option<String> = None;
+    let mut best_iface: Option<(u64, String)> = None;
 
     for line in content.lines() {
         let Some((iface, rest)) = line.split_once(':') else {
@@ -208,11 +229,22 @@ pub fn parse_proc_net_dev(content: &str) -> (u64, u64) {
         let Some(tx) = cols.nth(7).and_then(|s| s.parse::<u64>().ok()) else {
             continue;
         };
+        if first_iface.is_none() {
+            first_iface = Some(iface.to_string());
+        }
+        let total = rx.saturating_add(tx);
+        if total > 0 && best_iface.as_ref().is_none_or(|(best, _)| total > *best) {
+            best_iface = Some((total, iface.to_string()));
+        }
         rx_total = rx_total.saturating_add(rx);
         tx_total = tx_total.saturating_add(tx);
     }
 
-    (rx_total, tx_total)
+    let primary = best_iface
+        .map(|(_, name)| name)
+        .or(first_iface)
+        .unwrap_or_default();
+    (rx_total, tx_total, primary)
 }
 
 /// Parse `/proc/<pid>/stat` returning `(comm, utime + stime, rss_pages)`.
@@ -309,6 +341,7 @@ pub struct TelemetryCollector {
     prev_cpu_agg: Option<CpuTicks>,
     prev_per_core: Vec<CpuTicks>,
     prev_net: Option<(Instant, u64, u64)>,
+    prev_disk: Option<(Instant, u64, u64)>,
     prev_proc_ticks: HashMap<u32, u64>,
     snapshot: TelemetrySnapshot,
 }
@@ -330,6 +363,7 @@ impl TelemetryCollector {
             prev_cpu_agg: None,
             prev_per_core: Vec::new(),
             prev_net: None,
+            prev_disk: None,
             prev_proc_ticks: HashMap::new(),
             snapshot,
         }
@@ -339,11 +373,18 @@ impl TelemetryCollector {
         self.full_mode = full;
         if !full {
             self.prev_per_core.clear();
+            self.prev_disk = None;
             self.prev_proc_ticks.clear();
+            self.snapshot.cpu_freq_ghz = None;
+            self.snapshot.zram_used_gb = 0.0;
+            self.snapshot.zram_total_gb = 0.0;
+            self.snapshot.disk_read_mb_s = 0.0;
+            self.snapshot.disk_write_mb_s = 0.0;
             self.snapshot.per_core_pct.clear();
             self.snapshot.load_avg = [0.0; 3];
             self.snapshot.uptime_secs = 0;
             self.snapshot.gpu = None;
+            self.snapshot.gpu_history.clear();
             self.snapshot.mounts.clear();
             self.snapshot.top_processes.clear();
         }
@@ -393,10 +434,11 @@ impl TelemetryCollector {
 
         let mut mem_total_kib = 0u64;
         if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
-            let (used_gib, total_gib, ram_pct, swap_pct, total_kib) =
+            let (used_gib, total_gib, cache_gib, ram_pct, swap_pct, total_kib) =
                 parse_proc_meminfo_raw(&meminfo);
             self.snapshot.ram_used_gb = used_gib;
             self.snapshot.ram_total_gb = total_gib;
+            self.snapshot.ram_cache_gb = cache_gib;
             self.snapshot.ram_pct = ram_pct;
             self.snapshot.swap_pct = swap_pct;
             mem_total_kib = total_kib;
@@ -405,7 +447,8 @@ impl TelemetryCollector {
         self.snapshot.temp_c = read_cpu_temp();
 
         if let Ok(net_dev) = fs::read_to_string("/proc/net/dev") {
-            let (rx, tx) = parse_proc_net_dev(&net_dev);
+            let (rx, tx, iface) = parse_proc_net_dev_with_iface(&net_dev);
+            self.snapshot.net_iface = iface;
             if let Some((prev_time, prev_rx, prev_tx)) = self.prev_net {
                 let dt = now.saturating_duration_since(prev_time).as_secs_f64();
                 if dt > 0.0 {
@@ -423,8 +466,37 @@ impl TelemetryCollector {
 
         push_history(&mut self.snapshot.cpu_history, self.snapshot.cpu_pct);
         push_history(&mut self.snapshot.ram_history, self.snapshot.ram_pct);
+        let net_kbps = self
+            .snapshot
+            .net_rx_bps
+            .saturating_add(self.snapshot.net_tx_bps) as f32
+            / 1024.0;
+        push_history(&mut self.snapshot.net_history, net_kbps);
 
         if self.full_mode {
+            self.snapshot.cpu_freq_ghz = read_cpu_freq_ghz();
+            let (zram_used_gb, zram_total_gb) = read_zram_stats();
+            self.snapshot.zram_used_gb = zram_used_gb;
+            self.snapshot.zram_total_gb = zram_total_gb;
+
+            if let Ok(diskstats) = fs::read_to_string("/proc/diskstats") {
+                let (read_sectors, write_sectors) = parse_proc_diskstats(&diskstats);
+                if let Some((prev_time, prev_read, prev_write)) = self.prev_disk {
+                    let dt = now.saturating_duration_since(prev_time).as_secs_f64();
+                    if dt > 0.0 {
+                        let read_bytes = read_sectors.saturating_sub(prev_read) as f64 * 512.0;
+                        let write_bytes = write_sectors.saturating_sub(prev_write) as f64 * 512.0;
+                        self.snapshot.disk_read_mb_s = (read_bytes / dt / MIB_BYTES as f64) as f32;
+                        self.snapshot.disk_write_mb_s =
+                            (write_bytes / dt / MIB_BYTES as f64) as f32;
+                    } else {
+                        self.snapshot.disk_read_mb_s = 0.0;
+                        self.snapshot.disk_write_mb_s = 0.0;
+                    }
+                }
+                self.prev_disk = Some((now, read_sectors, write_sectors));
+            }
+
             if let Ok(loadavg) = fs::read_to_string("/proc/loadavg") {
                 self.snapshot.load_avg = parse_proc_loadavg(&loadavg);
             }
@@ -432,6 +504,13 @@ impl TelemetryCollector {
                 self.snapshot.uptime_secs = parse_proc_uptime(&uptime);
             }
             self.snapshot.gpu = read_gpu_metrics();
+            let gpu_busy = self
+                .snapshot
+                .gpu
+                .as_ref()
+                .and_then(|g| g.busy_pct)
+                .unwrap_or(0.0);
+            push_history(&mut self.snapshot.gpu_history, gpu_busy);
             self.snapshot.mounts = read_mounts();
             self.snapshot.top_processes = self.sample_top_processes(delta_total_cpu, mem_total_kib);
         }
@@ -569,6 +648,110 @@ fn read_cpu_temp() -> Option<f32> {
     None
 }
 
+fn parse_cpu_freq_khz(content: &str) -> Option<f32> {
+    let khz = content.trim().parse::<f32>().ok()?;
+    if khz.is_finite() && khz > 0.0 {
+        Some(khz / 1_000_000.0)
+    } else {
+        None
+    }
+}
+
+fn parse_cpuinfo_freq_ghz(content: &str) -> Option<f32> {
+    for line in content.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim() == "cpu MHz" {
+            if let Ok(mhz) = val.trim().parse::<f32>() {
+                if mhz.is_finite() && mhz > 0.0 {
+                    return Some(mhz / 1000.0);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_cpu_freq_ghz() -> Option<f32> {
+    if let Ok(khz) = fs::read_to_string("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq")
+    {
+        if let Some(ghz) = parse_cpu_freq_khz(&khz) {
+            return Some(ghz);
+        }
+    }
+    if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo") {
+        if let Some(ghz) = parse_cpuinfo_freq_ghz(&cpuinfo) {
+            return Some(ghz);
+        }
+    }
+    None
+}
+
+fn parse_zram_mm_stat_and_disksize(mm_stat: &str, disksize: &str) -> (f32, f32) {
+    let used_bytes = mm_stat
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let total_bytes = disksize.trim().parse::<u64>().unwrap_or(0);
+    ((used_bytes as f64 / GIB_BYTES) as f32, (total_bytes as f64 / GIB_BYTES) as f32)
+}
+
+fn read_zram_stats() -> (f32, f32) {
+    let Ok(disksize) = fs::read_to_string("/sys/block/zram0/disksize") else {
+        return (0.0, 0.0);
+    };
+    let mm_stat = fs::read_to_string("/sys/block/zram0/mm_stat").unwrap_or_default();
+    parse_zram_mm_stat_and_disksize(&mm_stat, &disksize)
+}
+
+fn is_whole_disk_name(name: &str) -> bool {
+    if let Some(rest) = name.strip_prefix("nvme") {
+        if let Some((ctrl, ns)) = rest.split_once('n') {
+            return !ctrl.is_empty()
+                && ctrl.bytes().all(|b| b.is_ascii_digit())
+                && !ns.is_empty()
+                && ns.bytes().all(|b| b.is_ascii_digit());
+        }
+        return false;
+    }
+    if let Some(rest) = name.strip_prefix("sd").or_else(|| name.strip_prefix("vd")) {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_lowercase());
+    }
+    false
+}
+
+/// Parse `/proc/diskstats` summing `(read_sectors, write_sectors)` across whole-disk block devices.
+pub fn parse_proc_diskstats(content: &str) -> (u64, u64) {
+    let mut read_sectors = 0u64;
+    let mut write_sectors = 0u64;
+    for line in content.lines() {
+        let mut cols = line.split_whitespace();
+        let Some(_major) = cols.next() else {
+            continue;
+        };
+        let Some(_minor) = cols.next() else {
+            continue;
+        };
+        let Some(dev) = cols.next() else {
+            continue;
+        };
+        if !is_whole_disk_name(dev) {
+            continue;
+        }
+        let Some(r_sec) = cols.nth(2).and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        let Some(w_sec) = cols.nth(3).and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        read_sectors = read_sectors.saturating_add(r_sec);
+        write_sectors = write_sectors.saturating_add(w_sec);
+    }
+    (read_sectors, write_sectors)
+}
+
 fn read_device_tree_model() -> Option<String> {
     let raw = fs::read_to_string("/proc/device-tree/model").ok()?;
     let trimmed = raw.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
@@ -579,9 +762,36 @@ fn read_device_tree_model() -> Option<String> {
     }
 }
 
+fn is_apple_chip_token(token: &str) -> bool {
+    matches!(token.to_ascii_uppercase().as_str(), "M1" | "M2" | "M3" | "M4")
+}
+
 fn clean_cpu_model(raw: &str) -> String {
-    let without_marks = raw
-        .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace())
+    let trimmed = raw.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    if trimmed.to_ascii_lowercase().contains("apple") {
+        let tokens: Vec<&str> = trimmed
+            .split(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | ',' | '\0'))
+            .filter(|t| !t.is_empty())
+            .collect();
+        if let Some(idx) = tokens.iter().position(|t| is_apple_chip_token(t)) {
+            let chip = tokens[idx].to_ascii_uppercase();
+            if let Some(tier) =
+                tokens
+                    .get(idx + 1)
+                    .and_then(|t| match t.to_ascii_uppercase().as_str() {
+                        "PRO" => Some("PRO"),
+                        "MAX" => Some("MAX"),
+                        "ULTRA" => Some("ULTRA"),
+                        _ => None,
+                    })
+            {
+                return format!("APPLE {chip} {tier}");
+            }
+            return format!("APPLE {chip}");
+        }
+    }
+
+    let without_marks = trimmed
         .replace("(R)", "")
         .replace("(r)", "")
         .replace("(TM)", "")
@@ -622,10 +832,11 @@ fn detect_apple_gpu_name_from_model(model: &str) -> Option<String> {
     if trimmed.is_empty() || !trimmed.to_ascii_lowercase().contains("apple") {
         return None;
     }
-    if trimmed.ends_with("GPU") {
-        Some(trimmed.to_string())
+    let cleaned = clean_cpu_model(trimmed);
+    if cleaned.ends_with("GPU") {
+        Some(cleaned)
     } else {
-        Some(format!("{trimmed} GPU"))
+        Some(format!("{cleaned} GPU"))
     }
 }
 
@@ -694,7 +905,9 @@ fn read_gpu_metrics() -> Option<GpuMetrics> {
 
     let fallback_name = match (fallback_driver.as_deref(), apple_name) {
         (Some(drv), Some(apple))
-            if drv.eq_ignore_ascii_case("asahi") || drv.eq_ignore_ascii_case("apple") =>
+            if drv.eq_ignore_ascii_case("asahi")
+                || drv.eq_ignore_ascii_case("apple")
+                || drv.eq_ignore_ascii_case("drm_aurora") =>
         {
             Some(apple)
         }
@@ -725,19 +938,63 @@ fn read_uevent_driver(path: &Path) -> Option<String> {
     None
 }
 
+/// Parse `/proc/self/mountinfo` mapping mount points to their mount source device.
+pub fn parse_mountinfo_sources(content: &str) -> HashMap<String, String> {
+    let mut sources = HashMap::new();
+    for line in content.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let Some(mount_point) = left.split_whitespace().nth(4) else {
+            continue;
+        };
+        let Some(source) = right.split_whitespace().nth(1) else {
+            continue;
+        };
+        if !mount_point.is_empty() && !source.is_empty() {
+            sources.insert(mount_point.to_string(), source.to_string());
+        }
+    }
+    sources
+}
+
 /// Deduplicate mount entries sharing the same `(fs_id, total_blocks)` key, preserving first occurrence.
 pub fn dedup_mounts(raw: Vec<(u64, u64, MountMetrics)>) -> Vec<MountMetrics> {
-    let mut seen = HashSet::new();
+    dedup_mounts_with_sources(
+        raw.into_iter()
+            .map(|(fs_id, total_blocks, mount)| (None, fs_id, total_blocks, mount))
+            .collect(),
+    )
+}
+
+fn dedup_mounts_with_sources(
+    raw: Vec<(Option<String>, u64, u64, MountMetrics)>,
+) -> Vec<MountMetrics> {
+    let mut seen_sources = HashSet::new();
+    let mut seen_fs = HashSet::new();
     let mut mounts = Vec::with_capacity(raw.len());
-    for (fs_id, total_blocks, mount) in raw {
-        if seen.insert((fs_id, total_blocks)) {
-            mounts.push(mount);
+    for (source, fs_id, total_blocks, mount) in raw {
+        let src = source.filter(|s| !s.is_empty());
+        if let Some(ref s) = src {
+            if seen_sources.contains(s) {
+                continue;
+            }
         }
+        if !seen_fs.insert((fs_id, total_blocks)) {
+            continue;
+        }
+        if let Some(s) = src {
+            seen_sources.insert(s);
+        }
+        mounts.push(mount);
     }
     mounts
 }
 
 fn read_mounts() -> Vec<MountMetrics> {
+    let sources = fs::read_to_string("/proc/self/mountinfo")
+        .map(|s| parse_mountinfo_sources(&s))
+        .unwrap_or_default();
     let mut raw = Vec::new();
 
     for path in ["/", "/home"] {
@@ -760,6 +1017,7 @@ fn read_mounts() -> Vec<MountMetrics> {
             .saturating_sub(st.f_bfree as u64)
             .saturating_mul(bsize);
         raw.push((
+            sources.get(path).cloned(),
             fs_id,
             total_blocks,
             MountMetrics {
@@ -770,7 +1028,7 @@ fn read_mounts() -> Vec<MountMetrics> {
         ));
     }
 
-    dedup_mounts(raw)
+    dedup_mounts_with_sources(raw)
 }
 
 #[cfg(test)]
@@ -881,10 +1139,17 @@ Inter-|   Receive                                                |  Transmit
         let snap = collector.snapshot();
         assert_eq!(snap.cpu_history.len(), HISTORY_LEN);
         assert_eq!(snap.ram_history.len(), HISTORY_LEN);
+        assert_eq!(snap.net_history.len(), HISTORY_LEN);
         assert!(snap.per_core_pct.is_empty());
         assert!(snap.top_processes.is_empty());
         assert!(snap.mounts.is_empty());
         assert!(snap.gpu.is_none());
+        assert!(snap.gpu_history.is_empty());
+        assert!(snap.cpu_freq_ghz.is_none());
+        assert_eq!(snap.zram_used_gb, 0.0);
+        assert_eq!(snap.zram_total_gb, 0.0);
+        assert_eq!(snap.disk_read_mb_s, 0.0);
+        assert_eq!(snap.disk_write_mb_s, 0.0);
         assert_eq!(snap.load_avg, [0.0; 3]);
         assert_eq!(snap.uptime_secs, 0);
 
@@ -893,6 +1158,7 @@ Inter-|   Receive                                                |  Transmit
         let full_snap = collector.snapshot();
         assert!(!full_snap.per_core_pct.is_empty());
         assert!(!full_snap.mounts.is_empty());
+        assert_eq!(full_snap.gpu_history.len(), 1);
 
         collector.set_full_mode(false);
         let cleared = collector.snapshot();
@@ -900,6 +1166,12 @@ Inter-|   Receive                                                |  Transmit
         assert!(cleared.top_processes.is_empty());
         assert!(cleared.mounts.is_empty());
         assert!(cleared.gpu.is_none());
+        assert!(cleared.gpu_history.is_empty());
+        assert!(cleared.cpu_freq_ghz.is_none());
+        assert_eq!(cleared.zram_used_gb, 0.0);
+        assert_eq!(cleared.zram_total_gb, 0.0);
+        assert_eq!(cleared.disk_read_mb_s, 0.0);
+        assert_eq!(cleared.disk_write_mb_s, 0.0);
         assert_eq!(cleared.uptime_secs, 0);
     }
 
@@ -938,11 +1210,90 @@ Inter-|   Receive                                                |  Transmit
             clean_cpu_model("Intel(R) Core(TM) i7-12700K CPU @ 3.60GHz"),
             "Intel Core i7-12700K @ 3.60GHz"
         );
-        assert_eq!(clean_cpu_model("Apple M4\0"), "Apple M4");
+        assert_eq!(clean_cpu_model("Apple M4\0"), "APPLE M4");
         assert_eq!(
             detect_apple_gpu_name_from_model("Apple M4\0"),
-            Some("Apple M4 GPU".to_string())
+            Some("APPLE M4 GPU".to_string())
         );
         assert_eq!(detect_apple_gpu_name_from_model("AMD Ryzen 9"), None);
+    }
+
+    #[test]
+    fn telemetry_parses_mountinfo_diskstats_and_apple_m4_model() {
+        let mountinfo = "\
+48 1 0:39 /root / rw,relatime shared:1 - btrfs /dev/nvme0n1p2 rw,compress=zstd:1
+49 48 0:40 /home /home rw,relatime shared:2 - btrfs /dev/nvme0n1p2 rw,compress=zstd:1
+50 48 259:4 / /boot rw,relatime shared:3 - ext4 /dev/nvme0n1p1 rw
+";
+        let sources = parse_mountinfo_sources(mountinfo);
+        assert_eq!(sources.get("/").map(String::as_str), Some("/dev/nvme0n1p2"));
+        assert_eq!(sources.get("/home").map(String::as_str), Some("/dev/nvme0n1p2"));
+        assert_eq!(sources.get("/boot").map(String::as_str), Some("/dev/nvme0n1p1"));
+
+        // Btrfs `/` and `/home` with different fs_id but identical mount source deduplicate to `/`
+        let root = MountMetrics { mount_point: "/".to_string(), used_gb: 42.0, total_gb: 256.0 };
+        let home_btrfs = MountMetrics {
+            mount_point: "/home".to_string(),
+            used_gb: 42.0,
+            total_gb: 256.0,
+        };
+        let deduped = dedup_mounts_with_sources(vec![
+            (sources.get("/").cloned(), 39, 1_000_000, root),
+            (sources.get("/home").cloned(), 40, 1_000_000, home_btrfs),
+        ]);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].mount_point, "/");
+
+        let diskstats = "\
+ 259       0 nvme0n1 100 0 2048 10 50 0 4096 20 0 30 30 0 0 0 0 0 0
+ 259       1 nvme0n1p1 60 0 1024 5 25 0 2048 10 0 15 15 0 0 0 0 0 0
+   8       0 sda 10 0 100 1 5 0 200 2 0 3 3 0 0 0 0 0 0
+   8       1 sda1 10 0 100 1 5 0 200 2 0 3 3 0 0 0 0 0 0
+ 253       0 vda 2 0 50 1 1 0 100 1 0 2 2 0 0 0 0 0 0
+ 253       1 vda1 2 0 50 1 1 0 100 1 0 2 2 0 0 0 0 0 0
+ 251       0 zram0 500 0 8000 10 500 0 8000 10 0 20 20 0 0 0 0 0 0
+";
+        assert_eq!(parse_proc_diskstats(diskstats), (2048 + 100 + 50, 4096 + 200 + 100));
+
+        assert_eq!(clean_cpu_model("Apple MacBook Pro (14-inch, M4, Nov 2024)\0"), "APPLE M4");
+        assert_eq!(
+            clean_cpu_model("Apple MacBook Pro (14-inch, M4 Pro, Nov 2024)\0"),
+            "APPLE M4 PRO"
+        );
+        assert_eq!(clean_cpu_model("Apple Mac Studio (M2 Ultra, 2023)\0"), "APPLE M2 ULTRA");
+        assert_eq!(
+            detect_apple_gpu_name_from_model("Apple MacBook Pro (14-inch, M4, Nov 2024)\0"),
+            Some("APPLE M4 GPU".to_string())
+        );
+
+        let meminfo = "\
+MemTotal:       16777216 kB
+MemFree:         2097152 kB
+MemAvailable:    8388608 kB
+Buffers:          524288 kB
+Cached:          1048576 kB
+SReclaimable:     524288 kB
+";
+        let (_, _, cache_gb, _, _, _) = parse_proc_meminfo_raw(meminfo);
+        assert!((cache_gb - 2.0).abs() < 0.01);
+
+        let net_dev = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 9999999     100    0    0    0     0          0         0  9999999     100    0    0    0     0       0          0
+  eth0:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0
+  wlo0:    3000      30    0    0    0     0          0         0     4000      40    0    0    0     0       0          0
+";
+        assert_eq!(parse_proc_net_dev_with_iface(net_dev), (3000, 4000, "wlo0".to_string()));
+
+        assert_eq!(
+            parse_cpu_freq_khz("4141719\n").map(|v| (v * 100.0).round() / 100.0),
+            Some(4.14)
+        );
+        assert_eq!(parse_cpuinfo_freq_ghz("cpu MHz\t\t: 3600.0\n"), Some(3.6));
+        let (zu, zt) =
+            parse_zram_mm_stat_and_disksize("1073741824 0 0 0 0 0 0 0 0\n", "8589934592\n");
+        assert!((zu - 1.0).abs() < 0.01);
+        assert!((zt - 8.0).abs() < 0.01);
     }
 }

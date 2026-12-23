@@ -77,8 +77,13 @@ impl log::Log for StderrLogger {
         if metadata.level() > self.max_level {
             return false;
         }
-        if self.max_level <= log::LevelFilter::Info && !metadata.target().starts_with("tema_shell")
+        let target = metadata.target();
+        if (target.starts_with("cosmic_text") || target.starts_with("fontdb"))
+            && self.max_level != log::LevelFilter::Trace
         {
+            return metadata.level() <= log::LevelFilter::Warn;
+        }
+        if self.max_level <= log::LevelFilter::Info && !target.starts_with("tema_shell") {
             return metadata.level() <= log::LevelFilter::Warn;
         }
         true

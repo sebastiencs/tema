@@ -348,6 +348,18 @@ fn resolve_family_from_iter<'a>(requested: &str, faces: impl Iterator<Item = &'a
     "monospace".to_string()
 }
 
+fn select_best_fallback_family<'a>(faces: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut fallback_matches: [Option<String>; FALLBACK_FONT_FAMILIES.len()] = Default::default();
+    for name in faces {
+        for (idx, candidate) in FALLBACK_FONT_FAMILIES.iter().enumerate() {
+            if fallback_matches[idx].is_none() && name.eq_ignore_ascii_case(candidate) {
+                fallback_matches[idx] = Some(name.to_string());
+            }
+        }
+    }
+    fallback_matches.into_iter().flatten().next()
+}
+
 fn family_from_name(name: &str) -> Family<'_> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("sans-serif") {
@@ -376,8 +388,19 @@ pub struct TextEngine {
 impl TextEngine {
     /// Initialize font discovery, swash rasterizer, and a 1024x1024 RGBA8 glyph atlas.
     pub fn new() -> Self {
+        let mut font_system = FontSystem::new();
+        let best = select_best_fallback_family(
+            font_system
+                .db()
+                .faces()
+                .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str())),
+        );
+        if let Some(best) = best {
+            font_system.db_mut().set_monospace_family(&best);
+            font_system.db_mut().set_sans_serif_family(&best);
+        }
         Self {
-            font_system: FontSystem::new(),
+            font_system,
             swash_cache: SwashCache::new(),
             atlas: GlyphAtlas::new(DEFAULT_ATLAS_WIDTH, DEFAULT_ATLAS_HEIGHT),
             resolved_families: HashMap::new(),
