@@ -1,6 +1,9 @@
 use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread::{self, JoinHandle},
 };
 
@@ -52,6 +55,7 @@ enum LoopEvent {
 pub struct DbusRuntime {
     snapshot: Arc<Mutex<DbusSnapshot>>,
     wakeup_read_fd: Option<OwnedFd>,
+    wakeup_closed: AtomicBool,
     cmd_tx: async_channel::Sender<RuntimeCommand>,
     thread: Option<JoinHandle<()>>,
 }
@@ -82,16 +86,24 @@ impl DbusRuntime {
             }
         };
 
-        Self { snapshot, wakeup_read_fd, cmd_tx, thread }
+        let wakeup_closed = AtomicBool::new(thread.is_none());
+
+        Self { snapshot, wakeup_read_fd, wakeup_closed, cmd_tx, thread }
     }
 
     /// Return the read end of the wakeup pipe for registration with `poll()`.
     pub fn wakeup_fd(&self) -> Option<RawFd> {
+        if self.wakeup_closed.load(Ordering::Acquire) {
+            return None;
+        }
         self.wakeup_read_fd.as_ref().map(AsRawFd::as_raw_fd)
     }
 
     /// Drain any pending wakeup bytes, returning `true` if at least one byte was read.
     pub fn drain_wakeup(&self) -> bool {
+        if self.wakeup_closed.load(Ordering::Acquire) {
+            return false;
+        }
         let Some(fd) = self.wakeup_read_fd.as_ref() else {
             return false;
         };
@@ -104,6 +116,7 @@ impl DbusRuntime {
                 continue;
             }
             if rc == 0 {
+                self.wakeup_closed.store(true, Ordering::Release);
                 break;
             }
             let err = std::io::Error::last_os_error();
@@ -406,15 +419,16 @@ async fn run_dbus_loop(
                 {
                     let name = args.name().as_str();
                     if name.starts_with(MPRIS_PREFIX) {
-                        let active_name = snapshot
+                        let (active_name, active_status) = snapshot
                             .lock()
                             .ok()
-                            .and_then(|s| s.media.player_name.clone());
+                            .map(|s| (s.media.player_name.clone(), s.media.status))
+                            .unwrap_or((None, PlaybackStatus::Stopped));
                         let active_disappeared =
                             active_name.as_deref() == Some(name) && args.new_owner().is_none();
-                        let appeared_while_none =
-                            active_name.is_none() && args.new_owner().is_some();
-                        if active_disappeared || appeared_while_none {
+                        let appeared_while_not_playing = args.new_owner().is_some()
+                            && (active_name.is_none() || active_status != PlaybackStatus::Playing);
+                        if active_disappeared || appeared_while_not_playing {
                             let (new_media, new_stream) = select_mpris_player(conn, proxy).await;
                             mpris_stream = new_stream;
                             update_snapshot(&snapshot, wakeup_write_fd.as_ref(), |snap| {
@@ -499,6 +513,7 @@ mod tests {
         let runtime_stub = DbusRuntime {
             snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
             wakeup_read_fd: Some(read_fd),
+            wakeup_closed: AtomicBool::new(false),
             cmd_tx: async_channel::unbounded().0,
             thread: None,
         };
@@ -507,5 +522,41 @@ mod tests {
         notify_wakeup(Some(&write_fd));
         assert!(runtime_stub.drain_wakeup());
         assert!(!runtime_stub.drain_wakeup());
+    }
+
+    #[test]
+    fn wakeup_pipe_eof_disables_wakeup_fd_without_spinning() {
+        let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
+        let runtime_stub = DbusRuntime {
+            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
+            wakeup_read_fd: Some(read_fd),
+            wakeup_closed: AtomicBool::new(false),
+            cmd_tx: async_channel::unbounded().0,
+            thread: None,
+        };
+        assert!(runtime_stub.wakeup_fd().is_some());
+        notify_wakeup(Some(&write_fd));
+        drop(write_fd);
+
+        assert!(runtime_stub.drain_wakeup());
+        assert_eq!(runtime_stub.wakeup_fd(), None);
+        assert!(!runtime_stub.drain_wakeup());
+    }
+
+    #[test]
+    fn wakeup_pipe_immediate_eof_disables_wakeup_fd() {
+        let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
+        let runtime_stub = DbusRuntime {
+            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
+            wakeup_read_fd: Some(read_fd),
+            wakeup_closed: AtomicBool::new(false),
+            cmd_tx: async_channel::unbounded().0,
+            thread: None,
+        };
+        assert!(runtime_stub.wakeup_fd().is_some());
+        drop(write_fd);
+
+        assert!(!runtime_stub.drain_wakeup());
+        assert_eq!(runtime_stub.wakeup_fd(), None);
     }
 }
