@@ -111,6 +111,14 @@ impl BarView {
         matches!(self.hit_actions.get(&id), Some(BarAction::ToggleStats))
     }
 
+    /// Return the physical center X coordinate of the `Stats` pill from the most recent layout pass.
+    pub fn stats_pill_center_x(&self) -> Option<f32> {
+        self.last_layout.hit_rects.iter().find_map(|hr| {
+            matches!(self.hit_actions.get(&hr.id), Some(BarAction::ToggleStats))
+                .then_some(hr.rect.x + hr.rect.width * 0.5)
+        })
+    }
+
     /// Return the clamped scroll step (`1..=100`) if `id` corresponds to an audio pill.
     pub fn audio_step_for_hit(&self, id: HitId) -> Option<u8> {
         self.audio_hit_steps.get(&id).copied()
@@ -1671,6 +1679,8 @@ mod tests {
         assert_eq!(out.hit_rects.len(), 1);
         assert_eq!(bar.action_for_hit(out.hit_rects[0].id), Some(BarAction::ToggleStats));
         assert!(bar.is_stats_hit(out.hit_rects[0].id));
+        let stats_rect = out.hit_rects[0].rect;
+        assert_eq!(bar.stats_pill_center_x(), Some(stats_rect.x + stats_rect.width * 0.5));
 
         let expected = text.shape_line(
             "\u{f4bc} 14%  \u{efc5} 32%  \u{f2c9} 47°C",
@@ -1713,6 +1723,7 @@ mod tests {
         bar.layout(&config, &battery_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         assert!(bar.last_layout().hit_rects.is_empty());
         assert!(bar.last_layout().draw_ops.is_empty());
+        assert_eq!(bar.stats_pill_center_x(), None);
 
         // Present and charging -> " <pct>%" in primary text color, even below warn_below.
         bar.set_dbus_snapshot(DbusSnapshot {

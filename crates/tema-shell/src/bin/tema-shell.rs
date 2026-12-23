@@ -2156,6 +2156,7 @@ fn collect_preview_cards(
             app_id: w.app_id.clone(),
             foreign_toplevel_id: w.foreign_toplevel_id.clone(),
             focused: focused_id == Some(w.id),
+            aspect_ratio: None,
         })
         .collect()
 }
