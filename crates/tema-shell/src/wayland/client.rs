@@ -11,8 +11,9 @@ use nix::{
 use {
     super::{
         proto::{
-            self, wl_buffer, wl_callback, wl_display, wl_keyboard, wl_output, wl_pointer,
-            wl_registry, wl_seat, wl_shm, wl_surface, wp_cursor_shape_manager_v1,
+            self, ext_session_lock_manager_v1, ext_session_lock_surface_v1, ext_session_lock_v1,
+            wl_buffer, wl_callback, wl_display, wl_keyboard, wl_output, wl_pointer, wl_registry,
+            wl_seat, wl_shm, wl_surface, wp_cursor_shape_manager_v1,
             wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_viewport, wp_viewporter,
             zwlr_layer_shell_v1, zwlr_layer_surface_v1, zwp_linux_buffer_params_v1,
             zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1, Anchor, SeatCapabilities,
@@ -40,6 +41,15 @@ pub struct LayerSurfaceIds {
     pub layer_surface_id: u32,
     pub fractional_scale_id: Option<u32>,
     pub viewport_id: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockSurfaceIds {
+    pub surface_id: u32,
+    pub lock_surface_id: u32,
+    pub viewport_id: Option<u32>,
+    pub fractional_scale_id: Option<u32>,
+    pub output_id: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,6 +204,9 @@ pub enum ShellEvent {
     Key { keysym: u32, utf8: String, pressed: bool },
     BufferReleased { buffer_id: u32 },
     FrameDone { surface_id: u32 },
+    SessionLocked,
+    SessionFinished,
+    LockSurfaceConfigured { surface_id: u32, serial: u32, width: u32, height: u32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,11 +228,14 @@ enum ObjectKind {
     Viewporter,
     Viewport,
     LayerShell,
+    SessionLockManager,
+    SessionLock,
     LinuxDmabuf,
     LinuxDmabufFeedback,
     LinuxBufferParams,
     Surface,
     LayerSurface { surface_id: u32 },
+    LockSurface { surface_id: u32 },
     Buffer,
 }
 
@@ -238,6 +254,7 @@ pub struct WaylandClient {
     viewporter_id: Option<u32>,
     layer_shell_id: Option<u32>,
     layer_shell_version: u32,
+    session_lock_manager_id: Option<u32>,
     dmabuf_id: Option<u32>,
     dmabuf_feedback_id: Option<u32>,
     dmabuf_format_table: Vec<(u32, u64)>,
@@ -274,6 +291,7 @@ impl WaylandClient {
             viewporter_id: None,
             layer_shell_id: None,
             layer_shell_version: 0,
+            session_lock_manager_id: None,
             dmabuf_id: None,
             dmabuf_feedback_id: None,
             dmabuf_format_table: Vec::new(),
@@ -358,6 +376,81 @@ impl WaylandClient {
         self.dmabuf_feedback.as_ref()
     }
 
+    pub fn roundtrip_sync(&mut self) -> Result<(), WireError> {
+        self.roundtrip()
+    }
+
+    pub fn lock_session(&mut self) -> Result<u32, WireError> {
+        let mgr_id = self.session_lock_manager_id.ok_or_else(|| {
+            WireError::InvalidMessage("missing ext_session_lock_manager_v1".into())
+        })?;
+        let lock_id = self.socket.alloc_id();
+        self.objects.insert(lock_id, ObjectKind::SessionLock);
+        self.socket
+            .send(ext_session_lock_manager_v1::lock(mgr_id, lock_id));
+        Ok(lock_id)
+    }
+
+    pub fn create_lock_surface(
+        &mut self,
+        lock_id: u32,
+        output_id: u32,
+    ) -> Result<LockSurfaceIds, WireError> {
+        let compositor_id = self
+            .compositor_id
+            .ok_or_else(|| WireError::InvalidMessage("missing wl_compositor".into()))?;
+
+        let surface_id = self.socket.alloc_id();
+        self.objects.insert(surface_id, ObjectKind::Surface);
+        self.socket
+            .send(proto::wl_compositor::create_surface(compositor_id, surface_id));
+
+        let lock_surface_id = self.socket.alloc_id();
+        self.objects
+            .insert(lock_surface_id, ObjectKind::LockSurface { surface_id });
+        self.socket.send(ext_session_lock_v1::get_lock_surface(
+            lock_id,
+            lock_surface_id,
+            surface_id,
+            output_id,
+        ));
+
+        let (fractional_scale_id, viewport_id) = self.attach_scale_and_viewport(surface_id);
+
+        // CRITICAL: Never commit wl_surface before acking the first configure
+        // (ext-session-lock-v1 CommitBeforeFirstAck protocol error).
+        Ok(LockSurfaceIds {
+            surface_id,
+            lock_surface_id,
+            viewport_id,
+            fractional_scale_id,
+            output_id,
+        })
+    }
+
+    fn attach_scale_and_viewport(&mut self, surface_id: u32) -> (Option<u32>, Option<u32>) {
+        let fractional_scale_id = self.fractional_scale_manager_id.map(|mgr_id| {
+            let fs_id = self.socket.alloc_id();
+            self.objects
+                .insert(fs_id, ObjectKind::FractionalScale { surface_id });
+            self.socket
+                .send(wp_fractional_scale_manager_v1::get_fractional_scale(
+                    mgr_id, fs_id, surface_id,
+                ));
+            fs_id
+        });
+
+        let viewport_id = self.viewporter_id.map(|vp_mgr_id| {
+            let vp_id = self.socket.alloc_id();
+            self.objects.insert(vp_id, ObjectKind::Viewport);
+            self.socket
+                .send(wp_viewporter::get_viewport(vp_mgr_id, vp_id, surface_id));
+            vp_id
+        });
+
+        (fractional_scale_id, viewport_id)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn create_layer_surface(
         &mut self,
@@ -414,24 +507,7 @@ impl WaylandClient {
                 effective_kb,
             ));
 
-        let fractional_scale_id = self.fractional_scale_manager_id.map(|mgr_id| {
-            let fs_id = self.socket.alloc_id();
-            self.objects
-                .insert(fs_id, ObjectKind::FractionalScale { surface_id });
-            self.socket
-                .send(wp_fractional_scale_manager_v1::get_fractional_scale(
-                    mgr_id, fs_id, surface_id,
-                ));
-            fs_id
-        });
-
-        let viewport_id = self.viewporter_id.map(|vp_mgr_id| {
-            let vp_id = self.socket.alloc_id();
-            self.objects.insert(vp_id, ObjectKind::Viewport);
-            self.socket
-                .send(wp_viewporter::get_viewport(vp_mgr_id, vp_id, surface_id));
-            vp_id
-        });
+        let (fractional_scale_id, viewport_id) = self.attach_scale_and_viewport(surface_id);
 
         self.socket.send(wl_surface::commit(surface_id));
 
@@ -577,6 +653,31 @@ impl WaylandClient {
         }
     }
 
+    pub fn destroy_lock_surface(&mut self, ids: &LockSurfaceIds) {
+        if let Some(viewport_id) = ids.viewport_id {
+            self.socket.send(wp_viewport::destroy(viewport_id));
+            self.objects.remove(&viewport_id);
+        }
+        if let Some(fs_id) = ids.fractional_scale_id {
+            self.socket.send(wp_fractional_scale_v1::destroy(fs_id));
+            self.objects.remove(&fs_id);
+        }
+        self.socket
+            .send(ext_session_lock_surface_v1::destroy(ids.lock_surface_id));
+        self.objects.remove(&ids.lock_surface_id);
+        self.socket.send(wl_surface::destroy(ids.surface_id));
+        self.objects.remove(&ids.surface_id);
+        if self.pointer_surface_id == Some(ids.surface_id) {
+            self.pointer_surface_id = None;
+        }
+    }
+
+    pub fn unlock_and_destroy_lock(&mut self, lock_id: u32) {
+        self.socket
+            .send(ext_session_lock_v1::unlock_and_destroy(lock_id));
+        self.objects.remove(&lock_id);
+    }
+
     pub fn destroy_buffer(&mut self, buffer_id: u32) {
         self.socket.send(wl_buffer::destroy(buffer_id));
     }
@@ -646,6 +747,31 @@ impl WaylandClient {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn present_surface_buffer(
+        &mut self,
+        surface_id: u32,
+        viewport_id: Option<u32>,
+        buffer_id: u32,
+        logical_w: u32,
+        logical_h: u32,
+        phys_w: u32,
+        phys_h: u32,
+    ) {
+        if let Some(viewport_id) = viewport_id {
+            self.socket.send(wp_viewport::set_destination(
+                viewport_id,
+                logical_w.max(1) as i32,
+                logical_h.max(1) as i32,
+            ));
+        }
+        self.socket
+            .send(wl_surface::attach(surface_id, Some(buffer_id), 0, 0));
+        self.socket
+            .send(wl_surface::damage_buffer(surface_id, 0, 0, phys_w as i32, phys_h as i32));
+        self.socket.send(wl_surface::commit(surface_id));
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn present_buffer(
         &mut self,
         ids: &LayerSurfaceIds,
@@ -660,23 +786,82 @@ impl WaylandClient {
             self.socket
                 .send(zwlr_layer_surface_v1::ack_configure(ids.layer_surface_id, serial));
         }
-        if let Some(viewport_id) = ids.viewport_id {
-            self.socket.send(wp_viewport::set_destination(
-                viewport_id,
-                logical_w.max(1) as i32,
-                logical_h.max(1) as i32,
-            ));
-        }
-        self.socket
-            .send(wl_surface::attach(ids.surface_id, Some(buffer_id), 0, 0));
-        self.socket.send(wl_surface::damage_buffer(
+        self.present_surface_buffer(
             ids.surface_id,
-            0,
-            0,
-            phys_w as i32,
-            phys_h as i32,
-        ));
-        self.socket.send(wl_surface::commit(ids.surface_id));
+            ids.viewport_id,
+            buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_lock_buffer(
+        &mut self,
+        ids: &LockSurfaceIds,
+        serial: Option<u32>,
+        buffer_id: u32,
+        logical_w: u32,
+        logical_h: u32,
+        phys_w: u32,
+        phys_h: u32,
+    ) {
+        if let Some(serial) = serial {
+            self.socket
+                .send(ext_session_lock_surface_v1::ack_configure(ids.lock_surface_id, serial));
+        }
+        self.present_surface_buffer(
+            ids.surface_id,
+            ids.viewport_id,
+            buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+    }
+
+    pub fn ack_and_present_lock_solid(
+        &mut self,
+        ids: &LockSurfaceIds,
+        serial: Option<u32>,
+        logical_w: u32,
+        logical_h: u32,
+        scale_120: u32,
+        color: Rgba,
+    ) -> Result<ShmBuffer, WireError> {
+        let shm_id = self
+            .shm_id
+            .ok_or_else(|| WireError::InvalidMessage("missing wl_shm".into()))?;
+
+        let logical_w = logical_w.max(1);
+        let logical_h = logical_h.max(1);
+
+        let (phys_w, phys_h) = if ids.viewport_id.is_some() {
+            let w = ((u64::from(logical_w) * u64::from(scale_120) + 60) / 120).max(1) as u32;
+            let h = ((u64::from(logical_h) * u64::from(scale_120) + 60) / 120).max(1) as u32;
+            (w, h)
+        } else {
+            (logical_w, logical_h)
+        };
+
+        let mut buffer = ShmBuffer::create_solid(&mut self.socket, shm_id, phys_w, phys_h, color)?;
+        buffer.busy = true;
+        self.objects.insert(buffer.buffer_id, ObjectKind::Buffer);
+
+        self.present_lock_buffer(
+            ids,
+            serial,
+            buffer.buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+
+        Ok(buffer)
     }
 
     pub fn request_frame(&mut self, surface_id: u32) {
@@ -931,6 +1116,38 @@ impl WaylandClient {
                         }
                     }
                 }
+                ObjectKind::SessionLock => {
+                    if let Some(evt) = ext_session_lock_v1::decode(msg.opcode, &msg.payload)? {
+                        match evt {
+                            ext_session_lock_v1::Event::Locked => {
+                                events.push(ShellEvent::SessionLocked);
+                            }
+                            ext_session_lock_v1::Event::Finished => {
+                                events.push(ShellEvent::SessionFinished);
+                            }
+                        }
+                    }
+                }
+                ObjectKind::LockSurface { surface_id } => {
+                    if let Some(evt) =
+                        ext_session_lock_surface_v1::decode(msg.opcode, &msg.payload)?
+                    {
+                        match evt {
+                            ext_session_lock_surface_v1::Event::Configure {
+                                serial,
+                                width,
+                                height,
+                            } => {
+                                events.push(ShellEvent::LockSurfaceConfigured {
+                                    surface_id,
+                                    serial,
+                                    width,
+                                    height,
+                                });
+                            }
+                        }
+                    }
+                }
                 ObjectKind::LinuxDmabuf => {
                     let _ = zwp_linux_dmabuf_v1::decode(msg.opcode, &msg.payload)?;
                 }
@@ -1019,7 +1236,8 @@ impl WaylandClient {
                 | ObjectKind::FractionalScaleManager
                 | ObjectKind::Viewporter
                 | ObjectKind::Viewport
-                | ObjectKind::LayerShell => {}
+                | ObjectKind::LayerShell
+                | ObjectKind::SessionLockManager => {}
             }
         }
 
@@ -1109,6 +1327,14 @@ impl WaylandClient {
                     .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
                 self.layer_shell_id = Some(id);
                 self.layer_shell_version = bind_ver;
+            }
+            ext_session_lock_manager_v1::INTERFACE if self.session_lock_manager_id.is_none() => {
+                let id = self.socket.alloc_id();
+                let bind_ver = version.min(1);
+                self.objects.insert(id, ObjectKind::SessionLockManager);
+                self.socket
+                    .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+                self.session_lock_manager_id = Some(id);
             }
             zwp_linux_dmabuf_v1::INTERFACE if self.dmabuf_id.is_none() && version >= 4 => {
                 let id = self.socket.alloc_id();
@@ -1949,5 +2175,178 @@ mod tests {
                     && *axis == wl_pointer::AXIS_VERTICAL_SCROLL
                     && (*value - (-15.0)).abs() < f64::EPSILON
         )));
+    }
+
+    #[test]
+    fn client_lock_session_creates_surface_without_early_commit_handles_configure_and_unlocks() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut server = WaylandSocket::from_stream(server_stream);
+
+            let mut registry_id = None;
+            let mut sync1_id = None;
+            while registry_id.is_none() || sync1_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::GET_REGISTRY {
+                        registry_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync1_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let registry_id = registry_id.unwrap();
+            let sync1_id = sync1_id.unwrap();
+
+            send_evt(&mut server, evt_global(registry_id, 1, "wl_compositor", 4));
+            send_evt(&mut server, evt_global(registry_id, 2, "wl_shm", 1));
+            send_evt(&mut server, evt_global(registry_id, 3, "wl_output", 4));
+            send_evt(&mut server, evt_global(registry_id, 4, "wp_viewporter", 1));
+            send_evt(&mut server, evt_global(registry_id, 5, "wp_fractional_scale_manager_v1", 1));
+            send_evt(&mut server, evt_global(registry_id, 6, "zwlr_layer_shell_v1", 4));
+            send_evt(&mut server, evt_global(registry_id, 7, "ext_session_lock_manager_v1", 1));
+            send_evt(&mut server, evt_callback_done(sync1_id));
+
+            let mut output_id = None;
+            let mut lock_mgr_id = None;
+            let mut sync2_id = None;
+            while sync2_id.is_none() || output_id.is_none() || lock_mgr_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == registry_id && m.opcode == wl_registry::req::BIND {
+                        let mut r = MsgReader::new(&m.payload);
+                        let _name = r.u32().unwrap();
+                        let iface = r.str().unwrap();
+                        let _ver = r.u32().unwrap();
+                        let new_id = r.u32().unwrap();
+                        if iface == "wl_output" {
+                            output_id = Some(new_id);
+                        } else if iface == "ext_session_lock_manager_v1" {
+                            lock_mgr_id = Some(new_id);
+                        }
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync2_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let output_id = output_id.unwrap();
+            let lock_mgr_id = lock_mgr_id.unwrap();
+            let sync2_id = sync2_id.unwrap();
+
+            let mut m = MsgBuilder::new();
+            m.u32(proto::OutputModeFlags::CURRENT.bits())
+                .i32(1920)
+                .i32(1080)
+                .i32(60000);
+            send_evt(&mut server, m.finish(output_id, wl_output::evt::MODE));
+            send_evt(&mut server, MsgBuilder::new().finish(output_id, wl_output::evt::DONE));
+            send_evt(&mut server, evt_callback_done(sync2_id));
+
+            (server, lock_mgr_id, output_id)
+        });
+
+        let mut client =
+            WaylandClient::connect_with_socket(WaylandSocket::from_stream(client_stream)).unwrap();
+        let (mut server, lock_mgr_id, output_id) = server_thread.join().unwrap();
+
+        let lock_id = client.lock_session().unwrap();
+        let ids = client.create_lock_surface(lock_id, output_id).unwrap();
+        assert_eq!(ids.output_id, output_id);
+        assert!(ids.viewport_id.is_some());
+        assert!(ids.fractional_scale_id.is_some());
+        client.flush().unwrap();
+
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.object_id == lock_mgr_id
+                && m.opcode == ext_session_lock_manager_v1::req::LOCK
+                && MsgReader::new(&m.payload).u32().unwrap() == lock_id
+        }));
+        assert!(msgs.iter().any(|m| {
+            if m.object_id != lock_id || m.opcode != ext_session_lock_v1::req::GET_LOCK_SURFACE {
+                return false;
+            }
+            let mut r = MsgReader::new(&m.payload);
+            r.u32().unwrap() == ids.lock_surface_id
+                && r.u32().unwrap() == ids.surface_id
+                && r.u32().unwrap() == output_id
+        }));
+        // Critical: NO premature wl_surface::commit before first ack_configure.
+        assert!(!msgs
+            .iter()
+            .any(|m| m.object_id == ids.surface_id && m.opcode == wl_surface::req::COMMIT));
+
+        // Server sends configure + locked.
+        let mut cfg = MsgBuilder::new();
+        cfg.u32(42).u32(1920).u32(1080);
+        send_evt(
+            &mut server,
+            cfg.finish(ids.lock_surface_id, ext_session_lock_surface_v1::evt::CONFIGURE),
+        );
+        send_evt(&mut server, MsgBuilder::new().finish(lock_id, ext_session_lock_v1::evt::LOCKED));
+
+        let events = client.dispatch_pending().unwrap();
+        assert!(events.contains(&ShellEvent::LockSurfaceConfigured {
+            surface_id: ids.surface_id,
+            serial: 42,
+            width: 1920,
+            height: 1080,
+        }));
+        assert!(events.contains(&ShellEvent::SessionLocked));
+
+        // Acknowledge configure and present a solid frame.
+        let buf = client
+            .ack_and_present_lock_solid(
+                &ids,
+                Some(42),
+                1920,
+                1080,
+                120,
+                Rgba::rgb(0x10, 0x15, 0x20),
+            )
+            .unwrap();
+        client.flush().unwrap();
+
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.object_id == ids.lock_surface_id
+                && m.opcode == ext_session_lock_surface_v1::req::ACK_CONFIGURE
+                && MsgReader::new(&m.payload).u32().unwrap() == 42
+        }));
+        assert!(msgs
+            .iter()
+            .any(|m| m.object_id == ids.surface_id && m.opcode == wl_surface::req::ATTACH));
+        assert!(msgs
+            .iter()
+            .any(|m| m.object_id == ids.surface_id && m.opcode == wl_surface::req::COMMIT));
+
+        // Destroy buffer, lock surface, unlock_and_destroy, then roundtrip_sync.
+        client.destroy_buffer(buf.buffer_id);
+        client.destroy_lock_surface(&ids);
+        client.unlock_and_destroy_lock(lock_id);
+
+        let sync_responder = std::thread::spawn(move || {
+            let mut sync_cb = None;
+            let mut saw_unlock = false;
+            while sync_cb.is_none() || !saw_unlock {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == lock_id
+                        && m.opcode == ext_session_lock_v1::req::UNLOCK_AND_DESTROY
+                    {
+                        saw_unlock = true;
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync_cb = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            send_evt(&mut server, evt_callback_done(sync_cb.unwrap()));
+            server
+        });
+
+        client.roundtrip_sync().unwrap();
+        let _server = sync_responder.join().unwrap();
+
+        assert!(!client.objects.contains_key(&ids.lock_surface_id));
+        assert!(!client.objects.contains_key(&ids.surface_id));
+        assert!(!client.objects.contains_key(&lock_id));
     }
 }

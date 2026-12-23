@@ -168,6 +168,27 @@ void main() {
 }
 "#;
 
+const SPARKLINE_VERT_SHADER: &str = r#"#version 300 es
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec4 a_color;
+uniform vec2 u_viewport;
+out vec4 v_color;
+void main() {
+    vec2 ndc = (a_pos / u_viewport) * 2.0 - 1.0;
+    gl_Position = vec4(ndc, 0.0, 1.0);
+    v_color = a_color;
+}
+"#;
+
+const SPARKLINE_FRAG_SHADER: &str = r#"#version 300 es
+precision highp float;
+in vec4 v_color;
+out vec4 frag_color;
+void main() {
+    frag_color = v_color;
+}
+"#;
+
 #[derive(Debug, thiserror::Error)]
 pub enum RenderError {
     #[error("EGL error: {0}")]
@@ -479,6 +500,10 @@ pub struct GlesRenderer {
     rounded_rect_prog: RoundedRectProgram,
     gradient_prog: GradientProgram,
     textured_prog: TexturedProgram,
+    sparkline_prog: u32,
+    sparkline_vao: u32,
+    sparkline_vbo: u32,
+    u_sparkline_viewport: i32,
     vao: gl::GLuint,
     vbo: gl::GLuint,
     atlas_texture: gl::GLuint,
@@ -491,8 +516,8 @@ pub struct GlesRenderer {
 }
 
 impl GlesRenderer {
-    /// Compile all 3 GLSL ES 3.00 shader programs, allocate the unit-quad VAO/VBO, and create
-    /// the glyph atlas texture on the provided `EglContext`.
+    /// Compile all 4 GLSL ES 3.00 shader programs, allocate the unit-quad and sparkline VAOs/VBOs,
+    /// and create the glyph atlas texture on the provided `EglContext`.
     pub fn new(egl: EglContext) -> Result<Self, RenderError> {
         egl.make_current()?;
 
@@ -514,9 +539,24 @@ impl GlesRenderer {
                 return Err(err);
             }
         };
+        let sparkline_prog =
+            match link_program("sparkline", SPARKLINE_VERT_SHADER, SPARKLINE_FRAG_SHADER) {
+                Ok(prog) => prog,
+                Err(err) => {
+                    unsafe {
+                        gl::DeleteProgram(textured_prog.program);
+                        gl::DeleteProgram(gradient_prog.program);
+                        gl::DeleteProgram(rounded_rect_prog.program);
+                    }
+                    return Err(err);
+                }
+            };
+        let u_sparkline_viewport = uniform_loc(sparkline_prog, c"u_viewport");
 
         let mut vao: gl::GLuint = 0;
         let mut vbo: gl::GLuint = 0;
+        let mut sparkline_vao: gl::GLuint = 0;
+        let mut sparkline_vbo: gl::GLuint = 0;
         let mut atlas_texture: gl::GLuint = 0;
         unsafe {
             gl::GenVertexArrays(1, &mut vao);
@@ -539,6 +579,32 @@ impl GlesRenderer {
                 0,
                 std::ptr::null(),
             );
+
+            gl::GenVertexArrays(1, &mut sparkline_vao);
+            gl::BindVertexArray(sparkline_vao);
+
+            gl::GenBuffers(1, &mut sparkline_vbo);
+            gl::BindBuffer(gl::ARRAY_BUFFER as _, sparkline_vbo);
+            let sparkline_stride = (6 * std::mem::size_of::<f32>()) as gl::GLsizei;
+            gl::EnableVertexAttribArray(0);
+            gl::VertexAttribPointer(
+                0,
+                2,
+                gl::FLOAT as _,
+                gl::FALSE as _,
+                sparkline_stride,
+                std::ptr::null(),
+            );
+            gl::EnableVertexAttribArray(1);
+            gl::VertexAttribPointer(
+                1,
+                4,
+                gl::FLOAT as _,
+                gl::FALSE as _,
+                sparkline_stride,
+                (2 * std::mem::size_of::<f32>()) as *const std::ffi::c_void,
+            );
+
             gl::BindVertexArray(0);
             gl::BindBuffer(gl::ARRAY_BUFFER as _, 0);
 
@@ -556,6 +622,10 @@ impl GlesRenderer {
             rounded_rect_prog,
             gradient_prog,
             textured_prog,
+            sparkline_prog,
+            sparkline_vao,
+            sparkline_vbo,
+            u_sparkline_viewport,
             vao,
             vbo,
             atlas_texture,
@@ -898,6 +968,80 @@ impl GlesRenderer {
         }
     }
 
+    /// Render a smooth filled area (`GL_TRIANGLE_STRIP`) and 1 px top stroke (`GL_LINE_STRIP`)
+    /// sparkline in top-left pixel coordinates inside `rect`.
+    pub fn draw_sparkline(
+        &mut self,
+        rect: RectF,
+        samples: &[f32],
+        max_value: f32,
+        line_color: Rgba,
+        fill_top: Rgba,
+        fill_bottom: Rgba,
+    ) {
+        if samples.len() < 2
+            || rect.width <= 0.0
+            || rect.height <= 0.0
+            || !max_value.is_finite()
+            || max_value <= 0.0
+            || self.viewport_w == 0
+            || self.viewport_h == 0
+        {
+            return;
+        }
+
+        let line_c = rgba_to_premul_f32(line_color);
+        let top_c = rgba_to_premul_f32(fill_top);
+        let bot_c = rgba_to_premul_f32(fill_bottom);
+
+        let n = samples.len();
+        let denom = (n - 1) as f32;
+        let bottom = rect.y + rect.height;
+        // 2 vertices per sample for TRIANGLE_STRIP + 1 vertex per sample for LINE_STRIP, 6 floats each.
+        let mut vertices = Vec::with_capacity(n * 3 * 6);
+
+        for (i, &s) in samples.iter().enumerate() {
+            let norm = if s.is_finite() { (s / max_value).clamp(0.0, 1.0) } else { 0.0 };
+            let x_i = rect.x + rect.width * (i as f32 / denom);
+            let y_i = rect.y + rect.height * (1.0 - norm);
+            vertices.extend_from_slice(&[x_i, y_i, top_c[0], top_c[1], top_c[2], top_c[3]]);
+            vertices.extend_from_slice(&[x_i, bottom, bot_c[0], bot_c[1], bot_c[2], bot_c[3]]);
+        }
+        for (i, &s) in samples.iter().enumerate() {
+            let norm = if s.is_finite() { (s / max_value).clamp(0.0, 1.0) } else { 0.0 };
+            let x_i = rect.x + rect.width * (i as f32 / denom);
+            let y_i = rect.y + rect.height * (1.0 - norm);
+            vertices.extend_from_slice(&[x_i, y_i, line_c[0], line_c[1], line_c[2], line_c[3]]);
+        }
+
+        let strip_count = (n * 2) as gl::GLsizei;
+        let line_count = n as gl::GLsizei;
+        let byte_len = std::mem::size_of_val(vertices.as_slice()) as gl::GLsizeiptr;
+
+        unsafe {
+            gl::BindVertexArray(self.sparkline_vao);
+            gl::BindBuffer(gl::ARRAY_BUFFER as _, self.sparkline_vbo);
+            gl::BufferData(
+                gl::ARRAY_BUFFER as _,
+                byte_len,
+                vertices.as_ptr().cast(),
+                gl::STREAM_DRAW as _,
+            );
+            gl::UseProgram(self.sparkline_prog);
+            gl::Uniform2f(
+                self.u_sparkline_viewport,
+                self.viewport_w as f32,
+                self.viewport_h as f32,
+            );
+            gl::DrawArrays(gl::TRIANGLE_STRIP as _, 0, strip_count);
+            gl::LineWidth(1.0);
+            gl::DrawArrays(gl::LINE_STRIP as _, strip_count, line_count);
+            gl::BindBuffer(gl::ARRAY_BUFFER as _, 0);
+            gl::UseProgram(0);
+            gl::BindVertexArray(0);
+        }
+    }
+
     pub fn end_frame(&mut self) {
         self.clip_rect = None;
         if self.egl.make_current().is_ok() {
@@ -918,6 +1062,9 @@ impl Drop for GlesRenderer {
         let rounded_prog = self.rounded_rect_prog.program;
         let gradient_prog = self.gradient_prog.program;
         let textured_prog = self.textured_prog.program;
+        let sparkline_prog = self.sparkline_prog;
+        let sparkline_vbo = self.sparkline_vbo;
+        let sparkline_vao = self.sparkline_vao;
         let atlas_tex = self.atlas_texture;
         let vbo = self.vbo;
         let vao = self.vao;
@@ -931,6 +1078,15 @@ impl Drop for GlesRenderer {
             }
             if textured_prog != 0 {
                 gl::DeleteProgram(textured_prog);
+            }
+            if sparkline_prog != 0 {
+                gl::DeleteProgram(sparkline_prog);
+            }
+            if sparkline_vbo != 0 {
+                gl::DeleteBuffers(1, &sparkline_vbo);
+            }
+            if sparkline_vao != 0 {
+                gl::DeleteVertexArrays(1, &sparkline_vao);
             }
             if atlas_tex != 0 {
                 gl::DeleteTextures(1, &atlas_tex);
@@ -946,6 +1102,9 @@ impl Drop for GlesRenderer {
         self.rounded_rect_prog.program = 0;
         self.gradient_prog.program = 0;
         self.textured_prog.program = 0;
+        self.sparkline_prog = 0;
+        self.sparkline_vbo = 0;
+        self.sparkline_vao = 0;
         self.atlas_texture = 0;
         self.vbo = 0;
         self.vao = 0;
@@ -1022,5 +1181,17 @@ mod tests {
             assert!(frag.contains("precision highp float;"));
             assert!(frag.contains("out vec4 frag_color;"));
         }
+    }
+
+    #[test]
+    fn sparkline_shader_headers_are_valid_gles3() {
+        for shader in [SPARKLINE_VERT_SHADER, SPARKLINE_FRAG_SHADER] {
+            assert!(shader.starts_with("#version 300 es\n"));
+            assert!(!shader.contains("attribute "));
+            assert!(!shader.contains("varying "));
+            assert!(!shader.contains("gl_FragColor"));
+        }
+        assert!(SPARKLINE_FRAG_SHADER.contains("precision highp float;"));
+        assert!(SPARKLINE_FRAG_SHADER.contains("out vec4 frag_color;"));
     }
 }

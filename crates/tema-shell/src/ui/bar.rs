@@ -5,13 +5,15 @@ use std::{
 
 use taffy::{
     prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
-    LengthPercentage, Size, Style,
+    LengthPercentage, LengthPercentageAuto, Size, Style,
 };
 
 use crate::{
     audio::AudioState,
     config::{BarConfig, BarModule, Rgba, ShellConfig},
+    ipc::TemaState,
     render::{GlesRenderer, RoundedRectStyle, TextEngine},
+    telemetry::{format_rate_bps, TelemetrySnapshot},
     ui::{
         anim::{lerp_rgba, AnimFloat, CubicBezier},
         layout::{compute_layout, HitId, LayoutOutput, TextSpec, UiBackground, UiContent, UiNode},
@@ -19,11 +21,23 @@ use crate::{
 };
 
 const HOVER_DURATION: Duration = Duration::from_millis(120);
+const MAX_TITLE_CHARS: usize = 42;
+const MAX_WORKSPACE_BADGES: u32 = 12;
+
+/// Semantic action associated with an interactive [`BarView`] hit target.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BarAction {
+    SwitchWorkspace(u32),
+    ToggleStats,
+    ToggleControlCenter,
+}
 
 /// Stateful styled bar view owning per-pill hover animations and the latest `taffy` layout.
 pub struct BarView {
     hovered: Option<HitId>,
     hover_anims: HashMap<HitId, AnimFloat>,
+    hit_actions: HashMap<HitId, BarAction>,
+    stats: TelemetrySnapshot,
     last_layout: LayoutOutput,
     audio: AudioState,
     audio_hit_steps: HashMap<HitId, u8>,
@@ -41,15 +55,22 @@ impl BarView {
         Self {
             hovered: None,
             hover_anims: HashMap::new(),
+            hit_actions: HashMap::new(),
+            stats: TelemetrySnapshot::default(),
             last_layout: LayoutOutput::default(),
             audio: AudioState::default(),
             audio_hit_steps: HashMap::new(),
         }
     }
 
-    /// Update the live PipeWire [`AudioState`] snapshot rendered by `BarModule::Audio`.
+    /// Update the live PipeWire [`AudioState`] snapshot rendered by [`BarModule::Audio`].
     pub fn set_audio_state(&mut self, state: AudioState) {
         self.audio = state;
+    }
+
+    /// Update the live [`TelemetrySnapshot`] rendered by [`BarModule::Stats`].
+    pub fn set_telemetry(&mut self, snapshot: TelemetrySnapshot) {
+        self.stats = snapshot;
     }
 
     /// Return the currently hovered pill [`HitId`], if any.
@@ -60,6 +81,11 @@ impl BarView {
     /// Return the clamped scroll step (`1..=100`) if `id` corresponds to an audio pill.
     pub fn audio_step_for_hit(&self, id: HitId) -> Option<u8> {
         self.audio_hit_steps.get(&id).copied()
+    }
+
+    /// Look up the [`BarAction`] bound to `hit` during the most recent layout pass.
+    pub fn action_for_hit(&self, hit: HitId) -> Option<BarAction> {
+        self.hit_actions.get(&hit).copied()
     }
 
     /// Update the hovered pill [`HitId`], starting 120 ms `EASE_OUT_CUBIC` border transitions.
@@ -109,12 +135,14 @@ impl BarView {
         config: &ShellConfig,
         bar_cfg: &BarConfig,
         output_name: &str,
+        tema: &TemaState,
         phys_w: f32,
         phys_h: f32,
         scale: f32,
         text: &mut TextEngine,
     ) {
         self.audio_hit_steps.clear();
+        self.hit_actions.clear();
         let mut next_hit_id = 1_u64;
         let mut active_ids = HashSet::new();
         let mut audio_hit_steps = std::mem::take(&mut self.audio_hit_steps);
@@ -124,6 +152,7 @@ impl BarView {
             config,
             bar_cfg,
             output_name,
+            tema,
             phys_h,
             scale,
             &mut next_hit_id,
@@ -135,6 +164,7 @@ impl BarView {
             config,
             bar_cfg,
             output_name,
+            tema,
             phys_h,
             scale,
             &mut next_hit_id,
@@ -146,6 +176,7 @@ impl BarView {
             config,
             bar_cfg,
             output_name,
+            tema,
             phys_h,
             scale,
             &mut next_hit_id,
@@ -196,13 +227,14 @@ impl BarView {
         config: &ShellConfig,
         bar_cfg: &BarConfig,
         output_name: &str,
+        tema: &TemaState,
         phys_w: f32,
         phys_h: f32,
         scale: f32,
         renderer: &mut GlesRenderer,
         text: &mut TextEngine,
     ) {
-        self.layout(config, bar_cfg, output_name, phys_w, phys_h, scale, text);
+        self.layout(config, bar_cfg, output_name, tema, phys_w, phys_h, scale, text);
         self.last_layout.paint(renderer, text);
     }
 
@@ -218,11 +250,12 @@ impl BarView {
 
     #[allow(clippy::too_many_arguments)]
     fn build_section(
-        &self,
+        &mut self,
         modules: &[BarModule],
         config: &ShellConfig,
         bar_cfg: &BarConfig,
         output_name: &str,
+        tema: &TemaState,
         phys_h: f32,
         scale: f32,
         next_hit_id: &mut u64,
@@ -237,6 +270,7 @@ impl BarView {
                     config,
                     bar_cfg,
                     output_name,
+                    tema,
                     phys_h,
                     scale,
                     next_hit_id,
@@ -265,22 +299,85 @@ impl BarView {
 
     #[allow(clippy::too_many_arguments)]
     fn build_pill_node(
-        &self,
+        &mut self,
         module: &BarModule,
         config: &ShellConfig,
         bar_cfg: &BarConfig,
         output_name: &str,
+        tema: &TemaState,
         phys_h: f32,
         scale: f32,
         next_hit_id: &mut u64,
         active_ids: &mut HashSet<HitId>,
         audio_hit_steps: &mut HashMap<HitId, u8>,
     ) -> UiNode {
+        let pill_h = (phys_h - 8.0 * scale).max(1.0);
+        let pill_radius = (bar_cfg.radius as f32 * scale).min(pill_h * 0.5);
+        let border_width = (1.0 * scale).max(1.0);
+
+        if let BarModule::Workspaces { count, .. } = module {
+            let badges = self.build_workspace_badges(
+                *count,
+                config,
+                output_name,
+                tema,
+                pill_h,
+                scale,
+                next_hit_id,
+                active_ids,
+            );
+            return UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    justify_content: JustifyContent::CENTER,
+                    box_sizing: BoxSizing::BorderBox,
+                    gap: Size {
+                        width: LengthPercentage::length(4.0 * scale),
+                        height: LengthPercentage::ZERO,
+                    },
+                    size: Size { width: Dimension::auto(), height: Dimension::length(pill_h) },
+                    padding: taffy::Rect {
+                        left: LengthPercentage::length(6.0 * scale),
+                        right: LengthPercentage::length(6.0 * scale),
+                        top: LengthPercentage::ZERO,
+                        bottom: LengthPercentage::ZERO,
+                    },
+                    border: taffy::Rect {
+                        left: LengthPercentage::length(border_width),
+                        right: LengthPercentage::length(border_width),
+                        top: LengthPercentage::length(border_width),
+                        bottom: LengthPercentage::length(border_width),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(RoundedRectStyle {
+                    fill: config.theme.surface,
+                    radius: pill_radius,
+                    border_width,
+                    border_color: config.theme.accent,
+                    shadow_radius: 0.0,
+                    shadow_offset_y: 0.0,
+                    shadow_color: Rgba::new(0, 0, 0, 0),
+                }),
+                hit_id: None,
+                content: UiContent::Container(badges),
+            };
+        }
+
         let hit_id = HitId(*next_hit_id);
         *next_hit_id += 1;
         active_ids.insert(hit_id);
         if let Some(step) = find_audio_step(module) {
             audio_hit_steps.insert(hit_id, step);
+        }
+
+        if contains_stats(module) {
+            self.hit_actions.insert(hit_id, BarAction::ToggleStats);
+        } else if matches!(module, BarModule::ControlCenter) {
+            self.hit_actions
+                .insert(hit_id, BarAction::ToggleControlCenter);
         }
 
         let hover_t = self
@@ -289,9 +386,6 @@ impl BarView {
             .map(AnimFloat::value)
             .unwrap_or(0.0);
         let border_color = lerp_rgba(config.theme.accent, config.theme.highlight, hover_t);
-        let pill_h = (phys_h - 8.0 * scale).max(1.0);
-        let pill_radius = (bar_cfg.radius as f32 * scale).min(pill_h * 0.5);
-        let border_width = (1.0 * scale).max(1.0);
         let pad_x = 12.0 * scale;
 
         let (gap, inner_nodes) = match module {
@@ -300,13 +394,32 @@ impl BarView {
                 children
                     .iter()
                     .map(|child| {
-                        build_inner_module_node(child, &self.audio, config, output_name, scale)
+                        self.build_inner_module_node(
+                            child,
+                            config,
+                            output_name,
+                            tema,
+                            pill_h,
+                            scale,
+                            next_hit_id,
+                            active_ids,
+                        )
                     })
                     .collect(),
             ),
-            other => {
-                (0.0, vec![build_inner_module_node(other, &self.audio, config, output_name, scale)])
-            }
+            other => (
+                0.0,
+                vec![self.build_inner_module_node(
+                    other,
+                    config,
+                    output_name,
+                    tema,
+                    pill_h,
+                    scale,
+                    next_hit_id,
+                    active_ids,
+                )],
+            ),
         };
 
         UiNode {
@@ -348,6 +461,215 @@ impl BarView {
             content: UiContent::Container(inner_nodes),
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_workspace_badges(
+        &mut self,
+        count: u32,
+        config: &ShellConfig,
+        output_name: &str,
+        tema: &TemaState,
+        pill_h: f32,
+        scale: f32,
+        next_hit_id: &mut u64,
+        active_ids: &mut HashSet<HitId>,
+    ) -> Vec<UiNode> {
+        let output_workspaces: Vec<_> = tema
+            .workspaces
+            .iter()
+            .filter(|ws| ws.outputs.is_empty() || ws.outputs.iter().any(|o| o == output_name))
+            .collect();
+        let max_ws_index = output_workspaces
+            .iter()
+            .map(|ws| ws.index)
+            .max()
+            .unwrap_or(0);
+        let badge_count = count.max(max_ws_index).clamp(1, MAX_WORKSPACE_BADGES);
+
+        let badge_h = (pill_h - 8.0 * scale).max(1.0);
+        let badge_radius = badge_h * 0.5;
+        let badge_pad_x = 6.0 * scale;
+        let border_width = (1.0 * scale).max(1.0);
+
+        (1..=badge_count)
+            .map(|idx| {
+                let hit_id = HitId(*next_hit_id);
+                *next_hit_id += 1;
+                active_ids.insert(hit_id);
+                self.hit_actions
+                    .insert(hit_id, BarAction::SwitchWorkspace(idx));
+
+                let mut is_active = false;
+                let mut windows = 0_u32;
+                for ws in output_workspaces.iter().filter(|ws| ws.index == idx) {
+                    is_active |= ws.active || ws.focused;
+                    windows = windows.saturating_add(ws.windows);
+                }
+
+                let hover_t = self
+                    .hover_anims
+                    .get(&hit_id)
+                    .map(AnimFloat::value)
+                    .unwrap_or(0.0);
+
+                let (fill, rect_border_width, border_color, text_color, bold) = if is_active {
+                    (
+                        config.theme.highlight,
+                        0.0,
+                        Rgba::new(0, 0, 0, 0),
+                        config.theme.background,
+                        true,
+                    )
+                } else {
+                    let fg = if windows > 0 { config.theme.text } else { config.theme.muted };
+                    (
+                        Rgba::new(0, 0, 0, 0),
+                        border_width,
+                        lerp_rgba(Rgba::new(0, 0, 0, 0), config.theme.highlight, hover_t),
+                        fg,
+                        false,
+                    )
+                };
+
+                UiNode {
+                    style: Style {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::CENTER,
+                        justify_content: JustifyContent::CENTER,
+                        box_sizing: BoxSizing::BorderBox,
+                        size: Size { width: Dimension::auto(), height: Dimension::length(badge_h) },
+                        min_size: Size {
+                            width: LengthPercentageAuto::length(badge_h),
+                            height: LengthPercentageAuto::auto(),
+                        },
+                        padding: taffy::Rect {
+                            left: LengthPercentage::length(badge_pad_x),
+                            right: LengthPercentage::length(badge_pad_x),
+                            top: LengthPercentage::ZERO,
+                            bottom: LengthPercentage::ZERO,
+                        },
+                        border: taffy::Rect {
+                            left: LengthPercentage::length(border_width),
+                            right: LengthPercentage::length(border_width),
+                            top: LengthPercentage::length(border_width),
+                            bottom: LengthPercentage::length(border_width),
+                        },
+                        ..Default::default()
+                    },
+                    background: UiBackground::RoundedRect(RoundedRectStyle {
+                        fill,
+                        radius: badge_radius,
+                        border_width: rect_border_width,
+                        border_color,
+                        shadow_radius: 0.0,
+                        shadow_offset_y: 0.0,
+                        shadow_color: Rgba::new(0, 0, 0, 0),
+                    }),
+                    hit_id: Some(hit_id),
+                    content: UiContent::Container(vec![UiNode {
+                        style: Style::default(),
+                        background: UiBackground::None,
+                        hit_id: None,
+                        content: UiContent::Text(TextSpec {
+                            text: idx.to_string(),
+                            font_family: config.theme.font.clone(),
+                            font_size_px: 12.0 * scale,
+                            bold,
+                            color: text_color,
+                        }),
+                    }]),
+                }
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_inner_module_node(
+        &mut self,
+        module: &BarModule,
+        config: &ShellConfig,
+        output_name: &str,
+        tema: &TemaState,
+        pill_h: f32,
+        scale: f32,
+        next_hit_id: &mut u64,
+        active_ids: &mut HashSet<HitId>,
+    ) -> UiNode {
+        match module {
+            BarModule::Pill { spacing, children } => UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    gap: Size {
+                        width: LengthPercentage::length((*spacing as f32) * scale),
+                        height: LengthPercentage::ZERO,
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(
+                    children
+                        .iter()
+                        .map(|child| {
+                            self.build_inner_module_node(
+                                child,
+                                config,
+                                output_name,
+                                tema,
+                                pill_h,
+                                scale,
+                                next_hit_id,
+                                active_ids,
+                            )
+                        })
+                        .collect(),
+                ),
+            },
+            BarModule::Workspaces { count, .. } => UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    gap: Size {
+                        width: LengthPercentage::length(4.0 * scale),
+                        height: LengthPercentage::ZERO,
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(self.build_workspace_badges(
+                    *count,
+                    config,
+                    output_name,
+                    tema,
+                    pill_h,
+                    scale,
+                    next_hit_id,
+                    active_ids,
+                )),
+            },
+            other => {
+                let (label, color, bold) =
+                    module_text_spec(other, config, tema, &self.stats, &self.audio);
+                UiNode {
+                    style: Style::default(),
+                    background: UiBackground::None,
+                    hit_id: None,
+                    content: UiContent::Text(TextSpec {
+                        text: label,
+                        font_family: config.theme.font.clone(),
+                        font_size_px: 12.0 * scale,
+                        bold,
+                        color,
+                    }),
+                }
+            }
+        }
+    }
 }
 
 fn find_audio_step(module: &BarModule) -> Option<u8> {
@@ -358,118 +680,178 @@ fn find_audio_step(module: &BarModule) -> Option<u8> {
     }
 }
 
-fn build_inner_module_node(
-    module: &BarModule,
-    audio: &AudioState,
-    config: &ShellConfig,
-    output_name: &str,
-    scale: f32,
-) -> UiNode {
-    if let BarModule::Pill { spacing, children } = module {
-        return UiNode {
-            style: Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::CENTER,
-                gap: Size {
-                    width: LengthPercentage::length((*spacing as f32) * scale),
-                    height: LengthPercentage::ZERO,
-                },
-                ..Default::default()
-            },
-            background: UiBackground::None,
-            hit_id: None,
-            content: UiContent::Container(
-                children
-                    .iter()
-                    .map(|child| build_inner_module_node(child, audio, config, output_name, scale))
-                    .collect(),
-            ),
+fn truncate_title(raw: &str) -> String {
+    let mut chars = raw.chars();
+    let mut out = String::new();
+    for _ in 0..(MAX_TITLE_CHARS - 1) {
+        let Some(c) = chars.next() else {
+            return raw.to_string();
         };
+        out.push(c);
     }
-
-    let (label, color) = module_label_and_color(module, audio, config, output_name);
-    UiNode {
-        style: Style::default(),
-        background: UiBackground::None,
-        hit_id: None,
-        content: UiContent::Text(TextSpec {
-            text: label,
-            font_family: config.theme.font.clone(),
-            font_size_px: 12.0 * scale,
-            bold: false,
-            color,
-        }),
+    if chars.next().is_some() && chars.next().is_some() {
+        out.push('…');
+        out
+    } else {
+        raw.to_string()
     }
 }
 
-fn module_label_and_color(
-    module: &BarModule,
-    audio: &AudioState,
-    config: &ShellConfig,
-    output_name: &str,
-) -> (String, Rgba) {
+fn title_text_and_color(config: &ShellConfig, tema: &TemaState) -> (String, Rgba) {
+    if let Some(w) = &tema.focused_window {
+        let raw = if !w.title.is_empty() { w.title.as_str() } else { w.app_id.as_str() };
+        if !raw.is_empty() {
+            return (truncate_title(raw), config.theme.text);
+        }
+    }
+    ("Desktop".to_string(), config.theme.muted)
+}
+
+fn contains_stats(module: &BarModule) -> bool {
     match module {
-        BarModule::Tray => ("Tray".to_string(), config.theme.text),
-        BarModule::Workspaces { count, .. } => {
-            let n = (*count).clamp(1, 9);
-            let text = (1..=n)
-                .map(|i| i.to_string())
-                .collect::<Vec<_>>()
-                .join("  ");
-            (text, config.theme.text)
+        BarModule::Stats { .. } => true,
+        BarModule::Pill { children, .. } => children.iter().any(contains_stats),
+        _ => false,
+    }
+}
+
+fn format_stats_text(
+    stats: &TelemetrySnapshot,
+    show_cpu: bool,
+    show_memory: bool,
+    show_temp: bool,
+    show_net: bool,
+) -> String {
+    let mut parts = Vec::with_capacity(4);
+    if show_cpu {
+        parts.push(format!("{:.0}%", stats.cpu_pct));
+    }
+    if show_memory {
+        parts.push(format!("{:.0}%", stats.ram_pct));
+    }
+    if show_temp {
+        if let Some(t) = stats.temp_c {
+            parts.push(format!("{t:.0}°C"));
         }
+    }
+    if show_net {
+        parts.push(format_rate_bps(stats.net_rx_bps.saturating_add(stats.net_tx_bps)));
+    }
+    if parts.is_empty() {
+        "Stats".to_string()
+    } else {
+        parts.join("  ")
+    }
+}
+
+fn module_text_spec(
+    module: &BarModule,
+    config: &ShellConfig,
+    tema: &TemaState,
+    stats: &TelemetrySnapshot,
+    audio: &AudioState,
+) -> (String, Rgba, bool) {
+    match module {
+        BarModule::Tray => ("Tray".to_string(), config.theme.text, false),
         BarModule::Title => {
-            let text = if output_name.is_empty() {
-                "tema-shell".to_string()
-            } else {
-                output_name.to_string()
-            };
-            (text, config.theme.text)
+            let (title, color) = title_text_and_color(config, tema);
+            (title, color, false)
         }
-        BarModule::Media => ("Media".to_string(), config.theme.text),
-        BarModule::Stats { .. } => ("Stats".to_string(), config.theme.text),
+        BarModule::Media => ("Media".to_string(), config.theme.text, false),
+        BarModule::Stats { show_cpu, show_memory, show_temp, show_net, .. } => (
+            format_stats_text(stats, *show_cpu, *show_memory, *show_temp, *show_net),
+            config.theme.text,
+            false,
+        ),
         BarModule::Audio { .. } => match audio.default_sink() {
-            Some(sink) if sink.muted => ("Muted".to_string(), config.theme.muted),
-            Some(sink) => (format!("{}%", sink.volume_pct), config.theme.text),
-            None => ("--%".to_string(), config.theme.muted),
+            Some(sink) if sink.muted => ("Muted".to_string(), config.theme.muted, false),
+            Some(sink) => (format!("{}%", sink.volume_pct), config.theme.text, false),
+            None => ("--%".to_string(), config.theme.muted, false),
         },
-        BarModule::Battery { .. } => ("Battery".to_string(), config.theme.text),
-        BarModule::Clock { .. } => ("Clock".to_string(), config.theme.text),
-        BarModule::ControlCenter => ("Control".to_string(), config.theme.text),
-        BarModule::Pill { .. } => (String::new(), config.theme.text),
+        BarModule::Battery { .. } => ("Battery".to_string(), config.theme.text, false),
+        BarModule::Clock { format } => {
+            (crate::clock::format_local_time(format), config.theme.text, true)
+        }
+        BarModule::ControlCenter => ("Control".to_string(), config.theme.text, false),
+        BarModule::Workspaces { .. } | BarModule::Pill { .. } => {
+            (String::new(), config.theme.text, false)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use tema_ipc::{Window, Workspace};
+
     use {super::*, crate::ui::layout::DrawOp};
+
+    fn make_workspace(
+        index: u32,
+        outputs: &[&str],
+        active: bool,
+        focused: bool,
+        windows: u32,
+    ) -> Workspace {
+        Workspace {
+            id: format!("ws-{index}"),
+            name: index.to_string(),
+            index,
+            coordinates: vec![index, 1],
+            outputs: outputs.iter().map(|s| (*s).to_string()).collect(),
+            active,
+            focused,
+            windows,
+        }
+    }
+
+    fn make_window(title: &str, app_id: &str) -> Window {
+        Window {
+            id: 1,
+            title: title.to_string(),
+            app_id: app_id.to_string(),
+            workspace: Some("ws-1".to_string()),
+            output: Some("eDP-1".to_string()),
+            floating: false,
+            fullscreen: false,
+            tag: None,
+            description: None,
+            icon: None,
+            modal: false,
+            sandbox: None,
+            content_type: "none".to_string(),
+            workspace_index: Some(1),
+            foreign_toplevel_id: None,
+        }
+    }
 
     #[test]
     fn bar_view_builds_left_center_right_pills_and_hit_tests_hover() {
         let config = ShellConfig::default();
         let bar_cfg = config.bar_for_output(Some("eDP-1"));
+        let tema = TemaState::default();
         let mut text = TextEngine::new();
         let mut bar = BarView::new();
 
-        bar.layout(&config, &bar_cfg, "eDP-1", 1280.0, 38.0, 1.0, &mut text);
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         let out = bar.last_layout();
 
-        // Default config has 3 left + 1 center + 4 right = 8 top-level pills.
-        assert_eq!(out.hit_rects.len(), 8);
+        // Default config has 8 top-level pills, where Workspaces delegates HitIds to its 5 badges:
+        // 1 (Tray) + 5 (Workspaces) + 1 (Title) + 1 (Media) + 4 (right) = 12 hit_rects.
+        assert_eq!(out.hit_rects.len(), 12);
 
+        // 8 top-level pill RoundedRects + 5 workspace badge RoundedRects = 13 RoundedRects.
         let rect_count = out
             .draw_ops
             .iter()
             .filter(|op| matches!(op, DrawOp::RoundedRect { .. }))
             .count();
-        assert_eq!(rect_count, 8);
+        assert_eq!(rect_count, 13);
 
         // Hit-test inside first and last pills, and outside in the padding gutter.
         let first_id = out.hit_rects[0].id;
         let first_rect = out.hit_rects[0].rect;
-        let last_id = out.hit_rects[7].id;
-        let last_rect = out.hit_rects[7].rect;
+        let last_id = out.hit_rects[11].id;
+        let last_rect = out.hit_rects[11].rect;
         assert!(first_rect.x >= 12.0);
         assert!(last_rect.x > first_rect.x);
         assert_eq!(
@@ -481,10 +863,12 @@ mod tests {
             Some(last_id)
         );
         assert_eq!(bar.hit_test(2.0, 19.0), None);
+        assert_eq!(bar.hovered(), None);
 
         // Hovering first pill starts a 120 ms animation and transitions border accent -> highlight.
         let t0 = Instant::now();
         assert!(bar.set_hovered(Some(first_id), t0));
+        assert_eq!(bar.hovered(), Some(first_id));
         assert!(!bar.set_hovered(Some(first_id), t0));
         assert!(bar.has_active_animations());
 
@@ -494,7 +878,7 @@ mod tests {
         assert!(bar.step_animations(t0 + Duration::from_millis(120)));
         assert!(!bar.has_active_animations());
 
-        bar.layout(&config, &bar_cfg, "eDP-1", 1280.0, 38.0, 1.0, &mut text);
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         match &bar.last_layout().draw_ops[0] {
             DrawOp::RoundedRect { style, .. } => {
                 assert_eq!(style.border_color, config.theme.highlight)
@@ -505,11 +889,12 @@ mod tests {
         // Unhover animates back to accent and settles inactive.
         let t1 = t0 + Duration::from_millis(200);
         assert!(bar.set_hovered(None, t1));
+        assert_eq!(bar.hovered(), None);
         assert!(bar.has_active_animations());
         assert!(bar.step_animations(t1 + Duration::from_millis(120)));
         assert!(!bar.has_active_animations());
 
-        bar.layout(&config, &bar_cfg, "eDP-1", 1280.0, 38.0, 1.0, &mut text);
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         match &bar.last_layout().draw_ops[0] {
             DrawOp::RoundedRect { style, .. } => {
                 assert_eq!(style.border_color, config.theme.accent)
@@ -524,31 +909,41 @@ mod tests {
 
         let config = ShellConfig::default();
         let bar_cfg = config.bar_for_output(Some("eDP-1"));
+        let tema = TemaState::default();
+        let stats = TelemetrySnapshot::default();
         let mut text = TextEngine::new();
         let mut bar = BarView::new();
 
         // Unavailable state formats as "--%" in muted color.
         assert_eq!(
-            module_label_and_color(
+            module_text_spec(
                 &BarModule::Audio { step: 3 },
-                &AudioState::default(),
                 &config,
-                "eDP-1",
+                &tema,
+                &stats,
+                &AudioState::default(),
             ),
-            ("--%".to_string(), config.theme.muted)
+            ("--%".to_string(), config.theme.muted, false)
         );
-        bar.layout(&config, &bar_cfg, "eDP-1", 1280.0, 38.0, 1.0, &mut text);
-        // Default config: 3 left + 1 center + [Stats, Pill(Audio, Battery), Clock, ControlCenter]
-        // Pill(Audio, Battery) is hit_rects[5] (1-indexed HitId(6)).
-        assert_eq!(bar.last_layout().hit_rects.len(), 8);
-        let audio_pill_id = bar.last_layout().hit_rects[5].id;
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        // Default config: 1 (Tray) + 5 (Workspaces) + 1 (Title) + 1 (Media)
+        // + [Stats, Pill(Audio, Battery), Clock, ControlCenter] -> Pill(Audio, Battery) is index 9.
+        assert_eq!(bar.last_layout().hit_rects.len(), 12);
+        let audio_pill_id = bar.last_layout().hit_rects[9].id;
         assert_eq!(bar.audio_step_for_hit(audio_pill_id), Some(3));
         assert_eq!(bar.audio_step_for_hit(bar.last_layout().hit_rects[0].id), None);
-        assert!(bar
-            .last_layout()
-            .draw_ops
-            .iter()
-            .any(|op| matches!(op, DrawOp::Text { color, .. } if *color == config.theme.muted)));
+
+        // Standalone audio-only bar verifies exact rendered DrawOp::Text color for all 3 states.
+        let mut audio_only_cfg = bar_cfg.clone();
+        audio_only_cfg.left.clear();
+        audio_only_cfg.center.clear();
+        audio_only_cfg.right = vec![BarModule::Audio { step: 3 }];
+
+        bar.layout(&config, &audio_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        match &bar.last_layout().draw_ops[1] {
+            DrawOp::Text { color, .. } => assert_eq!(*color, config.theme.muted),
+            other => panic!("expected Text op, got {other:?}"),
+        }
 
         // Unmuted sink formats as "<pct>%" in primary text color.
         let unmuted_state = AudioState {
@@ -567,33 +962,40 @@ mod tests {
             sources: Vec::new(),
         };
         assert_eq!(
-            module_label_and_color(&BarModule::Audio { step: 3 }, &unmuted_state, &config, "eDP-1",),
-            ("68%".to_string(), config.theme.text)
+            module_text_spec(&BarModule::Audio { step: 3 }, &config, &tema, &stats, &unmuted_state,),
+            ("68%".to_string(), config.theme.text, false)
         );
         bar.set_audio_state(unmuted_state.clone());
-        bar.layout(&config, &bar_cfg, "eDP-1", 1280.0, 38.0, 1.0, &mut text);
-        assert!(!bar
-            .last_layout()
-            .draw_ops
-            .iter()
-            .any(|op| matches!(op, DrawOp::Text { color, .. } if *color == config.theme.muted)));
+        bar.layout(&config, &audio_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        match &bar.last_layout().draw_ops[1] {
+            DrawOp::Text { color, shaped, .. } => {
+                assert_eq!(*color, config.theme.text);
+                let expected = text.shape_line("68%", &config.theme.font, 12.0, false, None);
+                assert_eq!(shaped.width, expected.width);
+            }
+            other => panic!("expected Text op, got {other:?}"),
+        }
 
         // Muted sink formats as "Muted" in muted color.
         let mut muted_state = unmuted_state;
         muted_state.sinks[0].muted = true;
         assert_eq!(
-            module_label_and_color(&BarModule::Audio { step: 3 }, &muted_state, &config, "eDP-1",),
-            ("Muted".to_string(), config.theme.muted)
+            module_text_spec(&BarModule::Audio { step: 3 }, &config, &tema, &stats, &muted_state),
+            ("Muted".to_string(), config.theme.muted, false)
         );
         bar.set_audio_state(muted_state);
-        bar.layout(&config, &bar_cfg, "eDP-1", 1280.0, 38.0, 1.0, &mut text);
-        assert!(bar
-            .last_layout()
-            .draw_ops
-            .iter()
-            .any(|op| matches!(op, DrawOp::Text { color, .. } if *color == config.theme.muted)));
+        bar.layout(&config, &audio_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        match &bar.last_layout().draw_ops[1] {
+            DrawOp::Text { color, shaped, .. } => {
+                assert_eq!(*color, config.theme.muted);
+                let expected = text.shape_line("Muted", &config.theme.font, 12.0, false, None);
+                assert_eq!(shaped.width, expected.width);
+            }
+            other => panic!("expected Text op, got {other:?}"),
+        }
 
         // hovered() accessor and standalone Audio step clamping (0 -> 1, 250 -> 100).
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         let now = Instant::now();
         assert_eq!(bar.hovered(), None);
         assert!(bar.set_hovered(Some(audio_pill_id), now));
@@ -601,14 +1003,237 @@ mod tests {
 
         let mut custom_cfg = bar_cfg;
         custom_cfg.right = vec![BarModule::Audio { step: 0 }, BarModule::Audio { step: 250 }];
-        bar.layout(&config, &custom_cfg, "eDP-1", 1280.0, 38.0, 1.0, &mut text);
+        bar.layout(&config, &custom_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         let rects = &bar.last_layout().hit_rects;
         assert_eq!(bar.audio_step_for_hit(rects[rects.len() - 2].id), Some(1));
         assert_eq!(bar.audio_step_for_hit(rects[rects.len() - 1].id), Some(100));
 
         // Rebuilding without audio clears previous audio_hit_steps entries.
         custom_cfg.right = vec![BarModule::Clock { format: "%H:%M".to_string() }];
-        bar.layout(&config, &custom_cfg, "eDP-1", 1280.0, 38.0, 1.0, &mut text);
+        bar.layout(&config, &custom_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         assert_eq!(bar.audio_step_for_hit(audio_pill_id), None);
+    }
+
+    #[test]
+    fn bar_view_workspaces_badges_map_to_switch_workspace_actions() {
+        let config = ShellConfig::default();
+        let bar_cfg = config.bar_for_output(Some("eDP-1"));
+        let tema = TemaState {
+            workspaces: vec![
+                make_workspace(1, &["eDP-1"], true, false, 2),
+                make_workspace(2, &[], false, false, 1),
+                make_workspace(3, &["eDP-1"], false, false, 0),
+                make_workspace(7, &["eDP-1"], false, true, 1),
+                // Must be ignored on eDP-1 so badge_count stays 7, not 9.
+                make_workspace(9, &["HDMI-A-1"], true, true, 3),
+            ],
+            ..Default::default()
+        };
+        let mut text = TextEngine::new();
+        let mut bar = BarView::new();
+
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        let out = bar.last_layout();
+
+        // 1 (Tray) + 7 (Workspaces) + 1 (Title) + 1 (Media) + 4 (right) = 14 hit_rects.
+        assert_eq!(out.hit_rects.len(), 14);
+        assert_eq!(bar.action_for_hit(out.hit_rects[0].id), None);
+        for idx in 1..=7_u32 {
+            let hit = out.hit_rects[idx as usize].id;
+            assert_eq!(bar.action_for_hit(hit), Some(BarAction::SwitchWorkspace(idx)));
+            // Single-digit badge width should be at least badge_h (22 px) for pill/circle shape.
+            assert!(out.hit_rects[idx as usize].rect.width >= 22.0);
+            assert_eq!(out.hit_rects[idx as usize].rect.height, 22.0);
+        }
+        assert_eq!(bar.action_for_hit(out.hit_rects[8].id), None); // Title
+        assert_eq!(bar.action_for_hit(out.hit_rects[9].id), None); // Media
+        assert_eq!(bar.action_for_hit(out.hit_rects[10].id), Some(BarAction::ToggleStats));
+        assert_eq!(bar.action_for_hit(out.hit_rects[11].id), None); // Pill(Audio, Battery)
+        assert_eq!(bar.action_for_hit(out.hit_rects[12].id), None); // Clock
+        assert_eq!(bar.action_for_hit(out.hit_rects[13].id), Some(BarAction::ToggleControlCenter));
+
+        // Verify active (1, 7), occupied (2), and empty (3) badge fills and text colors.
+        let rects: Vec<&RoundedRectStyle> = out
+            .draw_ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::RoundedRect { style, .. } => Some(style),
+                _ => None,
+            })
+            .collect();
+        let text_colors: Vec<Rgba> = out
+            .draw_ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Text { color, .. } => Some(*color),
+                _ => None,
+            })
+            .collect();
+
+        // RoundedRects: [0]=Tray, [1]=Workspaces outer pill, [2..=8]=badges 1..=7.
+        assert_eq!(rects[2].fill, config.theme.highlight);
+        assert_eq!(rects[2].radius, 11.0);
+        assert_eq!(rects[3].fill, Rgba::new(0, 0, 0, 0));
+        assert_eq!(rects[4].fill, Rgba::new(0, 0, 0, 0));
+        assert_eq!(rects[8].fill, config.theme.highlight);
+
+        // Texts: [0]=Tray, [1..=7]=badges 1..=7.
+        assert_eq!(text_colors[1], config.theme.background); // ws 1 active
+        assert_eq!(text_colors[2], config.theme.text); // ws 2 occupied
+        assert_eq!(text_colors[3], config.theme.muted); // ws 3 empty
+        assert_eq!(text_colors[7], config.theme.background); // ws 7 focused
+
+        // Hovering badge 2 animates its border to highlight.
+        let ws2_hit = out.hit_rects[2].id;
+        let t0 = Instant::now();
+        assert!(bar.set_hovered(Some(ws2_hit), t0));
+        assert!(bar.step_animations(t0 + Duration::from_millis(120)));
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        let badge2_rect = bar
+            .last_layout()
+            .draw_ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::RoundedRect { style, .. } => Some(style),
+                _ => None,
+            })
+            .nth(3)
+            .expect("badge 2 rect");
+        assert_eq!(badge2_rect.border_color, config.theme.highlight);
+    }
+
+    #[test]
+    fn bar_view_truncates_long_window_title() {
+        let config = ShellConfig::default();
+        let mut bar_cfg = config.bar_for_output(Some("eDP-1"));
+        bar_cfg.left = vec![BarModule::Title];
+        bar_cfg.center.clear();
+        bar_cfg.right.clear();
+
+        let mut text = TextEngine::new();
+        let mut bar = BarView::new();
+
+        // None -> muted "Desktop"
+        let empty_tema = TemaState::default();
+        assert_eq!(
+            title_text_and_color(&config, &empty_tema),
+            ("Desktop".to_string(), config.theme.muted)
+        );
+        bar.layout(&config, &bar_cfg, "eDP-1", &empty_tema, 1280.0, 38.0, 1.0, &mut text);
+        let desktop_width = match &bar.last_layout().draw_ops[1] {
+            DrawOp::Text { shaped, color, .. } => {
+                assert_eq!(*color, config.theme.muted);
+                shaped.width
+            }
+            other => panic!("expected Text op, got {other:?}"),
+        };
+
+        // Some(empty title + empty app_id) -> muted "Desktop"
+        let blank_win_tema = TemaState {
+            focused_window: Some(make_window("", "")),
+            ..Default::default()
+        };
+        assert_eq!(
+            title_text_and_color(&config, &blank_win_tema),
+            ("Desktop".to_string(), config.theme.muted)
+        );
+        bar.layout(&config, &bar_cfg, "eDP-1", &blank_win_tema, 1280.0, 38.0, 1.0, &mut text);
+        match &bar.last_layout().draw_ops[1] {
+            DrawOp::Text { shaped, color, .. } => {
+                assert_eq!(*color, config.theme.muted);
+                assert_eq!(shaped.width, desktop_width);
+            }
+            other => panic!("expected Text op, got {other:?}"),
+        }
+
+        // Empty title falls back to app_id.
+        let app_id_tema = TemaState {
+            focused_window: Some(make_window("", "foot")),
+            ..Default::default()
+        };
+        assert_eq!(
+            title_text_and_color(&config, &app_id_tema),
+            ("foot".to_string(), config.theme.text)
+        );
+
+        // Exactly 42 Unicode scalar values: kept intact without ellipsis.
+        let exact_42 = "é".repeat(42);
+        let exact_tema = TemaState {
+            focused_window: Some(make_window(&exact_42, "app")),
+            ..Default::default()
+        };
+        assert_eq!(title_text_and_color(&config, &exact_tema), (exact_42, config.theme.text));
+
+        // Longer than 42 Unicode scalar values: truncated to 41 chars + '…' (42 total).
+        let long_title = format!("{}Z", "中".repeat(42));
+        let long_tema = TemaState {
+            focused_window: Some(make_window(&long_title, "app")),
+            ..Default::default()
+        };
+        let (rendered, color) = title_text_and_color(&config, &long_tema);
+        assert_eq!(color, config.theme.text);
+        assert_eq!(rendered.chars().count(), 42);
+        assert_eq!(rendered, format!("{}…", "中".repeat(41)));
+
+        bar.layout(&config, &bar_cfg, "eDP-1", &long_tema, 1280.0, 38.0, 1.0, &mut text);
+        match &bar.last_layout().draw_ops[1] {
+            DrawOp::Text { shaped, color, .. } => {
+                assert_eq!(*color, config.theme.text);
+                let expected = text.shape_line(&rendered, &config.theme.font, 12.0, false, None);
+                assert_eq!(shaped.width, expected.width);
+            }
+            other => panic!("expected Text op, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bar_view_formats_live_stats_pill_according_to_flags() {
+        let snap = TelemetrySnapshot {
+            cpu_pct: 14.2,
+            ram_pct: 32.4,
+            temp_c: Some(47.4),
+            net_rx_bps: 1536,
+            net_tx_bps: 512,
+            ..Default::default()
+        };
+
+        assert_eq!(format_stats_text(&snap, true, true, true, true), "14%  32%  47°C  2.0 KB/s");
+        assert_eq!(format_stats_text(&snap, true, false, false, false), "14%");
+        assert_eq!(format_stats_text(&snap, false, false, false, false), "Stats");
+
+        let no_temp = TelemetrySnapshot { temp_c: None, ..snap.clone() };
+        assert_eq!(format_stats_text(&no_temp, true, true, true, true), "14%  32%  2.0 KB/s");
+        assert_eq!(format_stats_text(&no_temp, false, false, true, false), "Stats");
+
+        let config = ShellConfig::default();
+        let mut bar_cfg = config.bar_for_output(Some("eDP-1"));
+        bar_cfg.left.clear();
+        bar_cfg.center.clear();
+        bar_cfg.right = vec![BarModule::Pill {
+            spacing: 8,
+            children: vec![BarModule::Stats {
+                interval_ms: 1000,
+                show_cpu: true,
+                show_memory: true,
+                show_temp: true,
+                show_net: false,
+            }],
+        }];
+
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let mut bar = BarView::new();
+        bar.set_telemetry(snap);
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+
+        let out = bar.last_layout();
+        assert_eq!(out.hit_rects.len(), 1);
+        assert_eq!(bar.action_for_hit(out.hit_rects[0].id), Some(BarAction::ToggleStats));
+
+        let expected = text.shape_line("14%  32%  47°C", &config.theme.font, 12.0, false, None);
+        match &out.draw_ops[1] {
+            DrawOp::Text { shaped, .. } => assert_eq!(shaped.width, expected.width),
+            other => panic!("expected Text op, got {other:?}"),
+        }
     }
 }
