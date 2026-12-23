@@ -1,6 +1,6 @@
 #![allow(dead_code)] // Removed in Milestone 2 when RuntimeConfig calls parse_config_file.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use {
     anyhow::bail,
@@ -10,13 +10,14 @@ use {
 use crate::{
     animation_config::{AnimationNodeFile, AnimationsConfigFile, BezierFile},
     config::{
-        AccelProfileConfig, BlurConfigFile, BorderDecorationConfigFile, ClickMethodConfig,
-        ColorManagementConfigFile, ConfigFile, DecorationsConfigFile, DeviceMatchFile,
-        EffectsConfigFile, GeneralConfigFile, InputConfigFile, InputDeviceConfigFile,
-        NightLightConfigFile, OpacityConfigFile, OutputColorFile, OutputConfigFile,
-        OutputScaleSettingFile, PointerDeviceConfigFile, ScrollMethodConfig, SeatConfigFile,
-        SessionManagementConfigFile, ShadowDecorationConfigFile, TapButtonMapConfig,
-        TilingConfigFile, TilingDragConfigFile, XwaylandConfigFile,
+        AccelProfileConfig, ActionFile, BlurConfigFile, BorderDecorationConfigFile,
+        ClickMethodConfig, ColorManagementConfigFile, ConfigFile, DecorationsConfigFile,
+        DeviceMatchFile, EffectsConfigFile, GeneralConfigFile, IdleConfigFile, IdleTimeoutFile,
+        InputConfigFile, InputDeviceConfigFile, MouseBindingAction, NightLightConfigFile,
+        OpacityConfigFile, OutputColorFile, OutputConfigFile, OutputScaleSettingFile,
+        PointerDeviceConfigFile, ScrollMethodConfig, SeatConfigFile, SessionManagementConfigFile,
+        ShadowDecorationConfigFile, TapButtonMapConfig, TilingConfigFile, TilingDragConfigFile,
+        XwaylandConfigFile,
     },
 };
 
@@ -96,6 +97,26 @@ pub(crate) fn parse_config_file(input: &str) -> anyhow::Result<ConfigFile> {
                 config
                     .seat
                     .push(SeatConfigFile { name: seat_name, devices });
+            }
+            "binds" => {
+                mark_seen(&mut seen_sections, name, "config")?;
+                let children = require_block(node, "binds")?;
+                config.bindings = parse_action_bindings_map(children, "binds")?;
+            }
+            "mouse-binds" => {
+                mark_seen(&mut seen_sections, name, "config")?;
+                let children = require_block(node, "mouse-binds")?;
+                config.mouse_bindings = parse_mouse_binds(children)?;
+            }
+            "gestures" => {
+                mark_seen(&mut seen_sections, name, "config")?;
+                let children = require_block(node, "gestures")?;
+                config.gestures = parse_action_bindings_map(children, "gestures")?;
+            }
+            "idle" => {
+                mark_seen(&mut seen_sections, name, "config")?;
+                let children = require_block(node, "idle")?;
+                config.idle = parse_idle(children)?;
             }
             other => bail!("unknown top-level config section `{other}`"),
         }
@@ -232,12 +253,16 @@ fn single_u8(node: &KdlNode, ctx: &str) -> anyhow::Result<u8> {
     u8::try_from(int).map_err(|_| anyhow::anyhow!("integer {int} out of range for u8 in `{ctx}`"))
 }
 
-fn single_u64(node: &KdlNode, ctx: &str) -> anyhow::Result<u64> {
-    let value = single_value(node, ctx)?;
+fn value_as_u64(value: &KdlValue, ctx: &str) -> anyhow::Result<u64> {
     let int = value
         .as_integer()
         .ok_or_else(|| anyhow::anyhow!("expected non-negative integer in `{ctx}`"))?;
     u64::try_from(int).map_err(|_| anyhow::anyhow!("integer {int} out of range for u64 in `{ctx}`"))
+}
+
+fn single_u64(node: &KdlNode, ctx: &str) -> anyhow::Result<u64> {
+    let value = single_value(node, ctx)?;
+    value_as_u64(value, ctx)
 }
 
 fn value_as_f64(value: &KdlValue, ctx: &str) -> anyhow::Result<f64> {
@@ -253,13 +278,18 @@ fn single_f64(node: &KdlNode, ctx: &str) -> anyhow::Result<f64> {
     value_as_f64(value, ctx)
 }
 
-fn single_f32(node: &KdlNode, ctx: &str) -> anyhow::Result<f32> {
-    let v = single_f64(node, ctx)?;
+fn value_as_f32(value: &KdlValue, ctx: &str) -> anyhow::Result<f32> {
+    let v = value_as_f64(value, ctx)?;
     let cast = v as f32;
     if v.is_finite() && !cast.is_finite() {
         bail!("number {v} overflows f32 in `{ctx}`");
     }
     Ok(cast)
+}
+
+fn single_f32(node: &KdlNode, ctx: &str) -> anyhow::Result<f32> {
+    let value = single_value(node, ctx)?;
+    value_as_f32(value, ctx)
 }
 
 fn mark_seen(seen: &mut BTreeSet<String>, key: &str, ctx: &str) -> anyhow::Result<()> {
@@ -925,6 +955,207 @@ fn parse_seat_devices(doc: &KdlDocument, parent_ctx: &str) -> anyhow::Result<Vec
 
     Ok(devices)
 }
+
+fn parse_action_block(node: &KdlNode, ctx: &str) -> anyhow::Result<ActionFile> {
+    reject_args(node, ctx)?;
+    reject_properties(node, ctx)?;
+    let children = require_children(node, ctx)?;
+    let nodes = children.nodes();
+    if nodes.len() != 1 {
+        bail!("expected exactly 1 action node in `{ctx}`, got {}", nodes.len());
+    }
+    let action_node = &nodes[0];
+    let action = action_node.name().value();
+    let action_ctx = format!("{ctx}.{action}");
+    reject_properties(action_node, &action_ctx)?;
+    reject_children(action_node, &action_ctx)?;
+
+    match action {
+        "quit"
+        | "reload-config"
+        | "workspace-next"
+        | "workspace-previous"
+        | "close"
+        | "focus-next"
+        | "focus-previous"
+        | "toggle-floating"
+        | "toggle-fullscreen"
+        | "toggle-shortcuts-inhibit"
+        | "power-off-outputs"
+        | "power-on-outputs"
+        | "toggle-night-light"
+        | "undim" => {
+            reject_args(action_node, &action_ctx)?;
+            Ok(ActionFile {
+                action: action.to_string(),
+                command: None,
+                index: None,
+                brightness: None,
+            })
+        }
+        "spawn" => {
+            let cmd = single_string(action_node, &action_ctx)?;
+            Ok(ActionFile {
+                action: action.to_string(),
+                command: Some(cmd),
+                index: None,
+                brightness: None,
+            })
+        }
+        "workspace-index" | "move-to-workspace" => {
+            let idx = single_u32(action_node, &action_ctx)?;
+            Ok(ActionFile {
+                action: action.to_string(),
+                command: None,
+                index: Some(idx),
+                brightness: None,
+            })
+        }
+        "dim" => {
+            let args = positional_values(action_node);
+            let brightness = match args.len() {
+                0 => None,
+                1 => Some(value_as_f32(args[0], &action_ctx)?),
+                n => bail!("expected 0 or 1 positional arguments in `{action_ctx}`, got {n}"),
+            };
+            Ok(ActionFile {
+                action: action.to_string(),
+                command: None,
+                index: None,
+                brightness,
+            })
+        }
+        other => bail!("unknown action `{other}` in `{ctx}`"),
+    }
+}
+
+fn parse_action_bindings_map(
+    doc: &KdlDocument,
+    section: &str,
+) -> anyhow::Result<BTreeMap<String, ActionFile>> {
+    let mut map = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+
+    for child in doc.nodes() {
+        let key = child.name().value();
+        mark_seen(&mut seen, key, section)?;
+        let ctx = format!("{section}.{key}");
+        let action = parse_action_block(child, &ctx)?;
+        map.insert(key.to_string(), action);
+    }
+
+    Ok(map)
+}
+
+fn parse_mouse_binds(doc: &KdlDocument) -> anyhow::Result<BTreeMap<String, MouseBindingAction>> {
+    let mut map = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+
+    for child in doc.nodes() {
+        let key = child.name().value();
+        mark_seen(&mut seen, key, "mouse-binds")?;
+        let ctx = format!("mouse-binds.{key}");
+        let block = require_block(child, &ctx)?;
+        let nodes = block.nodes();
+        if nodes.len() != 1 {
+            bail!("expected exactly 1 action node in `{ctx}`, got {}", nodes.len());
+        }
+        let action_node = &nodes[0];
+        let action_name = action_node.name().value();
+        let action_ctx = format!("{ctx}.{action_name}");
+        reject_args(action_node, &action_ctx)?;
+        reject_properties(action_node, &action_ctx)?;
+        reject_children(action_node, &action_ctx)?;
+        let action = match action_name {
+            "move-window" => MouseBindingAction::MoveWindow,
+            "resize-window" => MouseBindingAction::ResizeWindow,
+            other => bail!("unknown mouse binding action `{other}` in `{ctx}`"),
+        };
+        map.insert(key.to_string(), action);
+    }
+
+    Ok(map)
+}
+
+fn parse_idle(doc: &KdlDocument) -> anyhow::Result<IdleConfigFile> {
+    let mut out = IdleConfigFile::default();
+    let mut seen = BTreeSet::new();
+
+    for node in doc.nodes() {
+        let name = node.name().value();
+        let ctx = format!("idle.{name}");
+        match name {
+            "before-sleep" => {
+                mark_seen(&mut seen, name, "idle")?;
+                out.before_sleep = Some(parse_action_block(node, &ctx)?);
+            }
+            "after-sleep" => {
+                mark_seen(&mut seen, name, "idle")?;
+                out.after_sleep = Some(parse_action_block(node, &ctx)?);
+            }
+            "on-lock" => {
+                mark_seen(&mut seen, name, "idle")?;
+                out.on_lock = Some(parse_action_block(node, &ctx)?);
+            }
+            "on-unlock" => {
+                mark_seen(&mut seen, name, "idle")?;
+                out.on_unlock = Some(parse_action_block(node, &ctx)?);
+            }
+            "timeout" => out.timeouts.push(parse_idle_timeout(node)?),
+            other => bail!("unknown node `{other}` in `idle`"),
+        }
+    }
+
+    Ok(out)
+}
+
+fn parse_idle_timeout(node: &KdlNode) -> anyhow::Result<IdleTimeoutFile> {
+    let ctx = "idle.timeout";
+    let args = positional_values(node);
+    if args.len() != 1 {
+        bail!("expected exactly 1 positional argument in `{ctx}`, got {}", args.len());
+    }
+    let timeout = value_as_u64(args[0], ctx)?;
+
+    let mut ignore_inhibitors = false;
+    let mut seen_props = BTreeSet::new();
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            continue;
+        };
+        let key = prop.value();
+        mark_seen(&mut seen_props, key, ctx)?;
+        match key {
+            "ignore-inhibitors" => {
+                ignore_inhibitors = entry.value().as_bool().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "expected boolean (#true or #false) for property `{key}` in `{ctx}`"
+                    )
+                })?;
+            }
+            other => bail!("unknown property `{other}` in `{ctx}`"),
+        }
+    }
+
+    let children = require_children(node, ctx)?;
+    let mut on_timeout = None;
+    let mut on_resume = None;
+    let mut seen_children = BTreeSet::new();
+    for child in children.nodes() {
+        let child_name = child.name().value();
+        let child_ctx = format!("{ctx}.{child_name}");
+        mark_seen(&mut seen_children, child_name, ctx)?;
+        match child_name {
+            "on-timeout" => on_timeout = Some(parse_action_block(child, &child_ctx)?),
+            "on-resume" => on_resume = Some(parse_action_block(child, &child_ctx)?),
+            other => bail!("unknown node `{other}` in `{ctx}`"),
+        }
+    }
+
+    let on_timeout =
+        on_timeout.ok_or_else(|| anyhow::anyhow!("missing `on-timeout` in `{ctx}`"))?;
+    Ok(IdleTimeoutFile { timeout, on_timeout, on_resume, ignore_inhibitors })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1460,5 +1691,538 @@ mod tests {
         assert!(parse_config_file("seat \"seat1\" { device unknown=\"a\"; }").is_err());
         assert!(parse_config_file("seat \"seat1\" { device name=\"a\" name=\"b\"; }").is_err());
         assert!(parse_config_file("seat \"seat1\" { device sysname=1; }").is_err());
+    }
+
+    #[test]
+    fn parses_binds_mouse_binds_gestures_and_all_18_actions() {
+        let kdl = r#"
+            binds {
+                Super+Return { spawn "foot"; }
+                Super+Shift+E { quit; }
+                Super+Shift+R { reload-config; }
+                Super+Page_Down { workspace-next; }
+                Super+Page_Up { workspace-previous; }
+                Super+Q { close; }
+                Super+J { focus-next; }
+                Super+K { focus-previous; }
+                Super+F { toggle-floating; }
+                Super+Shift+F { toggle-fullscreen; }
+                Super+Escape { toggle-shortcuts-inhibit; }
+                Super+O { power-off-outputs; }
+                Super+Shift+O { power-on-outputs; }
+                Super+N { toggle-night-light; }
+                Super+D { dim; }
+                Super+Shift+D { dim 0.45; }
+                Super+U { undim; }
+                Super+1 { workspace-index 1; }
+                Super+Shift+1 { move-to-workspace 2; }
+            }
+
+            mouse-binds {
+                Super+mouse:left { move-window; }
+                Super+mouse:right { resize-window; }
+            }
+
+            gestures {
+                swipe:3:left { workspace-next; }
+                swipe:3:right { workspace-previous; }
+                swipe:4:up { spawn "rofi -show drun"; }
+            }
+        "#;
+
+        let parsed = parse_config_file(kdl).expect("binds, mouse-binds, and gestures should parse");
+        assert_eq!(parsed.bindings.len(), 19);
+
+        let spawn = parsed.bindings.get("Super+Return").expect("spawn binding");
+        assert_eq!(spawn.action, "spawn");
+        assert_eq!(spawn.command.as_deref(), Some("foot"));
+        assert_eq!(spawn.index, None);
+        assert_eq!(spawn.brightness, None);
+
+        for (key, expected_action) in [
+            ("Super+Shift+E", "quit"),
+            ("Super+Shift+R", "reload-config"),
+            ("Super+Page_Down", "workspace-next"),
+            ("Super+Page_Up", "workspace-previous"),
+            ("Super+Q", "close"),
+            ("Super+J", "focus-next"),
+            ("Super+K", "focus-previous"),
+            ("Super+F", "toggle-floating"),
+            ("Super+Shift+F", "toggle-fullscreen"),
+            ("Super+Escape", "toggle-shortcuts-inhibit"),
+            ("Super+O", "power-off-outputs"),
+            ("Super+Shift+O", "power-on-outputs"),
+            ("Super+N", "toggle-night-light"),
+            ("Super+U", "undim"),
+        ] {
+            let entry = parsed.bindings.get(key).expect(expected_action);
+            assert_eq!(entry.action, expected_action);
+            assert_eq!(entry.command, None);
+            assert_eq!(entry.index, None);
+            assert_eq!(entry.brightness, None);
+        }
+
+        let dim_default = parsed.bindings.get("Super+D").expect("dim default");
+        assert_eq!(dim_default.action, "dim");
+        assert_eq!(dim_default.brightness, None);
+
+        let dim_explicit = parsed.bindings.get("Super+Shift+D").expect("dim explicit");
+        assert_eq!(dim_explicit.action, "dim");
+        assert_eq!(dim_explicit.brightness, Some(0.45));
+
+        let ws_idx = parsed.bindings.get("Super+1").expect("workspace-index");
+        assert_eq!(ws_idx.action, "workspace-index");
+        assert_eq!(ws_idx.index, Some(1));
+
+        let move_ws = parsed
+            .bindings
+            .get("Super+Shift+1")
+            .expect("move-to-workspace");
+        assert_eq!(move_ws.action, "move-to-workspace");
+        assert_eq!(move_ws.index, Some(2));
+
+        assert_eq!(
+            parsed.mouse_bindings.get("Super+mouse:left"),
+            Some(&MouseBindingAction::MoveWindow)
+        );
+        assert_eq!(
+            parsed.mouse_bindings.get("Super+mouse:right"),
+            Some(&MouseBindingAction::ResizeWindow)
+        );
+
+        assert_eq!(parsed.gestures.len(), 3);
+        assert_eq!(
+            parsed
+                .gestures
+                .get("swipe:3:left")
+                .map(|a| a.action.as_str()),
+            Some("workspace-next")
+        );
+        assert_eq!(
+            parsed
+                .gestures
+                .get("swipe:4:up")
+                .and_then(|a| a.command.as_deref()),
+            Some("rofi -show drun")
+        );
+
+        // Error cases: duplicates, unknown actions, wrong args/properties/children
+        assert!(parse_config_file("binds {}\nbinds {}").is_err());
+        assert!(parse_config_file("mouse-binds {}\nmouse-binds {}").is_err());
+        assert!(parse_config_file("gestures {}\ngestures {}").is_err());
+        assert!(parse_config_file("binds { Super+Q { close; }; Super+Q { quit; }; }").is_err());
+        assert!(
+            parse_config_file(
+                "mouse-binds { Super+mouse:left { move-window; }; Super+mouse:left { resize-window; }; }"
+            )
+            .is_err()
+        );
+        assert!(parse_config_file("gestures { swipe:3:left { close; }; swipe:3:left { quit; }; }")
+            .is_err());
+        assert!(parse_config_file("binds { Super+Q { unknown-action; }; }").is_err());
+        assert!(parse_config_file("binds { Super+Q { quit 1; }; }").is_err());
+        assert!(parse_config_file("binds { Super+Q { spawn; }; }").is_err());
+        assert!(parse_config_file("binds { Super+Q { spawn \"a\" \"b\"; }; }").is_err());
+        assert!(parse_config_file("binds { Super+Q { workspace-index; }; }").is_err());
+        assert!(parse_config_file("binds { Super+Q { workspace-index -1; }; }").is_err());
+        assert!(parse_config_file("binds { Super+Q { move-to-workspace 1.5; }; }").is_err());
+        assert!(parse_config_file("binds { Super+Q { dim 0.5 0.6; }; }").is_err());
+        assert!(parse_config_file("binds { Super+Q { dim \"half\"; }; }").is_err());
+        assert!(parse_config_file("binds { Super+Q {}; }").is_err());
+        assert!(parse_config_file("binds { Super+Q { close; quit; }; }").is_err());
+        assert!(parse_config_file("binds { Super+Q \"arg\" { close; }; }").is_err());
+        assert!(parse_config_file("binds { Super+Q p=1 { close; }; }").is_err());
+        assert!(parse_config_file("binds { Super+Q { close p=1; }; }").is_err());
+        assert!(parse_config_file("binds { Super+Q { close { x; }; }; }").is_err());
+        assert!(parse_config_file("mouse-binds { Super+mouse:left { close; }; }").is_err());
+        assert!(parse_config_file("mouse-binds { Super+mouse:left { move-window 1; }; }").is_err());
+        assert!(
+            parse_config_file("mouse-binds { Super+mouse:left { resize-window p=1; }; }").is_err()
+        );
+        assert!(parse_config_file("mouse-binds { Super+mouse:left { move-window {}; }; }").is_err());
+    }
+
+    #[test]
+    fn parses_idle_hooks_and_timeouts_and_rejects_missing_on_timeout() {
+        let kdl = r#"
+            idle {
+                before-sleep { spawn "swaylock"; }
+                after-sleep { power-on-outputs; }
+                on-lock { power-off-outputs; }
+                on-unlock { undim; }
+
+                timeout 150 ignore-inhibitors=#true {
+                    on-timeout { dim 0.3; }
+                    on-resume { undim; }
+                }
+
+                timeout 300 {
+                    on-timeout { power-off-outputs; }
+                }
+            }
+        "#;
+
+        let parsed = parse_config_file(kdl).expect("idle config should parse");
+        assert_eq!(
+            parsed
+                .idle
+                .before_sleep
+                .as_ref()
+                .and_then(|a| a.command.as_deref()),
+            Some("swaylock")
+        );
+        assert_eq!(
+            parsed.idle.after_sleep.as_ref().map(|a| a.action.as_str()),
+            Some("power-on-outputs")
+        );
+        assert_eq!(
+            parsed.idle.on_lock.as_ref().map(|a| a.action.as_str()),
+            Some("power-off-outputs")
+        );
+        assert_eq!(parsed.idle.on_unlock.as_ref().map(|a| a.action.as_str()), Some("undim"));
+
+        assert_eq!(parsed.idle.timeouts.len(), 2);
+        let t0 = &parsed.idle.timeouts[0];
+        assert_eq!(t0.timeout, 150);
+        assert!(t0.ignore_inhibitors);
+        assert_eq!(t0.on_timeout.action, "dim");
+        assert_eq!(t0.on_timeout.brightness, Some(0.3));
+        assert_eq!(t0.on_resume.as_ref().map(|a| a.action.as_str()), Some("undim"));
+
+        let t1 = &parsed.idle.timeouts[1];
+        assert_eq!(t1.timeout, 300);
+        assert!(!t1.ignore_inhibitors);
+        assert_eq!(t1.on_timeout.action, "power-off-outputs");
+        assert!(t1.on_resume.is_none());
+
+        // Error cases
+        assert!(parse_config_file("idle {}\nidle {}").is_err());
+        assert!(parse_config_file("idle { unknown {}; }").is_err());
+        assert!(parse_config_file("idle { before-sleep { undim; }; before-sleep { undim; }; }")
+            .is_err());
+        assert!(parse_config_file("idle { before-sleep 1 { undim; }; }").is_err());
+        assert!(parse_config_file("idle { before-sleep p=1 { undim; }; }").is_err());
+        assert!(parse_config_file("idle { timeout 60 {}; }").is_err());
+        assert!(parse_config_file("idle { timeout 60 { on-resume { undim; }; }; }").is_err());
+        assert!(parse_config_file("idle { timeout 60; }").is_err());
+        assert!(parse_config_file("idle { timeout { on-timeout { undim; }; }; }").is_err());
+        assert!(parse_config_file("idle { timeout 60 120 { on-timeout { undim; }; }; }").is_err());
+        assert!(parse_config_file("idle { timeout -5 { on-timeout { undim; }; }; }").is_err());
+        assert!(parse_config_file("idle { timeout 60.5 { on-timeout { undim; }; }; }").is_err());
+        assert!(parse_config_file(
+            "idle { timeout 60 ignore-inhibitors=\"yes\" { on-timeout { undim; }; }; }"
+        )
+        .is_err());
+        assert!(parse_config_file(
+            "idle { timeout 60 ignore-inhibitors=#true ignore-inhibitors=#false { on-timeout { undim; }; }; }"
+        )
+        .is_err());
+        assert!(parse_config_file("idle { timeout 60 extra=#true { on-timeout { undim; }; }; }")
+            .is_err());
+        assert!(parse_config_file(
+            "idle { timeout 60 { on-timeout { dim; }; on-timeout { undim; }; }; }"
+        )
+        .is_err());
+        assert!(parse_config_file(
+            "idle { timeout 60 { on-timeout { dim; }; unknown { undim; }; }; }"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn full_kdl_document_compiles_through_runtime_config_compile() {
+        use std::path::PathBuf;
+
+        use crate::{
+            animation_config::{AnimationNode, AnimationStyle},
+            config::{
+                OutputColorMode, OutputColorPrimaries, OutputColorTransfer, OutputScaleSetting,
+                RendererSelection, RuntimeConfig, SwipeDirection, VrrMode, XwaylandScalingMode,
+            },
+            night_light::NightBrightness,
+            state::FractionalScale,
+            xkb::Xkb,
+        };
+
+        let kdl = r##"
+            general {
+                cursor-theme "Bibata"
+                cursor-size 28
+                outer-gap 10
+                inner-gap 5
+                renderer "vulkan"
+                import-environment #false
+                allow-tearing #false
+                send-content-type #false
+                fullscreen-hides-top-layer #false
+                vrr "auto"
+                exec-once "waybar"
+                exec-once "mako"
+            }
+
+            xwayland {
+                enabled #false
+                scaling-mode "downscaled"
+            }
+
+            session-management {
+                enabled #false
+            }
+
+            color-management {
+                enabled #false
+            }
+
+            night-light {
+                enabled #true
+                temperature 4000
+                night-brightness 0.8
+            }
+
+            tiling {
+                drag {
+                    threshold 12
+                    precise-mouse-move #true
+                    split-ratio 1.2
+                    preview-scale 0.75
+                }
+            }
+
+            decorations {
+                rounding 8
+                rounding-power 2.5
+                resize-grab-extent 16
+                border {
+                    size 2
+                    active-start-color "#112233ff"
+                    active-end-color "#445566ff"
+                    inactive-start-color "#778899ff"
+                    inactive-end-color "#aabbccff"
+                    gradient-angle-degrees 90
+                }
+                shadow {
+                    radius 12
+                    offset-x 2
+                    offset-y 6
+                    color "#000000aa"
+                    power 3.0
+                }
+            }
+
+            effects {
+                blur {
+                    enabled #true
+                    radius 16
+                    passes 3
+                }
+                opacity {
+                    active-alpha 245
+                    inactive-alpha 210
+                    inactive-dim 20
+                }
+            }
+
+            animations {
+                bezier "smooth" 0.25 1 0.5 1
+                global enabled=#true speed=2.0 bezier="smooth" style=""
+                windows enabled=#true speed=3.0 bezier="smooth" style="popin 80%"
+                workspaces enabled=#true speed=2.5 bezier="smooth" style="slide"
+            }
+
+            binds {
+                Super+Return { spawn "foot"; }
+                Super+Q { close; }
+                Super+1 { workspace-index 1; }
+            }
+
+            mouse-binds {
+                Super+mouse:left { move-window; }
+                Super+mouse:right { resize-window; }
+            }
+
+            gestures {
+                swipe:3:left { workspace-next; }
+                swipe:4:up { toggle-fullscreen; }
+            }
+
+            output "DP-1" {
+                scale 1.5
+                tearing #true
+                vrr "on"
+                color {
+                    tf "srgb"
+                    primaries "edid"
+                    mode "hdr"
+                    sdr-white 203
+                    bitdepth 10
+                    min-luminance 0.05
+                    max-luminance 1000
+                    max-fall 400
+                }
+            }
+
+            output "eDP-1" {
+                scale "auto"
+                tearing #false
+                vrr "off"
+            }
+
+            idle {
+                before-sleep { spawn "swaylock"; }
+                after-sleep { power-on-outputs; }
+                on-lock { dim 0.2; }
+                on-unlock { undim; }
+                timeout 180 ignore-inhibitors=#true {
+                    on-timeout { dim 0.4; }
+                    on-resume { undim; }
+                }
+                timeout 600 {
+                    on-timeout { power-off-outputs; }
+                }
+            }
+
+            input {
+                touchpad {
+                    tap #false
+                    tap-button-map "lmr"
+                    natural-scroll #true
+                    click-method "clickfinger"
+                    scroll-method "two-finger"
+                    accel-speed 0.25
+                    accel-profile "flat"
+                }
+                mouse {
+                    natural-scroll #false
+                    scroll-method "on-button-down"
+                    scroll-button 274
+                    scroll-button-lock #true
+                    accel-speed -0.5
+                    accel-profile "adaptive"
+                    left-handed #true
+                    middle-emulation #true
+                }
+                device name="TrackPoint" {
+                    scroll-method "edge"
+                    accel-speed 0.1
+                }
+            }
+
+            seat "seat1" {
+                device name="Keychron K2" sysname="event3"
+                device id-path="pci-0000:00:14.0-usb-0:1"
+            }
+        "##;
+
+        let parsed = parse_config_file(kdl).expect("full KDL document should parse");
+        let compiled = RuntimeConfig::compile(PathBuf::from("config.kdl"), parsed, &Xkb::new())
+            .expect("full KDL document should compile");
+
+        assert_eq!(compiled.path(), PathBuf::from("config.kdl"));
+
+        assert_eq!(compiled.general.cursor_theme, "Bibata");
+        assert_eq!(compiled.general.cursor_size, 28);
+        assert_eq!(compiled.general.outer_gap, 10);
+        assert_eq!(compiled.general.inner_gap, 5);
+        assert_eq!(compiled.general.renderer, RendererSelection::Vulkan);
+        assert!(!compiled.general.import_environment);
+        assert!(!compiled.general.allow_tearing);
+        assert!(!compiled.general.send_content_type);
+        assert!(!compiled.general.fullscreen_hides_top_layer);
+        assert_eq!(compiled.general.vrr, VrrMode::Auto);
+        assert_eq!(compiled.general.exec_once, vec!["waybar", "mako"]);
+
+        assert!(!compiled.xwayland.enabled);
+        assert_eq!(compiled.xwayland.scaling_mode, XwaylandScalingMode::Downscaled);
+        assert!(!compiled.session_management.enabled);
+        assert!(!compiled.color_management.enabled);
+
+        assert!(compiled.night_light.enabled);
+        assert_eq!(compiled.night_light.temperature, 4000);
+        assert_eq!(compiled.night_light.night_brightness, NightBrightness::from_f32(0.8).unwrap());
+
+        assert_eq!(compiled.tiling.drag.threshold, 12);
+        assert!(compiled.tiling.drag.precise_mouse_move);
+        assert!((compiled.tiling.drag.split_ratio.get() - 1.2).abs() < 1e-6);
+        assert!((compiled.tiling.drag.preview_scale.get() - 0.75).abs() < 1e-6);
+
+        assert_eq!(compiled.decorations.rounding, 8);
+        assert!((compiled.decorations.rounding_power.get() - 2.5).abs() < 1e-6);
+        assert_eq!(compiled.decorations.resize_grab_extent, 16);
+        assert_eq!(compiled.decorations.border.size, 2);
+        assert_eq!(compiled.decorations.border.gradient_angle_degrees, 90);
+        assert_eq!(compiled.decorations.shadow.radius, 12);
+        assert_eq!(compiled.decorations.shadow.offset_x, 2);
+        assert_eq!(compiled.decorations.shadow.offset_y, 6);
+        assert!((compiled.decorations.shadow.power.get() - 3.0).abs() < 1e-6);
+
+        assert!(compiled.effects.blur.enabled);
+        assert_eq!(compiled.effects.blur.radius, 16);
+        assert_eq!(compiled.effects.blur.passes, 3);
+        assert_eq!(compiled.effects.opacity.active_alpha, 245);
+        assert_eq!(compiled.effects.opacity.inactive_alpha, 210);
+        assert_eq!(compiled.effects.opacity.inactive_dim, 20);
+
+        let windows_anim = compiled.animations.node(AnimationNode::Windows);
+        assert!(windows_anim.enabled());
+        assert_eq!(windows_anim.speed(), 3.0);
+        assert_eq!(windows_anim.style(), AnimationStyle::Popin { percent: 80 });
+        assert_eq!(compiled.animations.workspace().style(), AnimationStyle::Slide { edge: None });
+
+        assert_eq!(compiled.bindings.len(), 3);
+        assert_eq!(compiled.mouse_bindings.len(), 2);
+        assert_eq!(compiled.gesture_bindings.len(), 2);
+        assert_eq!(compiled.gesture_bindings[0].fingers, 3);
+        assert_eq!(compiled.gesture_bindings[0].direction, SwipeDirection::Left);
+        assert_eq!(compiled.gesture_bindings[1].fingers, 4);
+        assert_eq!(compiled.gesture_bindings[1].direction, SwipeDirection::Up);
+
+        assert_eq!(
+            compiled.output_scale("DP-1"),
+            Some(OutputScaleSetting::Fixed(FractionalScale::try_from_f64(1.5).unwrap()))
+        );
+        assert_eq!(compiled.output_scale("eDP-1"), Some(OutputScaleSetting::Auto));
+        assert!(compiled.output_allows_tearing("DP-1"));
+        assert!(!compiled.output_allows_tearing("eDP-1"));
+        assert_eq!(compiled.output_vrr_entry("DP-1"), Some(VrrMode::On));
+        assert_eq!(compiled.output_vrr_entry("eDP-1"), Some(VrrMode::Off));
+
+        let dp1_color = compiled.output_color("DP-1");
+        assert_eq!(dp1_color.tf, OutputColorTransfer::Srgb);
+        assert_eq!(dp1_color.primaries, OutputColorPrimaries::Edid);
+        assert_eq!(dp1_color.mode, OutputColorMode::Hdr);
+        assert_eq!(dp1_color.sdr_white, 203.0);
+        assert!(dp1_color.sdr_white_explicit);
+        assert_eq!(dp1_color.bitdepth, 10);
+        assert_eq!(dp1_color.min_luminance, Some(0.05));
+        assert_eq!(dp1_color.max_luminance, Some(1000.0));
+        assert_eq!(dp1_color.max_fall, Some(400.0));
+
+        assert!(compiled.idle.before_sleep.is_some());
+        assert!(compiled.idle.after_sleep.is_some());
+        assert!(compiled.idle.on_lock.is_some());
+        assert!(compiled.idle.on_unlock.is_some());
+        assert_eq!(compiled.idle.timeouts.len(), 2);
+        assert_eq!(compiled.idle.timeouts[0].timeout_secs, 180);
+        assert!(compiled.idle.timeouts[0].ignore_inhibitors);
+        assert!(compiled.idle.timeouts[0].on_resume.is_some());
+        assert_eq!(compiled.idle.timeouts[1].timeout_secs, 600);
+        assert!(!compiled.idle.timeouts[1].ignore_inhibitors);
+        assert!(compiled.idle.timeouts[1].on_resume.is_none());
+
+        assert_eq!(compiled.input.touchpad.tap, Some(false));
+        assert_eq!(compiled.input.touchpad.tap_button_map, Some(TapButtonMapConfig::Lmr));
+        assert_eq!(compiled.input.mouse.scroll_button, Some(274));
+        assert_eq!(compiled.input.devices.len(), 1);
+        assert_eq!(compiled.input.devices[0].match_rule.name.as_deref(), Some("TrackPoint"));
+
+        assert_eq!(compiled.seats.len(), 1);
+        assert_eq!(compiled.seats[0].name, "seat1");
+        assert_eq!(compiled.seats[0].devices.len(), 2);
+        assert_eq!(compiled.seats[0].devices[0].name.as_deref(), Some("Keychron K2"));
+        assert_eq!(compiled.seats[0].devices[0].sysname.as_deref(), Some("event3"));
+        assert_eq!(
+            compiled.seats[0].devices[1].id_path.as_deref(),
+            Some("pci-0000:00:14.0-usb-0:1")
+        );
     }
 }
