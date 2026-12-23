@@ -851,6 +851,7 @@ mod tests {
 
     fn sample_snapshot() -> TelemetrySnapshot {
         TelemetrySnapshot {
+            cpu_model: "AMD Ryzen 9".to_string(),
             cpu_pct: 42.5,
             ram_pct: 61.0,
             ram_used_gb: 9.8,
@@ -882,12 +883,14 @@ mod tests {
                     name: "firefox".to_string(),
                     cpu_pct: 18.4,
                     mem_pct: 12.1,
+                    rss_bytes: 512 * 1024 * 1024,
                 },
                 ProcessEntry {
                     pid: 2048,
                     name: "rustc".to_string(),
                     cpu_pct: 12.0,
                     mem_pct: 8.5,
+                    rss_bytes: 256 * 1024 * 1024,
                 },
             ],
         }

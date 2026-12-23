@@ -73,7 +73,14 @@ struct StderrLogger {
 
 impl log::Log for StderrLogger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
-        metadata.level() <= self.max_level
+        if metadata.level() > self.max_level {
+            return false;
+        }
+        if self.max_level <= log::LevelFilter::Info && !metadata.target().starts_with("tema_shell")
+        {
+            return metadata.level() <= log::LevelFilter::Warn;
+        }
+        true
     }
 
     fn log(&self, record: &log::Record) {

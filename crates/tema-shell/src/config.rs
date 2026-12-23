@@ -123,7 +123,7 @@ pub struct ThemeConfig {
 
 impl ThemeConfig {
     pub fn from_preset(preset: ThemePreset) -> Self {
-        let font = "JetBrains Mono Nerd Font".to_string();
+        let font = "JetBrainsMono Nerd Font".to_string();
         match preset {
             ThemePreset::ClearNavy => Self {
                 preset,
@@ -198,12 +198,25 @@ pub struct OutputOverride {
     pub bar_height: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AnimationStyle {
+    #[default]
+    Smooth,
+    Spring,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AnimationsConfig {
+    pub style: AnimationStyle,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ShellConfig {
     pub bar: BarConfig,
     pub theme: ThemeConfig,
     pub wallpaper: WallpaperMode,
     pub outputs: Vec<OutputOverride>,
+    pub animations: AnimationsConfig,
 }
 
 impl ShellConfig {
@@ -311,6 +324,7 @@ pub fn parse_kdl(source: &str) -> Result<ShellConfig, ConfigError> {
             "theme" => parse_theme_node(node, &mut config.theme)?,
             "wallpaper" => config.wallpaper = parse_wallpaper_node(node)?,
             "output" => config.outputs.push(parse_output_node(node)?),
+            "animations" => parse_animations_node(node, &mut config.animations)?,
             _ => {
                 return Err(ConfigError::InvalidValue {
                     field: node.name().value().to_string(),
@@ -1021,6 +1035,38 @@ fn parse_output_node(node: &KdlNode) -> Result<OutputOverride, ConfigError> {
     Ok(OutputOverride { name: name.to_string(), bar_position, bar_height })
 }
 
+fn parse_animations_node(
+    node: &KdlNode,
+    animations: &mut AnimationsConfig,
+) -> Result<(), ConfigError> {
+    ensure_no_children(node, "animations")?;
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid("animations", "unexpected positional argument"));
+        };
+        match normalize_key(prop.value()).as_str() {
+            "style" => {
+                let s = expect_string("animations.style", entry.value())?;
+                match s.trim().to_ascii_lowercase().as_str() {
+                    "smooth" => animations.style = AnimationStyle::Smooth,
+                    "spring" => animations.style = AnimationStyle::Spring,
+                    _ => {
+                        log::warn!("unknown animations.style `{s}`, keeping `smooth`");
+                        animations.style = AnimationStyle::Smooth;
+                    }
+                }
+            }
+            other => {
+                return Err(invalid(
+                    format!("animations.{other}"),
+                    format!("unknown property `{}`", prop.value()),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use {
@@ -1047,7 +1093,8 @@ mod tests {
         let cfg = ShellConfig::default();
 
         assert_eq!(cfg.theme.preset, ThemePreset::ClearNavy);
-        assert_eq!(cfg.theme.font, "JetBrains Mono Nerd Font");
+        assert_eq!(cfg.theme.font, "JetBrainsMono Nerd Font");
+        assert_eq!(cfg.animations.style, AnimationStyle::Smooth);
         assert_eq!(cfg.theme.background, Rgba::rgb(0x14, 0x19, 0x23));
         assert_eq!(cfg.theme.surface, Rgba::rgb(0x1D, 0x25, 0x34));
         assert_eq!(cfg.theme.accent, Rgba::rgb(0x2E, 0x3E, 0x59));
@@ -1295,5 +1342,20 @@ mod tests {
 
         let missing_path = r#"wallpaper mode="image""#;
         assert!(matches!(parse_kdl(missing_path), Err(ConfigError::InvalidValue { .. })));
+    }
+
+    #[test]
+    fn config_parses_animations_style_smooth_and_spring() {
+        assert_eq!(ShellConfig::default().animations.style, AnimationStyle::Smooth);
+
+        let smooth_cfg = parse_kdl(r#"animations style="smooth""#).expect("smooth KDL");
+        assert_eq!(smooth_cfg.animations.style, AnimationStyle::Smooth);
+
+        let spring_cfg = parse_kdl(r#"animations style="spring""#).expect("spring KDL");
+        assert_eq!(spring_cfg.animations.style, AnimationStyle::Spring);
+
+        let unknown_cfg =
+            parse_kdl(r#"animations style="elastic""#).expect("unknown style falls back");
+        assert_eq!(unknown_cfg.animations.style, AnimationStyle::Smooth);
     }
 }

@@ -46,6 +46,7 @@ pub struct ProcessEntry {
     pub name: String,
     pub cpu_pct: f32,
     pub mem_pct: f32,
+    pub rss_bytes: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -66,6 +67,7 @@ pub struct MountMetrics {
 
 #[derive(Clone, Debug, Default)]
 pub struct TelemetrySnapshot {
+    pub cpu_model: String,
     pub cpu_pct: f32,
     pub ram_pct: f32,
     pub ram_used_gb: f32,
@@ -272,6 +274,19 @@ pub fn format_rate_bps(bps: u64) -> String {
     }
 }
 
+/// Format byte counts concisely as `"0 MB"`, `"{mb} MB"` (`< 1024 MiB`), or `"{gb:.1} GB"`.
+pub fn format_bytes_mb_gb(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0 MB".to_string();
+    }
+    if bytes < 1024 * MIB_BYTES {
+        let mb = ((bytes as f64 / MIB_BYTES as f64).round() as u64).max(1);
+        format!("{mb} MB")
+    } else {
+        format!("{:.1} GB", bytes as f64 / GIB_BYTES)
+    }
+}
+
 /// Format uptime seconds concisely (e.g. `"6h 14m"`).
 pub fn format_uptime(secs: u64) -> String {
     let days = secs / 86_400;
@@ -307,6 +322,7 @@ impl Default for TelemetryCollector {
 impl TelemetryCollector {
     pub fn new() -> Self {
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+        let snapshot = TelemetrySnapshot { cpu_model: detect_cpu_model(), ..Default::default() };
         Self {
             full_mode: false,
             process_sort: ProcessSort::default(),
@@ -315,7 +331,7 @@ impl TelemetryCollector {
             prev_per_core: Vec::new(),
             prev_net: None,
             prev_proc_ticks: HashMap::new(),
-            snapshot: TelemetrySnapshot::default(),
+            snapshot,
         }
     }
 
@@ -464,14 +480,14 @@ impl TelemetryCollector {
                 0.0
             };
 
+            let rss_bytes = rss_pages.saturating_mul(self.page_size_bytes);
             let mem_pct = if ram_total_bytes > 0 {
-                let rss_bytes = rss_pages.saturating_mul(self.page_size_bytes);
                 ((rss_bytes as f64 / ram_total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32
             } else {
                 0.0
             };
 
-            entries.push(ProcessEntry { pid, name, cpu_pct, mem_pct });
+            entries.push(ProcessEntry { pid, name, cpu_pct, mem_pct, rss_bytes });
         }
 
         self.prev_proc_ticks = next_ticks;
@@ -553,7 +569,70 @@ fn read_cpu_temp() -> Option<f32> {
     None
 }
 
+fn read_device_tree_model() -> Option<String> {
+    let raw = fs::read_to_string("/proc/device-tree/model").ok()?;
+    let trimmed = raw.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn clean_cpu_model(raw: &str) -> String {
+    let without_marks = raw
+        .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace())
+        .replace("(R)", "")
+        .replace("(r)", "")
+        .replace("(TM)", "")
+        .replace("(tm)", "");
+    let cleaned: Vec<&str> = without_marks
+        .split_whitespace()
+        .filter(|&tok| tok != "CPU")
+        .collect();
+    if cleaned.is_empty() {
+        "CPU".to_string()
+    } else {
+        cleaned.join(" ")
+    }
+}
+
+fn detect_cpu_model() -> String {
+    if let Some(model) = read_device_tree_model() {
+        return clean_cpu_model(&model);
+    }
+    if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo") {
+        for line in cpuinfo.lines() {
+            let Some((key, val)) = line.split_once(':') else {
+                continue;
+            };
+            if key.trim() == "model name" {
+                let cleaned = clean_cpu_model(val);
+                if cleaned != "CPU" {
+                    return cleaned;
+                }
+            }
+        }
+    }
+    "CPU".to_string()
+}
+
+fn detect_apple_gpu_name_from_model(model: &str) -> Option<String> {
+    let trimmed = model.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    if trimmed.is_empty() || !trimmed.to_ascii_lowercase().contains("apple") {
+        return None;
+    }
+    if trimmed.ends_with("GPU") {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("{trimmed} GPU"))
+    }
+}
+
 fn read_gpu_metrics() -> Option<GpuMetrics> {
+    let apple_name = read_device_tree_model().and_then(|m| detect_apple_gpu_name_from_model(&m));
+    let mut fallback_driver: Option<String> = None;
+
     for card_dir in sorted_dir_entries(Path::new("/sys/class/drm")) {
         let Some(card_name) = card_dir.file_name().and_then(|s| s.to_str()) else {
             continue;
@@ -593,22 +672,44 @@ fn read_gpu_metrics() -> Option<GpuMetrics> {
             }
         }
 
+        let driver = read_uevent_driver(&dev_dir.join("uevent"));
+
         if busy_pct.is_none()
             && vram_used_mb.is_none()
             && vram_total_mb.is_none()
             && temp_c.is_none()
         {
+            if fallback_driver.is_none() {
+                fallback_driver = hwmon_name.or(driver);
+            }
             continue;
         }
 
         let name = hwmon_name
-            .or_else(|| read_uevent_driver(&dev_dir.join("uevent")))
+            .or(driver)
             .unwrap_or_else(|| card_name.to_string());
 
         return Some(GpuMetrics { name, busy_pct, temp_c, vram_used_mb, vram_total_mb });
     }
 
-    None
+    let fallback_name = match (fallback_driver.as_deref(), apple_name) {
+        (Some(drv), Some(apple))
+            if drv.eq_ignore_ascii_case("asahi") || drv.eq_ignore_ascii_case("apple") =>
+        {
+            Some(apple)
+        }
+        (Some(_), _) => fallback_driver,
+        (None, Some(apple)) => Some(apple),
+        (None, None) => None,
+    };
+
+    fallback_name.map(|name| GpuMetrics {
+        name,
+        busy_pct: None,
+        temp_c: None,
+        vram_used_mb: None,
+        vram_total_mb: None,
+    })
 }
 
 fn read_uevent_driver(path: &Path) -> Option<String> {
@@ -624,18 +725,25 @@ fn read_uevent_driver(path: &Path) -> Option<String> {
     None
 }
 
+/// Deduplicate mount entries sharing the same `(fs_id, total_blocks)` key, preserving first occurrence.
+pub fn dedup_mounts(raw: Vec<(u64, u64, MountMetrics)>) -> Vec<MountMetrics> {
+    let mut seen = HashSet::new();
+    let mut mounts = Vec::with_capacity(raw.len());
+    for (fs_id, total_blocks, mount) in raw {
+        if seen.insert((fs_id, total_blocks)) {
+            mounts.push(mount);
+        }
+    }
+    mounts
+}
+
 fn read_mounts() -> Vec<MountMetrics> {
-    let mut mounts = Vec::new();
-    let mut seen_devs = HashSet::new();
+    let mut raw = Vec::new();
 
     for path in ["/", "/home"] {
         let Ok(meta) = fs::metadata(path) else {
             continue;
         };
-        let dev = meta.dev();
-        if !seen_devs.insert(dev) {
-            continue;
-        }
         let Ok(c_path) = CString::new(path) else {
             continue;
         };
@@ -644,19 +752,25 @@ fn read_mounts() -> Vec<MountMetrics> {
         if rc != 0 {
             continue;
         }
+        let fs_id = if st.f_fsid != 0 { st.f_fsid as u64 } else { meta.dev() };
         let bsize = if st.f_frsize > 0 { st.f_frsize } else { st.f_bsize } as u64;
-        let total_bytes = (st.f_blocks as u64).saturating_mul(bsize);
-        let used_bytes = (st.f_blocks as u64)
+        let total_blocks = st.f_blocks as u64;
+        let total_bytes = total_blocks.saturating_mul(bsize);
+        let used_bytes = total_blocks
             .saturating_sub(st.f_bfree as u64)
             .saturating_mul(bsize);
-        mounts.push(MountMetrics {
-            mount_point: path.to_string(),
-            used_gb: (used_bytes as f64 / GIB_BYTES) as f32,
-            total_gb: (total_bytes as f64 / GIB_BYTES) as f32,
-        });
+        raw.push((
+            fs_id,
+            total_blocks,
+            MountMetrics {
+                mount_point: path.to_string(),
+                used_gb: (used_bytes as f64 / GIB_BYTES) as f32,
+                total_gb: (total_bytes as f64 / GIB_BYTES) as f32,
+            },
+        ));
     }
 
-    mounts
+    dedup_mounts(raw)
 }
 
 #[cfg(test)]
@@ -787,5 +901,48 @@ Inter-|   Receive                                                |  Transmit
         assert!(cleared.mounts.is_empty());
         assert!(cleared.gpu.is_none());
         assert_eq!(cleared.uptime_secs, 0);
+    }
+
+    #[test]
+    fn telemetry_formats_mb_gb_and_dedups_identical_mounts() {
+        assert_eq!(format_bytes_mb_gb(0), "0 MB");
+        assert_eq!(format_bytes_mb_gb(1024), "1 MB");
+        assert_eq!(format_bytes_mb_gb(512 * 1024), "1 MB");
+        assert_eq!(format_bytes_mb_gb(256 * MIB_BYTES), "256 MB");
+        assert_eq!(format_bytes_mb_gb(1023 * MIB_BYTES), "1023 MB");
+        assert_eq!(format_bytes_mb_gb(1024 * MIB_BYTES), "1.0 GB");
+        assert_eq!(format_bytes_mb_gb(2560 * MIB_BYTES), "2.5 GB");
+
+        let root = MountMetrics { mount_point: "/".to_string(), used_gb: 42.0, total_gb: 256.0 };
+        let home_btrfs = MountMetrics {
+            mount_point: "/home".to_string(),
+            used_gb: 42.0,
+            total_gb: 256.0,
+        };
+        let deduped =
+            dedup_mounts(vec![(0xABCD, 1_000_000, root.clone()), (0xABCD, 1_000_000, home_btrfs)]);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].mount_point, "/");
+
+        let home_separate = MountMetrics {
+            mount_point: "/home".to_string(),
+            used_gb: 100.0,
+            total_gb: 512.0,
+        };
+        let kept = dedup_mounts(vec![(11, 1_000_000, root), (22, 1_000_000, home_separate)]);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].mount_point, "/");
+        assert_eq!(kept[1].mount_point, "/home");
+
+        assert_eq!(
+            clean_cpu_model("Intel(R) Core(TM) i7-12700K CPU @ 3.60GHz"),
+            "Intel Core i7-12700K @ 3.60GHz"
+        );
+        assert_eq!(clean_cpu_model("Apple M4\0"), "Apple M4");
+        assert_eq!(
+            detect_apple_gpu_name_from_model("Apple M4\0"),
+            Some("Apple M4 GPU".to_string())
+        );
+        assert_eq!(detect_apple_gpu_name_from_model("AMD Ryzen 9"), None);
     }
 }

@@ -9,6 +9,14 @@ const ATLAS_GUTTER_PX: u32 = 1;
 const DEFAULT_ATLAS_WIDTH: u32 = 1024;
 const DEFAULT_ATLAS_HEIGHT: u32 = 1024;
 const LINE_HEIGHT_FACTOR: f32 = 1.25;
+const FALLBACK_FONT_FAMILIES: &[&str] = &[
+    "JetBrainsMono Nerd Font",
+    "JetBrains Mono",
+    "Adwaita Mono",
+    "DejaVu Sans Mono",
+    "Adwaita Sans",
+    "Cantarell",
+];
 
 /// Bounding rectangle of atlas pixels modified since the last upload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -289,6 +297,57 @@ fn premultiply_rgba([r, g, b, a]: [u8; 4]) -> [u8; 4] {
     [pr, pg, pb, a]
 }
 
+fn is_generic_family(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("sans-serif")
+        || trimmed.eq_ignore_ascii_case("serif")
+        || trimmed.eq_ignore_ascii_case("monospace")
+        || trimmed.eq_ignore_ascii_case("cursive")
+        || trimmed.eq_ignore_ascii_case("fantasy")
+}
+
+fn strip_ascii_whitespace(s: &str) -> String {
+    s.chars().filter(|c| !c.is_ascii_whitespace()).collect()
+}
+
+fn resolve_family_from_iter<'a>(requested: &str, faces: impl Iterator<Item = &'a str>) -> String {
+    let trimmed = requested.trim();
+    if is_generic_family(trimmed) {
+        return trimmed.to_string();
+    }
+
+    let normalized = strip_ascii_whitespace(trimmed);
+    let mut space_match: Option<String> = None;
+    let mut fallback_matches: [Option<String>; 6] = Default::default();
+
+    for name in faces {
+        if name.eq_ignore_ascii_case(trimmed) {
+            return name.to_string();
+        }
+        if space_match.is_none()
+            && !normalized.is_empty()
+            && strip_ascii_whitespace(name).eq_ignore_ascii_case(&normalized)
+        {
+            space_match = Some(name.to_string());
+        }
+        for (idx, candidate) in FALLBACK_FONT_FAMILIES.iter().enumerate() {
+            if fallback_matches[idx].is_none() && name.eq_ignore_ascii_case(candidate) {
+                fallback_matches[idx] = Some(name.to_string());
+            }
+        }
+    }
+
+    if let Some(matched) = space_match {
+        return matched;
+    }
+
+    for found in fallback_matches.into_iter().flatten() {
+        return found;
+    }
+
+    "monospace".to_string()
+}
+
 fn family_from_name(name: &str) -> Family<'_> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("sans-serif") {
@@ -311,6 +370,7 @@ pub struct TextEngine {
     font_system: FontSystem,
     swash_cache: SwashCache,
     atlas: GlyphAtlas,
+    resolved_families: HashMap<String, String>,
 }
 
 impl TextEngine {
@@ -320,7 +380,28 @@ impl TextEngine {
             font_system: FontSystem::new(),
             swash_cache: SwashCache::new(),
             atlas: GlyphAtlas::new(DEFAULT_ATLAS_WIDTH, DEFAULT_ATLAS_HEIGHT),
+            resolved_families: HashMap::new(),
         }
+    }
+
+    fn resolve_family(&mut self, font_family: &str) -> String {
+        let trimmed = font_family.trim();
+        if is_generic_family(trimmed) {
+            return trimmed.to_string();
+        }
+        if let Some(cached) = self.resolved_families.get(trimmed) {
+            return cached.clone();
+        }
+        let resolved = resolve_family_from_iter(
+            trimmed,
+            self.font_system
+                .db()
+                .faces()
+                .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str())),
+        );
+        self.resolved_families
+            .insert(trimmed.to_string(), resolved.clone());
+        resolved
     }
 
     /// Shape and rasterize `text` at `font_size_px` into cached atlas quads.
@@ -336,11 +417,12 @@ impl TextEngine {
             return ShapedText { width: 0.0, height: 0.0, quads: Vec::new() };
         }
 
+        let resolved_family = self.resolve_family(font_family);
         let metrics = Metrics::new(font_size_px, font_size_px * LINE_HEIGHT_FACTOR);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         buffer.set_size(max_width, None);
 
-        let mut attrs = Attrs::new().family(family_from_name(font_family));
+        let mut attrs = Attrs::new().family(family_from_name(&resolved_family));
         if bold {
             attrs = attrs.weight(Weight::BOLD);
         }
@@ -550,5 +632,49 @@ mod tests {
         }
 
         assert!(engine.atlas_mut().take_dirty().is_some());
+    }
+
+    #[test]
+    fn text_engine_normalizes_spaced_font_family_names() {
+        let faces = ["JetBrainsMono Nerd Font", "Adwaita Mono", "Cantarell"];
+        assert_eq!(
+            resolve_family_from_iter("JetBrains Mono Nerd Font", faces.iter().copied()),
+            "JetBrainsMono Nerd Font"
+        );
+        assert_eq!(
+            resolve_family_from_iter("jetbrainsmono nerd font", faces.iter().copied()),
+            "JetBrainsMono Nerd Font"
+        );
+        assert_eq!(resolve_family_from_iter("sans-serif", faces.iter().copied()), "sans-serif");
+        assert_eq!(
+            resolve_family_from_iter("Unknown Font", faces.iter().copied()),
+            "JetBrainsMono Nerd Font"
+        );
+        assert_eq!(
+            resolve_family_from_iter("Unknown Font", ["Adwaita Mono"].into_iter()),
+            "Adwaita Mono"
+        );
+        assert_eq!(resolve_family_from_iter("Unknown Font", std::iter::empty()), "monospace");
+
+        let mut engine = TextEngine::new();
+        assert_eq!(engine.resolve_family("monospace"), "monospace");
+        assert!(engine.resolved_families.is_empty());
+
+        let spaced_family = engine
+            .font_system
+            .db()
+            .faces()
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+            .find(|name| name.contains(' '));
+        if let Some(expected) = spaced_family {
+            let collapsed = strip_ascii_whitespace(&expected);
+            let resolved = engine.resolve_family(&collapsed);
+            assert_eq!(strip_ascii_whitespace(&resolved), collapsed);
+            assert_eq!(engine.resolved_families.get(&collapsed), Some(&resolved));
+        }
+
+        let shaped = engine.shape_line("Hello", "NonExistentTemaFont", 14.0, false, None);
+        assert!(shaped.width > 0.0);
+        assert!(engine.resolved_families.contains_key("NonExistentTemaFont"));
     }
 }
