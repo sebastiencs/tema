@@ -70,10 +70,12 @@ pub enum DmabufFeedbackError {
     Memfd(#[source] io::Error),
 }
 
-/// `dev_t` clients should allocate on. The render node wins; the primary node
-/// is only a fallback when the allocator fd is not a character device.
+/// `dev_t` clients should allocate on. The renderer's actual render node wins
+/// (needed on split display/render KMSRO devices where the GBM allocator fd is
+/// a display-only primary node); otherwise the allocator fd and finally the
+/// primary node are used as fallbacks.
 pub fn render_dev_t(drm: &Drm) -> Option<libc::dev_t> {
-    advertised_dev_t(drm.allocator_fd().as_raw_fd(), drm.devnum())
+    advertised_dev_t(drm.render_node_dev(), drm.allocator_fd().as_raw_fd(), drm.devnum())
 }
 
 /// Devices that can both name a `dev_t` and sample at least one format.
@@ -204,8 +206,14 @@ fn encode_pairs(pairs: &[(u32, u64)]) -> Vec<u8> {
     bytes
 }
 
-fn advertised_dev_t(fd: libc::c_int, primary: Option<libc::dev_t>) -> Option<libc::dev_t> {
-    dev_t_of_fd(fd).or(primary)
+fn advertised_dev_t(
+    renderer_dev: Option<libc::dev_t>,
+    allocator_fd: libc::c_int,
+    primary: Option<libc::dev_t>,
+) -> Option<libc::dev_t> {
+    renderer_dev
+        .or_else(|| dev_t_of_fd(allocator_fd))
+        .or(primary)
 }
 
 fn dev_t_of_fd(fd: libc::c_int) -> Option<libc::dev_t> {
@@ -361,13 +369,23 @@ mod tests {
     #[test]
     fn advertised_dev_t_prefers_a_character_device() {
         let null = File::open("/dev/null").unwrap();
-        let rdev = advertised_dev_t(null.as_raw_fd(), Some(9)).unwrap();
+        let rdev = advertised_dev_t(None, null.as_raw_fd(), Some(9)).unwrap();
         assert_ne!(rdev, 9);
 
         let raw = unsafe { libc::memfd_create(c"tema-dev-t".as_ptr(), libc::MFD_CLOEXEC) };
         assert!(raw >= 0);
         let memfd = unsafe { OwnedFd::from_raw_fd(raw) };
-        assert_eq!(advertised_dev_t(memfd.as_raw_fd(), Some(9)), Some(9));
-        assert_eq!(advertised_dev_t(memfd.as_raw_fd(), None), None);
+        assert_eq!(advertised_dev_t(None, memfd.as_raw_fd(), Some(9)), Some(9));
+        assert_eq!(advertised_dev_t(None, memfd.as_raw_fd(), None), None);
+    }
+
+    #[test]
+    fn advertised_dev_t_prefers_renderer_render_node_over_primary_allocator_fd() {
+        let null = File::open("/dev/null").unwrap();
+        let null_rdev = dev_t_of_fd(null.as_raw_fd()).unwrap();
+        let render_dev = nix::sys::stat::makedev(226, 128);
+
+        assert_eq!(advertised_dev_t(Some(render_dev), null.as_raw_fd(), Some(9)), Some(render_dev));
+        assert_eq!(advertised_dev_t(None, null.as_raw_fd(), Some(9)), Some(null_rdev));
     }
 }

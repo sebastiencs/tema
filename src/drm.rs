@@ -4694,6 +4694,11 @@ impl Drm {
         self.device.devnum()
     }
 
+    /// DRM render node `dev_t` reported by the active renderer, if any.
+    pub fn render_node_dev(&self) -> Option<libc::dev_t> {
+        self.renderer.render_node_dev()
+    }
+
     pub(crate) fn take_scanout_feedback_dirty(&mut self) -> bool {
         let dirty = self.scanout_feedback_dirty;
         self.scanout_feedback_dirty = false;
