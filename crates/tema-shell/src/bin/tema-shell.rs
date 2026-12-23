@@ -435,6 +435,7 @@ fn present_bar(
             config,
             &bar_cfg,
             output_label,
+            &tema_shell::ipc::TemaState::default(),
             phys_w as f32,
             phys_h as f32,
             scale,
