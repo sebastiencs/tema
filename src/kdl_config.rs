@@ -7,17 +7,24 @@ use {
     kdl::{KdlDocument, KdlNode, KdlValue},
 };
 
-use crate::config::{
-    BlurConfigFile, BorderDecorationConfigFile, ColorManagementConfigFile, ConfigFile,
-    DecorationsConfigFile, EffectsConfigFile, GeneralConfigFile, NightLightConfigFile,
-    OpacityConfigFile, SessionManagementConfigFile, ShadowDecorationConfigFile, TilingConfigFile,
-    TilingDragConfigFile, XwaylandConfigFile,
+use crate::{
+    animation_config::{AnimationNodeFile, AnimationsConfigFile, BezierFile},
+    config::{
+        AccelProfileConfig, BlurConfigFile, BorderDecorationConfigFile, ClickMethodConfig,
+        ColorManagementConfigFile, ConfigFile, DecorationsConfigFile, DeviceMatchFile,
+        EffectsConfigFile, GeneralConfigFile, InputConfigFile, InputDeviceConfigFile,
+        NightLightConfigFile, OpacityConfigFile, OutputColorFile, OutputConfigFile,
+        OutputScaleSettingFile, PointerDeviceConfigFile, ScrollMethodConfig, SeatConfigFile,
+        SessionManagementConfigFile, ShadowDecorationConfigFile, TapButtonMapConfig,
+        TilingConfigFile, TilingDragConfigFile, XwaylandConfigFile,
+    },
 };
 
 pub(crate) fn parse_config_file(input: &str) -> anyhow::Result<ConfigFile> {
     let doc = parse_doc(input)?;
     let mut config = ConfigFile::default();
     let mut seen_sections = BTreeSet::new();
+    let mut seen_outputs = BTreeSet::new();
 
     for node in doc.nodes() {
         let name = node.name().value();
@@ -62,11 +69,44 @@ pub(crate) fn parse_config_file(input: &str) -> anyhow::Result<ConfigFile> {
                 let children = require_block(node, "effects")?;
                 config.effects = parse_effects(children)?;
             }
+            "animations" => {
+                mark_seen(&mut seen_sections, name, "config")?;
+                let children = require_block(node, "animations")?;
+                config.animations = parse_animations_doc(children)?;
+            }
+            "output" => {
+                let connector = single_positional_string(node, "output")?;
+                mark_seen(&mut seen_outputs, &connector, "output")?;
+                let ctx = format!("output.{connector}");
+                let children = require_children(node, &ctx)?;
+                parse_output(children, &connector, &mut config.output)?;
+            }
+            "input" => {
+                mark_seen(&mut seen_sections, name, "config")?;
+                let children = require_block(node, "input")?;
+                config.input = parse_input(children)?;
+            }
+            "seat" => {
+                let seat_name = single_positional_string(node, "seat")?;
+                let seat_ctx = format!("seat.{seat_name}");
+                let devices = match node.children() {
+                    Some(children) => parse_seat_devices(children, &seat_ctx)?,
+                    None => Vec::new(),
+                };
+                config
+                    .seat
+                    .push(SeatConfigFile { name: seat_name, devices });
+            }
             other => bail!("unknown top-level config section `{other}`"),
         }
     }
 
     Ok(config)
+}
+
+pub(crate) fn parse_animations_config_file(input: &str) -> anyhow::Result<AnimationsConfigFile> {
+    let doc = parse_doc(input)?;
+    parse_animations_doc(&doc)
 }
 
 fn parse_doc(input: &str) -> anyhow::Result<KdlDocument> {
@@ -139,6 +179,18 @@ fn single_value<'a>(node: &'a KdlNode, ctx: &str) -> anyhow::Result<&'a KdlValue
         bail!("expected exactly 1 positional argument in `{ctx}`, got {}", args.len());
     }
     Ok(args[0])
+}
+
+fn single_positional_string(node: &KdlNode, ctx: &str) -> anyhow::Result<String> {
+    reject_properties(node, ctx)?;
+    let args = positional_values(node);
+    if args.len() != 1 {
+        bail!("expected exactly 1 positional argument in `{ctx}`, got {}", args.len());
+    }
+    args[0]
+        .as_string()
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("expected string in `{ctx}`"))
 }
 
 fn single_string(node: &KdlNode, ctx: &str) -> anyhow::Result<String> {
@@ -527,6 +579,352 @@ fn parse_opacity(doc: &KdlDocument) -> anyhow::Result<OpacityConfigFile> {
     Ok(out)
 }
 
+fn parse_animations_doc(doc: &KdlDocument) -> anyhow::Result<AnimationsConfigFile> {
+    let mut out = AnimationsConfigFile::default();
+    let mut seen_beziers = BTreeSet::new();
+    let mut seen_nodes = BTreeSet::new();
+
+    for node in doc.nodes() {
+        let name = node.name().value();
+        match name {
+            "bezier" => {
+                let ctx = "animations.bezier";
+                reject_properties(node, ctx)?;
+                reject_children(node, ctx)?;
+                let args = positional_values(node);
+                if args.len() != 5 {
+                    bail!(
+                        "expected 5 positional arguments (<name> x1 y1 x2 y2) in `{ctx}`, got {}",
+                        args.len()
+                    );
+                }
+                let bezier_name = args[0]
+                    .as_string()
+                    .ok_or_else(|| anyhow::anyhow!("expected string bezier name in `{ctx}`"))?
+                    .to_string();
+                mark_seen(&mut seen_beziers, &bezier_name, ctx)?;
+                let x1 = value_as_f64(args[1], ctx)?;
+                let y1 = value_as_f64(args[2], ctx)?;
+                let x2 = value_as_f64(args[3], ctx)?;
+                let y2 = value_as_f64(args[4], ctx)?;
+                out.bezier
+                    .insert(bezier_name, BezierFile { points: Some([x1, y1, x2, y2]) });
+            }
+            "global" | "windows" | "windows-in" | "windows-out" | "windows-move" | "fade"
+            | "fade-in" | "fade-out" | "workspaces" | "workspaces-in" | "workspaces-out" => {
+                mark_seen(&mut seen_nodes, name, "animations")?;
+                let parsed = parse_animation_node(node, &format!("animations.{name}"))?;
+                match name {
+                    "global" => out.global = Some(parsed),
+                    "windows" => out.windows = Some(parsed),
+                    "windows-in" => out.windows_in = Some(parsed),
+                    "windows-out" => out.windows_out = Some(parsed),
+                    "windows-move" => out.windows_move = Some(parsed),
+                    "fade" => out.fade = Some(parsed),
+                    "fade-in" => out.fade_in = Some(parsed),
+                    "fade-out" => out.fade_out = Some(parsed),
+                    "workspaces" => out.workspaces = Some(parsed),
+                    "workspaces-in" => out.workspaces_in = Some(parsed),
+                    "workspaces-out" => out.workspaces_out = Some(parsed),
+                    _ => unreachable!(),
+                }
+            }
+            other => bail!("unknown node `{other}` in `animations`"),
+        }
+    }
+
+    Ok(out)
+}
+
+fn parse_animation_node(node: &KdlNode, ctx: &str) -> anyhow::Result<AnimationNodeFile> {
+    reject_args(node, ctx)?;
+    let mut anim = AnimationNodeFile::default();
+    let mut seen_fields = BTreeSet::new();
+
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            continue;
+        };
+        let key = prop.value();
+        mark_seen(&mut seen_fields, key, ctx)?;
+        let field_ctx = format!("{ctx}.{key}");
+        let value = entry.value();
+        match key {
+            "enabled" => {
+                anim.enabled = Some(value.as_bool().ok_or_else(|| {
+                    anyhow::anyhow!("expected boolean (#true or #false) in `{field_ctx}`")
+                })?);
+            }
+            "speed" => {
+                anim.speed = Some(value_as_f64(value, &field_ctx)?);
+            }
+            "bezier" => {
+                anim.bezier = Some(
+                    value
+                        .as_string()
+                        .map(str::to_string)
+                        .ok_or_else(|| anyhow::anyhow!("expected string in `{field_ctx}`"))?,
+                );
+            }
+            "style" => {
+                anim.style = Some(
+                    value
+                        .as_string()
+                        .map(str::to_string)
+                        .ok_or_else(|| anyhow::anyhow!("expected string in `{field_ctx}`"))?,
+                );
+            }
+            other => bail!("unknown property `{other}` in `{ctx}`"),
+        }
+    }
+
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            let key = child.name().value();
+            let field_ctx = format!("{ctx}.{key}");
+            match key {
+                "enabled" => {
+                    mark_seen(&mut seen_fields, key, ctx)?;
+                    anim.enabled = Some(single_bool(child, &field_ctx)?);
+                }
+                "speed" => {
+                    mark_seen(&mut seen_fields, key, ctx)?;
+                    anim.speed = Some(single_f64(child, &field_ctx)?);
+                }
+                "bezier" => {
+                    mark_seen(&mut seen_fields, key, ctx)?;
+                    anim.bezier = Some(single_string(child, &field_ctx)?);
+                }
+                "style" => {
+                    mark_seen(&mut seen_fields, key, ctx)?;
+                    anim.style = Some(single_string(child, &field_ctx)?);
+                }
+                other => bail!("unknown node `{other}` in `{ctx}`"),
+            }
+        }
+    }
+
+    Ok(anim)
+}
+
+fn parse_output(
+    doc: &KdlDocument,
+    connector: &str,
+    out: &mut OutputConfigFile,
+) -> anyhow::Result<()> {
+    let parent_ctx = format!("output.{connector}");
+    let mut seen = BTreeSet::new();
+
+    for node in doc.nodes() {
+        let name = node.name().value();
+        let ctx = format!("{parent_ctx}.{name}");
+        mark_seen(&mut seen, name, &parent_ctx)?;
+        match name {
+            "scale" => {
+                let value = single_value(node, &ctx)?;
+                let scale = match value {
+                    KdlValue::String(s) => OutputScaleSettingFile::Text(s.clone()),
+                    KdlValue::Float(f) => OutputScaleSettingFile::Number(*f),
+                    KdlValue::Integer(i) => OutputScaleSettingFile::Number(*i as f64),
+                    _ => bail!("expected string or number in `{ctx}`"),
+                };
+                out.scales.insert(connector.to_string(), scale);
+            }
+            "tearing" => {
+                out.tearing
+                    .insert(connector.to_string(), single_bool(node, &ctx)?);
+            }
+            "vrr" => {
+                out.vrr
+                    .insert(connector.to_string(), single_string(node, &ctx)?);
+            }
+            "color" => {
+                let children = require_block(node, &ctx)?;
+                let color = parse_output_color(children, &ctx)?;
+                out.color.insert(connector.to_string(), color);
+            }
+            other => bail!("unknown node `{other}` in `{parent_ctx}`"),
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_output_color(doc: &KdlDocument, parent_ctx: &str) -> anyhow::Result<OutputColorFile> {
+    let mut out = OutputColorFile::default();
+    let mut seen = BTreeSet::new();
+
+    for node in doc.nodes() {
+        let name = node.name().value();
+        let ctx = format!("{parent_ctx}.{name}");
+        mark_seen(&mut seen, name, parent_ctx)?;
+        match name {
+            "tf" => out.tf = single_string(node, &ctx)?,
+            "primaries" => out.primaries = single_string(node, &ctx)?,
+            "mode" => out.mode = single_string(node, &ctx)?,
+            "sdr-white" => out.sdr_white = Some(single_f64(node, &ctx)?),
+            "bitdepth" => out.bitdepth = single_u8(node, &ctx)?,
+            "min-luminance" => out.min_luminance = Some(single_f64(node, &ctx)?),
+            "max-luminance" => out.max_luminance = Some(single_f64(node, &ctx)?),
+            "max-fall" => out.max_fall = Some(single_f64(node, &ctx)?),
+            other => bail!("unknown node `{other}` in `{parent_ctx}`"),
+        }
+    }
+
+    Ok(out)
+}
+
+fn parse_input(doc: &KdlDocument) -> anyhow::Result<InputConfigFile> {
+    let mut out = InputConfigFile::default();
+    let mut seen = BTreeSet::new();
+
+    for node in doc.nodes() {
+        let name = node.name().value();
+        match name {
+            "touchpad" => {
+                mark_seen(&mut seen, name, "input")?;
+                let children = require_block(node, "input.touchpad")?;
+                out.touchpad = parse_pointer_device_children(children, "input.touchpad")?;
+            }
+            "mouse" => {
+                mark_seen(&mut seen, name, "input")?;
+                let children = require_block(node, "input.mouse")?;
+                out.mouse = parse_pointer_device_children(children, "input.mouse")?;
+            }
+            "device" => {
+                let matched = parse_device_match_properties(node, "input.device")?;
+                let settings = match node.children() {
+                    Some(children) => parse_pointer_device_children(children, "input.device")?,
+                    None => PointerDeviceConfigFile::default(),
+                };
+                out.devices.push(InputDeviceConfigFile {
+                    name: matched.name,
+                    sysname: matched.sysname,
+                    id_path: matched.id_path,
+                    settings,
+                });
+            }
+            other => bail!("unknown node `{other}` in `input`"),
+        }
+    }
+
+    Ok(out)
+}
+
+fn parse_device_match_properties(node: &KdlNode, ctx: &str) -> anyhow::Result<DeviceMatchFile> {
+    reject_args(node, ctx)?;
+    let mut matched = DeviceMatchFile::default();
+    let mut seen_props = BTreeSet::new();
+
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            continue;
+        };
+        let key = prop.value();
+        mark_seen(&mut seen_props, key, ctx)?;
+        let value = entry
+            .value()
+            .as_string()
+            .map(str::to_string)
+            .ok_or_else(|| anyhow::anyhow!("expected string for property `{key}` in `{ctx}`"))?;
+        match key {
+            "name" => matched.name = Some(value),
+            "sysname" => matched.sysname = Some(value),
+            "id-path" => matched.id_path = Some(value),
+            other => bail!("unknown property `{other}` in `{ctx}`"),
+        }
+    }
+
+    Ok(matched)
+}
+
+fn parse_pointer_device_children(
+    doc: &KdlDocument,
+    parent_ctx: &str,
+) -> anyhow::Result<PointerDeviceConfigFile> {
+    let mut out = PointerDeviceConfigFile::default();
+    let mut seen = BTreeSet::new();
+
+    for node in doc.nodes() {
+        let name = node.name().value();
+        let ctx = format!("{parent_ctx}.{name}");
+        mark_seen(&mut seen, name, parent_ctx)?;
+        match name {
+            "tap" => out.tap = Some(single_bool(node, &ctx)?),
+            "tap-button-map" => {
+                let s = single_string(node, &ctx)?;
+                out.tap_button_map = Some(match s.as_str() {
+                    "lrm" => TapButtonMapConfig::Lrm,
+                    "lmr" => TapButtonMapConfig::Lmr,
+                    _ => bail!(
+                        "invalid tap-button-map `{s}` in `{ctx}`; expected \"lrm\" or \"lmr\""
+                    ),
+                });
+            }
+            "tap-and-drag" => out.tap_and_drag = Some(single_bool(node, &ctx)?),
+            "drag-lock" => out.drag_lock = Some(single_bool(node, &ctx)?),
+            "natural-scroll" => out.natural_scroll = Some(single_bool(node, &ctx)?),
+            "dwt" => out.dwt = Some(single_bool(node, &ctx)?),
+            "dwtp" => out.dwtp = Some(single_bool(node, &ctx)?),
+            "click-method" => {
+                let s = single_string(node, &ctx)?;
+                out.click_method = Some(match s.as_str() {
+                    "button-areas" => ClickMethodConfig::ButtonAreas,
+                    "clickfinger" => ClickMethodConfig::Clickfinger,
+                    _ => bail!(
+                        "invalid click-method `{s}` in `{ctx}`; expected \"button-areas\" or \"clickfinger\""
+                    ),
+                });
+            }
+            "scroll-method" => {
+                let s = single_string(node, &ctx)?;
+                out.scroll_method = Some(match s.as_str() {
+                    "no-scroll" => ScrollMethodConfig::NoScroll,
+                    "two-finger" => ScrollMethodConfig::TwoFinger,
+                    "edge" => ScrollMethodConfig::Edge,
+                    "on-button-down" => ScrollMethodConfig::OnButtonDown,
+                    _ => bail!(
+                        "invalid scroll-method `{s}` in `{ctx}`; expected \"no-scroll\", \"two-finger\", \"edge\", or \"on-button-down\""
+                    ),
+                });
+            }
+            "scroll-button" => out.scroll_button = Some(single_u32(node, &ctx)?),
+            "scroll-button-lock" => out.scroll_button_lock = Some(single_bool(node, &ctx)?),
+            "accel-speed" => out.accel_speed = Some(single_f64(node, &ctx)?),
+            "accel-profile" => {
+                let s = single_string(node, &ctx)?;
+                out.accel_profile = Some(match s.as_str() {
+                    "adaptive" => AccelProfileConfig::Adaptive,
+                    "flat" => AccelProfileConfig::Flat,
+                    _ => bail!(
+                        "invalid accel-profile `{s}` in `{ctx}`; expected \"adaptive\" or \"flat\""
+                    ),
+                });
+            }
+            "left-handed" => out.left_handed = Some(single_bool(node, &ctx)?),
+            "middle-emulation" => out.middle_emulation = Some(single_bool(node, &ctx)?),
+            other => bail!("unknown node `{other}` in `{parent_ctx}`"),
+        }
+    }
+
+    Ok(out)
+}
+
+fn parse_seat_devices(doc: &KdlDocument, parent_ctx: &str) -> anyhow::Result<Vec<DeviceMatchFile>> {
+    let mut devices = Vec::new();
+
+    for node in doc.nodes() {
+        let name = node.name().value();
+        if name != "device" {
+            bail!("unknown node `{name}` in `{parent_ctx}`; expected `device`");
+        }
+        let device_ctx = format!("{parent_ctx}.device");
+        reject_children(node, &device_ctx)?;
+        devices.push(parse_device_match_properties(node, &device_ctx)?);
+    }
+
+    Ok(devices)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -731,5 +1129,336 @@ mod tests {
         assert!(parse_config_file("tiling { drag {} \n drag {}; }").is_err());
         assert!(parse_config_file("effects { blur { passes 300; }; }").is_err());
         assert!(parse_config_file("night-light { night-brightness \"bright\"; }").is_err());
+    }
+
+    #[test]
+    fn parses_animations_with_properties_and_child_blocks_and_rejects_duplicates() {
+        let anim_kdl = r#"
+            bezier "easeOutQuint" 0.23 1 0.32 1
+            bezier "linear" 0 0 1 1
+
+            global enabled=#true speed=1 bezier="default" style="none"
+            windows enabled=#true {
+                speed 1.5
+                bezier "easeOutQuint"
+                style "popin 87%"
+            }
+            windows-in {
+                enabled #false
+                speed 4.1
+                bezier "easeOutQuint"
+                style "slide"
+            }
+            windows-out enabled=#true speed=1.49 bezier="linear" style="popin 87%"
+            windows-move enabled=#true speed=4 bezier="easeOutQuint"
+            fade enabled=#true speed=3.03 bezier="linear"
+            fade-in enabled=#true speed=1.73 bezier="linear"
+            fade-out enabled=#true speed=1.46 bezier="linear"
+            workspaces enabled=#true speed=1.94 bezier="linear" style="fade"
+            workspaces-in enabled=#true speed=1.21 bezier="linear" style="fade"
+            workspaces-out enabled=#true speed=1.94 bezier="linear" style="fade"
+        "#;
+
+        let standalone =
+            parse_animations_config_file(anim_kdl).expect("standalone animations doc should parse");
+        assert_eq!(
+            standalone.bezier.get("easeOutQuint").and_then(|b| b.points),
+            Some([0.23, 1.0, 0.32, 1.0])
+        );
+        assert_eq!(
+            standalone.bezier.get("linear").and_then(|b| b.points),
+            Some([0.0, 0.0, 1.0, 1.0])
+        );
+
+        let wrapped = format!("animations {{\n{anim_kdl}\n}}");
+        let parsed = parse_config_file(&wrapped).expect("animations section should parse");
+
+        let global = parsed.animations.global.as_ref().expect("global present");
+        assert_eq!(global.enabled, Some(true));
+        assert_eq!(global.speed, Some(1.0));
+        assert_eq!(global.bezier.as_deref(), Some("default"));
+        assert_eq!(global.style.as_deref(), Some("none"));
+
+        let windows = parsed.animations.windows.as_ref().expect("windows present");
+        assert_eq!(windows.enabled, Some(true));
+        assert_eq!(windows.speed, Some(1.5));
+        assert_eq!(windows.bezier.as_deref(), Some("easeOutQuint"));
+        assert_eq!(windows.style.as_deref(), Some("popin 87%"));
+
+        let windows_in = parsed.animations.windows_in.as_ref().expect("windows-in");
+        assert_eq!(windows_in.enabled, Some(false));
+        assert_eq!(windows_in.speed, Some(4.1));
+        assert_eq!(windows_in.style.as_deref(), Some("slide"));
+
+        assert_eq!(
+            parsed
+                .animations
+                .windows_move
+                .as_ref()
+                .and_then(|n| n.speed),
+            Some(4.0)
+        );
+        assert!(parsed.animations.windows_out.is_some());
+        assert!(parsed.animations.fade.is_some());
+        assert!(parsed.animations.fade_in.is_some());
+        assert!(parsed.animations.fade_out.is_some());
+        assert!(parsed.animations.workspaces.is_some());
+        assert!(parsed.animations.workspaces_in.is_some());
+        assert!(parsed.animations.workspaces_out.is_some());
+
+        // Duplicate bezier name
+        assert!(parse_animations_config_file("bezier \"a\" 0 0 1 1\nbezier \"a\" 0.1 0.2 0.3 0.4")
+            .is_err());
+        // Duplicate animation node
+        assert!(parse_animations_config_file("windows enabled=#true\nwindows speed=1.0").is_err());
+        // Same field specified as property and child node
+        assert!(parse_animations_config_file("windows enabled=#true { enabled #false; }").is_err());
+        // Duplicate child field
+        assert!(parse_animations_config_file("windows { speed 1; speed 2; }").is_err());
+        // Duplicate property on animation node
+        assert!(parse_animations_config_file("windows enabled=#true enabled=#false").is_err());
+        // Unknown property / child / node / bezier errors
+        assert!(parse_animations_config_file("windows unknown=1").is_err());
+        assert!(parse_animations_config_file("windows { unknown 1; }").is_err());
+        assert!(parse_animations_config_file("unknown-anim enabled=#true").is_err());
+        assert!(parse_animations_config_file("windows \"extra\"").is_err());
+        assert!(parse_animations_config_file("bezier \"a\" 0 0 1").is_err());
+        assert!(parse_animations_config_file("bezier \"a\" 0 0 1 \"bad\"").is_err());
+        assert!(parse_animations_config_file("bezier \"a\" 0 0 1 1 prop=1").is_err());
+        assert!(parse_animations_config_file("bezier \"a\" 0 0 1 1 { x 1; }").is_err());
+        // Duplicate top-level animations section
+        assert!(parse_config_file("animations {}\nanimations {}").is_err());
+    }
+
+    #[test]
+    fn parses_repeatable_outputs_and_rejects_duplicate_connector_names() {
+        let kdl = r#"
+            output "DP-1" {
+                scale 1.5
+                tearing #true
+                vrr "auto"
+                color {
+                    tf "srgb"
+                    primaries "edid"
+                    mode "hdr"
+                    sdr-white 203
+                    bitdepth 10
+                    min-luminance 0
+                    max-luminance 1000
+                    max-fall 400.5
+                }
+            }
+
+            output "eDP-1" {
+                scale "auto"
+                tearing #false
+                vrr "off"
+                color {
+                    mode "sdr"
+                }
+            }
+
+            output "HDMI-A-1" {
+                scale 2
+            }
+        "#;
+
+        let parsed = parse_config_file(kdl).expect("outputs should parse");
+        assert!(matches!(
+            parsed.output.scales.get("DP-1"),
+            Some(OutputScaleSettingFile::Number(n)) if (*n - 1.5).abs() < f64::EPSILON
+        ));
+        assert!(matches!(
+            parsed.output.scales.get("eDP-1"),
+            Some(OutputScaleSettingFile::Text(s)) if s == "auto"
+        ));
+        assert!(matches!(
+            parsed.output.scales.get("HDMI-A-1"),
+            Some(OutputScaleSettingFile::Number(n)) if (*n - 2.0).abs() < f64::EPSILON
+        ));
+        assert_eq!(parsed.output.tearing.get("DP-1"), Some(&true));
+        assert_eq!(parsed.output.tearing.get("eDP-1"), Some(&false));
+        assert_eq!(parsed.output.vrr.get("DP-1").map(String::as_str), Some("auto"));
+        assert_eq!(parsed.output.vrr.get("eDP-1").map(String::as_str), Some("off"));
+
+        let dp1_color = parsed.output.color.get("DP-1").expect("DP-1 color present");
+        assert_eq!(dp1_color.tf, "srgb");
+        assert_eq!(dp1_color.primaries, "edid");
+        assert_eq!(dp1_color.mode, "hdr");
+        assert_eq!(dp1_color.sdr_white, Some(203.0));
+        assert_eq!(dp1_color.bitdepth, 10);
+        assert_eq!(dp1_color.min_luminance, Some(0.0));
+        assert_eq!(dp1_color.max_luminance, Some(1000.0));
+        assert_eq!(dp1_color.max_fall, Some(400.5));
+
+        let edp_color = parsed
+            .output
+            .color
+            .get("eDP-1")
+            .expect("eDP-1 color present");
+        assert_eq!(edp_color.tf, "gamma22");
+        assert_eq!(edp_color.primaries, "srgb");
+        assert_eq!(edp_color.mode, "sdr");
+        assert_eq!(edp_color.bitdepth, 8);
+        assert_eq!(edp_color.sdr_white, None);
+
+        // Duplicate connector name
+        assert!(parse_config_file("output \"DP-1\" {}\noutput \"DP-1\" {}").is_err());
+        // Missing name / extra arg / property / missing children
+        assert!(parse_config_file("output {}").is_err());
+        assert!(parse_config_file("output \"DP-1\" \"extra\" {}").is_err());
+        assert!(parse_config_file("output 1 {}").is_err());
+        assert!(parse_config_file("output \"DP-1\" prop=1 {}").is_err());
+        assert!(parse_config_file("output \"DP-1\"").is_err());
+        // Duplicate child keys & unknown nodes & wrong types
+        assert!(parse_config_file("output \"DP-1\" { scale 1; scale 2; }").is_err());
+        assert!(parse_config_file("output \"DP-1\" { unknown 1; }").is_err());
+        assert!(parse_config_file("output \"DP-1\" { scale #true; }").is_err());
+        assert!(
+            parse_config_file("output \"DP-1\" { color { bitdepth 8; bitdepth 10; }; }").is_err()
+        );
+        assert!(parse_config_file("output \"DP-1\" { color { bitdepth 10.5; }; }").is_err());
+        assert!(parse_config_file("output \"DP-1\" { color { unknown 1; }; }").is_err());
+    }
+
+    #[test]
+    fn parses_input_touchpad_mouse_and_device_overrides() {
+        let kdl = r#"
+            input {
+                touchpad {
+                    tap #true
+                    tap-button-map "lrm"
+                    tap-and-drag #true
+                    drag-lock #false
+                    natural-scroll #true
+                    dwt #true
+                    dwtp #false
+                    click-method "clickfinger"
+                    scroll-method "two-finger"
+                    scroll-button 273
+                    scroll-button-lock #false
+                    accel-speed 0
+                    accel-profile "adaptive"
+                    left-handed #false
+                    middle-emulation #true
+                }
+                mouse {
+                    tap #false
+                    tap-button-map "lmr"
+                    click-method "button-areas"
+                    scroll-method "on-button-down"
+                    scroll-button 274
+                    scroll-button-lock #true
+                    accel-speed -0.25
+                    accel-profile "flat"
+                    left-handed #true
+                    middle-emulation #false
+                }
+                device name="Logitech G Pro" sysname="event4" id-path="pci-0000:00:14.0-usb-0:1" {
+                    scroll-method "edge"
+                    accel-speed -1
+                }
+                device name="TrackPoint"
+            }
+        "#;
+
+        let parsed = parse_config_file(kdl).expect("input config should parse");
+        assert_eq!(parsed.input.touchpad.tap, Some(true));
+        assert_eq!(parsed.input.touchpad.tap_button_map, Some(TapButtonMapConfig::Lrm));
+        assert_eq!(parsed.input.touchpad.tap_and_drag, Some(true));
+        assert_eq!(parsed.input.touchpad.drag_lock, Some(false));
+        assert_eq!(parsed.input.touchpad.natural_scroll, Some(true));
+        assert_eq!(parsed.input.touchpad.dwt, Some(true));
+        assert_eq!(parsed.input.touchpad.dwtp, Some(false));
+        assert_eq!(parsed.input.touchpad.click_method, Some(ClickMethodConfig::Clickfinger));
+        assert_eq!(parsed.input.touchpad.scroll_method, Some(ScrollMethodConfig::TwoFinger));
+        assert_eq!(parsed.input.touchpad.scroll_button, Some(273));
+        assert_eq!(parsed.input.touchpad.scroll_button_lock, Some(false));
+        assert_eq!(parsed.input.touchpad.accel_speed, Some(0.0));
+        assert_eq!(parsed.input.touchpad.accel_profile, Some(AccelProfileConfig::Adaptive));
+        assert_eq!(parsed.input.touchpad.left_handed, Some(false));
+        assert_eq!(parsed.input.touchpad.middle_emulation, Some(true));
+
+        assert_eq!(parsed.input.mouse.tap, Some(false));
+        assert_eq!(parsed.input.mouse.tap_button_map, Some(TapButtonMapConfig::Lmr));
+        assert_eq!(parsed.input.mouse.click_method, Some(ClickMethodConfig::ButtonAreas));
+        assert_eq!(parsed.input.mouse.scroll_method, Some(ScrollMethodConfig::OnButtonDown));
+        assert_eq!(parsed.input.mouse.scroll_button, Some(274));
+        assert_eq!(parsed.input.mouse.scroll_button_lock, Some(true));
+        assert_eq!(parsed.input.mouse.accel_speed, Some(-0.25));
+        assert_eq!(parsed.input.mouse.accel_profile, Some(AccelProfileConfig::Flat));
+        assert_eq!(parsed.input.mouse.left_handed, Some(true));
+        assert_eq!(parsed.input.mouse.middle_emulation, Some(false));
+
+        assert_eq!(parsed.input.devices.len(), 2);
+        let d0 = &parsed.input.devices[0];
+        assert_eq!(d0.name.as_deref(), Some("Logitech G Pro"));
+        assert_eq!(d0.sysname.as_deref(), Some("event4"));
+        assert_eq!(d0.id_path.as_deref(), Some("pci-0000:00:14.0-usb-0:1"));
+        assert_eq!(d0.settings.scroll_method, Some(ScrollMethodConfig::Edge));
+        assert_eq!(d0.settings.accel_speed, Some(-1.0));
+
+        let d1 = &parsed.input.devices[1];
+        assert_eq!(d1.name.as_deref(), Some("TrackPoint"));
+        assert_eq!(d1.sysname, None);
+        assert_eq!(d1.id_path, None);
+        assert_eq!(d1.settings.accel_speed, None);
+
+        // Error cases
+        assert!(parse_config_file("input {}\ninput {}").is_err());
+        assert!(parse_config_file("input { touchpad {}\ntouchpad {} }").is_err());
+        assert!(parse_config_file("input { mouse {}\nmouse {} }").is_err());
+        assert!(parse_config_file("input { unknown {} }").is_err());
+        assert!(parse_config_file("input { touchpad { tap-button-map \"rlm\"; } }").is_err());
+        assert!(parse_config_file("input { touchpad { click-method \"areas\"; } }").is_err());
+        assert!(parse_config_file("input { touchpad { scroll-method \"two_finger\"; } }").is_err());
+        assert!(parse_config_file("input { touchpad { accel-profile \"fast\"; } }").is_err());
+        assert!(parse_config_file("input { touchpad { tap #true; tap #false; } }").is_err());
+        assert!(parse_config_file("input { device \"pos\" {} }").is_err());
+        assert!(parse_config_file("input { device unknown=\"x\" {} }").is_err());
+        assert!(parse_config_file("input { device name=\"a\" name=\"b\" {} }").is_err());
+        assert!(parse_config_file("input { device name=1 {} }").is_err());
+        assert!(parse_config_file("input { device name=\"a\" { unknown #true; } }").is_err());
+    }
+
+    #[test]
+    fn parses_repeatable_seats_and_device_match_properties() {
+        let kdl = r#"
+            seat "seat1" {
+                device name="Logitech USB Receiver" sysname="event7" id-path="pci-0000:00:14.0-usb-0:2"
+                device name="Keychron K2"
+            }
+            seat "seat2"
+            seat "seat3" {}
+        "#;
+
+        let parsed = parse_config_file(kdl).expect("seats should parse");
+        assert_eq!(parsed.seat.len(), 3);
+
+        assert_eq!(parsed.seat[0].name, "seat1");
+        assert_eq!(parsed.seat[0].devices.len(), 2);
+        assert_eq!(parsed.seat[0].devices[0].name.as_deref(), Some("Logitech USB Receiver"));
+        assert_eq!(parsed.seat[0].devices[0].sysname.as_deref(), Some("event7"));
+        assert_eq!(parsed.seat[0].devices[0].id_path.as_deref(), Some("pci-0000:00:14.0-usb-0:2"));
+        assert_eq!(parsed.seat[0].devices[1].name.as_deref(), Some("Keychron K2"));
+        assert_eq!(parsed.seat[0].devices[1].sysname, None);
+        assert_eq!(parsed.seat[0].devices[1].id_path, None);
+
+        assert_eq!(parsed.seat[1].name, "seat2");
+        assert!(parsed.seat[1].devices.is_empty());
+        assert_eq!(parsed.seat[2].name, "seat3");
+        assert!(parsed.seat[2].devices.is_empty());
+
+        // Error cases
+        assert!(parse_config_file("seat").is_err());
+        assert!(parse_config_file("seat \"a\" \"b\"").is_err());
+        assert!(parse_config_file("seat 1").is_err());
+        assert!(parse_config_file("seat \"seat1\" prop=1").is_err());
+        assert!(parse_config_file("seat \"seat1\" { unknown; }").is_err());
+        assert!(parse_config_file("seat \"seat1\" { device \"pos\"; }").is_err());
+        assert!(parse_config_file("seat \"seat1\" { device name=\"a\" {}; }").is_err());
+        assert!(parse_config_file("seat \"seat1\" { device unknown=\"a\"; }").is_err());
+        assert!(parse_config_file("seat \"seat1\" { device name=\"a\" name=\"b\"; }").is_err());
+        assert!(parse_config_file("seat \"seat1\" { device sysname=1; }").is_err());
     }
 }
