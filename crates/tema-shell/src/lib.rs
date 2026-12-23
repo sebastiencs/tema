@@ -2,6 +2,7 @@ pub mod audio;
 pub mod clock;
 pub mod config;
 pub mod ctl;
+pub mod greetd;
 pub mod ipc;
 pub mod pam;
 pub mod render;
