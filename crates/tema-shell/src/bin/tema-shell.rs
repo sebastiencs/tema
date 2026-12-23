@@ -2,10 +2,11 @@ use std::{
     env,
     io::Write,
     os::fd::BorrowedFd,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
 };
 
 use nix::{
@@ -15,11 +16,13 @@ use nix::{
 };
 
 use tema_shell::{
-    config::{self, BarPosition, ConfigWatcher, Rgba, ShellConfig},
+    config::{self, BarPosition, ConfigWatcher, Rgba, ShellConfig, WallpaperMode},
+    ctl::{self, CtlReply, CtlRequest, CtlServer},
     render::{
-        DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, RectF,
-        RoundedRectStyle, SwapchainError, TextEngine,
+        DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, SwapchainError,
+        TextEngine,
     },
+    ui::{BarView, PopupBackdrop, WallpaperRenderer},
     wayland::{
         client::{LayerSurfaceIds, ShellEvent, WaylandClient},
         proto::{
@@ -80,10 +83,35 @@ fn install_signal_handlers() -> Result<(), String> {
     Ok(())
 }
 
-fn parse_config_arg() -> Result<PathBuf, String> {
+enum CliMode {
+    Daemon { config_path: PathBuf },
+    Ctl(CtlRequest),
+}
+
+fn parse_cli_args() -> Result<CliMode, String> {
     let mut args = env::args_os().skip(1);
+    let Some(first) = args.next() else {
+        return Ok(CliMode::Daemon { config_path: config::default_config_path() });
+    };
+
+    if first == "ctl" {
+        let cmd = args.next().ok_or_else(|| {
+            "missing control command after `ctl` (expected one of: reload, toggle-control-center, toggle-dnd, toggle-stats, quit)".to_string()
+        })?;
+        if let Some(extra) = args.next() {
+            return Err(format!(
+                "unexpected argument after ctl command: {}",
+                extra.to_string_lossy()
+            ));
+        }
+        let cmd_str = cmd.to_string_lossy();
+        let req = ctl::parse_ctl_cli_arg(&cmd_str)?;
+        return Ok(CliMode::Ctl(req));
+    }
+
     let mut config_path = None;
-    while let Some(arg) = args.next() {
+    let mut pending = Some(first);
+    while let Some(arg) = pending.take().or_else(|| args.next()) {
         if arg == "--config" {
             let path = args
                 .next()
@@ -93,7 +121,10 @@ fn parse_config_arg() -> Result<PathBuf, String> {
             return Err(format!("unknown argument: {}", arg.to_string_lossy()));
         }
     }
-    Ok(config_path.unwrap_or_else(config::default_config_path))
+
+    Ok(CliMode::Daemon {
+        config_path: config_path.unwrap_or_else(config::default_config_path),
+    })
 }
 
 fn bar_anchor(pos: BarPosition) -> Anchor {
@@ -104,12 +135,19 @@ fn bar_anchor(pos: BarPosition) -> Anchor {
 }
 
 struct GpuState {
-    gbm: Rc<GbmAllocator>,
+    _gbm: Rc<GbmAllocator>,
+    wallpaper: WallpaperRenderer,
     renderer: GlesRenderer,
     text: TextEngine,
 }
 
-fn init_gpu(client: &WaylandClient) -> Option<GpuState> {
+impl GpuState {
+    fn gbm(&self) -> &GbmAllocator {
+        &self._gbm
+    }
+}
+
+fn init_gpu(client: &WaylandClient, wallpaper_mode: &WallpaperMode) -> Option<GpuState> {
     let Some(feedback) = client.dmabuf_feedback() else {
         log::warn!(
             "compositor did not advertise zwp_linux_dmabuf_v1 feedback; falling back to wl_shm"
@@ -137,7 +175,7 @@ fn init_gpu(client: &WaylandClient) -> Option<GpuState> {
         }
     };
 
-    let renderer = match GlesRenderer::new(egl) {
+    let mut renderer = match GlesRenderer::new(egl) {
         Ok(renderer) => renderer,
         Err(err) => {
             log::warn!("GPU init failed (GLES3 renderer): {err}; falling back to wl_shm");
@@ -145,8 +183,10 @@ fn init_gpu(client: &WaylandClient) -> Option<GpuState> {
         }
     };
 
+    let wallpaper = WallpaperRenderer::from_config(wallpaper_mode, &mut renderer);
+
     log::info!("initialized GLES3 GPU renderer via GBM + zwp_linux_dmabuf_v1");
-    Some(GpuState { gbm, renderer, text: TextEngine::new() })
+    Some(GpuState { _gbm: gbm, wallpaper, renderer, text: TextEngine::new() })
 }
 
 struct BarSurface {
@@ -156,9 +196,23 @@ struct BarSurface {
     configured: Option<(u32, u32)>,
     scale_120: u32,
     shm_buffers: Vec<ShmBuffer>,
+    targets: Vec<Option<EglRenderTarget>>,
     swapchain: DmabufSwapchain,
     swapchain_generation: u64,
+    view: BarView,
+    pointer_enter_serial: Option<u32>,
+    frame_pending: bool,
+}
+
+struct WallpaperSurface {
+    output_id: u32,
+    ids: LayerSurfaceIds,
+    configured: Option<(u32, u32)>,
+    scale_120: u32,
+    shm_buffers: Vec<ShmBuffer>,
     targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
 }
 
 fn cleanup_bar(bar: &mut BarSurface, client: &mut WaylandClient) {
@@ -167,6 +221,84 @@ fn cleanup_bar(bar: &mut BarSurface, client: &mut WaylandClient) {
     for buf in bar.shm_buffers.drain(..) {
         client.destroy_buffer(buf.buffer_id);
     }
+    client.destroy_layer_surface(&bar.ids);
+}
+
+fn cleanup_wallpaper(wp: &mut WallpaperSurface, client: &mut WaylandClient) {
+    wp.targets.clear();
+    wp.swapchain.clear(client);
+    for buf in wp.shm_buffers.drain(..) {
+        client.destroy_buffer(buf.buffer_id);
+    }
+    client.destroy_layer_surface(&wp.ids);
+}
+
+fn effective_scale(ids: &LayerSurfaceIds, scale_120: u32) -> f32 {
+    if ids.viewport_id.is_some() {
+        scale_120.max(1) as f32 / 120.0
+    } else {
+        1.0
+    }
+}
+
+fn compute_surface_size(
+    ids: &LayerSurfaceIds,
+    scale_120: u32,
+    logical_w: u32,
+    logical_h: u32,
+) -> (f32, u32, u32) {
+    if ids.viewport_id.is_some() {
+        let scale_120 = scale_120.max(1);
+        let w = ((u64::from(logical_w) * u64::from(scale_120) + 60) / 120).max(1) as u32;
+        let h = ((u64::from(logical_h) * u64::from(scale_120) + 60) / 120).max(1) as u32;
+        (scale_120 as f32 / 120.0, w, h)
+    } else {
+        (1.0, logical_w, logical_h)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn acquire_gpu_slot(
+    client: &mut WaylandClient,
+    gbm: &GbmAllocator,
+    renderer: &GlesRenderer,
+    surface_id: u32,
+    swapchain: &mut DmabufSwapchain,
+    swapchain_generation: &mut u64,
+    targets: &mut Vec<Option<EglRenderTarget>>,
+    phys_w: u32,
+    phys_h: u32,
+) -> Result<Option<usize>, String> {
+    let modifiers = client
+        .dmabuf_feedback()
+        .map(|fb| fb.modifiers_for(DRM_FORMAT_ARGB8888))
+        .unwrap_or_default();
+
+    let slot_idx = match swapchain.acquire(gbm, client, phys_w, phys_h, &modifiers) {
+        Ok(idx) => idx,
+        Err(SwapchainError::Exhausted) => {
+            log::debug!("swapchain exhausted for surface={surface_id}, skipping frame");
+            return Ok(None);
+        }
+        Err(err) => return Err(format!("swapchain acquire: {err}")),
+    };
+
+    let current_gen = swapchain.generation();
+    if current_gen != *swapchain_generation {
+        targets.clear();
+        *swapchain_generation = current_gen;
+    }
+    if targets.len() <= slot_idx {
+        targets.resize_with(slot_idx + 1, || None);
+    }
+    if targets[slot_idx].is_none() {
+        let target = renderer
+            .egl()
+            .import_render_target(&swapchain.slot(slot_idx).bo)
+            .map_err(|e| format!("EGL import render target: {e}"))?;
+        targets[slot_idx] = Some(target);
+    }
+    Ok(Some(slot_idx))
 }
 
 fn map_bar_for_output(
@@ -188,7 +320,7 @@ fn map_bar_for_output(
             bar_cfg.height as i32,
             zwlr_layer_surface_v1::KB_ON_DEMAND,
         )
-        .map_err(|e| format!("create_layer_surface: {e}"))?;
+        .map_err(|e| format!("create_layer_surface bar: {e}"))?;
 
     log::info!(
         "mapped bar surface={} on output={} ({:?}) position={:?} height={}",
@@ -208,12 +340,57 @@ fn map_bar_for_output(
         configured: None,
         scale_120: 120,
         shm_buffers: Vec::new(),
+        targets: Vec::new(),
         swapchain,
         swapchain_generation,
-        targets: Vec::new(),
+        view: BarView::new(),
+        pointer_enter_serial: None,
+        frame_pending: false,
     })
 }
 
+fn map_wallpaper_for_output(
+    client: &mut WaylandClient,
+    output_id: u32,
+    output_name: Option<&str>,
+) -> Result<WallpaperSurface, String> {
+    let ids = client
+        .create_layer_surface(
+            Some(output_id),
+            zwlr_layer_shell_v1::LAYER_BACKGROUND,
+            "tema-shell-wallpaper",
+            0,
+            0,
+            Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+            -1,
+            zwlr_layer_surface_v1::KB_NONE,
+        )
+        .map_err(|e| format!("create_layer_surface wallpaper: {e}"))?;
+
+    client.set_input_region(ids.surface_id, &[]);
+
+    log::info!(
+        "mapped wallpaper surface={} on output={} ({:?})",
+        ids.surface_id,
+        output_id,
+        output_name
+    );
+
+    let swapchain = DmabufSwapchain::new();
+    let swapchain_generation = swapchain.generation();
+    Ok(WallpaperSurface {
+        output_id,
+        ids,
+        configured: None,
+        scale_120: 120,
+        shm_buffers: Vec::new(),
+        targets: Vec::new(),
+        swapchain,
+        swapchain_generation,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn present_bar(
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
@@ -222,105 +399,62 @@ fn present_bar(
     serial: Option<u32>,
     logical_w: u32,
     logical_h: u32,
+    request_frame: bool,
 ) -> Result<(), String> {
     let logical_w = logical_w.max(1);
     let logical_h = logical_h.max(1);
 
     if let Some(gpu) = gpu {
-        let (scale, phys_w, phys_h) = if bar.ids.viewport_id.is_some() {
-            let scale_120 = bar.scale_120.max(1);
-            let w = ((u64::from(logical_w) * u64::from(scale_120) + 60) / 120).max(1) as u32;
-            let h = ((u64::from(logical_h) * u64::from(scale_120) + 60) / 120).max(1) as u32;
-            (scale_120 as f32 / 120.0, w, h)
-        } else {
-            (1.0, logical_w, logical_h)
+        let (scale, phys_w, phys_h) =
+            compute_surface_size(&bar.ids, bar.scale_120, logical_w, logical_h);
+
+        let Some(slot_idx) = acquire_gpu_slot(
+            client,
+            gpu.gbm(),
+            &gpu.renderer,
+            bar.ids.surface_id,
+            &mut bar.swapchain,
+            &mut bar.swapchain_generation,
+            &mut bar.targets,
+            phys_w,
+            phys_h,
+        )?
+        else {
+            return Ok(());
         };
 
-        let modifiers = client
-            .dmabuf_feedback()
-            .map(|fb| fb.modifiers_for(DRM_FORMAT_ARGB8888))
-            .unwrap_or_default();
-
-        let slot_idx = match bar
-            .swapchain
-            .acquire(&gpu.gbm, client, phys_w, phys_h, &modifiers)
-        {
-            Ok(idx) => idx,
-            Err(SwapchainError::Exhausted) => {
-                log::debug!(
-                    "swapchain exhausted for surface={}, skipping frame",
-                    bar.ids.surface_id
-                );
-                return Ok(());
-            }
-            Err(err) => return Err(format!("swapchain acquire: {err}")),
-        };
-
-        let current_gen = bar.swapchain.generation();
-        if current_gen != bar.swapchain_generation {
-            bar.targets.clear();
-            bar.swapchain_generation = current_gen;
-        }
-        if bar.targets.len() <= slot_idx {
-            bar.targets.resize_with(slot_idx + 1, || None);
-        }
-        if bar.targets[slot_idx].is_none() {
-            let target = gpu
-                .renderer
-                .egl()
-                .import_render_target(&bar.swapchain.slot(slot_idx).bo)
-                .map_err(|e| format!("EGL import render target: {e}"))?;
-            bar.targets[slot_idx] = Some(target);
-        }
         let target = bar.targets[slot_idx]
             .as_ref()
             .expect("render target initialized");
 
         let bar_cfg = config.bar_for_output(bar.output_name.as_deref());
-        let output_label = bar.output_name.as_deref().unwrap_or("unknown");
-        let label = format!("tema-shell  •  {output_label}  {scale:.2}x");
-        let shaped = gpu
-            .text
-            .shape_line(&label, &config.theme.font, 12.0 * scale, false, None);
-
-        let outer_margin_x = 8.0 * scale;
-        let outer_margin_y = 4.0 * scale;
-        let pad_x = 14.0 * scale;
-        let pill_h = (phys_h as f32 - 2.0 * outer_margin_y).max(1.0);
-        let max_pill_w = (phys_w as f32 - 2.0 * outer_margin_x).max(1.0);
-        let pill_w = (shaped.width + 2.0 * pad_x).min(max_pill_w).max(1.0);
-        let pill_x = outer_margin_x;
-        let pill_y = ((phys_h as f32 - pill_h) * 0.5).max(0.0);
-        let pill_rect = RectF { x: pill_x, y: pill_y, width: pill_w, height: pill_h };
-        let pill_radius = (bar_cfg.radius as f32 * scale).min(pill_h * 0.5);
-        let border_width = (1.0 * scale).max(1.0);
-
-        let text_x = (pill_x + pad_x).round();
-        let text_y = (pill_y + (pill_h - shaped.height) * 0.5).round();
+        let output_label = bar.output_name.as_deref().unwrap_or("");
 
         gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
-        gpu.renderer.sync_text_atlas(&mut gpu.text);
-        gpu.renderer.draw_rounded_rect(
-            pill_rect,
-            RoundedRectStyle {
-                fill: config.theme.surface,
-                radius: pill_radius,
-                border_width,
-                border_color: config.theme.accent,
-                shadow_radius: 0.0,
-                shadow_offset_y: 0.0,
-                shadow_color: Rgba::new(0, 0, 0, 0),
-            },
+        bar.view.build_and_render(
+            config,
+            &bar_cfg,
+            output_label,
+            phys_w as f32,
+            phys_h as f32,
+            scale,
+            &mut gpu.renderer,
+            &mut gpu.text,
         );
-        gpu.renderer.set_clip(Some(pill_rect));
-        gpu.renderer
-            .draw_text(text_x, text_y, &shaped, config.theme.text);
-        gpu.renderer.set_clip(None);
         gpu.renderer.end_frame();
+
+        if request_frame && !bar.frame_pending {
+            client.request_frame(bar.ids.surface_id);
+            bar.frame_pending = true;
+        }
 
         let wl_buffer_id = bar.swapchain.slot(slot_idx).wl_buffer_id;
         client.present_buffer(&bar.ids, serial, wl_buffer_id, logical_w, logical_h, phys_w, phys_h);
     } else {
+        if request_frame && !bar.frame_pending {
+            client.request_frame(bar.ids.surface_id);
+            bar.frame_pending = true;
+        }
         let buf = client
             .ack_and_present_solid(
                 &bar.ids,
@@ -330,27 +464,158 @@ fn present_bar(
                 bar.scale_120,
                 config.theme.background,
             )
-            .map_err(|e| format!("present solid: {e}"))?;
+            .map_err(|e| format!("present solid bar: {e}"))?;
         bar.shm_buffers.push(buf);
     }
 
     Ok(())
 }
 
-fn run() -> Result<(), String> {
+fn present_wallpaper(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    wp: &mut WallpaperSurface,
+    config: &ShellConfig,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<(), String> {
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+
+    if let Some(gpu) = gpu {
+        let (_scale, phys_w, phys_h) =
+            compute_surface_size(&wp.ids, wp.scale_120, logical_w, logical_h);
+
+        let Some(slot_idx) = acquire_gpu_slot(
+            client,
+            gpu.gbm(),
+            &gpu.renderer,
+            wp.ids.surface_id,
+            &mut wp.swapchain,
+            &mut wp.swapchain_generation,
+            &mut wp.targets,
+            phys_w,
+            phys_h,
+        )?
+        else {
+            return Ok(());
+        };
+
+        let target = wp.targets[slot_idx]
+            .as_ref()
+            .expect("render target initialized");
+
+        gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+        gpu.wallpaper
+            .draw(&mut gpu.renderer, phys_w as f32, phys_h as f32);
+        gpu.renderer.end_frame();
+
+        let wl_buffer_id = wp.swapchain.slot(slot_idx).wl_buffer_id;
+        client.present_buffer(&wp.ids, serial, wl_buffer_id, logical_w, logical_h, phys_w, phys_h);
+    } else {
+        let buf = client
+            .ack_and_present_solid(
+                &wp.ids,
+                serial,
+                logical_w,
+                logical_h,
+                wp.scale_120,
+                config.theme.background,
+            )
+            .map_err(|e| format!("present solid wallpaper: {e}"))?;
+        wp.shm_buffers.push(buf);
+    }
+
+    Ok(())
+}
+
+fn reload_config(
+    config_path: &Path,
+    config: &mut ShellConfig,
+    client: &mut WaylandClient,
+    mut gpu: Option<&mut GpuState>,
+    bars: &mut [BarSurface],
+    wallpapers: &mut [WallpaperSurface],
+) -> Result<(), String> {
+    match config::load_from_path(config_path) {
+        Ok(new_config) => {
+            log::info!("reloaded config from {}", config_path.display());
+            *config = new_config;
+            if let Some(gpu) = gpu.as_deref_mut() {
+                gpu.wallpaper =
+                    WallpaperRenderer::from_config(&config.wallpaper, &mut gpu.renderer);
+            }
+            for wp in wallpapers.iter_mut() {
+                if let Some((w, h)) = wp.configured {
+                    present_wallpaper(client, gpu.as_deref_mut(), wp, config, None, w, h)?;
+                }
+            }
+            for bar in bars.iter_mut() {
+                let bar_cfg = config.bar_for_output(bar.output_name.as_deref());
+                let anchor = bar_anchor(bar_cfg.position);
+                client.update_layer_surface_bar(
+                    &bar.ids,
+                    anchor,
+                    bar_cfg.height,
+                    bar_cfg.height as i32,
+                );
+                if let Some((w, _)) = bar.configured {
+                    let new_h = bar_cfg.height.max(1);
+                    bar.configured = Some((w, new_h));
+                    present_bar(
+                        client,
+                        gpu.as_deref_mut(),
+                        bar,
+                        config,
+                        None,
+                        w,
+                        new_h,
+                        bar.view.has_active_animations(),
+                    )?;
+                }
+            }
+        }
+        Err(err) => {
+            log::error!("config reload error (keeping previous config): {err}");
+        }
+    }
+    Ok(())
+}
+
+fn run_ctl(req: CtlRequest) -> ExitCode {
+    let sock_path = ctl::default_ctl_socket_path();
+    match ctl::send_ctl_request(&sock_path, &req) {
+        Ok(CtlReply::Ok) => ExitCode::SUCCESS,
+        Ok(CtlReply::Error { message }) => {
+            eprintln!("tema-shell ctl error: {message}");
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("tema-shell ctl error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     init_logger();
     install_signal_handlers()?;
 
-    let config_path = parse_config_arg()?;
     let mut config =
         config::load_from_path(&config_path).map_err(|e| format!("config error: {e}"))?;
     let mut watcher =
         ConfigWatcher::new(config_path.clone()).map_err(|e| format!("config watcher: {e}"))?;
+    let mut ctl_server = CtlServer::bind(ctl::default_ctl_socket_path())
+        .map_err(|e| format!("ctl socket bind: {e}"))?;
 
     let mut client = WaylandClient::connect().map_err(|e| format!("Wayland connect: {e}"))?;
-    let mut gpu = init_gpu(&client);
+    let mut gpu = init_gpu(&client, &config.wallpaper);
 
+    let mut wallpapers = Vec::new();
     let mut bars = Vec::new();
+    let mut backdrop = PopupBackdrop::new();
+
     let initial_outputs = client.outputs().to_vec();
     for output in initial_outputs {
         log::info!(
@@ -361,6 +626,11 @@ fn run() -> Result<(), String> {
             output.height,
             output.scale
         );
+        wallpapers.push(map_wallpaper_for_output(
+            &mut client,
+            output.wl_output_id,
+            output.name.as_deref(),
+        )?);
         bars.push(map_bar_for_output(&mut client, &config, output.wl_output_id, output.name)?);
     }
 
@@ -374,8 +644,12 @@ fn run() -> Result<(), String> {
         };
         let wl_fd = unsafe { BorrowedFd::borrow_raw(client.as_raw_fd()) };
         let inotify_fd = unsafe { BorrowedFd::borrow_raw(watcher.as_raw_fd()) };
-        let mut pollfds =
-            [PollFd::new(wl_fd, wl_events), PollFd::new(inotify_fd, PollFlags::POLLIN)];
+        let ctl_fd = unsafe { BorrowedFd::borrow_raw(ctl_server.as_raw_fd()) };
+        let mut pollfds = [
+            PollFd::new(wl_fd, wl_events),
+            PollFd::new(inotify_fd, PollFlags::POLLIN),
+            PollFd::new(ctl_fd, PollFlags::POLLIN),
+        ];
 
         match poll(&mut pollfds, PollTimeout::NONE) {
             Ok(_) => {}
@@ -397,6 +671,13 @@ fn run() -> Result<(), String> {
                         info.height,
                         info.scale
                     );
+                    if !wallpapers.iter().any(|w| w.output_id == info.wl_output_id) {
+                        wallpapers.push(map_wallpaper_for_output(
+                            &mut client,
+                            info.wl_output_id,
+                            info.name.as_deref(),
+                        )?);
+                    }
                     if !bars.iter().any(|b| b.output_id == info.wl_output_id) {
                         bars.push(map_bar_for_output(
                             &mut client,
@@ -417,11 +698,26 @@ fn run() -> Result<(), String> {
                             idx += 1;
                         }
                     }
+                    let mut idx = 0;
+                    while idx < wallpapers.len() {
+                        if wallpapers[idx].output_id == wl_output_id {
+                            let mut wp = wallpapers.remove(idx);
+                            cleanup_wallpaper(&mut wp, &mut client);
+                        } else {
+                            idx += 1;
+                        }
+                    }
                 }
                 ShellEvent::LayerConfigured { surface_id, serial, width, height } => {
                     log::info!(
                         "layer configured: surface={surface_id} serial={serial} {width}x{height}"
                     );
+                    if backdrop
+                        .handle_configure(&mut client, surface_id, serial, width, height)
+                        .map_err(|e| format!("backdrop configure: {e}"))?
+                    {
+                        continue;
+                    }
                     if let Some(bar) = bars.iter_mut().find(|b| b.ids.surface_id == surface_id) {
                         bar.configured = Some((width, height));
                         present_bar(
@@ -432,16 +728,44 @@ fn run() -> Result<(), String> {
                             Some(serial),
                             width,
                             height,
+                            bar.view.has_active_animations(),
+                        )?;
+                    } else if let Some(wp) = wallpapers
+                        .iter_mut()
+                        .find(|w| w.ids.surface_id == surface_id)
+                    {
+                        wp.configured = Some((width, height));
+                        present_wallpaper(
+                            &mut client,
+                            gpu.as_mut(),
+                            wp,
+                            &config,
+                            Some(serial),
+                            width,
+                            height,
                         )?;
                     }
                 }
                 ShellEvent::LayerClosed { surface_id } => {
                     log::info!("layer closed: surface={surface_id}");
+                    if backdrop.surface_id() == Some(surface_id) {
+                        backdrop.close(&mut client);
+                        continue;
+                    }
                     let mut idx = 0;
                     while idx < bars.len() {
                         if bars[idx].ids.surface_id == surface_id {
                             let mut bar = bars.remove(idx);
                             cleanup_bar(&mut bar, &mut client);
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                    let mut idx = 0;
+                    while idx < wallpapers.len() {
+                        if wallpapers[idx].ids.surface_id == surface_id {
+                            let mut wp = wallpapers.remove(idx);
+                            cleanup_wallpaper(&mut wp, &mut client);
                         } else {
                             idx += 1;
                         }
@@ -455,22 +779,49 @@ fn run() -> Result<(), String> {
                     if let Some(bar) = bars.iter_mut().find(|b| b.ids.surface_id == surface_id) {
                         bar.scale_120 = scale_120;
                         if let Some((w, h)) = bar.configured {
-                            present_bar(&mut client, gpu.as_mut(), bar, &config, None, w, h)?;
+                            present_bar(
+                                &mut client,
+                                gpu.as_mut(),
+                                bar,
+                                &config,
+                                None,
+                                w,
+                                h,
+                                bar.view.has_active_animations(),
+                            )?;
+                        }
+                    } else if let Some(wp) = wallpapers
+                        .iter_mut()
+                        .find(|w| w.ids.surface_id == surface_id)
+                    {
+                        wp.scale_120 = scale_120;
+                        if let Some((w, h)) = wp.configured {
+                            present_wallpaper(&mut client, gpu.as_mut(), wp, &config, None, w, h)?;
                         }
                     }
                 }
                 ShellEvent::BufferReleased { buffer_id } => {
                     let mut handled = false;
+                    let mut released_bar_idx = None;
                     if gpu.is_some() {
-                        for bar in &mut bars {
+                        for (idx, bar) in bars.iter_mut().enumerate() {
                             if bar.swapchain.mark_released(buffer_id) {
                                 handled = true;
+                                released_bar_idx = Some(idx);
                                 break;
+                            }
+                        }
+                        if !handled {
+                            for wp in &mut wallpapers {
+                                if wp.swapchain.mark_released(buffer_id) {
+                                    handled = true;
+                                    break;
+                                }
                             }
                         }
                     }
                     if !handled {
-                        for bar in &mut bars {
+                        for (idx, bar) in bars.iter_mut().enumerate() {
                             if let Some(pos) = bar
                                 .shm_buffers
                                 .iter()
@@ -478,27 +829,134 @@ fn run() -> Result<(), String> {
                             {
                                 bar.shm_buffers.remove(pos);
                                 client.destroy_buffer(buffer_id);
+                                handled = true;
+                                released_bar_idx = Some(idx);
                                 break;
+                            }
+                        }
+                    }
+                    if !handled {
+                        for wp in &mut wallpapers {
+                            if let Some(pos) = wp
+                                .shm_buffers
+                                .iter()
+                                .position(|buf| buf.buffer_id == buffer_id)
+                            {
+                                wp.shm_buffers.remove(pos);
+                                client.destroy_buffer(buffer_id);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(idx) = released_bar_idx {
+                        let bar = &mut bars[idx];
+                        if bar.view.has_active_animations() && !bar.frame_pending {
+                            let changed = bar.view.step_animations(Instant::now());
+                            let active = bar.view.has_active_animations();
+                            if changed || active {
+                                if let Some((w, h)) = bar.configured {
+                                    present_bar(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        bar,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        active,
+                                    )?;
+                                }
                             }
                         }
                     }
                 }
                 ShellEvent::PointerEnter { surface_id, serial, x, y } => {
-                    log::info!(
+                    log::debug!(
                         "pointer enter: surface={surface_id} serial={serial} ({x:.1}, {y:.1})"
                     );
-                    client.set_cursor_shape(serial, wp_cursor_shape_device_v1::SHAPE_POINTER);
+                    if let Some(bar) = bars.iter_mut().find(|b| b.ids.surface_id == surface_id) {
+                        bar.pointer_enter_serial = Some(serial);
+                        let scale = effective_scale(&bar.ids, bar.scale_120);
+                        let hit = bar.view.hit_test((x as f32) * scale, (y as f32) * scale);
+                        let shape = if hit.is_some() {
+                            wp_cursor_shape_device_v1::SHAPE_POINTER
+                        } else {
+                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                        };
+                        client.set_cursor_shape(serial, shape);
+                        if bar.view.set_hovered(hit, Instant::now()) {
+                            if let Some((w, h)) = bar.configured {
+                                present_bar(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    bar,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    bar.view.has_active_animations(),
+                                )?;
+                            }
+                        }
+                    } else {
+                        client.set_cursor_shape(serial, wp_cursor_shape_device_v1::SHAPE_DEFAULT);
+                    }
                 }
                 ShellEvent::PointerLeave { surface_id } => {
-                    log::info!("pointer leave: surface={surface_id}");
+                    log::debug!("pointer leave: surface={surface_id}");
+                    if let Some(bar) = bars.iter_mut().find(|b| b.ids.surface_id == surface_id) {
+                        bar.pointer_enter_serial = None;
+                        if bar.view.set_hovered(None, Instant::now()) {
+                            if let Some((w, h)) = bar.configured {
+                                present_bar(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    bar,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    bar.view.has_active_animations(),
+                                )?;
+                            }
+                        }
+                    }
                 }
                 ShellEvent::PointerMotion { surface_id, x, y } => {
-                    log::debug!("pointer motion: surface={surface_id} ({x:.1}, {y:.1})");
+                    if let Some(bar) = bars.iter_mut().find(|b| b.ids.surface_id == surface_id) {
+                        let scale = effective_scale(&bar.ids, bar.scale_120);
+                        let hit = bar.view.hit_test((x as f32) * scale, (y as f32) * scale);
+                        if let Some(serial) = bar.pointer_enter_serial {
+                            let shape = if hit.is_some() {
+                                wp_cursor_shape_device_v1::SHAPE_POINTER
+                            } else {
+                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                            };
+                            client.set_cursor_shape(serial, shape);
+                        }
+                        if bar.view.set_hovered(hit, Instant::now()) {
+                            if let Some((w, h)) = bar.configured {
+                                present_bar(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    bar,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    bar.view.has_active_animations(),
+                                )?;
+                            }
+                        }
+                    }
                 }
                 ShellEvent::PointerButton { surface_id, button, pressed } => {
                     log::info!(
                         "pointer button: surface={surface_id} button={button} pressed={pressed}"
                     );
+                    if pressed && backdrop.surface_id() == Some(surface_id) {
+                        backdrop.close(&mut client);
+                    }
                 }
                 ShellEvent::Key { keysym, utf8, pressed } => {
                     log::info!("key: keysym=0x{keysym:04x} utf8={utf8:?} pressed={pressed}");
@@ -507,53 +965,95 @@ fn run() -> Result<(), String> {
                         break 'main_loop;
                     }
                 }
-                ShellEvent::FrameDone { .. } => {}
+                ShellEvent::FrameDone { surface_id } => {
+                    if let Some(bar) = bars.iter_mut().find(|b| b.ids.surface_id == surface_id) {
+                        bar.frame_pending = false;
+                        let changed = bar.view.step_animations(Instant::now());
+                        let active = bar.view.has_active_animations();
+                        if changed || active {
+                            if let Some((w, h)) = bar.configured {
+                                present_bar(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    bar,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    active,
+                                )?;
+                            }
+                        }
+                    }
+                }
             }
         }
 
         if watcher.drain_changed() {
-            match config::load_from_path(&config_path) {
-                Ok(new_config) => {
-                    log::info!("reloaded config from {}", config_path.display());
-                    config = new_config;
-                    for bar in &mut bars {
-                        let bar_cfg = config.bar_for_output(bar.output_name.as_deref());
-                        let anchor = bar_anchor(bar_cfg.position);
-                        client.update_layer_surface_bar(
-                            &bar.ids,
-                            anchor,
-                            bar_cfg.height,
-                            bar_cfg.height as i32,
-                        );
-                        if let Some((w, _)) = bar.configured {
-                            let new_h = bar_cfg.height.max(1);
-                            bar.configured = Some((w, new_h));
-                            present_bar(&mut client, gpu.as_mut(), bar, &config, None, w, new_h)?;
-                        }
-                    }
+            reload_config(
+                &config_path,
+                &mut config,
+                &mut client,
+                gpu.as_mut(),
+                &mut bars,
+                &mut wallpapers,
+            )?;
+        }
+
+        for req in ctl_server.drain_requests() {
+            match req {
+                CtlRequest::Reload => {
+                    log::info!("ctl reload requested");
+                    reload_config(
+                        &config_path,
+                        &mut config,
+                        &mut client,
+                        gpu.as_mut(),
+                        &mut bars,
+                        &mut wallpapers,
+                    )?;
                 }
-                Err(err) => {
-                    log::error!("config reload error (keeping previous config): {err}");
+                CtlRequest::ToggleControlCenter
+                | CtlRequest::ToggleDnd
+                | CtlRequest::ToggleStats => {
+                    log::info!("ctl command {req:?} received");
+                }
+                CtlRequest::Quit => {
+                    log::info!("ctl quit requested");
+                    break 'main_loop;
                 }
             }
         }
     }
 
     log::info!("shutting down");
+    backdrop.close(&mut client);
     for bar in &mut bars {
         cleanup_bar(bar, &mut client);
     }
+    for wp in &mut wallpapers {
+        cleanup_wallpaper(wp, &mut client);
+    }
     let _ = client.flush();
     drop(bars);
+    drop(wallpapers);
+    drop(ctl_server);
     drop(gpu);
     Ok(())
 }
 
 fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
+    match parse_cli_args() {
+        Ok(CliMode::Ctl(req)) => run_ctl(req),
+        Ok(CliMode::Daemon { config_path }) => match run_daemon(config_path) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                log::error!("{err}");
+                ExitCode::FAILURE
+            }
+        },
         Err(err) => {
-            log::error!("{err}");
+            eprintln!("tema-shell: {err}");
             ExitCode::FAILURE
         }
     }

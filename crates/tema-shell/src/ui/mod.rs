@@ -3,3 +3,14 @@ pub mod backdrop;
 pub mod bar;
 pub mod layout;
 pub mod wallpaper;
+
+pub use {
+    anim::{lerp_rgba, AnimFloat, CubicBezier, SpringFloat},
+    backdrop::PopupBackdrop,
+    bar::BarView,
+    layout::{
+        compute_layout, DrawOp, HitId, HitRect, LayoutOutput, TextSpec, UiBackground, UiContent,
+        UiNode,
+    },
+    wallpaper::{DecodedImage, WallpaperRenderer, WallpaperSource},
+};
