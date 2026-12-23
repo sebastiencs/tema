@@ -1,1 +1,1026 @@
+use std::{ffi::CStr, rc::Rc};
 
+use khronos_types::gl;
+
+use {
+    super::{
+        egl::{EglContext, EglContextHandle, EglError, EglRenderTarget},
+        text::{AtlasDirtyRect, ShapedText, TextEngine},
+    },
+    crate::config::Rgba,
+};
+
+const QUAD_ATTR_POS: gl::GLuint = 0;
+const UNIT_QUAD_VERTICES: [f32; 8] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+
+const QUAD_VERT_SHADER: &str = r#"#version 300 es
+layout(location = 0) in vec2 a_pos;
+uniform vec2 u_viewport;
+uniform vec4 u_quad_rect;
+out vec2 v_pixel_pos;
+void main() {
+    vec2 pixel_pos = u_quad_rect.xy + a_pos * u_quad_rect.zw;
+    vec2 ndc = (pixel_pos / u_viewport) * 2.0 - 1.0;
+    gl_Position = vec4(ndc, 0.0, 1.0);
+    v_pixel_pos = pixel_pos;
+}
+"#;
+
+const ROUNDED_RECT_FRAG_SHADER: &str = r#"#version 300 es
+precision highp float;
+in vec2 v_pixel_pos;
+uniform vec4 u_rect;
+uniform float u_radius;
+uniform vec4 u_fill_color;
+uniform float u_border_width;
+uniform vec4 u_border_color;
+uniform float u_shadow_radius;
+uniform float u_shadow_offset_y;
+uniform vec4 u_shadow_color;
+out vec4 frag_color;
+
+float sdRoundedBox(vec2 p, vec2 half_size, float radius) {
+    vec2 q = abs(p) - half_size + radius;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+void main() {
+    vec2 half_size = u_rect.zw * 0.5;
+    vec2 center = u_rect.xy + half_size;
+    float r = clamp(u_radius, 0.0, min(half_size.x, half_size.y));
+
+    float d = sdRoundedBox(v_pixel_pos - center, half_size, r);
+    float outer_cov = smoothstep(0.5, -0.5, d);
+
+    vec4 fill_layer = u_fill_color * outer_cov;
+    vec4 rect_color = fill_layer;
+
+    if (u_border_width > 0.0 && u_border_color.a > 0.0) {
+        float inner_cov = smoothstep(0.5, -0.5, d + u_border_width);
+        float border_cov = clamp(outer_cov - inner_cov, 0.0, 1.0);
+        vec4 border_layer = u_border_color * border_cov;
+        rect_color = border_layer + fill_layer * (1.0 - border_layer.a);
+    }
+
+    vec4 shadow_layer = vec4(0.0);
+    if (u_shadow_radius > 0.0 && u_shadow_color.a > 0.0) {
+        float d_shadow = sdRoundedBox(
+            v_pixel_pos - (center + vec2(0.0, u_shadow_offset_y)),
+            half_size,
+            r
+        );
+        float t = clamp(1.0 - max(d_shadow, 0.0) / u_shadow_radius, 0.0, 1.0);
+        float shadow_cov = t * t * (3.0 - 2.0 * t);
+        shadow_layer = u_shadow_color * shadow_cov;
+    }
+
+    frag_color = rect_color + shadow_layer * (1.0 - rect_color.a);
+    if (frag_color.a <= 0.0) {
+        discard;
+    }
+}
+"#;
+
+const GRADIENT_FRAG_SHADER: &str = r#"#version 300 es
+precision highp float;
+in vec2 v_pixel_pos;
+uniform vec4 u_rect;
+uniform float u_radius;
+uniform int u_kind;
+uniform vec4 u_color0;
+uniform vec4 u_color1;
+uniform vec4 u_params;
+out vec4 frag_color;
+
+float sdRoundedBox(vec2 p, vec2 half_size, float radius) {
+    vec2 q = abs(p) - half_size + radius;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+void main() {
+    vec2 size = max(u_rect.zw, vec2(1.0));
+    vec2 half_size = u_rect.zw * 0.5;
+    vec2 center = u_rect.xy + half_size;
+    float r = clamp(u_radius, 0.0, min(half_size.x, half_size.y));
+
+    float d = sdRoundedBox(v_pixel_pos - center, half_size, r);
+    float cov = smoothstep(0.5, -0.5, d);
+    if (cov <= 0.0) {
+        discard;
+    }
+
+    vec2 uv = clamp((v_pixel_pos - u_rect.xy) / size, 0.0, 1.0);
+    float t;
+    if (u_kind == 0) {
+        t = clamp(dot(uv - vec2(0.5), u_params.xy) + 0.5, 0.0, 1.0);
+    } else {
+        t = clamp(length((uv - u_params.xy) * 2.0), 0.0, 1.0);
+    }
+
+    frag_color = mix(u_color0, u_color1, t) * cov;
+}
+"#;
+
+const TEXTURED_VERT_SHADER: &str = r#"#version 300 es
+layout(location = 0) in vec2 a_pos;
+uniform vec2 u_viewport;
+uniform vec4 u_quad_rect;
+uniform vec4 u_uv_rect;
+out vec2 v_pixel_pos;
+out vec2 v_uv;
+void main() {
+    vec2 pixel_pos = u_quad_rect.xy + a_pos * u_quad_rect.zw;
+    vec2 ndc = (pixel_pos / u_viewport) * 2.0 - 1.0;
+    gl_Position = vec4(ndc, 0.0, 1.0);
+    v_pixel_pos = pixel_pos;
+    v_uv = u_uv_rect.xy + a_pos * u_uv_rect.zw;
+}
+"#;
+
+const TEXTURED_FRAG_SHADER: &str = r#"#version 300 es
+precision highp float;
+in vec2 v_pixel_pos;
+in vec2 v_uv;
+uniform sampler2D u_tex;
+uniform vec4 u_color;
+uniform vec4 u_clip_rect;
+uniform float u_clip_radius;
+out vec4 frag_color;
+
+float sdRoundedBox(vec2 p, vec2 half_size, float radius) {
+    vec2 q = abs(p) - half_size + radius;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+void main() {
+    vec4 color = texture(u_tex, v_uv) * u_color;
+    if (u_clip_radius > 0.0) {
+        vec2 half_size = u_clip_rect.zw * 0.5;
+        vec2 center = u_clip_rect.xy + half_size;
+        float r = clamp(u_clip_radius, 0.0, min(half_size.x, half_size.y));
+        float d = sdRoundedBox(v_pixel_pos - center, half_size, r);
+        color *= smoothstep(0.5, -0.5, d);
+    }
+    if (color.a <= 0.0) {
+        discard;
+    }
+    frag_color = color;
+}
+"#;
+
+#[derive(Debug, thiserror::Error)]
+pub enum RenderError {
+    #[error("EGL error: {0}")]
+    Egl(#[from] EglError),
+    #[error("failed to compile {name} shader: {log}")]
+    ShaderCompile { name: &'static str, log: String },
+    #[error("failed to link {name} program: {log}")]
+    ProgramLink { name: &'static str, log: String },
+    #[error("invalid RGBA texture {width}x{height}: expected {expected} bytes, got {actual}")]
+    InvalidTexture { width: u32, height: u32, expected: usize, actual: usize },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RectF {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RoundedRectStyle {
+    pub fill: Rgba,
+    pub radius: f32,
+    pub border_width: f32,
+    pub border_color: Rgba,
+    pub shadow_radius: f32,
+    pub shadow_offset_y: f32,
+    pub shadow_color: Rgba,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum GradientKind {
+    Linear {
+        angle_deg: f32,
+        start: Rgba,
+        end: Rgba,
+    },
+    /// Radial gradient centered at normalized `[0.0, 1.0]` coordinates `(center_x, center_y)`.
+    Radial {
+        center_x: f32,
+        center_y: f32,
+        inner: Rgba,
+        outer: Rgba,
+    },
+}
+
+/// GPU-resident premultiplied RGBA8 texture tied to the lifetime of its `EglContextHandle`.
+#[derive(Debug)]
+pub struct GlesTexture {
+    context: Rc<EglContextHandle>,
+    texture: gl::GLuint,
+    width: u32,
+    height: u32,
+}
+
+impl GlesTexture {
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+}
+
+impl Drop for GlesTexture {
+    fn drop(&mut self) {
+        let texture = self.texture;
+        if texture != 0 {
+            self.context.with_current(|| unsafe {
+                gl::DeleteTextures(1, &texture);
+            });
+            self.texture = 0;
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RoundedRectProgram {
+    program: gl::GLuint,
+    u_viewport: gl::GLint,
+    u_quad_rect: gl::GLint,
+    u_rect: gl::GLint,
+    u_radius: gl::GLint,
+    u_fill_color: gl::GLint,
+    u_border_width: gl::GLint,
+    u_border_color: gl::GLint,
+    u_shadow_radius: gl::GLint,
+    u_shadow_offset_y: gl::GLint,
+    u_shadow_color: gl::GLint,
+}
+
+#[derive(Debug)]
+struct GradientProgram {
+    program: gl::GLuint,
+    u_viewport: gl::GLint,
+    u_quad_rect: gl::GLint,
+    u_rect: gl::GLint,
+    u_radius: gl::GLint,
+    u_kind: gl::GLint,
+    u_color0: gl::GLint,
+    u_color1: gl::GLint,
+    u_params: gl::GLint,
+}
+
+#[derive(Debug)]
+struct TexturedProgram {
+    program: gl::GLuint,
+    u_viewport: gl::GLint,
+    u_quad_rect: gl::GLint,
+    u_uv_rect: gl::GLint,
+    u_tex: gl::GLint,
+    u_color: gl::GLint,
+    u_clip_rect: gl::GLint,
+    u_clip_radius: gl::GLint,
+}
+
+/// Convert an `Rgba` color to premultiplied `[f32; 4]` in `[0.0, 1.0]`.
+pub fn rgba_to_premul_f32(color: Rgba) -> [f32; 4] {
+    let a = f32::from(color.a) / 255.0;
+    [
+        (f32::from(color.r) / 255.0) * a,
+        (f32::from(color.g) / 255.0) * a,
+        (f32::from(color.b) / 255.0) * a,
+        a,
+    ]
+}
+
+fn premultiply_rgba_bytes(rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba.len());
+    for px in rgba.chunks_exact(4) {
+        let a = u16::from(px[3]);
+        out.push(((u16::from(px[0]) * a + 127) / 255) as u8);
+        out.push(((u16::from(px[1]) * a + 127) / 255) as u8);
+        out.push(((u16::from(px[2]) * a + 127) / 255) as u8);
+        out.push(px[3]);
+    }
+    out
+}
+
+/// Pack a dirty sub-rectangle from a row-major RGBA8 atlas into a tight contiguous scratch buffer.
+pub fn pack_rgba_subrect(
+    pixels: &[u8],
+    atlas_width: u32,
+    dirty: AtlasDirtyRect,
+    scratch: &mut Vec<u8>,
+) {
+    scratch.clear();
+    if dirty.width == 0 || dirty.height == 0 || atlas_width == 0 {
+        return;
+    }
+
+    let atlas_w = atlas_width as usize;
+    let row_bytes = (dirty.width as usize).saturating_mul(4);
+    let total_bytes = row_bytes.saturating_mul(dirty.height as usize);
+    scratch.reserve(total_bytes);
+
+    for row in 0..dirty.height as usize {
+        let src_y = (dirty.y as usize).saturating_add(row);
+        let src_start = src_y
+            .saturating_mul(atlas_w)
+            .saturating_add(dirty.x as usize)
+            .saturating_mul(4);
+        let Some(slice) = pixels.get(src_start..src_start + row_bytes) else {
+            scratch.clear();
+            return;
+        };
+        scratch.extend_from_slice(slice);
+    }
+}
+
+fn shader_info_log(object: gl::GLuint, is_shader: bool) -> String {
+    let mut length: gl::GLint = 0;
+    unsafe {
+        if is_shader {
+            gl::GetShaderiv(object, gl::INFO_LOG_LENGTH as _, &mut length);
+        } else {
+            gl::GetProgramiv(object, gl::INFO_LOG_LENGTH as _, &mut length);
+        }
+    }
+    if length <= 1 {
+        return String::new();
+    }
+    let mut bytes = vec![0_u8; length as usize];
+    unsafe {
+        if is_shader {
+            gl::GetShaderInfoLog(object, length, std::ptr::null_mut(), bytes.as_mut_ptr().cast());
+        } else {
+            gl::GetProgramInfoLog(object, length, std::ptr::null_mut(), bytes.as_mut_ptr().cast());
+        }
+    }
+    String::from_utf8_lossy(&bytes)
+        .trim_end_matches('\0')
+        .trim()
+        .to_string()
+}
+
+fn compile_shader(
+    name: &'static str,
+    kind: gl::GLenum,
+    source: &str,
+) -> Result<gl::GLuint, RenderError> {
+    let shader = unsafe { gl::CreateShader(kind) };
+    let strings: [*const gl::GLchar; 1] = [source.as_ptr().cast::<gl::GLchar>()];
+    let lengths: [gl::GLint; 1] = [source.len() as gl::GLint];
+    unsafe {
+        gl::ShaderSource(shader, 1, strings.as_ptr(), lengths.as_ptr());
+        gl::CompileShader(shader);
+    }
+    let mut status: gl::GLint = 0;
+    unsafe { gl::GetShaderiv(shader, gl::COMPILE_STATUS as _, &mut status) };
+    if status == 0 {
+        let log = shader_info_log(shader, true);
+        unsafe { gl::DeleteShader(shader) };
+        return Err(RenderError::ShaderCompile { name, log });
+    }
+    Ok(shader)
+}
+
+fn link_program(
+    name: &'static str,
+    vert_src: &str,
+    frag_src: &str,
+) -> Result<gl::GLuint, RenderError> {
+    let vert = compile_shader(name, gl::VERTEX_SHADER as _, vert_src)?;
+    let frag = match compile_shader(name, gl::FRAGMENT_SHADER as _, frag_src) {
+        Ok(shader) => shader,
+        Err(err) => {
+            unsafe { gl::DeleteShader(vert) };
+            return Err(err);
+        }
+    };
+
+    let program = unsafe { gl::CreateProgram() };
+    unsafe {
+        gl::AttachShader(program, vert);
+        gl::AttachShader(program, frag);
+        gl::BindAttribLocation(program, QUAD_ATTR_POS, c"a_pos".as_ptr());
+        gl::LinkProgram(program);
+        gl::DeleteShader(vert);
+        gl::DeleteShader(frag);
+    }
+
+    let mut status: gl::GLint = 0;
+    unsafe { gl::GetProgramiv(program, gl::LINK_STATUS as _, &mut status) };
+    if status == 0 {
+        let log = shader_info_log(program, false);
+        unsafe { gl::DeleteProgram(program) };
+        return Err(RenderError::ProgramLink { name, log });
+    }
+    Ok(program)
+}
+
+fn uniform_loc(program: gl::GLuint, name: &CStr) -> gl::GLint {
+    unsafe { gl::GetUniformLocation(program, name.as_ptr()) }
+}
+
+fn build_rounded_rect_program() -> Result<RoundedRectProgram, RenderError> {
+    let program = link_program("rounded_rect", QUAD_VERT_SHADER, ROUNDED_RECT_FRAG_SHADER)?;
+    Ok(RoundedRectProgram {
+        program,
+        u_viewport: uniform_loc(program, c"u_viewport"),
+        u_quad_rect: uniform_loc(program, c"u_quad_rect"),
+        u_rect: uniform_loc(program, c"u_rect"),
+        u_radius: uniform_loc(program, c"u_radius"),
+        u_fill_color: uniform_loc(program, c"u_fill_color"),
+        u_border_width: uniform_loc(program, c"u_border_width"),
+        u_border_color: uniform_loc(program, c"u_border_color"),
+        u_shadow_radius: uniform_loc(program, c"u_shadow_radius"),
+        u_shadow_offset_y: uniform_loc(program, c"u_shadow_offset_y"),
+        u_shadow_color: uniform_loc(program, c"u_shadow_color"),
+    })
+}
+
+fn build_gradient_program() -> Result<GradientProgram, RenderError> {
+    let program = link_program("gradient", QUAD_VERT_SHADER, GRADIENT_FRAG_SHADER)?;
+    Ok(GradientProgram {
+        program,
+        u_viewport: uniform_loc(program, c"u_viewport"),
+        u_quad_rect: uniform_loc(program, c"u_quad_rect"),
+        u_rect: uniform_loc(program, c"u_rect"),
+        u_radius: uniform_loc(program, c"u_radius"),
+        u_kind: uniform_loc(program, c"u_kind"),
+        u_color0: uniform_loc(program, c"u_color0"),
+        u_color1: uniform_loc(program, c"u_color1"),
+        u_params: uniform_loc(program, c"u_params"),
+    })
+}
+
+fn build_textured_program() -> Result<TexturedProgram, RenderError> {
+    let program = link_program("textured", TEXTURED_VERT_SHADER, TEXTURED_FRAG_SHADER)?;
+    Ok(TexturedProgram {
+        program,
+        u_viewport: uniform_loc(program, c"u_viewport"),
+        u_quad_rect: uniform_loc(program, c"u_quad_rect"),
+        u_uv_rect: uniform_loc(program, c"u_uv_rect"),
+        u_tex: uniform_loc(program, c"u_tex"),
+        u_color: uniform_loc(program, c"u_color"),
+        u_clip_rect: uniform_loc(program, c"u_clip_rect"),
+        u_clip_radius: uniform_loc(program, c"u_clip_radius"),
+    })
+}
+
+/// GLES 3.0 2D GPU renderer for SDF rounded rects, gradients, textures, and `GlyphAtlas` text.
+#[derive(Debug)]
+pub struct GlesRenderer {
+    egl: EglContext,
+    rounded_rect_prog: RoundedRectProgram,
+    gradient_prog: GradientProgram,
+    textured_prog: TexturedProgram,
+    vao: gl::GLuint,
+    vbo: gl::GLuint,
+    atlas_texture: gl::GLuint,
+    atlas_generation: u64,
+    atlas_size: (u32, u32),
+    upload_scratch: Vec<u8>,
+    viewport_w: u32,
+    viewport_h: u32,
+    clip_rect: Option<RectF>,
+}
+
+impl GlesRenderer {
+    /// Compile all 3 GLSL ES 3.00 shader programs, allocate the unit-quad VAO/VBO, and create
+    /// the glyph atlas texture on the provided `EglContext`.
+    pub fn new(egl: EglContext) -> Result<Self, RenderError> {
+        egl.make_current()?;
+
+        let rounded_rect_prog = build_rounded_rect_program()?;
+        let gradient_prog = match build_gradient_program() {
+            Ok(prog) => prog,
+            Err(err) => {
+                unsafe { gl::DeleteProgram(rounded_rect_prog.program) };
+                return Err(err);
+            }
+        };
+        let textured_prog = match build_textured_program() {
+            Ok(prog) => prog,
+            Err(err) => {
+                unsafe {
+                    gl::DeleteProgram(gradient_prog.program);
+                    gl::DeleteProgram(rounded_rect_prog.program);
+                }
+                return Err(err);
+            }
+        };
+
+        let mut vao: gl::GLuint = 0;
+        let mut vbo: gl::GLuint = 0;
+        let mut atlas_texture: gl::GLuint = 0;
+        unsafe {
+            gl::GenVertexArrays(1, &mut vao);
+            gl::BindVertexArray(vao);
+
+            gl::GenBuffers(1, &mut vbo);
+            gl::BindBuffer(gl::ARRAY_BUFFER as _, vbo);
+            gl::BufferData(
+                gl::ARRAY_BUFFER as _,
+                std::mem::size_of_val(&UNIT_QUAD_VERTICES) as gl::GLsizeiptr,
+                UNIT_QUAD_VERTICES.as_ptr().cast(),
+                gl::STATIC_DRAW as _,
+            );
+            gl::EnableVertexAttribArray(QUAD_ATTR_POS);
+            gl::VertexAttribPointer(
+                QUAD_ATTR_POS,
+                2,
+                gl::FLOAT as _,
+                gl::FALSE as _,
+                0,
+                std::ptr::null(),
+            );
+            gl::BindVertexArray(0);
+            gl::BindBuffer(gl::ARRAY_BUFFER as _, 0);
+
+            gl::GenTextures(1, &mut atlas_texture);
+            gl::BindTexture(gl::TEXTURE_2D as _, atlas_texture);
+            gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_WRAP_S as _, gl::CLAMP_TO_EDGE);
+            gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_WRAP_T as _, gl::CLAMP_TO_EDGE);
+            gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_MIN_FILTER as _, gl::NEAREST as _);
+            gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_MAG_FILTER as _, gl::NEAREST as _);
+            gl::BindTexture(gl::TEXTURE_2D as _, 0);
+        }
+
+        Ok(Self {
+            egl,
+            rounded_rect_prog,
+            gradient_prog,
+            textured_prog,
+            vao,
+            vbo,
+            atlas_texture,
+            atlas_generation: 0,
+            atlas_size: (0, 0),
+            upload_scratch: Vec::new(),
+            viewport_w: 0,
+            viewport_h: 0,
+            clip_rect: None,
+        })
+    }
+
+    pub fn egl(&self) -> &EglContext {
+        &self.egl
+    }
+
+    pub fn begin_frame(&mut self, target: &EglRenderTarget, clear_color: Rgba) {
+        if self.egl.make_current().is_err() {
+            return;
+        }
+        self.viewport_w = target.width().max(1);
+        self.viewport_h = target.height().max(1);
+        self.clip_rect = None;
+
+        let clear = rgba_to_premul_f32(clear_color);
+        unsafe {
+            gl::BindFramebuffer(gl::FRAMEBUFFER as _, target.fbo());
+            gl::Viewport(0, 0, self.viewport_w as gl::GLsizei, self.viewport_h as gl::GLsizei);
+            gl::Disable(gl::SCISSOR_TEST as _);
+            gl::ClearColor(clear[0], clear[1], clear[2], clear[3]);
+            gl::Clear(gl::COLOR_BUFFER_BIT as _);
+            gl::Enable(gl::BLEND as _);
+            gl::BlendEquation(gl::FUNC_ADD as _);
+            gl::BlendFunc(gl::ONE as _, gl::ONE_MINUS_SRC_ALPHA as _);
+        }
+    }
+
+    pub fn set_clip(&mut self, rect: Option<RectF>) {
+        self.clip_rect = rect;
+        if self.egl.make_current().is_err() {
+            return;
+        }
+        unsafe {
+            match rect {
+                Some(r) if self.viewport_w > 0 && self.viewport_h > 0 => {
+                    let vw = self.viewport_w as f32;
+                    let vh = self.viewport_h as f32;
+                    let x0 = r.x.floor().clamp(0.0, vw) as i32;
+                    let y0 = r.y.floor().clamp(0.0, vh) as i32;
+                    let x1 = (r.x + r.width).ceil().clamp(0.0, vw) as i32;
+                    let y1 = (r.y + r.height).ceil().clamp(0.0, vh) as i32;
+                    gl::Enable(gl::SCISSOR_TEST as _);
+                    gl::Scissor(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0));
+                }
+                _ => {
+                    gl::Disable(gl::SCISSOR_TEST as _);
+                }
+            }
+        }
+    }
+
+    pub fn draw_rounded_rect(&mut self, rect: RectF, style: RoundedRectStyle) {
+        if rect.width <= 0.0 || rect.height <= 0.0 || self.viewport_w == 0 || self.viewport_h == 0 {
+            return;
+        }
+        let has_fill = style.fill.a > 0;
+        let has_border = style.border_width > 0.0 && style.border_color.a > 0;
+        let has_shadow = style.shadow_radius > 0.0 && style.shadow_color.a > 0;
+        if !has_fill && !has_border && !has_shadow {
+            return;
+        }
+
+        let shadow_r = style.shadow_radius.max(0.0);
+        let pad = shadow_r + 1.5;
+        let quad_x = rect.x - pad;
+        let quad_y = rect.y + style.shadow_offset_y.min(0.0) - pad;
+        let quad_w = rect.width + 2.0 * pad;
+        let quad_h = rect.height + style.shadow_offset_y.abs() + 2.0 * pad;
+
+        let fill = rgba_to_premul_f32(style.fill);
+        let border = rgba_to_premul_f32(style.border_color);
+        let shadow = rgba_to_premul_f32(style.shadow_color);
+
+        let prog = &self.rounded_rect_prog;
+        unsafe {
+            gl::BindVertexArray(self.vao);
+            gl::UseProgram(prog.program);
+            gl::Uniform2f(prog.u_viewport, self.viewport_w as f32, self.viewport_h as f32);
+            gl::Uniform4f(prog.u_quad_rect, quad_x, quad_y, quad_w, quad_h);
+            gl::Uniform4f(prog.u_rect, rect.x, rect.y, rect.width, rect.height);
+            gl::Uniform1f(prog.u_radius, style.radius.max(0.0));
+            gl::Uniform4f(prog.u_fill_color, fill[0], fill[1], fill[2], fill[3]);
+            gl::Uniform1f(prog.u_border_width, style.border_width.max(0.0));
+            gl::Uniform4f(prog.u_border_color, border[0], border[1], border[2], border[3]);
+            gl::Uniform1f(prog.u_shadow_radius, shadow_r);
+            gl::Uniform1f(prog.u_shadow_offset_y, style.shadow_offset_y);
+            gl::Uniform4f(prog.u_shadow_color, shadow[0], shadow[1], shadow[2], shadow[3]);
+            gl::DrawArrays(gl::TRIANGLE_STRIP as _, 0, 4);
+            gl::UseProgram(0);
+            gl::BindVertexArray(0);
+        }
+    }
+
+    pub fn draw_gradient(&mut self, rect: RectF, radius: f32, gradient: GradientKind) {
+        if rect.width <= 0.0 || rect.height <= 0.0 || self.viewport_w == 0 || self.viewport_h == 0 {
+            return;
+        }
+
+        let (kind, color0, color1, params) = match gradient {
+            GradientKind::Linear { angle_deg, start, end } => {
+                let rad = angle_deg.to_radians();
+                (
+                    0,
+                    rgba_to_premul_f32(start),
+                    rgba_to_premul_f32(end),
+                    [rad.cos(), rad.sin(), 0.0, 0.0],
+                )
+            }
+            GradientKind::Radial { center_x, center_y, inner, outer } => (
+                1,
+                rgba_to_premul_f32(inner),
+                rgba_to_premul_f32(outer),
+                [center_x, center_y, 0.0, 0.0],
+            ),
+        };
+
+        let pad = 1.5;
+        let prog = &self.gradient_prog;
+        unsafe {
+            gl::BindVertexArray(self.vao);
+            gl::UseProgram(prog.program);
+            gl::Uniform2f(prog.u_viewport, self.viewport_w as f32, self.viewport_h as f32);
+            gl::Uniform4f(
+                prog.u_quad_rect,
+                rect.x - pad,
+                rect.y - pad,
+                rect.width + 2.0 * pad,
+                rect.height + 2.0 * pad,
+            );
+            gl::Uniform4f(prog.u_rect, rect.x, rect.y, rect.width, rect.height);
+            gl::Uniform1f(prog.u_radius, radius.max(0.0));
+            gl::Uniform1i(prog.u_kind, kind);
+            gl::Uniform4f(prog.u_color0, color0[0], color0[1], color0[2], color0[3]);
+            gl::Uniform4f(prog.u_color1, color1[0], color1[1], color1[2], color1[3]);
+            gl::Uniform4f(prog.u_params, params[0], params[1], params[2], params[3]);
+            gl::DrawArrays(gl::TRIANGLE_STRIP as _, 0, 4);
+            gl::UseProgram(0);
+            gl::BindVertexArray(0);
+        }
+    }
+
+    pub fn upload_rgba_texture(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<GlesTexture, RenderError> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .unwrap_or(usize::MAX);
+        if width == 0 || height == 0 || rgba.len() != expected {
+            return Err(RenderError::InvalidTexture {
+                width,
+                height,
+                expected,
+                actual: rgba.len(),
+            });
+        }
+
+        self.egl.make_current()?;
+        let premul = premultiply_rgba_bytes(rgba);
+
+        let mut texture: gl::GLuint = 0;
+        unsafe {
+            gl::GenTextures(1, &mut texture);
+            gl::BindTexture(gl::TEXTURE_2D as _, texture);
+            gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_WRAP_S as _, gl::CLAMP_TO_EDGE);
+            gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_WRAP_T as _, gl::CLAMP_TO_EDGE);
+            gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_MIN_FILTER as _, gl::LINEAR as _);
+            gl::TexParameteri(gl::TEXTURE_2D as _, gl::TEXTURE_MAG_FILTER as _, gl::LINEAR as _);
+            gl::PixelStorei(gl::UNPACK_ALIGNMENT as _, 1);
+            gl::TexImage2D(
+                gl::TEXTURE_2D as _,
+                0,
+                gl::RGBA8 as _,
+                width as gl::GLsizei,
+                height as gl::GLsizei,
+                0,
+                gl::RGBA as _,
+                gl::UNSIGNED_BYTE as _,
+                premul.as_ptr().cast(),
+            );
+            gl::BindTexture(gl::TEXTURE_2D as _, 0);
+        }
+
+        Ok(GlesTexture { context: self.egl.handle(), texture, width, height })
+    }
+
+    pub fn draw_texture(&mut self, rect: RectF, radius: f32, tex: &GlesTexture, tint: Rgba) {
+        if rect.width <= 0.0
+            || rect.height <= 0.0
+            || tex.texture == 0
+            || self.viewport_w == 0
+            || self.viewport_h == 0
+        {
+            return;
+        }
+
+        let color = rgba_to_premul_f32(tint);
+        let prog = &self.textured_prog;
+        unsafe {
+            gl::BindVertexArray(self.vao);
+            gl::UseProgram(prog.program);
+            gl::ActiveTexture(gl::TEXTURE0 as _);
+            gl::BindTexture(gl::TEXTURE_2D as _, tex.texture);
+            gl::Uniform1i(prog.u_tex, 0);
+            gl::Uniform2f(prog.u_viewport, self.viewport_w as f32, self.viewport_h as f32);
+            gl::Uniform4f(prog.u_quad_rect, rect.x, rect.y, rect.width, rect.height);
+            gl::Uniform4f(prog.u_uv_rect, 0.0, 0.0, 1.0, 1.0);
+            gl::Uniform4f(prog.u_color, color[0], color[1], color[2], color[3]);
+            gl::Uniform4f(prog.u_clip_rect, rect.x, rect.y, rect.width, rect.height);
+            gl::Uniform1f(prog.u_clip_radius, radius.max(0.0));
+            gl::DrawArrays(gl::TRIANGLE_STRIP as _, 0, 4);
+            gl::BindTexture(gl::TEXTURE_2D as _, 0);
+            gl::UseProgram(0);
+            gl::BindVertexArray(0);
+        }
+    }
+
+    pub fn sync_text_atlas(&mut self, text: &mut TextEngine) {
+        if self.egl.make_current().is_err() {
+            return;
+        }
+
+        let (atlas_w, atlas_h) = text.atlas().dimensions();
+        let atlas_gen = text.atlas().generation();
+        if atlas_w == 0 || atlas_h == 0 {
+            return;
+        }
+
+        if atlas_gen != self.atlas_generation || (atlas_w, atlas_h) != self.atlas_size {
+            unsafe {
+                gl::BindTexture(gl::TEXTURE_2D as _, self.atlas_texture);
+                gl::PixelStorei(gl::UNPACK_ALIGNMENT as _, 1);
+                gl::TexImage2D(
+                    gl::TEXTURE_2D as _,
+                    0,
+                    gl::RGBA8 as _,
+                    atlas_w as gl::GLsizei,
+                    atlas_h as gl::GLsizei,
+                    0,
+                    gl::RGBA as _,
+                    gl::UNSIGNED_BYTE as _,
+                    text.atlas().pixels().as_ptr().cast(),
+                );
+                gl::BindTexture(gl::TEXTURE_2D as _, 0);
+            }
+            let _ = text.atlas_mut().take_dirty();
+            self.atlas_generation = atlas_gen;
+            self.atlas_size = (atlas_w, atlas_h);
+        } else if let Some(dirty) = text.atlas_mut().take_dirty() {
+            if dirty.width > 0 && dirty.height > 0 {
+                pack_rgba_subrect(text.atlas().pixels(), atlas_w, dirty, &mut self.upload_scratch);
+                if !self.upload_scratch.is_empty() {
+                    unsafe {
+                        gl::BindTexture(gl::TEXTURE_2D as _, self.atlas_texture);
+                        gl::PixelStorei(gl::UNPACK_ALIGNMENT as _, 1);
+                        gl::TexSubImage2D(
+                            gl::TEXTURE_2D as _,
+                            0,
+                            dirty.x as gl::GLint,
+                            dirty.y as gl::GLint,
+                            dirty.width as gl::GLsizei,
+                            dirty.height as gl::GLsizei,
+                            gl::RGBA as _,
+                            gl::UNSIGNED_BYTE as _,
+                            self.upload_scratch.as_ptr().cast(),
+                        );
+                        gl::BindTexture(gl::TEXTURE_2D as _, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn draw_text(&mut self, origin_x: f32, origin_y: f32, shaped: &ShapedText, color: Rgba) {
+        if shaped.quads.is_empty()
+            || self.atlas_generation == 0
+            || self.viewport_w == 0
+            || self.viewport_h == 0
+        {
+            return;
+        }
+
+        let mask_color = rgba_to_premul_f32(color);
+        let prog = &self.textured_prog;
+        unsafe {
+            gl::BindVertexArray(self.vao);
+            gl::UseProgram(prog.program);
+            gl::ActiveTexture(gl::TEXTURE0 as _);
+            gl::BindTexture(gl::TEXTURE_2D as _, self.atlas_texture);
+            gl::Uniform1i(prog.u_tex, 0);
+            gl::Uniform2f(prog.u_viewport, self.viewport_w as f32, self.viewport_h as f32);
+            gl::Uniform4f(prog.u_clip_rect, 0.0, 0.0, 0.0, 0.0);
+            gl::Uniform1f(prog.u_clip_radius, 0.0);
+
+            for quad in &shaped.quads {
+                if quad.width <= 0.0 || quad.height <= 0.0 {
+                    continue;
+                }
+                let quad_color = if quad.is_color { [1.0, 1.0, 1.0, 1.0] } else { mask_color };
+                gl::Uniform4f(
+                    prog.u_quad_rect,
+                    origin_x + quad.x,
+                    origin_y + quad.y,
+                    quad.width,
+                    quad.height,
+                );
+                gl::Uniform4f(
+                    prog.u_uv_rect,
+                    quad.u0,
+                    quad.v0,
+                    quad.u1 - quad.u0,
+                    quad.v1 - quad.v0,
+                );
+                gl::Uniform4f(
+                    prog.u_color,
+                    quad_color[0],
+                    quad_color[1],
+                    quad_color[2],
+                    quad_color[3],
+                );
+                gl::DrawArrays(gl::TRIANGLE_STRIP as _, 0, 4);
+            }
+
+            gl::BindTexture(gl::TEXTURE_2D as _, 0);
+            gl::UseProgram(0);
+            gl::BindVertexArray(0);
+        }
+    }
+
+    pub fn end_frame(&mut self) {
+        self.clip_rect = None;
+        if self.egl.make_current().is_ok() {
+            unsafe {
+                gl::Disable(gl::SCISSOR_TEST as _);
+                gl::Disable(gl::BLEND as _);
+                gl::UseProgram(0);
+                gl::BindVertexArray(0);
+                gl::BindFramebuffer(gl::FRAMEBUFFER as _, 0);
+            }
+            self.egl.finish();
+        }
+    }
+}
+
+impl Drop for GlesRenderer {
+    fn drop(&mut self) {
+        let rounded_prog = self.rounded_rect_prog.program;
+        let gradient_prog = self.gradient_prog.program;
+        let textured_prog = self.textured_prog.program;
+        let atlas_tex = self.atlas_texture;
+        let vbo = self.vbo;
+        let vao = self.vao;
+
+        self.egl.handle().with_current(|| unsafe {
+            if rounded_prog != 0 {
+                gl::DeleteProgram(rounded_prog);
+            }
+            if gradient_prog != 0 {
+                gl::DeleteProgram(gradient_prog);
+            }
+            if textured_prog != 0 {
+                gl::DeleteProgram(textured_prog);
+            }
+            if atlas_tex != 0 {
+                gl::DeleteTextures(1, &atlas_tex);
+            }
+            if vbo != 0 {
+                gl::DeleteBuffers(1, &vbo);
+            }
+            if vao != 0 {
+                gl::DeleteVertexArrays(1, &vao);
+            }
+        });
+
+        self.rounded_rect_prog.program = 0;
+        self.gradient_prog.program = 0;
+        self.textured_prog.program = 0;
+        self.atlas_texture = 0;
+        self.vbo = 0;
+        self.vao = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rgba_to_premul_f32_premultiplies_alpha_correctly() {
+        assert_eq!(rgba_to_premul_f32(Rgba::new(255, 255, 255, 255)), [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(rgba_to_premul_f32(Rgba::new(200, 100, 50, 0)), [0.0, 0.0, 0.0, 0.0]);
+
+        let half = rgba_to_premul_f32(Rgba::new(255, 0, 128, 128));
+        let expected_a = 128.0 / 255.0;
+        assert!((half[0] - expected_a).abs() < 1e-6);
+        assert_eq!(half[1], 0.0);
+        assert!((half[2] - (128.0 / 255.0) * expected_a).abs() < 1e-6);
+        assert!((half[3] - expected_a).abs() < 1e-6);
+
+        let premul = premultiply_rgba_bytes(&[200, 100, 50, 128, 255, 0, 42, 255]);
+        assert_eq!(premul, vec![100, 50, 25, 128, 255, 0, 42, 255]);
+    }
+
+    #[test]
+    fn pack_rgba_subrect_packs_tight_contiguous_rows() {
+        // 4x4 RGBA atlas where each pixel is [x, y, 0xAA, 0xFF].
+        let mut atlas = vec![0_u8; 4 * 4 * 4];
+        for y in 0..4_u32 {
+            for x in 0..4_u32 {
+                let idx = ((y * 4 + x) * 4) as usize;
+                atlas[idx] = x as u8;
+                atlas[idx + 1] = y as u8;
+                atlas[idx + 2] = 0xAA;
+                atlas[idx + 3] = 0xFF;
+            }
+        }
+
+        let mut scratch = vec![0xDE, 0xAD];
+        pack_rgba_subrect(
+            &atlas,
+            4,
+            AtlasDirtyRect { x: 1, y: 2, width: 2, height: 2 },
+            &mut scratch,
+        );
+
+        assert_eq!(
+            scratch,
+            vec![
+                1, 2, 0xAA, 0xFF, 2, 2, 0xAA, 0xFF, // row y=2, x=1..3
+                1, 3, 0xAA, 0xFF, 2, 3, 0xAA, 0xFF, // row y=3, x=1..3
+            ]
+        );
+    }
+
+    #[test]
+    fn glsl_es3_shaders_have_valid_headers_and_outputs() {
+        for shader in [
+            QUAD_VERT_SHADER,
+            ROUNDED_RECT_FRAG_SHADER,
+            GRADIENT_FRAG_SHADER,
+            TEXTURED_VERT_SHADER,
+            TEXTURED_FRAG_SHADER,
+        ] {
+            assert!(shader.starts_with("#version 300 es\n"));
+            assert!(!shader.contains("attribute "));
+            assert!(!shader.contains("varying "));
+            assert!(!shader.contains("gl_FragColor"));
+        }
+
+        for frag in [ROUNDED_RECT_FRAG_SHADER, GRADIENT_FRAG_SHADER, TEXTURED_FRAG_SHADER] {
+            assert!(frag.contains("precision highp float;"));
+            assert!(frag.contains("out vec4 frag_color;"));
+        }
+    }
+}

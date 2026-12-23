@@ -4,6 +4,7 @@ use std::{
     os::fd::BorrowedFd,
     path::PathBuf,
     process::ExitCode,
+    rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -14,10 +15,17 @@ use nix::{
 };
 
 use tema_shell::{
-    config::{self, BarPosition, ConfigWatcher, ShellConfig},
+    config::{self, BarPosition, ConfigWatcher, Rgba, ShellConfig},
+    render::{
+        DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, RectF,
+        RoundedRectStyle, SwapchainError, TextEngine,
+    },
     wayland::{
         client::{LayerSurfaceIds, ShellEvent, WaylandClient},
-        proto::{wp_cursor_shape_device_v1, zwlr_layer_shell_v1, zwlr_layer_surface_v1, Anchor},
+        proto::{
+            wp_cursor_shape_device_v1, zwlr_layer_shell_v1, zwlr_layer_surface_v1, Anchor,
+            DRM_FORMAT_ARGB8888,
+        },
         shm::ShmBuffer,
     },
 };
@@ -95,13 +103,70 @@ fn bar_anchor(pos: BarPosition) -> Anchor {
     }
 }
 
+struct GpuState {
+    gbm: Rc<GbmAllocator>,
+    renderer: GlesRenderer,
+    text: TextEngine,
+}
+
+fn init_gpu(client: &WaylandClient) -> Option<GpuState> {
+    let Some(feedback) = client.dmabuf_feedback() else {
+        log::warn!(
+            "compositor did not advertise zwp_linux_dmabuf_v1 feedback; falling back to wl_shm"
+        );
+        return None;
+    };
+    let Some(dev) = feedback.render_device() else {
+        log::warn!("DMA-BUF feedback did not include a render device; falling back to wl_shm");
+        return None;
+    };
+
+    let gbm = match GbmAllocator::open_device(dev) {
+        Ok(gbm) => Rc::new(gbm),
+        Err(err) => {
+            log::warn!("GPU init failed (GBM open_device): {err}; falling back to wl_shm");
+            return None;
+        }
+    };
+
+    let egl = match EglContext::new(Rc::clone(&gbm)) {
+        Ok(egl) => egl,
+        Err(err) => {
+            log::warn!("GPU init failed (EGL): {err}; falling back to wl_shm");
+            return None;
+        }
+    };
+
+    let renderer = match GlesRenderer::new(egl) {
+        Ok(renderer) => renderer,
+        Err(err) => {
+            log::warn!("GPU init failed (GLES3 renderer): {err}; falling back to wl_shm");
+            return None;
+        }
+    };
+
+    log::info!("initialized GLES3 GPU renderer via GBM + zwp_linux_dmabuf_v1");
+    Some(GpuState { gbm, renderer, text: TextEngine::new() })
+}
+
 struct BarSurface {
     output_id: u32,
     output_name: Option<String>,
     ids: LayerSurfaceIds,
     configured: Option<(u32, u32)>,
     scale_120: u32,
-    buffers: Vec<ShmBuffer>,
+    shm_buffers: Vec<ShmBuffer>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+    targets: Vec<Option<EglRenderTarget>>,
+}
+
+fn cleanup_bar(bar: &mut BarSurface, client: &mut WaylandClient) {
+    bar.targets.clear();
+    bar.swapchain.clear(client);
+    for buf in bar.shm_buffers.drain(..) {
+        client.destroy_buffer(buf.buffer_id);
+    }
 }
 
 fn map_bar_for_output(
@@ -134,14 +199,142 @@ fn map_bar_for_output(
         bar_cfg.height
     );
 
+    let swapchain = DmabufSwapchain::new();
+    let swapchain_generation = swapchain.generation();
     Ok(BarSurface {
         output_id,
         output_name,
         ids,
         configured: None,
         scale_120: 120,
-        buffers: Vec::new(),
+        shm_buffers: Vec::new(),
+        swapchain,
+        swapchain_generation,
+        targets: Vec::new(),
     })
+}
+
+fn present_bar(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    bar: &mut BarSurface,
+    config: &ShellConfig,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<(), String> {
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+
+    if let Some(gpu) = gpu {
+        let (scale, phys_w, phys_h) = if bar.ids.viewport_id.is_some() {
+            let scale_120 = bar.scale_120.max(1);
+            let w = ((u64::from(logical_w) * u64::from(scale_120) + 60) / 120).max(1) as u32;
+            let h = ((u64::from(logical_h) * u64::from(scale_120) + 60) / 120).max(1) as u32;
+            (scale_120 as f32 / 120.0, w, h)
+        } else {
+            (1.0, logical_w, logical_h)
+        };
+
+        let modifiers = client
+            .dmabuf_feedback()
+            .map(|fb| fb.modifiers_for(DRM_FORMAT_ARGB8888))
+            .unwrap_or_default();
+
+        let slot_idx = match bar
+            .swapchain
+            .acquire(&gpu.gbm, client, phys_w, phys_h, &modifiers)
+        {
+            Ok(idx) => idx,
+            Err(SwapchainError::Exhausted) => {
+                log::debug!(
+                    "swapchain exhausted for surface={}, skipping frame",
+                    bar.ids.surface_id
+                );
+                return Ok(());
+            }
+            Err(err) => return Err(format!("swapchain acquire: {err}")),
+        };
+
+        let current_gen = bar.swapchain.generation();
+        if current_gen != bar.swapchain_generation {
+            bar.targets.clear();
+            bar.swapchain_generation = current_gen;
+        }
+        if bar.targets.len() <= slot_idx {
+            bar.targets.resize_with(slot_idx + 1, || None);
+        }
+        if bar.targets[slot_idx].is_none() {
+            let target = gpu
+                .renderer
+                .egl()
+                .import_render_target(&bar.swapchain.slot(slot_idx).bo)
+                .map_err(|e| format!("EGL import render target: {e}"))?;
+            bar.targets[slot_idx] = Some(target);
+        }
+        let target = bar.targets[slot_idx]
+            .as_ref()
+            .expect("render target initialized");
+
+        let bar_cfg = config.bar_for_output(bar.output_name.as_deref());
+        let output_label = bar.output_name.as_deref().unwrap_or("unknown");
+        let label = format!("tema-shell  •  {output_label}  {scale:.2}x");
+        let shaped = gpu
+            .text
+            .shape_line(&label, &config.theme.font, 12.0 * scale, false, None);
+
+        let outer_margin_x = 8.0 * scale;
+        let outer_margin_y = 4.0 * scale;
+        let pad_x = 14.0 * scale;
+        let pill_h = (phys_h as f32 - 2.0 * outer_margin_y).max(1.0);
+        let max_pill_w = (phys_w as f32 - 2.0 * outer_margin_x).max(1.0);
+        let pill_w = (shaped.width + 2.0 * pad_x).min(max_pill_w).max(1.0);
+        let pill_x = outer_margin_x;
+        let pill_y = ((phys_h as f32 - pill_h) * 0.5).max(0.0);
+        let pill_rect = RectF { x: pill_x, y: pill_y, width: pill_w, height: pill_h };
+        let pill_radius = (bar_cfg.radius as f32 * scale).min(pill_h * 0.5);
+        let border_width = (1.0 * scale).max(1.0);
+
+        let text_x = (pill_x + pad_x).round();
+        let text_y = (pill_y + (pill_h - shaped.height) * 0.5).round();
+
+        gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+        gpu.renderer.sync_text_atlas(&mut gpu.text);
+        gpu.renderer.draw_rounded_rect(
+            pill_rect,
+            RoundedRectStyle {
+                fill: config.theme.surface,
+                radius: pill_radius,
+                border_width,
+                border_color: config.theme.accent,
+                shadow_radius: 0.0,
+                shadow_offset_y: 0.0,
+                shadow_color: Rgba::new(0, 0, 0, 0),
+            },
+        );
+        gpu.renderer.set_clip(Some(pill_rect));
+        gpu.renderer
+            .draw_text(text_x, text_y, &shaped, config.theme.text);
+        gpu.renderer.set_clip(None);
+        gpu.renderer.end_frame();
+
+        let wl_buffer_id = bar.swapchain.slot(slot_idx).wl_buffer_id;
+        client.present_buffer(&bar.ids, serial, wl_buffer_id, logical_w, logical_h, phys_w, phys_h);
+    } else {
+        let buf = client
+            .ack_and_present_solid(
+                &bar.ids,
+                serial,
+                logical_w,
+                logical_h,
+                bar.scale_120,
+                config.theme.background,
+            )
+            .map_err(|e| format!("present solid: {e}"))?;
+        bar.shm_buffers.push(buf);
+    }
+
+    Ok(())
 }
 
 fn run() -> Result<(), String> {
@@ -155,6 +348,7 @@ fn run() -> Result<(), String> {
         ConfigWatcher::new(config_path.clone()).map_err(|e| format!("config watcher: {e}"))?;
 
     let mut client = WaylandClient::connect().map_err(|e| format!("Wayland connect: {e}"))?;
+    let mut gpu = init_gpu(&client);
 
     let mut bars = Vec::new();
     let initial_outputs = client.outputs().to_vec();
@@ -170,7 +364,7 @@ fn run() -> Result<(), String> {
         bars.push(map_bar_for_output(&mut client, &config, output.wl_output_id, output.name)?);
     }
 
-    while RUNNING.load(Ordering::SeqCst) {
+    'main_loop: while RUNNING.load(Ordering::SeqCst) {
         client.flush().map_err(|e| format!("Wayland flush: {e}"))?;
 
         let wl_events = if client.has_pending_write() {
@@ -214,7 +408,15 @@ fn run() -> Result<(), String> {
                 }
                 ShellEvent::OutputRemoved { wl_output_id } => {
                     log::info!("output removed: id={wl_output_id}");
-                    bars.retain(|b| b.output_id != wl_output_id);
+                    let mut idx = 0;
+                    while idx < bars.len() {
+                        if bars[idx].output_id == wl_output_id {
+                            let mut bar = bars.remove(idx);
+                            cleanup_bar(&mut bar, &mut client);
+                        } else {
+                            idx += 1;
+                        }
+                    }
                 }
                 ShellEvent::LayerConfigured { surface_id, serial, width, height } => {
                     log::info!(
@@ -222,22 +424,28 @@ fn run() -> Result<(), String> {
                     );
                     if let Some(bar) = bars.iter_mut().find(|b| b.ids.surface_id == surface_id) {
                         bar.configured = Some((width, height));
-                        let buf = client
-                            .ack_and_present_solid(
-                                &bar.ids,
-                                Some(serial),
-                                width,
-                                height,
-                                bar.scale_120,
-                                config.theme.background,
-                            )
-                            .map_err(|e| format!("present solid: {e}"))?;
-                        bar.buffers.push(buf);
+                        present_bar(
+                            &mut client,
+                            gpu.as_mut(),
+                            bar,
+                            &config,
+                            Some(serial),
+                            width,
+                            height,
+                        )?;
                     }
                 }
                 ShellEvent::LayerClosed { surface_id } => {
                     log::info!("layer closed: surface={surface_id}");
-                    bars.retain(|b| b.ids.surface_id != surface_id);
+                    let mut idx = 0;
+                    while idx < bars.len() {
+                        if bars[idx].ids.surface_id == surface_id {
+                            let mut bar = bars.remove(idx);
+                            cleanup_bar(&mut bar, &mut client);
+                        } else {
+                            idx += 1;
+                        }
+                    }
                 }
                 ShellEvent::FractionalScale { surface_id, scale_120 } => {
                     log::info!(
@@ -247,30 +455,31 @@ fn run() -> Result<(), String> {
                     if let Some(bar) = bars.iter_mut().find(|b| b.ids.surface_id == surface_id) {
                         bar.scale_120 = scale_120;
                         if let Some((w, h)) = bar.configured {
-                            let buf = client
-                                .ack_and_present_solid(
-                                    &bar.ids,
-                                    None,
-                                    w,
-                                    h,
-                                    scale_120,
-                                    config.theme.background,
-                                )
-                                .map_err(|e| format!("re-present on scale: {e}"))?;
-                            bar.buffers.push(buf);
+                            present_bar(&mut client, gpu.as_mut(), bar, &config, None, w, h)?;
                         }
                     }
                 }
                 ShellEvent::BufferReleased { buffer_id } => {
-                    for bar in &mut bars {
-                        if let Some(pos) = bar
-                            .buffers
-                            .iter()
-                            .position(|buf| buf.buffer_id == buffer_id)
-                        {
-                            bar.buffers.remove(pos);
-                            client.destroy_buffer(buffer_id);
-                            break;
+                    let mut handled = false;
+                    if gpu.is_some() {
+                        for bar in &mut bars {
+                            if bar.swapchain.mark_released(buffer_id) {
+                                handled = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !handled {
+                        for bar in &mut bars {
+                            if let Some(pos) = bar
+                                .shm_buffers
+                                .iter()
+                                .position(|buf| buf.buffer_id == buffer_id)
+                            {
+                                bar.shm_buffers.remove(pos);
+                                client.destroy_buffer(buffer_id);
+                                break;
+                            }
                         }
                     }
                 }
@@ -295,7 +504,7 @@ fn run() -> Result<(), String> {
                     log::info!("key: keysym=0x{keysym:04x} utf8={utf8:?} pressed={pressed}");
                     if pressed && keysym == 0xff1b {
                         log::info!("Escape pressed, exiting");
-                        return Ok(());
+                        break 'main_loop;
                     }
                 }
                 ShellEvent::FrameDone { .. } => {}
@@ -319,17 +528,7 @@ fn run() -> Result<(), String> {
                         if let Some((w, _)) = bar.configured {
                             let new_h = bar_cfg.height.max(1);
                             bar.configured = Some((w, new_h));
-                            let buf = client
-                                .ack_and_present_solid(
-                                    &bar.ids,
-                                    None,
-                                    w,
-                                    new_h,
-                                    bar.scale_120,
-                                    config.theme.background,
-                                )
-                                .map_err(|e| format!("re-present on reload: {e}"))?;
-                            bar.buffers.push(buf);
+                            present_bar(&mut client, gpu.as_mut(), bar, &config, None, w, new_h)?;
                         }
                     }
                 }
@@ -340,7 +539,13 @@ fn run() -> Result<(), String> {
         }
     }
 
-    log::info!("signal received, shutting down");
+    log::info!("shutting down");
+    for bar in &mut bars {
+        cleanup_bar(bar, &mut client);
+    }
+    let _ = client.flush();
+    drop(bars);
+    drop(gpu);
     Ok(())
 }
 
