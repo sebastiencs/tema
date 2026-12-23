@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     env,
-    ffi::OsStr,
+    ffi::OsString,
     fmt, fs,
     io::ErrorKind,
     os::fd::AsRawFd,
@@ -156,6 +156,7 @@ fn optional_bits(value: Option<f64>) -> Option<u64> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeConfig {
     path: PathBuf,
+    included_paths: Vec<PathBuf>,
     pub general: GeneralConfig,
     pub xwayland: XwaylandConfig,
     pub session_management: SessionManagementConfig,
@@ -802,24 +803,20 @@ pub struct ConfigWatcher {
     stopped: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum ConfigWatchSlot {
-    /// `config_path` without following symlinks (Hyprland-style `IN_DONT_FOLLOW`).
-    LogicalFile,
-    /// Symlink target from `canonicalize`, when distinct from the logical path.
-    ResolvedTarget,
-    /// Ancestor directory used to observe create/delete/rename of the config entry.
-    ParentDirectory,
-    /// Ancestor directory of a symlink target when it lives in another directory,
-    /// so unlinking and recreating the target (e.g. during `git` or atomic saves)
-    /// still triggers a resync and reload.
-    TargetParentDirectory,
+    /// Direct file watch (root or included file, logical or symlink target).
+    File,
+    /// Directory watch; reloads when an event matches any tracked filename
+    /// (or when the directory itself is deleted/moved/unmounted).
+    Directory { file_names: BTreeSet<OsString> },
 }
 
 #[derive(Debug)]
 pub enum ConfigWatcherAction {
     Start,
     Event,
+    Resync,
     Failed { error: std::io::Error },
     Stop,
 }
@@ -1188,9 +1185,11 @@ impl RuntimeConfig {
             }
         };
 
-        let parsed: ConfigFile = crate::kdl_config::parse_config_file(&file)
+        let (parsed, included_paths) = crate::kdl_config::parse_config_file_from_path(path, &file)
             .with_context(|| format!("failed to parse {}", path.display()))?;
-        Self::compile(path.to_path_buf(), parsed, xkb)
+        let mut config = Self::compile(path.to_path_buf(), parsed, xkb)?;
+        config.included_paths = included_paths;
+        Ok(config)
     }
 
     /// Strict loader for hot-reload: missing or momentarily empty/truncated files
@@ -1202,9 +1201,11 @@ impl RuntimeConfig {
             anyhow::bail!("config file {} is empty; keeping previous config", path.display());
         }
 
-        let parsed: ConfigFile = crate::kdl_config::parse_config_file(&file)
+        let (parsed, included_paths) = crate::kdl_config::parse_config_file_from_path(path, &file)
             .with_context(|| format!("failed to parse {}", path.display()))?;
-        Self::compile(path.to_path_buf(), parsed, xkb)
+        let mut config = Self::compile(path.to_path_buf(), parsed, xkb)?;
+        config.included_paths = included_paths;
+        Ok(config)
     }
 
     pub(crate) fn compile(path: PathBuf, parsed: ConfigFile, xkb: &Xkb) -> anyhow::Result<Self> {
@@ -1341,6 +1342,7 @@ impl RuntimeConfig {
 
         Ok(Self {
             path,
+            included_paths: Vec::new(),
             general: GeneralConfig {
                 cursor_theme: sanitize_cursor_theme(parsed.general.cursor_theme),
                 cursor_size: sanitize_cursor_size(parsed.general.cursor_size),
@@ -1398,6 +1400,7 @@ impl RuntimeConfig {
     fn defaults_with_path(path: PathBuf) -> Self {
         Self {
             path,
+            included_paths: Vec::new(),
             general: GeneralConfig {
                 cursor_theme: DEFAULT_CURSOR_THEME.to_string(),
                 cursor_size: DEFAULT_CURSOR_SIZE,
@@ -1434,6 +1437,10 @@ impl RuntimeConfig {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn included_paths(&self) -> &[PathBuf] {
+        &self.included_paths
     }
 
     pub fn output_scale(&self, output_name: &str) -> Option<OutputScaleSetting> {
@@ -1845,7 +1852,7 @@ impl ConfigWatcher {
             watches: HashMap::new(),
             stopped: false,
         };
-        watcher.sync_watches(initial_state.path())?;
+        watcher.sync_watches(initial_state.path(), initial_state.included_paths())?;
         Ok(watcher)
     }
 
@@ -1871,17 +1878,18 @@ impl ConfigWatcher {
         });
     }
 
-    /// Drop every watch and subscribe again from `config_path` (logical path).
-    fn sync_watches(&mut self, config_path: &Path) -> std::io::Result<()> {
+    /// Drop every watch and subscribe again from `config_path` (logical path)
+    /// and `included_paths`.
+    fn sync_watches(
+        &mut self,
+        config_path: &Path,
+        included_paths: &[PathBuf],
+    ) -> std::io::Result<()> {
         for descriptor in self.watches.keys().cloned().collect::<Vec<_>>() {
             let _ = self.inotify.watches().remove(descriptor);
         }
         self.watches.clear();
 
-        let Some(config_dir) = config_path.parent() else {
-            return Ok(());
-        };
-        let parent_watch_path = nearest_existing_directory(config_dir);
         let parent_mask = WatchMask::CREATE
             | WatchMask::DELETE
             | WatchMask::CLOSE_WRITE
@@ -1890,16 +1898,55 @@ impl ConfigWatcher {
             | WatchMask::DELETE_SELF
             | WatchMask::MOVE_SELF
             | WatchMask::ATTRIB;
-        let descriptor = self
-            .inotify
-            .watches()
-            .add(&parent_watch_path, parent_mask)?;
-        self.watches
-            .insert(descriptor, ConfigWatchSlot::ParentDirectory);
 
-        let Ok(meta) = fs::symlink_metadata(config_path) else {
-            return Ok(());
+        let mut dir_watches: BTreeMap<PathBuf, (bool, BTreeSet<OsString>)> = BTreeMap::new();
+        let mut record_dir = |path: &Path, is_root: bool| {
+            if let Some((dir, name)) = nearest_existing_directory_and_entry(path) {
+                let entry = dir_watches
+                    .entry(dir)
+                    .or_insert_with(|| (false, BTreeSet::new()));
+                entry.0 |= is_root;
+                entry.1.insert(name);
+            }
         };
+
+        let watched_paths = std::iter::once((config_path, true))
+            .chain(included_paths.iter().map(|path| (path.as_path(), false)));
+
+        for (path, is_root) in watched_paths.clone() {
+            record_dir(path, is_root);
+            if let Ok(meta) = fs::symlink_metadata(path) {
+                if meta.file_type().is_symlink() {
+                    if let Some(target_path) = symlink_target_path(path) {
+                        record_dir(&target_path, is_root);
+                    }
+                }
+            }
+        }
+
+        for (dir, (is_root, file_names)) in dir_watches {
+            match self.inotify.watches().add(&dir, parent_mask) {
+                Ok(descriptor) => match self.watches.get_mut(&descriptor) {
+                    Some(ConfigWatchSlot::Directory { file_names: existing }) => {
+                        existing.extend(file_names);
+                    }
+                    _ => {
+                        self.watches
+                            .insert(descriptor, ConfigWatchSlot::Directory { file_names });
+                    }
+                },
+                Err(error) => {
+                    if is_root {
+                        return Err(error);
+                    }
+                    log::warn!(
+                        "failed to watch directory {} for included config: {:?}",
+                        dir.display(),
+                        error
+                    );
+                }
+            }
+        }
 
         let logical_mask = WatchMask::MODIFY
             | WatchMask::CLOSE_WRITE
@@ -1907,34 +1954,51 @@ impl ConfigWatcher {
             | WatchMask::DELETE_SELF
             | WatchMask::MOVE_SELF
             | WatchMask::DONT_FOLLOW;
-        let descriptor = self.inotify.watches().add(config_path, logical_mask)?;
-        self.watches
-            .insert(descriptor, ConfigWatchSlot::LogicalFile);
+        let target_mask = WatchMask::MODIFY
+            | WatchMask::CLOSE_WRITE
+            | WatchMask::ATTRIB
+            | WatchMask::DELETE_SELF
+            | WatchMask::MOVE_SELF;
 
-        if meta.file_type().is_symlink() {
-            if let Some(target_path) = symlink_target_path(config_path) {
-                if let Some(target_dir) = target_path.parent() {
-                    let target_parent = nearest_existing_directory(target_dir);
-                    if target_parent != parent_watch_path {
-                        if let Ok(descriptor) =
-                            self.inotify.watches().add(&target_parent, parent_mask)
-                        {
-                            self.watches
-                                .insert(descriptor, ConfigWatchSlot::TargetParentDirectory);
-                        }
+        for (path, is_root) in watched_paths {
+            let Ok(meta) = fs::symlink_metadata(path) else {
+                continue;
+            };
+            match self.inotify.watches().add(path, logical_mask) {
+                Ok(descriptor) => {
+                    self.watches
+                        .entry(descriptor)
+                        .or_insert(ConfigWatchSlot::File);
+                }
+                Err(error) => {
+                    if is_root {
+                        return Err(error);
                     }
+                    log::warn!("failed to watch included config {}: {:?}", path.display(), error);
                 }
             }
-            if let Ok(canonical) = fs::canonicalize(config_path) {
-                if canonical != config_path {
-                    let target_mask = WatchMask::MODIFY
-                        | WatchMask::CLOSE_WRITE
-                        | WatchMask::ATTRIB
-                        | WatchMask::DELETE_SELF
-                        | WatchMask::MOVE_SELF;
-                    let descriptor = self.inotify.watches().add(&canonical, target_mask)?;
-                    self.watches
-                        .insert(descriptor, ConfigWatchSlot::ResolvedTarget);
+
+            if meta.file_type().is_symlink() {
+                if let Ok(canonical) = fs::canonicalize(path) {
+                    if canonical != path {
+                        match self.inotify.watches().add(&canonical, target_mask) {
+                            Ok(descriptor) => {
+                                self.watches
+                                    .entry(descriptor)
+                                    .or_insert(ConfigWatchSlot::File);
+                            }
+                            Err(error) => {
+                                if is_root {
+                                    return Err(error);
+                                }
+                                log::warn!(
+                                    "failed to watch included config target {}: {:?}",
+                                    canonical.display(),
+                                    error
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1943,11 +2007,6 @@ impl ConfigWatcher {
     }
 
     fn on_event(&mut self, state: &mut State, dispatcher: &mut Dispatcher) {
-        let config_path = state.config.path().to_path_buf();
-        let config_file_name = config_path.file_name().map(|name| name.to_owned());
-        let target_file_name = symlink_target_path(&config_path)
-            .and_then(|target| target.file_name().map(|name| name.to_owned()));
-
         let mut should_reload = false;
         let mut should_resync = false;
 
@@ -1969,12 +2028,12 @@ impl ConfigWatcher {
                             continue;
                         }
 
-                        let Some(slot) = self.watches.get(&event.wd).copied() else {
+                        let Some(slot) = self.watches.get(&event.wd) else {
                             continue;
                         };
 
                         match slot {
-                            ConfigWatchSlot::LogicalFile | ConfigWatchSlot::ResolvedTarget => {
+                            ConfigWatchSlot::File => {
                                 if event.mask.intersects(
                                     EventMask::MODIFY
                                         | EventMask::CLOSE_WRITE
@@ -1991,20 +2050,27 @@ impl ConfigWatcher {
                                     should_resync = true;
                                 }
                             }
-                            ConfigWatchSlot::ParentDirectory => {
-                                if parent_directory_event_affects_config(
-                                    &event,
-                                    config_file_name.as_deref(),
-                                ) {
-                                    should_reload = true;
+                            ConfigWatchSlot::Directory { file_names } => {
+                                if event
+                                    .mask
+                                    .intersects(EventMask::DELETE_SELF | EventMask::MOVE_SELF)
+                                {
                                     should_resync = true;
                                 }
-                            }
-                            ConfigWatchSlot::TargetParentDirectory => {
-                                if parent_directory_event_affects_config(
-                                    &event,
-                                    target_file_name.as_deref(),
-                                ) {
+                                if event.name.is_none() && event.mask.contains(EventMask::ATTRIB) {
+                                    should_reload = true;
+                                    should_resync = true;
+                                } else if event.name.is_some_and(|name| file_names.contains(name))
+                                    && event.mask.intersects(
+                                        EventMask::CREATE
+                                            | EventMask::DELETE
+                                            | EventMask::MODIFY
+                                            | EventMask::CLOSE_WRITE
+                                            | EventMask::MOVED_FROM
+                                            | EventMask::MOVED_TO
+                                            | EventMask::ATTRIB,
+                                    )
+                                {
                                     should_reload = true;
                                     should_resync = true;
                                 }
@@ -2020,15 +2086,25 @@ impl ConfigWatcher {
             }
         }
 
-        if should_resync {
-            if let Err(error) = self.sync_watches(&config_path) {
-                log::warn!("failed to resync config watcher: {:?}", error);
+        if should_reload {
+            let prev_included = state.config.included_paths().to_vec();
+            match reload_from_disk(state, dispatcher, ReloadTrigger::AutomaticWatch) {
+                Ok(_) => {
+                    if state.config.included_paths() != prev_included {
+                        should_resync = true;
+                    }
+                }
+                Err(error) => {
+                    log::warn!("failed to reload config after inotify event: {:#}", error);
+                }
             }
         }
 
-        if should_reload {
-            if let Err(error) = reload_from_disk(state, dispatcher, ReloadTrigger::AutomaticWatch) {
-                log::warn!("failed to reload config after inotify event: {:#}", error);
+        if should_resync {
+            if let Err(error) =
+                self.sync_watches(state.config.path(), state.config.included_paths())
+            {
+                log::warn!("failed to resync config watcher: {:?}", error);
             }
         }
     }
@@ -2059,6 +2135,13 @@ impl Model for ConfigWatcher {
             ConfigWatcherAction::Event if !self.stopped => {
                 self.on_event(state, dispatcher);
             }
+            ConfigWatcherAction::Resync if !self.stopped => {
+                if let Err(error) =
+                    self.sync_watches(state.config.path(), state.config.included_paths())
+                {
+                    log::warn!("failed to resync config watcher: {:?}", error);
+                }
+            }
             ConfigWatcherAction::Failed { error } if !self.stopped => {
                 self.poll_op_id = None;
                 log::warn!("config watcher poll failed: {:?}", error);
@@ -2076,6 +2159,7 @@ impl Model for ConfigWatcher {
             }
             ConfigWatcherAction::Start
             | ConfigWatcherAction::Event
+            | ConfigWatcherAction::Resync
             | ConfigWatcherAction::Failed { .. } => {}
         }
         Ok(())
@@ -2133,6 +2217,11 @@ pub fn reload_from_disk(
     let changed = state.config != next;
     let previous_config = state.config.clone();
     state.config = next;
+    if matches!(trigger, ReloadTrigger::ManualBinding)
+        && previous_config.included_paths != state.config.included_paths
+    {
+        dispatcher.dispatch(ConfigWatcherAction::Resync);
+    }
     let _ = crate::output_management::forget_config_overrides(state, dispatcher, &previous_config);
     if import_changed {
         let import_environment = state.config.general.import_environment;
@@ -3242,34 +3331,6 @@ impl fmt::Display for RgbaColor {
     }
 }
 
-fn parent_directory_event_affects_config(
-    event: &inotify::Event<&OsStr>,
-    config_file_name: Option<&OsStr>,
-) -> bool {
-    match event.name {
-        None => event
-            .mask
-            .intersects(EventMask::DELETE_SELF | EventMask::MOVE_SELF | EventMask::ATTRIB),
-        Some(name) => {
-            let Some(base) = config_file_name else {
-                return false;
-            };
-            if name != base {
-                return false;
-            }
-            event.mask.intersects(
-                EventMask::CLOSE_WRITE
-                    | EventMask::CREATE
-                    | EventMask::DELETE
-                    | EventMask::MOVED_FROM
-                    | EventMask::MOVED_TO
-                    | EventMask::MODIFY
-                    | EventMask::ATTRIB,
-            )
-        }
-    }
-}
-
 /// Resolve the immediate target path of a symlink (works even if the target is
 /// momentarily missing/unlinked).
 fn symlink_target_path(path: &Path) -> Option<PathBuf> {
@@ -3281,15 +3342,21 @@ fn symlink_target_path(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn nearest_existing_directory(path: &Path) -> PathBuf {
-    let mut current = Some(path);
-    while let Some(candidate) = current {
-        if candidate.is_dir() {
-            return candidate.to_path_buf();
+fn nearest_existing_directory_and_entry(path: &Path) -> Option<(PathBuf, OsString)> {
+    let mut entry = path;
+    while let Some(raw_parent) = entry.parent() {
+        let parent = if raw_parent.as_os_str().is_empty() { Path::new(".") } else { raw_parent };
+        if parent.is_dir() {
+            let dir = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            let name = entry.file_name()?.to_os_string();
+            return Some((dir, name));
         }
-        current = candidate.parent();
+        if parent == Path::new(".") {
+            break;
+        }
+        entry = parent;
     }
-    PathBuf::from(".")
+    None
 }
 
 #[cfg(test)]
@@ -5379,8 +5446,162 @@ mod tests {
 
         // Even while the symlink target is unlinked, TargetParentDirectory stays watched.
         fs::remove_file(&real).unwrap();
-        watcher.sync_watches(&logical).unwrap();
+        watcher.sync_watches(&logical, &[]).unwrap();
         assert_eq!(watcher.watch_slot_count(), 3);
+    }
+
+    #[test]
+    fn config_watcher_watches_included_file_and_reloads_on_save() {
+        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let base_path = temp_dir.to_path_buf().join("base.kdl");
+        let root_path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(
+            &base_path,
+            r#"
+            general {
+                outer-gap 8
+            }
+            "#,
+        )
+        .unwrap();
+        fs::write(
+            &root_path,
+            r#"
+            include "base.kdl"
+            binds {
+                "Super+Escape" { quit; }
+            }
+            "#,
+        )
+        .unwrap();
+
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::load_from_path(&root_path, &xkb).unwrap();
+        assert_eq!(config.general.outer_gap, 8);
+        assert_eq!(config.included_paths(), &[base_path.clone()]);
+
+        let mut watcher = ConfigWatcher::new(&config);
+        let mut state = state_for_tests_with_config(config);
+        let mut dispatcher = Dispatcher::default();
+        watcher
+            .process(&mut state, ConfigWatcherAction::Start, &mut dispatcher)
+            .unwrap();
+
+        fs::write(
+            &base_path,
+            r#"
+            general {
+                outer-gap 24
+            }
+            "#,
+        )
+        .unwrap();
+        watcher
+            .process(&mut state, ConfigWatcherAction::Event, &mut dispatcher)
+            .unwrap();
+
+        assert_eq!(state.config.general.outer_gap, 24);
+    }
+
+    #[test]
+    fn config_watcher_resyncs_when_included_files_change_and_optional_subdir_appears() {
+        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let root_path = temp_dir.to_path_buf().join("config.kdl");
+        let sub_dir = temp_dir.to_path_buf().join("sub");
+        let extra_path = sub_dir.join("extra.kdl");
+
+        fs::write(
+            &root_path,
+            r#"
+            general {
+                outer-gap 5
+            }
+            binds {
+                "Super+Escape" { quit; }
+            }
+            "#,
+        )
+        .unwrap();
+
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::load_from_path(&root_path, &xkb).unwrap();
+        let mut watcher = ConfigWatcher::new(&config);
+        let mut state = state_for_tests_with_config(config);
+        let mut dispatcher = Dispatcher::default();
+        watcher
+            .process(&mut state, ConfigWatcherAction::Start, &mut dispatcher)
+            .unwrap();
+
+        // Adding an optional include in a not-yet-existing subdirectory must
+        // reload and resync watches onto the existing parent directory for "sub".
+        fs::write(
+            &root_path,
+            r#"
+            general {
+                outer-gap 5
+            }
+            include optional=#true "sub/extra.kdl"
+            binds {
+                "Super+Escape" { quit; }
+            }
+            "#,
+        )
+        .unwrap();
+        watcher
+            .process(&mut state, ConfigWatcherAction::Event, &mut dispatcher)
+            .unwrap();
+        assert_eq!(state.config.included_paths(), &[extra_path.clone()]);
+        assert_eq!(state.config.general.outer_gap, 5);
+
+        // Creating `sub/` triggers a resync onto `sub/`, then creating `sub/extra.kdl`
+        // triggers a reload applying its settings.
+        fs::create_dir(&sub_dir).unwrap();
+        watcher
+            .process(&mut state, ConfigWatcherAction::Event, &mut dispatcher)
+            .unwrap();
+        assert_eq!(state.config.general.outer_gap, 5);
+
+        fs::write(
+            &extra_path,
+            r#"
+            general {
+                outer-gap 32
+            }
+            "#,
+        )
+        .unwrap();
+        watcher
+            .process(&mut state, ConfigWatcherAction::Event, &mut dispatcher)
+            .unwrap();
+        assert_eq!(state.config.general.outer_gap, 32);
+
+        // Manual reload that changes `included_paths` must dispatch `ConfigWatcherAction::Resync`,
+        // and processing `Resync` updates the watcher's slots.
+        let second_path = temp_dir.to_path_buf().join("second.kdl");
+        fs::write(&second_path, "general { inner-gap 14; }\n").unwrap();
+        fs::write(
+            &root_path,
+            r#"
+            general {
+                outer-gap 5
+            }
+            include optional=#true "sub/extra.kdl"
+            include "second.kdl"
+            binds {
+                "Super+Escape" { quit; }
+            }
+            "#,
+        )
+        .unwrap();
+        let mut manual_dispatcher = Dispatcher::default();
+        reload_from_disk(&mut state, &mut manual_dispatcher, ReloadTrigger::ManualBinding).unwrap();
+        assert!(manual_dispatcher.test_has_queued_action(|action: &ConfigWatcherAction| {
+            matches!(action, ConfigWatcherAction::Resync)
+        }));
+        watcher
+            .process(&mut state, ConfigWatcherAction::Resync, &mut manual_dispatcher)
+            .unwrap();
+        assert_eq!(state.config.general.inner_gap, 14);
     }
 
     #[test]

@@ -2,6 +2,10 @@
 // Copy to:  ~/.config/tema/config.kdl
 //     or:  $XDG_CONFIG_HOME/tema/config.kdl
 
+// Optional top-level includes (supports relative paths, ~/..., and absolute paths):
+// include "/path/to/base.kdl"
+// include optional=#true "local.kdl"
+
 general {
     cursor-theme "default"
     cursor-size 24
