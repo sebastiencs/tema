@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     env,
     io::Write,
     os::fd::BorrowedFd,
@@ -22,23 +23,27 @@ use tema_shell::{
     ctl::{self, CtlReply, CtlRequest, CtlServer},
     ipc::{TemaIpcClient, TemaState},
     render::{
-        DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, SwapchainError,
-        TextEngine,
+        DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, GlesTexture,
+        SwapchainError, TextEngine,
     },
     telemetry::{ProcessSort, TelemetryCollector},
     ui::{
-        BarAction, BarView, BentoMonitorView, MonitorAction, PopupBackdrop, WallpaperRenderer,
-        BENTO_LOGICAL_H, BENTO_LOGICAL_W,
+        layout::HitId, BarAction, BarView, BentoMonitorView, MonitorAction, PopupBackdrop,
+        PreviewAction, PreviewCardData, WallpaperRenderer, WorkspacePreviewView, BENTO_LOGICAL_H,
+        BENTO_LOGICAL_W,
     },
     wayland::{
         client::{LayerSurfaceIds, ShellEvent, WaylandClient},
         proto::{
-            wl_pointer, wp_cursor_shape_device_v1, zwlr_layer_shell_v1, zwlr_layer_surface_v1,
-            Anchor, DRM_FORMAT_ARGB8888,
+            wl_pointer, wl_shm, wp_cursor_shape_device_v1, zwlr_layer_shell_v1,
+            zwlr_layer_surface_v1, Anchor, DRM_FORMAT_ARGB8888,
         },
-        shm::ShmBuffer,
+        shm::{ShmBuffer, ShmCaptureBuffer},
     },
 };
+
+const PREVIEW_GRACE_DURATION: Duration = Duration::from_millis(180);
+const DEFAULT_PREVIEW_CARD_WIDTH: u32 = 248;
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -206,6 +211,30 @@ fn stats_interval_ms(config: &ShellConfig) -> u64 {
     u64::from(raw.clamp(250, 60_000))
 }
 
+fn find_workspaces_preview_settings(modules: &[BarModule]) -> Option<(bool, bool, u32)> {
+    for module in modules {
+        match module {
+            BarModule::Workspaces { preview_enabled, preview_live, card_width, .. } => {
+                return Some((*preview_enabled, *preview_live, *card_width));
+            }
+            BarModule::Pill { children, .. } => {
+                if let Some(found) = find_workspaces_preview_settings(children) {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn workspaces_preview_settings(config: &ShellConfig) -> (bool, bool, u32) {
+    [&config.bar.left, &config.bar.center, &config.bar.right]
+        .into_iter()
+        .find_map(|section| find_workspaces_preview_settings(section))
+        .unwrap_or((true, true, DEFAULT_PREVIEW_CARD_WIDTH))
+}
+
 fn ms_until_deadline(deadline: Instant, now: Instant) -> u64 {
     if deadline > now {
         let nanos = deadline.saturating_duration_since(now).as_nanos();
@@ -312,6 +341,42 @@ struct MonitorSurface {
     pointer_pos: Option<(f64, f64)>,
 }
 
+struct CaptureJob {
+    toplevel_id: String,
+    source_id: u32,
+    session_id: u32,
+    frame_id: Option<u32>,
+    shm_buf: Option<ShmCaptureBuffer>,
+}
+
+struct PreviewSurface {
+    output_id: u32,
+    output_name: Option<String>,
+    workspace_index: u32,
+    bar_position: BarPosition,
+    top_margin: i32,
+    bottom_margin: i32,
+    ids: LayerSurfaceIds,
+    configured: Option<(u32, u32)>,
+    logical_size: (u32, u32),
+    scale_120: u32,
+    cards: Vec<PreviewCardData>,
+    card_width: u32,
+    textures: HashMap<String, GlesTexture>,
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+    shm_buffers: Vec<ShmBuffer>,
+    view: WorkspacePreviewView,
+    pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<u32>,
+    pointer_pos: Option<(f64, f64)>,
+    pointer_inside: bool,
+    frame_pending: bool,
+    close_at: Option<Instant>,
+    capture_jobs: Vec<CaptureJob>,
+}
+
 fn cleanup_bar(bar: &mut BarSurface, client: &mut WaylandClient) {
     bar.targets.clear();
     bar.swapchain.clear(client);
@@ -337,6 +402,36 @@ fn cleanup_monitor(monitor: &mut MonitorSurface, client: &mut WaylandClient) {
         client.destroy_buffer(buf.buffer_id);
     }
     client.destroy_layer_surface(&monitor.ids);
+}
+
+fn cleanup_capture_job(job: CaptureJob, client: &mut WaylandClient) {
+    if let Some(frame_id) = job.frame_id {
+        client.destroy_capture_frame(frame_id);
+    }
+    client.destroy_capture_session(job.source_id, job.session_id);
+    if let Some(buf) = job.shm_buf {
+        client.destroy_buffer(buf.buffer_id);
+        drop(buf);
+    }
+}
+
+fn cleanup_preview(preview: &mut PreviewSurface, client: &mut WaylandClient) {
+    for job in preview.capture_jobs.drain(..) {
+        cleanup_capture_job(job, client);
+    }
+    preview.textures.clear();
+    preview.targets.clear();
+    preview.swapchain.clear(client);
+    for buf in preview.shm_buffers.drain(..) {
+        client.destroy_buffer(buf.buffer_id);
+    }
+    client.destroy_layer_surface(&preview.ids);
+}
+
+fn close_preview_popup(preview_popup: &mut Option<PreviewSurface>, client: &mut WaylandClient) {
+    if let Some(mut preview) = preview_popup.take() {
+        cleanup_preview(&mut preview, client);
+    }
 }
 
 fn close_monitor_popup(
@@ -733,6 +828,337 @@ fn present_monitor(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn present_preview(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    preview: &mut PreviewSurface,
+    config: &ShellConfig,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+    request_frame: bool,
+) -> Result<(), String> {
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+
+    if let Some(gpu) = gpu {
+        let (scale, phys_w, phys_h) =
+            compute_surface_size(&preview.ids, preview.scale_120, logical_w, logical_h);
+
+        let Some(slot_idx) = acquire_gpu_slot(
+            client,
+            gpu.gbm(),
+            &gpu.renderer,
+            preview.ids.surface_id,
+            &mut preview.swapchain,
+            &mut preview.swapchain_generation,
+            &mut preview.targets,
+            phys_w,
+            phys_h,
+        )?
+        else {
+            return Ok(());
+        };
+
+        let target = preview.targets[slot_idx]
+            .as_ref()
+            .expect("render target initialized");
+
+        gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+        preview.view.build_and_render(
+            config,
+            preview.workspace_index,
+            &preview.cards,
+            preview.card_width,
+            &preview.textures,
+            phys_w as f32,
+            phys_h as f32,
+            scale,
+            &mut gpu.renderer,
+            &mut gpu.text,
+        );
+        gpu.renderer.end_frame();
+
+        if request_frame && !preview.frame_pending {
+            client.request_frame(preview.ids.surface_id);
+            preview.frame_pending = true;
+        }
+
+        let wl_buffer_id = preview.swapchain.slot(slot_idx).wl_buffer_id;
+        client.present_buffer(
+            &preview.ids,
+            serial,
+            wl_buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+    } else {
+        if request_frame && !preview.frame_pending {
+            client.request_frame(preview.ids.surface_id);
+            preview.frame_pending = true;
+        }
+        let buf = client
+            .ack_and_present_solid(
+                &preview.ids,
+                serial,
+                logical_w,
+                logical_h,
+                preview.scale_120,
+                config.theme.surface,
+            )
+            .map_err(|e| format!("present solid preview: {e}"))?;
+        preview.shm_buffers.push(buf);
+    }
+
+    Ok(())
+}
+
+fn collect_preview_cards(
+    tema: &TemaState,
+    bar_output_name: Option<&str>,
+    ws_idx: u32,
+) -> Vec<PreviewCardData> {
+    let focused_id = tema.focused_window.as_ref().map(|w| w.id);
+    tema.windows
+        .iter()
+        .filter(|w| {
+            w.workspace_index == Some(ws_idx)
+                && (bar_output_name.is_none()
+                    || w.output.is_none()
+                    || w.output.as_deref() == bar_output_name)
+        })
+        .map(|w| PreviewCardData {
+            window_id: w.id,
+            title: w.title.clone(),
+            app_id: w.app_id.clone(),
+            foreign_toplevel_id: w.foreign_toplevel_id.clone(),
+            focused: focused_id == Some(w.id),
+        })
+        .collect()
+}
+
+fn compute_preview_target_x(bar: &BarSurface, hit: HitId, popup_w: u32) -> f32 {
+    let scale = effective_scale(&bar.ids, bar.scale_120);
+    let badge_center_x = bar
+        .view
+        .last_layout()
+        .hit_rects
+        .iter()
+        .find(|hr| hr.id == hit)
+        .map(|hr| (hr.rect.x + hr.rect.width * 0.5) / scale)
+        .unwrap_or(0.0);
+    let edge_pad = 8.0_f32;
+    let bar_w = bar
+        .configured
+        .map(|(w, _)| w as f32)
+        .unwrap_or(popup_w as f32);
+    let max_x = (bar_w - popup_w as f32 - edge_pad).max(0.0);
+    let min_x = edge_pad.min(max_x);
+    (badge_center_x - popup_w as f32 * 0.5).clamp(min_x, max_x)
+}
+
+fn sync_preview_margins(preview: &PreviewSurface, client: &mut WaylandClient) {
+    client.set_layer_margins(
+        preview.ids.layer_surface_id,
+        preview.top_margin,
+        0,
+        preview.bottom_margin,
+        preview.view.glide_x().round() as i32,
+    );
+}
+
+fn start_preview_captures(
+    preview: &mut PreviewSurface,
+    client: &mut WaylandClient,
+    live_capture: bool,
+) {
+    if !live_capture || !client.can_capture_toplevels() {
+        return;
+    }
+    for card in preview.cards.iter().take(5) {
+        let Some(toplevel_id) = card.foreign_toplevel_id.as_deref() else {
+            continue;
+        };
+        if preview.textures.contains_key(toplevel_id)
+            || preview
+                .capture_jobs
+                .iter()
+                .any(|job| job.toplevel_id == toplevel_id)
+        {
+            continue;
+        }
+        let Some(handle_id) = client.toplevel_handle_by_identifier(toplevel_id) else {
+            continue;
+        };
+        match client.create_toplevel_capture_session(handle_id) {
+            Ok((source_id, session_id)) => {
+                preview.capture_jobs.push(CaptureJob {
+                    toplevel_id: toplevel_id.to_string(),
+                    source_id,
+                    session_id,
+                    frame_id: None,
+                    shm_buf: None,
+                });
+            }
+            Err(err) => {
+                log::debug!("create_toplevel_capture_session({toplevel_id}) failed: {err}");
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_bar_hover(
+    bar: &BarSurface,
+    hit: Option<HitId>,
+    now: Instant,
+    config: &ShellConfig,
+    tema: &TemaState,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    preview_popup: &mut Option<PreviewSurface>,
+) -> Result<(), String> {
+    let (preview_enabled, preview_live, card_width) = workspaces_preview_settings(config);
+    let ws_idx = hit
+        .and_then(|id| bar.view.action_for_hit(id))
+        .and_then(|action| match action {
+            BarAction::SwitchWorkspace(idx) => Some(idx),
+            _ => None,
+        });
+
+    if !preview_enabled {
+        close_preview_popup(preview_popup, client);
+        return Ok(());
+    }
+
+    let (Some(hit_id), Some(ws_idx)) = (hit, ws_idx) else {
+        if let Some(preview) = preview_popup.as_mut() {
+            if !preview.pointer_inside {
+                preview.close_at.get_or_insert(now + PREVIEW_GRACE_DURATION);
+            }
+        }
+        return Ok(());
+    };
+
+    let cards = collect_preview_cards(tema, bar.output_name.as_deref(), ws_idx);
+    if cards.is_empty() {
+        close_preview_popup(preview_popup, client);
+        return Ok(());
+    }
+
+    let (popup_w, popup_h) = WorkspacePreviewView::preferred_size(cards.len(), card_width);
+    let target_x = compute_preview_target_x(bar, hit_id, popup_w);
+    let live_capture = preview_live && gpu.is_some();
+
+    if preview_popup
+        .as_ref()
+        .is_some_and(|p| p.output_id != bar.output_id)
+    {
+        close_preview_popup(preview_popup, client);
+    }
+
+    if let Some(preview) = preview_popup.as_mut() {
+        preview.close_at = None;
+        if preview.workspace_index == ws_idx {
+            return Ok(());
+        }
+
+        for job in preview.capture_jobs.drain(..) {
+            cleanup_capture_job(job, client);
+        }
+        preview.textures.clear();
+        preview.workspace_index = ws_idx;
+        preview.cards = cards;
+        preview.card_width = card_width;
+        preview.view.open_or_glide(target_x, now);
+
+        if preview.logical_size != (popup_w, popup_h) {
+            preview.logical_size = (popup_w, popup_h);
+            client.set_layer_size(preview.ids.layer_surface_id, popup_w, popup_h);
+            if preview.configured.is_some() {
+                preview.configured = Some((popup_w, popup_h));
+            }
+        }
+        sync_preview_margins(preview, client);
+        start_preview_captures(preview, client, live_capture);
+
+        if let Some((w, h)) = preview.configured {
+            present_preview(
+                client,
+                gpu,
+                preview,
+                config,
+                None,
+                w,
+                h,
+                preview.view.has_active_animations(),
+            )?;
+        }
+        return Ok(());
+    }
+
+    let bar_cfg = config.bar_for_output(bar.output_name.as_deref());
+    let clearance = bar_cfg.height as i32 + 10;
+    let (anchor, top_margin, bottom_margin) = match bar_cfg.position {
+        BarPosition::Top => (Anchor::LEFT | Anchor::TOP, clearance, 0),
+        BarPosition::Bottom => (Anchor::LEFT | Anchor::BOTTOM, 0, clearance),
+    };
+
+    let mut view = WorkspacePreviewView::new();
+    view.open_or_glide(target_x, now);
+
+    let ids = client
+        .create_layer_surface(
+            Some(bar.output_id),
+            zwlr_layer_shell_v1::LAYER_OVERLAY,
+            "tema-shell-preview",
+            popup_w,
+            popup_h,
+            anchor,
+            0,
+            zwlr_layer_surface_v1::KB_NONE,
+        )
+        .map_err(|e| format!("create_layer_surface preview: {e}"))?;
+
+    let swapchain = DmabufSwapchain::new();
+    let swapchain_generation = swapchain.generation();
+    let mut preview = PreviewSurface {
+        output_id: bar.output_id,
+        output_name: bar.output_name.clone(),
+        workspace_index: ws_idx,
+        bar_position: bar_cfg.position,
+        top_margin,
+        bottom_margin,
+        ids,
+        configured: None,
+        logical_size: (popup_w, popup_h),
+        scale_120: bar.scale_120,
+        cards,
+        card_width,
+        textures: HashMap::new(),
+        targets: Vec::new(),
+        swapchain,
+        swapchain_generation,
+        shm_buffers: Vec::new(),
+        view,
+        pointer_enter_serial: None,
+        last_cursor_shape: None,
+        pointer_pos: None,
+        pointer_inside: false,
+        frame_pending: false,
+        close_at: None,
+        capture_jobs: Vec::new(),
+    };
+    sync_preview_margins(&preview, client);
+    start_preview_captures(&mut preview, client, live_capture);
+    *preview_popup = Some(preview);
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn toggle_monitor_popup(
     monitor_popup: &mut Option<MonitorSurface>,
     backdrop: &mut PopupBackdrop,
@@ -831,6 +1257,7 @@ fn reload_config(
     mut gpu: Option<&mut GpuState>,
     bars: &mut [BarSurface],
     wallpapers: &mut [WallpaperSurface],
+    preview_popup: &mut Option<PreviewSurface>,
     tema: &TemaState,
 ) -> Result<bool, String> {
     match config::load_from_path(config_path) {
@@ -869,6 +1296,50 @@ fn reload_config(
                         new_h,
                         bar.view.has_active_animations(),
                     )?;
+                }
+            }
+            let (preview_enabled, _, card_width) = workspaces_preview_settings(config);
+            if !preview_enabled {
+                close_preview_popup(preview_popup, client);
+            } else if let Some(preview) = preview_popup.as_mut() {
+                let bar_cfg = config.bar_for_output(preview.output_name.as_deref());
+                if bar_cfg.position != preview.bar_position {
+                    close_preview_popup(preview_popup, client);
+                } else {
+                    let clearance = bar_cfg.height as i32 + 10;
+                    match bar_cfg.position {
+                        BarPosition::Top => {
+                            preview.top_margin = clearance;
+                            preview.bottom_margin = 0;
+                        }
+                        BarPosition::Bottom => {
+                            preview.top_margin = 0;
+                            preview.bottom_margin = clearance;
+                        }
+                    }
+                    preview.card_width = card_width;
+                    let (popup_w, popup_h) =
+                        WorkspacePreviewView::preferred_size(preview.cards.len(), card_width);
+                    if preview.logical_size != (popup_w, popup_h) {
+                        preview.logical_size = (popup_w, popup_h);
+                        client.set_layer_size(preview.ids.layer_surface_id, popup_w, popup_h);
+                        if preview.configured.is_some() {
+                            preview.configured = Some((popup_w, popup_h));
+                        }
+                    }
+                    sync_preview_margins(preview, client);
+                    if let Some((w, h)) = preview.configured {
+                        present_preview(
+                            client,
+                            gpu.as_deref_mut(),
+                            preview,
+                            config,
+                            None,
+                            w,
+                            h,
+                            preview.view.has_active_animations(),
+                        )?;
+                    }
                 }
             }
             Ok(true)
@@ -921,6 +1392,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut bars = Vec::new();
     let mut backdrop = PopupBackdrop::new();
     let mut monitor_popup: Option<MonitorSurface> = None;
+    let mut preview_popup: Option<PreviewSurface> = None;
 
     let initial_outputs = client.outputs().to_vec();
     for output in initial_outputs {
@@ -980,6 +1452,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         if let Some(reconnect_ms) = tema_ipc.ms_until_reconnect(now) {
             timeout_ms = timeout_ms.min(reconnect_ms);
         }
+        if let Some(close_at) = preview_popup.as_ref().and_then(|p| p.close_at) {
+            timeout_ms = timeout_ms.min(ms_until_deadline(close_at, now));
+        }
         let poll_timeout = PollTimeout::try_from(timeout_ms).unwrap_or(PollTimeout::MAX);
 
         match poll(&mut pollfds, poll_timeout) {
@@ -996,12 +1471,55 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             });
 
         let mut bars_dirty = false;
+        let mut ipc_changed = false;
         if !tema_ipc.is_connected() {
             if tema_ipc.try_connect(now) {
                 bars_dirty = true;
+                ipc_changed = true;
             }
         } else if ipc_ready && tema_ipc.drain_events(now) {
             bars_dirty = true;
+            ipc_changed = true;
+        }
+        if ipc_changed {
+            if let Some(preview) = preview_popup.as_mut() {
+                let cards = collect_preview_cards(
+                    tema_ipc.state(),
+                    preview.output_name.as_deref(),
+                    preview.workspace_index,
+                );
+                if cards.is_empty() {
+                    close_preview_popup(&mut preview_popup, &mut client);
+                } else {
+                    preview.cards = cards;
+                    let (popup_w, popup_h) = WorkspacePreviewView::preferred_size(
+                        preview.cards.len(),
+                        preview.card_width,
+                    );
+                    if preview.logical_size != (popup_w, popup_h) {
+                        preview.logical_size = (popup_w, popup_h);
+                        client.set_layer_size(preview.ids.layer_surface_id, popup_w, popup_h);
+                        if preview.configured.is_some() {
+                            preview.configured = Some((popup_w, popup_h));
+                        }
+                    }
+                    let (_, preview_live, _) = workspaces_preview_settings(&config);
+                    start_preview_captures(preview, &mut client, preview_live && gpu.is_some());
+                    if let Some((w, h)) = preview.configured {
+                        sync_preview_margins(preview, &mut client);
+                        present_preview(
+                            &mut client,
+                            gpu.as_mut(),
+                            preview,
+                            &config,
+                            None,
+                            w,
+                            h,
+                            preview.view.has_active_animations(),
+                        )?;
+                    }
+                }
+            }
         }
         if now >= next_clock_tick {
             next_clock_tick =
@@ -1078,6 +1596,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut client,
                         );
                     }
+                    if preview_popup
+                        .as_ref()
+                        .is_some_and(|p| p.output_id == wl_output_id)
+                    {
+                        close_preview_popup(&mut preview_popup, &mut client);
+                    }
                     let mut idx = 0;
                     while idx < bars.len() {
                         if bars[idx].output_id == wl_output_id {
@@ -1151,6 +1675,25 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             w,
                             h,
                         )?;
+                    } else if let Some(preview) = preview_popup
+                        .as_mut()
+                        .filter(|p| p.ids.surface_id == surface_id)
+                    {
+                        let w = if width == 0 { preview.logical_size.0 } else { width };
+                        let h = if height == 0 { preview.logical_size.1 } else { height };
+                        preview.configured = Some((w, h));
+                        preview.view.step_animations(Instant::now());
+                        sync_preview_margins(preview, &mut client);
+                        present_preview(
+                            &mut client,
+                            gpu.as_mut(),
+                            preview,
+                            &config,
+                            Some(serial),
+                            w,
+                            h,
+                            preview.view.has_active_animations(),
+                        )?;
                     }
                 }
                 ShellEvent::LayerClosed { surface_id } => {
@@ -1166,6 +1709,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut collector,
                             &mut client,
                         );
+                        continue;
+                    }
+                    if preview_popup
+                        .as_ref()
+                        .is_some_and(|p| p.ids.surface_id == surface_id)
+                    {
+                        close_preview_popup(&mut preview_popup, &mut client);
                         continue;
                     }
                     let mut idx = 0;
@@ -1232,11 +1782,29 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 h,
                             )?;
                         }
+                    } else if let Some(preview) = preview_popup
+                        .as_mut()
+                        .filter(|p| p.ids.surface_id == surface_id)
+                    {
+                        preview.scale_120 = scale_120;
+                        if let Some((w, h)) = preview.configured {
+                            present_preview(
+                                &mut client,
+                                gpu.as_mut(),
+                                preview,
+                                &config,
+                                None,
+                                w,
+                                h,
+                                preview.view.has_active_animations(),
+                            )?;
+                        }
                     }
                 }
                 ShellEvent::BufferReleased { buffer_id } => {
                     let mut handled = false;
                     let mut released_bar_idx = None;
+                    let mut released_preview = false;
                     if gpu.is_some() {
                         for (idx, bar) in bars.iter_mut().enumerate() {
                             if bar.swapchain.mark_released(buffer_id) {
@@ -1257,6 +1825,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             if let Some(monitor) = monitor_popup.as_mut() {
                                 if monitor.swapchain.mark_released(buffer_id) {
                                     handled = true;
+                                }
+                            }
+                        }
+                        if !handled {
+                            if let Some(preview) = preview_popup.as_mut() {
+                                if preview.swapchain.mark_released(buffer_id) {
+                                    handled = true;
+                                    released_preview = true;
                                 }
                             }
                         }
@@ -1299,6 +1875,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             {
                                 monitor.shm_buffers.remove(pos);
                                 client.destroy_buffer(buffer_id);
+                                handled = true;
+                            }
+                        }
+                    }
+                    if !handled {
+                        if let Some(preview) = preview_popup.as_mut() {
+                            if let Some(pos) = preview
+                                .shm_buffers
+                                .iter()
+                                .position(|buf| buf.buffer_id == buffer_id)
+                            {
+                                preview.shm_buffers.remove(pos);
+                                client.destroy_buffer(buffer_id);
+                                released_preview = true;
                             }
                         }
                     }
@@ -1324,12 +1914,38 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             }
                         }
                     }
+                    if released_preview {
+                        if let Some(preview) = preview_popup.as_mut() {
+                            if preview.view.has_active_animations() && !preview.frame_pending {
+                                let changed = preview.view.step_animations(Instant::now());
+                                let active = preview.view.has_active_animations();
+                                if changed || active {
+                                    sync_preview_margins(preview, &mut client);
+                                    if let Some((w, h)) = preview.configured {
+                                        present_preview(
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            preview,
+                                            &config,
+                                            None,
+                                            w,
+                                            h,
+                                            active,
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 ShellEvent::PointerEnter { surface_id, serial, x, y } => {
                     log::debug!(
                         "pointer enter: surface={surface_id} serial={serial} ({x:.1}, {y:.1})"
                     );
-                    if let Some(bar) = bars.iter_mut().find(|b| b.ids.surface_id == surface_id) {
+                    if let Some(bar_idx) = bars.iter().position(|b| b.ids.surface_id == surface_id)
+                    {
+                        let enter_now = Instant::now();
+                        let bar = &mut bars[bar_idx];
                         bar.pointer_enter_serial = Some(serial);
                         let scale = effective_scale(&bar.ids, bar.scale_120);
                         let hit = bar.view.hit_test((x as f32) * scale, (y as f32) * scale);
@@ -1340,7 +1956,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         };
                         client.set_cursor_shape(serial, shape);
                         bar.last_cursor_shape = Some(shape);
-                        if bar.view.set_hovered(hit, Instant::now()) {
+                        if bar.view.set_hovered(hit, enter_now) {
                             if let Some((w, h)) = bar.configured {
                                 present_bar(
                                     &mut client,
@@ -1355,6 +1971,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 )?;
                             }
                         }
+                        handle_bar_hover(
+                            &bars[bar_idx],
+                            hit,
+                            enter_now,
+                            &config,
+                            tema_ipc.state(),
+                            &mut client,
+                            gpu.as_mut(),
+                            &mut preview_popup,
+                        )?;
                     } else if let Some(monitor) = monitor_popup
                         .as_mut()
                         .filter(|m| m.ids.surface_id == surface_id)
@@ -1372,16 +1998,36 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         };
                         client.set_cursor_shape(serial, shape);
                         monitor.last_cursor_shape = Some(shape);
+                    } else if let Some(preview) = preview_popup
+                        .as_mut()
+                        .filter(|p| p.ids.surface_id == surface_id)
+                    {
+                        preview.pointer_inside = true;
+                        preview.close_at = None;
+                        preview.pointer_enter_serial = Some(serial);
+                        preview.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&preview.ids, preview.scale_120);
+                        let hit = preview
+                            .view
+                            .hit_test((x as f32) * scale, (y as f32) * scale);
+                        let shape = if hit.is_some() {
+                            wp_cursor_shape_device_v1::SHAPE_POINTER
+                        } else {
+                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                        };
+                        client.set_cursor_shape(serial, shape);
+                        preview.last_cursor_shape = Some(shape);
                     } else {
                         client.set_cursor_shape(serial, wp_cursor_shape_device_v1::SHAPE_DEFAULT);
                     }
                 }
                 ShellEvent::PointerLeave { surface_id } => {
                     log::debug!("pointer leave: surface={surface_id}");
+                    let leave_now = Instant::now();
                     if let Some(bar) = bars.iter_mut().find(|b| b.ids.surface_id == surface_id) {
                         bar.pointer_enter_serial = None;
                         bar.last_cursor_shape = None;
-                        if bar.view.set_hovered(None, Instant::now()) {
+                        if bar.view.set_hovered(None, leave_now) {
                             if let Some((w, h)) = bar.configured {
                                 present_bar(
                                     &mut client,
@@ -1396,6 +2042,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 )?;
                             }
                         }
+                        if let Some(preview) = preview_popup.as_mut() {
+                            if !preview.pointer_inside {
+                                preview
+                                    .close_at
+                                    .get_or_insert(leave_now + PREVIEW_GRACE_DURATION);
+                            }
+                        }
                     } else if let Some(monitor) = monitor_popup
                         .as_mut()
                         .filter(|m| m.ids.surface_id == surface_id)
@@ -1403,10 +2056,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         monitor.pointer_enter_serial = None;
                         monitor.last_cursor_shape = None;
                         monitor.pointer_pos = None;
+                    } else if let Some(preview) = preview_popup
+                        .as_mut()
+                        .filter(|p| p.ids.surface_id == surface_id)
+                    {
+                        preview.pointer_inside = false;
+                        preview.pointer_enter_serial = None;
+                        preview.last_cursor_shape = None;
+                        preview.pointer_pos = None;
+                        preview
+                            .close_at
+                            .get_or_insert(leave_now + PREVIEW_GRACE_DURATION);
                     }
                 }
                 ShellEvent::PointerMotion { surface_id, x, y } => {
-                    if let Some(bar) = bars.iter_mut().find(|b| b.ids.surface_id == surface_id) {
+                    if let Some(bar_idx) = bars.iter().position(|b| b.ids.surface_id == surface_id)
+                    {
+                        let motion_now = Instant::now();
+                        let bar = &mut bars[bar_idx];
                         let scale = effective_scale(&bar.ids, bar.scale_120);
                         let hit = bar.view.hit_test((x as f32) * scale, (y as f32) * scale);
                         if let Some(serial) = bar.pointer_enter_serial {
@@ -1420,7 +2087,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 bar.last_cursor_shape = Some(shape);
                             }
                         }
-                        if bar.view.set_hovered(hit, Instant::now()) {
+                        if bar.view.set_hovered(hit, motion_now) {
                             if let Some((w, h)) = bar.configured {
                                 present_bar(
                                     &mut client,
@@ -1435,6 +2102,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 )?;
                             }
                         }
+                        handle_bar_hover(
+                            &bars[bar_idx],
+                            hit,
+                            motion_now,
+                            &config,
+                            tema_ipc.state(),
+                            &mut client,
+                            gpu.as_mut(),
+                            &mut preview_popup,
+                        )?;
                     } else if let Some(monitor) = monitor_popup
                         .as_mut()
                         .filter(|m| m.ids.surface_id == surface_id)
@@ -1453,6 +2130,26 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             if monitor.last_cursor_shape != Some(shape) {
                                 client.set_cursor_shape(serial, shape);
                                 monitor.last_cursor_shape = Some(shape);
+                            }
+                        }
+                    } else if let Some(preview) = preview_popup
+                        .as_mut()
+                        .filter(|p| p.ids.surface_id == surface_id)
+                    {
+                        preview.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&preview.ids, preview.scale_120);
+                        let hit = preview
+                            .view
+                            .hit_test((x as f32) * scale, (y as f32) * scale);
+                        if let Some(serial) = preview.pointer_enter_serial {
+                            let shape = if hit.is_some() {
+                                wp_cursor_shape_device_v1::SHAPE_POINTER
+                            } else {
+                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                            };
+                            if preview.last_cursor_shape != Some(shape) {
+                                client.set_cursor_shape(serial, shape);
+                                preview.last_cursor_shape = Some(shape);
                             }
                         }
                     }
@@ -1507,6 +2204,22 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     }
                                 }
                             }
+                        } else if let Some(preview) = preview_popup
+                            .as_ref()
+                            .filter(|p| p.ids.surface_id == surface_id)
+                        {
+                            if let Some((x, y)) = preview.pointer_pos {
+                                let scale = effective_scale(&preview.ids, preview.scale_120);
+                                if let Some(PreviewAction::FocusWindow(id)) = preview
+                                    .view
+                                    .hit_test((x as f32) * scale, (y as f32) * scale)
+                                {
+                                    if let Err(e) = tema_ipc.focus_window(id) {
+                                        log::warn!("focus_window({id}) failed: {e}");
+                                    }
+                                    close_preview_popup(&mut preview_popup, &mut client);
+                                }
+                            }
                         } else {
                             let bar_click = bars
                                 .iter()
@@ -1531,6 +2244,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             }
                                         }
                                         BarAction::ToggleStats => {
+                                            close_preview_popup(&mut preview_popup, &mut client);
                                             toggle_monitor_popup(
                                                 &mut monitor_popup,
                                                 &mut backdrop,
@@ -1567,17 +2281,19 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 }
                 ShellEvent::Key { keysym, utf8, pressed } => {
                     log::info!("key: keysym=0x{keysym:04x} utf8={utf8:?} pressed={pressed}");
-                    if pressed
-                        && keysym == 0xff1b
-                        && (monitor_popup.is_some() || backdrop.is_open())
-                    {
-                        log::info!("Escape pressed, closing Bento system monitor");
-                        close_monitor_popup(
-                            &mut monitor_popup,
-                            &mut backdrop,
-                            &mut collector,
-                            &mut client,
-                        );
+                    if pressed && keysym == 0xff1b {
+                        if monitor_popup.is_some() || backdrop.is_open() {
+                            log::info!("Escape pressed, closing Bento system monitor");
+                            close_monitor_popup(
+                                &mut monitor_popup,
+                                &mut backdrop,
+                                &mut collector,
+                                &mut client,
+                            );
+                        }
+                        if preview_popup.is_some() {
+                            close_preview_popup(&mut preview_popup, &mut client);
+                        }
                     }
                 }
                 ShellEvent::FrameDone { surface_id } => {
@@ -1600,18 +2316,184 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 )?;
                             }
                         }
+                    } else if let Some(preview) = preview_popup
+                        .as_mut()
+                        .filter(|p| p.ids.surface_id == surface_id)
+                    {
+                        preview.frame_pending = false;
+                        let changed = preview.view.step_animations(Instant::now());
+                        let active = preview.view.has_active_animations();
+                        if changed || active {
+                            sync_preview_margins(preview, &mut client);
+                            if let Some((w, h)) = preview.configured {
+                                present_preview(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    preview,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    active,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                ShellEvent::ToplevelClosed { identifier, .. } => {
+                    if !identifier.is_empty() {
+                        if let Some(preview) = preview_popup.as_mut() {
+                            while let Some(pos) = preview
+                                .capture_jobs
+                                .iter()
+                                .position(|job| job.toplevel_id == identifier)
+                            {
+                                let job = preview.capture_jobs.remove(pos);
+                                cleanup_capture_job(job, &mut client);
+                            }
+                        }
+                    }
+                }
+                ShellEvent::CaptureConstraints { session_id, constraints } => {
+                    if let Some(preview) = preview_popup.as_mut() {
+                        if let Some(pos) = preview
+                            .capture_jobs
+                            .iter()
+                            .position(|job| job.session_id == session_id)
+                        {
+                            if preview.capture_jobs[pos].frame_id.is_some() {
+                                continue;
+                            }
+                            let format = if constraints.width == 0 || constraints.height == 0 {
+                                None
+                            } else if constraints.shm_formats.contains(&wl_shm::FORMAT_XRGB8888) {
+                                Some(wl_shm::FORMAT_XRGB8888)
+                            } else if constraints.shm_formats.contains(&wl_shm::FORMAT_ARGB8888) {
+                                Some(wl_shm::FORMAT_ARGB8888)
+                            } else {
+                                None
+                            };
+                            let Some(fmt) = format else {
+                                log::debug!(
+                                    "unsupported or empty capture constraints for session={session_id}: {:?}",
+                                    constraints
+                                );
+                                let job = preview.capture_jobs.remove(pos);
+                                cleanup_capture_job(job, &mut client);
+                                continue;
+                            };
+                            match client.create_capture_shm_buffer(
+                                constraints.width,
+                                constraints.height,
+                                fmt,
+                            ) {
+                                Ok(buf) => {
+                                    let frame_id = client.start_capture_frame(
+                                        session_id,
+                                        buf.buffer_id,
+                                        constraints.width,
+                                        constraints.height,
+                                    );
+                                    preview.capture_jobs[pos].frame_id = Some(frame_id);
+                                    preview.capture_jobs[pos].shm_buf = Some(buf);
+                                }
+                                Err(err) => {
+                                    log::debug!(
+                                        "create_capture_shm_buffer({}x{}, fmt={fmt}) failed: {err}",
+                                        constraints.width,
+                                        constraints.height
+                                    );
+                                    let job = preview.capture_jobs.remove(pos);
+                                    cleanup_capture_job(job, &mut client);
+                                }
+                            }
+                        }
+                    }
+                }
+                ShellEvent::CaptureFrameReady { frame_id } => {
+                    if let Some(preview) = preview_popup.as_mut() {
+                        if let Some(pos) = preview
+                            .capture_jobs
+                            .iter()
+                            .position(|job| job.frame_id == Some(frame_id))
+                        {
+                            let job = preview.capture_jobs.remove(pos);
+                            if let (Some(gpu_state), Some(buf)) =
+                                (gpu.as_mut(), job.shm_buf.as_ref())
+                            {
+                                let rgba = buf.read_rgba();
+                                match gpu_state
+                                    .renderer
+                                    .upload_rgba_texture(buf.width, buf.height, &rgba)
+                                {
+                                    Ok(tex) => {
+                                        preview.textures.insert(job.toplevel_id.clone(), tex);
+                                    }
+                                    Err(err) => {
+                                        log::debug!(
+                                            "upload_rgba_texture({}) failed: {err}",
+                                            job.toplevel_id
+                                        );
+                                    }
+                                }
+                            }
+                            cleanup_capture_job(job, &mut client);
+                            if let Some((w, h)) = preview.configured {
+                                sync_preview_margins(preview, &mut client);
+                                present_preview(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    preview,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    preview.view.has_active_animations(),
+                                )?;
+                            }
+                        }
+                    }
+                }
+                ShellEvent::CaptureFrameFailed { frame_id, reason } => {
+                    if let Some(preview) = preview_popup.as_mut() {
+                        if let Some(pos) = preview
+                            .capture_jobs
+                            .iter()
+                            .position(|job| job.frame_id == Some(frame_id))
+                        {
+                            log::debug!("capture frame failed: frame={frame_id} reason={reason}");
+                            let job = preview.capture_jobs.remove(pos);
+                            cleanup_capture_job(job, &mut client);
+                        }
+                    }
+                }
+                ShellEvent::CaptureSessionStopped { session_id } => {
+                    if let Some(preview) = preview_popup.as_mut() {
+                        if let Some(pos) = preview
+                            .capture_jobs
+                            .iter()
+                            .position(|job| job.session_id == session_id)
+                        {
+                            log::debug!("capture session stopped: session={session_id}");
+                            let job = preview.capture_jobs.remove(pos);
+                            cleanup_capture_job(job, &mut client);
+                        }
                     }
                 }
                 ShellEvent::SessionLocked
                 | ShellEvent::SessionFinished
                 | ShellEvent::LockSurfaceConfigured { .. }
-                | ShellEvent::ToplevelUpdated(_)
-                | ShellEvent::ToplevelClosed { .. }
-                | ShellEvent::CaptureConstraints { .. }
-                | ShellEvent::CaptureFrameReady { .. }
-                | ShellEvent::CaptureFrameFailed { .. }
-                | ShellEvent::CaptureSessionStopped { .. } => {}
+                | ShellEvent::ToplevelUpdated(_) => {}
             }
+        }
+
+        let grace_now = Instant::now();
+        if preview_popup
+            .as_ref()
+            .and_then(|p| p.close_at)
+            .is_some_and(|deadline| grace_now >= deadline)
+        {
+            close_preview_popup(&mut preview_popup, &mut client);
         }
 
         if audio.drain_wakeup() {
@@ -1642,6 +2524,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 gpu.as_mut(),
                 &mut bars,
                 &mut wallpapers,
+                &mut preview_popup,
                 tema_ipc.state(),
             )?
         {
@@ -1677,6 +2560,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         gpu.as_mut(),
                         &mut bars,
                         &mut wallpapers,
+                        &mut preview_popup,
                         tema_ipc.state(),
                     )? {
                         let now = Instant::now();
@@ -1703,6 +2587,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     }
                 }
                 CtlRequest::ToggleStats => {
+                    close_preview_popup(&mut preview_popup, &mut client);
                     let target_output = bars
                         .first()
                         .map(|b| (b.output_id, b.output_name.clone()))
@@ -1754,6 +2639,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     }
 
     log::info!("shutting down");
+    close_preview_popup(&mut preview_popup, &mut client);
     close_monitor_popup(&mut monitor_popup, &mut backdrop, &mut collector, &mut client);
     for bar in &mut bars {
         cleanup_bar(bar, &mut client);
@@ -1762,6 +2648,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         cleanup_wallpaper(wp, &mut client);
     }
     let _ = client.flush();
+    drop(preview_popup);
     drop(monitor_popup);
     drop(bars);
     drop(wallpapers);
@@ -1848,5 +2735,71 @@ mod tests {
 
         cfg.bar.right = vec![BarModule::Title];
         assert_eq!(stats_interval_ms(&cfg), 1000);
+    }
+
+    #[test]
+    fn workspaces_preview_settings_recurses_into_pills_and_defaults() {
+        let mut cfg = ShellConfig::default();
+        assert_eq!(workspaces_preview_settings(&cfg), (true, true, 248));
+
+        cfg.bar.left.clear();
+        cfg.bar.center = vec![BarModule::Pill {
+            spacing: 6,
+            children: vec![BarModule::Workspaces {
+                count: 6,
+                preview_enabled: false,
+                preview_live: false,
+                card_width: 300,
+            }],
+        }];
+        assert_eq!(workspaces_preview_settings(&cfg), (false, false, 300));
+
+        cfg.bar.center.clear();
+        cfg.bar.right = vec![BarModule::Title];
+        assert_eq!(workspaces_preview_settings(&cfg), (true, true, 248));
+    }
+
+    #[test]
+    fn collect_preview_cards_filters_by_workspace_and_output_with_optional_bar_output() {
+        use tema_ipc::Window;
+
+        let make_win = |id: u64, ws: Option<u32>, output: Option<&str>| Window {
+            id,
+            title: format!("win-{id}"),
+            app_id: "app".to_string(),
+            workspace: ws.map(|i| format!("ws-{i}")),
+            output: output.map(str::to_string),
+            floating: false,
+            fullscreen: false,
+            tag: None,
+            description: None,
+            icon: None,
+            modal: false,
+            sandbox: None,
+            content_type: "none".to_string(),
+            workspace_index: ws,
+            foreign_toplevel_id: Some(format!("tl-{id}")),
+        };
+
+        let state = TemaState {
+            windows: vec![
+                make_win(1, Some(2), Some("DP-1")),
+                make_win(2, Some(2), Some("HDMI-A-1")),
+                make_win(3, Some(2), None),
+                make_win(4, Some(1), Some("DP-1")),
+            ],
+            focused_window: Some(make_win(3, Some(2), None)),
+            ..Default::default()
+        };
+
+        let dp1_cards = collect_preview_cards(&state, Some("DP-1"), 2);
+        assert_eq!(dp1_cards.len(), 2);
+        assert_eq!(dp1_cards[0].window_id, 1);
+        assert!(!dp1_cards[0].focused);
+        assert_eq!(dp1_cards[1].window_id, 3);
+        assert!(dp1_cards[1].focused);
+
+        let unnamed_bar_cards = collect_preview_cards(&state, None, 2);
+        assert_eq!(unnamed_bar_cards.len(), 3);
     }
 }
