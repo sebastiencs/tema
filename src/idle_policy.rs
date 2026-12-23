@@ -414,7 +414,7 @@ mod tests {
 
     #[test]
     fn config_reload_replaces_deadlines_and_clears_removed_entries() {
-        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
         let path = temp_dir.to_path_buf().join("config.kdl");
         fs::write(
             &path,

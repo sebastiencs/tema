@@ -1,0 +1,27 @@
+[package]
+name = "tema-shell"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+
+[dependencies]
+async-channel = "2.5.0"
+bitflags = "2.3"
+cosmic-text = "0.19.0"
+futures-lite = "2.7.0"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+inotify = { version = "0.11.1", default-features = false }
+kdl = "6.7.1"
+khronos-types = { git = "https://github.com/sebastiencs/khronos-types.git" }
+libc = "0.2"
+log = { version = "0.4", features = ["std"] }
+nix = { version = "0.31", features = ["fs", "poll", "signal", "socket", "uio"] }
+pipewire = "0.10.1"
+resvg = "0.51.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+taffy = { version = "0.17.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid"] }
+tema-ipc = { path = "../tema-ipc" }
+thiserror = "1.0"
+xkbcommon = { version = "0.7", default-features = false }
+zbus = "6.8.0"

@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/tema-ipc", "crates/tema-shell"]
+resolver = "2"
+
 [package]
 name = "tema"
 version = "0.1.0"
@@ -20,6 +24,7 @@ rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 static_assertions = "1.1"
+tema-ipc = { path = "crates/tema-ipc" }
 thiserror = "1.0"
 udev = "0.8"
 xkbcommon = { version = "0.7", default-features = false }
@@ -29,7 +34,6 @@ itertools = "0.12"
 wayland-scanner = { git = "https://github.com/sebastiencs/wayland-rs.git", branch = "my_wayland" }
 nix = { version = "0.31", features = ["time", "fs", "user", "ioctl", "signal", "socket", "process", "uio", "poll"] }
 owo-colors = "4"
-dbus-message-parser = "4"
 edid-rs = { git = "https://gitlab.com/sebastiencs/edid-rs.git" }
 khronos-types = { git = "https://github.com/sebastiencs/khronos-types.git" }
 xcursor = "0.3.10"
@@ -47,7 +51,6 @@ moxcms = { version = "0.9.2", default-features = false }
 shaderc-dyn = "0.10"
 
 [dev-dependencies]
-mktemp = "0.5.0"
 quick-xml = "0.39"
 
 [target.'cfg(loom)'.dependencies]

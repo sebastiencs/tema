@@ -303,13 +303,13 @@ mod tests {
     use super::*;
 
     struct Dirs {
-        _root: mktemp::Temp,
+        _root: crate::test_support::Temp,
         sockets: PathBuf,
         locks: PathBuf,
     }
 
     fn temp_dirs() -> Dirs {
-        let root = mktemp::Temp::new_dir().unwrap();
+        let root = crate::test_support::Temp::new_dir().unwrap();
         let sockets = root.to_path_buf().join("sockets");
         let locks = root.to_path_buf().join("locks");
         fs::create_dir(&sockets).unwrap();

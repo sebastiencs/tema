@@ -1,0 +1,1324 @@
+use std::{
+    env,
+    ffi::OsString,
+    io::Write,
+    os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+    path::PathBuf,
+    process::ExitCode,
+    rc::Rc,
+    sync::mpsc::{self, TryRecvError},
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+
+use {
+    nix::{
+        errno::Errno,
+        poll::{poll, PollFd, PollFlags, PollTimeout},
+    },
+    taffy::{
+        prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection,
+        JustifyContent, LengthPercentage, LengthPercentageAuto, Position, Size, Style,
+    },
+};
+
+use tema_shell::{
+    config::{self, Rgba, ShellConfig, WallpaperMode},
+    pam::{self, AuthResult},
+    render::{
+        DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, RoundedRectStyle,
+        SwapchainError, TextEngine,
+    },
+    ui::{
+        compute_layout, PasswordEvent, PasswordInput, TextSpec, UiBackground, UiContent, UiNode,
+        WallpaperRenderer,
+    },
+    wayland::{
+        client::{LockSurfaceIds, ShellEvent, WaylandClient},
+        proto::{wp_cursor_shape_device_v1, DRM_FORMAT_ARGB8888},
+        shm::ShmBuffer,
+    },
+};
+
+const DEFAULT_PAM_SERVICE: &str = "login";
+const MAX_ANIM_DT_SECS: f32 = 0.05;
+
+struct StderrLogger {
+    max_level: log::LevelFilter,
+}
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= self.max_level
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            let _ = writeln!(std::io::stderr(), "[{}] {}", record.level(), record.args());
+        }
+    }
+
+    fn flush(&self) {
+        let _ = std::io::stderr().flush();
+    }
+}
+
+fn init_logger() {
+    let max_level = match env::var("RUST_LOG").as_deref() {
+        Ok("trace") => log::LevelFilter::Trace,
+        Ok("debug") => log::LevelFilter::Debug,
+        Ok("warn") => log::LevelFilter::Warn,
+        Ok("error") => log::LevelFilter::Error,
+        Ok("off") => log::LevelFilter::Off,
+        _ => log::LevelFilter::Info,
+    };
+    let logger = Box::new(StderrLogger { max_level });
+    let _ = log::set_boxed_logger(logger);
+    log::set_max_level(max_level);
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CliOptions {
+    daemonize: bool,
+    config_path: PathBuf,
+    pam_service: String,
+    show_help: bool,
+}
+
+fn parse_cli_args_from<I>(args: I) -> Result<CliOptions, String>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut daemonize = false;
+    let mut config_path = None;
+    let mut pam_service = None;
+    let mut show_help = false;
+
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--daemonize" || arg == "-f" {
+            daemonize = true;
+        } else if arg == "--config" {
+            let path = iter
+                .next()
+                .ok_or_else(|| "missing path after --config".to_string())?;
+            config_path = Some(PathBuf::from(path));
+        } else if arg == "--pam-service" {
+            let svc = iter
+                .next()
+                .ok_or_else(|| "missing service name after --pam-service".to_string())?;
+            let svc_str = svc.to_string_lossy().into_owned();
+            if svc_str.is_empty() {
+                return Err("PAM service name after --pam-service must not be empty".to_string());
+            }
+            pam_service = Some(svc_str);
+        } else if arg == "--help" || arg == "-h" {
+            show_help = true;
+        } else {
+            return Err(format!("unknown argument: {}", arg.to_string_lossy()));
+        }
+    }
+
+    Ok(CliOptions {
+        daemonize,
+        config_path: config_path.unwrap_or_else(config::default_config_path),
+        pam_service: pam_service.unwrap_or_else(|| DEFAULT_PAM_SERVICE.to_string()),
+        show_help,
+    })
+}
+
+fn print_usage() {
+    println!(
+        "Usage: tema-lock [--daemonize|-f] [--config <path>] [--pam-service <name>]\n\
+         \n\
+         Options:\n\
+           -f, --daemonize           Fork into background and exit parent once session is locked\n\
+               --config <path>       Path to tema-shell KDL config file\n\
+               --pam-service <name>  PAM service name (default: {DEFAULT_PAM_SERVICE})\n\
+           -h, --help                Show this help message"
+    );
+}
+
+/// Fork into a detached session when `--daemonize`/`-f` is requested.
+///
+/// The parent closes the pipe write end immediately and blocks on `read()` until the
+/// child writes `b'L'` upon `ext_session_lock_v1.locked` (or exits on EOF/error).
+fn daemonize_if_requested(daemonize: bool) -> Result<Option<OwnedFd>, String> {
+    if !daemonize {
+        return Ok(None);
+    }
+
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(format!("pipe2 readiness: {}", std::io::Error::last_os_error()));
+    }
+    let read_fd = fds[0];
+    let write_fd = fds[1];
+
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            libc::close(read_fd);
+            libc::close(write_fd);
+        }
+        return Err(format!("fork: {err}"));
+    }
+
+    if pid > 0 {
+        // Parent: immediately close write end so child failure produces EOF instead of deadlock.
+        unsafe {
+            libc::close(write_fd);
+        }
+        let mut byte = 0u8;
+        let n = loop {
+            let rc = unsafe { libc::read(read_fd, (&mut byte as *mut u8).cast(), 1) };
+            if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break rc;
+        };
+        unsafe {
+            libc::close(read_fd);
+        }
+        let code = if n == 1 && byte == b'L' { 0 } else { 1 };
+        std::process::exit(code);
+    }
+
+    // Child: close read end, wrap write end in OwnedFd so any failure closes it cleanly.
+    unsafe {
+        libc::close(read_fd);
+    }
+    let write_owned = unsafe { OwnedFd::from_raw_fd(write_fd) };
+    if unsafe { libc::setsid() } < 0 {
+        return Err(format!("setsid: {}", std::io::Error::last_os_error()));
+    }
+    Ok(Some(write_owned))
+}
+
+fn signal_readiness_pipe(fd: OwnedFd) {
+    let byte = [b'L'; 1];
+    loop {
+        let n = unsafe { libc::write(fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
+        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break;
+    }
+    drop(fd);
+}
+
+fn create_wakeup_pipe() -> Result<(OwnedFd, OwnedFd), String> {
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+        return Err(format!("pipe2 wakeup: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: `pipe2` succeeded and returned two valid file descriptors.
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    Ok((read_fd, write_fd))
+}
+
+fn drain_wakeup_pipe(read_fd: BorrowedFd<'_>) {
+    let mut buf = [0u8; 64];
+    loop {
+        let n = unsafe { libc::read(read_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n > 0 {
+            continue;
+        }
+        if n == 0 {
+            break;
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break;
+    }
+}
+
+fn format_local_time(fmt_nul: &[u8]) -> String {
+    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    if now == -1 {
+        return String::new();
+    }
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    let tm_ptr = unsafe { libc::localtime_r(&now, tm.as_mut_ptr()) };
+    if tm_ptr.is_null() {
+        return String::new();
+    }
+    let tm = unsafe { tm.assume_init() };
+    let mut buf = [0u8; 128];
+    let len = unsafe {
+        libc::strftime(
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+            fmt_nul.as_ptr().cast::<libc::c_char>(),
+            &tm,
+        )
+    };
+    if len == 0 {
+        return String::new();
+    }
+    String::from_utf8_lossy(&buf[..len]).into_owned()
+}
+
+fn millis_until_next_minute() -> u16 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs() as libc::time_t;
+    let sub_ms = now.subsec_millis();
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    let tm_ptr = unsafe { libc::localtime_r(&secs, tm.as_mut_ptr()) };
+    if tm_ptr.is_null() {
+        return 60_000;
+    }
+    let tm = unsafe { tm.assume_init() };
+    let remaining_secs = (60 - tm.tm_sec.clamp(0, 59)) as u32;
+    let ms = remaining_secs
+        .saturating_mul(1000)
+        .saturating_sub(sub_ms)
+        .saturating_add(50);
+    ms.clamp(50, u32::from(u16::MAX)) as u16
+}
+
+struct GpuState {
+    _gbm: Rc<GbmAllocator>,
+    // `wallpaper` holds a `GlesTexture` whose Drop runs GL cleanup on the EGL context in `renderer`.
+    wallpaper: WallpaperRenderer,
+    renderer: GlesRenderer,
+    text: TextEngine,
+}
+
+impl GpuState {
+    fn gbm(&self) -> &GbmAllocator {
+        &self._gbm
+    }
+}
+
+fn init_gpu(client: &WaylandClient, wallpaper_mode: &WallpaperMode) -> Option<GpuState> {
+    let Some(feedback) = client.dmabuf_feedback() else {
+        log::warn!(
+            "compositor did not advertise zwp_linux_dmabuf_v1 feedback; falling back to wl_shm"
+        );
+        return None;
+    };
+    let Some(dev) = feedback.render_device() else {
+        log::warn!("DMA-BUF feedback did not include a render device; falling back to wl_shm");
+        return None;
+    };
+
+    let gbm = match GbmAllocator::open_device(dev) {
+        Ok(gbm) => Rc::new(gbm),
+        Err(err) => {
+            log::warn!("GPU init failed (GBM open_device): {err}; falling back to wl_shm");
+            return None;
+        }
+    };
+
+    let egl = match EglContext::new(Rc::clone(&gbm)) {
+        Ok(egl) => egl,
+        Err(err) => {
+            log::warn!("GPU init failed (EGL): {err}; falling back to wl_shm");
+            return None;
+        }
+    };
+
+    let mut renderer = match GlesRenderer::new(egl) {
+        Ok(renderer) => renderer,
+        Err(err) => {
+            log::warn!("GPU init failed (GLES3 renderer): {err}; falling back to wl_shm");
+            return None;
+        }
+    };
+
+    let wallpaper = WallpaperRenderer::from_config(wallpaper_mode, &mut renderer);
+
+    log::info!("initialized GLES3 GPU renderer via GBM + zwp_linux_dmabuf_v1");
+    Some(GpuState { _gbm: gbm, wallpaper, renderer, text: TextEngine::new() })
+}
+
+struct LockSurface {
+    output_id: u32,
+    ids: LockSurfaceIds,
+    configured: Option<(u32, u32)>,
+    pending_serial: Option<u32>,
+    scale_120: u32,
+    shm_buffers: Vec<ShmBuffer>,
+    // `targets` must be declared before `swapchain` so EGLImage targets drop before GBM BOs.
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+}
+
+fn cleanup_lock_surface(surface: &mut LockSurface, client: &mut WaylandClient) {
+    surface.targets.clear();
+    surface.swapchain.clear(client);
+    for buf in surface.shm_buffers.drain(..) {
+        client.destroy_buffer(buf.buffer_id);
+    }
+    client.destroy_lock_surface(&surface.ids);
+}
+
+fn compute_surface_size(
+    has_viewport: bool,
+    scale_120: u32,
+    logical_w: u32,
+    logical_h: u32,
+) -> (f32, u32, u32) {
+    if has_viewport {
+        let scale_120 = scale_120.max(1);
+        let w = ((u64::from(logical_w) * u64::from(scale_120) + 60) / 120).max(1) as u32;
+        let h = ((u64::from(logical_h) * u64::from(scale_120) + 60) / 120).max(1) as u32;
+        (scale_120 as f32 / 120.0, w, h)
+    } else {
+        (1.0, logical_w, logical_h)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn acquire_gpu_slot(
+    client: &mut WaylandClient,
+    gbm: &GbmAllocator,
+    renderer: &GlesRenderer,
+    surface_id: u32,
+    swapchain: &mut DmabufSwapchain,
+    swapchain_generation: &mut u64,
+    targets: &mut Vec<Option<EglRenderTarget>>,
+    phys_w: u32,
+    phys_h: u32,
+) -> Result<Option<usize>, String> {
+    let modifiers = client
+        .dmabuf_feedback()
+        .map(|fb| fb.modifiers_for(DRM_FORMAT_ARGB8888))
+        .unwrap_or_default();
+
+    let slot_idx = match swapchain.acquire(gbm, client, phys_w, phys_h, &modifiers) {
+        Ok(idx) => idx,
+        Err(SwapchainError::Exhausted) => {
+            log::debug!("swapchain exhausted for lock surface={surface_id}, skipping frame");
+            return Ok(None);
+        }
+        Err(err) => return Err(format!("swapchain acquire: {err}")),
+    };
+
+    let current_gen = swapchain.generation();
+    if current_gen != *swapchain_generation {
+        targets.clear();
+        *swapchain_generation = current_gen;
+    }
+    if targets.len() <= slot_idx {
+        targets.resize_with(slot_idx + 1, || None);
+    }
+    if targets[slot_idx].is_none() {
+        let target = renderer
+            .egl()
+            .import_render_target(&swapchain.slot(slot_idx).bo)
+            .map_err(|e| format!("EGL import render target: {e}"))?;
+        targets[slot_idx] = Some(target);
+    }
+    Ok(Some(slot_idx))
+}
+
+fn map_lock_surface_for_output(
+    client: &mut WaylandClient,
+    lock_id: u32,
+    output_id: u32,
+    output_name: Option<&str>,
+) -> Result<LockSurface, String> {
+    let ids = client
+        .create_lock_surface(lock_id, output_id)
+        .map_err(|e| format!("create_lock_surface: {e}"))?;
+
+    log::info!(
+        "created lock surface={} on output={} ({:?})",
+        ids.surface_id,
+        output_id,
+        output_name
+    );
+
+    let swapchain = DmabufSwapchain::new();
+    let swapchain_generation = swapchain.generation();
+    Ok(LockSurface {
+        output_id,
+        ids,
+        configured: None,
+        pending_serial: None,
+        scale_120: 120,
+        shm_buffers: Vec::new(),
+        targets: Vec::new(),
+        swapchain,
+        swapchain_generation,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_lock_card_tree(
+    config: &ShellConfig,
+    username: &str,
+    password: &PasswordInput,
+    clock_time: &str,
+    clock_date: &str,
+    phys_w: f32,
+    phys_h: f32,
+    scale: f32,
+) -> UiNode {
+    let theme = &config.theme;
+    let card_w = (380.0 * scale).min((phys_w - 32.0 * scale).max(120.0));
+    let pad_x = 28.0 * scale;
+    let pad_y = 32.0 * scale;
+    let inner_w = (card_w - 2.0 * pad_x).max(60.0);
+    let border_w = (1.0 * scale).max(1.0);
+    let pill_border_w = (1.5 * scale).max(1.0);
+    let shake_px = password.shake_offset_px(scale);
+
+    let (pill_text, pill_color) = if password.is_submitting() {
+        ("Authenticating...".to_string(), theme.secondary_text)
+    } else if !password.is_empty() {
+        (password.masked_dots(), theme.text)
+    } else {
+        ("Enter password".to_string(), theme.muted)
+    };
+
+    let pill_border_color = if password.error_message().is_some() {
+        theme.danger
+    } else if !password.is_empty() || password.is_submitting() {
+        theme.highlight
+    } else {
+        theme.accent
+    };
+
+    let pill_h = (44.0 * scale).max(24.0);
+    let password_pill = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::CENTER,
+            align_items: AlignItems::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::length(inner_w),
+                height: Dimension::length(pill_h),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(16.0 * scale),
+                right: LengthPercentage::length(16.0 * scale),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            border: taffy::Rect {
+                left: LengthPercentage::length(pill_border_w),
+                right: LengthPercentage::length(pill_border_w),
+                top: LengthPercentage::length(pill_border_w),
+                bottom: LengthPercentage::length(pill_border_w),
+            },
+            margin: taffy::Rect {
+                left: LengthPercentageAuto::ZERO,
+                right: LengthPercentageAuto::ZERO,
+                top: LengthPercentageAuto::length(6.0 * scale),
+                bottom: LengthPercentageAuto::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(RoundedRectStyle {
+            fill: theme.background,
+            radius: pill_h * 0.5,
+            border_width: pill_border_w,
+            border_color: pill_border_color,
+            shadow_radius: 0.0,
+            shadow_offset_y: 0.0,
+            shadow_color: Rgba::new(0, 0, 0, 0),
+        }),
+        hit_id: None,
+        content: UiContent::Container(vec![UiNode {
+            style: Style {
+                max_size: Size {
+                    width: LengthPercentageAuto::length((inner_w - 32.0 * scale).max(20.0)),
+                    height: LengthPercentageAuto::auto(),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Text(TextSpec {
+                text: pill_text,
+                font_family: theme.font.clone(),
+                font_size_px: 15.0 * scale,
+                bold: false,
+                color: pill_color,
+            }),
+        }]),
+    };
+
+    let mut card_children = vec![
+        UiNode {
+            style: Style::default(),
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Text(TextSpec {
+                text: clock_time.to_string(),
+                font_family: theme.font.clone(),
+                font_size_px: 52.0 * scale,
+                bold: true,
+                color: theme.text,
+            }),
+        },
+        UiNode {
+            style: Style::default(),
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Text(TextSpec {
+                text: clock_date.to_string(),
+                font_family: theme.font.clone(),
+                font_size_px: 15.0 * scale,
+                bold: false,
+                color: theme.secondary_text,
+            }),
+        },
+        UiNode {
+            style: Style {
+                margin: taffy::Rect {
+                    left: LengthPercentageAuto::ZERO,
+                    right: LengthPercentageAuto::ZERO,
+                    top: LengthPercentageAuto::length(10.0 * scale),
+                    bottom: LengthPercentageAuto::ZERO,
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Text(TextSpec {
+                text: username.to_string(),
+                font_family: theme.font.clone(),
+                font_size_px: 15.0 * scale,
+                bold: true,
+                color: theme.text,
+            }),
+        },
+        password_pill,
+    ];
+
+    if let Some(err_msg) = password.error_message() {
+        card_children.push(UiNode {
+            style: Style {
+                max_size: Size {
+                    width: LengthPercentageAuto::length(inner_w),
+                    height: LengthPercentageAuto::auto(),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Text(TextSpec {
+                text: err_msg.to_string(),
+                font_family: theme.font.clone(),
+                font_size_px: 13.0 * scale,
+                bold: false,
+                color: theme.danger,
+            }),
+        });
+    }
+
+    let card = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            position: Position::Relative,
+            inset: taffy::Rect {
+                left: LengthPercentageAuto::length(shake_px),
+                right: LengthPercentageAuto::auto(),
+                top: LengthPercentageAuto::auto(),
+                bottom: LengthPercentageAuto::auto(),
+            },
+            size: Size { width: Dimension::length(card_w), height: Dimension::auto() },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(pad_x),
+                right: LengthPercentage::length(pad_x),
+                top: LengthPercentage::length(pad_y),
+                bottom: LengthPercentage::length(pad_y),
+            },
+            border: taffy::Rect {
+                left: LengthPercentage::length(border_w),
+                right: LengthPercentage::length(border_w),
+                top: LengthPercentage::length(border_w),
+                bottom: LengthPercentage::length(border_w),
+            },
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(10.0 * scale),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(RoundedRectStyle {
+            fill: theme.surface,
+            radius: 18.0 * scale,
+            border_width: border_w,
+            border_color: theme.accent,
+            shadow_radius: 24.0 * scale,
+            shadow_offset_y: 8.0 * scale,
+            shadow_color: Rgba::new(0, 0, 0, 128),
+        }),
+        hit_id: None,
+        content: UiContent::Container(card_children),
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            justify_content: JustifyContent::CENTER,
+            align_items: AlignItems::CENTER,
+            size: Size {
+                width: Dimension::length(phys_w.max(1.0)),
+                height: Dimension::length(phys_h.max(1.0)),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![card]),
+    }
+}
+
+fn present_lock_surface(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    surface: &mut LockSurface,
+    config: &ShellConfig,
+    username: &str,
+    password: &PasswordInput,
+) -> Result<(), String> {
+    let Some((logical_w, logical_h)) = surface.configured else {
+        return Ok(());
+    };
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+    let serial = surface.pending_serial.take();
+
+    if let Some(gpu) = gpu {
+        let (scale, phys_w, phys_h) = compute_surface_size(
+            surface.ids.viewport_id.is_some(),
+            surface.scale_120,
+            logical_w,
+            logical_h,
+        );
+
+        let Some(slot_idx) = acquire_gpu_slot(
+            client,
+            gpu.gbm(),
+            &gpu.renderer,
+            surface.ids.surface_id,
+            &mut surface.swapchain,
+            &mut surface.swapchain_generation,
+            &mut surface.targets,
+            phys_w,
+            phys_h,
+        )?
+        else {
+            surface.pending_serial = serial;
+            return Ok(());
+        };
+
+        let target = surface.targets[slot_idx]
+            .as_ref()
+            .expect("render target initialized");
+
+        let clock_time = format_local_time(b"%H:%M\0");
+        let clock_date = format_local_time(b"%A, %B %d\0");
+        let root = build_lock_card_tree(
+            config,
+            username,
+            password,
+            &clock_time,
+            &clock_date,
+            phys_w as f32,
+            phys_h as f32,
+            scale,
+        );
+        let layout = compute_layout(&root, phys_w as f32, phys_h as f32, &mut gpu.text);
+
+        gpu.renderer.begin_frame(target, config.theme.background);
+        gpu.wallpaper
+            .draw(&mut gpu.renderer, phys_w as f32, phys_h as f32);
+        layout.paint(&mut gpu.renderer, &mut gpu.text);
+        gpu.renderer.end_frame();
+
+        let wl_buffer_id = surface.swapchain.slot(slot_idx).wl_buffer_id;
+        client.present_lock_buffer(
+            &surface.ids,
+            serial,
+            wl_buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+    } else {
+        let buf = client
+            .ack_and_present_lock_solid(
+                &surface.ids,
+                serial,
+                logical_w,
+                logical_h,
+                surface.scale_120,
+                config.theme.background,
+            )
+            .map_err(|e| format!("present solid lock surface: {e}"))?;
+        surface.shm_buffers.push(buf);
+    }
+
+    Ok(())
+}
+
+fn redraw_configured_surfaces(
+    client: &mut WaylandClient,
+    mut gpu: Option<&mut GpuState>,
+    surfaces: &mut [LockSurface],
+    config: &ShellConfig,
+    username: &str,
+    password: &PasswordInput,
+) -> Result<(), String> {
+    for surface in surfaces.iter_mut() {
+        if surface.configured.is_some() {
+            present_lock_surface(client, gpu.as_deref_mut(), surface, config, username, password)?;
+        }
+    }
+    Ok(())
+}
+
+fn perform_unlock(
+    client: &mut WaylandClient,
+    lock_id: u32,
+    surfaces: &mut Vec<LockSurface>,
+) -> Result<(), String> {
+    client.unlock_and_destroy_lock(lock_id);
+    for mut surface in surfaces.drain(..) {
+        cleanup_lock_surface(&mut surface, client);
+    }
+    client
+        .roundtrip_sync()
+        .map_err(|e| format!("Wayland unlock roundtrip: {e}"))?;
+    Ok(())
+}
+
+fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), String> {
+    let config =
+        config::load_from_path(&opts.config_path).map_err(|e| format!("config error: {e}"))?;
+    let username = pam::current_username();
+    let (wakeup_read, wakeup_write) = create_wakeup_pipe()?;
+
+    let mut client = WaylandClient::connect().map_err(|e| format!("Wayland connect: {e}"))?;
+    let lock_id = client
+        .lock_session()
+        .map_err(|e| format!("ext-session-lock-v1 lock_session: {e}"))?;
+
+    let mut gpu = init_gpu(&client, &config.wallpaper);
+    let mut surfaces: Vec<LockSurface> = Vec::new();
+
+    let initial_outputs = client.outputs().to_vec();
+    for output in initial_outputs {
+        if !surfaces.iter().any(|s| s.output_id == output.wl_output_id) {
+            surfaces.push(map_lock_surface_for_output(
+                &mut client,
+                lock_id,
+                output.wl_output_id,
+                output.name.as_deref(),
+            )?);
+        }
+    }
+
+    let mut password = PasswordInput::new();
+    let mut session_locked = false;
+    let mut pending_unlock = false;
+    let mut auth_rx: Option<mpsc::Receiver<AuthResult>> = None;
+    let mut last_anim_tick = Instant::now();
+    let mut last_clock_minute = format_local_time(b"%H:%M\0");
+
+    let loop_result: Result<(), String> = 'main_loop: loop {
+        if let Err(err) = client.flush() {
+            break 'main_loop Err(format!("Wayland flush: {err}"));
+        }
+
+        let wl_events = if client.has_pending_write() {
+            PollFlags::POLLIN | PollFlags::POLLOUT
+        } else {
+            PollFlags::POLLIN
+        };
+        let wl_fd = unsafe { BorrowedFd::borrow_raw(client.as_raw_fd()) };
+        let wake_fd = unsafe { BorrowedFd::borrow_raw(wakeup_read.as_raw_fd()) };
+        let mut pollfds = [PollFd::new(wl_fd, wl_events), PollFd::new(wake_fd, PollFlags::POLLIN)];
+
+        let timeout = if password.is_animating() {
+            PollTimeout::from(16u16)
+        } else {
+            PollTimeout::from(millis_until_next_minute())
+        };
+
+        match poll(&mut pollfds, timeout) {
+            Ok(_) => {}
+            Err(Errno::EINTR) => continue,
+            Err(e) => break 'main_loop Err(format!("poll failed: {e}")),
+        }
+
+        let wakeup_ready = pollfds[1]
+            .revents()
+            .is_some_and(|flags| flags.contains(PollFlags::POLLIN));
+        if wakeup_ready {
+            drain_wakeup_pipe(wake_fd);
+        }
+
+        let events = match client.dispatch_pending() {
+            Ok(events) => events,
+            Err(err) => break 'main_loop Err(format!("Wayland dispatch: {err}")),
+        };
+
+        for event in events {
+            match event {
+                ShellEvent::SessionLocked => {
+                    log::info!("session locked");
+                    session_locked = true;
+                    if let Some(fd) = readiness_fd.take() {
+                        signal_readiness_pipe(fd);
+                    }
+                    if pending_unlock {
+                        if let Err(err) = perform_unlock(&mut client, lock_id, &mut surfaces) {
+                            break 'main_loop Err(err);
+                        }
+                        break 'main_loop Ok(());
+                    }
+                }
+                ShellEvent::SessionFinished => {
+                    log::error!("compositor finished session lock unexpectedly");
+                    break 'main_loop Err("compositor terminated session lock".to_string());
+                }
+                ShellEvent::OutputReady(info) => {
+                    if !surfaces.iter().any(|s| s.output_id == info.wl_output_id) {
+                        log::info!(
+                            "hotplugged output ready while locked: id={} name={:?}",
+                            info.wl_output_id,
+                            info.name
+                        );
+                        match map_lock_surface_for_output(
+                            &mut client,
+                            lock_id,
+                            info.wl_output_id,
+                            info.name.as_deref(),
+                        ) {
+                            Ok(surface) => surfaces.push(surface),
+                            Err(err) => break 'main_loop Err(err),
+                        }
+                    }
+                }
+                ShellEvent::OutputRemoved { wl_output_id } => {
+                    log::info!("output removed while locked: id={wl_output_id}");
+                    let mut idx = 0;
+                    while idx < surfaces.len() {
+                        if surfaces[idx].output_id == wl_output_id {
+                            let mut surface = surfaces.remove(idx);
+                            cleanup_lock_surface(&mut surface, &mut client);
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                }
+                ShellEvent::LockSurfaceConfigured { surface_id, serial, width, height } => {
+                    if let Some(surface) =
+                        surfaces.iter_mut().find(|s| s.ids.surface_id == surface_id)
+                    {
+                        surface.configured = Some((width.max(1), height.max(1)));
+                        surface.pending_serial = Some(serial);
+                        if let Err(err) = present_lock_surface(
+                            &mut client,
+                            gpu.as_mut(),
+                            surface,
+                            &config,
+                            &username,
+                            &password,
+                        ) {
+                            break 'main_loop Err(err);
+                        }
+                    }
+                }
+                ShellEvent::FractionalScale { surface_id, scale_120 } => {
+                    if let Some(surface) =
+                        surfaces.iter_mut().find(|s| s.ids.surface_id == surface_id)
+                    {
+                        surface.scale_120 = scale_120;
+                        if surface.configured.is_some() {
+                            if let Err(err) = present_lock_surface(
+                                &mut client,
+                                gpu.as_mut(),
+                                surface,
+                                &config,
+                                &username,
+                                &password,
+                            ) {
+                                break 'main_loop Err(err);
+                            }
+                        }
+                    }
+                }
+                ShellEvent::BufferReleased { buffer_id } => {
+                    let mut retry_idx = None;
+                    if gpu.is_some() {
+                        for (idx, surface) in surfaces.iter_mut().enumerate() {
+                            if surface.swapchain.mark_released(buffer_id) {
+                                if surface.pending_serial.is_some() {
+                                    retry_idx = Some(idx);
+                                }
+                                break;
+                            }
+                        }
+                    } else {
+                        for (idx, surface) in surfaces.iter_mut().enumerate() {
+                            if let Some(pos) = surface
+                                .shm_buffers
+                                .iter()
+                                .position(|buf| buf.buffer_id == buffer_id)
+                            {
+                                surface.shm_buffers.remove(pos);
+                                client.destroy_buffer(buffer_id);
+                                if surface.pending_serial.is_some() {
+                                    retry_idx = Some(idx);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(idx) = retry_idx {
+                        let surface = &mut surfaces[idx];
+                        if surface.configured.is_some() {
+                            if let Err(err) = present_lock_surface(
+                                &mut client,
+                                gpu.as_mut(),
+                                surface,
+                                &config,
+                                &username,
+                                &password,
+                            ) {
+                                break 'main_loop Err(err);
+                            }
+                        }
+                    }
+                }
+                ShellEvent::Key { keysym, utf8, pressed } => {
+                    match password.handle_key(keysym, &utf8, pressed) {
+                        PasswordEvent::Changed | PasswordEvent::Cleared => {
+                            if let Err(err) = redraw_configured_surfaces(
+                                &mut client,
+                                gpu.as_mut(),
+                                &mut surfaces,
+                                &config,
+                                &username,
+                                &password,
+                            ) {
+                                break 'main_loop Err(err);
+                            }
+                        }
+                        PasswordEvent::Submit => {
+                            let pw = password.take_password();
+                            let wakeup = wakeup_write.try_clone().ok();
+                            auth_rx = Some(pam::spawn_auth_worker(
+                                opts.pam_service.clone(),
+                                username.clone(),
+                                pw,
+                                wakeup,
+                            ));
+                            if let Err(err) = redraw_configured_surfaces(
+                                &mut client,
+                                gpu.as_mut(),
+                                &mut surfaces,
+                                &config,
+                                &username,
+                                &password,
+                            ) {
+                                break 'main_loop Err(err);
+                            }
+                        }
+                        PasswordEvent::None => {}
+                    }
+                }
+                ShellEvent::PointerEnter { serial, .. } => {
+                    client.set_cursor_shape(serial, wp_cursor_shape_device_v1::SHAPE_DEFAULT);
+                }
+                ShellEvent::PointerLeave { .. }
+                | ShellEvent::PointerMotion { .. }
+                | ShellEvent::PointerButton { .. }
+                | ShellEvent::PointerAxis { .. }
+                | ShellEvent::LayerConfigured { .. }
+                | ShellEvent::LayerClosed { .. }
+                | ShellEvent::FrameDone { .. }
+                | ShellEvent::ToplevelUpdated(_)
+                | ShellEvent::ToplevelClosed { .. }
+                | ShellEvent::CaptureConstraints { .. }
+                | ShellEvent::CaptureFrameReady { .. }
+                | ShellEvent::CaptureFrameFailed { .. }
+                | ShellEvent::CaptureSessionStopped { .. } => {}
+            }
+        }
+
+        if let Some(rx) = auth_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(AuthResult::Authenticated) => {
+                    auth_rx = None;
+                    if session_locked {
+                        if let Err(err) = perform_unlock(&mut client, lock_id, &mut surfaces) {
+                            break 'main_loop Err(err);
+                        }
+                        break 'main_loop Ok(());
+                    }
+                    pending_unlock = true;
+                }
+                Ok(AuthResult::Failed(msg)) => {
+                    auth_rx = None;
+                    let msg = if msg.trim().is_empty() {
+                        "Authentication failed".to_string()
+                    } else {
+                        msg
+                    };
+                    password.trigger_error(msg);
+                    last_anim_tick = Instant::now();
+                    if let Err(err) = redraw_configured_surfaces(
+                        &mut client,
+                        gpu.as_mut(),
+                        &mut surfaces,
+                        &config,
+                        &username,
+                        &password,
+                    ) {
+                        break 'main_loop Err(err);
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    auth_rx = None;
+                    password.trigger_error("Authentication failed");
+                    last_anim_tick = Instant::now();
+                    if let Err(err) = redraw_configured_surfaces(
+                        &mut client,
+                        gpu.as_mut(),
+                        &mut surfaces,
+                        &config,
+                        &username,
+                        &password,
+                    ) {
+                        break 'main_loop Err(err);
+                    }
+                }
+            }
+        }
+
+        let mut need_redraw = false;
+        if password.is_animating() {
+            let now = Instant::now();
+            let dt = now
+                .saturating_duration_since(last_anim_tick)
+                .as_secs_f32()
+                .min(MAX_ANIM_DT_SECS);
+            last_anim_tick = now;
+            if dt > 0.0 && password.step_animation(dt) {
+                need_redraw = true;
+            }
+        } else {
+            last_anim_tick = Instant::now();
+        }
+
+        let current_clock_minute = format_local_time(b"%H:%M\0");
+        if current_clock_minute != last_clock_minute {
+            last_clock_minute = current_clock_minute;
+            need_redraw = true;
+        }
+
+        if need_redraw {
+            if let Err(err) = redraw_configured_surfaces(
+                &mut client,
+                gpu.as_mut(),
+                &mut surfaces,
+                &config,
+                &username,
+                &password,
+            ) {
+                break 'main_loop Err(err);
+            }
+        }
+    };
+
+    for mut surface in surfaces.drain(..) {
+        cleanup_lock_surface(&mut surface, &mut client);
+    }
+    let _ = client.flush();
+    drop(surfaces);
+    drop(gpu);
+    drop(readiness_fd);
+    loop_result
+}
+
+fn main() -> ExitCode {
+    init_logger();
+    let opts = match parse_cli_args_from(env::args_os().skip(1)) {
+        Ok(opts) => opts,
+        Err(err) => {
+            eprintln!("tema-lock: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if opts.show_help {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
+
+    let readiness_fd = match daemonize_if_requested(opts.daemonize) {
+        Ok(fd) => fd,
+        Err(err) => {
+            log::error!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match run_lock(opts, readiness_fd) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            log::error!("{err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {super::*, tema_shell::ui::DrawOp};
+
+    #[test]
+    fn cli_parses_defaults_daemonize_config_and_pam_service() {
+        let defaults = parse_cli_args_from(std::iter::empty()).unwrap();
+        assert!(!defaults.daemonize);
+        assert_eq!(defaults.config_path, config::default_config_path());
+        assert_eq!(defaults.pam_service, "login");
+        assert!(!defaults.show_help);
+
+        let custom = parse_cli_args_from([
+            OsString::from("-f"),
+            OsString::from("--config"),
+            OsString::from("/tmp/shell.kdl"),
+            OsString::from("--pam-service"),
+            OsString::from("system-auth"),
+        ])
+        .unwrap();
+        assert!(custom.daemonize);
+        assert_eq!(custom.config_path, PathBuf::from("/tmp/shell.kdl"));
+        assert_eq!(custom.pam_service, "system-auth");
+
+        let long_daemon = parse_cli_args_from([OsString::from("--daemonize")]).unwrap();
+        assert!(long_daemon.daemonize);
+
+        assert!(parse_cli_args_from([OsString::from("--config")]).is_err());
+        assert!(parse_cli_args_from([OsString::from("--pam-service")]).is_err());
+        assert!(parse_cli_args_from([OsString::from("--pam-service"), OsString::from("")]).is_err());
+        assert!(parse_cli_args_from([OsString::from("--bogus")]).is_err());
+    }
+
+    #[test]
+    fn local_time_formatting_and_minute_timeout_are_valid() {
+        let hm = format_local_time(b"%H:%M\0");
+        assert_eq!(hm.len(), 5);
+        assert_eq!(hm.as_bytes()[2], b':');
+
+        let date = format_local_time(b"%A, %B %d\0");
+        assert!(!date.is_empty());
+
+        let ms = millis_until_next_minute();
+        assert!((50..=60_100).contains(&ms));
+    }
+
+    #[test]
+    fn lock_card_layout_centers_applies_shake_and_switches_pill_states() {
+        let config = ShellConfig::default();
+        let mut text = TextEngine::new();
+        let mut pw = PasswordInput::new();
+
+        // Placeholder state.
+        let tree_idle = build_lock_card_tree(
+            &config,
+            "alice",
+            &pw,
+            "12:34",
+            "Monday, May 04",
+            1920.0,
+            1080.0,
+            1.0,
+        );
+        let out_idle = compute_layout(&tree_idle, 1920.0, 1080.0, &mut text);
+        let card_idle_x = match &out_idle.draw_ops[0] {
+            DrawOp::RoundedRect { rect, style } => {
+                assert_eq!(style.fill, config.theme.surface);
+                assert_eq!(style.border_color, config.theme.accent);
+                rect.x
+            }
+            other => panic!("expected card RoundedRect first, got {other:?}"),
+        };
+        assert!((card_idle_x - (1920.0 - 380.0) * 0.5).abs() <= 1.0);
+
+        // Typing shows dots and submitting shows "Authenticating...".
+        assert_eq!(pw.handle_key(0x0061, "a", true), PasswordEvent::Changed);
+        assert_eq!(pw.handle_key(0x0062, "b", true), PasswordEvent::Changed);
+        let tree_dots = build_lock_card_tree(
+            &config,
+            "alice",
+            &pw,
+            "12:34",
+            "Monday, May 04",
+            1920.0,
+            1080.0,
+            1.0,
+        );
+        let out_dots = compute_layout(&tree_dots, 1920.0, 1080.0, &mut text);
+        assert!(out_dots
+            .draw_ops
+            .iter()
+            .any(|op| matches!(op, DrawOp::RoundedRect { style, .. } if style.border_color == config.theme.highlight)));
+
+        assert_eq!(pw.handle_key(0xff0d, "\r", true), PasswordEvent::Submit);
+        let _ = pw.take_password();
+        let tree_submitting = build_lock_card_tree(
+            &config,
+            "alice",
+            &pw,
+            "12:34",
+            "Monday, May 04",
+            1920.0,
+            1080.0,
+            1.0,
+        );
+        let out_submitting = compute_layout(&tree_submitting, 1920.0, 1080.0, &mut text);
+        assert!(out_submitting
+            .draw_ops
+            .iter()
+            .any(|op| matches!(op, DrawOp::RoundedRect { style, .. } if style.border_color == config.theme.highlight)));
+
+        // Error state applies shake_offset_px horizontally and danger border/text.
+        pw.trigger_error("Authentication failure");
+        let shake_px = pw.shake_offset_px(1.0);
+        assert_eq!(shake_px, 14.0);
+        let tree_err = build_lock_card_tree(
+            &config,
+            "alice",
+            &pw,
+            "12:34",
+            "Monday, May 04",
+            1920.0,
+            1080.0,
+            1.0,
+        );
+        let out_err = compute_layout(&tree_err, 1920.0, 1080.0, &mut text);
+        let card_err_x = match &out_err.draw_ops[0] {
+            DrawOp::RoundedRect { rect, .. } => rect.x,
+            other => panic!("expected card RoundedRect first, got {other:?}"),
+        };
+        assert!(((card_err_x - card_idle_x) - shake_px).abs() <= 0.5);
+        assert!(out_err
+            .draw_ops
+            .iter()
+            .any(|op| matches!(op, DrawOp::Text { color, .. } if *color == config.theme.danger)));
+    }
+}

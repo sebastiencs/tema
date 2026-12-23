@@ -1,0 +1,1084 @@
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+use taffy::{
+    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
+    LengthPercentage, LengthPercentageAuto, Size, Style,
+};
+
+use crate::{
+    config::{AnimationStyle, BarPosition, Rgba, ShellConfig, ThemeConfig},
+    render::{GlesRenderer, GlesTexture, RectF, RoundedRectStyle, TextEngine},
+    ui::{
+        anim::MotionFloat,
+        layout::{
+            compute_layout, fade_rgba, HitId, LayoutOutput, TextSpec, UiBackground, UiContent,
+            UiNode,
+        },
+    },
+};
+
+const OPEN_DURATION: Duration = Duration::from_millis(180);
+const CLOSE_DURATION: Duration = Duration::from_millis(130);
+const GLIDE_DURATION: Duration = Duration::from_millis(160);
+const MAX_PREVIEW_CARDS: usize = 5;
+const THUMB_HEIGHT_LOGICAL: u32 = 200;
+const MIN_THUMB_WIDTH_LOGICAL: u32 = 136;
+const MAX_THUMB_WIDTH_LOGICAL: u32 = 340;
+const DEFAULT_THUMB_WIDTH_LOGICAL: u32 = 250;
+const OUTER_PAD_LOGICAL: u32 = 14;
+const HEADER_HEIGHT_LOGICAL: u32 = 18;
+const HEADER_GAP_LOGICAL: u32 = 8;
+const CARD_GAP_LOGICAL: u32 = 14;
+const CARD_PAD_LOGICAL: u32 = 0;
+const CARD_META_HEIGHT_LOGICAL: u32 = 26;
+const THUMB_SENTINEL_BASE: u64 = u64::MAX - 100;
+
+/// Metadata for a single window card rendered inside [`WorkspacePreviewView`].
+#[derive(Clone, Debug)]
+pub struct PreviewCardData {
+    pub window_id: u64,
+    pub title: String,
+    pub app_id: String,
+    pub foreign_toplevel_id: Option<String>,
+    pub focused: bool,
+    pub aspect_ratio: Option<f32>,
+}
+
+/// Interactive action produced when clicking inside [`WorkspacePreviewView`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreviewAction {
+    FocusWindow(u64),
+}
+
+/// Animated workspace preview popup layout, thumbnail card painter, and hit-tester.
+pub struct WorkspacePreviewView {
+    opened: bool,
+    anim_style: AnimationStyle,
+    open_anim: MotionFloat,
+    glide_x: MotionFloat,
+    last_layout: LayoutOutput,
+    hit_actions: HashMap<HitId, PreviewAction>,
+    thumb_rects: Vec<(RectF, Option<String>)>,
+}
+
+impl Default for WorkspacePreviewView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorkspacePreviewView {
+    /// Create a new [`WorkspacePreviewView`] in its settled default state.
+    pub fn new() -> Self {
+        Self {
+            opened: false,
+            anim_style: AnimationStyle::Smooth,
+            open_anim: MotionFloat::new(1.0, AnimationStyle::Smooth, OPEN_DURATION, CLOSE_DURATION),
+            glide_x: MotionFloat::new(0.0, AnimationStyle::Smooth, GLIDE_DURATION, GLIDE_DURATION),
+            last_layout: LayoutOutput::default(),
+            hit_actions: HashMap::new(),
+            thumb_rects: Vec::new(),
+        }
+    }
+
+    /// Update the active [`AnimationStyle`] for open/close and horizontal glide animations.
+    pub fn set_animation_style(&mut self, style: AnimationStyle) {
+        self.anim_style = style;
+        self.open_anim.set_style(style);
+        self.glide_x.set_style(style);
+    }
+
+    /// Start opening or closing the popup with `style`, smoothly reversing if already in flight.
+    pub fn set_open(&mut self, open: bool, style: AnimationStyle, now: Instant) {
+        self.set_animation_style(style);
+        if open && !self.opened {
+            self.opened = true;
+            self.open_anim.snap(0.0);
+            self.open_anim.set_target(1.0, now);
+        } else if open {
+            self.open_anim.set_target(1.0, now);
+        } else {
+            self.opened = true;
+            self.open_anim.set_target(0.0, now);
+        }
+    }
+
+    /// Start the open animation on first open (snapping horizontal position to `target_x`),
+    /// or smoothly glide horizontally to `target_x` if already open (re-opening if mid-close).
+    pub fn open_or_glide(&mut self, target_x: f32, now: Instant) {
+        let target_x = if target_x.is_finite() { target_x } else { 0.0 };
+        self.open_anim.set_style(self.anim_style);
+        self.glide_x.set_style(self.anim_style);
+        if !self.opened {
+            self.opened = true;
+            self.open_anim.snap(0.0);
+            self.open_anim.set_target(1.0, now);
+            self.glide_x.snap(target_x);
+        } else {
+            if self.open_anim.target() <= 0.0 {
+                self.open_anim.set_target(1.0, now);
+            }
+            self.glide_x.set_target(target_x, now);
+        }
+    }
+
+    /// Current animated horizontal logical offset for `zwlr_layer_surface_v1::set_margin`.
+    pub fn glide_x(&self) -> f32 {
+        self.glide_x.value()
+    }
+
+    /// Current normalized open animation progress in `[0.0, 1.0]`.
+    pub fn open_progress(&self) -> f32 {
+        self.open_anim.value().clamp(0.0, 1.0)
+    }
+
+    /// Whether the view was closed and its close animation has fully settled at `0.0`.
+    pub fn is_fully_closed(&self) -> bool {
+        self.opened
+            && !self.open_anim.is_active()
+            && self.open_anim.target() <= 0.0
+            && self.open_anim.value() <= 0.001
+    }
+
+    /// Advance open and glide animations to `now`, returning `true` if any value changed.
+    pub fn step_animations(&mut self, now: Instant) -> bool {
+        let open_changed = self.open_anim.step(now);
+        let glide_changed = self.glide_x.step(now);
+        open_changed || glide_changed
+    }
+
+    /// Whether either the open or horizontal glide animation is currently active.
+    pub fn has_active_animations(&self) -> bool {
+        self.open_anim.is_active() || self.glide_x.is_active()
+    }
+
+    /// Compute logical popup `(width, height)` for up to 5 adaptive-width cards arranged side-by-side.
+    pub fn preferred_size_for_cards(cards: &[PreviewCardData], card_width: u32) -> (u32, u32) {
+        let visible = &cards[..cards.len().min(MAX_PREVIEW_CARDS)];
+        let cards_w = if visible.is_empty() {
+            card_thumb_width_logical(None, card_width) + CARD_PAD_LOGICAL * 2
+        } else {
+            let widths_sum: u32 = visible
+                .iter()
+                .map(|c| {
+                    card_thumb_width_logical(c.aspect_ratio, card_width) + CARD_PAD_LOGICAL * 2
+                })
+                .sum();
+            let gaps = (visible.len() as u32).saturating_sub(1) * CARD_GAP_LOGICAL;
+            widths_sum + gaps
+        };
+        popup_size_for_cards_width(cards_w)
+    }
+
+    /// Compute logical popup `(width, height)` for `1..=5` uniform fallback cards arranged side-by-side.
+    pub fn preferred_size(card_count: usize, card_width: u32) -> (u32, u32) {
+        let visible_cards = card_count.clamp(1, MAX_PREVIEW_CARDS) as u32;
+        let cw = card_thumb_width_logical(None, card_width) + CARD_PAD_LOGICAL * 2;
+        let cards_w = visible_cards * cw + (visible_cards - 1) * CARD_GAP_LOGICAL;
+        popup_size_for_cards_width(cards_w)
+    }
+
+    /// Compute the `taffy` layout for `(phys_w, phys_h)` at `scale`, extracting thumbnail
+    /// rectangles via sentinel [`HitId`]s and stripping them from `last_layout.hit_rects`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout(
+        &mut self,
+        config: &ShellConfig,
+        workspace_index: u32,
+        cards: &[PreviewCardData],
+        card_width: u32,
+        phys_w: f32,
+        phys_h: f32,
+        scale: f32,
+        text: &mut TextEngine,
+    ) {
+        self.hit_actions.clear();
+        self.thumb_rects.clear();
+
+        let s = scale.max(0.5);
+        let w = phys_w.max(1.0);
+        let h = phys_h.max(1.0);
+        let pad = OUTER_PAD_LOGICAL as f32 * s;
+        let gap = HEADER_GAP_LOGICAL as f32 * s;
+        let border_w = (1.0 * s).max(1.0);
+        let theme = &config.theme;
+
+        let header = build_header(theme, workspace_index, cards.len(), s);
+        let visible_cards = &cards[..cards.len().min(MAX_PREVIEW_CARDS)];
+
+        let body = if visible_cards.is_empty() {
+            build_empty_state(theme, s)
+        } else {
+            let thumb_h = THUMB_HEIGHT_LOGICAL as f32 * s;
+            let mut card_nodes = Vec::with_capacity(visible_cards.len());
+            for (idx, card) in visible_cards.iter().enumerate() {
+                let hit_id = HitId(idx as u64 + 1);
+                let sentinel_id = HitId(THUMB_SENTINEL_BASE - idx as u64);
+                self.hit_actions
+                    .insert(hit_id, PreviewAction::FocusWindow(card.window_id));
+                let cw_logical =
+                    card_thumb_width_logical(card.aspect_ratio, card_width) + CARD_PAD_LOGICAL * 2;
+                let card_w = cw_logical as f32 * s;
+                card_nodes.push(build_card_node(
+                    theme,
+                    card,
+                    cw_logical,
+                    card_w,
+                    thumb_h,
+                    hit_id,
+                    sentinel_id,
+                    s,
+                ));
+            }
+            UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::STRETCH,
+                    flex_grow: 1.0,
+                    gap: Size {
+                        width: LengthPercentage::length(CARD_GAP_LOGICAL as f32 * s),
+                        height: LengthPercentage::ZERO,
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(card_nodes),
+            }
+        };
+
+        let root = UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                box_sizing: BoxSizing::BorderBox,
+                size: Size { width: Dimension::length(w), height: Dimension::length(h) },
+                padding: uniform_padding(pad),
+                border: uniform_padding(border_w),
+                gap: Size {
+                    width: LengthPercentage::ZERO,
+                    height: LengthPercentage::length(gap),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(
+                theme.background,
+                14.0 * s,
+                border_w,
+                theme.accent,
+            )),
+            hit_id: None,
+            content: UiContent::Container(vec![header, body]),
+        };
+
+        self.last_layout = compute_layout(&root, w, h, text);
+
+        self.last_layout.hit_rects.retain(|hr| {
+            if hr.id.0 <= THUMB_SENTINEL_BASE
+                && hr.id.0 > THUMB_SENTINEL_BASE - MAX_PREVIEW_CARDS as u64
+            {
+                let idx = (THUMB_SENTINEL_BASE - hr.id.0) as usize;
+                let toplevel_id = visible_cards
+                    .get(idx)
+                    .and_then(|c| c.foreign_toplevel_id.clone());
+                self.thumb_rects.push((hr.rect, toplevel_id));
+                false
+            } else {
+                true
+            }
+        });
+
+        let p = self.open_anim.value();
+        if (p - 1.0).abs() > 1e-4 {
+            let dir = match config.bar.position {
+                BarPosition::Top => -1.0_f32,
+                BarPosition::Bottom => 1.0_f32,
+            };
+            let offset_y = dir * 12.0 * s * (1.0 - p);
+            let anim_scale = (0.95 + 0.05 * p).max(0.0);
+            self.last_layout.apply_motion_transform(
+                w,
+                h,
+                0.0,
+                offset_y,
+                anim_scale,
+                p.clamp(0.0, 1.0),
+            );
+            let cx = w * 0.5;
+            let cy = h * 0.5;
+            for (rect, _) in &mut self.thumb_rects {
+                rect.x = cx + (rect.x - cx) * anim_scale;
+                rect.y = cy + (rect.y - cy) * anim_scale + offset_y;
+                rect.width *= anim_scale;
+                rect.height *= anim_scale;
+            }
+        }
+    }
+
+    /// Recompute layout, paint cards via `last_layout`, and paint matching `GlesTexture`
+    /// thumbnails inside each `thumb_rect` with aspect-preserving fit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_and_render(
+        &mut self,
+        config: &ShellConfig,
+        workspace_index: u32,
+        cards: &[PreviewCardData],
+        card_width: u32,
+        textures: &HashMap<String, GlesTexture>,
+        phys_w: f32,
+        phys_h: f32,
+        scale: f32,
+        renderer: &mut GlesRenderer,
+        text: &mut TextEngine,
+    ) {
+        self.layout(config, workspace_index, cards, card_width, phys_w, phys_h, scale, text);
+        self.last_layout.paint(renderer, text);
+
+        let raw_p = self.open_anim.value();
+        let anim_scale = (0.95 + 0.05 * raw_p).max(0.0);
+        let s = scale.max(0.5);
+        let thumb_radius = 10.0 * s * anim_scale;
+        let thumb_border_w = (1.5 * s).max(1.5) * anim_scale;
+        let open_p = self.open_progress();
+        let tint = fade_rgba(Rgba::rgb(0xFF, 0xFF, 0xFF), open_p);
+        if tint.a == 0 {
+            return;
+        }
+        let default_border_color = fade_rgba(config.theme.accent, open_p);
+        let focused_border_color = fade_rgba(config.theme.highlight, open_p);
+
+        for (idx, (rect, toplevel_id)) in self.thumb_rects.iter().enumerate() {
+            let Some(id) = toplevel_id.as_deref() else {
+                continue;
+            };
+            let Some(tex) = textures.get(id) else {
+                continue;
+            };
+            let focused = cards.get(idx).is_some_and(|c| c.focused);
+            let thumb_border_color =
+                if focused { focused_border_color } else { default_border_color };
+            let fitted = fit_aspect_rect(*rect, tex.width(), tex.height());
+            renderer.draw_texture(fitted, thumb_radius, tex, tint);
+            renderer.draw_rounded_rect(
+                *rect,
+                rounded_style(
+                    Rgba::new(0, 0, 0, 0),
+                    thumb_radius,
+                    thumb_border_w,
+                    thumb_border_color,
+                ),
+            );
+        }
+    }
+
+    /// Hit-test window cards at physical coordinates `(phys_x, phys_y)`.
+    pub fn hit_test(&self, phys_x: f32, phys_y: f32) -> Option<PreviewAction> {
+        let id = self.last_layout.hit_test(phys_x, phys_y)?;
+        self.hit_actions.get(&id).copied()
+    }
+
+    /// Access the most recently computed [`LayoutOutput`].
+    pub fn last_layout(&self) -> &LayoutOutput {
+        &self.last_layout
+    }
+
+    /// Access the extracted thumbnail container rectangles and optional `foreign_toplevel_id`s.
+    pub fn thumb_rects(&self) -> &[(RectF, Option<String>)] {
+        &self.thumb_rects
+    }
+}
+
+/// Compute the logical thumbnail width for a window with optional `aspect_ratio`
+/// (`width / height`), falling back to a bounded width derived from `fallback_card_width`.
+pub fn card_thumb_width_logical(aspect_ratio: Option<f32>, fallback_card_width: u32) -> u32 {
+    match aspect_ratio {
+        Some(r) if r.is_finite() && r > 0.1 => ((THUMB_HEIGHT_LOGICAL as f32) * r)
+            .round()
+            .clamp(MIN_THUMB_WIDTH_LOGICAL as f32, MAX_THUMB_WIDTH_LOGICAL as f32)
+            as u32,
+        _ => fallback_card_width
+            .saturating_sub(CARD_PAD_LOGICAL * 2)
+            .clamp(MIN_THUMB_WIDTH_LOGICAL, MAX_THUMB_WIDTH_LOGICAL)
+            .min(DEFAULT_THUMB_WIDTH_LOGICAL),
+    }
+}
+
+fn popup_size_for_cards_width(cards_w: u32) -> (u32, u32) {
+    let card_h = CARD_PAD_LOGICAL * 2 + THUMB_HEIGHT_LOGICAL + CARD_META_HEIGHT_LOGICAL;
+    let popup_w = OUTER_PAD_LOGICAL * 2 + cards_w;
+    let popup_h = OUTER_PAD_LOGICAL * 2 + HEADER_HEIGHT_LOGICAL + HEADER_GAP_LOGICAL + card_h;
+    (popup_w, popup_h)
+}
+
+fn uniform_padding(v: f32) -> taffy::Rect<LengthPercentage> {
+    taffy::Rect {
+        left: LengthPercentage::length(v),
+        right: LengthPercentage::length(v),
+        top: LengthPercentage::length(v),
+        bottom: LengthPercentage::length(v),
+    }
+}
+
+fn rounded_style(
+    fill: Rgba,
+    radius: f32,
+    border_width: f32,
+    border_color: Rgba,
+) -> RoundedRectStyle {
+    RoundedRectStyle {
+        fill,
+        radius,
+        border_width,
+        border_color,
+        shadow_radius: 0.0,
+        shadow_offset_y: 0.0,
+        shadow_color: Rgba::new(0, 0, 0, 0),
+    }
+}
+
+fn text_node(
+    label: impl Into<String>,
+    theme: &ThemeConfig,
+    size_px: f32,
+    bold: bool,
+    color: Rgba,
+    max_width: Option<f32>,
+) -> UiNode {
+    UiNode {
+        style: Style {
+            max_size: Size {
+                width: max_width
+                    .map(LengthPercentageAuto::length)
+                    .unwrap_or(LengthPercentageAuto::auto()),
+                height: LengthPercentageAuto::auto(),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Text(TextSpec {
+            text: label.into(),
+            font_family: theme.font.clone(),
+            font_size_px: size_px,
+            bold,
+            color,
+        }),
+    }
+}
+
+fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    let mut chars = raw.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let trimmed: String = head.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{trimmed}…")
+    } else {
+        head
+    }
+}
+
+fn build_header(theme: &ThemeConfig, workspace_index: u32, total_windows: usize, s: f32) -> UiNode {
+    let title = format!("Workspace {workspace_index}");
+    let count_label = if total_windows > MAX_PREVIEW_CARDS {
+        format!("{total_windows} windows (showing {MAX_PREVIEW_CARDS})")
+    } else if total_windows == 1 {
+        "1 window".to_string()
+    } else {
+        format!("{total_windows} windows")
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            align_items: AlignItems::CENTER,
+            size: Size {
+                width: Dimension::auto(),
+                height: Dimension::length(HEADER_HEIGHT_LOGICAL as f32 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            text_node(title, theme, 12.0 * s, true, theme.text, None),
+            text_node(count_label, theme, 10.5 * s, false, theme.secondary_text, None),
+        ]),
+    }
+}
+
+fn build_empty_state(theme: &ThemeConfig, s: f32) -> UiNode {
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::CENTER,
+            align_items: AlignItems::CENTER,
+            flex_grow: 1.0,
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![text_node(
+            "No windows on this workspace",
+            theme,
+            11.0 * s,
+            false,
+            theme.muted,
+            None,
+        )]),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_card_node(
+    theme: &ThemeConfig,
+    card: &PreviewCardData,
+    cw_logical: u32,
+    card_w: f32,
+    thumb_h: f32,
+    hit_id: HitId,
+    sentinel_id: HitId,
+    s: f32,
+) -> UiNode {
+    let dot_size = 6.0 * s;
+    let dot_gap = 6.0 * s;
+    let title_max_w = (card_w - dot_size - dot_gap).max(1.0);
+    let max_chars = ((cw_logical.saturating_sub(12) as f32) / 7.5)
+        .floor()
+        .max(12.0) as usize;
+
+    let title_raw = if card.title.is_empty() {
+        if card.app_id.is_empty() {
+            "Untitled".to_string()
+        } else {
+            card.app_id.clone()
+        }
+    } else {
+        card.title.clone()
+    };
+
+    let title_text = truncate_chars(&title_raw, max_chars);
+    let thumb_border_w = (1.5 * s).max(1.5);
+    let (thumb_border_color, dot_color, title_color) = if card.focused {
+        (theme.highlight, theme.highlight, theme.text)
+    } else {
+        (theme.accent, theme.muted, theme.secondary_text)
+    };
+
+    let thumb_box = UiNode {
+        style: Style {
+            display: Display::Flex,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(thumb_h),
+            },
+            border: uniform_padding(thumb_border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(RoundedRectStyle {
+            fill: theme.background,
+            radius: 10.0 * s,
+            border_width: thumb_border_w,
+            border_color: thumb_border_color,
+            shadow_radius: 8.0 * s,
+            shadow_offset_y: 2.0 * s,
+            shadow_color: Rgba::new(0, 0, 0, 96),
+        }),
+        hit_id: Some(sentinel_id),
+        content: UiContent::Container(Vec::new()),
+    };
+
+    let status_dot = UiNode {
+        style: Style {
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::length(dot_size),
+                height: Dimension::length(dot_size),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            dot_color,
+            3.0 * s,
+            0.0,
+            Rgba::new(0, 0, 0, 0),
+        )),
+        hit_id: None,
+        content: UiContent::Container(Vec::new()),
+    };
+
+    let footer_row = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(20.0 * s),
+            },
+            gap: Size {
+                width: LengthPercentage::length(dot_gap),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            status_dot,
+            text_node(title_text, theme, 11.5 * s, card.focused, title_color, Some(title_max_w)),
+        ]),
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            flex_shrink: 1.0,
+            size: Size { width: Dimension::length(card_w), height: Dimension::auto() },
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(6.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: Some(hit_id),
+        content: UiContent::Container(vec![thumb_box, footer_row]),
+    }
+}
+
+/// Fit a `tex_w x tex_h` texture inside `container` while preserving its aspect ratio.
+fn fit_aspect_rect(container: RectF, tex_w: u32, tex_h: u32) -> RectF {
+    if container.width <= 0.0 || container.height <= 0.0 || tex_w == 0 || tex_h == 0 {
+        return container;
+    }
+    let tw = tex_w as f32;
+    let th = tex_h as f32;
+    let scale = (container.width / tw).min(container.height / th);
+    let draw_w = tw * scale;
+    let draw_h = th * scale;
+    RectF {
+        x: container.x + (container.width - draw_w) * 0.5,
+        y: container.y + (container.height - draw_h) * 0.5,
+        width: draw_w,
+        height: draw_h,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {super::*, crate::ui::layout::DrawOp};
+
+    fn sample_cards() -> Vec<PreviewCardData> {
+        vec![
+            PreviewCardData {
+                window_id: 101,
+                title: "Alacritty — fish ~/travaux/tema".to_string(),
+                app_id: "Alacritty".to_string(),
+                foreign_toplevel_id: Some("tl-1".to_string()),
+                focused: true,
+                aspect_ratio: None,
+            },
+            PreviewCardData {
+                window_id: 102,
+                title: "Firefox — Wayland ext-image-copy-capture-v1 specification".to_string(),
+                app_id: "firefox".to_string(),
+                foreign_toplevel_id: Some("tl-2".to_string()),
+                focused: false,
+                aspect_ratio: None,
+            },
+            PreviewCardData {
+                window_id: 103,
+                title: "Files".to_string(),
+                app_id: "org.gnome.Nautilus".to_string(),
+                foreign_toplevel_id: None,
+                focused: false,
+                aspect_ratio: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn preview_view_layouts_cards_extracts_thumb_rects_and_hit_tests_focus_window() {
+        let config = ShellConfig::default();
+        let cards = sample_cards();
+        let card_width = 248_u32;
+        let (log_w, log_h) = WorkspacePreviewView::preferred_size(cards.len(), card_width);
+        let phys_w = log_w as f32;
+        let phys_h = log_h as f32;
+
+        // preferred_size clamps 0 -> 1 and caps at 5, growing monotonically for 1..=5.
+        assert_eq!(
+            WorkspacePreviewView::preferred_size(0, card_width),
+            WorkspacePreviewView::preferred_size(1, card_width)
+        );
+        assert_eq!(
+            WorkspacePreviewView::preferred_size_for_cards(&[], card_width),
+            WorkspacePreviewView::preferred_size(0, card_width)
+        );
+        assert_eq!(
+            WorkspacePreviewView::preferred_size_for_cards(&cards, card_width),
+            (log_w, log_h)
+        );
+        assert_eq!(
+            WorkspacePreviewView::preferred_size(8, card_width),
+            WorkspacePreviewView::preferred_size(5, card_width)
+        );
+        let (w1, h1) = WorkspacePreviewView::preferred_size(1, card_width);
+        let (w5, h5) = WorkspacePreviewView::preferred_size(5, card_width);
+        assert!(w1 < log_w && log_w < w5);
+        assert_eq!(h1, log_h);
+        assert_eq!(h5, log_h);
+
+        let mut text = TextEngine::new();
+        let mut view = WorkspacePreviewView::new();
+        view.layout(&config, 2, &cards, card_width, phys_w, phys_h, 1.0, &mut text);
+
+        // Sentinel thumb_rects must be extracted in order with matching toplevel IDs.
+        assert_eq!(view.thumb_rects().len(), 3);
+        assert_eq!(view.thumb_rects()[0].1.as_deref(), Some("tl-1"));
+        assert_eq!(view.thumb_rects()[1].1.as_deref(), Some("tl-2"));
+        assert_eq!(view.thumb_rects()[2].1, None);
+
+        let r0 = view.thumb_rects()[0].0;
+        let r1 = view.thumb_rects()[1].0;
+        let r2 = view.thumb_rects()[2].0;
+        assert!(r0.width > 100.0 && r0.height > 70.0);
+        assert!(r0.x < r1.x && r1.x < r2.x);
+
+        // Sentinel HitIds must be stripped from last_layout.hit_rects; only 3 card rects remain.
+        let hit_rects = &view.last_layout().hit_rects;
+        assert_eq!(hit_rects.len(), 3);
+        assert!(hit_rects
+            .iter()
+            .all(|hr| hr.id.0 < THUMB_SENTINEL_BASE - 10));
+
+        // Clicking inside each thumbnail or card hits the corresponding window's FocusWindow action.
+        assert_eq!(
+            view.hit_test(r0.x + r0.width * 0.5, r0.y + r0.height * 0.5),
+            Some(PreviewAction::FocusWindow(101))
+        );
+        assert_eq!(
+            view.hit_test(r1.x + r1.width * 0.5, r1.y + r1.height * 0.5),
+            Some(PreviewAction::FocusWindow(102))
+        );
+        assert_eq!(
+            view.hit_test(r2.x + r2.width * 0.5, r2.y + r2.height * 0.5),
+            Some(PreviewAction::FocusWindow(103))
+        );
+
+        // Clicking outside cards (outer padding gutter / off-surface) returns None.
+        assert_eq!(view.hit_test(2.0, 2.0), None);
+        assert_eq!(view.hit_test(phys_w + 10.0, phys_h * 0.5), None);
+
+        // Borderless cards have no outer card surface box; focused thumbnail uses highlight border
+        // and unfocused uses accent, with subtle drop shadow and 6 px footer status dots.
+        let rounded: Vec<_> = view
+            .last_layout()
+            .draw_ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::RoundedRect { rect, style } => Some((*rect, *style)),
+                _ => None,
+            })
+            .collect();
+        assert!(!rounded
+            .iter()
+            .any(|(_, style)| style.fill == config.theme.surface));
+        assert!(rounded.iter().any(|(_, style)| {
+            style.fill == config.theme.background
+                && style.border_color == config.theme.highlight
+                && (style.radius - 10.0).abs() < 1e-3
+                && (style.border_width - 1.5).abs() < 1e-3
+                && (style.shadow_radius - 8.0).abs() < 1e-3
+                && (style.shadow_offset_y - 2.0).abs() < 1e-3
+                && style.shadow_color == Rgba::new(0, 0, 0, 96)
+        }));
+        assert!(rounded.iter().any(|(rect, style)| {
+            style.fill == config.theme.highlight
+                && (rect.width - 6.0).abs() < 1e-3
+                && (rect.height - 6.0).abs() < 1e-3
+                && (style.radius - 3.0).abs() < 1e-3
+        }));
+        assert!(rounded.iter().any(|(rect, style)| {
+            style.fill == config.theme.muted
+                && (rect.width - 6.0).abs() < 1e-3
+                && (rect.height - 6.0).abs() < 1e-3
+                && (style.radius - 3.0).abs() < 1e-3
+        }));
+        for (rect, _) in rounded {
+            assert!(rect.x >= 0.0 && rect.y >= 0.0);
+            assert!(rect.x + rect.width <= phys_w + 0.5);
+            assert!(rect.y + rect.height <= phys_h + 0.5);
+        }
+
+        // Single-line footer per card (2 header texts + 3 card titles = 5 text ops).
+        let text_ops_count = view
+            .last_layout()
+            .draw_ops
+            .iter()
+            .filter(|op| matches!(op, DrawOp::Text { .. }))
+            .count();
+        assert_eq!(text_ops_count, 5);
+
+        // Aspect-preserving fit centers portrait and landscape textures inside container.
+        let container = RectF { x: 10.0, y: 20.0, width: 200.0, height: 100.0 };
+        let portrait = fit_aspect_rect(container, 500, 1000);
+        assert!((portrait.width - 50.0).abs() < 1e-3);
+        assert!((portrait.height - 100.0).abs() < 1e-3);
+        assert!((portrait.x - 85.0).abs() < 1e-3);
+        assert!((portrait.y - 20.0).abs() < 1e-3);
+
+        let ultrawide = fit_aspect_rect(container, 4000, 1000);
+        assert!((ultrawide.width - 200.0).abs() < 1e-3);
+        assert!((ultrawide.height - 50.0).abs() < 1e-3);
+        assert!((ultrawide.x - 10.0).abs() < 1e-3);
+        assert!((ultrawide.y - 45.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn preview_view_open_and_glide_animations_settle() {
+        let config = ShellConfig::default();
+        let cards = sample_cards();
+        let (log_w, log_h) = WorkspacePreviewView::preferred_size(cards.len(), 248);
+        let mut text = TextEngine::new();
+        let mut view = WorkspacePreviewView::new();
+
+        assert!(!view.has_active_animations());
+        assert_eq!(view.open_progress(), 1.0);
+        assert_eq!(view.glide_x(), 0.0);
+
+        let t0 = Instant::now();
+        view.open_or_glide(120.0, t0);
+        assert!(view.has_active_animations());
+        assert_eq!(view.open_progress(), 0.0);
+        assert_eq!(view.glide_x(), 120.0);
+
+        // Mid-open: EASE_OUT_EXPO progresses beyond 0.5 by half duration, keeping geometry in bounds.
+        assert!(view.step_animations(t0 + Duration::from_millis(90)));
+        assert!(view.has_active_animations());
+        assert!(view.open_progress() > 0.5 && view.open_progress() < 1.0);
+
+        view.layout(&config, 1, &cards, 248, log_w as f32, log_h as f32, 1.0, &mut text);
+        for op in &view.last_layout().draw_ops {
+            if let DrawOp::RoundedRect { rect, style } = op {
+                assert!(rect.x >= 0.0 && rect.y >= -12.5);
+                assert!(rect.x + rect.width <= log_w as f32 + 0.5);
+                assert!(rect.y + rect.height <= log_h as f32 + 12.5);
+                assert!(style.fill.a < 255);
+            }
+        }
+
+        // Settle open animation at 180 ms.
+        assert!(view.step_animations(t0 + Duration::from_millis(180)));
+        assert_eq!(view.open_progress(), 1.0);
+        assert!(!view.has_active_animations());
+        assert!(!view.step_animations(t0 + Duration::from_millis(200)));
+
+        // Subsequent open_or_glide smoothly glides horizontally over 160 ms without restarting open.
+        let t1 = t0 + Duration::from_millis(250);
+        view.open_or_glide(360.0, t1);
+        assert!(view.has_active_animations());
+        assert_eq!(view.open_progress(), 1.0);
+        assert_eq!(view.glide_x(), 120.0);
+
+        assert!(view.step_animations(t1 + Duration::from_millis(80)));
+        assert!(view.has_active_animations());
+        assert!(view.glide_x() > 120.0 && view.glide_x() < 360.0);
+
+        assert!(view.step_animations(t1 + Duration::from_millis(160)));
+        assert_eq!(view.glide_x(), 360.0);
+        assert!(!view.has_active_animations());
+        assert!(!view.step_animations(t1 + Duration::from_millis(200)));
+
+        // Close animation settles over 130 ms and marks the view as fully closed.
+        let t2 = t1 + Duration::from_millis(250);
+        view.set_open(false, AnimationStyle::Smooth, t2);
+        assert!(!view.is_fully_closed());
+        assert!(view.has_active_animations());
+
+        assert!(view.step_animations(t2 + Duration::from_millis(130)));
+        assert_eq!(view.open_progress(), 0.0);
+        assert!(!view.has_active_animations());
+        assert!(view.is_fully_closed());
+    }
+
+    #[test]
+    fn preview_view_spring_overshoot_and_mid_close_reversal() {
+        let mut config = ShellConfig::default();
+        config.bar.position = BarPosition::Top;
+        let cards = sample_cards();
+        let (log_w, log_h) = WorkspacePreviewView::preferred_size(cards.len(), 248);
+        let mut text = TextEngine::new();
+        let mut view = WorkspacePreviewView::new();
+        view.set_animation_style(AnimationStyle::Spring);
+
+        let t0 = Instant::now();
+        view.open_or_glide(100.0, t0);
+        assert!(!view.is_fully_closed());
+        assert_eq!(view.open_progress(), 0.0);
+
+        // Advance frame-by-frame in Spring mode until we observe an overshoot above 1.0.
+        let mut now = t0;
+        let mut saw_overshoot = false;
+        for _ in 0..30 {
+            now += Duration::from_millis(16);
+            view.step_animations(now);
+            if view.open_anim.value() > 1.001 {
+                saw_overshoot = true;
+                // open_progress clamps to 1.0 while layout still transforms via (p - 1.0).abs() > 1e-4.
+                assert_eq!(view.open_progress(), 1.0);
+                view.layout(&config, 1, &cards, 248, log_w as f32, log_h as f32, 1.0, &mut text);
+                if let Some(DrawOp::RoundedRect { rect, .. }) = view.last_layout().draw_ops.first()
+                {
+                    assert!(rect.width > log_w as f32);
+                } else {
+                    panic!("expected root RoundedRect");
+                }
+                // thumb_rects must be scaled by the same overshoot transform around center.
+                assert!(!view.thumb_rects().is_empty());
+                break;
+            }
+        }
+        assert!(saw_overshoot, "expected spring open animation to overshoot 1.0");
+
+        // Start closing, then call open_or_glide mid-close to verify reversal back to 1.0.
+        let t_close = now + Duration::from_millis(16);
+        view.set_open(false, AnimationStyle::Spring, t_close);
+        view.step_animations(t_close + Duration::from_millis(16));
+        view.step_animations(t_close + Duration::from_millis(32));
+        assert!(view.open_anim.target() <= 0.0);
+        assert!(!view.is_fully_closed());
+
+        let t_rev = t_close + Duration::from_millis(48);
+        view.open_or_glide(240.0, t_rev);
+        assert_eq!(view.open_anim.target(), 1.0);
+        assert!(!view.is_fully_closed());
+
+        // Let spring settle, then verify close reaches is_fully_closed().
+        let mut t = t_rev;
+        for _ in 0..80 {
+            t += Duration::from_millis(16);
+            view.step_animations(t);
+            if !view.has_active_animations() {
+                break;
+            }
+        }
+        assert_eq!(view.open_progress(), 1.0);
+        assert!((view.glide_x() - 240.0).abs() < 0.01);
+
+        view.set_open(false, AnimationStyle::Spring, t);
+        for _ in 0..80 {
+            t += Duration::from_millis(16);
+            view.step_animations(t);
+            if !view.has_active_animations() {
+                break;
+            }
+        }
+        assert!(view.is_fully_closed());
+    }
+
+    #[test]
+    fn preview_view_sizes_portrait_and_landscape_cards_by_aspect_ratio_without_letterboxing() {
+        assert_eq!(card_thumb_width_logical(None, 248), 248);
+        assert_eq!(card_thumb_width_logical(None, 300), DEFAULT_THUMB_WIDTH_LOGICAL);
+        assert_eq!(card_thumb_width_logical(None, 140), 140);
+        assert_eq!(card_thumb_width_logical(None, 80), MIN_THUMB_WIDTH_LOGICAL);
+        assert_eq!(card_thumb_width_logical(Some(f32::NAN), 248), 248);
+        assert_eq!(card_thumb_width_logical(Some(0.0), 248), 248);
+        assert_eq!(card_thumb_width_logical(Some(9.0 / 16.0), 248), MIN_THUMB_WIDTH_LOGICAL);
+        assert_eq!(card_thumb_width_logical(Some(3.0 / 4.0), 248), 150);
+        assert_eq!(card_thumb_width_logical(Some(4.0 / 3.0), 248), 267);
+        assert_eq!(card_thumb_width_logical(Some(16.0 / 10.0), 248), 320);
+        assert_eq!(card_thumb_width_logical(Some(16.0 / 9.0), 248), MAX_THUMB_WIDTH_LOGICAL);
+        assert_eq!(card_thumb_width_logical(Some(21.0 / 9.0), 248), MAX_THUMB_WIDTH_LOGICAL);
+
+        let cards = vec![
+            PreviewCardData {
+                window_id: 1,
+                title: "Portrait".to_string(),
+                app_id: "reader".to_string(),
+                foreign_toplevel_id: Some("tl-p".to_string()),
+                focused: false,
+                aspect_ratio: Some(3.0 / 4.0),
+            },
+            PreviewCardData {
+                window_id: 2,
+                title: "".to_string(),
+                app_id: "term".to_string(),
+                foreign_toplevel_id: Some("tl-d".to_string()),
+                focused: true,
+                aspect_ratio: None,
+            },
+            PreviewCardData {
+                window_id: 3,
+                title: "Landscape".to_string(),
+                app_id: "browser".to_string(),
+                foreign_toplevel_id: Some("tl-l".to_string()),
+                focused: false,
+                aspect_ratio: Some(16.0 / 10.0),
+            },
+        ];
+
+        let (log_w, log_h) = WorkspacePreviewView::preferred_size_for_cards(&cards, 248);
+        let expected_w = OUTER_PAD_LOGICAL * 2 + 150 + 248 + 320 + CARD_GAP_LOGICAL * 2;
+        assert_eq!(log_w, expected_w);
+
+        let mut text = TextEngine::new();
+        let mut view = WorkspacePreviewView::new();
+        let config = ShellConfig::default();
+        view.layout(&config, 1, &cards, 248, log_w as f32, log_h as f32, 1.0, &mut text);
+
+        assert_eq!(view.thumb_rects().len(), 3);
+        let r_portrait = view.thumb_rects()[0].0;
+        let r_default = view.thumb_rects()[1].0;
+        let r_landscape = view.thumb_rects()[2].0;
+
+        assert!(r_portrait.width < r_default.width && r_default.width < r_landscape.width);
+        assert!((r_portrait.height - THUMB_HEIGHT_LOGICAL as f32).abs() < 0.5);
+        assert!((r_portrait.height - r_landscape.height).abs() < 0.5);
+
+        let fitted_portrait = fit_aspect_rect(r_portrait, 900, 1200);
+        assert!((fitted_portrait.width - r_portrait.width).abs() < 4.0);
+        assert!((fitted_portrait.height - r_portrait.height).abs() < 4.0);
+
+        let fitted_landscape = fit_aspect_rect(r_landscape, 1920, 1200);
+        assert!((fitted_landscape.width - r_landscape.width).abs() < 4.0);
+        assert!((fitted_landscape.height - r_landscape.height).abs() < 4.0);
+
+        // Verify thumbnail placeholders use thumb_radius = 10.0, 1.5 px border, and subtle shadow.
+        assert!(view.last_layout().draw_ops.iter().any(|op| {
+            matches!(
+                op,
+                DrawOp::RoundedRect { style, .. }
+                    if style.fill == config.theme.background
+                        && (style.radius - 10.0).abs() < 1e-3
+                        && (style.border_width - 1.5).abs() < 1e-3
+                        && style.border_color == config.theme.accent
+                        && (style.shadow_radius - 8.0).abs() < 1e-3
+                        && (style.shadow_offset_y - 2.0).abs() < 1e-3
+                        && style.shadow_color == Rgba::new(0, 0, 0, 96)
+            )
+        }));
+        assert!(view.last_layout().draw_ops.iter().any(|op| {
+            matches!(
+                op,
+                DrawOp::RoundedRect { style, .. }
+                    if style.fill == config.theme.background
+                        && (style.radius - 10.0).abs() < 1e-3
+                        && (style.border_width - 1.5).abs() < 1e-3
+                        && style.border_color == config.theme.highlight
+                        && (style.shadow_radius - 8.0).abs() < 1e-3
+            )
+        }));
+    }
+}

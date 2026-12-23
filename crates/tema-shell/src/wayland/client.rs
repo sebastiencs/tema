@@ -1,0 +1,2991 @@
+use std::{
+    collections::{HashMap, HashSet},
+    os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd},
+};
+
+use nix::{
+    errno::Errno,
+    poll::{poll, PollFd, PollFlags, PollTimeout},
+};
+
+use {
+    super::{
+        proto::{
+            self, ext_foreign_toplevel_handle_v1,
+            ext_foreign_toplevel_image_capture_source_manager_v1, ext_foreign_toplevel_list_v1,
+            ext_image_capture_source_v1, ext_image_copy_capture_frame_v1,
+            ext_image_copy_capture_manager_v1, ext_image_copy_capture_session_v1,
+            ext_session_lock_manager_v1, ext_session_lock_surface_v1, ext_session_lock_v1,
+            wl_buffer, wl_callback, wl_display, wl_keyboard, wl_output, wl_pointer, wl_registry,
+            wl_seat, wl_shm, wl_surface, wp_cursor_shape_manager_v1,
+            wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_viewport, wp_viewporter,
+            zwlr_layer_shell_v1, zwlr_layer_surface_v1, zwp_linux_buffer_params_v1,
+            zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1, Anchor, SeatCapabilities,
+        },
+        shm::{ShmBuffer, ShmCaptureBuffer},
+        wire::{WaylandSocket, WireError, WL_DISPLAY_ID},
+        xkb::ClientXkb,
+    },
+    crate::config::Rgba,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputInfo {
+    pub global_name: u32,
+    pub wl_output_id: u32,
+    pub name: Option<String>,
+    pub width: i32,
+    pub height: i32,
+    pub scale: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerSurfaceIds {
+    pub surface_id: u32,
+    pub layer_surface_id: u32,
+    pub fractional_scale_id: Option<u32>,
+    pub viewport_id: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockSurfaceIds {
+    pub surface_id: u32,
+    pub lock_surface_id: u32,
+    pub viewport_id: Option<u32>,
+    pub fractional_scale_id: Option<u32>,
+    pub output_id: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DmabufTranche {
+    pub target_device: libc::dev_t,
+    pub flags: u32,
+    pub formats: Vec<(u32, u64)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DmabufFeedback {
+    pub main_device: Option<libc::dev_t>,
+    pub tranches: Vec<DmabufTranche>,
+}
+
+impl DmabufFeedback {
+    /// Best render device `dev_t`:
+    /// 1. `main_device` (v4/v5), else
+    /// 2. first tranche with `(flags & TRANCHE_FLAG_SAMPLING) != 0` (v6), else
+    /// 3. first tranche's `target_device`.
+    pub fn render_device(&self) -> Option<libc::dev_t> {
+        if let Some(dev) = self.main_device {
+            return Some(dev);
+        }
+        if let Some(tranche) = self
+            .tranches
+            .iter()
+            .find(|t| (t.flags & zwp_linux_dmabuf_feedback_v1::TRANCHE_FLAG_SAMPLING) != 0)
+        {
+            return Some(tranche.target_device);
+        }
+        self.tranches.first().map(|t| t.target_device)
+    }
+
+    /// Deduplicated modifiers advertised for `fourcc` across all tranches (preferring
+    /// tranches matching `render_device()`, preserving order).
+    pub fn modifiers_for(&self, fourcc: u32) -> Vec<u64> {
+        let preferred = self.render_device();
+        let mut modifiers = Vec::new();
+        for tranche in self
+            .tranches
+            .iter()
+            .filter(|t| preferred == Some(t.target_device))
+        {
+            for &(fmt, modifier) in &tranche.formats {
+                if fmt == fourcc && !modifiers.contains(&modifier) {
+                    modifiers.push(modifier);
+                }
+            }
+        }
+        for tranche in self
+            .tranches
+            .iter()
+            .filter(|t| preferred != Some(t.target_device))
+        {
+            for &(fmt, modifier) in &tranche.formats {
+                if fmt == fourcc && !modifiers.contains(&modifier) {
+                    modifiers.push(modifier);
+                }
+            }
+        }
+        modifiers
+    }
+}
+
+#[derive(Debug)]
+pub struct DmabufPlaneDesc {
+    pub fd: OwnedFd,
+    pub offset: u32,
+    pub stride: u32,
+}
+
+#[derive(Default)]
+struct DmabufFeedbackAccumulator {
+    main_device: Option<libc::dev_t>,
+    tranches: Vec<DmabufTranche>,
+    current_target_device: Option<libc::dev_t>,
+    current_flags: u32,
+    current_formats: Vec<(u32, u64)>,
+}
+
+fn decode_dev_t(bytes: &[u8]) -> Result<libc::dev_t, WireError> {
+    let expected = std::mem::size_of::<libc::dev_t>();
+    let arr: [u8; std::mem::size_of::<libc::dev_t>()] = bytes.try_into().map_err(|_| {
+        WireError::InvalidMessage(format!(
+            "invalid dev_t length {}: expected {expected}",
+            bytes.len()
+        ))
+    })?;
+    Ok(libc::dev_t::from_ne_bytes(arr))
+}
+
+fn decode_dmabuf_format_table(fd: OwnedFd, size: u32) -> Result<Vec<(u32, u64)>, WireError> {
+    if size == 0 || size % 16 != 0 {
+        return Err(WireError::InvalidMessage(format!(
+            "invalid zwp_linux_dmabuf_feedback_v1 format_table size {size}"
+        )));
+    }
+    let stat = nix::sys::stat::fstat(&fd).map_err(std::io::Error::from)?;
+    let file_len = u64::try_from(stat.st_size)
+        .map_err(|_| WireError::InvalidMessage("negative format_table file size".into()))?;
+    if file_len < u64::from(size) {
+        return Err(WireError::InvalidMessage(format!(
+            "truncated format_table fd: file_len={file_len} < size={size}"
+        )));
+    }
+
+    let len = size as usize;
+    let ptr = unsafe {
+        libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, fd.as_raw_fd(), 0)
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err(WireError::Io(std::io::Error::last_os_error()));
+    }
+
+    struct MmapGuard {
+        ptr: *mut libc::c_void,
+        len: usize,
+    }
+
+    impl Drop for MmapGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::munmap(self.ptr, self.len);
+            }
+        }
+    }
+
+    let _guard = MmapGuard { ptr, len };
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+    let mut entries = Vec::with_capacity(len / 16);
+    for chunk in bytes.chunks_exact(16) {
+        let fourcc = u32::from_ne_bytes(chunk[0..4].try_into().unwrap());
+        let modifier = u64::from_ne_bytes(chunk[8..16].try_into().unwrap());
+        entries.push((fourcc, modifier));
+    }
+    Ok(entries)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignToplevelInfo {
+    pub handle_id: u32,
+    pub identifier: String,
+    pub title: String,
+    pub app_id: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaptureConstraints {
+    pub width: u32,
+    pub height: u32,
+    pub shm_formats: Vec<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShellEvent {
+    OutputReady(OutputInfo),
+    OutputRemoved { wl_output_id: u32 },
+    LayerConfigured { surface_id: u32, serial: u32, width: u32, height: u32 },
+    LayerClosed { surface_id: u32 },
+    FractionalScale { surface_id: u32, scale_120: u32 },
+    PointerEnter { surface_id: u32, serial: u32, x: f64, y: f64 },
+    PointerLeave { surface_id: u32 },
+    PointerMotion { surface_id: u32, x: f64, y: f64 },
+    PointerButton { surface_id: u32, button: u32, pressed: bool },
+    PointerAxis { surface_id: u32, axis: u32, value: f64 },
+    Key { keysym: u32, utf8: String, pressed: bool },
+    BufferReleased { buffer_id: u32 },
+    FrameDone { surface_id: u32 },
+    SessionLocked,
+    SessionFinished,
+    LockSurfaceConfigured { surface_id: u32, serial: u32, width: u32, height: u32 },
+    ToplevelUpdated(ForeignToplevelInfo),
+    ToplevelClosed { handle_id: u32, identifier: String },
+    CaptureConstraints { session_id: u32, constraints: CaptureConstraints },
+    CaptureFrameReady { frame_id: u32 },
+    CaptureFrameFailed { frame_id: u32, reason: u32 },
+    CaptureSessionStopped { session_id: u32 },
+}
+
+#[derive(Clone, Debug)]
+struct ForeignToplevelEntry {
+    info: ForeignToplevelInfo,
+    pending_title: Option<String>,
+    pending_app_id: Option<String>,
+    pending_identifier: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObjectKind {
+    Display,
+    Registry,
+    SyncCallback,
+    FrameCallback { surface_id: u32 },
+    Compositor,
+    Shm,
+    Output,
+    Seat,
+    Pointer,
+    Keyboard,
+    CursorShapeManager,
+    CursorShapeDevice,
+    FractionalScaleManager,
+    FractionalScale { surface_id: u32 },
+    Viewporter,
+    Viewport,
+    LayerShell,
+    SessionLockManager,
+    SessionLock,
+    LinuxDmabuf,
+    LinuxDmabufFeedback,
+    LinuxBufferParams,
+    ForeignToplevelList,
+    ForeignToplevelHandle,
+    ForeignToplevelCaptureSourceManager,
+    ImageCaptureSource,
+    ImageCopyCaptureManager,
+    ImageCopyCaptureSession,
+    ImageCopyCaptureFrame,
+    Surface,
+    LayerSurface { surface_id: u32 },
+    LockSurface { surface_id: u32 },
+    Buffer,
+}
+
+pub struct WaylandClient {
+    socket: WaylandSocket,
+    objects: HashMap<u32, ObjectKind>,
+    completed_syncs: HashSet<u32>,
+    compositor_id: Option<u32>,
+    shm_id: Option<u32>,
+    seat_id: Option<u32>,
+    pointer_id: Option<u32>,
+    keyboard_id: Option<u32>,
+    cursor_shape_manager_id: Option<u32>,
+    cursor_shape_device_id: Option<u32>,
+    fractional_scale_manager_id: Option<u32>,
+    viewporter_id: Option<u32>,
+    layer_shell_id: Option<u32>,
+    layer_shell_version: u32,
+    session_lock_manager_id: Option<u32>,
+    dmabuf_id: Option<u32>,
+    dmabuf_feedback_id: Option<u32>,
+    dmabuf_format_table: Vec<(u32, u64)>,
+    dmabuf_pending_feedback: DmabufFeedbackAccumulator,
+    dmabuf_feedback: Option<DmabufFeedback>,
+    foreign_toplevel_list_id: Option<u32>,
+    foreign_toplevel_source_manager_id: Option<u32>,
+    image_copy_capture_manager_id: Option<u32>,
+    foreign_toplevels: HashMap<u32, ForeignToplevelEntry>,
+    toplevel_by_identifier: HashMap<String, u32>,
+    pending_capture_constraints: HashMap<u32, CaptureConstraints>,
+    outputs: Vec<OutputInfo>,
+    output_versions: HashMap<u32, u32>,
+    pointer_surface_id: Option<u32>,
+    xkb: ClientXkb,
+}
+
+impl WaylandClient {
+    pub fn connect() -> Result<Self, WireError> {
+        let socket = WaylandSocket::connect_env()?;
+        Self::connect_with_socket(socket)
+    }
+
+    fn connect_with_socket(socket: WaylandSocket) -> Result<Self, WireError> {
+        let mut objects = HashMap::new();
+        objects.insert(WL_DISPLAY_ID, ObjectKind::Display);
+
+        let mut client = Self {
+            socket,
+            objects,
+            completed_syncs: HashSet::new(),
+            compositor_id: None,
+            shm_id: None,
+            seat_id: None,
+            pointer_id: None,
+            keyboard_id: None,
+            cursor_shape_manager_id: None,
+            cursor_shape_device_id: None,
+            fractional_scale_manager_id: None,
+            viewporter_id: None,
+            layer_shell_id: None,
+            layer_shell_version: 0,
+            session_lock_manager_id: None,
+            dmabuf_id: None,
+            dmabuf_feedback_id: None,
+            dmabuf_format_table: Vec::new(),
+            dmabuf_pending_feedback: DmabufFeedbackAccumulator::default(),
+            dmabuf_feedback: None,
+            foreign_toplevel_list_id: None,
+            foreign_toplevel_source_manager_id: None,
+            image_copy_capture_manager_id: None,
+            foreign_toplevels: HashMap::new(),
+            toplevel_by_identifier: HashMap::new(),
+            pending_capture_constraints: HashMap::new(),
+            outputs: Vec::new(),
+            output_versions: HashMap::new(),
+            pointer_surface_id: None,
+            xkb: ClientXkb::new(),
+        };
+
+        let registry_id = client.socket.alloc_id();
+        client.objects.insert(registry_id, ObjectKind::Registry);
+        client
+            .socket
+            .send(wl_display::get_registry(WL_DISPLAY_ID, registry_id));
+
+        // Roundtrip 1: collect and bind globals.
+        client.roundtrip()?;
+        // Roundtrip 2: receive initial wl_output v4 metadata and wl_seat capabilities.
+        client.roundtrip()?;
+
+        if client.compositor_id.is_none() {
+            return Err(WireError::InvalidMessage("missing Wayland global wl_compositor".into()));
+        }
+        if client.shm_id.is_none() {
+            return Err(WireError::InvalidMessage("missing Wayland global wl_shm".into()));
+        }
+        if client.layer_shell_id.is_none() {
+            return Err(WireError::InvalidMessage(
+                "missing Wayland global zwlr_layer_shell_v1".into(),
+            ));
+        }
+
+        Ok(client)
+    }
+
+    fn roundtrip(&mut self) -> Result<(), WireError> {
+        let cb_id = self.socket.alloc_id();
+        self.objects.insert(cb_id, ObjectKind::SyncCallback);
+        self.socket.send(wl_display::sync(WL_DISPLAY_ID, cb_id));
+
+        loop {
+            let _ = self.dispatch_pending()?;
+            if self.completed_syncs.remove(&cb_id) {
+                return Ok(());
+            }
+
+            self.flush()?;
+
+            let mut events = PollFlags::POLLIN;
+            if self.has_pending_write() {
+                events |= PollFlags::POLLOUT;
+            }
+            let fd = unsafe { BorrowedFd::borrow_raw(self.socket.as_raw_fd()) };
+            let mut pollfds = [PollFd::new(fd, events)];
+            match poll(&mut pollfds, PollTimeout::NONE) {
+                Ok(_) => {}
+                Err(Errno::EINTR) => continue,
+                Err(e) => return Err(WireError::Io(e.into())),
+            }
+        }
+    }
+
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.socket.as_raw_fd()
+    }
+
+    pub fn has_pending_write(&self) -> bool {
+        self.socket.has_pending_write()
+    }
+
+    pub fn flush(&mut self) -> Result<(), WireError> {
+        self.socket.flush()
+    }
+
+    pub fn outputs(&self) -> &[OutputInfo] {
+        &self.outputs
+    }
+
+    pub fn dmabuf_feedback(&self) -> Option<&DmabufFeedback> {
+        self.dmabuf_feedback.as_ref()
+    }
+
+    pub fn roundtrip_sync(&mut self) -> Result<(), WireError> {
+        self.roundtrip()
+    }
+
+    pub fn lock_session(&mut self) -> Result<u32, WireError> {
+        let mgr_id = self.session_lock_manager_id.ok_or_else(|| {
+            WireError::InvalidMessage("missing ext_session_lock_manager_v1".into())
+        })?;
+        let lock_id = self.socket.alloc_id();
+        self.objects.insert(lock_id, ObjectKind::SessionLock);
+        self.socket
+            .send(ext_session_lock_manager_v1::lock(mgr_id, lock_id));
+        Ok(lock_id)
+    }
+
+    pub fn create_lock_surface(
+        &mut self,
+        lock_id: u32,
+        output_id: u32,
+    ) -> Result<LockSurfaceIds, WireError> {
+        let compositor_id = self
+            .compositor_id
+            .ok_or_else(|| WireError::InvalidMessage("missing wl_compositor".into()))?;
+
+        let surface_id = self.socket.alloc_id();
+        self.objects.insert(surface_id, ObjectKind::Surface);
+        self.socket
+            .send(proto::wl_compositor::create_surface(compositor_id, surface_id));
+
+        let lock_surface_id = self.socket.alloc_id();
+        self.objects
+            .insert(lock_surface_id, ObjectKind::LockSurface { surface_id });
+        self.socket.send(ext_session_lock_v1::get_lock_surface(
+            lock_id,
+            lock_surface_id,
+            surface_id,
+            output_id,
+        ));
+
+        let (fractional_scale_id, viewport_id) = self.attach_scale_and_viewport(surface_id);
+
+        // CRITICAL: Never commit wl_surface before acking the first configure
+        // (ext-session-lock-v1 CommitBeforeFirstAck protocol error).
+        Ok(LockSurfaceIds {
+            surface_id,
+            lock_surface_id,
+            viewport_id,
+            fractional_scale_id,
+            output_id,
+        })
+    }
+
+    fn attach_scale_and_viewport(&mut self, surface_id: u32) -> (Option<u32>, Option<u32>) {
+        let fractional_scale_id = self.fractional_scale_manager_id.map(|mgr_id| {
+            let fs_id = self.socket.alloc_id();
+            self.objects
+                .insert(fs_id, ObjectKind::FractionalScale { surface_id });
+            self.socket
+                .send(wp_fractional_scale_manager_v1::get_fractional_scale(
+                    mgr_id, fs_id, surface_id,
+                ));
+            fs_id
+        });
+
+        let viewport_id = self.viewporter_id.map(|vp_mgr_id| {
+            let vp_id = self.socket.alloc_id();
+            self.objects.insert(vp_id, ObjectKind::Viewport);
+            self.socket
+                .send(wp_viewporter::get_viewport(vp_mgr_id, vp_id, surface_id));
+            vp_id
+        });
+
+        (fractional_scale_id, viewport_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_layer_surface(
+        &mut self,
+        output_id: Option<u32>,
+        layer: u32,
+        namespace: &str,
+        width: u32,
+        height: u32,
+        anchor: Anchor,
+        exclusive_zone: i32,
+        kb_interactivity: u32,
+    ) -> Result<LayerSurfaceIds, WireError> {
+        let compositor_id = self
+            .compositor_id
+            .ok_or_else(|| WireError::InvalidMessage("missing wl_compositor".into()))?;
+        let layer_shell_id = self
+            .layer_shell_id
+            .ok_or_else(|| WireError::InvalidMessage("missing zwlr_layer_shell_v1".into()))?;
+
+        let surface_id = self.socket.alloc_id();
+        self.objects.insert(surface_id, ObjectKind::Surface);
+        self.socket
+            .send(proto::wl_compositor::create_surface(compositor_id, surface_id));
+
+        let layer_surface_id = self.socket.alloc_id();
+        self.objects
+            .insert(layer_surface_id, ObjectKind::LayerSurface { surface_id });
+        self.socket.send(zwlr_layer_shell_v1::get_layer_surface(
+            layer_shell_id,
+            layer_surface_id,
+            surface_id,
+            output_id,
+            layer,
+            namespace,
+        ));
+
+        self.socket
+            .send(zwlr_layer_surface_v1::set_size(layer_surface_id, width, height));
+        self.socket
+            .send(zwlr_layer_surface_v1::set_anchor(layer_surface_id, anchor));
+        self.socket
+            .send(zwlr_layer_surface_v1::set_exclusive_zone(layer_surface_id, exclusive_zone));
+
+        let effective_kb = if kb_interactivity == zwlr_layer_surface_v1::KB_ON_DEMAND
+            && self.layer_shell_version < 4
+        {
+            zwlr_layer_surface_v1::KB_NONE
+        } else {
+            kb_interactivity
+        };
+        self.socket
+            .send(zwlr_layer_surface_v1::set_keyboard_interactivity(
+                layer_surface_id,
+                effective_kb,
+            ));
+
+        let (fractional_scale_id, viewport_id) = self.attach_scale_and_viewport(surface_id);
+
+        self.socket.send(wl_surface::commit(surface_id));
+
+        Ok(LayerSurfaceIds {
+            surface_id,
+            layer_surface_id,
+            fractional_scale_id,
+            viewport_id,
+        })
+    }
+
+    pub fn ack_and_present_solid(
+        &mut self,
+        ids: &LayerSurfaceIds,
+        serial: Option<u32>,
+        logical_w: u32,
+        logical_h: u32,
+        scale_120: u32,
+        color: Rgba,
+    ) -> Result<ShmBuffer, WireError> {
+        let shm_id = self
+            .shm_id
+            .ok_or_else(|| WireError::InvalidMessage("missing wl_shm".into()))?;
+
+        let logical_w = logical_w.max(1);
+        let logical_h = logical_h.max(1);
+
+        if let Some(serial) = serial {
+            self.socket
+                .send(zwlr_layer_surface_v1::ack_configure(ids.layer_surface_id, serial));
+        }
+
+        let (phys_w, phys_h) = if let Some(viewport_id) = ids.viewport_id {
+            self.socket.send(wp_viewport::set_destination(
+                viewport_id,
+                logical_w as i32,
+                logical_h as i32,
+            ));
+            let w = ((u64::from(logical_w) * u64::from(scale_120) + 60) / 120).max(1) as u32;
+            let h = ((u64::from(logical_h) * u64::from(scale_120) + 60) / 120).max(1) as u32;
+            (w, h)
+        } else {
+            (logical_w, logical_h)
+        };
+
+        let mut buffer = ShmBuffer::create_solid(&mut self.socket, shm_id, phys_w, phys_h, color)?;
+        buffer.busy = true;
+        self.objects.insert(buffer.buffer_id, ObjectKind::Buffer);
+
+        self.socket
+            .send(wl_surface::attach(ids.surface_id, Some(buffer.buffer_id), 0, 0));
+        self.socket.send(wl_surface::damage_buffer(
+            ids.surface_id,
+            0,
+            0,
+            phys_w as i32,
+            phys_h as i32,
+        ));
+        self.socket.send(wl_surface::commit(ids.surface_id));
+
+        Ok(buffer)
+    }
+
+    pub fn update_layer_surface_bar(
+        &mut self,
+        ids: &LayerSurfaceIds,
+        anchor: Anchor,
+        height: u32,
+        exclusive_zone: i32,
+    ) {
+        self.socket
+            .send(zwlr_layer_surface_v1::set_size(ids.layer_surface_id, 0, height));
+        self.socket
+            .send(zwlr_layer_surface_v1::set_anchor(ids.layer_surface_id, anchor));
+        self.socket
+            .send(zwlr_layer_surface_v1::set_exclusive_zone(ids.layer_surface_id, exclusive_zone));
+        self.socket.send(wl_surface::commit(ids.surface_id));
+    }
+
+    pub fn set_layer_margins(
+        &mut self,
+        layer_surface_id: u32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        left: i32,
+    ) {
+        self.socket.send(zwlr_layer_surface_v1::set_margin(
+            layer_surface_id,
+            top,
+            right,
+            bottom,
+            left,
+        ));
+    }
+
+    pub fn set_layer_size(&mut self, layer_surface_id: u32, width: u32, height: u32) {
+        self.socket
+            .send(zwlr_layer_surface_v1::set_size(layer_surface_id, width, height));
+    }
+
+    pub fn toplevel_handle_by_identifier(&self, identifier: &str) -> Option<u32> {
+        self.toplevel_by_identifier.get(identifier).copied()
+    }
+
+    pub fn can_capture_toplevels(&self) -> bool {
+        self.foreign_toplevel_list_id.is_some()
+            && self.foreign_toplevel_source_manager_id.is_some()
+            && self.image_copy_capture_manager_id.is_some()
+    }
+
+    pub fn create_toplevel_capture_session(
+        &mut self,
+        toplevel_handle_id: u32,
+    ) -> Result<(u32, u32), WireError> {
+        let source_mgr_id = self.foreign_toplevel_source_manager_id.ok_or_else(|| {
+            WireError::InvalidMessage(
+                "missing ext_foreign_toplevel_image_capture_source_manager_v1".into(),
+            )
+        })?;
+        let capture_mgr_id = self.image_copy_capture_manager_id.ok_or_else(|| {
+            WireError::InvalidMessage("missing ext_image_copy_capture_manager_v1".into())
+        })?;
+
+        let source_id = self.socket.alloc_id();
+        self.objects
+            .insert(source_id, ObjectKind::ImageCaptureSource);
+        self.socket
+            .send(ext_foreign_toplevel_image_capture_source_manager_v1::create_source(
+                source_mgr_id,
+                source_id,
+                toplevel_handle_id,
+            ));
+
+        let session_id = self.socket.alloc_id();
+        self.objects
+            .insert(session_id, ObjectKind::ImageCopyCaptureSession);
+        self.socket
+            .send(ext_image_copy_capture_manager_v1::create_session(
+                capture_mgr_id,
+                session_id,
+                source_id,
+                0,
+            ));
+
+        Ok((source_id, session_id))
+    }
+
+    pub fn create_capture_shm_buffer(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: u32,
+    ) -> Result<ShmCaptureBuffer, WireError> {
+        let shm_id = self
+            .shm_id
+            .ok_or_else(|| WireError::InvalidMessage("missing wl_shm".into()))?;
+        let buffer = ShmCaptureBuffer::create(&mut self.socket, shm_id, width, height, format)?;
+        self.objects.insert(buffer.buffer_id, ObjectKind::Buffer);
+        Ok(buffer)
+    }
+
+    pub fn start_capture_frame(
+        &mut self,
+        session_id: u32,
+        buffer_id: u32,
+        width: u32,
+        height: u32,
+    ) -> u32 {
+        let frame_id = self.socket.alloc_id();
+        self.objects
+            .insert(frame_id, ObjectKind::ImageCopyCaptureFrame);
+        self.socket
+            .send(ext_image_copy_capture_session_v1::create_frame(session_id, frame_id));
+        self.socket
+            .send(ext_image_copy_capture_frame_v1::attach_buffer(frame_id, buffer_id));
+        self.socket
+            .send(ext_image_copy_capture_frame_v1::damage_buffer(
+                frame_id,
+                0,
+                0,
+                width as i32,
+                height as i32,
+            ));
+        self.socket
+            .send(ext_image_copy_capture_frame_v1::capture(frame_id));
+        frame_id
+    }
+
+    pub fn destroy_capture_frame(&mut self, frame_id: u32) {
+        self.socket
+            .send(ext_image_copy_capture_frame_v1::destroy(frame_id));
+        self.objects.remove(&frame_id);
+    }
+
+    pub fn destroy_capture_session(&mut self, source_id: u32, session_id: u32) {
+        self.socket
+            .send(ext_image_copy_capture_session_v1::destroy(session_id));
+        self.objects.remove(&session_id);
+        self.pending_capture_constraints.remove(&session_id);
+        self.socket
+            .send(ext_image_capture_source_v1::destroy(source_id));
+        self.objects.remove(&source_id);
+    }
+
+    pub fn set_input_region(&mut self, surface_id: u32, rects: &[(i32, i32, i32, i32)]) {
+        let Some(compositor_id) = self.compositor_id else {
+            return;
+        };
+        let region_id = self.socket.alloc_id();
+        self.socket
+            .send(proto::wl_compositor::create_region(compositor_id, region_id));
+        for &(x, y, w, h) in rects {
+            self.socket
+                .send(proto::wl_region::add(region_id, x, y, w, h));
+        }
+        self.socket
+            .send(wl_surface::set_input_region(surface_id, Some(region_id)));
+        self.socket.send(proto::wl_region::destroy(region_id));
+    }
+
+    pub fn create_solid_shm_buffer(
+        &mut self,
+        width: u32,
+        height: u32,
+        color: Rgba,
+    ) -> Result<ShmBuffer, WireError> {
+        let shm_id = self
+            .shm_id
+            .ok_or_else(|| WireError::InvalidMessage("missing wl_shm".into()))?;
+        let buffer = ShmBuffer::create_solid(&mut self.socket, shm_id, width, height, color)?;
+        self.objects.insert(buffer.buffer_id, ObjectKind::Buffer);
+        Ok(buffer)
+    }
+
+    pub fn destroy_layer_surface(&mut self, ids: &LayerSurfaceIds) {
+        if let Some(viewport_id) = ids.viewport_id {
+            self.socket.send(wp_viewport::destroy(viewport_id));
+            self.objects.remove(&viewport_id);
+        }
+        if let Some(fs_id) = ids.fractional_scale_id {
+            self.socket.send(wp_fractional_scale_v1::destroy(fs_id));
+            self.objects.remove(&fs_id);
+        }
+        self.socket
+            .send(zwlr_layer_surface_v1::destroy(ids.layer_surface_id));
+        self.objects.remove(&ids.layer_surface_id);
+        self.socket.send(wl_surface::destroy(ids.surface_id));
+        self.objects.remove(&ids.surface_id);
+        if self.pointer_surface_id == Some(ids.surface_id) {
+            self.pointer_surface_id = None;
+        }
+    }
+
+    pub fn destroy_lock_surface(&mut self, ids: &LockSurfaceIds) {
+        if let Some(viewport_id) = ids.viewport_id {
+            self.socket.send(wp_viewport::destroy(viewport_id));
+            self.objects.remove(&viewport_id);
+        }
+        if let Some(fs_id) = ids.fractional_scale_id {
+            self.socket.send(wp_fractional_scale_v1::destroy(fs_id));
+            self.objects.remove(&fs_id);
+        }
+        self.socket
+            .send(ext_session_lock_surface_v1::destroy(ids.lock_surface_id));
+        self.objects.remove(&ids.lock_surface_id);
+        self.socket.send(wl_surface::destroy(ids.surface_id));
+        self.objects.remove(&ids.surface_id);
+        if self.pointer_surface_id == Some(ids.surface_id) {
+            self.pointer_surface_id = None;
+        }
+    }
+
+    pub fn unlock_and_destroy_lock(&mut self, lock_id: u32) {
+        self.socket
+            .send(ext_session_lock_v1::unlock_and_destroy(lock_id));
+        self.objects.remove(&lock_id);
+    }
+
+    pub fn destroy_buffer(&mut self, buffer_id: u32) {
+        self.socket.send(wl_buffer::destroy(buffer_id));
+    }
+
+    pub fn import_dmabuf_buffer(
+        &mut self,
+        width: u32,
+        height: u32,
+        fourcc: u32,
+        modifier: u64,
+        planes: &[DmabufPlaneDesc],
+    ) -> Result<u32, WireError> {
+        let dmabuf_id = self
+            .dmabuf_id
+            .ok_or_else(|| WireError::InvalidMessage("missing zwp_linux_dmabuf_v1".into()))?;
+        if planes.is_empty() {
+            return Err(WireError::InvalidMessage(
+                "dmabuf buffer must have at least one plane".into(),
+            ));
+        }
+        if width == 0 || height == 0 {
+            return Err(WireError::InvalidMessage(
+                "dmabuf buffer width and height must be non-zero".into(),
+            ));
+        }
+        let width_i32 = i32::try_from(width)
+            .map_err(|_| WireError::InvalidMessage("dmabuf buffer width exceeds i32".into()))?;
+        let height_i32 = i32::try_from(height)
+            .map_err(|_| WireError::InvalidMessage("dmabuf buffer height exceeds i32".into()))?;
+
+        let params_id = self.socket.alloc_id();
+        let modifier_hi = (modifier >> 32) as u32;
+        let modifier_lo = modifier as u32;
+
+        let mut add_msgs = Vec::with_capacity(planes.len());
+        for (idx, plane) in planes.iter().enumerate() {
+            let plane_idx = u32::try_from(idx)
+                .map_err(|_| WireError::InvalidMessage("dmabuf plane index exceeds u32".into()))?;
+            add_msgs.push(zwp_linux_buffer_params_v1::add(
+                params_id,
+                &plane.fd,
+                plane_idx,
+                plane.offset,
+                plane.stride,
+                modifier_hi,
+                modifier_lo,
+            )?);
+        }
+
+        let buffer_id = self.socket.alloc_id();
+        self.objects
+            .insert(params_id, ObjectKind::LinuxBufferParams);
+        self.objects.insert(buffer_id, ObjectKind::Buffer);
+
+        self.socket
+            .send(zwp_linux_dmabuf_v1::create_params(dmabuf_id, params_id));
+        for msg in add_msgs {
+            self.socket.send(msg);
+        }
+        self.socket.send(zwp_linux_buffer_params_v1::create_immed(
+            params_id, buffer_id, width_i32, height_i32, fourcc, 0,
+        ));
+        self.socket
+            .send(zwp_linux_buffer_params_v1::destroy(params_id));
+
+        Ok(buffer_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn present_surface_buffer(
+        &mut self,
+        surface_id: u32,
+        viewport_id: Option<u32>,
+        buffer_id: u32,
+        logical_w: u32,
+        logical_h: u32,
+        phys_w: u32,
+        phys_h: u32,
+    ) {
+        if let Some(viewport_id) = viewport_id {
+            self.socket.send(wp_viewport::set_destination(
+                viewport_id,
+                logical_w.max(1) as i32,
+                logical_h.max(1) as i32,
+            ));
+        }
+        self.socket
+            .send(wl_surface::attach(surface_id, Some(buffer_id), 0, 0));
+        self.socket
+            .send(wl_surface::damage_buffer(surface_id, 0, 0, phys_w as i32, phys_h as i32));
+        self.socket.send(wl_surface::commit(surface_id));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_buffer(
+        &mut self,
+        ids: &LayerSurfaceIds,
+        serial: Option<u32>,
+        buffer_id: u32,
+        logical_w: u32,
+        logical_h: u32,
+        phys_w: u32,
+        phys_h: u32,
+    ) {
+        if let Some(serial) = serial {
+            self.socket
+                .send(zwlr_layer_surface_v1::ack_configure(ids.layer_surface_id, serial));
+        }
+        self.present_surface_buffer(
+            ids.surface_id,
+            ids.viewport_id,
+            buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_lock_buffer(
+        &mut self,
+        ids: &LockSurfaceIds,
+        serial: Option<u32>,
+        buffer_id: u32,
+        logical_w: u32,
+        logical_h: u32,
+        phys_w: u32,
+        phys_h: u32,
+    ) {
+        if let Some(serial) = serial {
+            self.socket
+                .send(ext_session_lock_surface_v1::ack_configure(ids.lock_surface_id, serial));
+        }
+        self.present_surface_buffer(
+            ids.surface_id,
+            ids.viewport_id,
+            buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+    }
+
+    pub fn ack_and_present_lock_solid(
+        &mut self,
+        ids: &LockSurfaceIds,
+        serial: Option<u32>,
+        logical_w: u32,
+        logical_h: u32,
+        scale_120: u32,
+        color: Rgba,
+    ) -> Result<ShmBuffer, WireError> {
+        let shm_id = self
+            .shm_id
+            .ok_or_else(|| WireError::InvalidMessage("missing wl_shm".into()))?;
+
+        let logical_w = logical_w.max(1);
+        let logical_h = logical_h.max(1);
+
+        let (phys_w, phys_h) = if ids.viewport_id.is_some() {
+            let w = ((u64::from(logical_w) * u64::from(scale_120) + 60) / 120).max(1) as u32;
+            let h = ((u64::from(logical_h) * u64::from(scale_120) + 60) / 120).max(1) as u32;
+            (w, h)
+        } else {
+            (logical_w, logical_h)
+        };
+
+        let mut buffer = ShmBuffer::create_solid(&mut self.socket, shm_id, phys_w, phys_h, color)?;
+        buffer.busy = true;
+        self.objects.insert(buffer.buffer_id, ObjectKind::Buffer);
+
+        self.present_lock_buffer(
+            ids,
+            serial,
+            buffer.buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+
+        Ok(buffer)
+    }
+
+    pub fn request_frame(&mut self, surface_id: u32) {
+        let cb_id = self.socket.alloc_id();
+        self.objects
+            .insert(cb_id, ObjectKind::FrameCallback { surface_id });
+        self.socket.send(wl_surface::frame(surface_id, cb_id));
+    }
+
+    pub fn set_cursor_shape(&mut self, enter_serial: u32, shape: u32) {
+        if let Some(device_id) = self.cursor_shape_device_id {
+            self.socket
+                .send(proto::wp_cursor_shape_device_v1::set_shape(device_id, enter_serial, shape));
+        }
+    }
+
+    pub fn dispatch_pending(&mut self) -> Result<Vec<ShellEvent>, WireError> {
+        let messages = self.socket.read_messages()?;
+        let mut events = Vec::new();
+
+        for msg in messages {
+            let Some(&kind) = self.objects.get(&msg.object_id) else {
+                continue;
+            };
+
+            match kind {
+                ObjectKind::Display => {
+                    if let Some(evt) = wl_display::decode(msg.opcode, &msg.payload)? {
+                        match evt {
+                            wl_display::Event::Error { object_id, code, message } => {
+                                return Err(WireError::ProtocolError {
+                                    object_id,
+                                    code,
+                                    message: message.to_string(),
+                                });
+                            }
+                            wl_display::Event::DeleteId { id } => {
+                                self.objects.remove(&id);
+                                if id < 0xff00_0000 {
+                                    self.socket.recycle_id(id);
+                                }
+                            }
+                        }
+                    }
+                }
+                ObjectKind::Registry => {
+                    if let Some(evt) = wl_registry::decode(msg.opcode, &msg.payload)? {
+                        match evt {
+                            wl_registry::Event::Global { name, interface, version } => {
+                                self.bind_global(msg.object_id, name, interface, version);
+                            }
+                            wl_registry::Event::GlobalRemove { name } => {
+                                if let Some(pos) =
+                                    self.outputs.iter().position(|o| o.global_name == name)
+                                {
+                                    let info = self.outputs.remove(pos);
+                                    if let Some(ver) =
+                                        self.output_versions.remove(&info.wl_output_id)
+                                    {
+                                        if ver >= 3 {
+                                            self.socket.send(wl_output::release(info.wl_output_id));
+                                        }
+                                    }
+                                    events.push(ShellEvent::OutputRemoved {
+                                        wl_output_id: info.wl_output_id,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                ObjectKind::SyncCallback => {
+                    if let Some(wl_callback::Event::Done { .. }) =
+                        wl_callback::decode(msg.opcode, &msg.payload)?
+                    {
+                        self.completed_syncs.insert(msg.object_id);
+                    }
+                }
+                ObjectKind::FrameCallback { surface_id } => {
+                    if let Some(wl_callback::Event::Done { .. }) =
+                        wl_callback::decode(msg.opcode, &msg.payload)?
+                    {
+                        events.push(ShellEvent::FrameDone { surface_id });
+                    }
+                }
+                ObjectKind::Shm => {
+                    let _ = wl_shm::decode(msg.opcode, &msg.payload)?;
+                }
+                ObjectKind::Output => {
+                    if let Some(evt) = wl_output::decode(msg.opcode, &msg.payload)? {
+                        if let Some(info) = self
+                            .outputs
+                            .iter_mut()
+                            .find(|o| o.wl_output_id == msg.object_id)
+                        {
+                            match evt {
+                                wl_output::Event::Mode { flags, width, height, .. } => {
+                                    if flags.contains(proto::OutputModeFlags::CURRENT) {
+                                        info.width = width;
+                                        info.height = height;
+                                    }
+                                }
+                                wl_output::Event::Scale { factor } => {
+                                    info.scale = factor;
+                                }
+                                wl_output::Event::Name { name } => {
+                                    info.name = Some(name.to_string());
+                                }
+                                wl_output::Event::Done => {
+                                    events.push(ShellEvent::OutputReady(info.clone()));
+                                }
+                                wl_output::Event::Geometry { .. }
+                                | wl_output::Event::Description { .. } => {}
+                            }
+                        }
+                    }
+                }
+                ObjectKind::Seat => {
+                    if let Some(evt) = wl_seat::decode(msg.opcode, &msg.payload)? {
+                        match evt {
+                            wl_seat::Event::Capabilities { capabilities } => {
+                                self.handle_seat_capabilities(msg.object_id, capabilities);
+                            }
+                            wl_seat::Event::Name { .. } => {}
+                        }
+                    }
+                }
+                ObjectKind::Pointer => {
+                    if let Some(evt) = wl_pointer::decode(msg.opcode, &msg.payload)? {
+                        match evt {
+                            wl_pointer::Event::Enter {
+                                serial,
+                                surface_id,
+                                surface_x,
+                                surface_y,
+                            } => {
+                                self.pointer_surface_id = Some(surface_id);
+                                events.push(ShellEvent::PointerEnter {
+                                    surface_id,
+                                    serial,
+                                    x: surface_x,
+                                    y: surface_y,
+                                });
+                            }
+                            wl_pointer::Event::Leave { surface_id, .. } => {
+                                if self.pointer_surface_id == Some(surface_id) {
+                                    self.pointer_surface_id = None;
+                                }
+                                events.push(ShellEvent::PointerLeave { surface_id });
+                            }
+                            wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
+                                if let Some(surface_id) = self.pointer_surface_id {
+                                    events.push(ShellEvent::PointerMotion {
+                                        surface_id,
+                                        x: surface_x,
+                                        y: surface_y,
+                                    });
+                                }
+                            }
+                            wl_pointer::Event::Button { button, state, .. } => {
+                                events.push(ShellEvent::PointerButton {
+                                    surface_id: self.pointer_surface_id.unwrap_or(0),
+                                    button,
+                                    pressed: state == wl_pointer::BUTTON_PRESSED,
+                                });
+                            }
+                            wl_pointer::Event::Axis { axis, value, .. } => {
+                                if let Some(surface_id) = self.pointer_surface_id {
+                                    events.push(ShellEvent::PointerAxis {
+                                        surface_id,
+                                        axis,
+                                        value,
+                                    });
+                                }
+                            }
+                            wl_pointer::Event::Frame => {}
+                        }
+                    }
+                }
+                ObjectKind::Keyboard => {
+                    if let Some(evt) = wl_keyboard::decode(
+                        msg.opcode,
+                        &msg.payload,
+                        self.socket.inbound_fds_mut(),
+                    )? {
+                        match evt {
+                            wl_keyboard::Event::Keymap { format, fd, size } => {
+                                if format == wl_keyboard::KEYMAP_FORMAT_XKB_V1 {
+                                    if let Err(err) = self.xkb.load_keymap_fd(fd, size) {
+                                        log::warn!("failed to load XKB keymap: {err}");
+                                    }
+                                } else {
+                                    // Always pop and drop the fd even when format != XKB_V1 so the
+                                    // connection-level SCM_RIGHTS queue never drifts out of sync.
+                                    drop(fd);
+                                }
+                            }
+                            wl_keyboard::Event::Key { key, state, .. } => {
+                                let pressed = state != wl_keyboard::KEY_RELEASED;
+                                let (keysym, utf8) = self.xkb.decode_key(key);
+                                events.push(ShellEvent::Key { keysym, utf8, pressed });
+                            }
+                            wl_keyboard::Event::Modifiers {
+                                mods_depressed,
+                                mods_latched,
+                                mods_locked,
+                                group,
+                                ..
+                            } => {
+                                self.xkb.update_modifiers(
+                                    mods_depressed,
+                                    mods_latched,
+                                    mods_locked,
+                                    group,
+                                );
+                            }
+                            wl_keyboard::Event::Enter { .. }
+                            | wl_keyboard::Event::Leave { .. }
+                            | wl_keyboard::Event::RepeatInfo { .. } => {}
+                        }
+                    }
+                }
+                ObjectKind::Surface => {
+                    let _ = wl_surface::decode(msg.opcode, &msg.payload)?;
+                }
+                ObjectKind::Buffer => {
+                    if let Some(wl_buffer::Event::Release) =
+                        wl_buffer::decode(msg.opcode, &msg.payload)?
+                    {
+                        events.push(ShellEvent::BufferReleased { buffer_id: msg.object_id });
+                    }
+                }
+                ObjectKind::FractionalScale { surface_id } => {
+                    if let Some(wp_fractional_scale_v1::Event::PreferredScale { scale_120 }) =
+                        wp_fractional_scale_v1::decode(msg.opcode, &msg.payload)?
+                    {
+                        events.push(ShellEvent::FractionalScale { surface_id, scale_120 });
+                    }
+                }
+                ObjectKind::LayerSurface { surface_id } => {
+                    if let Some(evt) = zwlr_layer_surface_v1::decode(msg.opcode, &msg.payload)? {
+                        match evt {
+                            zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
+                                events.push(ShellEvent::LayerConfigured {
+                                    surface_id,
+                                    serial,
+                                    width,
+                                    height,
+                                });
+                            }
+                            zwlr_layer_surface_v1::Event::Closed => {
+                                events.push(ShellEvent::LayerClosed { surface_id });
+                            }
+                        }
+                    }
+                }
+                ObjectKind::SessionLock => {
+                    if let Some(evt) = ext_session_lock_v1::decode(msg.opcode, &msg.payload)? {
+                        match evt {
+                            ext_session_lock_v1::Event::Locked => {
+                                events.push(ShellEvent::SessionLocked);
+                            }
+                            ext_session_lock_v1::Event::Finished => {
+                                events.push(ShellEvent::SessionFinished);
+                            }
+                        }
+                    }
+                }
+                ObjectKind::LockSurface { surface_id } => {
+                    if let Some(evt) =
+                        ext_session_lock_surface_v1::decode(msg.opcode, &msg.payload)?
+                    {
+                        match evt {
+                            ext_session_lock_surface_v1::Event::Configure {
+                                serial,
+                                width,
+                                height,
+                            } => {
+                                events.push(ShellEvent::LockSurfaceConfigured {
+                                    surface_id,
+                                    serial,
+                                    width,
+                                    height,
+                                });
+                            }
+                        }
+                    }
+                }
+                ObjectKind::LinuxDmabuf => {
+                    let _ = zwp_linux_dmabuf_v1::decode(msg.opcode, &msg.payload)?;
+                }
+                ObjectKind::LinuxBufferParams => {
+                    if let Some(zwp_linux_buffer_params_v1::Event::Failed) =
+                        zwp_linux_buffer_params_v1::decode(msg.opcode, &msg.payload)?
+                    {
+                        log::warn!("zwp_linux_buffer_params_v1 buffer creation failed");
+                    }
+                }
+                ObjectKind::LinuxDmabufFeedback => {
+                    if let Some(evt) = zwp_linux_dmabuf_feedback_v1::decode(
+                        msg.opcode,
+                        &msg.payload,
+                        self.socket.inbound_fds_mut(),
+                    )? {
+                        match evt {
+                            zwp_linux_dmabuf_feedback_v1::Event::FormatTable { fd, size } => {
+                                self.dmabuf_format_table = decode_dmabuf_format_table(fd, size)?;
+                            }
+                            zwp_linux_dmabuf_feedback_v1::Event::MainDevice { device } => {
+                                self.dmabuf_pending_feedback.main_device =
+                                    Some(decode_dev_t(device)?);
+                            }
+                            zwp_linux_dmabuf_feedback_v1::Event::TrancheTargetDevice { device } => {
+                                self.dmabuf_pending_feedback.current_target_device =
+                                    Some(decode_dev_t(device)?);
+                            }
+                            zwp_linux_dmabuf_feedback_v1::Event::TrancheFlags { flags } => {
+                                self.dmabuf_pending_feedback.current_flags = flags;
+                            }
+                            zwp_linux_dmabuf_feedback_v1::Event::TrancheFormats { indices } => {
+                                if indices.len() % 2 != 0 {
+                                    return Err(WireError::InvalidMessage(
+                                        "tranche_formats array length is not a multiple of 2"
+                                            .into(),
+                                    ));
+                                }
+                                for chunk in indices.chunks_exact(2) {
+                                    let idx = u16::from_ne_bytes([chunk[0], chunk[1]]) as usize;
+                                    let &entry = self.dmabuf_format_table.get(idx).ok_or_else(
+                                        || {
+                                            WireError::InvalidMessage(format!(
+                                                "tranche_formats index {idx} out of bounds (table len {})",
+                                                self.dmabuf_format_table.len()
+                                            ))
+                                        },
+                                    )?;
+                                    self.dmabuf_pending_feedback.current_formats.push(entry);
+                                }
+                            }
+                            zwp_linux_dmabuf_feedback_v1::Event::TrancheDone => {
+                                let target_device = self
+                                    .dmabuf_pending_feedback
+                                    .current_target_device
+                                    .take()
+                                    .ok_or_else(|| {
+                                        WireError::InvalidMessage(
+                                            "tranche_done without tranche_target_device".into(),
+                                        )
+                                    })?;
+                                let flags =
+                                    std::mem::take(&mut self.dmabuf_pending_feedback.current_flags);
+                                let formats = std::mem::take(
+                                    &mut self.dmabuf_pending_feedback.current_formats,
+                                );
+                                self.dmabuf_pending_feedback.tranches.push(DmabufTranche {
+                                    target_device,
+                                    flags,
+                                    formats,
+                                });
+                            }
+                            zwp_linux_dmabuf_feedback_v1::Event::Done => {
+                                let pending = std::mem::take(&mut self.dmabuf_pending_feedback);
+                                self.dmabuf_feedback = Some(DmabufFeedback {
+                                    main_device: pending.main_device,
+                                    tranches: pending.tranches,
+                                });
+                            }
+                        }
+                    }
+                }
+                ObjectKind::ForeignToplevelList => {
+                    if let Some(evt) =
+                        ext_foreign_toplevel_list_v1::decode(msg.opcode, &msg.payload)?
+                    {
+                        match evt {
+                            ext_foreign_toplevel_list_v1::Event::Toplevel { handle_id } => {
+                                self.objects
+                                    .insert(handle_id, ObjectKind::ForeignToplevelHandle);
+                                self.foreign_toplevels.insert(
+                                    handle_id,
+                                    ForeignToplevelEntry {
+                                        info: ForeignToplevelInfo {
+                                            handle_id,
+                                            identifier: String::new(),
+                                            title: String::new(),
+                                            app_id: String::new(),
+                                        },
+                                        pending_title: None,
+                                        pending_app_id: None,
+                                        pending_identifier: None,
+                                    },
+                                );
+                            }
+                            ext_foreign_toplevel_list_v1::Event::Finished => {
+                                self.socket
+                                    .send(ext_foreign_toplevel_list_v1::destroy(msg.object_id));
+                                self.objects.remove(&msg.object_id);
+                                if self.foreign_toplevel_list_id == Some(msg.object_id) {
+                                    self.foreign_toplevel_list_id = None;
+                                }
+                            }
+                        }
+                    }
+                }
+                ObjectKind::ForeignToplevelHandle => {
+                    if let Some(evt) =
+                        ext_foreign_toplevel_handle_v1::decode(msg.opcode, &msg.payload)?
+                    {
+                        match evt {
+                            ext_foreign_toplevel_handle_v1::Event::Title { title } => {
+                                if let Some(entry) = self.foreign_toplevels.get_mut(&msg.object_id)
+                                {
+                                    entry.pending_title = Some(title.to_string());
+                                }
+                            }
+                            ext_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
+                                if let Some(entry) = self.foreign_toplevels.get_mut(&msg.object_id)
+                                {
+                                    entry.pending_app_id = Some(app_id.to_string());
+                                }
+                            }
+                            ext_foreign_toplevel_handle_v1::Event::Identifier { identifier } => {
+                                if let Some(entry) = self.foreign_toplevels.get_mut(&msg.object_id)
+                                {
+                                    entry.pending_identifier = Some(identifier.to_string());
+                                }
+                            }
+                            ext_foreign_toplevel_handle_v1::Event::Done => {
+                                if let Some(entry) = self.foreign_toplevels.get_mut(&msg.object_id)
+                                {
+                                    if let Some(id) = entry.pending_identifier.take() {
+                                        if !entry.info.identifier.is_empty()
+                                            && self
+                                                .toplevel_by_identifier
+                                                .get(&entry.info.identifier)
+                                                == Some(&msg.object_id)
+                                        {
+                                            self.toplevel_by_identifier
+                                                .remove(&entry.info.identifier);
+                                        }
+                                        if !id.is_empty() {
+                                            self.toplevel_by_identifier
+                                                .insert(id.clone(), msg.object_id);
+                                        }
+                                        entry.info.identifier = id;
+                                    }
+                                    if let Some(title) = entry.pending_title.take() {
+                                        entry.info.title = title;
+                                    }
+                                    if let Some(app_id) = entry.pending_app_id.take() {
+                                        entry.info.app_id = app_id;
+                                    }
+                                    events.push(ShellEvent::ToplevelUpdated(entry.info.clone()));
+                                }
+                            }
+                            ext_foreign_toplevel_handle_v1::Event::Closed => {
+                                let identifier = if let Some(entry) =
+                                    self.foreign_toplevels.remove(&msg.object_id)
+                                {
+                                    let id = if !entry.info.identifier.is_empty() {
+                                        entry.info.identifier
+                                    } else {
+                                        entry.pending_identifier.unwrap_or_default()
+                                    };
+                                    if !id.is_empty()
+                                        && self.toplevel_by_identifier.get(&id)
+                                            == Some(&msg.object_id)
+                                    {
+                                        self.toplevel_by_identifier.remove(&id);
+                                    }
+                                    id
+                                } else {
+                                    String::new()
+                                };
+                                self.socket
+                                    .send(ext_foreign_toplevel_handle_v1::destroy(msg.object_id));
+                                self.objects.remove(&msg.object_id);
+                                events.push(ShellEvent::ToplevelClosed {
+                                    handle_id: msg.object_id,
+                                    identifier,
+                                });
+                            }
+                        }
+                    }
+                }
+                ObjectKind::ImageCopyCaptureSession => {
+                    if let Some(evt) =
+                        ext_image_copy_capture_session_v1::decode(msg.opcode, &msg.payload)?
+                    {
+                        match evt {
+                            ext_image_copy_capture_session_v1::Event::BufferSize {
+                                width,
+                                height,
+                            } => {
+                                let entry = self
+                                    .pending_capture_constraints
+                                    .entry(msg.object_id)
+                                    .or_default();
+                                entry.width = width;
+                                entry.height = height;
+                            }
+                            ext_image_copy_capture_session_v1::Event::ShmFormat { format } => {
+                                let entry = self
+                                    .pending_capture_constraints
+                                    .entry(msg.object_id)
+                                    .or_default();
+                                if !entry.shm_formats.contains(&format) {
+                                    entry.shm_formats.push(format);
+                                }
+                            }
+                            ext_image_copy_capture_session_v1::Event::DmabufDevice { .. }
+                            | ext_image_copy_capture_session_v1::Event::DmabufFormat { .. } => {}
+                            ext_image_copy_capture_session_v1::Event::Done => {
+                                let constraints = self
+                                    .pending_capture_constraints
+                                    .remove(&msg.object_id)
+                                    .unwrap_or_default();
+                                events.push(ShellEvent::CaptureConstraints {
+                                    session_id: msg.object_id,
+                                    constraints,
+                                });
+                            }
+                            ext_image_copy_capture_session_v1::Event::Stopped => {
+                                self.pending_capture_constraints.remove(&msg.object_id);
+                                events.push(ShellEvent::CaptureSessionStopped {
+                                    session_id: msg.object_id,
+                                });
+                            }
+                        }
+                    }
+                }
+                ObjectKind::ImageCopyCaptureFrame => {
+                    if let Some(evt) =
+                        ext_image_copy_capture_frame_v1::decode(msg.opcode, &msg.payload)?
+                    {
+                        match evt {
+                            ext_image_copy_capture_frame_v1::Event::Transform { .. }
+                            | ext_image_copy_capture_frame_v1::Event::Damage { .. }
+                            | ext_image_copy_capture_frame_v1::Event::PresentationTime { .. } => {}
+                            ext_image_copy_capture_frame_v1::Event::Ready => {
+                                events.push(ShellEvent::CaptureFrameReady {
+                                    frame_id: msg.object_id,
+                                });
+                            }
+                            ext_image_copy_capture_frame_v1::Event::Failed { reason } => {
+                                events.push(ShellEvent::CaptureFrameFailed {
+                                    frame_id: msg.object_id,
+                                    reason,
+                                });
+                            }
+                        }
+                    }
+                }
+                ObjectKind::Compositor
+                | ObjectKind::CursorShapeManager
+                | ObjectKind::CursorShapeDevice
+                | ObjectKind::FractionalScaleManager
+                | ObjectKind::Viewporter
+                | ObjectKind::Viewport
+                | ObjectKind::LayerShell
+                | ObjectKind::SessionLockManager
+                | ObjectKind::ForeignToplevelCaptureSourceManager
+                | ObjectKind::ImageCaptureSource
+                | ObjectKind::ImageCopyCaptureManager => {}
+            }
+        }
+
+        Ok(events)
+    }
+
+    fn bind_global(&mut self, registry_id: u32, name: u32, interface: &str, version: u32) {
+        match interface {
+            proto::wl_compositor::INTERFACE if self.compositor_id.is_none() => {
+                let id = self.socket.alloc_id();
+                let bind_ver = version.min(4);
+                self.objects.insert(id, ObjectKind::Compositor);
+                self.socket
+                    .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+                self.compositor_id = Some(id);
+            }
+            wl_shm::INTERFACE if self.shm_id.is_none() => {
+                let id = self.socket.alloc_id();
+                let bind_ver = version.min(1);
+                self.objects.insert(id, ObjectKind::Shm);
+                self.socket
+                    .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+                self.shm_id = Some(id);
+            }
+            wl_output::INTERFACE => {
+                let id = self.socket.alloc_id();
+                let bind_ver = version.min(4);
+                self.objects.insert(id, ObjectKind::Output);
+                self.output_versions.insert(id, bind_ver);
+                self.outputs.push(OutputInfo {
+                    global_name: name,
+                    wl_output_id: id,
+                    name: None,
+                    width: 0,
+                    height: 0,
+                    scale: 1,
+                });
+                self.socket
+                    .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+            }
+            wl_seat::INTERFACE if self.seat_id.is_none() => {
+                let id = self.socket.alloc_id();
+                let bind_ver = version.min(5);
+                self.objects.insert(id, ObjectKind::Seat);
+                self.socket
+                    .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+                self.seat_id = Some(id);
+            }
+            wp_cursor_shape_manager_v1::INTERFACE if self.cursor_shape_manager_id.is_none() => {
+                let id = self.socket.alloc_id();
+                let bind_ver = version.min(1);
+                self.objects.insert(id, ObjectKind::CursorShapeManager);
+                self.socket
+                    .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+                self.cursor_shape_manager_id = Some(id);
+                if let (Some(ptr_id), None) = (self.pointer_id, self.cursor_shape_device_id) {
+                    let dev_id = self.socket.alloc_id();
+                    self.objects.insert(dev_id, ObjectKind::CursorShapeDevice);
+                    self.socket
+                        .send(wp_cursor_shape_manager_v1::get_pointer(id, dev_id, ptr_id));
+                    self.cursor_shape_device_id = Some(dev_id);
+                }
+            }
+            wp_fractional_scale_manager_v1::INTERFACE
+                if self.fractional_scale_manager_id.is_none() =>
+            {
+                let id = self.socket.alloc_id();
+                let bind_ver = version.min(1);
+                self.objects.insert(id, ObjectKind::FractionalScaleManager);
+                self.socket
+                    .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+                self.fractional_scale_manager_id = Some(id);
+            }
+            wp_viewporter::INTERFACE if self.viewporter_id.is_none() => {
+                let id = self.socket.alloc_id();
+                let bind_ver = version.min(1);
+                self.objects.insert(id, ObjectKind::Viewporter);
+                self.socket
+                    .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+                self.viewporter_id = Some(id);
+            }
+            zwlr_layer_shell_v1::INTERFACE if self.layer_shell_id.is_none() => {
+                let id = self.socket.alloc_id();
+                let bind_ver = version.min(4);
+                self.objects.insert(id, ObjectKind::LayerShell);
+                self.socket
+                    .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+                self.layer_shell_id = Some(id);
+                self.layer_shell_version = bind_ver;
+            }
+            ext_session_lock_manager_v1::INTERFACE if self.session_lock_manager_id.is_none() => {
+                let id = self.socket.alloc_id();
+                let bind_ver = version.min(1);
+                self.objects.insert(id, ObjectKind::SessionLockManager);
+                self.socket
+                    .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+                self.session_lock_manager_id = Some(id);
+            }
+            zwp_linux_dmabuf_v1::INTERFACE if self.dmabuf_id.is_none() && version >= 4 => {
+                let id = self.socket.alloc_id();
+                let bind_ver = version.min(6);
+                self.objects.insert(id, ObjectKind::LinuxDmabuf);
+                self.socket
+                    .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+                self.dmabuf_id = Some(id);
+
+                let fb_id = self.socket.alloc_id();
+                self.objects.insert(fb_id, ObjectKind::LinuxDmabufFeedback);
+                self.socket
+                    .send(zwp_linux_dmabuf_v1::get_default_feedback(id, fb_id));
+                self.dmabuf_feedback_id = Some(fb_id);
+            }
+            ext_foreign_toplevel_list_v1::INTERFACE if self.foreign_toplevel_list_id.is_none() => {
+                let id = self.socket.alloc_id();
+                let bind_ver = version.min(1);
+                self.objects.insert(id, ObjectKind::ForeignToplevelList);
+                self.socket
+                    .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+                self.foreign_toplevel_list_id = Some(id);
+            }
+            ext_foreign_toplevel_image_capture_source_manager_v1::INTERFACE
+                if self.foreign_toplevel_source_manager_id.is_none() =>
+            {
+                let id = self.socket.alloc_id();
+                let bind_ver = version.min(1);
+                self.objects
+                    .insert(id, ObjectKind::ForeignToplevelCaptureSourceManager);
+                self.socket
+                    .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+                self.foreign_toplevel_source_manager_id = Some(id);
+            }
+            ext_image_copy_capture_manager_v1::INTERFACE
+                if self.image_copy_capture_manager_id.is_none() =>
+            {
+                let id = self.socket.alloc_id();
+                let bind_ver = version.min(1);
+                self.objects.insert(id, ObjectKind::ImageCopyCaptureManager);
+                self.socket
+                    .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+                self.image_copy_capture_manager_id = Some(id);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_seat_capabilities(&mut self, seat_id: u32, caps: SeatCapabilities) {
+        if caps.contains(SeatCapabilities::POINTER) && self.pointer_id.is_none() {
+            let ptr_id = self.socket.alloc_id();
+            self.objects.insert(ptr_id, ObjectKind::Pointer);
+            self.socket.send(wl_seat::get_pointer(seat_id, ptr_id));
+            self.pointer_id = Some(ptr_id);
+
+            if let (Some(mgr_id), None) =
+                (self.cursor_shape_manager_id, self.cursor_shape_device_id)
+            {
+                let dev_id = self.socket.alloc_id();
+                self.objects.insert(dev_id, ObjectKind::CursorShapeDevice);
+                self.socket
+                    .send(wp_cursor_shape_manager_v1::get_pointer(mgr_id, dev_id, ptr_id));
+                self.cursor_shape_device_id = Some(dev_id);
+            }
+        }
+
+        if caps.contains(SeatCapabilities::KEYBOARD) && self.keyboard_id.is_none() {
+            let kb_id = self.socket.alloc_id();
+            self.objects.insert(kb_id, ObjectKind::Keyboard);
+            self.socket.send(wl_seat::get_keyboard(seat_id, kb_id));
+            self.keyboard_id = Some(kb_id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::wayland::wire::{MsgBuilder, MsgReader},
+        nix::sys::memfd::{memfd_create, MFdFlags},
+        std::{ffi::CStr, os::unix::net::UnixStream},
+    };
+
+    fn send_evt(server: &mut WaylandSocket, msg: crate::wayland::wire::EncodedMessage) {
+        server.send(msg);
+        server.flush().unwrap();
+    }
+
+    fn evt_global(
+        registry_id: u32,
+        name: u32,
+        iface: &str,
+        version: u32,
+    ) -> crate::wayland::wire::EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(name).str(iface).u32(version);
+        b.finish(registry_id, wl_registry::evt::GLOBAL)
+    }
+
+    fn evt_callback_done(cb_id: u32) -> crate::wayland::wire::EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(0);
+        b.finish(cb_id, wl_callback::evt::DONE)
+    }
+
+    #[test]
+    fn client_two_roundtrip_startup_handles_non_xkb_keymap_unknown_opcode_and_zero_scale() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut server = WaylandSocket::from_stream(server_stream);
+
+            // Wait for get_registry + sync #1
+            let mut registry_id = None;
+            let mut sync1_id = None;
+            while registry_id.is_none() || sync1_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::GET_REGISTRY {
+                        let mut r = MsgReader::new(&m.payload);
+                        registry_id = Some(r.u32().unwrap());
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        let mut r = MsgReader::new(&m.payload);
+                        sync1_id = Some(r.u32().unwrap());
+                    }
+                }
+            }
+            let registry_id = registry_id.unwrap();
+            let sync1_id = sync1_id.unwrap();
+
+            // Advertise globals
+            send_evt(&mut server, evt_global(registry_id, 1, "wl_compositor", 4));
+            send_evt(&mut server, evt_global(registry_id, 2, "wl_shm", 1));
+            send_evt(&mut server, evt_global(registry_id, 3, "wl_output", 4));
+            send_evt(&mut server, evt_global(registry_id, 4, "wl_seat", 5));
+            send_evt(&mut server, evt_global(registry_id, 5, "wp_viewporter", 1));
+            send_evt(&mut server, evt_global(registry_id, 6, "wp_fractional_scale_manager_v1", 1));
+            send_evt(&mut server, evt_global(registry_id, 7, "zwlr_layer_shell_v1", 4));
+            send_evt(&mut server, evt_callback_done(sync1_id));
+
+            // Read binds + sync #2
+            let mut output_id = None;
+            let mut seat_id = None;
+            let mut sync2_id = None;
+            while sync2_id.is_none() || output_id.is_none() || seat_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == registry_id && m.opcode == wl_registry::req::BIND {
+                        let mut r = MsgReader::new(&m.payload);
+                        let _name = r.u32().unwrap();
+                        let iface = r.str().unwrap();
+                        let _ver = r.u32().unwrap();
+                        let new_id = r.u32().unwrap();
+                        if iface == "wl_output" {
+                            output_id = Some(new_id);
+                        } else if iface == "wl_seat" {
+                            seat_id = Some(new_id);
+                        }
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        let mut r = MsgReader::new(&m.payload);
+                        sync2_id = Some(r.u32().unwrap());
+                    }
+                }
+            }
+            let output_id = output_id.unwrap();
+            let seat_id = seat_id.unwrap();
+            let sync2_id = sync2_id.unwrap();
+
+            // Send output v4 metadata + seat capabilities
+            let mut m = MsgBuilder::new();
+            m.u32(proto::OutputModeFlags::CURRENT.bits())
+                .i32(1920)
+                .i32(1080)
+                .i32(60000);
+            send_evt(&mut server, m.finish(output_id, wl_output::evt::MODE));
+
+            let mut m = MsgBuilder::new();
+            m.str("eDP-1");
+            send_evt(&mut server, m.finish(output_id, wl_output::evt::NAME));
+
+            send_evt(&mut server, MsgBuilder::new().finish(output_id, wl_output::evt::DONE));
+
+            let mut m = MsgBuilder::new();
+            m.u32(SeatCapabilities::KEYBOARD.bits());
+            send_evt(&mut server, m.finish(seat_id, wl_seat::evt::CAPABILITIES));
+            send_evt(&mut server, evt_callback_done(sync2_id));
+
+            // Wait for wl_seat.get_keyboard
+            let mut kb_id = None;
+            while kb_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == seat_id && m.opcode == wl_seat::req::GET_KEYBOARD {
+                        let mut r = MsgReader::new(&m.payload);
+                        kb_id = Some(r.u32().unwrap());
+                    }
+                }
+            }
+            let kb_id = kb_id.unwrap();
+
+            // Send NO_KEYMAP (format = 0) WITH an fd, followed by a key event, plus an unknown opcode on kb_id.
+            let dummy_fd = memfd_create(
+                CStr::from_bytes_with_nul(b"nokeymap\0").unwrap(),
+                MFdFlags::MFD_CLOEXEC,
+            )
+            .unwrap();
+            let mut km = MsgBuilder::new();
+            km.u32(wl_keyboard::KEYMAP_FORMAT_NO_KEYMAP);
+            km.fd(&dummy_fd).unwrap();
+            km.u32(0);
+            send_evt(&mut server, km.finish(kb_id, wl_keyboard::evt::KEYMAP));
+
+            let mut key = MsgBuilder::new();
+            key.u32(1).u32(10).u32(30).u32(wl_keyboard::KEY_PRESSED);
+            send_evt(&mut server, key.finish(kb_id, wl_keyboard::evt::KEY));
+
+            // Unknown opcode 99 on known object kb_id must be ignored cleanly.
+            send_evt(&mut server, MsgBuilder::new().finish(kb_id, 99));
+
+            server
+        });
+
+        let mut client =
+            WaylandClient::connect_with_socket(WaylandSocket::from_stream(client_stream)).unwrap();
+        assert_eq!(client.outputs().len(), 1);
+        assert_eq!(client.outputs()[0].name.as_deref(), Some("eDP-1"));
+        assert_eq!(client.outputs()[0].width, 1920);
+        assert_eq!(client.outputs()[0].height, 1080);
+
+        let ids = client
+            .create_layer_surface(
+                Some(client.outputs()[0].wl_output_id),
+                zwlr_layer_shell_v1::LAYER_TOP,
+                "tema-shell-bar",
+                0,
+                38,
+                Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+                38,
+                zwlr_layer_surface_v1::KB_ON_DEMAND,
+            )
+            .unwrap();
+
+        // Defensive note 3: scale_120 == 0 must clamp physical (w, h) to >= 1.
+        let buf = client
+            .ack_and_present_solid(&ids, Some(1), 1920, 38, 0, Rgba::rgb(0x14, 0x19, 0x23))
+            .unwrap();
+        assert_eq!(buf.width, 1);
+        assert_eq!(buf.height, 1);
+
+        client.flush().unwrap();
+
+        let _server = server_thread.join().unwrap();
+        let events = client.dispatch_pending().unwrap();
+        assert!(client.socket.inbound_fds_mut().is_empty());
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, ShellEvent::Key { pressed: true, .. })));
+    }
+
+    #[test]
+    fn client_decodes_v4_and_v6_dmabuf_feedback_tables() {
+        use {
+            nix::fcntl::{fcntl, FcntlArg, SealFlag},
+            std::{fs::File, io::Write},
+        };
+
+        fn build_sealed_format_table(entries: &[(u32, u64)]) -> (OwnedFd, u32) {
+            let fd = memfd_create(
+                CStr::from_bytes_with_nul(b"dmabuf-fmt-tbl\0").unwrap(),
+                MFdFlags::MFD_CLOEXEC | MFdFlags::MFD_ALLOW_SEALING,
+            )
+            .unwrap();
+            let mut bytes = Vec::with_capacity(entries.len() * 16);
+            for &(fourcc, modifier) in entries {
+                bytes.extend_from_slice(&fourcc.to_ne_bytes());
+                bytes.extend_from_slice(&0u32.to_ne_bytes());
+                bytes.extend_from_slice(&modifier.to_ne_bytes());
+            }
+            let size = u32::try_from(bytes.len()).unwrap();
+            let mut file = File::from(fd);
+            file.write_all(&bytes).unwrap();
+            let fd = OwnedFd::from(file);
+            fcntl(
+                &fd,
+                FcntlArg::F_ADD_SEALS(
+                    SealFlag::F_SEAL_SHRINK | SealFlag::F_SEAL_GROW | SealFlag::F_SEAL_WRITE,
+                ),
+            )
+            .unwrap();
+            (fd, size)
+        }
+
+        fn indices_bytes(indices: &[u16]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(indices.len() * 2);
+            for &i in indices {
+                out.extend_from_slice(&i.to_ne_bytes());
+            }
+            out
+        }
+
+        let entries = [
+            (proto::DRM_FORMAT_ARGB8888, 0x0200_0000_0000_0001u64),
+            (proto::DRM_FORMAT_ARGB8888, proto::DRM_FORMAT_MOD_LINEAR),
+            (proto::DRM_FORMAT_XRGB8888, proto::DRM_FORMAT_MOD_LINEAR),
+            (proto::DRM_FORMAT_ARGB8888, 0x0100_0000_0000_0002u64),
+        ];
+
+        let dev_main: libc::dev_t = 0xE280;
+        let dev_scanout: libc::dev_t = 0xE200;
+        let dev_sampling: libc::dev_t = 0xE281;
+
+        // 1. Test v4 feedback (with main_device) and v6 feedback (scanout first, sampling second,
+        //    without main_device, and omitting format_table on the second round).
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            let mut server = WaylandSocket::from_stream(server_stream);
+
+            let mut registry_id = None;
+            let mut sync1_id = None;
+            while registry_id.is_none() || sync1_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::GET_REGISTRY {
+                        registry_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync1_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let registry_id = registry_id.unwrap();
+            let sync1_id = sync1_id.unwrap();
+
+            send_evt(&mut server, evt_global(registry_id, 1, "wl_compositor", 4));
+            send_evt(&mut server, evt_global(registry_id, 2, "wl_shm", 1));
+            send_evt(&mut server, evt_global(registry_id, 3, "zwlr_layer_shell_v1", 4));
+            send_evt(&mut server, evt_global(registry_id, 4, "wp_viewporter", 1));
+            send_evt(&mut server, evt_global(registry_id, 5, "zwp_linux_dmabuf_v1", 6));
+            send_evt(&mut server, evt_callback_done(sync1_id));
+
+            let mut dmabuf_id = None;
+            let mut feedback_id = None;
+            let mut sync2_id = None;
+            while sync2_id.is_none() || dmabuf_id.is_none() || feedback_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == registry_id && m.opcode == wl_registry::req::BIND {
+                        let mut r = MsgReader::new(&m.payload);
+                        let _name = r.u32().unwrap();
+                        let iface = r.str().unwrap();
+                        let bind_ver = r.u32().unwrap();
+                        let new_id = r.u32().unwrap();
+                        if iface == "zwp_linux_dmabuf_v1" {
+                            assert_eq!(bind_ver, 6);
+                            dmabuf_id = Some(new_id);
+                        }
+                    } else if Some(m.object_id) == dmabuf_id
+                        && m.opcode == zwp_linux_dmabuf_v1::req::GET_DEFAULT_FEEDBACK
+                    {
+                        feedback_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync2_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let feedback_id = feedback_id.unwrap();
+            let sync2_id = sync2_id.unwrap();
+
+            // Round 1 (v4-style): format_table + main_device + one tranche + done.
+            let (table_fd, table_size) = build_sealed_format_table(&entries);
+            let mut m = MsgBuilder::new();
+            m.fd(&table_fd).unwrap();
+            m.u32(table_size);
+            send_evt(
+                &mut server,
+                m.finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::FORMAT_TABLE),
+            );
+
+            let mut m = MsgBuilder::new();
+            m.array(&dev_main.to_ne_bytes());
+            send_evt(
+                &mut server,
+                m.finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::MAIN_DEVICE),
+            );
+
+            let mut m = MsgBuilder::new();
+            m.array(&dev_main.to_ne_bytes());
+            send_evt(
+                &mut server,
+                m.finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_TARGET_DEVICE),
+            );
+
+            let mut m = MsgBuilder::new();
+            m.u32(zwp_linux_dmabuf_feedback_v1::TRANCHE_FLAG_SCANOUT);
+            send_evt(
+                &mut server,
+                m.finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_FLAGS),
+            );
+
+            let mut m = MsgBuilder::new();
+            m.array(&indices_bytes(&[0, 2]));
+            send_evt(
+                &mut server,
+                m.finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_FORMATS),
+            );
+
+            send_evt(
+                &mut server,
+                MsgBuilder::new()
+                    .finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_DONE),
+            );
+            send_evt(
+                &mut server,
+                MsgBuilder::new().finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::DONE),
+            );
+            send_evt(&mut server, evt_callback_done(sync2_id));
+
+            // Wait until client creates a surface (so v4 round is guaranteed to be observed first),
+            // then send Round 2 (v6-style): NO format_table (reuses persistent table), NO main_device,
+            // scanout tranche first, sampling tranche second.
+            let mut got_create_surface = false;
+            while !got_create_surface {
+                for m in server.read_messages().unwrap() {
+                    if m.opcode == proto::wl_compositor::req::CREATE_SURFACE {
+                        got_create_surface = true;
+                    }
+                }
+            }
+
+            let mut m = MsgBuilder::new();
+            m.array(&dev_scanout.to_ne_bytes());
+            send_evt(
+                &mut server,
+                m.finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_TARGET_DEVICE),
+            );
+            let mut m = MsgBuilder::new();
+            m.u32(zwp_linux_dmabuf_feedback_v1::TRANCHE_FLAG_SCANOUT);
+            send_evt(
+                &mut server,
+                m.finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_FLAGS),
+            );
+            let mut m = MsgBuilder::new();
+            m.array(&indices_bytes(&[3]));
+            send_evt(
+                &mut server,
+                m.finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_FORMATS),
+            );
+            send_evt(
+                &mut server,
+                MsgBuilder::new()
+                    .finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_DONE),
+            );
+
+            let mut m = MsgBuilder::new();
+            m.array(&dev_sampling.to_ne_bytes());
+            send_evt(
+                &mut server,
+                m.finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_TARGET_DEVICE),
+            );
+            let mut m = MsgBuilder::new();
+            m.u32(zwp_linux_dmabuf_feedback_v1::TRANCHE_FLAG_SAMPLING);
+            send_evt(
+                &mut server,
+                m.finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_FLAGS),
+            );
+            let mut m = MsgBuilder::new();
+            m.array(&indices_bytes(&[0, 1, 0, 2]));
+            send_evt(
+                &mut server,
+                m.finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_FORMATS),
+            );
+            send_evt(
+                &mut server,
+                MsgBuilder::new()
+                    .finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_DONE),
+            );
+            send_evt(
+                &mut server,
+                MsgBuilder::new().finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::DONE),
+            );
+
+            server
+        });
+
+        let mut client =
+            WaylandClient::connect_with_socket(WaylandSocket::from_stream(client_stream)).unwrap();
+
+        // Check v4 round received during connect()
+        let v4_fb = client.dmabuf_feedback().unwrap();
+        assert_eq!(v4_fb.main_device, Some(dev_main));
+        assert_eq!(v4_fb.render_device(), Some(dev_main));
+        assert_eq!(v4_fb.modifiers_for(proto::DRM_FORMAT_ARGB8888), vec![0x0200_0000_0000_0001]);
+
+        let ids = client
+            .create_layer_surface(
+                None,
+                zwlr_layer_shell_v1::LAYER_TOP,
+                "tema-shell-bar",
+                0,
+                38,
+                Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+                38,
+                zwlr_layer_surface_v1::KB_NONE,
+            )
+            .unwrap();
+        client.flush().unwrap();
+
+        let mut server = server_thread.join().unwrap();
+
+        // Dispatch v6 round (sent after create_surface)
+        client.dispatch_pending().unwrap();
+        let v6_fb = client.dmabuf_feedback().unwrap();
+        assert_eq!(v6_fb.main_device, None);
+        assert_eq!(v6_fb.tranches.len(), 2);
+        assert_eq!(v6_fb.render_device(), Some(dev_sampling));
+        assert_eq!(
+            v6_fb.modifiers_for(proto::DRM_FORMAT_ARGB8888),
+            vec![0x0200_0000_0000_0001, proto::DRM_FORMAT_MOD_LINEAR, 0x0100_0000_0000_0002,]
+        );
+
+        // Verify import_dmabuf_buffer & present_buffer wire output
+        let plane_fd = memfd_create(
+            CStr::from_bytes_with_nul(b"dmabuf-plane\0").unwrap(),
+            MFdFlags::MFD_CLOEXEC,
+        )
+        .unwrap();
+        let buf_id = client
+            .import_dmabuf_buffer(
+                1920,
+                38,
+                proto::DRM_FORMAT_ARGB8888,
+                proto::DRM_FORMAT_MOD_LINEAR,
+                &[DmabufPlaneDesc { fd: plane_fd, offset: 0, stride: 1920 * 4 }],
+            )
+            .unwrap();
+        client.present_buffer(&ids, Some(77), buf_id, 1280, 25, 1920, 38);
+        client.flush().unwrap();
+
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs
+            .iter()
+            .any(|m| m.opcode == zwp_linux_buffer_params_v1::req::CREATE_IMMED));
+        assert!(msgs
+            .iter()
+            .any(|m| m.object_id == ids.surface_id && m.opcode == wl_surface::req::COMMIT));
+
+        // Out-of-bounds u16 index in tranche_formats must return Err without panicking.
+        let feedback_id = client.dmabuf_feedback_id.unwrap();
+        let mut oob = MsgBuilder::new();
+        oob.array(&indices_bytes(&[999]));
+        send_evt(
+            &mut server,
+            oob.finish(feedback_id, zwp_linux_dmabuf_feedback_v1::evt::TRANCHE_FORMATS),
+        );
+        assert!(client.dispatch_pending().is_err());
+
+        // Safety checks: truncated format_table fd and invalid dev_t length must fail cleanly.
+        let trunc_fd = memfd_create(
+            CStr::from_bytes_with_nul(b"dmabuf-trunc\0").unwrap(),
+            MFdFlags::MFD_CLOEXEC,
+        )
+        .unwrap();
+        assert!(decode_dmabuf_format_table(trunc_fd, 16).is_err());
+        assert!(decode_dev_t(&[1, 2, 3]).is_err());
+    }
+
+    #[test]
+    fn client_input_region_margins_and_destroy_layer_surface() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut server = WaylandSocket::from_stream(server_stream);
+
+            let mut registry_id = None;
+            let mut sync1_id = None;
+            while registry_id.is_none() || sync1_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::GET_REGISTRY {
+                        registry_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync1_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let registry_id = registry_id.unwrap();
+            let sync1_id = sync1_id.unwrap();
+
+            send_evt(&mut server, evt_global(registry_id, 1, "wl_compositor", 4));
+            send_evt(&mut server, evt_global(registry_id, 2, "wl_shm", 1));
+            send_evt(&mut server, evt_global(registry_id, 3, "wl_seat", 5));
+            send_evt(&mut server, evt_global(registry_id, 4, "wp_viewporter", 1));
+            send_evt(&mut server, evt_global(registry_id, 5, "wp_fractional_scale_manager_v1", 1));
+            send_evt(&mut server, evt_global(registry_id, 6, "zwlr_layer_shell_v1", 4));
+            send_evt(&mut server, evt_callback_done(sync1_id));
+
+            let mut compositor_id = None;
+            let mut seat_id = None;
+            let mut sync2_id = None;
+            while sync2_id.is_none() || compositor_id.is_none() || seat_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == registry_id && m.opcode == wl_registry::req::BIND {
+                        let mut r = MsgReader::new(&m.payload);
+                        let _name = r.u32().unwrap();
+                        let iface = r.str().unwrap();
+                        let _ver = r.u32().unwrap();
+                        let new_id = r.u32().unwrap();
+                        if iface == "wl_compositor" {
+                            compositor_id = Some(new_id);
+                        } else if iface == "wl_seat" {
+                            seat_id = Some(new_id);
+                        }
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync2_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let compositor_id = compositor_id.unwrap();
+            let seat_id = seat_id.unwrap();
+            let sync2_id = sync2_id.unwrap();
+
+            let mut m = MsgBuilder::new();
+            m.u32(SeatCapabilities::POINTER.bits());
+            send_evt(&mut server, m.finish(seat_id, wl_seat::evt::CAPABILITIES));
+            send_evt(&mut server, evt_callback_done(sync2_id));
+
+            (server, compositor_id, seat_id)
+        });
+
+        let mut client =
+            WaylandClient::connect_with_socket(WaylandSocket::from_stream(client_stream)).unwrap();
+        let (mut server, compositor_id, seat_id) = server_thread.join().unwrap();
+
+        let ids = client
+            .create_layer_surface(
+                None,
+                zwlr_layer_shell_v1::LAYER_OVERLAY,
+                "tema-shell-backdrop",
+                0,
+                0,
+                Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+                -1,
+                zwlr_layer_surface_v1::KB_ON_DEMAND,
+            )
+            .unwrap();
+        assert!(ids.viewport_id.is_some());
+        assert!(ids.fractional_scale_id.is_some());
+        client.flush().unwrap();
+        let initial_msgs = server.read_messages().unwrap();
+        let ptr_id = initial_msgs
+            .iter()
+            .find(|m| m.object_id == seat_id && m.opcode == wl_seat::req::GET_POINTER)
+            .map(|m| MsgReader::new(&m.payload).u32().unwrap())
+            .unwrap();
+
+        // Simulate pointer enter on this surface to verify destroy_layer_surface clears pointer_surface_id.
+        let mut enter = MsgBuilder::new();
+        enter.u32(10).u32(ids.surface_id).i32(0).i32(0);
+        send_evt(&mut server, enter.finish(ptr_id, wl_pointer::evt::ENTER));
+        client.dispatch_pending().unwrap();
+        assert_eq!(client.pointer_surface_id, Some(ids.surface_id));
+
+        // 1. Empty input region (click-through)
+        client.set_input_region(ids.surface_id, &[]);
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0].object_id, compositor_id);
+        assert_eq!(msgs[0].opcode, proto::wl_compositor::req::CREATE_REGION);
+        let region_empty = MsgReader::new(&msgs[0].payload).u32().unwrap();
+        assert_eq!(msgs[1].object_id, ids.surface_id);
+        assert_eq!(msgs[1].opcode, wl_surface::req::SET_INPUT_REGION);
+        assert_eq!(MsgReader::new(&msgs[1].payload).u32().unwrap(), region_empty);
+        assert_eq!(msgs[2].object_id, region_empty);
+        assert_eq!(msgs[2].opcode, proto::wl_region::req::DESTROY);
+
+        // 2. Non-empty input region
+        client.set_input_region(ids.surface_id, &[(10, 20, 100, 40), (150, 0, 50, 30)]);
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        assert_eq!(msgs.len(), 5);
+        assert_eq!(msgs[0].object_id, compositor_id);
+        assert_eq!(msgs[0].opcode, proto::wl_compositor::req::CREATE_REGION);
+        let region_rects = MsgReader::new(&msgs[0].payload).u32().unwrap();
+        assert_eq!(msgs[1].object_id, region_rects);
+        assert_eq!(msgs[1].opcode, proto::wl_region::req::ADD);
+        let mut r1 = MsgReader::new(&msgs[1].payload);
+        assert_eq!(
+            (r1.i32().unwrap(), r1.i32().unwrap(), r1.i32().unwrap(), r1.i32().unwrap()),
+            (10, 20, 100, 40)
+        );
+        assert_eq!(msgs[2].object_id, region_rects);
+        assert_eq!(msgs[2].opcode, proto::wl_region::req::ADD);
+        let mut r2 = MsgReader::new(&msgs[2].payload);
+        assert_eq!(
+            (r2.i32().unwrap(), r2.i32().unwrap(), r2.i32().unwrap(), r2.i32().unwrap()),
+            (150, 0, 50, 30)
+        );
+        assert_eq!(msgs[3].object_id, ids.surface_id);
+        assert_eq!(msgs[3].opcode, wl_surface::req::SET_INPUT_REGION);
+        assert_eq!(MsgReader::new(&msgs[3].payload).u32().unwrap(), region_rects);
+        assert_eq!(msgs[4].object_id, region_rects);
+        assert_eq!(msgs[4].opcode, proto::wl_region::req::DESTROY);
+
+        // 3. Layer margins
+        client.set_layer_margins(ids.layer_surface_id, 8, 12, 4, 16);
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].object_id, ids.layer_surface_id);
+        assert_eq!(msgs[0].opcode, zwlr_layer_surface_v1::req::SET_MARGIN);
+        let mut rm = MsgReader::new(&msgs[0].payload);
+        assert_eq!(
+            (rm.i32().unwrap(), rm.i32().unwrap(), rm.i32().unwrap(), rm.i32().unwrap()),
+            (8, 12, 4, 16)
+        );
+
+        // 4. Solid SHM buffer
+        let shm_buf = client
+            .create_solid_shm_buffer(4, 4, Rgba::new(0x10, 0x20, 0x30, 0x00))
+            .unwrap();
+        assert_eq!(shm_buf.width, 4);
+        assert_eq!(shm_buf.height, 4);
+        assert!(!shm_buf.busy);
+        assert_eq!(client.objects.get(&shm_buf.buffer_id), Some(&ObjectKind::Buffer));
+        client.present_buffer(&ids, None, shm_buf.buffer_id, 4, 4, 4, 4);
+        client.destroy_buffer(shm_buf.buffer_id);
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| m.opcode == wl_shm::req::CREATE_POOL));
+        assert!(msgs
+            .iter()
+            .any(|m| m.object_id == ids.surface_id && m.opcode == wl_surface::req::ATTACH));
+        assert!(msgs
+            .iter()
+            .any(|m| m.object_id == shm_buf.buffer_id && m.opcode == wl_buffer::req::DESTROY));
+
+        // 5. Destroy layer surface in exact order: viewport -> fractional_scale -> layer_surface -> surface
+        let vp_id = ids.viewport_id.unwrap();
+        let fs_id = ids.fractional_scale_id.unwrap();
+        client.destroy_layer_surface(&ids);
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!((msgs[0].object_id, msgs[0].opcode), (vp_id, wp_viewport::req::DESTROY));
+        assert_eq!(
+            (msgs[1].object_id, msgs[1].opcode),
+            (fs_id, wp_fractional_scale_v1::req::DESTROY)
+        );
+        assert_eq!(
+            (msgs[2].object_id, msgs[2].opcode),
+            (ids.layer_surface_id, zwlr_layer_surface_v1::req::DESTROY)
+        );
+        assert_eq!((msgs[3].object_id, msgs[3].opcode), (ids.surface_id, wl_surface::req::DESTROY));
+
+        assert!(!client.objects.contains_key(&vp_id));
+        assert!(!client.objects.contains_key(&fs_id));
+        assert!(!client.objects.contains_key(&ids.layer_surface_id));
+        assert!(!client.objects.contains_key(&ids.surface_id));
+        assert_eq!(client.pointer_surface_id, None);
+    }
+
+    #[test]
+    fn client_decodes_wl_pointer_axis_event() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut server = WaylandSocket::from_stream(server_stream);
+
+            let mut registry_id = None;
+            let mut sync1_id = None;
+            while registry_id.is_none() || sync1_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::GET_REGISTRY {
+                        registry_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync1_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let registry_id = registry_id.unwrap();
+            let sync1_id = sync1_id.unwrap();
+
+            send_evt(&mut server, evt_global(registry_id, 1, "wl_compositor", 4));
+            send_evt(&mut server, evt_global(registry_id, 2, "wl_shm", 1));
+            send_evt(&mut server, evt_global(registry_id, 3, "wl_seat", 5));
+            send_evt(&mut server, evt_global(registry_id, 4, "zwlr_layer_shell_v1", 4));
+            send_evt(&mut server, evt_callback_done(sync1_id));
+
+            let mut seat_id = None;
+            let mut sync2_id = None;
+            while sync2_id.is_none() || seat_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == registry_id && m.opcode == wl_registry::req::BIND {
+                        let mut r = MsgReader::new(&m.payload);
+                        let _name = r.u32().unwrap();
+                        let iface = r.str().unwrap();
+                        let _ver = r.u32().unwrap();
+                        let new_id = r.u32().unwrap();
+                        if iface == "wl_seat" {
+                            seat_id = Some(new_id);
+                        }
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync2_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let seat_id = seat_id.unwrap();
+            let sync2_id = sync2_id.unwrap();
+
+            let mut m = MsgBuilder::new();
+            m.u32(SeatCapabilities::POINTER.bits());
+            send_evt(&mut server, m.finish(seat_id, wl_seat::evt::CAPABILITIES));
+            send_evt(&mut server, evt_callback_done(sync2_id));
+
+            (server, seat_id)
+        });
+
+        let mut client =
+            WaylandClient::connect_with_socket(WaylandSocket::from_stream(client_stream)).unwrap();
+        let (mut server, seat_id) = server_thread.join().unwrap();
+
+        let ids = client
+            .create_layer_surface(
+                None,
+                zwlr_layer_shell_v1::LAYER_TOP,
+                "tema-shell-bar",
+                0,
+                32,
+                Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+                32,
+                zwlr_layer_surface_v1::KB_NONE,
+            )
+            .unwrap();
+        client.flush().unwrap();
+
+        let msgs = server.read_messages().unwrap();
+        let ptr_id = msgs
+            .iter()
+            .find(|m| m.object_id == seat_id && m.opcode == wl_seat::req::GET_POINTER)
+            .map(|m| MsgReader::new(&m.payload).u32().unwrap())
+            .unwrap();
+
+        // Axis without an entered surface should not emit PointerAxis.
+        let mut axis_before = MsgBuilder::new();
+        axis_before
+            .u32(1)
+            .u32(wl_pointer::AXIS_VERTICAL_SCROLL)
+            .fixed(3840);
+        send_evt(&mut server, axis_before.finish(ptr_id, wl_pointer::evt::AXIS));
+        let events = client.dispatch_pending().unwrap();
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, ShellEvent::PointerAxis { .. })));
+
+        // Enter surface, then emit vertical scroll axis event.
+        let mut enter = MsgBuilder::new();
+        enter.u32(10).u32(ids.surface_id).fixed(0).fixed(0);
+        send_evt(&mut server, enter.finish(ptr_id, wl_pointer::evt::ENTER));
+
+        let mut axis = MsgBuilder::new();
+        axis.u32(20)
+            .u32(wl_pointer::AXIS_VERTICAL_SCROLL)
+            .fixed(-3840); // -15.0 in 24.8 fixed
+        send_evt(&mut server, axis.finish(ptr_id, wl_pointer::evt::AXIS));
+        send_evt(&mut server, MsgBuilder::new().finish(ptr_id, wl_pointer::evt::FRAME));
+
+        let events = client.dispatch_pending().unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ShellEvent::PointerAxis { surface_id, axis, value }
+                if *surface_id == ids.surface_id
+                    && *axis == wl_pointer::AXIS_VERTICAL_SCROLL
+                    && (*value - (-15.0)).abs() < f64::EPSILON
+        )));
+    }
+
+    #[test]
+    fn client_lock_session_creates_surface_without_early_commit_handles_configure_and_unlocks() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut server = WaylandSocket::from_stream(server_stream);
+
+            let mut registry_id = None;
+            let mut sync1_id = None;
+            while registry_id.is_none() || sync1_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::GET_REGISTRY {
+                        registry_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync1_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let registry_id = registry_id.unwrap();
+            let sync1_id = sync1_id.unwrap();
+
+            send_evt(&mut server, evt_global(registry_id, 1, "wl_compositor", 4));
+            send_evt(&mut server, evt_global(registry_id, 2, "wl_shm", 1));
+            send_evt(&mut server, evt_global(registry_id, 3, "wl_output", 4));
+            send_evt(&mut server, evt_global(registry_id, 4, "wp_viewporter", 1));
+            send_evt(&mut server, evt_global(registry_id, 5, "wp_fractional_scale_manager_v1", 1));
+            send_evt(&mut server, evt_global(registry_id, 6, "zwlr_layer_shell_v1", 4));
+            send_evt(&mut server, evt_global(registry_id, 7, "ext_session_lock_manager_v1", 1));
+            send_evt(&mut server, evt_callback_done(sync1_id));
+
+            let mut output_id = None;
+            let mut lock_mgr_id = None;
+            let mut sync2_id = None;
+            while sync2_id.is_none() || output_id.is_none() || lock_mgr_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == registry_id && m.opcode == wl_registry::req::BIND {
+                        let mut r = MsgReader::new(&m.payload);
+                        let _name = r.u32().unwrap();
+                        let iface = r.str().unwrap();
+                        let _ver = r.u32().unwrap();
+                        let new_id = r.u32().unwrap();
+                        if iface == "wl_output" {
+                            output_id = Some(new_id);
+                        } else if iface == "ext_session_lock_manager_v1" {
+                            lock_mgr_id = Some(new_id);
+                        }
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync2_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let output_id = output_id.unwrap();
+            let lock_mgr_id = lock_mgr_id.unwrap();
+            let sync2_id = sync2_id.unwrap();
+
+            let mut m = MsgBuilder::new();
+            m.u32(proto::OutputModeFlags::CURRENT.bits())
+                .i32(1920)
+                .i32(1080)
+                .i32(60000);
+            send_evt(&mut server, m.finish(output_id, wl_output::evt::MODE));
+            send_evt(&mut server, MsgBuilder::new().finish(output_id, wl_output::evt::DONE));
+            send_evt(&mut server, evt_callback_done(sync2_id));
+
+            (server, lock_mgr_id, output_id)
+        });
+
+        let mut client =
+            WaylandClient::connect_with_socket(WaylandSocket::from_stream(client_stream)).unwrap();
+        let (mut server, lock_mgr_id, output_id) = server_thread.join().unwrap();
+
+        let lock_id = client.lock_session().unwrap();
+        let ids = client.create_lock_surface(lock_id, output_id).unwrap();
+        assert_eq!(ids.output_id, output_id);
+        assert!(ids.viewport_id.is_some());
+        assert!(ids.fractional_scale_id.is_some());
+        client.flush().unwrap();
+
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.object_id == lock_mgr_id
+                && m.opcode == ext_session_lock_manager_v1::req::LOCK
+                && MsgReader::new(&m.payload).u32().unwrap() == lock_id
+        }));
+        assert!(msgs.iter().any(|m| {
+            if m.object_id != lock_id || m.opcode != ext_session_lock_v1::req::GET_LOCK_SURFACE {
+                return false;
+            }
+            let mut r = MsgReader::new(&m.payload);
+            r.u32().unwrap() == ids.lock_surface_id
+                && r.u32().unwrap() == ids.surface_id
+                && r.u32().unwrap() == output_id
+        }));
+        // Critical: NO premature wl_surface::commit before first ack_configure.
+        assert!(!msgs
+            .iter()
+            .any(|m| m.object_id == ids.surface_id && m.opcode == wl_surface::req::COMMIT));
+
+        // Server sends configure + locked.
+        let mut cfg = MsgBuilder::new();
+        cfg.u32(42).u32(1920).u32(1080);
+        send_evt(
+            &mut server,
+            cfg.finish(ids.lock_surface_id, ext_session_lock_surface_v1::evt::CONFIGURE),
+        );
+        send_evt(&mut server, MsgBuilder::new().finish(lock_id, ext_session_lock_v1::evt::LOCKED));
+
+        let events = client.dispatch_pending().unwrap();
+        assert!(events.contains(&ShellEvent::LockSurfaceConfigured {
+            surface_id: ids.surface_id,
+            serial: 42,
+            width: 1920,
+            height: 1080,
+        }));
+        assert!(events.contains(&ShellEvent::SessionLocked));
+
+        // Acknowledge configure and present a solid frame.
+        let buf = client
+            .ack_and_present_lock_solid(
+                &ids,
+                Some(42),
+                1920,
+                1080,
+                120,
+                Rgba::rgb(0x10, 0x15, 0x20),
+            )
+            .unwrap();
+        client.flush().unwrap();
+
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.object_id == ids.lock_surface_id
+                && m.opcode == ext_session_lock_surface_v1::req::ACK_CONFIGURE
+                && MsgReader::new(&m.payload).u32().unwrap() == 42
+        }));
+        assert!(msgs
+            .iter()
+            .any(|m| m.object_id == ids.surface_id && m.opcode == wl_surface::req::ATTACH));
+        assert!(msgs
+            .iter()
+            .any(|m| m.object_id == ids.surface_id && m.opcode == wl_surface::req::COMMIT));
+
+        // Destroy buffer, lock surface, unlock_and_destroy, then roundtrip_sync.
+        client.destroy_buffer(buf.buffer_id);
+        client.destroy_lock_surface(&ids);
+        client.unlock_and_destroy_lock(lock_id);
+
+        let sync_responder = std::thread::spawn(move || {
+            let mut sync_cb = None;
+            let mut saw_unlock = false;
+            while sync_cb.is_none() || !saw_unlock {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == lock_id
+                        && m.opcode == ext_session_lock_v1::req::UNLOCK_AND_DESTROY
+                    {
+                        saw_unlock = true;
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync_cb = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            send_evt(&mut server, evt_callback_done(sync_cb.unwrap()));
+            server
+        });
+
+        client.roundtrip_sync().unwrap();
+        let _server = sync_responder.join().unwrap();
+
+        assert!(!client.objects.contains_key(&ids.lock_surface_id));
+        assert!(!client.objects.contains_key(&ids.surface_id));
+        assert!(!client.objects.contains_key(&lock_id));
+    }
+
+    #[test]
+    fn client_tracks_foreign_toplevel_identifier_and_capture_session() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+
+        let server_handle_id: u32 = 0xff00_0001;
+        let server_thread = std::thread::spawn(move || {
+            let mut server = WaylandSocket::from_stream(server_stream);
+
+            let mut registry_id = None;
+            let mut sync1_id = None;
+            while registry_id.is_none() || sync1_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::GET_REGISTRY {
+                        registry_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync1_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let registry_id = registry_id.unwrap();
+            let sync1_id = sync1_id.unwrap();
+
+            send_evt(&mut server, evt_global(registry_id, 1, "wl_compositor", 4));
+            send_evt(&mut server, evt_global(registry_id, 2, "wl_shm", 1));
+            send_evt(&mut server, evt_global(registry_id, 3, "zwlr_layer_shell_v1", 4));
+            send_evt(&mut server, evt_global(registry_id, 4, "ext_foreign_toplevel_list_v1", 1));
+            send_evt(
+                &mut server,
+                evt_global(
+                    registry_id,
+                    5,
+                    "ext_foreign_toplevel_image_capture_source_manager_v1",
+                    1,
+                ),
+            );
+            send_evt(
+                &mut server,
+                evt_global(registry_id, 6, "ext_image_copy_capture_manager_v1", 1),
+            );
+            send_evt(&mut server, evt_callback_done(sync1_id));
+
+            let mut list_id = None;
+            let mut src_mgr_id = None;
+            let mut cap_mgr_id = None;
+            let mut sync2_id = None;
+            while sync2_id.is_none()
+                || list_id.is_none()
+                || src_mgr_id.is_none()
+                || cap_mgr_id.is_none()
+            {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == registry_id && m.opcode == wl_registry::req::BIND {
+                        let mut r = MsgReader::new(&m.payload);
+                        let _name = r.u32().unwrap();
+                        let iface = r.str().unwrap();
+                        let _ver = r.u32().unwrap();
+                        let new_id = r.u32().unwrap();
+                        if iface == ext_foreign_toplevel_list_v1::INTERFACE {
+                            list_id = Some(new_id);
+                        } else if iface
+                            == ext_foreign_toplevel_image_capture_source_manager_v1::INTERFACE
+                        {
+                            src_mgr_id = Some(new_id);
+                        } else if iface == ext_image_copy_capture_manager_v1::INTERFACE {
+                            cap_mgr_id = Some(new_id);
+                        }
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync2_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let list_id = list_id.unwrap();
+            let src_mgr_id = src_mgr_id.unwrap();
+            let cap_mgr_id = cap_mgr_id.unwrap();
+            let sync2_id = sync2_id.unwrap();
+
+            // Announce initial toplevel during connect roundtrip 2 so we verify it's retained!
+            let mut b = MsgBuilder::new();
+            b.u32(server_handle_id);
+            send_evt(&mut server, b.finish(list_id, ext_foreign_toplevel_list_v1::evt::TOPLEVEL));
+            let mut b = MsgBuilder::new();
+            b.str("win-initial");
+            send_evt(
+                &mut server,
+                b.finish(server_handle_id, ext_foreign_toplevel_handle_v1::evt::IDENTIFIER),
+            );
+            let mut b = MsgBuilder::new();
+            b.str("Terminal");
+            send_evt(
+                &mut server,
+                b.finish(server_handle_id, ext_foreign_toplevel_handle_v1::evt::TITLE),
+            );
+            let mut b = MsgBuilder::new();
+            b.str("foot");
+            send_evt(
+                &mut server,
+                b.finish(server_handle_id, ext_foreign_toplevel_handle_v1::evt::APP_ID),
+            );
+            send_evt(
+                &mut server,
+                MsgBuilder::new()
+                    .finish(server_handle_id, ext_foreign_toplevel_handle_v1::evt::DONE),
+            );
+            send_evt(&mut server, evt_callback_done(sync2_id));
+
+            (server, src_mgr_id, cap_mgr_id)
+        });
+
+        let mut client =
+            WaylandClient::connect_with_socket(WaylandSocket::from_stream(client_stream)).unwrap();
+        let (mut server, src_mgr_id, cap_mgr_id) = server_thread.join().unwrap();
+
+        assert!(client.can_capture_toplevels());
+        assert_eq!(client.toplevel_handle_by_identifier("win-initial"), Some(server_handle_id));
+
+        // Create capture session for the initial toplevel.
+        let (source_id, session_id) = client
+            .create_toplevel_capture_session(server_handle_id)
+            .unwrap();
+        client.flush().unwrap();
+
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.object_id == src_mgr_id
+                && m.opcode
+                    == ext_foreign_toplevel_image_capture_source_manager_v1::req::CREATE_SOURCE
+        }));
+        assert!(msgs.iter().any(|m| {
+            m.object_id == cap_mgr_id
+                && m.opcode == ext_image_copy_capture_manager_v1::req::CREATE_SESSION
+        }));
+
+        // Server sends constraints (two rounds to ensure pending constraints reset on Done).
+        let mut b = MsgBuilder::new();
+        b.u32(320).u32(180);
+        send_evt(
+            &mut server,
+            b.finish(session_id, ext_image_copy_capture_session_v1::evt::BUFFER_SIZE),
+        );
+        let mut b = MsgBuilder::new();
+        b.u32(wl_shm::FORMAT_XRGB8888);
+        send_evt(
+            &mut server,
+            b.finish(session_id, ext_image_copy_capture_session_v1::evt::SHM_FORMAT),
+        );
+        let mut b = MsgBuilder::new();
+        b.u32(wl_shm::FORMAT_ARGB8888);
+        send_evt(
+            &mut server,
+            b.finish(session_id, ext_image_copy_capture_session_v1::evt::SHM_FORMAT),
+        );
+        send_evt(
+            &mut server,
+            MsgBuilder::new().finish(session_id, ext_image_copy_capture_session_v1::evt::DONE),
+        );
+
+        let events = client.dispatch_pending().unwrap();
+        assert!(events.contains(&ShellEvent::CaptureConstraints {
+            session_id,
+            constraints: CaptureConstraints {
+                width: 320,
+                height: 180,
+                shm_formats: vec![wl_shm::FORMAT_XRGB8888, wl_shm::FORMAT_ARGB8888],
+            },
+        }));
+
+        // Allocate capture buffer and start frame.
+        let cap_buf = client
+            .create_capture_shm_buffer(320, 180, wl_shm::FORMAT_XRGB8888)
+            .unwrap();
+        let frame_id = client.start_capture_frame(session_id, cap_buf.buffer_id, 320, 180);
+        client.flush().unwrap();
+
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.object_id == session_id
+                && m.opcode == ext_image_copy_capture_session_v1::req::CREATE_FRAME
+                && MsgReader::new(&m.payload).u32().unwrap() == frame_id
+        }));
+        assert!(msgs.iter().any(|m| {
+            m.object_id == frame_id
+                && m.opcode == ext_image_copy_capture_frame_v1::req::ATTACH_BUFFER
+                && MsgReader::new(&m.payload).u32().unwrap() == cap_buf.buffer_id
+        }));
+        assert!(msgs.iter().any(|m| {
+            m.object_id == frame_id
+                && m.opcode == ext_image_copy_capture_frame_v1::req::DAMAGE_BUFFER
+        }));
+        assert!(msgs.iter().any(|m| m.object_id == frame_id
+            && m.opcode == ext_image_copy_capture_frame_v1::req::CAPTURE));
+
+        // Server signals frame ready, then failed on a second frame, then stopped.
+        send_evt(
+            &mut server,
+            MsgBuilder::new().finish(frame_id, ext_image_copy_capture_frame_v1::evt::READY),
+        );
+        let events = client.dispatch_pending().unwrap();
+        assert!(events.contains(&ShellEvent::CaptureFrameReady { frame_id }));
+        client.destroy_capture_frame(frame_id);
+        assert!(!client.objects.contains_key(&frame_id));
+
+        let frame2_id = client.start_capture_frame(session_id, cap_buf.buffer_id, 320, 180);
+        client.flush().unwrap();
+        let _ = server.read_messages().unwrap();
+
+        let mut b = MsgBuilder::new();
+        b.u32(ext_image_copy_capture_frame_v1::FAILURE_BUFFER_CONSTRAINTS);
+        send_evt(&mut server, b.finish(frame2_id, ext_image_copy_capture_frame_v1::evt::FAILED));
+        send_evt(
+            &mut server,
+            MsgBuilder::new().finish(session_id, ext_image_copy_capture_session_v1::evt::STOPPED),
+        );
+        let events = client.dispatch_pending().unwrap();
+        assert!(events.contains(&ShellEvent::CaptureFrameFailed {
+            frame_id: frame2_id,
+            reason: ext_image_copy_capture_frame_v1::FAILURE_BUFFER_CONSTRAINTS,
+        }));
+        assert!(events.contains(&ShellEvent::CaptureSessionStopped { session_id }));
+
+        client.destroy_capture_frame(frame2_id);
+        client.destroy_capture_session(source_id, session_id);
+        client.destroy_buffer(cap_buf.buffer_id);
+        assert!(!client.objects.contains_key(&session_id));
+        assert!(!client.objects.contains_key(&source_id));
+
+        // Verify set_layer_size sends zwlr_layer_surface_v1::set_size.
+        client.set_layer_size(99, 400, 220);
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| {
+            if m.object_id != 99 || m.opcode != zwlr_layer_surface_v1::req::SET_SIZE {
+                return false;
+            }
+            let mut r = MsgReader::new(&m.payload);
+            r.u32().unwrap() == 400 && r.u32().unwrap() == 220
+        }));
+
+        // Verify server-allocated toplevel handle Closed sends destroy, removes object,
+        // clears identifier map, and does NOT recycle the server-allocated ID.
+        send_evt(
+            &mut server,
+            MsgBuilder::new().finish(server_handle_id, ext_foreign_toplevel_handle_v1::evt::CLOSED),
+        );
+        let events = client.dispatch_pending().unwrap();
+        assert!(events.contains(&ShellEvent::ToplevelClosed {
+            handle_id: server_handle_id,
+            identifier: "win-initial".to_string(),
+        }));
+        assert_eq!(client.toplevel_handle_by_identifier("win-initial"), None);
+        assert!(!client.objects.contains_key(&server_handle_id));
+        let next_client_id = client.socket.alloc_id();
+        assert!(next_client_id < 0xff00_0000);
+
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.object_id == server_handle_id
+                && m.opcode == ext_foreign_toplevel_handle_v1::req::DESTROY
+        }));
+    }
+}

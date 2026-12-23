@@ -6025,8 +6025,8 @@ mod socket_shutdown_tests {
         },
     };
 
-    fn temp_socket() -> (mktemp::Temp, PathBuf) {
-        let dir = mktemp::Temp::new_dir().unwrap();
+    fn temp_socket() -> (crate::test_support::Temp, PathBuf) {
+        let dir = crate::test_support::Temp::new_dir().unwrap();
         let path = dir.to_path_buf().join("wayland-test");
         (dir, path)
     }
@@ -6304,7 +6304,7 @@ mod socket_shutdown_tests {
         }
     }
 
-    fn listening_unix_socket() -> (mktemp::Temp, Rc<OwnedFd>) {
+    fn listening_unix_socket() -> (crate::test_support::Temp, Rc<OwnedFd>) {
         let (dir, path) = temp_socket();
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         (dir, Rc::new(OwnedFd::from(listener)))
@@ -6984,8 +6984,8 @@ mod wire_scale_tests {
 
     use {super::*, crate::test_support::state_for_tests};
 
-    fn temp_socket() -> (mktemp::Temp, PathBuf) {
-        let dir = mktemp::Temp::new_dir().unwrap();
+    fn temp_socket() -> (crate::test_support::Temp, PathBuf) {
+        let dir = crate::test_support::Temp::new_dir().unwrap();
         let path = dir.to_path_buf().join("wayland-test");
         (dir, path)
     }
@@ -8315,7 +8315,7 @@ mod targeted_dispatch_tests {
     }
 
     fn manager_with_clients(raw: &[u64]) -> ClientManager {
-        let dir = mktemp::Temp::new_dir().unwrap();
+        let dir = crate::test_support::Temp::new_dir().unwrap();
         let mut manager = ClientManager::bind(dir.to_path_buf().join("wayland-test")).unwrap();
         manager
             .set
@@ -9294,7 +9294,7 @@ mod phase_routing_tests {
 
     #[test]
     fn reconcile_layout_runs_once_for_combined_workspace_and_layer_changes() {
-        let dir = mktemp::Temp::new_dir().unwrap();
+        let dir = crate::test_support::Temp::new_dir().unwrap();
         let path = dir.to_path_buf().join("wayland-test");
         let mut manager = ClientManager::bind(&path).unwrap();
         let mut state = state_for_tests();

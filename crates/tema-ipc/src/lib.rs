@@ -457,8 +457,7 @@ pub fn default_socket_path() -> PathBuf {
 }
 
 /// Serializes tests that mutate `TEMA_SOCK` or `XDG_RUNTIME_DIR`.
-#[cfg(test)]
-pub(crate) fn lock_socket_env() -> std::sync::MutexGuard<'static, ()> {
+pub fn lock_socket_env() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }

@@ -1,0 +1,2641 @@
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+use taffy::{
+    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
+    LengthPercentage, LengthPercentageAuto, Size, Style,
+};
+
+use crate::{
+    audio::{AudioDevice, AudioState},
+    bluetooth::{BluetoothDevice, BluetoothState},
+    config::{AnimationStyle, BarPosition, Rgba, ShellConfig, ThemeConfig, ThemePreset},
+    dbus::DbusSnapshot,
+    ipc::TemaState,
+    network::WifiState,
+    notifications::{Notification, Urgency},
+    render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
+    system::PowerAction,
+    ui::{
+        anim::MotionFloat,
+        layout::{compute_layout, HitId, LayoutOutput, TextSpec, UiBackground, UiContent, UiNode},
+    },
+};
+
+pub const CC_LOGICAL_W: u32 = 368;
+pub const CC_LOGICAL_H: u32 = 380;
+
+const HIT_VOLUME_SLIDER: HitId = HitId(1);
+const HIT_BRIGHTNESS_SLIDER: HitId = HitId(2);
+const FIRST_BUTTON_HIT_ID: u64 = 10;
+
+const OPEN_DURATION: Duration = Duration::from_millis(180);
+const CLOSE_DURATION: Duration = Duration::from_millis(130);
+const MAX_AUDIO_SINKS: usize = 3;
+const MAX_AUDIO_SOURCES: usize = 2;
+const MAX_WIFI_APS: usize = 3;
+const MAX_BT_DEVICES: usize = 3;
+const MAX_NOTIFICATION_HISTORY: usize = 3;
+
+/// Collapsible inline drawer inside [`ControlCenterView`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ControlCenterDrawer {
+    Wifi,
+    Bluetooth,
+    Audio,
+}
+
+/// Interactive action emitted when clicking inside [`ControlCenterView`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ControlCenterAction {
+    ToggleDrawer(ControlCenterDrawer),
+    ToggleNightLight,
+    ToggleDnd,
+    ClearNotifications,
+    ToggleWifi(bool),
+    ScanWifi,
+    ConnectWifi(String),
+    DisconnectWifi,
+    ToggleBluetooth(bool),
+    ToggleBtDiscovery,
+    ConnectBluetooth(String),
+    DisconnectBluetooth(String),
+    ToggleMute,
+    SetVolumePct(u8),
+    SelectSink(String),
+    SelectSource(String),
+    SetBrightnessPct(u8),
+    Power(PowerAction),
+}
+
+/// Control Center overlay view laid out with `taffy` and painted via [`GlesRenderer`].
+pub struct ControlCenterView {
+    opened: bool,
+    open_anim: MotionFloat,
+    expanded: Option<ControlCenterDrawer>,
+    last_layout: LayoutOutput,
+    hit_actions: HashMap<HitId, ControlCenterAction>,
+    volume_track_rect: Option<RectF>,
+    brightness_track_rect: Option<RectF>,
+}
+
+impl Default for ControlCenterView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ControlCenterView {
+    /// Create an empty [`ControlCenterView`].
+    pub fn new() -> Self {
+        Self {
+            opened: false,
+            open_anim: MotionFloat::new(1.0, AnimationStyle::Smooth, OPEN_DURATION, CLOSE_DURATION),
+            expanded: None,
+            last_layout: LayoutOutput::default(),
+            hit_actions: HashMap::new(),
+            volume_track_rect: None,
+            brightness_track_rect: None,
+        }
+    }
+
+    /// Toggle `drawer` open or closed; opening one drawer closes any other open drawer.
+    pub fn toggle_drawer(&mut self, drawer: ControlCenterDrawer) {
+        if self.expanded == Some(drawer) {
+            self.expanded = None;
+        } else {
+            self.expanded = Some(drawer);
+        }
+    }
+
+    /// Currently expanded inline drawer, if any.
+    pub fn expanded_drawer(&self) -> Option<ControlCenterDrawer> {
+        self.expanded
+    }
+
+    /// Compute the preferred logical height for the current state, drawers, and sections.
+    pub fn preferred_height(&self, audio: &AudioState, dbus: &DbusSnapshot) -> u32 {
+        let mut h: u32 = 292;
+        if dbus.brightness.device.is_some() {
+            h += 56;
+        }
+        match self.expanded {
+            Some(ControlCenterDrawer::Wifi) if dbus.wifi.available => {
+                let count = dbus.wifi.access_points.len().min(MAX_WIFI_APS).max(1) as u32;
+                h += 44 + 28 * count;
+            }
+            Some(ControlCenterDrawer::Bluetooth) if dbus.bluetooth.available => {
+                let count = dbus.bluetooth.devices.len().min(MAX_BT_DEVICES).max(1) as u32;
+                h += 44 + 28 * count;
+            }
+            Some(ControlCenterDrawer::Audio) => {
+                let sinks = audio.sinks.len().min(MAX_AUDIO_SINKS) as u32;
+                let sources = audio.sources.len().min(MAX_AUDIO_SOURCES) as u32;
+                if sinks == 0 && sources == 0 {
+                    h += 48;
+                } else {
+                    let mut audio_h = 24;
+                    if sinks > 0 {
+                        audio_h += 18 + 26 * sinks;
+                    }
+                    if sources > 0 {
+                        audio_h += 18 + 26 * sources;
+                    }
+                    h += audio_h;
+                }
+            }
+            _ => {}
+        }
+        if dbus.notifications.history.is_empty() {
+            h += 24;
+        } else {
+            let count = dbus
+                .notifications
+                .history
+                .len()
+                .min(MAX_NOTIFICATION_HISTORY) as u32;
+            h += 38 + 34 * count;
+        }
+        h.clamp(300, 720)
+    }
+
+    /// Begin or reverse the open/close transition using `style` at `now`.
+    pub fn set_open(&mut self, open: bool, style: AnimationStyle, now: Instant) {
+        self.open_anim.set_style(style);
+        if open && !self.opened {
+            self.opened = true;
+            self.open_anim.snap(0.0);
+            self.open_anim.set_target(1.0, now);
+        } else if open {
+            self.open_anim.set_target(1.0, now);
+        } else {
+            self.opened = true;
+            self.open_anim.set_target(0.0, now);
+        }
+    }
+
+    /// Advance active open/close animations to `now`, returning `true` if progress changed.
+    pub fn step_animations(&mut self, now: Instant) -> bool {
+        self.open_anim.step(now)
+    }
+
+    /// Whether an open/close animation is currently running.
+    pub fn has_active_animations(&self) -> bool {
+        self.open_anim.is_active()
+    }
+
+    /// Current clamped open animation progress in `[0.0, 1.0]`.
+    pub fn open_progress(&self) -> f32 {
+        self.open_anim.value().clamp(0.0, 1.0)
+    }
+
+    /// Whether a close transition has settled completely at `0.0`.
+    pub fn is_fully_closed(&self) -> bool {
+        self.opened
+            && !self.open_anim.is_active()
+            && self.open_anim.target() <= 0.0
+            && self.open_anim.value() <= 0.001
+    }
+
+    /// Compute the `taffy` layout for `(phys_w, phys_h)` at `scale` and extract slider tracks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout(
+        &mut self,
+        config: &ShellConfig,
+        audio: &AudioState,
+        dbus: &DbusSnapshot,
+        tema: &TemaState,
+        phys_w: f32,
+        phys_h: f32,
+        scale: f32,
+        text: &mut TextEngine,
+    ) {
+        self.hit_actions.clear();
+        self.volume_track_rect = None;
+        self.brightness_track_rect = None;
+
+        let theme = &config.theme;
+        let s = scale.max(0.5);
+        let w = phys_w.max(1.0);
+        let h = phys_h.max(1.0);
+        let pad = 10.0 * s;
+        let gap = 7.0 * s;
+        let border_w = (1.0 * s).max(1.0);
+        let mut next_hit_id = FIRST_BUTTON_HIT_ID;
+
+        let header = build_header(theme, dbus, s);
+        let tiles_grid = build_bento_tiles_grid(
+            theme,
+            tema,
+            dbus,
+            self.expanded,
+            &mut next_hit_id,
+            &mut self.hit_actions,
+            s,
+            border_w,
+        );
+
+        let mut sections = vec![header, tiles_grid];
+
+        match self.expanded {
+            Some(ControlCenterDrawer::Wifi) if dbus.wifi.available => {
+                sections.push(build_wifi_drawer(
+                    theme,
+                    &dbus.wifi,
+                    &mut next_hit_id,
+                    &mut self.hit_actions,
+                    s,
+                    border_w,
+                ));
+            }
+            Some(ControlCenterDrawer::Bluetooth) if dbus.bluetooth.available => {
+                sections.push(build_bluetooth_drawer(
+                    theme,
+                    &dbus.bluetooth,
+                    &mut next_hit_id,
+                    &mut self.hit_actions,
+                    s,
+                    border_w,
+                ));
+            }
+            _ => {}
+        }
+
+        sections.push(build_sliders_card(
+            theme,
+            audio,
+            dbus,
+            self.expanded == Some(ControlCenterDrawer::Audio),
+            &mut next_hit_id,
+            &mut self.hit_actions,
+            s,
+            border_w,
+        ));
+
+        sections.push(build_notifications_section(
+            theme,
+            &dbus.notifications.history,
+            &mut next_hit_id,
+            &mut self.hit_actions,
+            s,
+            border_w,
+        ));
+
+        sections.push(build_power_footer(
+            theme,
+            &mut next_hit_id,
+            &mut self.hit_actions,
+            s,
+            border_w,
+        ));
+
+        let root = UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                box_sizing: BoxSizing::BorderBox,
+                size: Size { width: Dimension::length(w), height: Dimension::length(h) },
+                padding: uniform_padding(pad),
+                border: uniform_padding(border_w),
+                gap: Size {
+                    width: LengthPercentage::ZERO,
+                    height: LengthPercentage::length(gap),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(
+                theme.background,
+                14.0 * s,
+                border_w,
+                theme.accent,
+            )),
+            hit_id: None,
+            content: UiContent::Container(sections),
+        };
+
+        self.last_layout = compute_layout(&root, w, h, text);
+        let p = self.open_anim.value();
+        if (p - 1.0).abs() > 1e-4 {
+            let dir = match config.bar.position {
+                BarPosition::Top => -1.0_f32,
+                BarPosition::Bottom => 1.0_f32,
+            };
+            let offset_y = dir * 12.0 * s * (1.0 - p);
+            let scale_factor = 0.95 + 0.05 * p;
+            self.last_layout.apply_motion_transform(
+                w,
+                h,
+                0.0,
+                offset_y,
+                scale_factor,
+                p.clamp(0.0, 1.0),
+            );
+        }
+
+        for hr in &self.last_layout.hit_rects {
+            if hr.id == HIT_VOLUME_SLIDER {
+                self.volume_track_rect = Some(hr.rect);
+            } else if hr.id == HIT_BRIGHTNESS_SLIDER {
+                self.brightness_track_rect = Some(hr.rect);
+            }
+        }
+    }
+
+    /// Recompute layout and paint all Control Center sections via `renderer`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_and_render(
+        &mut self,
+        config: &ShellConfig,
+        audio: &AudioState,
+        dbus: &DbusSnapshot,
+        tema: &TemaState,
+        phys_w: f32,
+        phys_h: f32,
+        scale: f32,
+        renderer: &mut GlesRenderer,
+        text: &mut TextEngine,
+    ) {
+        self.layout(config, audio, dbus, tema, phys_w, phys_h, scale, text);
+        self.last_layout.paint(renderer, text);
+    }
+
+    /// Hit-test interactive controls at physical coordinates `(phys_x, phys_y)`.
+    pub fn hit_test(&self, phys_x: f32, phys_y: f32) -> Option<ControlCenterAction> {
+        let id = self.last_layout.hit_test(phys_x, phys_y)?;
+        if id == HIT_VOLUME_SLIDER {
+            let rect = self.volume_track_rect?;
+            return slider_pct_for_x(rect, phys_x).map(ControlCenterAction::SetVolumePct);
+        }
+        if id == HIT_BRIGHTNESS_SLIDER {
+            let rect = self.brightness_track_rect?;
+            return slider_pct_for_x(rect, phys_x).map(ControlCenterAction::SetBrightnessPct);
+        }
+        self.hit_actions.get(&id).cloned()
+    }
+
+    /// Access the most recently computed [`LayoutOutput`].
+    pub fn last_layout(&self) -> &LayoutOutput {
+        &self.last_layout
+    }
+
+    /// Physical pixel rectangle of the volume slider track, if laid out.
+    pub fn volume_track_rect(&self) -> Option<RectF> {
+        self.volume_track_rect
+    }
+
+    /// Physical pixel rectangle of the brightness slider track, if laid out.
+    pub fn brightness_track_rect(&self) -> Option<RectF> {
+        self.brightness_track_rect
+    }
+}
+
+fn slider_pct_for_x(rect: RectF, phys_x: f32) -> Option<u8> {
+    if rect.width <= 0.0 {
+        return None;
+    }
+    let ratio = ((phys_x - rect.x) / rect.width).clamp(0.0, 1.0);
+    Some((ratio * 100.0).round().clamp(0.0, 100.0) as u8)
+}
+
+fn alloc_hit_id(
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, ControlCenterAction>,
+    action: ControlCenterAction,
+) -> HitId {
+    let id = HitId(*next_hit_id);
+    *next_hit_id += 1;
+    hit_actions.insert(id, action);
+    id
+}
+
+fn with_alpha(color: Rgba, alpha: u8) -> Rgba {
+    Rgba::new(color.r, color.g, color.b, alpha)
+}
+
+fn uniform_padding(v: f32) -> taffy::Rect<LengthPercentage> {
+    taffy::Rect {
+        left: LengthPercentage::length(v),
+        right: LengthPercentage::length(v),
+        top: LengthPercentage::length(v),
+        bottom: LengthPercentage::length(v),
+    }
+}
+
+fn rounded_style(
+    fill: Rgba,
+    radius: f32,
+    border_width: f32,
+    border_color: Rgba,
+) -> RoundedRectStyle {
+    RoundedRectStyle {
+        fill,
+        radius,
+        border_width,
+        border_color,
+        shadow_radius: 0.0,
+        shadow_offset_y: 0.0,
+        shadow_color: Rgba::new(0, 0, 0, 0),
+    }
+}
+
+fn text_node(
+    label: impl Into<String>,
+    theme: &ThemeConfig,
+    size_px: f32,
+    bold: bool,
+    color: Rgba,
+) -> UiNode {
+    UiNode {
+        style: Style::default(),
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Text(TextSpec {
+            text: label.into(),
+            font_family: theme.font.clone(),
+            font_size_px: size_px,
+            bold,
+            color,
+        }),
+    }
+}
+
+fn sanitize_and_truncate(raw: &str, max_chars: usize) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = clean.trim();
+    let mut chars = trimmed.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn build_header(theme: &ThemeConfig, dbus: &DbusSnapshot, s: f32) -> UiNode {
+    let dot = UiNode {
+        style: Style {
+            size: Size {
+                width: Dimension::length(7.0 * s),
+                height: Dimension::length(7.0 * s),
+            },
+            flex_shrink: 0.0,
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.highlight,
+            999.0 * s,
+            0.0,
+            Rgba::new(0, 0, 0, 0),
+        )),
+        hit_id: None,
+        content: UiContent::Container(Vec::new()),
+    };
+
+    let left = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            gap: Size {
+                width: LengthPercentage::length(7.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            dot,
+            text_node("Control Center", theme, 13.0 * s, true, theme.text),
+        ]),
+    };
+
+    let right_text = if dbus.battery.is_present {
+        format!("{:.0}% \u{f0e7}", dbus.battery.percentage.clamp(0.0, 100.0))
+    } else {
+        match theme.preset {
+            ThemePreset::ClearNavy => "ClearNavy",
+            ThemePreset::GraphiteIce => "GraphiteIce",
+            ThemePreset::TokyoNight => "TokyoNight",
+        }
+        .to_string()
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            align_items: AlignItems::CENTER,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(22.0 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(2.0 * s),
+                right: LengthPercentage::length(2.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            left,
+            text_node(right_text, theme, 10.0 * s, false, theme.muted),
+        ]),
+    }
+}
+
+fn build_tile_icon_box(
+    icon: &str,
+    theme: &ThemeConfig,
+    size_px: f32,
+    color: Rgba,
+    s: f32,
+) -> UiNode {
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::length(22.0 * s),
+                height: Dimension::auto(),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![text_node(icon, theme, size_px, false, color)]),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_split_bento_tile(
+    theme: &ThemeConfig,
+    icon: &str,
+    title: &str,
+    subtitle: String,
+    active: bool,
+    available: bool,
+    drawer_open: bool,
+    toggle_hit: Option<HitId>,
+    drawer_hit: Option<HitId>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let (fill, border, icon_color, title_color, sub_color, chevron_color, divider_color) =
+        if active && available {
+            (
+                theme.highlight,
+                theme.highlight,
+                theme.background,
+                theme.background,
+                with_alpha(theme.background, 215),
+                theme.background,
+                with_alpha(theme.background, 60),
+            )
+        } else {
+            (
+                theme.surface,
+                if drawer_open { theme.highlight } else { theme.accent },
+                if available { theme.text } else { theme.muted },
+                if available { theme.text } else { theme.muted },
+                theme.muted,
+                theme.secondary_text,
+                theme.accent,
+            )
+        };
+
+    let labels = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            justify_content: JustifyContent::CENTER,
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(1.5 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            text_node(title, theme, 11.5 * s, true, title_color),
+            text_node(subtitle, theme, 9.5 * s, false, sub_color),
+        ]),
+    };
+
+    let left_part = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            size: Size { width: Dimension::auto(), height: Dimension::percent(1.0) },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(11.0 * s),
+                right: LengthPercentage::length(6.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            gap: Size {
+                width: LengthPercentage::length(10.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: toggle_hit,
+        content: UiContent::Container(vec![
+            build_tile_icon_box(icon, theme, 16.0 * s, icon_color, s),
+            labels,
+        ]),
+    };
+
+    let mut children = vec![left_part];
+    if let Some(d_hit) = drawer_hit {
+        let divider = UiNode {
+            style: Style {
+                size: Size {
+                    width: Dimension::length(1.0 * s),
+                    height: Dimension::length(28.0 * s),
+                },
+                flex_shrink: 0.0,
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(
+                divider_color,
+                0.0,
+                0.0,
+                Rgba::new(0, 0, 0, 0),
+            )),
+            hit_id: None,
+            content: UiContent::Container(Vec::new()),
+        };
+
+        let chevron_bg = if drawer_open {
+            let tint = if active {
+                with_alpha(theme.background, 28)
+            } else {
+                with_alpha(theme.highlight, 32)
+            };
+            UiBackground::RoundedRect(rounded_style(tint, 0.0, 0.0, Rgba::new(0, 0, 0, 0)))
+        } else {
+            UiBackground::None
+        };
+
+        let right_part = UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                justify_content: JustifyContent::CENTER,
+                flex_shrink: 0.0,
+                size: Size {
+                    width: Dimension::length(28.0 * s),
+                    height: Dimension::percent(1.0),
+                },
+                ..Default::default()
+            },
+            background: chevron_bg,
+            hit_id: Some(d_hit),
+            content: UiContent::Container(vec![text_node(
+                "›",
+                theme,
+                14.0 * s,
+                true,
+                chevron_color,
+            )]),
+        };
+
+        children.push(divider);
+        children.push(right_part);
+    }
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::auto(),
+                height: Dimension::length(54.0 * s),
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(fill, 12.0 * s, border_w, border)),
+        hit_id: None,
+        content: UiContent::Container(children),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_full_bento_tile(
+    theme: &ThemeConfig,
+    icon: &str,
+    title: &str,
+    subtitle: String,
+    active: bool,
+    hit_id: HitId,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let (fill, border, icon_color, title_color, sub_color) = if active {
+        (
+            Rgba::new(theme.highlight.r, theme.highlight.g, theme.highlight.b, 46),
+            theme.highlight,
+            theme.highlight,
+            theme.highlight,
+            theme.text,
+        )
+    } else {
+        (theme.surface, theme.accent, theme.secondary_text, theme.text, theme.muted)
+    };
+
+    let labels = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            justify_content: JustifyContent::CENTER,
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(1.5 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            text_node(title, theme, 11.5 * s, true, title_color),
+            text_node(subtitle, theme, 9.5 * s, false, sub_color),
+        ]),
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::auto(),
+                height: Dimension::length(54.0 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(11.0 * s),
+                right: LengthPercentage::length(11.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            border: uniform_padding(border_w),
+            gap: Size {
+                width: LengthPercentage::length(10.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(fill, 12.0 * s, border_w, border)),
+        hit_id: Some(hit_id),
+        content: UiContent::Container(vec![
+            build_tile_icon_box(icon, theme, 16.0 * s, icon_color, s),
+            labels,
+        ]),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_bento_tiles_grid(
+    theme: &ThemeConfig,
+    tema: &TemaState,
+    dbus: &DbusSnapshot,
+    expanded: Option<ControlCenterDrawer>,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, ControlCenterAction>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let wifi = &dbus.wifi;
+    let wifi_sub = if !wifi.available {
+        "Unavailable".to_string()
+    } else if !wifi.enabled {
+        "Off".to_string()
+    } else if let Some(ssid) = wifi.active_ssid.as_deref() {
+        sanitize_and_truncate(ssid, 14)
+    } else {
+        "On".to_string()
+    };
+    let (wifi_toggle_hit, wifi_drawer_hit) = if wifi.available {
+        (
+            Some(alloc_hit_id(
+                next_hit_id,
+                hit_actions,
+                ControlCenterAction::ToggleWifi(!wifi.enabled),
+            )),
+            Some(alloc_hit_id(
+                next_hit_id,
+                hit_actions,
+                ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Wifi),
+            )),
+        )
+    } else {
+        (None, None)
+    };
+    let wifi_tile = build_split_bento_tile(
+        theme,
+        "\u{f1eb}",
+        "Wi-Fi",
+        wifi_sub,
+        wifi.enabled,
+        wifi.available,
+        expanded == Some(ControlCenterDrawer::Wifi),
+        wifi_toggle_hit,
+        wifi_drawer_hit,
+        s,
+        border_w,
+    );
+
+    let bt = &dbus.bluetooth;
+    let connected_bt_name = bt.devices.iter().find(|d| d.connected).map(|d| {
+        let raw = if d.name.is_empty() { d.address.as_str() } else { d.name.as_str() };
+        sanitize_and_truncate(raw, 14)
+    });
+    let bt_sub = if !bt.available {
+        "Unavailable".to_string()
+    } else if !bt.powered {
+        "Off".to_string()
+    } else if let Some(name) = connected_bt_name {
+        name
+    } else {
+        "On".to_string()
+    };
+    let (bt_toggle_hit, bt_drawer_hit) = if bt.available {
+        (
+            Some(alloc_hit_id(
+                next_hit_id,
+                hit_actions,
+                ControlCenterAction::ToggleBluetooth(!bt.powered),
+            )),
+            Some(alloc_hit_id(
+                next_hit_id,
+                hit_actions,
+                ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Bluetooth),
+            )),
+        )
+    } else {
+        (None, None)
+    };
+    let bt_tile = build_split_bento_tile(
+        theme,
+        "\u{f293}",
+        "Bluetooth",
+        bt_sub,
+        bt.powered,
+        bt.available,
+        expanded == Some(ControlCenterDrawer::Bluetooth),
+        bt_toggle_hit,
+        bt_drawer_hit,
+        s,
+        border_w,
+    );
+
+    let nl = tema.night_light;
+    let nl_sub = if nl.enabled { format!("On · {}K", nl.temperature) } else { "Off".to_string() };
+    let nl_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ToggleNightLight);
+    let nl_tile = build_full_bento_tile(
+        theme,
+        "\u{f186}",
+        "Night Light",
+        nl_sub,
+        nl.enabled,
+        nl_hit,
+        s,
+        border_w,
+    );
+
+    let dnd = dbus.notifications.dnd;
+    let dnd_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ToggleDnd);
+    let dnd_tile = build_full_bento_tile(
+        theme,
+        "\u{f1f6}",
+        "Do Not Disturb",
+        if dnd { "Silenced" } else { "Off" }.to_string(),
+        dnd,
+        dnd_hit,
+        s,
+        border_w,
+    );
+
+    let row1 = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            gap: Size {
+                width: LengthPercentage::length(8.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![wifi_tile, bt_tile]),
+    };
+
+    let row2 = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            gap: Size {
+                width: LengthPercentage::length(8.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![nl_tile, dnd_tile]),
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(8.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![row1, row2]),
+    }
+}
+
+fn build_small_action_button(
+    theme: &ThemeConfig,
+    label: &str,
+    active: bool,
+    danger: bool,
+    hit_id: HitId,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let (fill, border, text_color) = if danger {
+        (with_alpha(theme.danger, 40), theme.danger, theme.danger)
+    } else if active {
+        (with_alpha(theme.highlight, 45), theme.highlight, theme.highlight)
+    } else {
+        (theme.background, theme.accent, theme.secondary_text)
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::auto(),
+                height: Dimension::length(18.0 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(7.0 * s),
+                right: LengthPercentage::length(7.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(fill, 6.0 * s, border_w, border)),
+        hit_id: Some(hit_id),
+        content: UiContent::Container(vec![text_node(
+            label,
+            theme,
+            9.0 * s,
+            active || danger,
+            text_color,
+        )]),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_list_row(
+    theme: &ThemeConfig,
+    left_label: String,
+    right_label: Option<String>,
+    active: bool,
+    hit_id: HitId,
+    row_height: f32,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let (fill, border, text_color) = if active {
+        (with_alpha(theme.highlight, 35), theme.highlight, theme.text)
+    } else {
+        (with_alpha(theme.background, 160), theme.accent, theme.secondary_text)
+    };
+    let mut children = vec![text_node(left_label, theme, 9.5 * s, active, text_color)];
+    if let Some(right) = right_label {
+        let right_color = if active { theme.highlight } else { theme.muted };
+        children.push(text_node(right, theme, 9.0 * s, false, right_color));
+    }
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(row_height),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(8.0 * s),
+                right: LengthPercentage::length(8.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(fill, 7.0 * s, border_w, border)),
+        hit_id: Some(hit_id),
+        content: UiContent::Container(children),
+    }
+}
+
+fn drawer_card(theme: &ThemeConfig, children: Vec<UiNode>, s: f32, border_w: f32) -> UiNode {
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            padding: taffy::Rect {
+                left: LengthPercentage::length(10.0 * s),
+                right: LengthPercentage::length(10.0 * s),
+                top: LengthPercentage::length(7.0 * s),
+                bottom: LengthPercentage::length(7.0 * s),
+            },
+            border: uniform_padding(border_w),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(4.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.surface,
+            12.0 * s,
+            border_w,
+            theme.accent,
+        )),
+        hit_id: None,
+        content: UiContent::Container(children),
+    }
+}
+
+fn build_drawer_header(
+    theme: &ThemeConfig,
+    title: &str,
+    action_label: &str,
+    action_active: bool,
+    action_hit: HitId,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            align_items: AlignItems::CENTER,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(18.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            text_node(title, theme, 9.5 * s, true, theme.muted),
+            build_small_action_button(
+                theme,
+                action_label,
+                action_active,
+                false,
+                action_hit,
+                s,
+                border_w,
+            ),
+        ]),
+    }
+}
+
+fn build_wifi_drawer(
+    theme: &ThemeConfig,
+    wifi: &WifiState,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, ControlCenterAction>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let scan_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ScanWifi);
+    let mut children =
+        vec![build_drawer_header(theme, "WI-FI NETWORKS", "Scan", false, scan_hit, s, border_w)];
+
+    if !wifi.enabled {
+        children.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                size: Size {
+                    width: Dimension::percent(1.0),
+                    height: Dimension::length(22.0 * s),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(vec![text_node(
+                "Wi-Fi is turned off",
+                theme,
+                9.5 * s,
+                false,
+                theme.muted,
+            )]),
+        });
+    } else if wifi.access_points.is_empty() {
+        children.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                size: Size {
+                    width: Dimension::percent(1.0),
+                    height: Dimension::length(22.0 * s),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(vec![text_node(
+                "No networks found",
+                theme,
+                9.5 * s,
+                false,
+                theme.muted,
+            )]),
+        });
+    } else {
+        for ap in wifi.access_points.iter().take(MAX_WIFI_APS) {
+            let action = if ap.active {
+                ControlCenterAction::DisconnectWifi
+            } else {
+                ControlCenterAction::ConnectWifi(ap.ssid.clone())
+            };
+            let hit_id = alloc_hit_id(next_hit_id, hit_actions, action);
+            let prefix = if ap.active { "● " } else { "○ " };
+            let left = format!("{prefix}{}", sanitize_and_truncate(&ap.ssid, 22));
+            let right = if ap.secured {
+                format!("{}% [*]", ap.strength)
+            } else {
+                format!("{}%", ap.strength)
+            };
+            children.push(build_list_row(
+                theme,
+                left,
+                Some(right),
+                ap.active,
+                hit_id,
+                22.0 * s,
+                s,
+                border_w,
+            ));
+        }
+    }
+
+    drawer_card(theme, children, s, border_w)
+}
+
+fn build_bluetooth_drawer(
+    theme: &ThemeConfig,
+    bt: &BluetoothState,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, ControlCenterAction>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let scan_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ToggleBtDiscovery);
+    let mut children = vec![build_drawer_header(
+        theme,
+        "BLUETOOTH DEVICES",
+        if bt.discovering { "Stop" } else { "Scan" },
+        bt.discovering,
+        scan_hit,
+        s,
+        border_w,
+    )];
+
+    if !bt.powered {
+        children.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                size: Size {
+                    width: Dimension::percent(1.0),
+                    height: Dimension::length(22.0 * s),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(vec![text_node(
+                "Bluetooth is turned off",
+                theme,
+                9.5 * s,
+                false,
+                theme.muted,
+            )]),
+        });
+    } else {
+        let visible_devices: Vec<&BluetoothDevice> = bt
+            .devices
+            .iter()
+            .filter(|d| d.paired || d.connected)
+            .take(MAX_BT_DEVICES)
+            .collect();
+        if visible_devices.is_empty() {
+            children.push(UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    size: Size {
+                        width: Dimension::percent(1.0),
+                        height: Dimension::length(22.0 * s),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(vec![text_node(
+                    "No paired devices",
+                    theme,
+                    9.5 * s,
+                    false,
+                    theme.muted,
+                )]),
+            });
+        } else {
+            for dev in visible_devices {
+                let action = if dev.connected {
+                    ControlCenterAction::DisconnectBluetooth(dev.object_path.clone())
+                } else {
+                    ControlCenterAction::ConnectBluetooth(dev.object_path.clone())
+                };
+                let hit_id = alloc_hit_id(next_hit_id, hit_actions, action);
+                let prefix = if dev.connected { "● " } else { "○ " };
+                let display =
+                    if dev.name.is_empty() { dev.address.as_str() } else { dev.name.as_str() };
+                let left = format!("{prefix}{}", sanitize_and_truncate(display, 22));
+                let right = if dev.connected { "Connected" } else { "Paired" }.to_string();
+                children.push(build_list_row(
+                    theme,
+                    left,
+                    Some(right),
+                    dev.connected,
+                    hit_id,
+                    22.0 * s,
+                    s,
+                    border_w,
+                ));
+            }
+        }
+    }
+
+    drawer_card(theme, children, s, border_w)
+}
+
+fn build_pill_slider(
+    theme: &ThemeConfig,
+    hit_id: HitId,
+    pct: u8,
+    fill_color: Rgba,
+    icon: &str,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let clamped = (pct.min(100) as f32) / 100.0;
+    let track_h = 26.0 * s;
+    let thumb_d = 18.0 * s;
+    let icon_inside_fill = pct >= 16;
+
+    let thumb_node = UiNode {
+        style: Style {
+            size: Size {
+                width: Dimension::length(thumb_d),
+                height: Dimension::length(thumb_d),
+            },
+            flex_shrink: 0.0,
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.text,
+            999.0 * s,
+            border_w,
+            with_alpha(theme.background, 90),
+        )),
+        hit_id: None,
+        content: UiContent::Container(Vec::new()),
+    };
+
+    let fill_bg = if pct == 0 {
+        UiBackground::None
+    } else {
+        UiBackground::RoundedRect(rounded_style(fill_color, 13.0 * s, 0.0, Rgba::new(0, 0, 0, 0)))
+    };
+
+    let mut fill_children = Vec::with_capacity(2);
+    if icon_inside_fill {
+        fill_children.push(text_node(icon, theme, 12.0 * s, false, theme.background));
+    }
+    fill_children.push(thumb_node);
+
+    let fill_node = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: if icon_inside_fill {
+                JustifyContent::SPACE_BETWEEN
+            } else {
+                JustifyContent::FLEX_END
+            },
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::percent(clamped),
+                height: Dimension::percent(1.0),
+            },
+            min_size: Size {
+                width: LengthPercentageAuto::length(24.0 * s),
+                height: LengthPercentageAuto::auto(),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(if icon_inside_fill { 9.0 * s } else { 3.0 * s }),
+                right: LengthPercentage::length(3.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            flex_shrink: 0.0,
+            ..Default::default()
+        },
+        background: fill_bg,
+        hit_id: None,
+        content: UiContent::Container(fill_children),
+    };
+
+    let mut children = vec![fill_node];
+    if !icon_inside_fill {
+        children.push(UiNode {
+            style: Style {
+                margin: taffy::Rect {
+                    left: LengthPercentageAuto::length(6.0 * s),
+                    right: LengthPercentageAuto::ZERO,
+                    top: LengthPercentageAuto::ZERO,
+                    bottom: LengthPercentageAuto::ZERO,
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Text(TextSpec {
+                text: icon.to_string(),
+                font_family: theme.font.clone(),
+                font_size_px: 12.0 * s,
+                bold: false,
+                color: theme.text,
+            }),
+        });
+    }
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(track_h),
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.background,
+            13.0 * s,
+            border_w,
+            theme.accent,
+        )),
+        hit_id: Some(hit_id),
+        content: UiContent::Container(children),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_audio_device_group(
+    theme: &ThemeConfig,
+    label: &str,
+    devices: &[AudioDevice],
+    max_items: usize,
+    active_name: Option<&str>,
+    make_action: impl Fn(&str) -> ControlCenterAction,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, ControlCenterAction>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let mut rows = Vec::with_capacity(1 + devices.len().min(max_items));
+    rows.push(UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(14.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![text_node(label, theme, 9.0 * s, true, theme.muted)]),
+    });
+
+    for dev in devices.iter().take(max_items) {
+        let is_active = active_name == Some(dev.name.as_str());
+        let hit_id = alloc_hit_id(next_hit_id, hit_actions, make_action(&dev.name));
+        let display =
+            if dev.description.is_empty() { dev.name.as_str() } else { dev.description.as_str() };
+        let prefix = if is_active { "● " } else { "○ " };
+        let title = format!("{prefix}{}", sanitize_and_truncate(display, 32));
+        rows.push(build_list_row(theme, title, None, is_active, hit_id, 22.0 * s, s, border_w));
+    }
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(3.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(rows),
+    }
+}
+
+fn build_audio_picker(
+    theme: &ThemeConfig,
+    audio: &AudioState,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, ControlCenterAction>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let default_sink = audio.default_sink();
+    let active_sink = default_sink.map(|d| d.name.as_str());
+    let active_source = audio
+        .default_source_name
+        .as_deref()
+        .filter(|name| audio.sources.iter().any(|src| src.name == *name))
+        .or_else(|| audio.sources.first().map(|src| src.name.as_str()));
+
+    let mut groups = Vec::new();
+    if !audio.sinks.is_empty() {
+        groups.push(build_audio_device_group(
+            theme,
+            "Output",
+            &audio.sinks,
+            MAX_AUDIO_SINKS,
+            active_sink,
+            |name| ControlCenterAction::SelectSink(name.to_string()),
+            next_hit_id,
+            hit_actions,
+            s,
+            border_w,
+        ));
+    }
+    if !audio.sources.is_empty() {
+        groups.push(build_audio_device_group(
+            theme,
+            "Input",
+            &audio.sources,
+            MAX_AUDIO_SOURCES,
+            active_source,
+            |name| ControlCenterAction::SelectSource(name.to_string()),
+            next_hit_id,
+            hit_actions,
+            s,
+            border_w,
+        ));
+    }
+    if groups.is_empty() {
+        groups.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                size: Size {
+                    width: Dimension::percent(1.0),
+                    height: Dimension::length(18.0 * s),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(vec![text_node(
+                "No audio devices",
+                theme,
+                9.5 * s,
+                false,
+                theme.muted,
+            )]),
+        });
+    }
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(4.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(groups),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sliders_card(
+    theme: &ThemeConfig,
+    audio: &AudioState,
+    dbus: &DbusSnapshot,
+    audio_expanded: bool,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, ControlCenterAction>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let default_sink = audio.default_sink();
+    let vol_pct = default_sink.map(|d| d.volume_pct).unwrap_or(0);
+    let muted = default_sink.map(|d| d.muted).unwrap_or(false);
+
+    let mute_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ToggleMute);
+    let devices_hit = alloc_hit_id(
+        next_hit_id,
+        hit_actions,
+        ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Audio),
+    );
+
+    let mute_btn = build_small_action_button(
+        theme,
+        if muted { "Muted" } else { "Mute" },
+        false,
+        muted,
+        mute_hit,
+        s,
+        border_w,
+    );
+    let devices_btn = build_small_action_button(
+        theme,
+        "Devices ›",
+        audio_expanded,
+        false,
+        devices_hit,
+        s,
+        border_w,
+    );
+
+    let sound_right = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            gap: Size {
+                width: LengthPercentage::length(6.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            mute_btn,
+            text_node(
+                format!("{vol_pct}%"),
+                theme,
+                10.0 * s,
+                false,
+                if muted { theme.danger } else { theme.secondary_text },
+            ),
+            devices_btn,
+        ]),
+    };
+
+    let sound_header = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            align_items: AlignItems::CENTER,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(20.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            text_node("Sound", theme, 11.0 * s, true, theme.text),
+            sound_right,
+        ]),
+    };
+
+    let sound_fill = if muted { theme.muted } else { theme.highlight };
+    let sound_icon = if muted { "\u{f0581}" } else { "\u{f028}" };
+    let sound_slider =
+        build_pill_slider(theme, HIT_VOLUME_SLIDER, vol_pct, sound_fill, sound_icon, s, border_w);
+
+    let mut children = vec![sound_header, sound_slider];
+
+    if audio_expanded {
+        children.push(build_audio_picker(theme, audio, next_hit_id, hit_actions, s, border_w));
+    }
+
+    if dbus.brightness.device.is_some() {
+        let pct = dbus.brightness.percent();
+        let display_header = UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SPACE_BETWEEN,
+                align_items: AlignItems::CENTER,
+                size: Size {
+                    width: Dimension::percent(1.0),
+                    height: Dimension::length(18.0 * s),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(vec![
+                text_node("Display", theme, 11.0 * s, true, theme.text),
+                text_node(format!("{pct}%"), theme, 10.0 * s, false, theme.secondary_text),
+            ]),
+        };
+        let display_slider = build_pill_slider(
+            theme,
+            HIT_BRIGHTNESS_SLIDER,
+            pct,
+            theme.success,
+            "\u{f00e0}",
+            s,
+            border_w,
+        );
+        children.push(display_header);
+        children.push(display_slider);
+    }
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            padding: taffy::Rect {
+                left: LengthPercentage::length(10.0 * s),
+                right: LengthPercentage::length(10.0 * s),
+                top: LengthPercentage::length(9.0 * s),
+                bottom: LengthPercentage::length(9.0 * s),
+            },
+            border: uniform_padding(border_w),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(6.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.surface,
+            12.0 * s,
+            border_w,
+            theme.accent,
+        )),
+        hit_id: None,
+        content: UiContent::Container(children),
+    }
+}
+
+fn build_notifications_section(
+    theme: &ThemeConfig,
+    history: &[Notification],
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, ControlCenterAction>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    if history.is_empty() {
+        return UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                size: Size {
+                    width: Dimension::percent(1.0),
+                    height: Dimension::length(22.0 * s),
+                },
+                padding: taffy::Rect {
+                    left: LengthPercentage::length(4.0 * s),
+                    right: LengthPercentage::length(4.0 * s),
+                    top: LengthPercentage::ZERO,
+                    bottom: LengthPercentage::ZERO,
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(vec![text_node(
+                "\u{f009a} No unread notifications",
+                theme,
+                10.0 * s,
+                false,
+                theme.muted,
+            )]),
+        };
+    }
+
+    let clear_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ClearNotifications);
+    let clear_btn = build_small_action_button(theme, "Clear", false, false, clear_hit, s, border_w);
+
+    let header = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            align_items: AlignItems::CENTER,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(18.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![
+            text_node(
+                format!("NOTIFICATIONS ({})", history.len()),
+                theme,
+                9.5 * s,
+                true,
+                theme.muted,
+            ),
+            clear_btn,
+        ]),
+    };
+
+    let mut children = Vec::with_capacity(1 + MAX_NOTIFICATION_HISTORY);
+    children.push(header);
+
+    for notif in history.iter().take(MAX_NOTIFICATION_HISTORY) {
+        let dot_color = match notif.urgency {
+            Urgency::Critical => theme.danger,
+            Urgency::Normal => theme.highlight,
+            Urgency::Low => theme.muted,
+        };
+        let headline =
+            if !notif.summary.is_empty() { notif.summary.as_str() } else { notif.body.as_str() };
+        let line = if notif.app_name.is_empty() {
+            sanitize_and_truncate(headline, 40)
+        } else {
+            format!(
+                "{}: {}",
+                sanitize_and_truncate(&notif.app_name, 11),
+                sanitize_and_truncate(headline, 26)
+            )
+        };
+
+        let dot = UiNode {
+            style: Style {
+                size: Size {
+                    width: Dimension::length(6.0 * s),
+                    height: Dimension::length(6.0 * s),
+                },
+                flex_shrink: 0.0,
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(
+                dot_color,
+                999.0 * s,
+                0.0,
+                Rgba::new(0, 0, 0, 0),
+            )),
+            hit_id: None,
+            content: UiContent::Container(Vec::new()),
+        };
+
+        children.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                box_sizing: BoxSizing::BorderBox,
+                gap: Size {
+                    width: LengthPercentage::length(7.0 * s),
+                    height: LengthPercentage::ZERO,
+                },
+                size: Size {
+                    width: Dimension::percent(1.0),
+                    height: Dimension::length(26.0 * s),
+                },
+                padding: taffy::Rect {
+                    left: LengthPercentage::length(8.0 * s),
+                    right: LengthPercentage::length(8.0 * s),
+                    top: LengthPercentage::ZERO,
+                    bottom: LengthPercentage::ZERO,
+                },
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(
+                with_alpha(theme.background, 140),
+                7.0 * s,
+                0.0,
+                Rgba::new(0, 0, 0, 0),
+            )),
+            hit_id: None,
+            content: UiContent::Container(vec![
+                dot,
+                text_node(line, theme, 9.5 * s, false, theme.secondary_text),
+            ]),
+        });
+    }
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            padding: taffy::Rect {
+                left: LengthPercentage::length(10.0 * s),
+                right: LengthPercentage::length(10.0 * s),
+                top: LengthPercentage::length(8.0 * s),
+                bottom: LengthPercentage::length(8.0 * s),
+            },
+            border: uniform_padding(border_w),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(4.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.surface,
+            12.0 * s,
+            border_w,
+            theme.accent,
+        )),
+        hit_id: None,
+        content: UiContent::Container(children),
+    }
+}
+
+fn build_power_button(
+    theme: &ThemeConfig,
+    icon: &str,
+    action: PowerAction,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, ControlCenterAction>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let hit_id = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::Power(action));
+    let is_poweroff = action == PowerAction::PowerOff;
+    let (fill, border, icon_color) = if is_poweroff {
+        (with_alpha(theme.danger, 35), theme.danger, theme.danger)
+    } else {
+        (theme.surface, theme.accent, theme.text)
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::auto(),
+                height: Dimension::length(34.0 * s),
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(fill, 10.0 * s, border_w, border)),
+        hit_id: Some(hit_id),
+        content: UiContent::Container(vec![text_node(icon, theme, 14.0 * s, false, icon_color)]),
+    }
+}
+
+fn build_power_footer(
+    theme: &ThemeConfig,
+    next_hit_id: &mut u64,
+    hit_actions: &mut HashMap<HitId, ControlCenterAction>,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let buttons = [
+        ("\u{f023}", PowerAction::Lock),
+        ("\u{f186}", PowerAction::Suspend),
+        ("\u{f0709}", PowerAction::Reboot),
+        ("\u{f011}", PowerAction::PowerOff),
+    ]
+    .into_iter()
+    .map(|(icon, action)| {
+        build_power_button(theme, icon, action, next_hit_id, hit_actions, s, border_w)
+    })
+    .collect();
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            margin: taffy::Rect {
+                left: LengthPercentageAuto::ZERO,
+                right: LengthPercentageAuto::ZERO,
+                top: LengthPercentageAuto::auto(),
+                bottom: LengthPercentageAuto::ZERO,
+            },
+            gap: Size {
+                width: LengthPercentage::length(8.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(buttons),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use tema_ipc::NightLightInfo;
+
+    use {
+        super::*,
+        crate::{
+            battery::BatteryState, network::WifiAccessPoint, notifications::NotificationState,
+            system::BrightnessState, ui::layout::DrawOp,
+        },
+    };
+
+    fn hit_center_for(view: &ControlCenterView, target: &ControlCenterAction) -> (f32, f32) {
+        let hit_id = view
+            .hit_actions
+            .iter()
+            .find_map(|(id, act)| (act == target).then_some(*id))
+            .unwrap_or_else(|| panic!("missing HitId for action {target:?}"));
+        let hr = view
+            .last_layout()
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == hit_id)
+            .unwrap_or_else(|| panic!("missing HitRect for action {target:?}"));
+        (hr.rect.x + hr.rect.width * 0.5, hr.rect.y + hr.rect.height * 0.5)
+    }
+
+    fn assert_all_ops_in_bounds(view: &ControlCenterView, phys_w: f32, phys_h: f32) {
+        for op in &view.last_layout().draw_ops {
+            match op {
+                DrawOp::RoundedRect { rect, .. } => {
+                    assert!(rect.x >= -0.5 && rect.y >= -0.5, "negative rect: {rect:?}");
+                    assert!(rect.x + rect.width <= phys_w + 0.5, "width overflow: {rect:?}");
+                    assert!(
+                        rect.y + rect.height <= phys_h + 0.5,
+                        "height overflow ({phys_h}): {rect:?}"
+                    );
+                }
+                DrawOp::Text { x, y, shaped, .. } => {
+                    assert!(*x >= -0.5 && *y >= -0.5, "negative text pos: ({x}, {y})");
+                    assert!(
+                        *y + shaped.height <= phys_h + 1.0,
+                        "text height overflow ({phys_h}): y={y} h={}",
+                        shaped.height
+                    );
+                }
+                DrawOp::Gradient { rect, .. } => {
+                    assert!(rect.x + rect.width <= phys_w + 0.5);
+                    assert!(rect.y + rect.height <= phys_h + 0.5);
+                }
+            }
+        }
+    }
+
+    fn sample_audio() -> AudioState {
+        AudioState {
+            available: true,
+            default_sink_name: Some("sink-analog".to_string()),
+            default_source_name: Some("src-mic".to_string()),
+            sinks: vec![
+                AudioDevice {
+                    id: 10,
+                    name: "sink-analog".to_string(),
+                    description: "Built-in Analog".to_string(),
+                    is_sink: true,
+                    volume_pct: 60,
+                    muted: false,
+                    channels: 2,
+                },
+                AudioDevice {
+                    id: 11,
+                    name: "sink-hdmi".to_string(),
+                    description: "HDMI Audio".to_string(),
+                    is_sink: true,
+                    volume_pct: 80,
+                    muted: false,
+                    channels: 2,
+                },
+            ],
+            sources: vec![
+                AudioDevice {
+                    id: 20,
+                    name: "src-mic".to_string(),
+                    description: "Internal Mic".to_string(),
+                    is_sink: false,
+                    volume_pct: 100,
+                    muted: false,
+                    channels: 1,
+                },
+                AudioDevice {
+                    id: 21,
+                    name: "src-usb".to_string(),
+                    description: "USB Headset Mic".to_string(),
+                    is_sink: false,
+                    volume_pct: 90,
+                    muted: false,
+                    channels: 1,
+                },
+            ],
+        }
+    }
+
+    fn sample_dbus(with_brightness: bool, with_notifications: bool) -> DbusSnapshot {
+        let mut notifications = NotificationState::default();
+        if with_notifications {
+            let now = Instant::now();
+            for (idx, summary) in ["Oldest First", "Second Msg", "Third Msg", "Newest Fourth"]
+                .into_iter()
+                .enumerate()
+            {
+                notifications.push_or_replace(
+                    0,
+                    format!("app{}", idx + 1),
+                    summary.to_string(),
+                    String::new(),
+                    Urgency::Normal,
+                    false,
+                    Vec::new(),
+                    None,
+                    5000,
+                    now,
+                );
+            }
+        }
+
+        DbusSnapshot {
+            battery: BatteryState { is_present: true, percentage: 86.0, ..Default::default() },
+            notifications,
+            brightness: if with_brightness {
+                BrightnessState {
+                    device: Some("intel_backlight".to_string()),
+                    current: 400,
+                    max: 1000,
+                }
+            } else {
+                BrightnessState::default()
+            },
+            wifi: WifiState {
+                available: true,
+                enabled: true,
+                device_path: Some("/org/freedesktop/NetworkManager/Devices/1".to_string()),
+                active_ssid: Some("OfficeNet".to_string()),
+                access_points: vec![
+                    WifiAccessPoint {
+                        ssid: "OfficeNet".to_string(),
+                        strength: 92,
+                        secured: true,
+                        active: true,
+                    },
+                    WifiAccessPoint {
+                        ssid: "Home5G".to_string(),
+                        strength: 78,
+                        secured: true,
+                        active: false,
+                    },
+                    WifiAccessPoint {
+                        ssid: "GuestOpen".to_string(),
+                        strength: 55,
+                        secured: false,
+                        active: false,
+                    },
+                    WifiAccessPoint {
+                        ssid: "OverflowNet".to_string(),
+                        strength: 20,
+                        secured: true,
+                        active: false,
+                    },
+                ],
+            },
+            bluetooth: BluetoothState {
+                available: true,
+                powered: true,
+                discovering: false,
+                adapter_path: Some("/org/bluez/hci0".to_string()),
+                devices: vec![
+                    BluetoothDevice {
+                        object_path: "/org/bluez/hci0/dev_11_22".to_string(),
+                        address: "11:22:33:44:55:66".to_string(),
+                        name: "WH-1000XM5".to_string(),
+                        paired: true,
+                        connected: true,
+                    },
+                    BluetoothDevice {
+                        object_path: "/org/bluez/hci0/dev_AA_BB".to_string(),
+                        address: "AA:BB:CC:DD:EE:FF".to_string(),
+                        name: "Keychron K2".to_string(),
+                        paired: true,
+                        connected: false,
+                    },
+                    BluetoothDevice {
+                        object_path: "/org/bluez/hci0/dev_CC_DD".to_string(),
+                        address: "CC:DD:EE:FF:00:11".to_string(),
+                        name: "MX Master".to_string(),
+                        paired: true,
+                        connected: false,
+                    },
+                    BluetoothDevice {
+                        object_path: "/org/bluez/hci0/dev_99_00".to_string(),
+                        address: "99:00:11:22:33:44".to_string(),
+                        name: "Unpaired Beacon".to_string(),
+                        paired: false,
+                        connected: false,
+                    },
+                ],
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn control_center_view_layouts_bento_tiles_sliders_and_drawers() {
+        let config = ShellConfig::default();
+        let audio = sample_audio();
+        let dbus = sample_dbus(true, true);
+        let tema = TemaState {
+            night_light: NightLightInfo { enabled: true, temperature: 3400, brightness: 1.0 },
+            ..Default::default()
+        };
+
+        let mut text = TextEngine::new();
+        let mut view = ControlCenterView::new();
+        assert_eq!(CC_LOGICAL_W, 368);
+        assert_eq!(CC_LOGICAL_H, 380);
+        assert_eq!(view.expanded_drawer(), None);
+
+        let phys_w = CC_LOGICAL_W as f32;
+        let phys_h = view.preferred_height(&audio, &dbus) as f32;
+        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+        assert_all_ops_in_bounds(&view, phys_w, phys_h);
+
+        // Thick 26px pill slider tracks extracted with positive widths.
+        let vol_rect = view.volume_track_rect().expect("volume track rect");
+        let bri_rect = view.brightness_track_rect().expect("brightness track rect");
+        assert!(vol_rect.width > 100.0 && (vol_rect.height - 26.0).abs() <= 0.5);
+        assert!(bri_rect.width > 100.0 && (bri_rect.height - 26.0).abs() <= 0.5);
+
+        // Hit-test volume slider across filled and unfilled areas (thumb & icon have hit_id: None).
+        let vol_cy = vol_rect.y + vol_rect.height * 0.5;
+        assert_eq!(view.hit_test(vol_rect.x, vol_cy), Some(ControlCenterAction::SetVolumePct(0)));
+        assert_eq!(
+            view.hit_test(vol_rect.x + vol_rect.width * 0.25, vol_cy),
+            Some(ControlCenterAction::SetVolumePct(25))
+        );
+        assert_eq!(
+            view.hit_test(vol_rect.x + vol_rect.width * 0.6, vol_cy),
+            Some(ControlCenterAction::SetVolumePct(60))
+        );
+        assert_eq!(
+            view.hit_test(vol_rect.x + vol_rect.width * 0.85, vol_cy),
+            Some(ControlCenterAction::SetVolumePct(85))
+        );
+        assert_eq!(
+            view.hit_test(vol_rect.x + vol_rect.width - 0.5, vol_cy),
+            Some(ControlCenterAction::SetVolumePct(100))
+        );
+
+        // Hit-test brightness slider.
+        let bri_cy = bri_rect.y + bri_rect.height * 0.5;
+        assert_eq!(
+            view.hit_test(bri_rect.x + bri_rect.width * 0.25, bri_cy),
+            Some(ControlCenterAction::SetBrightnessPct(25))
+        );
+        assert_eq!(
+            view.hit_test(bri_rect.x + bri_rect.width * 0.75, bri_cy),
+            Some(ControlCenterAction::SetBrightnessPct(75))
+        );
+
+        // Collapsed state hits split tiles, toggles, mute, drawer toggles, clear, and power bar.
+        let expected_collapsed = [
+            ControlCenterAction::ToggleWifi(false),
+            ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Wifi),
+            ControlCenterAction::ToggleBluetooth(false),
+            ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Bluetooth),
+            ControlCenterAction::ToggleNightLight,
+            ControlCenterAction::ToggleDnd,
+            ControlCenterAction::ToggleMute,
+            ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Audio),
+            ControlCenterAction::ClearNotifications,
+            ControlCenterAction::Power(PowerAction::Lock),
+            ControlCenterAction::Power(PowerAction::Suspend),
+            ControlCenterAction::Power(PowerAction::Reboot),
+            ControlCenterAction::Power(PowerAction::PowerOff),
+        ];
+        for action in expected_collapsed {
+            let (cx, cy) = hit_center_for(&view, &action);
+            assert_eq!(view.hit_test(cx, cy), Some(action));
+        }
+        // Drawer-only actions are hidden while collapsed.
+        assert!(!view.hit_actions.values().any(|a| matches!(
+            a,
+            ControlCenterAction::ScanWifi
+                | ControlCenterAction::ToggleBtDiscovery
+                | ControlCenterAction::SelectSink(_)
+                | ControlCenterAction::SelectSource(_)
+        )));
+
+        // Outside surface returns None.
+        assert_eq!(view.hit_test(phys_w + 10.0, 10.0), None);
+
+        // When brightness.device is None, brightness slider is omitted.
+        let no_bri_dbus = sample_dbus(false, false);
+        let compact_h = view.preferred_height(&AudioState::default(), &no_bri_dbus) as f32;
+        view.layout(
+            &config,
+            &AudioState::default(),
+            &no_bri_dbus,
+            &TemaState::default(),
+            phys_w,
+            compact_h,
+            1.0,
+            &mut text,
+        );
+        assert_all_ops_in_bounds(&view, phys_w, compact_h);
+        assert!(view.brightness_track_rect().is_none());
+        assert!(view.volume_track_rect().is_some());
+        assert!(!view
+            .hit_actions
+            .values()
+            .any(|a| *a == ControlCenterAction::ClearNotifications));
+    }
+
+    #[test]
+    fn control_center_drawer_toggling_and_preferred_height() {
+        let config = ShellConfig::default();
+        let mut audio = sample_audio();
+        audio.sinks.push(AudioDevice {
+            id: 12,
+            name: "sink-dp".to_string(),
+            description: "DisplayPort Audio".to_string(),
+            is_sink: true,
+            volume_pct: 70,
+            muted: false,
+            channels: 2,
+        });
+        audio.sources.push(AudioDevice {
+            id: 22,
+            name: "src-cam".to_string(),
+            description: "Webcam Mic".to_string(),
+            is_sink: false,
+            volume_pct: 80,
+            muted: false,
+            channels: 1,
+        });
+
+        let mut dbus = sample_dbus(true, false);
+        let mut text = TextEngine::new();
+        let mut view = ControlCenterView::new();
+        let phys_w = CC_LOGICAL_W as f32;
+
+        // Compact base height (brightness present, no notifications, collapsed).
+        let base_h = view.preferred_height(&audio, &dbus);
+        assert_eq!(base_h, 292 + 56 + 24);
+        view.layout(
+            &config,
+            &audio,
+            &dbus,
+            &TemaState::default(),
+            phys_w,
+            base_h as f32,
+            1.0,
+            &mut text,
+        );
+        assert_all_ops_in_bounds(&view, phys_w, base_h as f32);
+
+        // Expand Wi-Fi drawer.
+        view.toggle_drawer(ControlCenterDrawer::Wifi);
+        assert_eq!(view.expanded_drawer(), Some(ControlCenterDrawer::Wifi));
+        let wifi_h = view.preferred_height(&audio, &dbus);
+        assert_eq!(wifi_h, base_h + 44 + 28 * 3);
+        view.layout(
+            &config,
+            &audio,
+            &dbus,
+            &TemaState::default(),
+            phys_w,
+            wifi_h as f32,
+            1.0,
+            &mut text,
+        );
+        assert_all_ops_in_bounds(&view, phys_w, wifi_h as f32);
+
+        for action in [
+            ControlCenterAction::ScanWifi,
+            ControlCenterAction::DisconnectWifi,
+            ControlCenterAction::ConnectWifi("Home5G".to_string()),
+            ControlCenterAction::ConnectWifi("GuestOpen".to_string()),
+        ] {
+            let (cx, cy) = hit_center_for(&view, &action);
+            assert_eq!(view.hit_test(cx, cy), Some(action));
+        }
+        assert!(!view
+            .hit_actions
+            .values()
+            .any(|a| *a == ControlCenterAction::ConnectWifi("OverflowNet".to_string())));
+
+        // Switch directly to Bluetooth drawer.
+        view.toggle_drawer(ControlCenterDrawer::Bluetooth);
+        assert_eq!(view.expanded_drawer(), Some(ControlCenterDrawer::Bluetooth));
+        let bt_h = view.preferred_height(&audio, &dbus);
+        assert_eq!(bt_h, base_h + 44 + 28 * 3);
+        view.layout(
+            &config,
+            &audio,
+            &dbus,
+            &TemaState::default(),
+            phys_w,
+            bt_h as f32,
+            1.0,
+            &mut text,
+        );
+        assert_all_ops_in_bounds(&view, phys_w, bt_h as f32);
+
+        for action in [
+            ControlCenterAction::ToggleBtDiscovery,
+            ControlCenterAction::DisconnectBluetooth("/org/bluez/hci0/dev_11_22".to_string()),
+            ControlCenterAction::ConnectBluetooth("/org/bluez/hci0/dev_AA_BB".to_string()),
+            ControlCenterAction::ConnectBluetooth("/org/bluez/hci0/dev_CC_DD".to_string()),
+        ] {
+            let (cx, cy) = hit_center_for(&view, &action);
+            assert_eq!(view.hit_test(cx, cy), Some(action));
+        }
+        assert!(!view.hit_actions.values().any(|a| {
+            *a == ControlCenterAction::ConnectBluetooth("/org/bluez/hci0/dev_99_00".to_string())
+        }));
+
+        // Switch to Audio drawer (3 sinks, 2 sources capped).
+        view.toggle_drawer(ControlCenterDrawer::Audio);
+        assert_eq!(view.expanded_drawer(), Some(ControlCenterDrawer::Audio));
+        let audio_h = view.preferred_height(&audio, &dbus);
+        assert_eq!(audio_h, base_h + 24 + (18 + 26 * 3) + (18 + 26 * 2));
+        view.layout(
+            &config,
+            &audio,
+            &dbus,
+            &TemaState::default(),
+            phys_w,
+            audio_h as f32,
+            1.0,
+            &mut text,
+        );
+        assert_all_ops_in_bounds(&view, phys_w, audio_h as f32);
+
+        for action in [
+            ControlCenterAction::SelectSink("sink-analog".to_string()),
+            ControlCenterAction::SelectSink("sink-hdmi".to_string()),
+            ControlCenterAction::SelectSink("sink-dp".to_string()),
+            ControlCenterAction::SelectSource("src-mic".to_string()),
+            ControlCenterAction::SelectSource("src-usb".to_string()),
+        ] {
+            let (cx, cy) = hit_center_for(&view, &action);
+            assert_eq!(view.hit_test(cx, cy), Some(action));
+        }
+        assert!(!view
+            .hit_actions
+            .values()
+            .any(|a| *a == ControlCenterAction::SelectSource("src-cam".to_string())));
+
+        // Empty audio drawer uses minimum 48px and fits cleanly.
+        let empty_audio_h = view.preferred_height(&AudioState::default(), &dbus);
+        assert_eq!(empty_audio_h, base_h + 48);
+        view.layout(
+            &config,
+            &AudioState::default(),
+            &dbus,
+            &TemaState::default(),
+            phys_w,
+            empty_audio_h as f32,
+            1.0,
+            &mut text,
+        );
+        assert_all_ops_in_bounds(&view, phys_w, empty_audio_h as f32);
+
+        // Toggle same drawer again closes it.
+        view.toggle_drawer(ControlCenterDrawer::Audio);
+        assert_eq!(view.expanded_drawer(), None);
+        assert_eq!(view.preferred_height(&audio, &dbus), base_h);
+
+        // Unavailable Wi-Fi and Bluetooth omit chevron/toggle actions and drawer height.
+        dbus.wifi.available = false;
+        dbus.bluetooth.available = false;
+        view.toggle_drawer(ControlCenterDrawer::Wifi);
+        assert_eq!(view.preferred_height(&audio, &dbus), base_h);
+        view.layout(
+            &config,
+            &audio,
+            &dbus,
+            &TemaState::default(),
+            phys_w,
+            base_h as f32,
+            1.0,
+            &mut text,
+        );
+        assert!(!view.hit_actions.values().any(|a| matches!(
+            a,
+            ControlCenterAction::ToggleWifi(_)
+                | ControlCenterAction::ScanWifi
+                | ControlCenterAction::ToggleBluetooth(_)
+                | ControlCenterAction::ToggleBtDiscovery
+                | ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Wifi)
+                | ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Bluetooth)
+        )));
+
+        // Non-empty notifications + expanded drawer still fits inside preferred_height <= 720.
+        let full_dbus = sample_dbus(true, true);
+        view.toggle_drawer(ControlCenterDrawer::Audio);
+        let max_h = view.preferred_height(&audio, &full_dbus);
+        assert!(max_h <= 720);
+        view.layout(
+            &config,
+            &audio,
+            &full_dbus,
+            &TemaState::default(),
+            phys_w,
+            max_h as f32,
+            1.0,
+            &mut text,
+        );
+        assert_all_ops_in_bounds(&view, phys_w, max_h as f32);
+    }
+
+    #[test]
+    fn control_center_motion_float_open_close_transforms_sliders_and_settles() {
+        let mut config = ShellConfig::default();
+        let audio = sample_audio();
+        let dbus = sample_dbus(true, true);
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let mut view = ControlCenterView::new();
+        let phys_w = CC_LOGICAL_W as f32;
+        let phys_h = view.preferred_height(&audio, &dbus) as f32;
+
+        // Default constructed view renders settled at 1.0.
+        assert_eq!(view.open_progress(), 1.0);
+        assert!(!view.has_active_animations());
+        assert!(!view.is_fully_closed());
+
+        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+        let settled_vol = view.volume_track_rect().expect("settled vol rect");
+        let settled_bri = view.brightness_track_rect().expect("settled bri rect");
+
+        // Smooth open animation starts at 0.0 and scales/slides/fades slider rects.
+        let t0 = Instant::now();
+        view.set_open(true, AnimationStyle::Smooth, t0);
+        assert_eq!(view.open_progress(), 0.0);
+        assert!(view.has_active_animations());
+
+        config.bar.position = BarPosition::Bottom;
+        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+        let bottom_vol = view.volume_track_rect().expect("bottom vol rect");
+        let bottom_bri = view.brightness_track_rect().expect("bottom bri rect");
+        assert!(bottom_vol.width < settled_vol.width);
+        assert!(bottom_bri.width < settled_bri.width);
+        assert!(bottom_vol.y > settled_vol.y);
+        assert_eq!(
+            view.hit_test(
+                bottom_vol.x + bottom_vol.width * 0.5,
+                bottom_vol.y + bottom_vol.height * 0.5
+            ),
+            Some(ControlCenterAction::SetVolumePct(50))
+        );
+        match &view.last_layout().draw_ops[0] {
+            DrawOp::RoundedRect { style, .. } => assert_eq!(style.fill.a, 0),
+            other => panic!("expected root RoundedRect, got {other:?}"),
+        }
+
+        // Top bar slides from negative Y.
+        config.bar.position = BarPosition::Top;
+        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+        let top_vol = view.volume_track_rect().expect("top vol rect");
+        assert!(top_vol.y < bottom_vol.y);
+
+        // Settle open, then close completely.
+        assert!(view.step_animations(t0 + Duration::from_millis(90)));
+        assert!(view.open_progress() > 0.0 && view.open_progress() < 1.0);
+        assert!(view.step_animations(t0 + Duration::from_millis(180)));
+        assert_eq!(view.open_progress(), 1.0);
+        assert!(!view.has_active_animations());
+
+        let t1 = t0 + Duration::from_millis(250);
+        view.set_open(false, AnimationStyle::Smooth, t1);
+        assert!(view.has_active_animations());
+        assert!(!view.is_fully_closed());
+        assert!(view.step_animations(t1 + Duration::from_millis(130)));
+        assert!(view.is_fully_closed());
+
+        // Spring open + overshoot + close cycle.
+        let mut now = t1 + Duration::from_millis(200);
+        view.set_open(true, AnimationStyle::Spring, now);
+        let mut saw_active = false;
+        for _ in 0..180 {
+            now += Duration::from_millis(16);
+            if view.step_animations(now) {
+                saw_active = true;
+            }
+            if !view.has_active_animations() {
+                break;
+            }
+        }
+        assert!(saw_active);
+        assert!(!view.has_active_animations());
+        assert_eq!(view.open_progress(), 1.0);
+
+        view.set_open(false, AnimationStyle::Spring, now);
+        for _ in 0..180 {
+            now += Duration::from_millis(16);
+            view.step_animations(now);
+            if !view.has_active_animations() {
+                break;
+            }
+        }
+        assert!(view.is_fully_closed());
+    }
+}

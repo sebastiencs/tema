@@ -1,0 +1,7094 @@
+use std::{
+    collections::{hash_map::DefaultHasher, HashMap, HashSet},
+    env,
+    hash::{Hash, Hasher},
+    io::Write,
+    os::fd::BorrowedFd,
+    path::{Path, PathBuf},
+    process::{Command, ExitCode, Stdio},
+    rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+
+use nix::{
+    errno::Errno,
+    poll::{poll, PollFd, PollFlags, PollTimeout},
+    sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal},
+};
+
+use tema_shell::{
+    audio::{AudioBackend, AudioCommand},
+    bluetooth::BluetoothCommand,
+    clock,
+    config::{self, BarModule, BarPosition, ConfigWatcher, Rgba, ShellConfig, WallpaperMode},
+    ctl::{self, CtlReply, CtlRequest, CtlServer},
+    dbus::DbusRuntime,
+    ipc::{TemaIpcClient, TemaState},
+    mpris::MediaCommand,
+    network::NetworkCommand,
+    notifications::{
+        Notification, NotificationCommand, NotificationState, CLOSE_REASON_DISMISSED,
+        CLOSE_REASON_EXPIRED, MAX_VISIBLE_TOASTS,
+    },
+    polkit::{PolkitCommand, PolkitRequest, PolkitState},
+    render::{
+        DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, GlesTexture,
+        RectF, SwapchainError, TextEngine,
+    },
+    system::{PowerAction, SystemCommand},
+    telemetry::{ProcessSort, TelemetryCollector},
+    tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem},
+    ui::{
+        fade_rgba, layout::HitId, BarAction, BarView, BentoMonitorView, ControlCenterAction,
+        ControlCenterDrawer, ControlCenterView, MonitorAction, NotificationStackView,
+        PasswordEvent, PasswordInput, PolkitModalAction, PolkitModalView, PopupBackdrop,
+        PreviewAction, PreviewCardData, ToastAction, TrayMenuAction, TrayMenuView,
+        WallpaperRenderer, WorkspacePreviewView, BENTO_LOGICAL_H, BENTO_LOGICAL_W, CC_LOGICAL_W,
+        POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, TOAST_LOGICAL_W,
+    },
+    wayland::{
+        client::{LayerSurfaceIds, ShellEvent, WaylandClient},
+        proto::{
+            wl_pointer, wl_shm, wp_cursor_shape_device_v1, zwlr_layer_shell_v1,
+            zwlr_layer_surface_v1, Anchor, DRM_FORMAT_ARGB8888,
+        },
+        shm::{ShmBuffer, ShmCaptureBuffer},
+    },
+};
+
+const PREVIEW_GRACE_DURATION: Duration = Duration::from_millis(180);
+const MONITOR_GRACE_DURATION: Duration = Duration::from_millis(180);
+const DEFAULT_PREVIEW_CARD_WIDTH: u32 = 248;
+const NOTIF_MARGIN_GAP: i32 = 12;
+const POPUP_BAR_GAP: i32 = 8;
+
+static RUNNING: AtomicBool = AtomicBool::new(true);
+
+extern "C" fn handle_signal(_: libc::c_int) {
+    RUNNING.store(false, Ordering::SeqCst);
+}
+
+struct StderrLogger {
+    max_level: log::LevelFilter,
+}
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        if metadata.level() > self.max_level {
+            return false;
+        }
+        let target = metadata.target();
+        if (target.starts_with("cosmic_text") || target.starts_with("fontdb"))
+            && self.max_level != log::LevelFilter::Trace
+        {
+            return metadata.level() <= log::LevelFilter::Warn;
+        }
+        if self.max_level <= log::LevelFilter::Info && !target.starts_with("tema_shell") {
+            return metadata.level() <= log::LevelFilter::Warn;
+        }
+        true
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            let _ = writeln!(std::io::stderr(), "[{}] {}", record.level(), record.args());
+        }
+    }
+
+    fn flush(&self) {
+        let _ = std::io::stderr().flush();
+    }
+}
+
+fn init_logger() {
+    let max_level = match env::var("RUST_LOG").as_deref() {
+        Ok("trace") => log::LevelFilter::Trace,
+        Ok("debug") => log::LevelFilter::Debug,
+        Ok("warn") => log::LevelFilter::Warn,
+        Ok("error") => log::LevelFilter::Error,
+        Ok("off") => log::LevelFilter::Off,
+        _ => log::LevelFilter::Info,
+    };
+    let logger = Box::new(StderrLogger { max_level });
+    let _ = log::set_boxed_logger(logger);
+    log::set_max_level(max_level);
+}
+
+fn install_signal_handlers() -> Result<(), String> {
+    let action =
+        SigAction::new(SigHandler::Handler(handle_signal), SaFlags::empty(), SigSet::empty());
+    unsafe {
+        sigaction(Signal::SIGINT, &action).map_err(|e| format!("sigaction SIGINT: {e}"))?;
+        sigaction(Signal::SIGTERM, &action).map_err(|e| format!("sigaction SIGTERM: {e}"))?;
+    }
+    Ok(())
+}
+
+enum CliMode {
+    Daemon { config_path: PathBuf },
+    Ctl(CtlRequest),
+}
+
+fn parse_cli_args() -> Result<CliMode, String> {
+    let mut args = env::args_os().skip(1);
+    let Some(first) = args.next() else {
+        return Ok(CliMode::Daemon { config_path: config::default_config_path() });
+    };
+
+    if first == "ctl" {
+        let cmd = args.next().ok_or_else(|| {
+            "missing control command after `ctl` (expected one of: reload, toggle-control-center, toggle-dnd, toggle-stats, quit)".to_string()
+        })?;
+        if let Some(extra) = args.next() {
+            return Err(format!(
+                "unexpected argument after ctl command: {}",
+                extra.to_string_lossy()
+            ));
+        }
+        let cmd_str = cmd.to_string_lossy();
+        let req = ctl::parse_ctl_cli_arg(&cmd_str)?;
+        return Ok(CliMode::Ctl(req));
+    }
+
+    let mut config_path = None;
+    let mut pending = Some(first);
+    while let Some(arg) = pending.take().or_else(|| args.next()) {
+        if arg == "--config" {
+            let path = args
+                .next()
+                .ok_or_else(|| "missing path after --config".to_string())?;
+            config_path = Some(PathBuf::from(path));
+        } else {
+            return Err(format!("unknown argument: {}", arg.to_string_lossy()));
+        }
+    }
+
+    Ok(CliMode::Daemon {
+        config_path: config_path.unwrap_or_else(config::default_config_path),
+    })
+}
+
+fn bar_anchor(pos: BarPosition) -> Anchor {
+    match pos {
+        BarPosition::Top => Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+        BarPosition::Bottom => Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+    }
+}
+
+fn find_clock_format(modules: &[BarModule]) -> (Option<&str>, bool) {
+    let mut first: Option<&str> = None;
+    for module in modules {
+        match module {
+            BarModule::Clock { format } => {
+                if clock::format_has_seconds(format) {
+                    return (Some(format.as_str()), true);
+                }
+                if first.is_none() {
+                    first = Some(format.as_str());
+                }
+            }
+            BarModule::Pill { children, .. } => {
+                let (found, has_secs) = find_clock_format(children);
+                if has_secs {
+                    return (found, true);
+                }
+                if first.is_none() {
+                    first = found;
+                }
+            }
+            _ => {}
+        }
+    }
+    (first, false)
+}
+
+fn bar_clock_format(config: &ShellConfig) -> &str {
+    let mut first: Option<&str> = None;
+    for section in [&config.bar.left, &config.bar.center, &config.bar.right] {
+        let (found, has_secs) = find_clock_format(section);
+        if has_secs {
+            return found.unwrap_or("%H:%M");
+        }
+        if first.is_none() {
+            first = found;
+        }
+    }
+    first.unwrap_or("%H:%M")
+}
+
+fn find_min_stats_interval(modules: &[BarModule]) -> Option<u32> {
+    let mut min_ms: Option<u32> = None;
+    for module in modules {
+        let candidate = match module {
+            BarModule::Stats { interval_ms, .. } => Some(*interval_ms),
+            BarModule::Pill { children, .. } => find_min_stats_interval(children),
+            _ => None,
+        };
+        if let Some(ms) = candidate {
+            min_ms = Some(min_ms.map_or(ms, |cur| cur.min(ms)));
+        }
+    }
+    min_ms
+}
+
+fn stats_interval_ms(config: &ShellConfig) -> u64 {
+    let raw = [&config.bar.left, &config.bar.center, &config.bar.right]
+        .into_iter()
+        .filter_map(|section| find_min_stats_interval(section))
+        .min()
+        .unwrap_or(1000);
+    u64::from(raw.clamp(250, 60_000))
+}
+
+fn find_workspaces_preview_settings(modules: &[BarModule]) -> Option<(bool, bool, u32)> {
+    for module in modules {
+        match module {
+            BarModule::Workspaces { preview_enabled, preview_live, card_width, .. } => {
+                return Some((*preview_enabled, *preview_live, *card_width));
+            }
+            BarModule::Pill { children, .. } => {
+                if let Some(found) = find_workspaces_preview_settings(children) {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn workspaces_preview_settings(config: &ShellConfig) -> (bool, bool, u32) {
+    [&config.bar.left, &config.bar.center, &config.bar.right]
+        .into_iter()
+        .find_map(|section| find_workspaces_preview_settings(section))
+        .unwrap_or((true, true, DEFAULT_PREVIEW_CARD_WIDTH))
+}
+
+fn ms_until_deadline(deadline: Instant, now: Instant) -> u64 {
+    if deadline > now {
+        let nanos = deadline.saturating_duration_since(now).as_nanos();
+        ((nanos + 999_999) / 1_000_000) as u64
+    } else {
+        0
+    }
+}
+
+struct GpuState {
+    _gbm: Rc<GbmAllocator>,
+    wallpaper: WallpaperRenderer,
+    renderer: GlesRenderer,
+    text: TextEngine,
+}
+
+impl GpuState {
+    fn gbm(&self) -> &GbmAllocator {
+        &self._gbm
+    }
+}
+
+fn init_gpu(client: &WaylandClient, wallpaper_mode: &WallpaperMode) -> Option<GpuState> {
+    let Some(feedback) = client.dmabuf_feedback() else {
+        log::warn!(
+            "compositor did not advertise zwp_linux_dmabuf_v1 feedback; falling back to wl_shm"
+        );
+        return None;
+    };
+    let Some(dev) = feedback.render_device() else {
+        log::warn!("DMA-BUF feedback did not include a render device; falling back to wl_shm");
+        return None;
+    };
+
+    let gbm = match GbmAllocator::open_device(dev) {
+        Ok(gbm) => Rc::new(gbm),
+        Err(err) => {
+            log::warn!("GPU init failed (GBM open_device): {err}; falling back to wl_shm");
+            return None;
+        }
+    };
+
+    let egl = match EglContext::new(Rc::clone(&gbm)) {
+        Ok(egl) => egl,
+        Err(err) => {
+            log::warn!("GPU init failed (EGL): {err}; falling back to wl_shm");
+            return None;
+        }
+    };
+
+    let mut renderer = match GlesRenderer::new(egl) {
+        Ok(renderer) => renderer,
+        Err(err) => {
+            log::warn!("GPU init failed (GLES3 renderer): {err}; falling back to wl_shm");
+            return None;
+        }
+    };
+
+    let wallpaper = WallpaperRenderer::from_config(wallpaper_mode, &mut renderer);
+
+    log::info!("initialized GLES3 GPU renderer via GBM + zwp_linux_dmabuf_v1");
+    Some(GpuState { _gbm: gbm, wallpaper, renderer, text: TextEngine::new() })
+}
+
+struct BarSurface {
+    output_id: u32,
+    output_name: Option<String>,
+    ids: LayerSurfaceIds,
+    configured: Option<(u32, u32)>,
+    scale_120: u32,
+    shm_buffers: Vec<ShmBuffer>,
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+    view: BarView,
+    pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<u32>,
+    frame_pending: bool,
+}
+
+struct WallpaperSurface {
+    output_id: u32,
+    ids: LayerSurfaceIds,
+    configured: Option<(u32, u32)>,
+    scale_120: u32,
+    shm_buffers: Vec<ShmBuffer>,
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+}
+
+#[derive(Default)]
+struct MonitorHoverState {
+    grace: Option<Instant>,
+    hovered_pill: bool,
+    hovered_popup: bool,
+    pinned: bool,
+}
+
+impl MonitorHoverState {
+    fn on_enter_pill(&mut self) {
+        self.grace = None;
+        self.hovered_pill = true;
+    }
+
+    fn on_leave_pill(&mut self, popup_open: bool, now: Instant) {
+        self.hovered_pill = false;
+        if popup_open && !self.pinned && !self.hovered_pill && !self.hovered_popup {
+            self.grace.get_or_insert(now + MONITOR_GRACE_DURATION);
+        }
+    }
+
+    fn on_enter_popup(&mut self) {
+        self.grace = None;
+        self.hovered_popup = true;
+    }
+
+    fn on_leave_popup(&mut self, popup_open: bool, now: Instant) {
+        self.hovered_popup = false;
+        if popup_open && !self.pinned && !self.hovered_pill && !self.hovered_popup {
+            self.grace.get_or_insert(now + MONITOR_GRACE_DURATION);
+        }
+    }
+
+    fn reset_popup(&mut self) {
+        self.grace = None;
+        self.hovered_popup = false;
+        self.pinned = false;
+    }
+}
+
+struct MonitorSurface {
+    output_id: Option<u32>,
+    ids: LayerSurfaceIds,
+    configured: Option<(u32, u32)>,
+    scale_120: u32,
+    shm_buffers: Vec<ShmBuffer>,
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+    view: BentoMonitorView,
+    pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<u32>,
+    pointer_pos: Option<(f64, f64)>,
+    frame_pending: bool,
+    closing: bool,
+}
+
+struct CaptureJob {
+    toplevel_id: String,
+    source_id: u32,
+    session_id: u32,
+    frame_id: Option<u32>,
+    shm_buf: Option<ShmCaptureBuffer>,
+}
+
+struct TrayMenuSurface {
+    output_id: u32,
+    output_name: Option<String>,
+    bus_name: String,
+    menu_path: String,
+    bar_position: BarPosition,
+    bar_height: u32,
+    bar_width: u32,
+    slot_center_x: f32,
+    ids: LayerSurfaceIds,
+    configured: Option<(u32, u32)>,
+    logical_size: (u32, u32),
+    scale_120: u32,
+    shm_buffers: Vec<ShmBuffer>,
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+    view: TrayMenuView,
+    items: Vec<MenuItem>,
+    pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<u32>,
+    pointer_pos: Option<(f64, f64)>,
+    frame_pending: bool,
+    closing: bool,
+}
+
+struct TrayMenuAnchor {
+    output_id: u32,
+    output_name: Option<String>,
+    bar_position: BarPosition,
+    bar_height: u32,
+    bar_width: u32,
+    slot_center_x: f32,
+    bus_name: String,
+    menu_path: String,
+}
+
+struct PreviewSurface {
+    output_id: u32,
+    output_name: Option<String>,
+    workspace_index: u32,
+    bar_position: BarPosition,
+    top_margin: i32,
+    bottom_margin: i32,
+    ids: LayerSurfaceIds,
+    configured: Option<(u32, u32)>,
+    logical_size: (u32, u32),
+    scale_120: u32,
+    cards: Vec<PreviewCardData>,
+    card_width: u32,
+    textures: HashMap<String, GlesTexture>,
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+    shm_buffers: Vec<ShmBuffer>,
+    view: WorkspacePreviewView,
+    pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<u32>,
+    pointer_pos: Option<(f64, f64)>,
+    pointer_inside: bool,
+    frame_pending: bool,
+    closing: bool,
+    close_at: Option<Instant>,
+    capture_jobs: Vec<CaptureJob>,
+}
+
+struct NotificationSurface {
+    output_id: Option<u32>,
+    output_name: Option<String>,
+    bar_position: BarPosition,
+    ids: LayerSurfaceIds,
+    configured: Option<(u32, u32)>,
+    logical_size: (u32, u32),
+    scale_120: u32,
+    icon_textures: HashMap<(u32, Instant), GlesTexture>,
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+    shm_buffers: Vec<ShmBuffer>,
+    view: NotificationStackView,
+    last_toasts: Vec<Notification>,
+    pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<u32>,
+    pointer_pos: Option<(f64, f64)>,
+    frame_pending: bool,
+}
+
+struct PolkitModalSurface {
+    request: PolkitRequest,
+    ids: LayerSurfaceIds,
+    configured: Option<(u32, u32)>,
+    scale_120: u32,
+    shm_buffers: Vec<ShmBuffer>,
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+    view: PolkitModalView,
+    password: PasswordInput,
+    last_error_seq: u64,
+    frame_pending: bool,
+    last_frame_at: Instant,
+    pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<u32>,
+    pointer_pos: Option<(f64, f64)>,
+}
+
+struct ControlCenterSurface {
+    output_id: Option<u32>,
+    output_name: Option<String>,
+    bar_position: BarPosition,
+    ids: LayerSurfaceIds,
+    configured: Option<(u32, u32)>,
+    logical_h: u32,
+    scale_120: u32,
+    shm_buffers: Vec<ShmBuffer>,
+    targets: Vec<Option<EglRenderTarget>>,
+    swapchain: DmabufSwapchain,
+    swapchain_generation: u64,
+    view: ControlCenterView,
+    pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<u32>,
+    pointer_pos: Option<(f64, f64)>,
+    frame_pending: bool,
+    closing: bool,
+}
+
+fn cleanup_bar(bar: &mut BarSurface, client: &mut WaylandClient) {
+    bar.targets.clear();
+    bar.swapchain.clear(client);
+    for buf in bar.shm_buffers.drain(..) {
+        client.destroy_buffer(buf.buffer_id);
+    }
+    client.destroy_layer_surface(&bar.ids);
+}
+
+fn cleanup_wallpaper(wp: &mut WallpaperSurface, client: &mut WaylandClient) {
+    wp.targets.clear();
+    wp.swapchain.clear(client);
+    for buf in wp.shm_buffers.drain(..) {
+        client.destroy_buffer(buf.buffer_id);
+    }
+    client.destroy_layer_surface(&wp.ids);
+}
+
+fn cleanup_monitor(monitor: &mut MonitorSurface, client: &mut WaylandClient) {
+    monitor.targets.clear();
+    monitor.swapchain.clear(client);
+    for buf in monitor.shm_buffers.drain(..) {
+        client.destroy_buffer(buf.buffer_id);
+    }
+    client.destroy_layer_surface(&monitor.ids);
+}
+
+fn cleanup_capture_job(job: CaptureJob, client: &mut WaylandClient) {
+    if let Some(frame_id) = job.frame_id {
+        client.destroy_capture_frame(frame_id);
+    }
+    client.destroy_capture_session(job.source_id, job.session_id);
+    if let Some(buf) = job.shm_buf {
+        client.destroy_buffer(buf.buffer_id);
+        drop(buf);
+    }
+}
+
+fn cleanup_preview(preview: &mut PreviewSurface, client: &mut WaylandClient) {
+    for job in preview.capture_jobs.drain(..) {
+        cleanup_capture_job(job, client);
+    }
+    preview.textures.clear();
+    preview.targets.clear();
+    preview.swapchain.clear(client);
+    for buf in preview.shm_buffers.drain(..) {
+        client.destroy_buffer(buf.buffer_id);
+    }
+    client.destroy_layer_surface(&preview.ids);
+}
+
+fn close_preview_popup(preview_popup: &mut Option<PreviewSurface>, client: &mut WaylandClient) {
+    if let Some(mut preview) = preview_popup.take() {
+        cleanup_preview(&mut preview, client);
+    }
+}
+
+fn request_close_preview(
+    preview_popup: &mut Option<PreviewSurface>,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    now: Instant,
+) -> Result<(), String> {
+    let Some(preview) = preview_popup.as_mut() else {
+        return Ok(());
+    };
+    preview.close_at = None;
+    let Some((w, h)) = preview.configured else {
+        close_preview_popup(preview_popup, client);
+        return Ok(());
+    };
+    if preview.closing {
+        return Ok(());
+    }
+    preview.closing = true;
+    preview.view.set_open(false, config.animations.style, now);
+    if preview.view.is_fully_closed() {
+        close_preview_popup(preview_popup, client);
+        return Ok(());
+    }
+    present_preview(client, gpu, preview, config, None, w, h, preview.view.has_active_animations())
+}
+
+fn cleanup_notifications(notif: &mut NotificationSurface, client: &mut WaylandClient) {
+    notif.icon_textures.clear();
+    notif.targets.clear();
+    notif.swapchain.clear(client);
+    for buf in notif.shm_buffers.drain(..) {
+        client.destroy_buffer(buf.buffer_id);
+    }
+    client.destroy_layer_surface(&notif.ids);
+}
+
+fn close_notification_surface(
+    notif_surface: &mut Option<NotificationSurface>,
+    client: &mut WaylandClient,
+) {
+    if let Some(mut notif) = notif_surface.take() {
+        cleanup_notifications(&mut notif, client);
+    }
+}
+
+fn close_backdrop_if_unused(
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    control_center: &Option<ControlCenterSurface>,
+    tray_menu_popup: &Option<TrayMenuSurface>,
+    client: &mut WaylandClient,
+) {
+    if polkit_modal.is_none() && control_center.is_none() && tray_menu_popup.is_none() {
+        backdrop.close(client);
+    }
+}
+
+fn close_monitor_popup(
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    collector: &mut TelemetryCollector,
+    client: &mut WaylandClient,
+) {
+    if let Some(mut monitor) = monitor_popup.take() {
+        cleanup_monitor(&mut monitor, client);
+    }
+    monitor_hover.reset_popup();
+    collector.set_full_mode(false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_close_monitor(
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    collector: &mut TelemetryCollector,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    now: Instant,
+) -> Result<(), String> {
+    monitor_hover.grace = None;
+    monitor_hover.pinned = false;
+    let Some(monitor) = monitor_popup.as_mut() else {
+        return Ok(());
+    };
+    monitor.view.set_pinned(false);
+    let Some((w, h)) = monitor.configured else {
+        close_monitor_popup(monitor_popup, monitor_hover, collector, client);
+        return Ok(());
+    };
+    if monitor.closing {
+        return Ok(());
+    }
+    monitor.closing = true;
+    monitor.view.set_open(false, config.animations.style, now);
+    if monitor.view.is_fully_closed() {
+        close_monitor_popup(monitor_popup, monitor_hover, collector, client);
+        return Ok(());
+    }
+    present_monitor(
+        client,
+        gpu,
+        monitor,
+        config,
+        collector,
+        None,
+        w,
+        h,
+        monitor.view.has_active_animations(),
+    )
+}
+
+fn cleanup_tray_menu(menu: &mut TrayMenuSurface, client: &mut WaylandClient) {
+    menu.targets.clear();
+    menu.swapchain.clear(client);
+    for buf in menu.shm_buffers.drain(..) {
+        client.destroy_buffer(buf.buffer_id);
+    }
+    client.destroy_layer_surface(&menu.ids);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn close_tray_menu_popup(
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    control_center: &Option<ControlCenterSurface>,
+    client: &mut WaylandClient,
+    dbus: &DbusRuntime,
+    pending_anchor: &mut Option<TrayMenuAnchor>,
+    notify_dbus: bool,
+) {
+    let had_pending = pending_anchor.take().is_some();
+    let had_menu = if let Some(mut menu) = tray_menu_popup.take() {
+        cleanup_tray_menu(&mut menu, client);
+        close_backdrop_if_unused(backdrop, polkit_modal, control_center, tray_menu_popup, client);
+        true
+    } else {
+        false
+    };
+    if notify_dbus && (had_menu || had_pending) {
+        dbus.send_tray(TrayCommand::CloseMenu);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_close_tray_menu(
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    control_center: &Option<ControlCenterSurface>,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    dbus: &DbusRuntime,
+    pending_anchor: &mut Option<TrayMenuAnchor>,
+    notify_dbus: bool,
+    now: Instant,
+) -> Result<(), String> {
+    let had_pending = pending_anchor.take().is_some();
+    let Some(menu) = tray_menu_popup.as_mut() else {
+        if notify_dbus && had_pending {
+            dbus.send_tray(TrayCommand::CloseMenu);
+        }
+        return Ok(());
+    };
+    let Some((w, h)) = menu.configured else {
+        close_tray_menu_popup(
+            tray_menu_popup,
+            backdrop,
+            polkit_modal,
+            control_center,
+            client,
+            dbus,
+            pending_anchor,
+            notify_dbus,
+        );
+        return Ok(());
+    };
+    if menu.closing {
+        if notify_dbus && had_pending {
+            dbus.send_tray(TrayCommand::CloseMenu);
+        }
+        return Ok(());
+    }
+    if notify_dbus {
+        dbus.send_tray(TrayCommand::CloseMenu);
+    }
+    menu.closing = true;
+    menu.view.set_open(false, config.animations.style, now);
+    if menu.view.is_fully_closed() {
+        close_tray_menu_popup(
+            tray_menu_popup,
+            backdrop,
+            polkit_modal,
+            control_center,
+            client,
+            dbus,
+            pending_anchor,
+            false,
+        );
+        return Ok(());
+    }
+    present_tray_menu(client, gpu, menu, config, None, w, h, menu.view.has_active_animations())
+}
+
+fn pixmap_hash(w: u32, h: u32, rgba: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    w.hash(&mut hasher);
+    h.hash(&mut hasher);
+    rgba.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn sync_tray_icon_textures(
+    gpu: Option<&mut GpuState>,
+    items: &[TrayItem],
+    textures: &mut HashMap<String, GlesTexture>,
+    hashes: &mut HashMap<String, u64>,
+) {
+    textures.retain(|service, _| {
+        items
+            .iter()
+            .any(|i| i.service == *service && !i.passive && i.icon_pixmap.is_some())
+    });
+    hashes.retain(|service, _| {
+        items
+            .iter()
+            .any(|i| i.service == *service && !i.passive && i.icon_pixmap.is_some())
+    });
+    let Some(gpu) = gpu else {
+        return;
+    };
+    for item in items {
+        if item.passive {
+            continue;
+        }
+        let Some((w, h, rgba)) = item.icon_pixmap.as_ref() else {
+            continue;
+        };
+        let hash = pixmap_hash(*w, *h, rgba);
+        if hashes.get(&item.service).copied() == Some(hash) && textures.contains_key(&item.service)
+        {
+            continue;
+        }
+        match gpu.renderer.upload_rgba_texture(*w, *h, rgba) {
+            Ok(tex) => {
+                textures.insert(item.service.clone(), tex);
+                hashes.insert(item.service.clone(), hash);
+            }
+            Err(err) => {
+                log::debug!("upload tray icon texture ({}) failed: {err}", item.service);
+            }
+        }
+    }
+}
+
+fn fit_icon_rect(bounds: RectF, tex_w: u32, tex_h: u32) -> RectF {
+    if tex_w == 0 || tex_h == 0 || bounds.width <= 0.0 || bounds.height <= 0.0 {
+        return bounds;
+    }
+    let scale = (bounds.width / tex_w as f32).min(bounds.height / tex_h as f32);
+    let w = tex_w as f32 * scale;
+    let h = tex_h as f32 * scale;
+    RectF {
+        x: bounds.x + (bounds.width - w) * 0.5,
+        y: bounds.y + (bounds.height - h) * 0.5,
+        width: w,
+        height: h,
+    }
+}
+
+fn cleanup_polkit_modal(modal: &mut PolkitModalSurface, client: &mut WaylandClient) {
+    modal.targets.clear();
+    modal.swapchain.clear(client);
+    for buf in modal.shm_buffers.drain(..) {
+        client.destroy_buffer(buf.buffer_id);
+    }
+    client.destroy_layer_surface(&modal.ids);
+}
+
+fn close_polkit_modal(
+    polkit_modal: &mut Option<PolkitModalSurface>,
+    backdrop: &mut PopupBackdrop,
+    control_center: &Option<ControlCenterSurface>,
+    tray_menu_popup: &Option<TrayMenuSurface>,
+    client: &mut WaylandClient,
+) {
+    if let Some(mut modal) = polkit_modal.take() {
+        cleanup_polkit_modal(&mut modal, client);
+        close_backdrop_if_unused(backdrop, polkit_modal, control_center, tray_menu_popup, client);
+    }
+}
+
+fn cleanup_control_center(cc: &mut ControlCenterSurface, client: &mut WaylandClient) {
+    cc.targets.clear();
+    cc.swapchain.clear(client);
+    for buf in cc.shm_buffers.drain(..) {
+        client.destroy_buffer(buf.buffer_id);
+    }
+    client.destroy_layer_surface(&cc.ids);
+}
+
+fn close_control_center(
+    control_center: &mut Option<ControlCenterSurface>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    tray_menu_popup: &Option<TrayMenuSurface>,
+    client: &mut WaylandClient,
+) {
+    if let Some(mut cc) = control_center.take() {
+        cleanup_control_center(&mut cc, client);
+        close_backdrop_if_unused(backdrop, polkit_modal, control_center, tray_menu_popup, client);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_close_control_center(
+    control_center: &mut Option<ControlCenterSurface>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    tray_menu_popup: &Option<TrayMenuSurface>,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    audio: &tema_shell::audio::AudioState,
+    dbus_snap: &tema_shell::dbus::DbusSnapshot,
+    tema: &TemaState,
+    now: Instant,
+) -> Result<(), String> {
+    let Some(cc) = control_center.as_mut() else {
+        return Ok(());
+    };
+    let Some((w, h)) = cc.configured else {
+        close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+        return Ok(());
+    };
+    if cc.closing {
+        return Ok(());
+    }
+    cc.closing = true;
+    cc.view.set_open(false, config.animations.style, now);
+    if cc.view.is_fully_closed() {
+        close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+        return Ok(());
+    }
+    present_control_center(
+        client,
+        gpu,
+        cc,
+        config,
+        audio,
+        dbus_snap,
+        tema,
+        None,
+        w,
+        h,
+        cc.view.has_active_animations(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn close_backdrop_popups(
+    control_center: &mut Option<ControlCenterSurface>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    client: &mut WaylandClient,
+    dbus: &DbusRuntime,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+) {
+    if control_center.is_some() {
+        close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+    }
+    if tray_menu_popup.is_some() || pending_tray_menu_anchor.is_some() {
+        close_tray_menu_popup(
+            tray_menu_popup,
+            backdrop,
+            polkit_modal,
+            control_center,
+            client,
+            dbus,
+            pending_tray_menu_anchor,
+            true,
+        );
+    }
+    if backdrop.is_open() {
+        backdrop.close(client);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_close_backdrop_popups(
+    control_center: &mut Option<ControlCenterSurface>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    client: &mut WaylandClient,
+    mut gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    audio: &tema_shell::audio::AudioState,
+    dbus: &DbusRuntime,
+    dbus_snap: &tema_shell::dbus::DbusSnapshot,
+    tema: &TemaState,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    now: Instant,
+) -> Result<(), String> {
+    if control_center.is_some() {
+        request_close_control_center(
+            control_center,
+            backdrop,
+            polkit_modal,
+            tray_menu_popup,
+            client,
+            gpu.as_deref_mut(),
+            config,
+            audio,
+            dbus_snap,
+            tema,
+            now,
+        )?;
+    }
+    if tray_menu_popup.is_some() || pending_tray_menu_anchor.is_some() {
+        request_close_tray_menu(
+            tray_menu_popup,
+            backdrop,
+            polkit_modal,
+            control_center,
+            client,
+            gpu,
+            config,
+            dbus,
+            pending_tray_menu_anchor,
+            true,
+            now,
+        )?;
+    }
+    close_backdrop_if_unused(backdrop, polkit_modal, control_center, tray_menu_popup, client);
+    Ok(())
+}
+
+fn spawn_lock_screen() {
+    let lock_bin = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("tema-lock")))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("tema-lock"));
+    match Command::new(&lock_bin).stdin(Stdio::null()).spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(err) => {
+            log::error!("failed to spawn {}: {err}", lock_bin.display());
+        }
+    }
+}
+
+fn effective_scale(ids: &LayerSurfaceIds, scale_120: u32) -> f32 {
+    if ids.viewport_id.is_some() {
+        scale_120.max(1) as f32 / 120.0
+    } else {
+        1.0
+    }
+}
+
+fn compute_surface_size(
+    ids: &LayerSurfaceIds,
+    scale_120: u32,
+    logical_w: u32,
+    logical_h: u32,
+) -> (f32, u32, u32) {
+    if ids.viewport_id.is_some() {
+        let scale_120 = scale_120.max(1);
+        let w = ((u64::from(logical_w) * u64::from(scale_120) + 60) / 120).max(1) as u32;
+        let h = ((u64::from(logical_h) * u64::from(scale_120) + 60) / 120).max(1) as u32;
+        (scale_120 as f32 / 120.0, w, h)
+    } else {
+        (1.0, logical_w, logical_h)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn acquire_gpu_slot(
+    client: &mut WaylandClient,
+    gbm: &GbmAllocator,
+    renderer: &GlesRenderer,
+    surface_id: u32,
+    swapchain: &mut DmabufSwapchain,
+    swapchain_generation: &mut u64,
+    targets: &mut Vec<Option<EglRenderTarget>>,
+    phys_w: u32,
+    phys_h: u32,
+) -> Result<Option<usize>, String> {
+    let modifiers = client
+        .dmabuf_feedback()
+        .map(|fb| fb.modifiers_for(DRM_FORMAT_ARGB8888))
+        .unwrap_or_default();
+
+    let slot_idx = match swapchain.acquire(gbm, client, phys_w, phys_h, &modifiers) {
+        Ok(idx) => idx,
+        Err(SwapchainError::Exhausted) => {
+            log::debug!("swapchain exhausted for surface={surface_id}, skipping frame");
+            return Ok(None);
+        }
+        Err(err) => return Err(format!("swapchain acquire: {err}")),
+    };
+
+    let current_gen = swapchain.generation();
+    if current_gen != *swapchain_generation {
+        targets.clear();
+        *swapchain_generation = current_gen;
+    }
+    if targets.len() <= slot_idx {
+        targets.resize_with(slot_idx + 1, || None);
+    }
+    if targets[slot_idx].is_none() {
+        let target = renderer
+            .egl()
+            .import_render_target(&swapchain.slot(slot_idx).bo)
+            .map_err(|e| format!("EGL import render target: {e}"))?;
+        targets[slot_idx] = Some(target);
+    }
+    Ok(Some(slot_idx))
+}
+
+fn map_bar_for_output(
+    client: &mut WaylandClient,
+    config: &ShellConfig,
+    output_id: u32,
+    output_name: Option<String>,
+    audio: &AudioBackend,
+    dbus: &DbusRuntime,
+) -> Result<BarSurface, String> {
+    let bar_cfg = config.bar_for_output(output_name.as_deref());
+    let anchor = bar_anchor(bar_cfg.position);
+    let ids = client
+        .create_layer_surface(
+            Some(output_id),
+            zwlr_layer_shell_v1::LAYER_TOP,
+            "tema-shell-bar",
+            0,
+            bar_cfg.height,
+            anchor,
+            bar_cfg.height as i32,
+            zwlr_layer_surface_v1::KB_ON_DEMAND,
+        )
+        .map_err(|e| format!("create_layer_surface bar: {e}"))?;
+
+    log::info!(
+        "mapped bar surface={} on output={} ({:?}) position={:?} height={}",
+        ids.surface_id,
+        output_id,
+        output_name,
+        bar_cfg.position,
+        bar_cfg.height
+    );
+
+    let swapchain = DmabufSwapchain::new();
+    let swapchain_generation = swapchain.generation();
+    let mut view = BarView::new();
+    view.set_audio_state(audio.state());
+    view.set_dbus_snapshot(dbus.snapshot());
+    Ok(BarSurface {
+        output_id,
+        output_name,
+        ids,
+        configured: None,
+        scale_120: 120,
+        shm_buffers: Vec::new(),
+        targets: Vec::new(),
+        swapchain,
+        swapchain_generation,
+        view,
+        pointer_enter_serial: None,
+        last_cursor_shape: None,
+        frame_pending: false,
+    })
+}
+
+fn map_wallpaper_for_output(
+    client: &mut WaylandClient,
+    output_id: u32,
+    output_name: Option<&str>,
+) -> Result<WallpaperSurface, String> {
+    let ids = client
+        .create_layer_surface(
+            Some(output_id),
+            zwlr_layer_shell_v1::LAYER_BACKGROUND,
+            "tema-shell-wallpaper",
+            0,
+            0,
+            Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+            -1,
+            zwlr_layer_surface_v1::KB_NONE,
+        )
+        .map_err(|e| format!("create_layer_surface wallpaper: {e}"))?;
+
+    client.set_input_region(ids.surface_id, &[]);
+
+    log::info!(
+        "mapped wallpaper surface={} on output={} ({:?})",
+        ids.surface_id,
+        output_id,
+        output_name
+    );
+
+    let swapchain = DmabufSwapchain::new();
+    let swapchain_generation = swapchain.generation();
+    Ok(WallpaperSurface {
+        output_id,
+        ids,
+        configured: None,
+        scale_120: 120,
+        shm_buffers: Vec::new(),
+        targets: Vec::new(),
+        swapchain,
+        swapchain_generation,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_bar(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    bar: &mut BarSurface,
+    config: &ShellConfig,
+    tema: &TemaState,
+    tray_icon_textures: &HashMap<String, GlesTexture>,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+    request_frame: bool,
+) -> Result<(), String> {
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+
+    if let Some(gpu) = gpu {
+        let (scale, phys_w, phys_h) =
+            compute_surface_size(&bar.ids, bar.scale_120, logical_w, logical_h);
+
+        let Some(slot_idx) = acquire_gpu_slot(
+            client,
+            gpu.gbm(),
+            &gpu.renderer,
+            bar.ids.surface_id,
+            &mut bar.swapchain,
+            &mut bar.swapchain_generation,
+            &mut bar.targets,
+            phys_w,
+            phys_h,
+        )?
+        else {
+            return Ok(());
+        };
+
+        let target = bar.targets[slot_idx]
+            .as_ref()
+            .expect("render target initialized");
+
+        let bar_cfg = config.bar_for_output(bar.output_name.as_deref());
+        let output_label = bar.output_name.as_deref().unwrap_or("");
+
+        gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+        bar.view.build_and_render(
+            config,
+            &bar_cfg,
+            output_label,
+            tema,
+            phys_w as f32,
+            phys_h as f32,
+            scale,
+            &mut gpu.renderer,
+            &mut gpu.text,
+        );
+        for (rect, service) in bar.view.tray_icon_rects() {
+            if let Some(tex) = tray_icon_textures.get(service) {
+                let fitted = fit_icon_rect(*rect, tex.width(), tex.height());
+                gpu.renderer
+                    .draw_texture(fitted, 3.0 * scale, tex, Rgba::rgb(0xFF, 0xFF, 0xFF));
+            }
+        }
+        gpu.renderer.end_frame();
+
+        if request_frame && !bar.frame_pending {
+            client.request_frame(bar.ids.surface_id);
+            bar.frame_pending = true;
+        }
+
+        let wl_buffer_id = bar.swapchain.slot(slot_idx).wl_buffer_id;
+        client.present_buffer(&bar.ids, serial, wl_buffer_id, logical_w, logical_h, phys_w, phys_h);
+    } else {
+        if request_frame && !bar.frame_pending {
+            client.request_frame(bar.ids.surface_id);
+            bar.frame_pending = true;
+        }
+        let buf = client
+            .ack_and_present_solid(
+                &bar.ids,
+                serial,
+                logical_w,
+                logical_h,
+                bar.scale_120,
+                config.theme.background,
+            )
+            .map_err(|e| format!("present solid bar: {e}"))?;
+        bar.shm_buffers.push(buf);
+    }
+
+    Ok(())
+}
+
+fn present_wallpaper(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    wp: &mut WallpaperSurface,
+    config: &ShellConfig,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<(), String> {
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+
+    if let Some(gpu) = gpu {
+        let (_scale, phys_w, phys_h) =
+            compute_surface_size(&wp.ids, wp.scale_120, logical_w, logical_h);
+
+        let Some(slot_idx) = acquire_gpu_slot(
+            client,
+            gpu.gbm(),
+            &gpu.renderer,
+            wp.ids.surface_id,
+            &mut wp.swapchain,
+            &mut wp.swapchain_generation,
+            &mut wp.targets,
+            phys_w,
+            phys_h,
+        )?
+        else {
+            return Ok(());
+        };
+
+        let target = wp.targets[slot_idx]
+            .as_ref()
+            .expect("render target initialized");
+
+        gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+        gpu.wallpaper
+            .draw(&mut gpu.renderer, phys_w as f32, phys_h as f32);
+        gpu.renderer.end_frame();
+
+        let wl_buffer_id = wp.swapchain.slot(slot_idx).wl_buffer_id;
+        client.present_buffer(&wp.ids, serial, wl_buffer_id, logical_w, logical_h, phys_w, phys_h);
+    } else {
+        let buf = client
+            .ack_and_present_solid(
+                &wp.ids,
+                serial,
+                logical_w,
+                logical_h,
+                wp.scale_120,
+                config.theme.background,
+            )
+            .map_err(|e| format!("present solid wallpaper: {e}"))?;
+        wp.shm_buffers.push(buf);
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_monitor(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    monitor: &mut MonitorSurface,
+    config: &ShellConfig,
+    collector: &TelemetryCollector,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+    request_frame: bool,
+) -> Result<(), String> {
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+
+    if let Some(gpu) = gpu {
+        let (scale, phys_w, phys_h) =
+            compute_surface_size(&monitor.ids, monitor.scale_120, logical_w, logical_h);
+
+        let Some(slot_idx) = acquire_gpu_slot(
+            client,
+            gpu.gbm(),
+            &gpu.renderer,
+            monitor.ids.surface_id,
+            &mut monitor.swapchain,
+            &mut monitor.swapchain_generation,
+            &mut monitor.targets,
+            phys_w,
+            phys_h,
+        )?
+        else {
+            return Ok(());
+        };
+
+        let target = monitor.targets[slot_idx]
+            .as_ref()
+            .expect("render target initialized");
+
+        gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+        monitor.view.build_and_render(
+            config,
+            collector.snapshot(),
+            collector.process_sort(),
+            phys_w as f32,
+            phys_h as f32,
+            scale,
+            &mut gpu.renderer,
+            &mut gpu.text,
+        );
+        gpu.renderer.end_frame();
+
+        if request_frame && !monitor.frame_pending {
+            client.request_frame(monitor.ids.surface_id);
+            monitor.frame_pending = true;
+        }
+
+        let wl_buffer_id = monitor.swapchain.slot(slot_idx).wl_buffer_id;
+        client.present_buffer(
+            &monitor.ids,
+            serial,
+            wl_buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+    } else {
+        if request_frame && !monitor.frame_pending {
+            client.request_frame(monitor.ids.surface_id);
+            monitor.frame_pending = true;
+        }
+        let buf = client
+            .ack_and_present_solid(
+                &monitor.ids,
+                serial,
+                logical_w,
+                logical_h,
+                monitor.scale_120,
+                config.theme.surface,
+            )
+            .map_err(|e| format!("present solid monitor: {e}"))?;
+        monitor.shm_buffers.push(buf);
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_preview(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    preview: &mut PreviewSurface,
+    config: &ShellConfig,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+    request_frame: bool,
+) -> Result<(), String> {
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+
+    if let Some(gpu) = gpu {
+        let (scale, phys_w, phys_h) =
+            compute_surface_size(&preview.ids, preview.scale_120, logical_w, logical_h);
+
+        let Some(slot_idx) = acquire_gpu_slot(
+            client,
+            gpu.gbm(),
+            &gpu.renderer,
+            preview.ids.surface_id,
+            &mut preview.swapchain,
+            &mut preview.swapchain_generation,
+            &mut preview.targets,
+            phys_w,
+            phys_h,
+        )?
+        else {
+            return Ok(());
+        };
+
+        let target = preview.targets[slot_idx]
+            .as_ref()
+            .expect("render target initialized");
+
+        gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+        preview.view.build_and_render(
+            config,
+            preview.workspace_index,
+            &preview.cards,
+            preview.card_width,
+            &preview.textures,
+            phys_w as f32,
+            phys_h as f32,
+            scale,
+            &mut gpu.renderer,
+            &mut gpu.text,
+        );
+        gpu.renderer.end_frame();
+
+        if request_frame && !preview.frame_pending {
+            client.request_frame(preview.ids.surface_id);
+            preview.frame_pending = true;
+        }
+
+        let wl_buffer_id = preview.swapchain.slot(slot_idx).wl_buffer_id;
+        client.present_buffer(
+            &preview.ids,
+            serial,
+            wl_buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+    } else {
+        if request_frame && !preview.frame_pending {
+            client.request_frame(preview.ids.surface_id);
+            preview.frame_pending = true;
+        }
+        let buf = client
+            .ack_and_present_solid(
+                &preview.ids,
+                serial,
+                logical_w,
+                logical_h,
+                preview.scale_120,
+                config.theme.surface,
+            )
+            .map_err(|e| format!("present solid preview: {e}"))?;
+        preview.shm_buffers.push(buf);
+    }
+
+    Ok(())
+}
+
+fn has_expiring_visible_toast(notifs: &NotificationState) -> bool {
+    notifs
+        .active
+        .iter()
+        .take(MAX_VISIBLE_TOASTS)
+        .any(|n| n.expires_at.is_some())
+}
+
+fn notification_anchor_and_margins(
+    config: &ShellConfig,
+    output_name: Option<&str>,
+) -> (BarPosition, Anchor, i32, i32) {
+    let bar_cfg = config.bar_for_output(output_name);
+    let (anchor, top_margin, bottom_margin) = match bar_cfg.position {
+        BarPosition::Top => (Anchor::TOP | Anchor::RIGHT, POPUP_BAR_GAP, 0),
+        BarPosition::Bottom => (Anchor::BOTTOM | Anchor::RIGHT, 0, POPUP_BAR_GAP),
+    };
+    (bar_cfg.position, anchor, top_margin, bottom_margin)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_control_center(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    cc: &mut ControlCenterSurface,
+    config: &ShellConfig,
+    audio: &tema_shell::audio::AudioState,
+    dbus: &tema_shell::dbus::DbusSnapshot,
+    tema: &TemaState,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+    request_frame: bool,
+) -> Result<(), String> {
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+
+    if let Some(gpu) = gpu {
+        let (scale, phys_w, phys_h) =
+            compute_surface_size(&cc.ids, cc.scale_120, logical_w, logical_h);
+
+        let Some(slot_idx) = acquire_gpu_slot(
+            client,
+            gpu.gbm(),
+            &gpu.renderer,
+            cc.ids.surface_id,
+            &mut cc.swapchain,
+            &mut cc.swapchain_generation,
+            &mut cc.targets,
+            phys_w,
+            phys_h,
+        )?
+        else {
+            return Ok(());
+        };
+
+        let target = cc.targets[slot_idx]
+            .as_ref()
+            .expect("render target initialized");
+
+        gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+        cc.view.build_and_render(
+            config,
+            audio,
+            dbus,
+            tema,
+            phys_w as f32,
+            phys_h as f32,
+            scale,
+            &mut gpu.renderer,
+            &mut gpu.text,
+        );
+        gpu.renderer.end_frame();
+
+        if request_frame && !cc.frame_pending {
+            client.request_frame(cc.ids.surface_id);
+            cc.frame_pending = true;
+        }
+
+        let wl_buffer_id = cc.swapchain.slot(slot_idx).wl_buffer_id;
+        client.present_buffer(&cc.ids, serial, wl_buffer_id, logical_w, logical_h, phys_w, phys_h);
+    } else {
+        if request_frame && !cc.frame_pending {
+            client.request_frame(cc.ids.surface_id);
+            cc.frame_pending = true;
+        }
+        let buf = client
+            .ack_and_present_solid(
+                &cc.ids,
+                serial,
+                logical_w,
+                logical_h,
+                cc.scale_120,
+                config.theme.surface,
+            )
+            .map_err(|e| format!("present solid control center: {e}"))?;
+        cc.shm_buffers.push(buf);
+    }
+
+    Ok(())
+}
+
+fn sync_control_center_height(
+    cc: &mut ControlCenterSurface,
+    audio: &tema_shell::audio::AudioState,
+    dbus: &tema_shell::dbus::DbusSnapshot,
+    client: &mut WaylandClient,
+) {
+    let new_h = cc.view.preferred_height(audio, dbus);
+    if new_h != cc.logical_h {
+        cc.logical_h = new_h;
+        client.set_layer_size(cc.ids.layer_surface_id, CC_LOGICAL_W, new_h);
+        if let Some((w, _)) = cc.configured {
+            cc.configured = Some((w, new_h));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_notifications(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    notif: &mut NotificationSurface,
+    config: &ShellConfig,
+    toasts: &[Notification],
+    now: Instant,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+    request_frame: bool,
+) -> Result<(), String> {
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+    let visible = &toasts[..toasts.len().min(MAX_VISIBLE_TOASTS)];
+
+    if let Some(gpu) = gpu {
+        let (scale, phys_w, phys_h) =
+            compute_surface_size(&notif.ids, notif.scale_120, logical_w, logical_h);
+
+        let Some(slot_idx) = acquire_gpu_slot(
+            client,
+            gpu.gbm(),
+            &gpu.renderer,
+            notif.ids.surface_id,
+            &mut notif.swapchain,
+            &mut notif.swapchain_generation,
+            &mut notif.targets,
+            phys_w,
+            phys_h,
+        )?
+        else {
+            return Ok(());
+        };
+
+        notif.icon_textures.retain(|&(id, created_at), _| {
+            visible
+                .iter()
+                .any(|n| n.id == id && n.created_at == created_at && n.icon_rgba.is_some())
+        });
+        for n in visible {
+            let key = (n.id, n.created_at);
+            if notif.icon_textures.contains_key(&key) {
+                continue;
+            }
+            if let Some((iw, ih, rgba)) = n.icon_rgba.as_ref() {
+                match gpu.renderer.upload_rgba_texture(*iw, *ih, rgba) {
+                    Ok(tex) => {
+                        notif.icon_textures.insert(key, tex);
+                    }
+                    Err(err) => {
+                        log::debug!("upload_rgba_texture(notif {}) failed: {err}", n.id);
+                    }
+                }
+            }
+        }
+
+        let target = notif.targets[slot_idx]
+            .as_ref()
+            .expect("render target initialized");
+
+        gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+        notif.view.build_and_render(
+            config,
+            toasts,
+            now,
+            phys_w as f32,
+            phys_h as f32,
+            scale,
+            &mut gpu.renderer,
+            &mut gpu.text,
+        );
+        let icon_tint = fade_rgba(Rgba::new(255, 255, 255, 255), notif.view.open_progress());
+        for &(rect, id) in notif.view.icon_rects() {
+            if let Some(n) = visible.iter().find(|n| n.id == id) {
+                if let Some(tex) = notif.icon_textures.get(&(n.id, n.created_at)) {
+                    gpu.renderer.draw_texture(rect, 8.0 * scale, tex, icon_tint);
+                }
+            }
+        }
+        gpu.renderer.end_frame();
+
+        if request_frame && !notif.frame_pending {
+            client.request_frame(notif.ids.surface_id);
+            notif.frame_pending = true;
+        }
+
+        let wl_buffer_id = notif.swapchain.slot(slot_idx).wl_buffer_id;
+        client.present_buffer(
+            &notif.ids,
+            serial,
+            wl_buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+    } else {
+        if request_frame && !notif.frame_pending {
+            client.request_frame(notif.ids.surface_id);
+            notif.frame_pending = true;
+        }
+        let buf = client
+            .ack_and_present_solid(
+                &notif.ids,
+                serial,
+                logical_w,
+                logical_h,
+                notif.scale_120,
+                config.theme.surface,
+            )
+            .map_err(|e| format!("present solid notifications: {e}"))?;
+        notif.shm_buffers.push(buf);
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_polkit_modal(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    modal: &mut PolkitModalSurface,
+    config: &ShellConfig,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+    request_frame: bool,
+) -> Result<(), String> {
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+
+    if let Some(gpu) = gpu {
+        let (scale, phys_w, phys_h) =
+            compute_surface_size(&modal.ids, modal.scale_120, logical_w, logical_h);
+
+        let Some(slot_idx) = acquire_gpu_slot(
+            client,
+            gpu.gbm(),
+            &gpu.renderer,
+            modal.ids.surface_id,
+            &mut modal.swapchain,
+            &mut modal.swapchain_generation,
+            &mut modal.targets,
+            phys_w,
+            phys_h,
+        )?
+        else {
+            return Ok(());
+        };
+
+        let target = modal.targets[slot_idx]
+            .as_ref()
+            .expect("render target initialized");
+
+        gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+        modal.view.build_and_render(
+            config,
+            &modal.request,
+            &modal.password,
+            phys_w as f32,
+            phys_h as f32,
+            scale,
+            &mut gpu.renderer,
+            &mut gpu.text,
+        );
+        gpu.renderer.end_frame();
+
+        if request_frame && !modal.frame_pending {
+            client.request_frame(modal.ids.surface_id);
+            modal.frame_pending = true;
+            modal.last_frame_at = Instant::now();
+        }
+
+        let wl_buffer_id = modal.swapchain.slot(slot_idx).wl_buffer_id;
+        client.present_buffer(
+            &modal.ids,
+            serial,
+            wl_buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+    } else {
+        if request_frame && !modal.frame_pending {
+            client.request_frame(modal.ids.surface_id);
+            modal.frame_pending = true;
+            modal.last_frame_at = Instant::now();
+        }
+        let buf = client
+            .ack_and_present_solid(
+                &modal.ids,
+                serial,
+                logical_w,
+                logical_h,
+                modal.scale_120,
+                config.theme.background,
+            )
+            .map_err(|e| format!("present solid polkit modal: {e}"))?;
+        modal.shm_buffers.push(buf);
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_notification_surface(
+    notif_surface: &mut Option<NotificationSurface>,
+    notifs: &NotificationState,
+    config: &ShellConfig,
+    bars: &[BarSurface],
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    now: Instant,
+) -> Result<(), String> {
+    if notifs.dnd || notifs.active.is_empty() {
+        if let Some(notif) = notif_surface.as_mut() {
+            let Some((w, h)) = notif.configured else {
+                close_notification_surface(notif_surface, client);
+                return Ok(());
+            };
+            if notif.last_toasts.is_empty() {
+                close_notification_surface(notif_surface, client);
+                return Ok(());
+            }
+            notif.view.set_open(false, config.animations.style, now);
+            if notif.view.is_fully_closed() {
+                close_notification_surface(notif_surface, client);
+                return Ok(());
+            }
+            let toasts = notif.last_toasts.clone();
+            present_notifications(
+                client,
+                gpu,
+                notif,
+                config,
+                &toasts,
+                now,
+                None,
+                w,
+                h,
+                notif.view.has_active_animations(),
+            )?;
+        }
+        return Ok(());
+    }
+
+    let logical_w = TOAST_LOGICAL_W;
+    let logical_h = NotificationStackView::preferred_height(&notifs.active).max(1);
+    let expiring = has_expiring_visible_toast(notifs);
+
+    if let Some(notif) = notif_surface.as_mut() {
+        notif.last_toasts = notifs.active.clone();
+        notif.view.set_open(true, config.animations.style, now);
+        if notif.logical_size != (logical_w, logical_h) {
+            notif.logical_size = (logical_w, logical_h);
+            client.set_layer_size(notif.ids.layer_surface_id, logical_w, logical_h);
+            if notif.configured.is_some() {
+                notif.configured = Some((logical_w, logical_h));
+            }
+        }
+        if let Some((w, h)) = notif.configured {
+            present_notifications(
+                client,
+                gpu,
+                notif,
+                config,
+                &notifs.active,
+                now,
+                None,
+                w,
+                h,
+                expiring || notif.view.has_active_animations(),
+            )?;
+        }
+        return Ok(());
+    }
+
+    let (output_id, output_name, initial_scale_120) = bars
+        .first()
+        .map(|b| (Some(b.output_id), b.output_name.clone(), b.scale_120))
+        .or_else(|| {
+            client
+                .outputs()
+                .first()
+                .map(|o| (Some(o.wl_output_id), o.name.clone(), 120))
+        })
+        .unwrap_or((None, None, 120));
+
+    let (bar_position, anchor, top_margin, bottom_margin) =
+        notification_anchor_and_margins(config, output_name.as_deref());
+
+    let ids = client
+        .create_layer_surface(
+            output_id,
+            zwlr_layer_shell_v1::LAYER_OVERLAY,
+            "tema-shell-notifications",
+            logical_w,
+            logical_h,
+            anchor,
+            0,
+            zwlr_layer_surface_v1::KB_NONE,
+        )
+        .map_err(|e| format!("create_layer_surface notifications: {e}"))?;
+
+    client.set_layer_margins(ids.layer_surface_id, top_margin, NOTIF_MARGIN_GAP, bottom_margin, 0);
+
+    let swapchain = DmabufSwapchain::new();
+    let swapchain_generation = swapchain.generation();
+    let mut view = NotificationStackView::new();
+    view.set_open(true, config.animations.style, now);
+    *notif_surface = Some(NotificationSurface {
+        output_id,
+        output_name,
+        bar_position,
+        ids,
+        configured: None,
+        logical_size: (logical_w, logical_h),
+        scale_120: initial_scale_120,
+        icon_textures: HashMap::new(),
+        targets: Vec::new(),
+        swapchain,
+        swapchain_generation,
+        shm_buffers: Vec::new(),
+        view,
+        last_toasts: notifs.active.clone(),
+        pointer_enter_serial: None,
+        last_cursor_shape: None,
+        pointer_pos: None,
+        frame_pending: false,
+    });
+
+    Ok(())
+}
+
+fn sync_polkit_error(
+    password: &mut PasswordInput,
+    last_error_seq: &mut u64,
+    polkit: &PolkitState,
+) -> bool {
+    if polkit.error_seq == *last_error_seq {
+        return false;
+    }
+    *last_error_seq = polkit.error_seq;
+    if let Some(msg) = polkit.last_error.as_deref() {
+        password.trigger_error(msg);
+        return true;
+    }
+    false
+}
+
+fn polkit_hit_is_interactive(modal: &PolkitModalSurface, phys_x: f32, phys_y: f32) -> bool {
+    match modal.view.hit_test(phys_x, phys_y) {
+        Some(PolkitModalAction::Cancel) => true,
+        Some(PolkitModalAction::Submit) => {
+            !modal.password.is_submitting() && !modal.password.is_empty()
+        }
+        None => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_polkit_modal(
+    polkit_modal: &mut Option<PolkitModalSurface>,
+    cancelled_polkit_cookie: &mut Option<String>,
+    polkit: &PolkitState,
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    control_center: &mut Option<ControlCenterSurface>,
+    preview_popup: &mut Option<PreviewSurface>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    backdrop: &mut PopupBackdrop,
+    collector: &mut TelemetryCollector,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    dbus: &DbusRuntime,
+) -> Result<(), String> {
+    let Some(req) = polkit.active.as_ref() else {
+        *cancelled_polkit_cookie = None;
+        close_polkit_modal(polkit_modal, backdrop, control_center, tray_menu_popup, client);
+        return Ok(());
+    };
+
+    if cancelled_polkit_cookie.as_deref() == Some(req.cookie.as_str()) {
+        return Ok(());
+    }
+    *cancelled_polkit_cookie = None;
+
+    let same_cookie = polkit_modal
+        .as_ref()
+        .is_some_and(|m| m.request.cookie == req.cookie);
+
+    if !same_cookie {
+        close_polkit_modal(polkit_modal, backdrop, control_center, tray_menu_popup, client);
+        close_preview_popup(preview_popup, client);
+        close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+        close_monitor_popup(monitor_popup, monitor_hover, collector, client);
+        close_tray_menu_popup(
+            tray_menu_popup,
+            backdrop,
+            polkit_modal,
+            control_center,
+            client,
+            dbus,
+            pending_tray_menu_anchor,
+            true,
+        );
+
+        backdrop
+            .open(client, None)
+            .map_err(|e| format!("open polkit backdrop: {e}"))?;
+
+        let ids = match client.create_layer_surface(
+            None,
+            zwlr_layer_shell_v1::LAYER_OVERLAY,
+            "tema-shell-polkit",
+            POLKIT_LOGICAL_W,
+            POLKIT_LOGICAL_H,
+            Anchor::empty(),
+            0,
+            zwlr_layer_surface_v1::KB_EXCLUSIVE,
+        ) {
+            Ok(ids) => ids,
+            Err(err) => {
+                backdrop.close(client);
+                return Err(format!("create_layer_surface polkit: {err}"));
+            }
+        };
+
+        let swapchain = DmabufSwapchain::new();
+        let swapchain_generation = swapchain.generation();
+        *polkit_modal = Some(PolkitModalSurface {
+            request: req.clone(),
+            ids,
+            configured: None,
+            scale_120: 120,
+            shm_buffers: Vec::new(),
+            targets: Vec::new(),
+            swapchain,
+            swapchain_generation,
+            view: PolkitModalView::new(),
+            password: PasswordInput::new(),
+            last_error_seq: polkit.error_seq,
+            frame_pending: false,
+            last_frame_at: Instant::now(),
+            pointer_enter_serial: None,
+            last_cursor_shape: None,
+            pointer_pos: None,
+        });
+        log::info!(
+            "opened Polkit authentication modal for action={} user={}",
+            req.action_id,
+            req.username
+        );
+        return Ok(());
+    }
+
+    if let Some(modal) = polkit_modal.as_mut() {
+        modal.request = req.clone();
+        if sync_polkit_error(&mut modal.password, &mut modal.last_error_seq, polkit) {
+            modal.last_frame_at = Instant::now();
+            if let Some((w, h)) = modal.configured {
+                present_polkit_modal(
+                    client,
+                    gpu,
+                    modal,
+                    config,
+                    None,
+                    w,
+                    h,
+                    modal.password.is_animating(),
+                )?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn collect_preview_cards(
+    tema: &TemaState,
+    bar_output_name: Option<&str>,
+    ws_idx: u32,
+    aspect_ratios: &HashMap<String, f32>,
+) -> Vec<PreviewCardData> {
+    let focused_id = tema.focused_window.as_ref().map(|w| w.id);
+    tema.windows
+        .iter()
+        .filter(|w| {
+            w.workspace_index == Some(ws_idx)
+                && (bar_output_name.is_none()
+                    || w.output.is_none()
+                    || w.output.as_deref() == bar_output_name)
+        })
+        .map(|w| PreviewCardData {
+            window_id: w.id,
+            title: w.title.clone(),
+            app_id: w.app_id.clone(),
+            foreign_toplevel_id: w.foreign_toplevel_id.clone(),
+            focused: focused_id == Some(w.id),
+            aspect_ratio: w
+                .foreign_toplevel_id
+                .as_deref()
+                .and_then(|id| aspect_ratios.get(id).copied()),
+        })
+        .collect()
+}
+
+fn compute_preview_target_x(bar: &BarSurface, hit: HitId, popup_w: u32) -> f32 {
+    let scale = effective_scale(&bar.ids, bar.scale_120);
+    let badge_center_x = bar
+        .view
+        .last_layout()
+        .hit_rects
+        .iter()
+        .find(|hr| hr.id == hit)
+        .map(|hr| (hr.rect.x + hr.rect.width * 0.5) / scale)
+        .unwrap_or(0.0);
+    let edge_pad = 8.0_f32;
+    let bar_w = bar
+        .configured
+        .map(|(w, _)| w as f32)
+        .unwrap_or(popup_w as f32);
+    let max_x = (bar_w - popup_w as f32 - edge_pad).max(0.0);
+    let min_x = edge_pad.min(max_x);
+    (badge_center_x - popup_w as f32 * 0.5).clamp(min_x, max_x)
+}
+
+fn sync_preview_margins(preview: &PreviewSurface, client: &mut WaylandClient) {
+    client.set_layer_margins(
+        preview.ids.layer_surface_id,
+        preview.top_margin,
+        0,
+        preview.bottom_margin,
+        preview.view.glide_x().round() as i32,
+    );
+}
+
+fn start_preview_captures(
+    preview: &mut PreviewSurface,
+    client: &mut WaylandClient,
+    live_capture: bool,
+) {
+    if !live_capture || !client.can_capture_toplevels() {
+        return;
+    }
+    for card in preview.cards.iter().take(5) {
+        let Some(toplevel_id) = card.foreign_toplevel_id.as_deref() else {
+            continue;
+        };
+        if preview.textures.contains_key(toplevel_id)
+            || preview
+                .capture_jobs
+                .iter()
+                .any(|job| job.toplevel_id == toplevel_id)
+        {
+            continue;
+        }
+        let Some(handle_id) = client.toplevel_handle_by_identifier(toplevel_id) else {
+            continue;
+        };
+        match client.create_toplevel_capture_session(handle_id) {
+            Ok((source_id, session_id)) => {
+                preview.capture_jobs.push(CaptureJob {
+                    toplevel_id: toplevel_id.to_string(),
+                    source_id,
+                    session_id,
+                    frame_id: None,
+                    shm_buf: None,
+                });
+            }
+            Err(err) => {
+                log::debug!("create_toplevel_capture_session({toplevel_id}) failed: {err}");
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_bar_hover(
+    bar: &BarSurface,
+    hit: Option<HitId>,
+    now: Instant,
+    config: &ShellConfig,
+    tema: &TemaState,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    preview_popup: &mut Option<PreviewSurface>,
+    preview_aspect_ratios: &HashMap<String, f32>,
+) -> Result<(), String> {
+    let (preview_enabled, preview_live, card_width) = workspaces_preview_settings(config);
+    let ws_idx = hit
+        .and_then(|id| bar.view.action_for_hit(id))
+        .and_then(|action| match action {
+            BarAction::SwitchWorkspace(idx) => Some(idx),
+            _ => None,
+        });
+
+    if !preview_enabled {
+        close_preview_popup(preview_popup, client);
+        return Ok(());
+    }
+
+    let (Some(hit_id), Some(ws_idx)) = (hit, ws_idx) else {
+        if let Some(preview) = preview_popup.as_mut() {
+            if !preview.pointer_inside && !preview.closing {
+                preview.close_at.get_or_insert(now + PREVIEW_GRACE_DURATION);
+            }
+        }
+        return Ok(());
+    };
+
+    let cards =
+        collect_preview_cards(tema, bar.output_name.as_deref(), ws_idx, preview_aspect_ratios);
+    if cards.is_empty() {
+        request_close_preview(preview_popup, client, gpu, config, now)?;
+        return Ok(());
+    }
+
+    let (popup_w, popup_h) = WorkspacePreviewView::preferred_size_for_cards(&cards, card_width);
+    let target_x = compute_preview_target_x(bar, hit_id, popup_w);
+    let live_capture = preview_live && gpu.is_some();
+
+    if preview_popup
+        .as_ref()
+        .is_some_and(|p| p.output_id != bar.output_id)
+    {
+        close_preview_popup(preview_popup, client);
+    }
+
+    if let Some(preview) = preview_popup.as_mut() {
+        preview.close_at = None;
+        preview.view.set_animation_style(config.animations.style);
+        if preview.workspace_index == ws_idx {
+            if preview.closing {
+                preview.closing = false;
+                preview.view.set_open(true, config.animations.style, now);
+                if let Some((w, h)) = preview.configured {
+                    present_preview(
+                        client,
+                        gpu,
+                        preview,
+                        config,
+                        None,
+                        w,
+                        h,
+                        preview.view.has_active_animations(),
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+
+        preview.closing = false;
+        for job in preview.capture_jobs.drain(..) {
+            cleanup_capture_job(job, client);
+        }
+        preview.textures.clear();
+        preview.workspace_index = ws_idx;
+        preview.cards = cards;
+        preview.card_width = card_width;
+        preview.view.open_or_glide(target_x, now);
+
+        if preview.logical_size != (popup_w, popup_h) {
+            preview.logical_size = (popup_w, popup_h);
+            client.set_layer_size(preview.ids.layer_surface_id, popup_w, popup_h);
+            if preview.configured.is_some() {
+                preview.configured = Some((popup_w, popup_h));
+            }
+        }
+        sync_preview_margins(preview, client);
+        start_preview_captures(preview, client, live_capture);
+
+        if let Some((w, h)) = preview.configured {
+            present_preview(
+                client,
+                gpu,
+                preview,
+                config,
+                None,
+                w,
+                h,
+                preview.view.has_active_animations(),
+            )?;
+        }
+        return Ok(());
+    }
+
+    let bar_cfg = config.bar_for_output(bar.output_name.as_deref());
+    let (anchor, top_margin, bottom_margin) = match bar_cfg.position {
+        BarPosition::Top => (Anchor::LEFT | Anchor::TOP, POPUP_BAR_GAP, 0),
+        BarPosition::Bottom => (Anchor::LEFT | Anchor::BOTTOM, 0, POPUP_BAR_GAP),
+    };
+
+    let mut view = WorkspacePreviewView::new();
+    view.set_animation_style(config.animations.style);
+    view.open_or_glide(target_x, now);
+
+    let ids = client
+        .create_layer_surface(
+            Some(bar.output_id),
+            zwlr_layer_shell_v1::LAYER_OVERLAY,
+            "tema-shell-preview",
+            popup_w,
+            popup_h,
+            anchor,
+            0,
+            zwlr_layer_surface_v1::KB_NONE,
+        )
+        .map_err(|e| format!("create_layer_surface preview: {e}"))?;
+
+    let swapchain = DmabufSwapchain::new();
+    let swapchain_generation = swapchain.generation();
+    let mut preview = PreviewSurface {
+        output_id: bar.output_id,
+        output_name: bar.output_name.clone(),
+        workspace_index: ws_idx,
+        bar_position: bar_cfg.position,
+        top_margin,
+        bottom_margin,
+        ids,
+        configured: None,
+        logical_size: (popup_w, popup_h),
+        scale_120: bar.scale_120,
+        cards,
+        card_width,
+        textures: HashMap::new(),
+        targets: Vec::new(),
+        swapchain,
+        swapchain_generation,
+        shm_buffers: Vec::new(),
+        view,
+        pointer_enter_serial: None,
+        last_cursor_shape: None,
+        pointer_pos: None,
+        pointer_inside: false,
+        frame_pending: false,
+        closing: false,
+        close_at: None,
+        capture_jobs: Vec::new(),
+    };
+    sync_preview_margins(&preview, client);
+    start_preview_captures(&mut preview, client, live_capture);
+    *preview_popup = Some(preview);
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_bar_monitor_hover(
+    bar_idx: usize,
+    hit: Option<HitId>,
+    now: Instant,
+    config: &ShellConfig,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    control_center: &mut Option<ControlCenterSurface>,
+    preview_popup: &mut Option<PreviewSurface>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    collector: &mut TelemetryCollector,
+    dbus: &DbusRuntime,
+    next_sample_at: &mut Instant,
+    bars: &mut [BarSurface],
+    bars_dirty: &mut bool,
+) -> Result<(), String> {
+    let over_stats = hit.is_some_and(|id| bars[bar_idx].view.is_stats_hit(id));
+    if over_stats && polkit_modal.is_none() {
+        let was_hovered_pill = monitor_hover.hovered_pill;
+        monitor_hover.on_enter_pill();
+        if !was_hovered_pill {
+            let pinned = monitor_hover.pinned;
+            let target_output = Some((bars[bar_idx].output_id, bars[bar_idx].output_name.clone()));
+            open_monitor_popup(
+                monitor_popup,
+                monitor_hover,
+                control_center,
+                preview_popup,
+                tray_menu_popup,
+                pending_tray_menu_anchor,
+                backdrop,
+                polkit_modal,
+                collector,
+                client,
+                gpu,
+                config,
+                dbus,
+                target_output,
+                next_sample_at,
+                bars,
+                bars_dirty,
+                pinned,
+                now,
+            )?;
+        }
+    } else if monitor_hover.hovered_pill {
+        monitor_hover.on_leave_pill(monitor_popup.as_ref().is_some_and(|m| !m.closing), now);
+    }
+    Ok(())
+}
+
+fn monitor_popup_horizontal_alignment(
+    bar_pos: BarPosition,
+    default_anchor: Anchor,
+    stats_center_phys: Option<f32>,
+    scale: f32,
+    output_logical_w: Option<u32>,
+) -> (Anchor, i32, i32) {
+    if let (Some(center_phys), Some(output_logical_w)) = (stats_center_phys, output_logical_w) {
+        let center_logical = (center_phys / scale).round() as i32;
+        let max_left = (output_logical_w as i32 - BENTO_LOGICAL_W as i32 - 12).max(12);
+        let left_margin = (center_logical - (BENTO_LOGICAL_W as i32 / 2)).clamp(12, max_left);
+        let anchor = match bar_pos {
+            BarPosition::Top => Anchor::TOP | Anchor::LEFT,
+            BarPosition::Bottom => Anchor::BOTTOM | Anchor::LEFT,
+        };
+        (anchor, 0, left_margin)
+    } else {
+        (default_anchor, NOTIF_MARGIN_GAP, 0)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_monitor_popup(
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    control_center: &mut Option<ControlCenterSurface>,
+    preview_popup: &mut Option<PreviewSurface>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    collector: &mut TelemetryCollector,
+    client: &mut WaylandClient,
+    mut gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    dbus: &DbusRuntime,
+    target_output: Option<(u32, Option<String>)>,
+    next_sample_at: &mut Instant,
+    bars: &mut [BarSurface],
+    bars_dirty: &mut bool,
+    pinned: bool,
+    now: Instant,
+) -> Result<(), String> {
+    if polkit_modal.is_some() {
+        return Ok(());
+    }
+
+    if preview_popup.is_some() {
+        request_close_preview(preview_popup, client, gpu.as_deref_mut(), config, now)?;
+    }
+    close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+    close_tray_menu_popup(
+        tray_menu_popup,
+        backdrop,
+        polkit_modal,
+        control_center,
+        client,
+        dbus,
+        pending_tray_menu_anchor,
+        true,
+    );
+
+    let (output_id, output_name) = match target_output {
+        Some((id, name)) => (Some(id), name),
+        None => (None, None),
+    };
+
+    if monitor_popup
+        .as_ref()
+        .is_some_and(|m| m.output_id != output_id)
+    {
+        close_monitor_popup(monitor_popup, monitor_hover, collector, client);
+    }
+
+    if let Some(monitor) = monitor_popup.as_mut() {
+        let was_closing = monitor.closing;
+        let pin_changed = monitor_hover.pinned != pinned;
+        monitor_hover.grace = None;
+        monitor_hover.pinned = pinned;
+        monitor.closing = false;
+        monitor.view.set_pinned(pinned);
+        monitor.view.set_open(true, config.animations.style, now);
+        collector.set_full_mode(true);
+        if was_closing || pin_changed {
+            if let Some((w, h)) = monitor.configured {
+                present_monitor(
+                    client,
+                    gpu,
+                    monitor,
+                    config,
+                    collector,
+                    None,
+                    w,
+                    h,
+                    monitor.view.has_active_animations(),
+                )?;
+            }
+        }
+        return Ok(());
+    }
+
+    let (bar_pos, default_anchor, top_margin, bottom_margin) =
+        notification_anchor_and_margins(config, output_name.as_deref());
+    let target_bar = output_id
+        .and_then(|id| bars.iter().find(|b| b.output_id == id))
+        .or_else(|| bars.first());
+    let (stats_center_phys, bar_scale, output_logical_w) = match target_bar {
+        Some(bar) => (
+            bar.view.stats_pill_center_x(),
+            effective_scale(&bar.ids, bar.scale_120),
+            bar.configured.map(|(w, _)| w),
+        ),
+        None => (None, 1.0, None),
+    };
+    let (anchor, right_margin, left_margin) = monitor_popup_horizontal_alignment(
+        bar_pos,
+        default_anchor,
+        stats_center_phys,
+        bar_scale,
+        output_logical_w,
+    );
+
+    let ids = client
+        .create_layer_surface(
+            output_id,
+            zwlr_layer_shell_v1::LAYER_OVERLAY,
+            "tema-shell-monitor",
+            BENTO_LOGICAL_W,
+            BENTO_LOGICAL_H,
+            anchor,
+            0,
+            zwlr_layer_surface_v1::KB_NONE,
+        )
+        .map_err(|e| format!("create_layer_surface monitor: {e}"))?;
+
+    client.set_layer_margins(
+        ids.layer_surface_id,
+        top_margin,
+        right_margin,
+        bottom_margin,
+        left_margin,
+    );
+
+    collector.set_full_mode(true);
+    collector.sample(now);
+    *next_sample_at = now + Duration::from_millis(stats_interval_ms(config));
+    let snap = collector.snapshot();
+    for bar in bars.iter_mut() {
+        bar.view.set_telemetry(snap.clone());
+    }
+    *bars_dirty = true;
+
+    let initial_scale_120 = output_id
+        .and_then(|id| bars.iter().find(|b| b.output_id == id))
+        .map(|b| b.scale_120)
+        .unwrap_or(120);
+    let swapchain = DmabufSwapchain::new();
+    let swapchain_generation = swapchain.generation();
+    let mut view = BentoMonitorView::new();
+    view.set_pinned(pinned);
+    view.set_open(true, config.animations.style, now);
+    monitor_hover.grace = None;
+    monitor_hover.pinned = pinned;
+
+    *monitor_popup = Some(MonitorSurface {
+        output_id,
+        ids,
+        configured: None,
+        scale_120: initial_scale_120,
+        shm_buffers: Vec::new(),
+        targets: Vec::new(),
+        swapchain,
+        swapchain_generation,
+        view,
+        pointer_enter_serial: None,
+        last_cursor_shape: None,
+        pointer_pos: None,
+        frame_pending: false,
+        closing: false,
+    });
+
+    log::info!(
+        "opened Bento system monitor on output={:?} ({:?}) {}x{} pinned={pinned}",
+        output_id,
+        output_name,
+        BENTO_LOGICAL_W,
+        BENTO_LOGICAL_H
+    );
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toggle_monitor_popup(
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    control_center: &mut Option<ControlCenterSurface>,
+    preview_popup: &mut Option<PreviewSurface>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    collector: &mut TelemetryCollector,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    dbus: &DbusRuntime,
+    target_output: Option<(u32, Option<String>)>,
+    next_sample_at: &mut Instant,
+    bars: &mut [BarSurface],
+    bars_dirty: &mut bool,
+    now: Instant,
+) -> Result<(), String> {
+    if monitor_popup.as_ref().is_some_and(|m| !m.closing) {
+        monitor_hover.grace = None;
+        monitor_hover.pinned = !monitor_hover.pinned;
+        if monitor_hover.pinned {
+            let monitor = monitor_popup.as_mut().expect("checked");
+            monitor.view.set_pinned(true);
+            if let Some((w, h)) = monitor.configured {
+                present_monitor(
+                    client,
+                    gpu,
+                    monitor,
+                    config,
+                    collector,
+                    None,
+                    w,
+                    h,
+                    monitor.view.has_active_animations(),
+                )?;
+            }
+        } else {
+            request_close_monitor(
+                monitor_popup,
+                monitor_hover,
+                collector,
+                client,
+                gpu,
+                config,
+                now,
+            )?;
+        }
+        return Ok(());
+    }
+
+    open_monitor_popup(
+        monitor_popup,
+        monitor_hover,
+        control_center,
+        preview_popup,
+        tray_menu_popup,
+        pending_tray_menu_anchor,
+        backdrop,
+        polkit_modal,
+        collector,
+        client,
+        gpu,
+        config,
+        dbus,
+        target_output,
+        next_sample_at,
+        bars,
+        bars_dirty,
+        true,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toggle_control_center(
+    control_center: &mut Option<ControlCenterSurface>,
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    preview_popup: &mut Option<PreviewSurface>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    collector: &mut TelemetryCollector,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    audio: &tema_shell::audio::AudioState,
+    dbus: &DbusRuntime,
+    dbus_snap: &tema_shell::dbus::DbusSnapshot,
+    tema: &TemaState,
+    bars: &[BarSurface],
+    target_output: Option<(u32, Option<String>)>,
+    now: Instant,
+) -> Result<(), String> {
+    if control_center.as_ref().is_some_and(|cc| !cc.closing) {
+        return request_close_control_center(
+            control_center,
+            backdrop,
+            polkit_modal,
+            tray_menu_popup,
+            client,
+            gpu,
+            config,
+            audio,
+            dbus_snap,
+            tema,
+            now,
+        );
+    }
+
+    close_preview_popup(preview_popup, client);
+    if monitor_popup.is_some() {
+        close_monitor_popup(monitor_popup, monitor_hover, collector, client);
+    }
+    close_tray_menu_popup(
+        tray_menu_popup,
+        backdrop,
+        polkit_modal,
+        control_center,
+        client,
+        dbus,
+        pending_tray_menu_anchor,
+        true,
+    );
+
+    if let Some(cc) = control_center.as_mut() {
+        cc.closing = false;
+        cc.view.set_open(true, config.animations.style, now);
+        sync_control_center_height(cc, audio, dbus_snap, client);
+        if let Some((w, h)) = cc.configured {
+            present_control_center(
+                client,
+                gpu,
+                cc,
+                config,
+                audio,
+                dbus_snap,
+                tema,
+                None,
+                w,
+                h,
+                cc.view.has_active_animations(),
+            )?;
+        }
+        return Ok(());
+    }
+
+    dbus.send_system(SystemCommand::RefreshBrightness);
+    dbus.send_network(NetworkCommand::Refresh);
+    dbus.send_bluetooth(BluetoothCommand::Refresh);
+
+    let (output_id, output_name) = match target_output {
+        Some((id, name)) => (Some(id), name),
+        None => (None, None),
+    };
+
+    backdrop
+        .open(client, output_id)
+        .map_err(|e| format!("open control center backdrop: {e}"))?;
+
+    let (bar_position, anchor, top_margin, bottom_margin) =
+        notification_anchor_and_margins(config, output_name.as_deref());
+    let margin_gap = NOTIF_MARGIN_GAP;
+
+    let mut view = ControlCenterView::new();
+    view.set_open(true, config.animations.style, now);
+    let initial_h = view.preferred_height(audio, dbus_snap);
+
+    let ids = match client.create_layer_surface(
+        output_id,
+        zwlr_layer_shell_v1::LAYER_OVERLAY,
+        "tema-shell-control-center",
+        CC_LOGICAL_W,
+        initial_h,
+        anchor,
+        0,
+        zwlr_layer_surface_v1::KB_NONE,
+    ) {
+        Ok(ids) => ids,
+        Err(err) => {
+            close_backdrop_if_unused(
+                backdrop,
+                polkit_modal,
+                control_center,
+                tray_menu_popup,
+                client,
+            );
+            return Err(format!("create_layer_surface control center: {err}"));
+        }
+    };
+
+    client.set_layer_margins(ids.layer_surface_id, top_margin, margin_gap, bottom_margin, 0);
+
+    let initial_scale_120 = output_id
+        .and_then(|id| bars.iter().find(|b| b.output_id == id))
+        .map(|b| b.scale_120)
+        .unwrap_or(120);
+    let swapchain = DmabufSwapchain::new();
+    let swapchain_generation = swapchain.generation();
+    *control_center = Some(ControlCenterSurface {
+        output_id,
+        output_name: output_name.clone(),
+        bar_position,
+        ids,
+        configured: None,
+        logical_h: initial_h,
+        scale_120: initial_scale_120,
+        shm_buffers: Vec::new(),
+        targets: Vec::new(),
+        swapchain,
+        swapchain_generation,
+        view,
+        pointer_enter_serial: None,
+        last_cursor_shape: None,
+        pointer_pos: None,
+        frame_pending: false,
+        closing: false,
+    });
+
+    log::info!(
+        "opened Control Center on output={:?} ({:?}) {}x{}",
+        output_id,
+        output_name,
+        CC_LOGICAL_W,
+        initial_h
+    );
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_tray_menu(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    menu: &mut TrayMenuSurface,
+    config: &ShellConfig,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+    request_frame: bool,
+) -> Result<(), String> {
+    let logical_w = logical_w.max(1);
+    let logical_h = logical_h.max(1);
+
+    if let Some(gpu) = gpu {
+        let (scale, phys_w, phys_h) =
+            compute_surface_size(&menu.ids, menu.scale_120, logical_w, logical_h);
+
+        let Some(slot_idx) = acquire_gpu_slot(
+            client,
+            gpu.gbm(),
+            &gpu.renderer,
+            menu.ids.surface_id,
+            &mut menu.swapchain,
+            &mut menu.swapchain_generation,
+            &mut menu.targets,
+            phys_w,
+            phys_h,
+        )?
+        else {
+            return Ok(());
+        };
+
+        let target = menu.targets[slot_idx]
+            .as_ref()
+            .expect("render target initialized");
+
+        gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
+        menu.view.build_and_render(
+            config,
+            &menu.items,
+            phys_w as f32,
+            phys_h as f32,
+            scale,
+            &mut gpu.renderer,
+            &mut gpu.text,
+        );
+        gpu.renderer.end_frame();
+
+        if request_frame && !menu.frame_pending {
+            client.request_frame(menu.ids.surface_id);
+            menu.frame_pending = true;
+        }
+
+        let wl_buffer_id = menu.swapchain.slot(slot_idx).wl_buffer_id;
+        client.present_buffer(
+            &menu.ids,
+            serial,
+            wl_buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+        );
+    } else {
+        if request_frame && !menu.frame_pending {
+            client.request_frame(menu.ids.surface_id);
+            menu.frame_pending = true;
+        }
+        let buf = client
+            .ack_and_present_solid(
+                &menu.ids,
+                serial,
+                logical_w,
+                logical_h,
+                menu.scale_120,
+                config.theme.surface,
+            )
+            .map_err(|e| format!("present solid tray menu: {e}"))?;
+        menu.shm_buffers.push(buf);
+    }
+
+    Ok(())
+}
+
+fn tray_menu_margins(
+    bar_position: BarPosition,
+    _bar_height: u32,
+    bar_width: u32,
+    slot_center_x: f32,
+    popup_w: u32,
+) -> (Anchor, i32, i32, i32) {
+    let (anchor, top_margin, bottom_margin) = match bar_position {
+        BarPosition::Top => (Anchor::LEFT | Anchor::TOP, POPUP_BAR_GAP, 0),
+        BarPosition::Bottom => (Anchor::LEFT | Anchor::BOTTOM, 0, POPUP_BAR_GAP),
+    };
+    let edge_pad = 8.0_f32;
+    let bar_w = bar_width.max(popup_w) as f32;
+    let max_x = (bar_w - popup_w as f32 - edge_pad).max(0.0);
+    let min_x = edge_pad.min(max_x);
+    let left_margin = (slot_center_x - popup_w as f32 * 0.5)
+        .clamp(min_x, max_x)
+        .round() as i32;
+    (anchor, top_margin, bottom_margin, left_margin)
+}
+
+fn apply_tray_menu_margins(menu: &TrayMenuSurface, client: &mut WaylandClient) {
+    let (_, top_margin, bottom_margin, left_margin) = tray_menu_margins(
+        menu.bar_position,
+        menu.bar_height,
+        menu.bar_width,
+        menu.slot_center_x,
+        menu.logical_size.0,
+    );
+    client.set_layer_margins(menu.ids.layer_surface_id, top_margin, 0, bottom_margin, left_margin);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_open_tray_menu(
+    open_menu: Option<OpenTrayMenu>,
+    polkit_modal: &Option<PolkitModalSurface>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    pending_anchor: &mut Option<TrayMenuAnchor>,
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    control_center: &mut Option<ControlCenterSurface>,
+    preview_popup: &mut Option<PreviewSurface>,
+    backdrop: &mut PopupBackdrop,
+    collector: &mut TelemetryCollector,
+    client: &mut WaylandClient,
+    mut gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    bars: &[BarSurface],
+    dbus: &DbusRuntime,
+    now: Instant,
+) -> Result<(), String> {
+    if polkit_modal.is_some() {
+        return Ok(());
+    }
+    let Some(open_menu) = open_menu else {
+        return request_close_tray_menu(
+            tray_menu_popup,
+            backdrop,
+            polkit_modal,
+            control_center,
+            client,
+            gpu,
+            config,
+            dbus,
+            pending_anchor,
+            false,
+            now,
+        );
+    };
+
+    if let Some(menu) = tray_menu_popup.as_mut() {
+        if menu.bus_name == open_menu.bus_name && menu.menu_path == open_menu.menu_path {
+            menu.closing = false;
+            menu.view.set_open(true, config.animations.style, now);
+            menu.items = open_menu.items;
+            let (popup_w, popup_h) = TrayMenuView::preferred_size(&menu.items);
+            if menu.logical_size != (popup_w, popup_h) {
+                menu.logical_size = (popup_w, popup_h);
+                client.set_layer_size(menu.ids.layer_surface_id, popup_w, popup_h);
+                if menu.configured.is_some() {
+                    menu.configured = Some((popup_w, popup_h));
+                }
+                apply_tray_menu_margins(menu, client);
+            }
+            if let Some((w, h)) = menu.configured {
+                present_tray_menu(
+                    client,
+                    gpu.as_deref_mut(),
+                    menu,
+                    config,
+                    None,
+                    w,
+                    h,
+                    menu.view.has_active_animations(),
+                )?;
+            }
+            return Ok(());
+        }
+    }
+
+    close_tray_menu_popup(
+        tray_menu_popup,
+        backdrop,
+        polkit_modal,
+        control_center,
+        client,
+        dbus,
+        &mut None,
+        false,
+    );
+    close_preview_popup(preview_popup, client);
+    close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+    if monitor_popup.is_some() {
+        close_monitor_popup(monitor_popup, monitor_hover, collector, client);
+    }
+
+    let anchor = pending_anchor
+        .take()
+        .filter(|a| a.bus_name == open_menu.bus_name && a.menu_path == open_menu.menu_path)
+        .or_else(|| {
+            bars.first().map(|bar| {
+                let bar_cfg = config.bar_for_output(bar.output_name.as_deref());
+                let bar_w = bar.configured.map(|(w, _)| w).unwrap_or(1280);
+                TrayMenuAnchor {
+                    output_id: bar.output_id,
+                    output_name: bar.output_name.clone(),
+                    bar_position: bar_cfg.position,
+                    bar_height: bar_cfg.height,
+                    bar_width: bar_w,
+                    slot_center_x: 16.0,
+                    bus_name: open_menu.bus_name.clone(),
+                    menu_path: open_menu.menu_path.clone(),
+                }
+            })
+        });
+    let Some(anchor) = anchor else {
+        return Ok(());
+    };
+
+    backdrop
+        .open(client, Some(anchor.output_id))
+        .map_err(|e| format!("open tray menu backdrop: {e}"))?;
+
+    let (popup_w, popup_h) = TrayMenuView::preferred_size(&open_menu.items);
+    let (anchor_flags, top_margin, bottom_margin, left_margin) = tray_menu_margins(
+        anchor.bar_position,
+        anchor.bar_height,
+        anchor.bar_width,
+        anchor.slot_center_x,
+        popup_w,
+    );
+
+    let ids = match client.create_layer_surface(
+        Some(anchor.output_id),
+        zwlr_layer_shell_v1::LAYER_OVERLAY,
+        "tema-shell-tray-menu",
+        popup_w,
+        popup_h,
+        anchor_flags,
+        0,
+        zwlr_layer_surface_v1::KB_NONE,
+    ) {
+        Ok(ids) => ids,
+        Err(err) => {
+            close_backdrop_if_unused(
+                backdrop,
+                polkit_modal,
+                control_center,
+                tray_menu_popup,
+                client,
+            );
+            return Err(format!("create_layer_surface tray menu: {err}"));
+        }
+    };
+
+    client.set_layer_margins(ids.layer_surface_id, top_margin, 0, bottom_margin, left_margin);
+
+    let swapchain = DmabufSwapchain::new();
+    let swapchain_generation = swapchain.generation();
+    let scale_120 = bars
+        .iter()
+        .find(|b| b.output_id == anchor.output_id)
+        .map(|b| b.scale_120)
+        .unwrap_or(120);
+    let mut view = TrayMenuView::new();
+    view.set_open(true, config.animations.style, now);
+
+    *tray_menu_popup = Some(TrayMenuSurface {
+        output_id: anchor.output_id,
+        output_name: anchor.output_name,
+        bus_name: open_menu.bus_name,
+        menu_path: open_menu.menu_path,
+        bar_position: anchor.bar_position,
+        bar_height: anchor.bar_height,
+        bar_width: anchor.bar_width,
+        slot_center_x: anchor.slot_center_x,
+        ids,
+        configured: None,
+        logical_size: (popup_w, popup_h),
+        scale_120,
+        shm_buffers: Vec::new(),
+        targets: Vec::new(),
+        swapchain,
+        swapchain_generation,
+        view,
+        items: open_menu.items,
+        pointer_enter_serial: None,
+        last_cursor_shape: None,
+        pointer_pos: None,
+        frame_pending: false,
+        closing: false,
+    });
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reload_config(
+    config_path: &Path,
+    config: &mut ShellConfig,
+    client: &mut WaylandClient,
+    mut gpu: Option<&mut GpuState>,
+    bars: &mut [BarSurface],
+    wallpapers: &mut [WallpaperSurface],
+    preview_popup: &mut Option<PreviewSurface>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    control_center: &mut Option<ControlCenterSurface>,
+    polkit_modal: &Option<PolkitModalSurface>,
+    backdrop: &mut PopupBackdrop,
+    dbus: &DbusRuntime,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    tray_icon_textures: &HashMap<String, GlesTexture>,
+    notif_surface: &mut Option<NotificationSurface>,
+    audio: &AudioBackend,
+    dbus_snap: &tema_shell::dbus::DbusSnapshot,
+    tema: &TemaState,
+) -> Result<bool, String> {
+    match config::load_from_path(config_path) {
+        Ok(new_config) => {
+            log::info!("reloaded config from {}", config_path.display());
+            *config = new_config;
+            if let Some(gpu) = gpu.as_deref_mut() {
+                gpu.wallpaper =
+                    WallpaperRenderer::from_config(&config.wallpaper, &mut gpu.renderer);
+            }
+            for wp in wallpapers.iter_mut() {
+                if let Some((w, h)) = wp.configured {
+                    present_wallpaper(client, gpu.as_deref_mut(), wp, config, None, w, h)?;
+                }
+            }
+            for bar in bars.iter_mut() {
+                let bar_cfg = config.bar_for_output(bar.output_name.as_deref());
+                let anchor = bar_anchor(bar_cfg.position);
+                client.update_layer_surface_bar(
+                    &bar.ids,
+                    anchor,
+                    bar_cfg.height,
+                    bar_cfg.height as i32,
+                );
+                if let Some((w, _)) = bar.configured {
+                    let new_h = bar_cfg.height.max(1);
+                    bar.configured = Some((w, new_h));
+                    present_bar(
+                        client,
+                        gpu.as_deref_mut(),
+                        bar,
+                        config,
+                        tema,
+                        tray_icon_textures,
+                        None,
+                        w,
+                        new_h,
+                        bar.view.has_active_animations(),
+                    )?;
+                }
+            }
+            let (preview_enabled, _, card_width) = workspaces_preview_settings(config);
+            if !preview_enabled {
+                close_preview_popup(preview_popup, client);
+            } else if let Some(preview) = preview_popup.as_mut() {
+                let bar_cfg = config.bar_for_output(preview.output_name.as_deref());
+                if bar_cfg.position != preview.bar_position {
+                    close_preview_popup(preview_popup, client);
+                } else {
+                    match bar_cfg.position {
+                        BarPosition::Top => {
+                            preview.top_margin = POPUP_BAR_GAP;
+                            preview.bottom_margin = 0;
+                        }
+                        BarPosition::Bottom => {
+                            preview.top_margin = 0;
+                            preview.bottom_margin = POPUP_BAR_GAP;
+                        }
+                    }
+                    preview.card_width = card_width;
+                    preview.view.set_animation_style(config.animations.style);
+                    let (popup_w, popup_h) =
+                        WorkspacePreviewView::preferred_size_for_cards(&preview.cards, card_width);
+                    if preview.logical_size != (popup_w, popup_h) {
+                        preview.logical_size = (popup_w, popup_h);
+                        client.set_layer_size(preview.ids.layer_surface_id, popup_w, popup_h);
+                        if preview.configured.is_some() {
+                            preview.configured = Some((popup_w, popup_h));
+                        }
+                    }
+                    sync_preview_margins(preview, client);
+                    if let Some((w, h)) = preview.configured {
+                        present_preview(
+                            client,
+                            gpu.as_deref_mut(),
+                            preview,
+                            config,
+                            None,
+                            w,
+                            h,
+                            preview.view.has_active_animations(),
+                        )?;
+                    }
+                }
+            }
+            if let Some(menu) = tray_menu_popup.as_mut() {
+                let bar_cfg = config.bar_for_output(menu.output_name.as_deref());
+                if bar_cfg.position != menu.bar_position {
+                    close_tray_menu_popup(
+                        tray_menu_popup,
+                        backdrop,
+                        polkit_modal,
+                        control_center,
+                        client,
+                        dbus,
+                        pending_tray_menu_anchor,
+                        true,
+                    );
+                } else {
+                    menu.bar_height = bar_cfg.height;
+                    apply_tray_menu_margins(menu, client);
+                    if let Some((w, h)) = menu.configured {
+                        present_tray_menu(
+                            client,
+                            gpu.as_deref_mut(),
+                            menu,
+                            config,
+                            None,
+                            w,
+                            h,
+                            menu.view.has_active_animations(),
+                        )?;
+                    }
+                }
+            }
+            if let Some(notif) = notif_surface.as_mut() {
+                let (bar_position, _, top_margin, bottom_margin) =
+                    notification_anchor_and_margins(config, notif.output_name.as_deref());
+                if bar_position != notif.bar_position {
+                    close_notification_surface(notif_surface, client);
+                    sync_notification_surface(
+                        notif_surface,
+                        &dbus_snap.notifications,
+                        config,
+                        bars,
+                        client,
+                        gpu.as_deref_mut(),
+                        Instant::now(),
+                    )?;
+                } else {
+                    client.set_layer_margins(
+                        notif.ids.layer_surface_id,
+                        top_margin,
+                        NOTIF_MARGIN_GAP,
+                        bottom_margin,
+                        0,
+                    );
+                    if let Some((w, h)) = notif.configured {
+                        let closing = dbus_snap.notifications.dnd
+                            || dbus_snap.notifications.active.is_empty();
+                        let toasts = if !closing {
+                            dbus_snap.notifications.active.clone()
+                        } else {
+                            notif.last_toasts.clone()
+                        };
+                        let expiring =
+                            !closing && has_expiring_visible_toast(&dbus_snap.notifications);
+                        present_notifications(
+                            client,
+                            gpu.as_deref_mut(),
+                            notif,
+                            config,
+                            &toasts,
+                            Instant::now(),
+                            None,
+                            w,
+                            h,
+                            expiring || notif.view.has_active_animations(),
+                        )?;
+                    }
+                }
+            }
+            if let Some(cc) = control_center.as_mut() {
+                let (bar_position, _, top_margin, bottom_margin) =
+                    notification_anchor_and_margins(config, cc.output_name.as_deref());
+                if bar_position != cc.bar_position {
+                    close_control_center(
+                        control_center,
+                        backdrop,
+                        polkit_modal,
+                        tray_menu_popup,
+                        client,
+                    );
+                } else {
+                    client.set_layer_margins(
+                        cc.ids.layer_surface_id,
+                        top_margin,
+                        NOTIF_MARGIN_GAP,
+                        bottom_margin,
+                        0,
+                    );
+                    if let Some((w, h)) = cc.configured {
+                        let audio_state = audio.state();
+                        present_control_center(
+                            client,
+                            gpu.as_deref_mut(),
+                            cc,
+                            config,
+                            &audio_state,
+                            dbus_snap,
+                            tema,
+                            None,
+                            w,
+                            h,
+                            cc.view.has_active_animations(),
+                        )?;
+                    }
+                }
+            }
+            Ok(true)
+        }
+        Err(err) => {
+            log::error!("config reload error (keeping previous config): {err}");
+            Ok(false)
+        }
+    }
+}
+
+fn run_ctl(req: CtlRequest) -> ExitCode {
+    let sock_path = ctl::default_ctl_socket_path();
+    match ctl::send_ctl_request(&sock_path, &req) {
+        Ok(CtlReply::Ok) => ExitCode::SUCCESS,
+        Ok(CtlReply::Error { message }) => {
+            eprintln!("tema-shell ctl error: {message}");
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("tema-shell ctl error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_daemon(config_path: PathBuf) -> Result<(), String> {
+    init_logger();
+    install_signal_handlers()?;
+
+    let mut config =
+        config::load_from_path(&config_path).map_err(|e| format!("config error: {e}"))?;
+    let mut watcher =
+        ConfigWatcher::new(config_path.clone()).map_err(|e| format!("config watcher: {e}"))?;
+    let mut ctl_server = CtlServer::bind(ctl::default_ctl_socket_path())
+        .map_err(|e| format!("ctl socket bind: {e}"))?;
+    let audio = AudioBackend::start();
+    let dbus = DbusRuntime::start();
+    let mut dbus_snap = dbus.snapshot();
+    let mut pending_expired: HashSet<u32> = HashSet::new();
+
+    let mut client = WaylandClient::connect().map_err(|e| format!("Wayland connect: {e}"))?;
+    let mut gpu = init_gpu(&client, &config.wallpaper);
+    let mut tema_ipc = TemaIpcClient::connect_default();
+    let boot_now = Instant::now();
+    let mut next_clock_tick =
+        boot_now + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(&config)));
+    let mut collector = TelemetryCollector::new();
+    collector.sample(boot_now);
+    let mut next_sample_at = boot_now + Duration::from_millis(stats_interval_ms(&config));
+
+    let mut wallpapers = Vec::new();
+    let mut bars = Vec::new();
+    let mut backdrop = PopupBackdrop::new();
+    let mut monitor_popup: Option<MonitorSurface> = None;
+    let mut monitor_hover = MonitorHoverState::default();
+    let mut control_center: Option<ControlCenterSurface> = None;
+    let mut preview_popup: Option<PreviewSurface> = None;
+    let mut preview_aspect_ratios: HashMap<String, f32> = HashMap::new();
+    let mut tray_menu_popup: Option<TrayMenuSurface> = None;
+    let mut pending_tray_menu_anchor: Option<TrayMenuAnchor> = None;
+    let mut tray_icon_textures: HashMap<String, GlesTexture> = HashMap::new();
+    let mut tray_icon_hashes: HashMap<String, u64> = HashMap::new();
+    let mut notif_surface: Option<NotificationSurface> = None;
+    let mut polkit_modal: Option<PolkitModalSurface> = None;
+    let mut cancelled_polkit_cookie: Option<String> = None;
+
+    let initial_outputs = client.outputs().to_vec();
+    for output in initial_outputs {
+        log::info!(
+            "output ready: id={} name={:?} {}x{} scale={}",
+            output.wl_output_id,
+            output.name,
+            output.width,
+            output.height,
+            output.scale
+        );
+        wallpapers.push(map_wallpaper_for_output(
+            &mut client,
+            output.wl_output_id,
+            output.name.as_deref(),
+        )?);
+        let mut bar = map_bar_for_output(
+            &mut client,
+            &config,
+            output.wl_output_id,
+            output.name,
+            &audio,
+            &dbus,
+        )?;
+        bar.view.set_telemetry(collector.snapshot().clone());
+        bars.push(bar);
+    }
+
+    'main_loop: while RUNNING.load(Ordering::SeqCst) {
+        client.flush().map_err(|e| format!("Wayland flush: {e}"))?;
+
+        let wl_events = if client.has_pending_write() {
+            PollFlags::POLLIN | PollFlags::POLLOUT
+        } else {
+            PollFlags::POLLIN
+        };
+        let wl_fd = unsafe { BorrowedFd::borrow_raw(client.as_raw_fd()) };
+        let inotify_fd = unsafe { BorrowedFd::borrow_raw(watcher.as_raw_fd()) };
+        let ctl_fd = unsafe { BorrowedFd::borrow_raw(ctl_server.as_raw_fd()) };
+        let ipc_fd = tema_ipc
+            .as_raw_fd()
+            .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
+        let audio_fd = audio
+            .wakeup_fd()
+            .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
+        let dbus_fd = dbus
+            .wakeup_fd()
+            .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
+        let mut pollfds = Vec::with_capacity(6);
+        pollfds.push(PollFd::new(wl_fd, wl_events));
+        pollfds.push(PollFd::new(inotify_fd, PollFlags::POLLIN));
+        pollfds.push(PollFd::new(ctl_fd, PollFlags::POLLIN));
+        let ipc_poll_idx = ipc_fd.map(|fd| {
+            let idx = pollfds.len();
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
+            idx
+        });
+        if let Some(fd) = audio_fd {
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
+        }
+        if let Some(fd) = dbus_fd {
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
+        }
+
+        let now = Instant::now();
+        let clock_timeout_ms = ms_until_deadline(next_clock_tick, now);
+        let sample_timeout_ms = ms_until_deadline(next_sample_at, now);
+        let mut timeout_ms = clock_timeout_ms.min(sample_timeout_ms);
+        if let Some(reconnect_ms) = tema_ipc.ms_until_reconnect(now) {
+            timeout_ms = timeout_ms.min(reconnect_ms);
+        }
+        if let Some(close_at) = preview_popup.as_ref().and_then(|p| p.close_at) {
+            timeout_ms = timeout_ms.min(ms_until_deadline(close_at, now));
+        }
+        if let Some(deadline) = monitor_hover.grace {
+            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+        }
+        if let Some(expiry) = dbus_snap.notifications.next_expiry(&pending_expired) {
+            timeout_ms = timeout_ms.min(ms_until_deadline(expiry, now));
+        }
+        let poll_timeout = PollTimeout::try_from(timeout_ms).unwrap_or(PollTimeout::MAX);
+
+        match poll(&mut pollfds, poll_timeout) {
+            Ok(_) => {}
+            Err(Errno::EINTR) => continue,
+            Err(e) => return Err(format!("poll failed: {e}")),
+        }
+
+        let now = Instant::now();
+        let ipc_ready = ipc_poll_idx
+            .and_then(|idx| pollfds[idx].revents())
+            .is_some_and(|flags| {
+                flags.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR)
+            });
+
+        let mut bars_dirty = false;
+        let mut ipc_changed = false;
+        if !tema_ipc.is_connected() {
+            if tema_ipc.try_connect(now) {
+                bars_dirty = true;
+                ipc_changed = true;
+            }
+        } else if ipc_ready && tema_ipc.drain_events(now) {
+            bars_dirty = true;
+            ipc_changed = true;
+        }
+        if ipc_changed {
+            if let Some(preview) = preview_popup.as_mut() {
+                let cards = collect_preview_cards(
+                    tema_ipc.state(),
+                    preview.output_name.as_deref(),
+                    preview.workspace_index,
+                    &preview_aspect_ratios,
+                );
+                if cards.is_empty() {
+                    close_preview_popup(&mut preview_popup, &mut client);
+                } else {
+                    preview.cards = cards;
+                    let (popup_w, popup_h) = WorkspacePreviewView::preferred_size_for_cards(
+                        &preview.cards,
+                        preview.card_width,
+                    );
+                    if preview.logical_size != (popup_w, popup_h) {
+                        preview.logical_size = (popup_w, popup_h);
+                        client.set_layer_size(preview.ids.layer_surface_id, popup_w, popup_h);
+                        if preview.configured.is_some() {
+                            preview.configured = Some((popup_w, popup_h));
+                        }
+                    }
+                    let (_, preview_live, _) = workspaces_preview_settings(&config);
+                    start_preview_captures(preview, &mut client, preview_live && gpu.is_some());
+                    if let Some((w, h)) = preview.configured {
+                        sync_preview_margins(preview, &mut client);
+                        present_preview(
+                            &mut client,
+                            gpu.as_mut(),
+                            preview,
+                            &config,
+                            None,
+                            w,
+                            h,
+                            preview.view.has_active_animations(),
+                        )?;
+                    }
+                }
+            }
+            if let Some(cc) = control_center.as_mut() {
+                if let Some((w, h)) = cc.configured {
+                    let audio_state = audio.state();
+                    present_control_center(
+                        &mut client,
+                        gpu.as_mut(),
+                        cc,
+                        &config,
+                        &audio_state,
+                        &dbus_snap,
+                        tema_ipc.state(),
+                        None,
+                        w,
+                        h,
+                        cc.view.has_active_animations(),
+                    )?;
+                }
+            }
+        }
+        if now >= next_clock_tick {
+            next_clock_tick =
+                now + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(&config)));
+            bars_dirty = true;
+        }
+        if now >= next_sample_at {
+            collector.sample(now);
+            next_sample_at = now + Duration::from_millis(stats_interval_ms(&config));
+            let snap = collector.snapshot();
+            for bar in &mut bars {
+                bar.view.set_telemetry(snap.clone());
+            }
+            bars_dirty = true;
+            if let Some(monitor) = monitor_popup.as_mut() {
+                if let Some((w, h)) = monitor.configured {
+                    present_monitor(
+                        &mut client,
+                        gpu.as_mut(),
+                        monitor,
+                        &config,
+                        &collector,
+                        None,
+                        w,
+                        h,
+                        monitor.view.has_active_animations(),
+                    )?;
+                }
+            }
+        }
+
+        let events = client
+            .dispatch_pending()
+            .map_err(|e| format!("Wayland dispatch: {e}"))?;
+        for event in events {
+            match event {
+                ShellEvent::OutputReady(info) => {
+                    log::info!(
+                        "output ready: id={} name={:?} {}x{} scale={}",
+                        info.wl_output_id,
+                        info.name,
+                        info.width,
+                        info.height,
+                        info.scale
+                    );
+                    if !wallpapers.iter().any(|w| w.output_id == info.wl_output_id) {
+                        wallpapers.push(map_wallpaper_for_output(
+                            &mut client,
+                            info.wl_output_id,
+                            info.name.as_deref(),
+                        )?);
+                    }
+                    if !bars.iter().any(|b| b.output_id == info.wl_output_id) {
+                        let mut bar = map_bar_for_output(
+                            &mut client,
+                            &config,
+                            info.wl_output_id,
+                            info.name,
+                            &audio,
+                            &dbus,
+                        )?;
+                        bar.view.set_telemetry(collector.snapshot().clone());
+                        bars.push(bar);
+                    }
+                    if notif_surface.is_none() {
+                        sync_notification_surface(
+                            &mut notif_surface,
+                            &dbus_snap.notifications,
+                            &config,
+                            &bars,
+                            &mut client,
+                            gpu.as_mut(),
+                            Instant::now(),
+                        )?;
+                    }
+                }
+                ShellEvent::OutputRemoved { wl_output_id } => {
+                    log::info!("output removed: id={wl_output_id}");
+                    if monitor_popup
+                        .as_ref()
+                        .is_some_and(|m| m.output_id == Some(wl_output_id))
+                    {
+                        close_monitor_popup(
+                            &mut monitor_popup,
+                            &mut monitor_hover,
+                            &mut collector,
+                            &mut client,
+                        );
+                    }
+                    if control_center
+                        .as_ref()
+                        .is_some_and(|cc| cc.output_id == Some(wl_output_id))
+                    {
+                        close_control_center(
+                            &mut control_center,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &tray_menu_popup,
+                            &mut client,
+                        );
+                    }
+                    if preview_popup
+                        .as_ref()
+                        .is_some_and(|p| p.output_id == wl_output_id)
+                    {
+                        close_preview_popup(&mut preview_popup, &mut client);
+                    }
+                    if tray_menu_popup
+                        .as_ref()
+                        .is_some_and(|m| m.output_id == wl_output_id)
+                    {
+                        close_tray_menu_popup(
+                            &mut tray_menu_popup,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &control_center,
+                            &mut client,
+                            &dbus,
+                            &mut pending_tray_menu_anchor,
+                            true,
+                        );
+                    }
+                    let removed_notif_output = notif_surface
+                        .as_ref()
+                        .is_some_and(|n| n.output_id == Some(wl_output_id));
+                    if removed_notif_output {
+                        close_notification_surface(&mut notif_surface, &mut client);
+                    }
+                    let mut idx = 0;
+                    while idx < bars.len() {
+                        if bars[idx].output_id == wl_output_id {
+                            let mut bar = bars.remove(idx);
+                            cleanup_bar(&mut bar, &mut client);
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                    let mut idx = 0;
+                    while idx < wallpapers.len() {
+                        if wallpapers[idx].output_id == wl_output_id {
+                            let mut wp = wallpapers.remove(idx);
+                            cleanup_wallpaper(&mut wp, &mut client);
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                    if removed_notif_output && !bars.is_empty() {
+                        sync_notification_surface(
+                            &mut notif_surface,
+                            &dbus_snap.notifications,
+                            &config,
+                            &bars,
+                            &mut client,
+                            gpu.as_mut(),
+                            Instant::now(),
+                        )?;
+                    }
+                }
+                ShellEvent::LayerConfigured { surface_id, serial, width, height } => {
+                    log::info!(
+                        "layer configured: surface={surface_id} serial={serial} {width}x{height}"
+                    );
+                    if backdrop
+                        .handle_configure(&mut client, surface_id, serial, width, height)
+                        .map_err(|e| format!("backdrop configure: {e}"))?
+                    {
+                        continue;
+                    }
+                    if let Some(bar) = bars.iter_mut().find(|b| b.ids.surface_id == surface_id) {
+                        bar.configured = Some((width, height));
+                        present_bar(
+                            &mut client,
+                            gpu.as_mut(),
+                            bar,
+                            &config,
+                            tema_ipc.state(),
+                            &tray_icon_textures,
+                            Some(serial),
+                            width,
+                            height,
+                            bar.view.has_active_animations(),
+                        )?;
+                    } else if let Some(wp) = wallpapers
+                        .iter_mut()
+                        .find(|w| w.ids.surface_id == surface_id)
+                    {
+                        wp.configured = Some((width, height));
+                        present_wallpaper(
+                            &mut client,
+                            gpu.as_mut(),
+                            wp,
+                            &config,
+                            Some(serial),
+                            width,
+                            height,
+                        )?;
+                    } else if let Some(monitor) = monitor_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        let w = if width == 0 { BENTO_LOGICAL_W } else { width };
+                        let h = if height == 0 { BENTO_LOGICAL_H } else { height };
+                        monitor.configured = Some((w, h));
+                        monitor.view.step_animations(Instant::now());
+                        if monitor.view.is_fully_closed() {
+                            close_monitor_popup(
+                                &mut monitor_popup,
+                                &mut monitor_hover,
+                                &mut collector,
+                                &mut client,
+                            );
+                        } else {
+                            present_monitor(
+                                &mut client,
+                                gpu.as_mut(),
+                                monitor,
+                                &config,
+                                &collector,
+                                Some(serial),
+                                w,
+                                h,
+                                monitor.view.has_active_animations(),
+                            )?;
+                        }
+                    } else if let Some(cc) = control_center
+                        .as_mut()
+                        .filter(|c| c.ids.surface_id == surface_id)
+                    {
+                        let w = if width == 0 { CC_LOGICAL_W } else { width };
+                        let h = if height == 0 { cc.logical_h } else { height };
+                        cc.configured = Some((w, h));
+                        cc.view.step_animations(Instant::now());
+                        if cc.view.is_fully_closed() {
+                            close_control_center(
+                                &mut control_center,
+                                &mut backdrop,
+                                &polkit_modal,
+                                &tray_menu_popup,
+                                &mut client,
+                            );
+                        } else {
+                            let audio_state = audio.state();
+                            present_control_center(
+                                &mut client,
+                                gpu.as_mut(),
+                                cc,
+                                &config,
+                                &audio_state,
+                                &dbus_snap,
+                                tema_ipc.state(),
+                                Some(serial),
+                                w,
+                                h,
+                                cc.view.has_active_animations(),
+                            )?;
+                        }
+                    } else if let Some(menu) = tray_menu_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        let w = if width == 0 { menu.logical_size.0 } else { width };
+                        let h = if height == 0 { menu.logical_size.1 } else { height };
+                        menu.configured = Some((w, h));
+                        menu.view.step_animations(Instant::now());
+                        if menu.view.is_fully_closed() {
+                            close_tray_menu_popup(
+                                &mut tray_menu_popup,
+                                &mut backdrop,
+                                &polkit_modal,
+                                &control_center,
+                                &mut client,
+                                &dbus,
+                                &mut pending_tray_menu_anchor,
+                                false,
+                            );
+                        } else {
+                            present_tray_menu(
+                                &mut client,
+                                gpu.as_mut(),
+                                menu,
+                                &config,
+                                Some(serial),
+                                w,
+                                h,
+                                menu.view.has_active_animations(),
+                            )?;
+                        }
+                    } else if let Some(preview) = preview_popup
+                        .as_mut()
+                        .filter(|p| p.ids.surface_id == surface_id)
+                    {
+                        let w = if width == 0 { preview.logical_size.0 } else { width };
+                        let h = if height == 0 { preview.logical_size.1 } else { height };
+                        preview.configured = Some((w, h));
+                        preview.view.step_animations(Instant::now());
+                        if preview.view.is_fully_closed() {
+                            close_preview_popup(&mut preview_popup, &mut client);
+                        } else {
+                            sync_preview_margins(preview, &mut client);
+                            present_preview(
+                                &mut client,
+                                gpu.as_mut(),
+                                preview,
+                                &config,
+                                Some(serial),
+                                w,
+                                h,
+                                preview.view.has_active_animations(),
+                            )?;
+                        }
+                    } else if let Some(notif) = notif_surface
+                        .as_mut()
+                        .filter(|n| n.ids.surface_id == surface_id)
+                    {
+                        let w = if width == 0 { notif.logical_size.0 } else { width };
+                        let h = if height == 0 { notif.logical_size.1 } else { height };
+                        notif.configured = Some((w, h));
+                        let cfg_now = Instant::now();
+                        notif.view.step_animations(cfg_now);
+                        let closing = dbus_snap.notifications.dnd
+                            || dbus_snap.notifications.active.is_empty();
+                        if closing && notif.view.is_fully_closed() {
+                            close_notification_surface(&mut notif_surface, &mut client);
+                        } else {
+                            let toasts = if !closing {
+                                notif.last_toasts = dbus_snap.notifications.active.clone();
+                                dbus_snap.notifications.active.clone()
+                            } else {
+                                notif.last_toasts.clone()
+                            };
+                            let expiring =
+                                !closing && has_expiring_visible_toast(&dbus_snap.notifications);
+                            present_notifications(
+                                &mut client,
+                                gpu.as_mut(),
+                                notif,
+                                &config,
+                                &toasts,
+                                cfg_now,
+                                Some(serial),
+                                w,
+                                h,
+                                expiring || notif.view.has_active_animations(),
+                            )?;
+                        }
+                    } else if let Some(modal) = polkit_modal
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        let w = if width == 0 { POLKIT_LOGICAL_W } else { width };
+                        let h = if height == 0 { POLKIT_LOGICAL_H } else { height };
+                        modal.configured = Some((w, h));
+                        present_polkit_modal(
+                            &mut client,
+                            gpu.as_mut(),
+                            modal,
+                            &config,
+                            Some(serial),
+                            w,
+                            h,
+                            modal.password.is_animating(),
+                        )?;
+                    }
+                }
+                ShellEvent::LayerClosed { surface_id } => {
+                    log::info!("layer closed: surface={surface_id}");
+                    if let Some(modal) = polkit_modal.as_ref() {
+                        if backdrop.surface_id() == Some(surface_id)
+                            || modal.ids.surface_id == surface_id
+                        {
+                            let cookie = modal.request.cookie.clone();
+                            dbus.send_polkit(PolkitCommand::Cancel { cookie: cookie.clone() });
+                            cancelled_polkit_cookie = Some(cookie);
+                            close_polkit_modal(
+                                &mut polkit_modal,
+                                &mut backdrop,
+                                &control_center,
+                                &tray_menu_popup,
+                                &mut client,
+                            );
+                            continue;
+                        }
+                    }
+                    if backdrop.surface_id() == Some(surface_id) {
+                        close_backdrop_popups(
+                            &mut control_center,
+                            &mut tray_menu_popup,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &mut client,
+                            &dbus,
+                            &mut pending_tray_menu_anchor,
+                        );
+                        continue;
+                    }
+                    if monitor_popup
+                        .as_ref()
+                        .is_some_and(|m| m.ids.surface_id == surface_id)
+                    {
+                        close_monitor_popup(
+                            &mut monitor_popup,
+                            &mut monitor_hover,
+                            &mut collector,
+                            &mut client,
+                        );
+                        continue;
+                    }
+                    if control_center
+                        .as_ref()
+                        .is_some_and(|cc| cc.ids.surface_id == surface_id)
+                    {
+                        close_control_center(
+                            &mut control_center,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &tray_menu_popup,
+                            &mut client,
+                        );
+                        continue;
+                    }
+                    if tray_menu_popup
+                        .as_ref()
+                        .is_some_and(|m| m.ids.surface_id == surface_id)
+                    {
+                        close_tray_menu_popup(
+                            &mut tray_menu_popup,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &control_center,
+                            &mut client,
+                            &dbus,
+                            &mut pending_tray_menu_anchor,
+                            true,
+                        );
+                        continue;
+                    }
+                    if preview_popup
+                        .as_ref()
+                        .is_some_and(|p| p.ids.surface_id == surface_id)
+                    {
+                        close_preview_popup(&mut preview_popup, &mut client);
+                        continue;
+                    }
+                    if notif_surface
+                        .as_ref()
+                        .is_some_and(|n| n.ids.surface_id == surface_id)
+                    {
+                        close_notification_surface(&mut notif_surface, &mut client);
+                        continue;
+                    }
+                    let mut idx = 0;
+                    while idx < bars.len() {
+                        if bars[idx].ids.surface_id == surface_id {
+                            let mut bar = bars.remove(idx);
+                            cleanup_bar(&mut bar, &mut client);
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                    let mut idx = 0;
+                    while idx < wallpapers.len() {
+                        if wallpapers[idx].ids.surface_id == surface_id {
+                            let mut wp = wallpapers.remove(idx);
+                            cleanup_wallpaper(&mut wp, &mut client);
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                }
+                ShellEvent::FractionalScale { surface_id, scale_120 } => {
+                    log::info!(
+                        "fractional scale: surface={surface_id} scale_120={scale_120} ({:.2}x)",
+                        scale_120 as f64 / 120.0
+                    );
+                    if let Some(bar) = bars.iter_mut().find(|b| b.ids.surface_id == surface_id) {
+                        bar.scale_120 = scale_120;
+                        if let Some((w, h)) = bar.configured {
+                            present_bar(
+                                &mut client,
+                                gpu.as_mut(),
+                                bar,
+                                &config,
+                                tema_ipc.state(),
+                                &tray_icon_textures,
+                                None,
+                                w,
+                                h,
+                                bar.view.has_active_animations(),
+                            )?;
+                        }
+                    } else if let Some(wp) = wallpapers
+                        .iter_mut()
+                        .find(|w| w.ids.surface_id == surface_id)
+                    {
+                        wp.scale_120 = scale_120;
+                        if let Some((w, h)) = wp.configured {
+                            present_wallpaper(&mut client, gpu.as_mut(), wp, &config, None, w, h)?;
+                        }
+                    } else if let Some(monitor) = monitor_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        monitor.scale_120 = scale_120;
+                        if let Some((w, h)) = monitor.configured {
+                            present_monitor(
+                                &mut client,
+                                gpu.as_mut(),
+                                monitor,
+                                &config,
+                                &collector,
+                                None,
+                                w,
+                                h,
+                                monitor.view.has_active_animations(),
+                            )?;
+                        }
+                    } else if let Some(cc) = control_center
+                        .as_mut()
+                        .filter(|c| c.ids.surface_id == surface_id)
+                    {
+                        cc.scale_120 = scale_120;
+                        if let Some((w, h)) = cc.configured {
+                            let audio_state = audio.state();
+                            present_control_center(
+                                &mut client,
+                                gpu.as_mut(),
+                                cc,
+                                &config,
+                                &audio_state,
+                                &dbus_snap,
+                                tema_ipc.state(),
+                                None,
+                                w,
+                                h,
+                                cc.view.has_active_animations(),
+                            )?;
+                        }
+                    } else if let Some(menu) = tray_menu_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        menu.scale_120 = scale_120;
+                        if let Some((w, h)) = menu.configured {
+                            present_tray_menu(
+                                &mut client,
+                                gpu.as_mut(),
+                                menu,
+                                &config,
+                                None,
+                                w,
+                                h,
+                                menu.view.has_active_animations(),
+                            )?;
+                        }
+                    } else if let Some(preview) = preview_popup
+                        .as_mut()
+                        .filter(|p| p.ids.surface_id == surface_id)
+                    {
+                        preview.scale_120 = scale_120;
+                        if let Some((w, h)) = preview.configured {
+                            present_preview(
+                                &mut client,
+                                gpu.as_mut(),
+                                preview,
+                                &config,
+                                None,
+                                w,
+                                h,
+                                preview.view.has_active_animations(),
+                            )?;
+                        }
+                    } else if let Some(notif) = notif_surface
+                        .as_mut()
+                        .filter(|n| n.ids.surface_id == surface_id)
+                    {
+                        notif.scale_120 = scale_120;
+                        if let Some((w, h)) = notif.configured {
+                            let closing = dbus_snap.notifications.dnd
+                                || dbus_snap.notifications.active.is_empty();
+                            let toasts = if !closing {
+                                dbus_snap.notifications.active.clone()
+                            } else {
+                                notif.last_toasts.clone()
+                            };
+                            let expiring =
+                                !closing && has_expiring_visible_toast(&dbus_snap.notifications);
+                            present_notifications(
+                                &mut client,
+                                gpu.as_mut(),
+                                notif,
+                                &config,
+                                &toasts,
+                                Instant::now(),
+                                None,
+                                w,
+                                h,
+                                expiring || notif.view.has_active_animations(),
+                            )?;
+                        }
+                    } else if let Some(modal) = polkit_modal
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        modal.scale_120 = scale_120;
+                        if let Some((w, h)) = modal.configured {
+                            present_polkit_modal(
+                                &mut client,
+                                gpu.as_mut(),
+                                modal,
+                                &config,
+                                None,
+                                w,
+                                h,
+                                modal.password.is_animating(),
+                            )?;
+                        }
+                    }
+                }
+                ShellEvent::BufferReleased { buffer_id } => {
+                    let mut handled = false;
+                    let mut released_bar_idx = None;
+                    let mut released_monitor = false;
+                    let mut released_cc = false;
+                    let mut released_menu = false;
+                    let mut released_preview = false;
+                    let mut released_notif = false;
+                    let mut released_polkit = false;
+                    if gpu.is_some() {
+                        for (idx, bar) in bars.iter_mut().enumerate() {
+                            if bar.swapchain.mark_released(buffer_id) {
+                                handled = true;
+                                released_bar_idx = Some(idx);
+                                break;
+                            }
+                        }
+                        if !handled {
+                            for wp in &mut wallpapers {
+                                if wp.swapchain.mark_released(buffer_id) {
+                                    handled = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !handled {
+                            if let Some(monitor) = monitor_popup.as_mut() {
+                                if monitor.swapchain.mark_released(buffer_id) {
+                                    handled = true;
+                                    released_monitor = true;
+                                }
+                            }
+                        }
+                        if !handled {
+                            if let Some(cc) = control_center.as_mut() {
+                                if cc.swapchain.mark_released(buffer_id) {
+                                    handled = true;
+                                    released_cc = true;
+                                }
+                            }
+                        }
+                        if !handled {
+                            if let Some(menu) = tray_menu_popup.as_mut() {
+                                if menu.swapchain.mark_released(buffer_id) {
+                                    handled = true;
+                                    released_menu = true;
+                                }
+                            }
+                        }
+                        if !handled {
+                            if let Some(preview) = preview_popup.as_mut() {
+                                if preview.swapchain.mark_released(buffer_id) {
+                                    handled = true;
+                                    released_preview = true;
+                                }
+                            }
+                        }
+                        if !handled {
+                            if let Some(notif) = notif_surface.as_mut() {
+                                if notif.swapchain.mark_released(buffer_id) {
+                                    handled = true;
+                                    released_notif = true;
+                                }
+                            }
+                        }
+                        if !handled {
+                            if let Some(modal) = polkit_modal.as_mut() {
+                                if modal.swapchain.mark_released(buffer_id) {
+                                    handled = true;
+                                    released_polkit = true;
+                                }
+                            }
+                        }
+                    }
+                    if !handled {
+                        for (idx, bar) in bars.iter_mut().enumerate() {
+                            if let Some(pos) = bar
+                                .shm_buffers
+                                .iter()
+                                .position(|buf| buf.buffer_id == buffer_id)
+                            {
+                                bar.shm_buffers.remove(pos);
+                                client.destroy_buffer(buffer_id);
+                                handled = true;
+                                released_bar_idx = Some(idx);
+                                break;
+                            }
+                        }
+                    }
+                    if !handled {
+                        for wp in &mut wallpapers {
+                            if let Some(pos) = wp
+                                .shm_buffers
+                                .iter()
+                                .position(|buf| buf.buffer_id == buffer_id)
+                            {
+                                wp.shm_buffers.remove(pos);
+                                client.destroy_buffer(buffer_id);
+                                handled = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !handled {
+                        if let Some(monitor) = monitor_popup.as_mut() {
+                            if let Some(pos) = monitor
+                                .shm_buffers
+                                .iter()
+                                .position(|buf| buf.buffer_id == buffer_id)
+                            {
+                                monitor.shm_buffers.remove(pos);
+                                client.destroy_buffer(buffer_id);
+                                handled = true;
+                                released_monitor = true;
+                            }
+                        }
+                    }
+                    if !handled {
+                        if let Some(cc) = control_center.as_mut() {
+                            if let Some(pos) = cc
+                                .shm_buffers
+                                .iter()
+                                .position(|buf| buf.buffer_id == buffer_id)
+                            {
+                                cc.shm_buffers.remove(pos);
+                                client.destroy_buffer(buffer_id);
+                                handled = true;
+                                released_cc = true;
+                            }
+                        }
+                    }
+                    if !handled {
+                        if let Some(menu) = tray_menu_popup.as_mut() {
+                            if let Some(pos) = menu
+                                .shm_buffers
+                                .iter()
+                                .position(|buf| buf.buffer_id == buffer_id)
+                            {
+                                menu.shm_buffers.remove(pos);
+                                client.destroy_buffer(buffer_id);
+                                handled = true;
+                                released_menu = true;
+                            }
+                        }
+                    }
+                    if !handled {
+                        if let Some(preview) = preview_popup.as_mut() {
+                            if let Some(pos) = preview
+                                .shm_buffers
+                                .iter()
+                                .position(|buf| buf.buffer_id == buffer_id)
+                            {
+                                preview.shm_buffers.remove(pos);
+                                client.destroy_buffer(buffer_id);
+                                handled = true;
+                                released_preview = true;
+                            }
+                        }
+                    }
+                    if !handled {
+                        if let Some(notif) = notif_surface.as_mut() {
+                            if let Some(pos) = notif
+                                .shm_buffers
+                                .iter()
+                                .position(|buf| buf.buffer_id == buffer_id)
+                            {
+                                notif.shm_buffers.remove(pos);
+                                client.destroy_buffer(buffer_id);
+                                handled = true;
+                                released_notif = true;
+                            }
+                        }
+                    }
+                    if !handled {
+                        if let Some(modal) = polkit_modal.as_mut() {
+                            if let Some(pos) = modal
+                                .shm_buffers
+                                .iter()
+                                .position(|buf| buf.buffer_id == buffer_id)
+                            {
+                                modal.shm_buffers.remove(pos);
+                                client.destroy_buffer(buffer_id);
+                                released_polkit = true;
+                            }
+                        }
+                    }
+                    if let Some(idx) = released_bar_idx {
+                        let bar = &mut bars[idx];
+                        if bar.view.has_active_animations() && !bar.frame_pending {
+                            let changed = bar.view.step_animations(Instant::now());
+                            let active = bar.view.has_active_animations();
+                            if changed || active {
+                                if let Some((w, h)) = bar.configured {
+                                    present_bar(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        bar,
+                                        &config,
+                                        tema_ipc.state(),
+                                        &tray_icon_textures,
+                                        None,
+                                        w,
+                                        h,
+                                        active,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    if released_monitor {
+                        if let Some(monitor) = monitor_popup.as_mut() {
+                            if (monitor.view.has_active_animations() || monitor.closing)
+                                && !monitor.frame_pending
+                            {
+                                let changed = monitor.view.step_animations(Instant::now());
+                                if monitor.view.is_fully_closed() {
+                                    close_monitor_popup(
+                                        &mut monitor_popup,
+                                        &mut monitor_hover,
+                                        &mut collector,
+                                        &mut client,
+                                    );
+                                } else {
+                                    let active = monitor.view.has_active_animations();
+                                    if changed || active {
+                                        if let Some((w, h)) = monitor.configured {
+                                            present_monitor(
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                monitor,
+                                                &config,
+                                                &collector,
+                                                None,
+                                                w,
+                                                h,
+                                                active,
+                                            )?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if released_cc {
+                        if let Some(cc) = control_center.as_mut() {
+                            if (cc.view.has_active_animations() || cc.closing) && !cc.frame_pending
+                            {
+                                let changed = cc.view.step_animations(Instant::now());
+                                if cc.view.is_fully_closed() {
+                                    close_control_center(
+                                        &mut control_center,
+                                        &mut backdrop,
+                                        &polkit_modal,
+                                        &tray_menu_popup,
+                                        &mut client,
+                                    );
+                                } else {
+                                    let active = cc.view.has_active_animations();
+                                    if changed || active {
+                                        if let Some((w, h)) = cc.configured {
+                                            let audio_state = audio.state();
+                                            present_control_center(
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                cc,
+                                                &config,
+                                                &audio_state,
+                                                &dbus_snap,
+                                                tema_ipc.state(),
+                                                None,
+                                                w,
+                                                h,
+                                                active,
+                                            )?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if released_menu {
+                        if let Some(menu) = tray_menu_popup.as_mut() {
+                            if (menu.view.has_active_animations() || menu.closing)
+                                && !menu.frame_pending
+                            {
+                                let changed = menu.view.step_animations(Instant::now());
+                                if menu.view.is_fully_closed() {
+                                    close_tray_menu_popup(
+                                        &mut tray_menu_popup,
+                                        &mut backdrop,
+                                        &polkit_modal,
+                                        &control_center,
+                                        &mut client,
+                                        &dbus,
+                                        &mut pending_tray_menu_anchor,
+                                        false,
+                                    );
+                                } else {
+                                    let active = menu.view.has_active_animations();
+                                    if changed || active {
+                                        if let Some((w, h)) = menu.configured {
+                                            present_tray_menu(
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                menu,
+                                                &config,
+                                                None,
+                                                w,
+                                                h,
+                                                active,
+                                            )?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if released_preview {
+                        if let Some(preview) = preview_popup.as_mut() {
+                            if (preview.view.has_active_animations() || preview.closing)
+                                && !preview.frame_pending
+                            {
+                                let changed = preview.view.step_animations(Instant::now());
+                                if preview.view.is_fully_closed() {
+                                    close_preview_popup(&mut preview_popup, &mut client);
+                                } else {
+                                    let active = preview.view.has_active_animations();
+                                    if changed || active {
+                                        sync_preview_margins(preview, &mut client);
+                                        if let Some((w, h)) = preview.configured {
+                                            present_preview(
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                preview,
+                                                &config,
+                                                None,
+                                                w,
+                                                h,
+                                                active,
+                                            )?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if released_notif {
+                        if let Some(notif) = notif_surface.as_mut() {
+                            if !notif.frame_pending {
+                                let release_now = Instant::now();
+                                let anim_changed = notif.view.step_animations(release_now);
+                                if notif.view.is_fully_closed() {
+                                    close_notification_surface(&mut notif_surface, &mut client);
+                                } else {
+                                    let anim_active = notif.view.has_active_animations();
+                                    let closing = dbus_snap.notifications.dnd
+                                        || dbus_snap.notifications.active.is_empty();
+                                    let expiring = !closing
+                                        && has_expiring_visible_toast(&dbus_snap.notifications);
+                                    if anim_changed || anim_active || expiring {
+                                        if let Some((w, h)) = notif.configured {
+                                            let toasts = if !closing {
+                                                dbus_snap.notifications.active.clone()
+                                            } else {
+                                                notif.last_toasts.clone()
+                                            };
+                                            present_notifications(
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                notif,
+                                                &config,
+                                                &toasts,
+                                                release_now,
+                                                None,
+                                                w,
+                                                h,
+                                                anim_active || expiring,
+                                            )?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if released_polkit {
+                        if let Some(modal) = polkit_modal.as_mut() {
+                            if modal.password.is_animating() && !modal.frame_pending {
+                                let release_now = Instant::now();
+                                let dt = release_now
+                                    .saturating_duration_since(modal.last_frame_at)
+                                    .as_secs_f32()
+                                    .clamp(0.001, 0.05);
+                                modal.last_frame_at = release_now;
+                                let changed = modal.password.step_animation(dt);
+                                let active = modal.password.is_animating();
+                                if changed || active {
+                                    if let Some((w, h)) = modal.configured {
+                                        present_polkit_modal(
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            modal,
+                                            &config,
+                                            None,
+                                            w,
+                                            h,
+                                            active,
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ShellEvent::PointerEnter { surface_id, serial, x, y } => {
+                    log::debug!(
+                        "pointer enter: surface={surface_id} serial={serial} ({x:.1}, {y:.1})"
+                    );
+                    if let Some(bar_idx) = bars.iter().position(|b| b.ids.surface_id == surface_id)
+                    {
+                        let enter_now = Instant::now();
+                        let bar = &mut bars[bar_idx];
+                        bar.pointer_enter_serial = Some(serial);
+                        let scale = effective_scale(&bar.ids, bar.scale_120);
+                        let hit = bar.view.hit_test((x as f32) * scale, (y as f32) * scale);
+                        let shape = if hit.is_some() {
+                            wp_cursor_shape_device_v1::SHAPE_POINTER
+                        } else {
+                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                        };
+                        client.set_cursor_shape(serial, shape);
+                        bar.last_cursor_shape = Some(shape);
+                        if bar.view.set_hovered(hit, enter_now) {
+                            if let Some((w, h)) = bar.configured {
+                                present_bar(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    bar,
+                                    &config,
+                                    tema_ipc.state(),
+                                    &tray_icon_textures,
+                                    None,
+                                    w,
+                                    h,
+                                    bar.view.has_active_animations(),
+                                )?;
+                            }
+                        }
+                        handle_bar_hover(
+                            &bars[bar_idx],
+                            hit,
+                            enter_now,
+                            &config,
+                            tema_ipc.state(),
+                            &mut client,
+                            gpu.as_mut(),
+                            &mut preview_popup,
+                            &preview_aspect_ratios,
+                        )?;
+                        handle_bar_monitor_hover(
+                            bar_idx,
+                            hit,
+                            enter_now,
+                            &config,
+                            &mut client,
+                            gpu.as_mut(),
+                            &mut monitor_popup,
+                            &mut monitor_hover,
+                            &mut control_center,
+                            &mut preview_popup,
+                            &mut tray_menu_popup,
+                            &mut pending_tray_menu_anchor,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &mut collector,
+                            &dbus,
+                            &mut next_sample_at,
+                            &mut bars,
+                            &mut bars_dirty,
+                        )?;
+                    } else if let Some(monitor) = monitor_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        let enter_now = Instant::now();
+                        monitor_hover.on_enter_popup();
+                        if monitor.closing && !monitor_hover.pinned {
+                            monitor.closing = false;
+                            monitor
+                                .view
+                                .set_open(true, config.animations.style, enter_now);
+                            if let Some((w, h)) = monitor.configured {
+                                present_monitor(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    monitor,
+                                    &config,
+                                    &collector,
+                                    None,
+                                    w,
+                                    h,
+                                    monitor.view.has_active_animations(),
+                                )?;
+                            }
+                        }
+                        monitor.pointer_enter_serial = Some(serial);
+                        monitor.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&monitor.ids, monitor.scale_120);
+                        let hit = monitor
+                            .view
+                            .hit_test((x as f32) * scale, (y as f32) * scale);
+                        let shape = if hit.is_some() {
+                            wp_cursor_shape_device_v1::SHAPE_POINTER
+                        } else {
+                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                        };
+                        client.set_cursor_shape(serial, shape);
+                        monitor.last_cursor_shape = Some(shape);
+                    } else if let Some(cc) = control_center
+                        .as_mut()
+                        .filter(|c| c.ids.surface_id == surface_id)
+                    {
+                        cc.pointer_enter_serial = Some(serial);
+                        cc.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&cc.ids, cc.scale_120);
+                        let hit = cc.view.hit_test((x as f32) * scale, (y as f32) * scale);
+                        let shape = if hit.is_some() {
+                            wp_cursor_shape_device_v1::SHAPE_POINTER
+                        } else {
+                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                        };
+                        client.set_cursor_shape(serial, shape);
+                        cc.last_cursor_shape = Some(shape);
+                    } else if let Some(menu) = tray_menu_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        menu.pointer_enter_serial = Some(serial);
+                        menu.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&menu.ids, menu.scale_120);
+                        let hit = menu.view.hit_test((x as f32) * scale, (y as f32) * scale);
+                        let shape = if hit.is_some() {
+                            wp_cursor_shape_device_v1::SHAPE_POINTER
+                        } else {
+                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                        };
+                        client.set_cursor_shape(serial, shape);
+                        menu.last_cursor_shape = Some(shape);
+                        let hovered_id = hit.map(|TrayMenuAction::ClickItem(id)| id);
+                        if menu.view.set_hovered(hovered_id) {
+                            if let Some((w, h)) = menu.configured {
+                                present_tray_menu(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    menu,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    menu.view.has_active_animations(),
+                                )?;
+                            }
+                        }
+                    } else if let Some(preview) = preview_popup
+                        .as_mut()
+                        .filter(|p| p.ids.surface_id == surface_id)
+                    {
+                        preview.pointer_inside = true;
+                        preview.close_at = None;
+                        if preview.closing {
+                            preview.closing = false;
+                            preview
+                                .view
+                                .set_open(true, config.animations.style, Instant::now());
+                            if let Some((w, h)) = preview.configured {
+                                present_preview(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    preview,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    preview.view.has_active_animations(),
+                                )?;
+                            }
+                        }
+                        preview.pointer_enter_serial = Some(serial);
+                        preview.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&preview.ids, preview.scale_120);
+                        let hit = preview
+                            .view
+                            .hit_test((x as f32) * scale, (y as f32) * scale);
+                        let shape = if hit.is_some() {
+                            wp_cursor_shape_device_v1::SHAPE_POINTER
+                        } else {
+                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                        };
+                        client.set_cursor_shape(serial, shape);
+                        preview.last_cursor_shape = Some(shape);
+                    } else if let Some(notif) = notif_surface
+                        .as_mut()
+                        .filter(|n| n.ids.surface_id == surface_id)
+                    {
+                        notif.pointer_enter_serial = Some(serial);
+                        notif.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&notif.ids, notif.scale_120);
+                        let hit = notif.view.hit_test((x as f32) * scale, (y as f32) * scale);
+                        let shape = if hit.is_some() {
+                            wp_cursor_shape_device_v1::SHAPE_POINTER
+                        } else {
+                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                        };
+                        client.set_cursor_shape(serial, shape);
+                        notif.last_cursor_shape = Some(shape);
+                    } else if let Some(modal) = polkit_modal
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        modal.pointer_enter_serial = Some(serial);
+                        modal.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&modal.ids, modal.scale_120);
+                        let shape = if polkit_hit_is_interactive(
+                            modal,
+                            (x as f32) * scale,
+                            (y as f32) * scale,
+                        ) {
+                            wp_cursor_shape_device_v1::SHAPE_POINTER
+                        } else {
+                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                        };
+                        client.set_cursor_shape(serial, shape);
+                        modal.last_cursor_shape = Some(shape);
+                    } else {
+                        client.set_cursor_shape(serial, wp_cursor_shape_device_v1::SHAPE_DEFAULT);
+                    }
+                }
+                ShellEvent::PointerLeave { surface_id } => {
+                    log::debug!("pointer leave: surface={surface_id}");
+                    let leave_now = Instant::now();
+                    if let Some(bar) = bars.iter_mut().find(|b| b.ids.surface_id == surface_id) {
+                        bar.pointer_enter_serial = None;
+                        bar.last_cursor_shape = None;
+                        if bar.view.set_hovered(None, leave_now) {
+                            if let Some((w, h)) = bar.configured {
+                                present_bar(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    bar,
+                                    &config,
+                                    tema_ipc.state(),
+                                    &tray_icon_textures,
+                                    None,
+                                    w,
+                                    h,
+                                    bar.view.has_active_animations(),
+                                )?;
+                            }
+                        }
+                        if let Some(preview) = preview_popup.as_mut() {
+                            if !preview.pointer_inside && !preview.closing {
+                                preview
+                                    .close_at
+                                    .get_or_insert(leave_now + PREVIEW_GRACE_DURATION);
+                            }
+                        }
+                        monitor_hover.on_leave_pill(
+                            monitor_popup.as_ref().is_some_and(|m| !m.closing),
+                            leave_now,
+                        );
+                    } else if let Some(monitor) = monitor_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        monitor.pointer_enter_serial = None;
+                        monitor.last_cursor_shape = None;
+                        monitor.pointer_pos = None;
+                        monitor_hover.on_leave_popup(!monitor.closing, leave_now);
+                    } else if let Some(cc) = control_center
+                        .as_mut()
+                        .filter(|c| c.ids.surface_id == surface_id)
+                    {
+                        cc.pointer_enter_serial = None;
+                        cc.last_cursor_shape = None;
+                        cc.pointer_pos = None;
+                    } else if let Some(menu) = tray_menu_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        menu.pointer_enter_serial = None;
+                        menu.last_cursor_shape = None;
+                        menu.pointer_pos = None;
+                        if menu.view.set_hovered(None) {
+                            if let Some((w, h)) = menu.configured {
+                                present_tray_menu(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    menu,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    menu.view.has_active_animations(),
+                                )?;
+                            }
+                        }
+                    } else if let Some(preview) = preview_popup
+                        .as_mut()
+                        .filter(|p| p.ids.surface_id == surface_id)
+                    {
+                        preview.pointer_inside = false;
+                        preview.pointer_enter_serial = None;
+                        preview.last_cursor_shape = None;
+                        preview.pointer_pos = None;
+                        if !preview.closing {
+                            preview
+                                .close_at
+                                .get_or_insert(leave_now + PREVIEW_GRACE_DURATION);
+                        }
+                    } else if let Some(notif) = notif_surface
+                        .as_mut()
+                        .filter(|n| n.ids.surface_id == surface_id)
+                    {
+                        notif.pointer_enter_serial = None;
+                        notif.last_cursor_shape = None;
+                        notif.pointer_pos = None;
+                    } else if let Some(modal) = polkit_modal
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        modal.pointer_enter_serial = None;
+                        modal.last_cursor_shape = None;
+                        modal.pointer_pos = None;
+                    }
+                }
+                ShellEvent::PointerMotion { surface_id, x, y } => {
+                    if let Some(bar_idx) = bars.iter().position(|b| b.ids.surface_id == surface_id)
+                    {
+                        let motion_now = Instant::now();
+                        let bar = &mut bars[bar_idx];
+                        let scale = effective_scale(&bar.ids, bar.scale_120);
+                        let hit = bar.view.hit_test((x as f32) * scale, (y as f32) * scale);
+                        if let Some(serial) = bar.pointer_enter_serial {
+                            let shape = if hit.is_some() {
+                                wp_cursor_shape_device_v1::SHAPE_POINTER
+                            } else {
+                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                            };
+                            if bar.last_cursor_shape != Some(shape) {
+                                client.set_cursor_shape(serial, shape);
+                                bar.last_cursor_shape = Some(shape);
+                            }
+                        }
+                        if bar.view.set_hovered(hit, motion_now) {
+                            if let Some((w, h)) = bar.configured {
+                                present_bar(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    bar,
+                                    &config,
+                                    tema_ipc.state(),
+                                    &tray_icon_textures,
+                                    None,
+                                    w,
+                                    h,
+                                    bar.view.has_active_animations(),
+                                )?;
+                            }
+                        }
+                        handle_bar_hover(
+                            &bars[bar_idx],
+                            hit,
+                            motion_now,
+                            &config,
+                            tema_ipc.state(),
+                            &mut client,
+                            gpu.as_mut(),
+                            &mut preview_popup,
+                            &preview_aspect_ratios,
+                        )?;
+                        handle_bar_monitor_hover(
+                            bar_idx,
+                            hit,
+                            motion_now,
+                            &config,
+                            &mut client,
+                            gpu.as_mut(),
+                            &mut monitor_popup,
+                            &mut monitor_hover,
+                            &mut control_center,
+                            &mut preview_popup,
+                            &mut tray_menu_popup,
+                            &mut pending_tray_menu_anchor,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &mut collector,
+                            &dbus,
+                            &mut next_sample_at,
+                            &mut bars,
+                            &mut bars_dirty,
+                        )?;
+                    } else if let Some(monitor) = monitor_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        monitor.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&monitor.ids, monitor.scale_120);
+                        let hit = monitor
+                            .view
+                            .hit_test((x as f32) * scale, (y as f32) * scale);
+                        if let Some(serial) = monitor.pointer_enter_serial {
+                            let shape = if hit.is_some() {
+                                wp_cursor_shape_device_v1::SHAPE_POINTER
+                            } else {
+                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                            };
+                            if monitor.last_cursor_shape != Some(shape) {
+                                client.set_cursor_shape(serial, shape);
+                                monitor.last_cursor_shape = Some(shape);
+                            }
+                        }
+                    } else if let Some(cc) = control_center
+                        .as_mut()
+                        .filter(|c| c.ids.surface_id == surface_id)
+                    {
+                        cc.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&cc.ids, cc.scale_120);
+                        let hit = cc.view.hit_test((x as f32) * scale, (y as f32) * scale);
+                        if let Some(serial) = cc.pointer_enter_serial {
+                            let shape = if hit.is_some() {
+                                wp_cursor_shape_device_v1::SHAPE_POINTER
+                            } else {
+                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                            };
+                            if cc.last_cursor_shape != Some(shape) {
+                                client.set_cursor_shape(serial, shape);
+                                cc.last_cursor_shape = Some(shape);
+                            }
+                        }
+                    } else if let Some(menu) = tray_menu_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        menu.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&menu.ids, menu.scale_120);
+                        let hit = menu.view.hit_test((x as f32) * scale, (y as f32) * scale);
+                        if let Some(serial) = menu.pointer_enter_serial {
+                            let shape = if hit.is_some() {
+                                wp_cursor_shape_device_v1::SHAPE_POINTER
+                            } else {
+                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                            };
+                            if menu.last_cursor_shape != Some(shape) {
+                                client.set_cursor_shape(serial, shape);
+                                menu.last_cursor_shape = Some(shape);
+                            }
+                        }
+                        let hovered_id = hit.map(|TrayMenuAction::ClickItem(id)| id);
+                        if menu.view.set_hovered(hovered_id) {
+                            if let Some((w, h)) = menu.configured {
+                                present_tray_menu(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    menu,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    menu.view.has_active_animations(),
+                                )?;
+                            }
+                        }
+                    } else if let Some(preview) = preview_popup
+                        .as_mut()
+                        .filter(|p| p.ids.surface_id == surface_id)
+                    {
+                        preview.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&preview.ids, preview.scale_120);
+                        let hit = preview
+                            .view
+                            .hit_test((x as f32) * scale, (y as f32) * scale);
+                        if let Some(serial) = preview.pointer_enter_serial {
+                            let shape = if hit.is_some() {
+                                wp_cursor_shape_device_v1::SHAPE_POINTER
+                            } else {
+                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                            };
+                            if preview.last_cursor_shape != Some(shape) {
+                                client.set_cursor_shape(serial, shape);
+                                preview.last_cursor_shape = Some(shape);
+                            }
+                        }
+                    } else if let Some(notif) = notif_surface
+                        .as_mut()
+                        .filter(|n| n.ids.surface_id == surface_id)
+                    {
+                        notif.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&notif.ids, notif.scale_120);
+                        let hit = notif.view.hit_test((x as f32) * scale, (y as f32) * scale);
+                        if let Some(serial) = notif.pointer_enter_serial {
+                            let shape = if hit.is_some() {
+                                wp_cursor_shape_device_v1::SHAPE_POINTER
+                            } else {
+                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                            };
+                            if notif.last_cursor_shape != Some(shape) {
+                                client.set_cursor_shape(serial, shape);
+                                notif.last_cursor_shape = Some(shape);
+                            }
+                        }
+                    } else if let Some(modal) = polkit_modal
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        modal.pointer_pos = Some((x, y));
+                        let scale = effective_scale(&modal.ids, modal.scale_120);
+                        if let Some(serial) = modal.pointer_enter_serial {
+                            let shape = if polkit_hit_is_interactive(
+                                modal,
+                                (x as f32) * scale,
+                                (y as f32) * scale,
+                            ) {
+                                wp_cursor_shape_device_v1::SHAPE_POINTER
+                            } else {
+                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
+                            };
+                            if modal.last_cursor_shape != Some(shape) {
+                                client.set_cursor_shape(serial, shape);
+                                modal.last_cursor_shape = Some(shape);
+                            }
+                        }
+                    }
+                }
+                ShellEvent::PointerButton { surface_id, button, pressed } => {
+                    log::info!(
+                        "pointer button: surface={surface_id} button={button} pressed={pressed}"
+                    );
+                    if pressed && backdrop.surface_id() == Some(surface_id) {
+                        if let Some(modal) = polkit_modal.as_ref() {
+                            let cookie = modal.request.cookie.clone();
+                            dbus.send_polkit(PolkitCommand::Cancel { cookie: cookie.clone() });
+                            cancelled_polkit_cookie = Some(cookie);
+                            close_polkit_modal(
+                                &mut polkit_modal,
+                                &mut backdrop,
+                                &control_center,
+                                &tray_menu_popup,
+                                &mut client,
+                            );
+                        } else {
+                            let audio_state = audio.state();
+                            request_close_backdrop_popups(
+                                &mut control_center,
+                                &mut tray_menu_popup,
+                                &mut backdrop,
+                                &polkit_modal,
+                                &mut client,
+                                gpu.as_mut(),
+                                &config,
+                                &audio_state,
+                                &dbus,
+                                &dbus_snap,
+                                tema_ipc.state(),
+                                &mut pending_tray_menu_anchor,
+                                Instant::now(),
+                            )?;
+                        }
+                    } else if pressed {
+                        if let Some(modal) = polkit_modal
+                            .as_mut()
+                            .filter(|m| m.ids.surface_id == surface_id)
+                        {
+                            if button == wl_pointer::BTN_LEFT {
+                                if let Some((x, y)) = modal.pointer_pos {
+                                    let scale = effective_scale(&modal.ids, modal.scale_120);
+                                    match modal
+                                        .view
+                                        .hit_test((x as f32) * scale, (y as f32) * scale)
+                                    {
+                                        Some(PolkitModalAction::Cancel) => {
+                                            let cookie = modal.request.cookie.clone();
+                                            dbus.send_polkit(PolkitCommand::Cancel {
+                                                cookie: cookie.clone(),
+                                            });
+                                            cancelled_polkit_cookie = Some(cookie);
+                                            close_polkit_modal(
+                                                &mut polkit_modal,
+                                                &mut backdrop,
+                                                &control_center,
+                                                &tray_menu_popup,
+                                                &mut client,
+                                            );
+                                        }
+                                        Some(PolkitModalAction::Submit) => {
+                                            if !modal.password.is_submitting()
+                                                && !modal.password.is_empty()
+                                            {
+                                                modal.password.set_submitting(true);
+                                                let pw = modal.password.take_password();
+                                                let cookie = modal.request.cookie.clone();
+                                                dbus.send_polkit(PolkitCommand::Submit {
+                                                    cookie,
+                                                    password: pw,
+                                                });
+                                                if let Some((w, h)) = modal.configured {
+                                                    present_polkit_modal(
+                                                        &mut client,
+                                                        gpu.as_mut(),
+                                                        modal,
+                                                        &config,
+                                                        None,
+                                                        w,
+                                                        h,
+                                                        modal.password.is_animating(),
+                                                    )?;
+                                                }
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                }
+                            }
+                        } else if let Some(monitor) = monitor_popup
+                            .as_mut()
+                            .filter(|m| m.ids.surface_id == surface_id)
+                        {
+                            if button == wl_pointer::BTN_LEFT && !monitor.closing {
+                                if let Some((x, y)) = monitor.pointer_pos {
+                                    let scale = effective_scale(&monitor.ids, monitor.scale_120);
+                                    if let Some(action) = monitor
+                                        .view
+                                        .hit_test((x as f32) * scale, (y as f32) * scale)
+                                    {
+                                        match action {
+                                            MonitorAction::SortCpu | MonitorAction::SortRam => {
+                                                let sort = match action {
+                                                    MonitorAction::SortCpu => ProcessSort::Cpu,
+                                                    MonitorAction::SortRam => ProcessSort::Memory,
+                                                    MonitorAction::TogglePin => unreachable!(),
+                                                };
+                                                let now = Instant::now();
+                                                collector.set_process_sort(sort);
+                                                collector.sample(now);
+                                                next_sample_at = now
+                                                    + Duration::from_millis(stats_interval_ms(
+                                                        &config,
+                                                    ));
+                                                let snap = collector.snapshot();
+                                                for bar in &mut bars {
+                                                    bar.view.set_telemetry(snap.clone());
+                                                }
+                                                bars_dirty = true;
+                                                if let Some((w, h)) = monitor.configured {
+                                                    present_monitor(
+                                                        &mut client,
+                                                        gpu.as_mut(),
+                                                        monitor,
+                                                        &config,
+                                                        &collector,
+                                                        None,
+                                                        w,
+                                                        h,
+                                                        monitor.view.has_active_animations(),
+                                                    )?;
+                                                }
+                                            }
+                                            MonitorAction::TogglePin => {
+                                                let click_now = Instant::now();
+                                                monitor_hover.grace = None;
+                                                monitor_hover.pinned = !monitor_hover.pinned;
+                                                monitor.view.set_pinned(monitor_hover.pinned);
+                                                if monitor_hover.pinned {
+                                                    if let Some((w, h)) = monitor.configured {
+                                                        present_monitor(
+                                                            &mut client,
+                                                            gpu.as_mut(),
+                                                            monitor,
+                                                            &config,
+                                                            &collector,
+                                                            None,
+                                                            w,
+                                                            h,
+                                                            monitor.view.has_active_animations(),
+                                                        )?;
+                                                    }
+                                                } else {
+                                                    request_close_monitor(
+                                                        &mut monitor_popup,
+                                                        &mut monitor_hover,
+                                                        &mut collector,
+                                                        &mut client,
+                                                        gpu.as_mut(),
+                                                        &config,
+                                                        click_now,
+                                                    )?;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(cc) = control_center
+                            .as_ref()
+                            .filter(|c| c.ids.surface_id == surface_id)
+                        {
+                            if button == wl_pointer::BTN_LEFT && !cc.closing {
+                                if let Some((x, y)) = cc.pointer_pos {
+                                    let scale = effective_scale(&cc.ids, cc.scale_120);
+                                    if let Some(action) =
+                                        cc.view.hit_test((x as f32) * scale, (y as f32) * scale)
+                                    {
+                                        match action {
+                                            ControlCenterAction::ToggleDrawer(drawer) => {
+                                                if let Some(cc) = control_center.as_mut() {
+                                                    cc.view.toggle_drawer(drawer);
+                                                    match cc.view.expanded_drawer() {
+                                                        Some(ControlCenterDrawer::Wifi) => {
+                                                            dbus.send_network(
+                                                                NetworkCommand::Refresh,
+                                                            );
+                                                        }
+                                                        Some(ControlCenterDrawer::Bluetooth) => {
+                                                            dbus.send_bluetooth(
+                                                                BluetoothCommand::Refresh,
+                                                            );
+                                                        }
+                                                        Some(ControlCenterDrawer::Audio) | None => {
+                                                        }
+                                                    }
+                                                    let audio_state = audio.state();
+                                                    sync_control_center_height(
+                                                        cc,
+                                                        &audio_state,
+                                                        &dbus_snap,
+                                                        &mut client,
+                                                    );
+                                                    if let Some((w, h)) = cc.configured {
+                                                        present_control_center(
+                                                            &mut client,
+                                                            gpu.as_mut(),
+                                                            cc,
+                                                            &config,
+                                                            &audio_state,
+                                                            &dbus_snap,
+                                                            tema_ipc.state(),
+                                                            None,
+                                                            w,
+                                                            h,
+                                                            cc.view.has_active_animations(),
+                                                        )?;
+                                                    }
+                                                }
+                                            }
+                                            ControlCenterAction::ToggleNightLight => {
+                                                if let Err(err) = tema_ipc.toggle_night_light() {
+                                                    log::warn!("toggle_night_light failed: {err}");
+                                                }
+                                            }
+                                            ControlCenterAction::ToggleDnd => {
+                                                dbus.send_notification(
+                                                    NotificationCommand::ToggleDnd,
+                                                );
+                                            }
+                                            ControlCenterAction::ClearNotifications => {
+                                                dbus.send_notification(
+                                                    NotificationCommand::ClearHistory,
+                                                );
+                                            }
+                                            ControlCenterAction::ToggleWifi(enabled) => {
+                                                dbus.send_network(NetworkCommand::SetWifiEnabled(
+                                                    enabled,
+                                                ));
+                                            }
+                                            ControlCenterAction::ScanWifi => {
+                                                dbus.send_network(NetworkCommand::Scan);
+                                            }
+                                            ControlCenterAction::ConnectWifi(ssid) => {
+                                                dbus.send_network(NetworkCommand::ConnectSsid(
+                                                    ssid,
+                                                ));
+                                            }
+                                            ControlCenterAction::DisconnectWifi => {
+                                                dbus.send_network(NetworkCommand::Disconnect);
+                                            }
+                                            ControlCenterAction::ToggleBluetooth(powered) => {
+                                                dbus.send_bluetooth(BluetoothCommand::SetPowered(
+                                                    powered,
+                                                ));
+                                            }
+                                            ControlCenterAction::ToggleBtDiscovery => {
+                                                dbus.send_bluetooth(
+                                                    BluetoothCommand::ToggleDiscovery,
+                                                );
+                                            }
+                                            ControlCenterAction::ConnectBluetooth(path) => {
+                                                dbus.send_bluetooth(BluetoothCommand::Connect(
+                                                    path,
+                                                ));
+                                            }
+                                            ControlCenterAction::DisconnectBluetooth(path) => {
+                                                dbus.send_bluetooth(BluetoothCommand::Disconnect(
+                                                    path,
+                                                ));
+                                            }
+                                            ControlCenterAction::ToggleMute => {
+                                                audio.send(AudioCommand::ToggleDefaultSinkMute);
+                                            }
+                                            ControlCenterAction::SetVolumePct(pct) => {
+                                                if let Some(node_id) =
+                                                    audio.state().default_sink().map(|d| d.id)
+                                                {
+                                                    audio.send(AudioCommand::SetVolume {
+                                                        node_id,
+                                                        volume_pct: pct,
+                                                    });
+                                                }
+                                            }
+                                            ControlCenterAction::SelectSink(name) => {
+                                                audio.send(AudioCommand::SetDefaultSink { name });
+                                            }
+                                            ControlCenterAction::SelectSource(name) => {
+                                                audio.send(AudioCommand::SetDefaultSource { name });
+                                            }
+                                            ControlCenterAction::SetBrightnessPct(pct) => {
+                                                dbus.send_system(SystemCommand::SetBrightnessPct(
+                                                    pct,
+                                                ));
+                                            }
+                                            ControlCenterAction::Power(PowerAction::Lock) => {
+                                                close_control_center(
+                                                    &mut control_center,
+                                                    &mut backdrop,
+                                                    &polkit_modal,
+                                                    &tray_menu_popup,
+                                                    &mut client,
+                                                );
+                                                spawn_lock_screen();
+                                            }
+                                            ControlCenterAction::Power(act) => {
+                                                close_control_center(
+                                                    &mut control_center,
+                                                    &mut backdrop,
+                                                    &polkit_modal,
+                                                    &tray_menu_popup,
+                                                    &mut client,
+                                                );
+                                                dbus.send_system(SystemCommand::Power(act));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(menu) = tray_menu_popup
+                            .as_ref()
+                            .filter(|m| m.ids.surface_id == surface_id)
+                        {
+                            if button == wl_pointer::BTN_LEFT && !menu.closing {
+                                if let Some((x, y)) = menu.pointer_pos {
+                                    let scale = effective_scale(&menu.ids, menu.scale_120);
+                                    if let Some(TrayMenuAction::ClickItem(id)) =
+                                        menu.view.hit_test((x as f32) * scale, (y as f32) * scale)
+                                    {
+                                        dbus.send_tray(TrayCommand::ClickMenuItem {
+                                            bus_name: menu.bus_name.clone(),
+                                            menu_path: menu.menu_path.clone(),
+                                            id,
+                                        });
+                                        request_close_tray_menu(
+                                            &mut tray_menu_popup,
+                                            &mut backdrop,
+                                            &polkit_modal,
+                                            &control_center,
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            &config,
+                                            &dbus,
+                                            &mut pending_tray_menu_anchor,
+                                            false,
+                                            Instant::now(),
+                                        )?;
+                                    }
+                                }
+                            }
+                        } else if let Some(preview) = preview_popup
+                            .as_ref()
+                            .filter(|p| p.ids.surface_id == surface_id)
+                        {
+                            if !preview.closing {
+                                if let Some((x, y)) = preview.pointer_pos {
+                                    let scale = effective_scale(&preview.ids, preview.scale_120);
+                                    if let Some(PreviewAction::FocusWindow(id)) = preview
+                                        .view
+                                        .hit_test((x as f32) * scale, (y as f32) * scale)
+                                    {
+                                        if let Err(e) = tema_ipc.focus_window(id) {
+                                            log::warn!("focus_window({id}) failed: {e}");
+                                        }
+                                        request_close_preview(
+                                            &mut preview_popup,
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            &config,
+                                            Instant::now(),
+                                        )?;
+                                    }
+                                }
+                            }
+                        } else if let Some(notif) = notif_surface
+                            .as_ref()
+                            .filter(|n| n.ids.surface_id == surface_id)
+                        {
+                            if button == wl_pointer::BTN_LEFT {
+                                if let Some((x, y)) = notif.pointer_pos {
+                                    let scale = effective_scale(&notif.ids, notif.scale_120);
+                                    if let Some(action) =
+                                        notif.view.hit_test((x as f32) * scale, (y as f32) * scale)
+                                    {
+                                        match action {
+                                            ToastAction::Dismiss(id) => {
+                                                dbus.send_notification(
+                                                    NotificationCommand::Dismiss {
+                                                        id,
+                                                        reason: CLOSE_REASON_DISMISSED,
+                                                    },
+                                                );
+                                            }
+                                            ToastAction::Invoke { id, key } => {
+                                                dbus.send_notification(
+                                                    NotificationCommand::InvokeAction {
+                                                        id,
+                                                        action_key: key,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let bar_click = bars
+                                .iter()
+                                .find(|b| b.ids.surface_id == surface_id)
+                                .map(|bar| {
+                                    let hovered = bar.view.hovered();
+                                    let is_media =
+                                        hovered.is_some_and(|hit| bar.view.is_media_hit(hit));
+                                    let is_audio = hovered
+                                        .and_then(|hit| bar.view.audio_step_for_hit(hit))
+                                        .is_some();
+                                    let action =
+                                        hovered.and_then(|hit| bar.view.action_for_hit(hit));
+                                    let tray_hit = hovered.and_then(|hit| {
+                                        let item = bar.view.tray_item_for_hit(hit)?.clone();
+                                        let scale = effective_scale(&bar.ids, bar.scale_120);
+                                        let slot_center = bar
+                                            .view
+                                            .last_layout()
+                                            .hit_rects
+                                            .iter()
+                                            .find(|hr| hr.id == hit)
+                                            .map(|hr| {
+                                                (
+                                                    (hr.rect.x + hr.rect.width * 0.5) / scale,
+                                                    (hr.rect.y + hr.rect.height * 0.5) / scale,
+                                                )
+                                            })
+                                            .unwrap_or((0.0, 0.0));
+                                        let bar_w = bar.configured.map(|(w, _)| w).unwrap_or(1280);
+                                        let bar_cfg =
+                                            config.bar_for_output(bar.output_name.as_deref());
+                                        Some((
+                                            item,
+                                            slot_center,
+                                            bar_w,
+                                            bar_cfg.position,
+                                            bar_cfg.height,
+                                        ))
+                                    });
+                                    (
+                                        bar.output_id,
+                                        bar.output_name.clone(),
+                                        is_media,
+                                        is_audio,
+                                        action,
+                                        tray_hit,
+                                    )
+                                });
+                            if let Some((
+                                output_id,
+                                output_name,
+                                is_media,
+                                is_audio,
+                                action,
+                                tray_hit,
+                            )) = bar_click
+                            {
+                                if is_media {
+                                    match button {
+                                        0x110 => dbus.send_media(MediaCommand::PlayPause),
+                                        0x111 => dbus.send_media(MediaCommand::Next),
+                                        0x112 => dbus.send_media(MediaCommand::Previous),
+                                        _ => {}
+                                    }
+                                } else if let Some((item, (cx, cy), bar_w, bar_pos, bar_h)) =
+                                    tray_hit
+                                {
+                                    match button {
+                                        0x110 => {
+                                            dbus.send_tray(TrayCommand::Activate {
+                                                bus_name: item.bus_name,
+                                                object_path: item.object_path,
+                                                x: cx.round() as i32,
+                                                y: cy.round() as i32,
+                                            });
+                                        }
+                                        0x111 => {
+                                            if polkit_modal.is_some() {
+                                                continue;
+                                            }
+                                            if let Some(menu_path) = item.menu_path {
+                                                close_preview_popup(
+                                                    &mut preview_popup,
+                                                    &mut client,
+                                                );
+                                                close_control_center(
+                                                    &mut control_center,
+                                                    &mut backdrop,
+                                                    &polkit_modal,
+                                                    &tray_menu_popup,
+                                                    &mut client,
+                                                );
+                                                if monitor_popup.is_some() {
+                                                    close_monitor_popup(
+                                                        &mut monitor_popup,
+                                                        &mut monitor_hover,
+                                                        &mut collector,
+                                                        &mut client,
+                                                    );
+                                                }
+                                                close_tray_menu_popup(
+                                                    &mut tray_menu_popup,
+                                                    &mut backdrop,
+                                                    &polkit_modal,
+                                                    &control_center,
+                                                    &mut client,
+                                                    &dbus,
+                                                    &mut pending_tray_menu_anchor,
+                                                    false,
+                                                );
+                                                pending_tray_menu_anchor = Some(TrayMenuAnchor {
+                                                    output_id,
+                                                    output_name,
+                                                    bar_position: bar_pos,
+                                                    bar_height: bar_h,
+                                                    bar_width: bar_w,
+                                                    slot_center_x: cx,
+                                                    bus_name: item.bus_name.clone(),
+                                                    menu_path: menu_path.clone(),
+                                                });
+                                                dbus.send_tray(TrayCommand::OpenMenu {
+                                                    bus_name: item.bus_name,
+                                                    menu_path,
+                                                });
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                } else if button == wl_pointer::BTN_LEFT {
+                                    if is_audio {
+                                        audio.send(AudioCommand::ToggleDefaultSinkMute);
+                                    } else if let Some(action) = action {
+                                        match action {
+                                            BarAction::SwitchWorkspace(idx) => {
+                                                if let Err(e) = tema_ipc.switch_workspace(idx) {
+                                                    log::warn!(
+                                                        "switch_workspace({idx}) failed: {e}"
+                                                    );
+                                                }
+                                            }
+                                            BarAction::ToggleStats => {
+                                                if polkit_modal.is_some() {
+                                                    continue;
+                                                }
+                                                toggle_monitor_popup(
+                                                    &mut monitor_popup,
+                                                    &mut monitor_hover,
+                                                    &mut control_center,
+                                                    &mut preview_popup,
+                                                    &mut tray_menu_popup,
+                                                    &mut pending_tray_menu_anchor,
+                                                    &mut backdrop,
+                                                    &polkit_modal,
+                                                    &mut collector,
+                                                    &mut client,
+                                                    gpu.as_mut(),
+                                                    &config,
+                                                    &dbus,
+                                                    Some((output_id, output_name)),
+                                                    &mut next_sample_at,
+                                                    &mut bars,
+                                                    &mut bars_dirty,
+                                                    Instant::now(),
+                                                )?;
+                                            }
+                                            BarAction::ToggleControlCenter => {
+                                                if polkit_modal.is_some() {
+                                                    continue;
+                                                }
+                                                let audio_state = audio.state();
+                                                toggle_control_center(
+                                                    &mut control_center,
+                                                    &mut monitor_popup,
+                                                    &mut monitor_hover,
+                                                    &mut preview_popup,
+                                                    &mut tray_menu_popup,
+                                                    &mut pending_tray_menu_anchor,
+                                                    &mut backdrop,
+                                                    &polkit_modal,
+                                                    &mut collector,
+                                                    &mut client,
+                                                    gpu.as_mut(),
+                                                    &config,
+                                                    &audio_state,
+                                                    &dbus,
+                                                    &dbus_snap,
+                                                    tema_ipc.state(),
+                                                    &bars,
+                                                    Some((output_id, output_name)),
+                                                    Instant::now(),
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ShellEvent::PointerAxis { surface_id, axis, value } => {
+                    if axis == wl_pointer::AXIS_VERTICAL_SCROLL && value != 0.0 {
+                        if let Some(bar) = bars.iter().find(|b| b.ids.surface_id == surface_id) {
+                            if let Some(hit) = bar.view.hovered() {
+                                if let Some(step) = bar.view.audio_step_for_hit(hit) {
+                                    let delta_pct =
+                                        if value < 0.0 { step as i8 } else { -(step as i8) };
+                                    audio.send(AudioCommand::StepDefaultSinkVolume { delta_pct });
+                                }
+                            }
+                        }
+                    }
+                }
+                ShellEvent::Key { keysym, utf8, pressed } => {
+                    if let Some(modal) = polkit_modal.as_mut() {
+                        if pressed && keysym == 0xff1b {
+                            let cookie = modal.request.cookie.clone();
+                            dbus.send_polkit(PolkitCommand::Cancel { cookie: cookie.clone() });
+                            cancelled_polkit_cookie = Some(cookie);
+                            close_polkit_modal(
+                                &mut polkit_modal,
+                                &mut backdrop,
+                                &control_center,
+                                &tray_menu_popup,
+                                &mut client,
+                            );
+                            continue;
+                        }
+                        match modal.password.handle_key(keysym, &utf8, pressed) {
+                            PasswordEvent::Changed | PasswordEvent::Cleared => {
+                                if let Some((w, h)) = modal.configured {
+                                    present_polkit_modal(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        modal,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        modal.password.is_animating(),
+                                    )?;
+                                }
+                            }
+                            PasswordEvent::Submit => {
+                                let pw = modal.password.take_password();
+                                let cookie = modal.request.cookie.clone();
+                                dbus.send_polkit(PolkitCommand::Submit { cookie, password: pw });
+                                if let Some((w, h)) = modal.configured {
+                                    present_polkit_modal(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        modal,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        modal.password.is_animating(),
+                                    )?;
+                                }
+                            }
+                            PasswordEvent::None => {}
+                        }
+                        continue;
+                    }
+                    log::info!("key: keysym=0x{keysym:04x} utf8={utf8:?} pressed={pressed}");
+                    if pressed && keysym == 0xff1b {
+                        let esc_now = Instant::now();
+                        let audio_state = audio.state();
+                        request_close_backdrop_popups(
+                            &mut control_center,
+                            &mut tray_menu_popup,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &mut client,
+                            gpu.as_mut(),
+                            &config,
+                            &audio_state,
+                            &dbus,
+                            &dbus_snap,
+                            tema_ipc.state(),
+                            &mut pending_tray_menu_anchor,
+                            esc_now,
+                        )?;
+                        if monitor_popup.is_some() {
+                            request_close_monitor(
+                                &mut monitor_popup,
+                                &mut monitor_hover,
+                                &mut collector,
+                                &mut client,
+                                gpu.as_mut(),
+                                &config,
+                                esc_now,
+                            )?;
+                        }
+                        if preview_popup.is_some() {
+                            request_close_preview(
+                                &mut preview_popup,
+                                &mut client,
+                                gpu.as_mut(),
+                                &config,
+                                esc_now,
+                            )?;
+                        }
+                    }
+                }
+                ShellEvent::FrameDone { surface_id } => {
+                    if let Some(bar) = bars.iter_mut().find(|b| b.ids.surface_id == surface_id) {
+                        bar.frame_pending = false;
+                        let changed = bar.view.step_animations(Instant::now());
+                        let active = bar.view.has_active_animations();
+                        if changed || active {
+                            if let Some((w, h)) = bar.configured {
+                                present_bar(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    bar,
+                                    &config,
+                                    tema_ipc.state(),
+                                    &tray_icon_textures,
+                                    None,
+                                    w,
+                                    h,
+                                    active,
+                                )?;
+                            }
+                        }
+                    } else if let Some(monitor) = monitor_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        monitor.frame_pending = false;
+                        let frame_now = Instant::now();
+                        let changed = monitor.view.step_animations(frame_now);
+                        if monitor.view.is_fully_closed() {
+                            close_monitor_popup(
+                                &mut monitor_popup,
+                                &mut monitor_hover,
+                                &mut collector,
+                                &mut client,
+                            );
+                        } else {
+                            let active = monitor.view.has_active_animations();
+                            if changed || active {
+                                if let Some((w, h)) = monitor.configured {
+                                    present_monitor(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        monitor,
+                                        &config,
+                                        &collector,
+                                        None,
+                                        w,
+                                        h,
+                                        active,
+                                    )?;
+                                }
+                            }
+                        }
+                    } else if let Some(cc) = control_center
+                        .as_mut()
+                        .filter(|c| c.ids.surface_id == surface_id)
+                    {
+                        cc.frame_pending = false;
+                        let frame_now = Instant::now();
+                        let changed = cc.view.step_animations(frame_now);
+                        if cc.view.is_fully_closed() {
+                            close_control_center(
+                                &mut control_center,
+                                &mut backdrop,
+                                &polkit_modal,
+                                &tray_menu_popup,
+                                &mut client,
+                            );
+                        } else {
+                            let active = cc.view.has_active_animations();
+                            if changed || active {
+                                if let Some((w, h)) = cc.configured {
+                                    let audio_state = audio.state();
+                                    present_control_center(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        cc,
+                                        &config,
+                                        &audio_state,
+                                        &dbus_snap,
+                                        tema_ipc.state(),
+                                        None,
+                                        w,
+                                        h,
+                                        active,
+                                    )?;
+                                }
+                            }
+                        }
+                    } else if let Some(menu) = tray_menu_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        menu.frame_pending = false;
+                        let frame_now = Instant::now();
+                        let changed = menu.view.step_animations(frame_now);
+                        if menu.view.is_fully_closed() {
+                            close_tray_menu_popup(
+                                &mut tray_menu_popup,
+                                &mut backdrop,
+                                &polkit_modal,
+                                &control_center,
+                                &mut client,
+                                &dbus,
+                                &mut pending_tray_menu_anchor,
+                                false,
+                            );
+                        } else {
+                            let active = menu.view.has_active_animations();
+                            if changed || active {
+                                if let Some((w, h)) = menu.configured {
+                                    present_tray_menu(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        menu,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        active,
+                                    )?;
+                                }
+                            }
+                        }
+                    } else if let Some(preview) = preview_popup
+                        .as_mut()
+                        .filter(|p| p.ids.surface_id == surface_id)
+                    {
+                        preview.frame_pending = false;
+                        let frame_now = Instant::now();
+                        let changed = preview.view.step_animations(frame_now);
+                        if preview.view.is_fully_closed() {
+                            close_preview_popup(&mut preview_popup, &mut client);
+                        } else {
+                            let active = preview.view.has_active_animations();
+                            if changed || active {
+                                sync_preview_margins(preview, &mut client);
+                                if let Some((w, h)) = preview.configured {
+                                    present_preview(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        preview,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        active,
+                                    )?;
+                                }
+                            }
+                        }
+                    } else if let Some(notif) = notif_surface
+                        .as_mut()
+                        .filter(|n| n.ids.surface_id == surface_id)
+                    {
+                        notif.frame_pending = false;
+                        let frame_now = Instant::now();
+                        let anim_changed = notif.view.step_animations(frame_now);
+                        if notif.view.is_fully_closed() {
+                            close_notification_surface(&mut notif_surface, &mut client);
+                        } else {
+                            let anim_active = notif.view.has_active_animations();
+                            let closing = dbus_snap.notifications.dnd
+                                || dbus_snap.notifications.active.is_empty();
+                            let expiring =
+                                !closing && has_expiring_visible_toast(&dbus_snap.notifications);
+                            if anim_changed || anim_active || expiring {
+                                if let Some((w, h)) = notif.configured {
+                                    let toasts = if !closing {
+                                        dbus_snap.notifications.active.clone()
+                                    } else {
+                                        notif.last_toasts.clone()
+                                    };
+                                    present_notifications(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        notif,
+                                        &config,
+                                        &toasts,
+                                        frame_now,
+                                        None,
+                                        w,
+                                        h,
+                                        anim_active || expiring,
+                                    )?;
+                                }
+                            }
+                        }
+                    } else if let Some(modal) = polkit_modal
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        modal.frame_pending = false;
+                        let frame_now = Instant::now();
+                        let dt = frame_now
+                            .saturating_duration_since(modal.last_frame_at)
+                            .as_secs_f32()
+                            .clamp(0.001, 0.05);
+                        modal.last_frame_at = frame_now;
+                        let changed = modal.password.step_animation(dt);
+                        let active = modal.password.is_animating();
+                        if changed || active {
+                            if let Some((w, h)) = modal.configured {
+                                present_polkit_modal(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    modal,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    active,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                ShellEvent::ToplevelClosed { identifier, .. } => {
+                    if !identifier.is_empty() {
+                        if let Some(preview) = preview_popup.as_mut() {
+                            while let Some(pos) = preview
+                                .capture_jobs
+                                .iter()
+                                .position(|job| job.toplevel_id == identifier)
+                            {
+                                let job = preview.capture_jobs.remove(pos);
+                                cleanup_capture_job(job, &mut client);
+                            }
+                        }
+                    }
+                }
+                ShellEvent::CaptureConstraints { session_id, constraints } => {
+                    if let Some(preview) = preview_popup.as_mut() {
+                        if let Some(pos) = preview
+                            .capture_jobs
+                            .iter()
+                            .position(|job| job.session_id == session_id)
+                        {
+                            if preview.capture_jobs[pos].frame_id.is_some() {
+                                continue;
+                            }
+                            let format = if constraints.width == 0 || constraints.height == 0 {
+                                None
+                            } else if constraints.shm_formats.contains(&wl_shm::FORMAT_XRGB8888) {
+                                Some(wl_shm::FORMAT_XRGB8888)
+                            } else if constraints.shm_formats.contains(&wl_shm::FORMAT_ARGB8888) {
+                                Some(wl_shm::FORMAT_ARGB8888)
+                            } else {
+                                None
+                            };
+                            let Some(fmt) = format else {
+                                log::debug!(
+                                    "unsupported or empty capture constraints for session={session_id}: {:?}",
+                                    constraints
+                                );
+                                let job = preview.capture_jobs.remove(pos);
+                                cleanup_capture_job(job, &mut client);
+                                continue;
+                            };
+                            match client.create_capture_shm_buffer(
+                                constraints.width,
+                                constraints.height,
+                                fmt,
+                            ) {
+                                Ok(buf) => {
+                                    let frame_id = client.start_capture_frame(
+                                        session_id,
+                                        buf.buffer_id,
+                                        constraints.width,
+                                        constraints.height,
+                                    );
+                                    preview.capture_jobs[pos].frame_id = Some(frame_id);
+                                    preview.capture_jobs[pos].shm_buf = Some(buf);
+                                }
+                                Err(err) => {
+                                    log::debug!(
+                                        "create_capture_shm_buffer({}x{}, fmt={fmt}) failed: {err}",
+                                        constraints.width,
+                                        constraints.height
+                                    );
+                                    let job = preview.capture_jobs.remove(pos);
+                                    cleanup_capture_job(job, &mut client);
+                                }
+                            }
+                        }
+                    }
+                }
+                ShellEvent::CaptureFrameReady { frame_id } => {
+                    if let Some(preview) = preview_popup.as_mut() {
+                        if let Some(pos) = preview
+                            .capture_jobs
+                            .iter()
+                            .position(|job| job.frame_id == Some(frame_id))
+                        {
+                            let job = preview.capture_jobs.remove(pos);
+                            if let Some(buf) = job.shm_buf.as_ref() {
+                                let aspect = buf.width as f32 / buf.height.max(1) as f32;
+                                preview_aspect_ratios.insert(job.toplevel_id.clone(), aspect);
+                                for card in &mut preview.cards {
+                                    if card.foreign_toplevel_id.as_deref()
+                                        == Some(job.toplevel_id.as_str())
+                                    {
+                                        card.aspect_ratio = Some(aspect);
+                                    }
+                                }
+                                if let Some(gpu_state) = gpu.as_mut() {
+                                    let rgba = buf.read_rgba();
+                                    match gpu_state
+                                        .renderer
+                                        .upload_rgba_texture(buf.width, buf.height, &rgba)
+                                    {
+                                        Ok(tex) => {
+                                            preview.textures.insert(job.toplevel_id.clone(), tex);
+                                        }
+                                        Err(err) => {
+                                            log::debug!(
+                                                "upload_rgba_texture({}) failed: {err}",
+                                                job.toplevel_id
+                                            );
+                                        }
+                                    }
+                                }
+                                let (new_w, new_h) = WorkspacePreviewView::preferred_size_for_cards(
+                                    &preview.cards,
+                                    preview.card_width,
+                                );
+                                if (new_w, new_h) != preview.logical_size {
+                                    preview.logical_size = (new_w, new_h);
+                                    client.set_layer_size(
+                                        preview.ids.layer_surface_id,
+                                        new_w,
+                                        new_h,
+                                    );
+                                    if preview.configured.is_some() {
+                                        preview.configured = Some((new_w, new_h));
+                                    }
+                                }
+                            }
+                            cleanup_capture_job(job, &mut client);
+                            if let Some((w, h)) = preview.configured {
+                                sync_preview_margins(preview, &mut client);
+                                present_preview(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    preview,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    preview.view.has_active_animations(),
+                                )?;
+                            }
+                        }
+                    }
+                }
+                ShellEvent::CaptureFrameFailed { frame_id, reason } => {
+                    if let Some(preview) = preview_popup.as_mut() {
+                        if let Some(pos) = preview
+                            .capture_jobs
+                            .iter()
+                            .position(|job| job.frame_id == Some(frame_id))
+                        {
+                            log::debug!("capture frame failed: frame={frame_id} reason={reason}");
+                            let job = preview.capture_jobs.remove(pos);
+                            cleanup_capture_job(job, &mut client);
+                        }
+                    }
+                }
+                ShellEvent::CaptureSessionStopped { session_id } => {
+                    if let Some(preview) = preview_popup.as_mut() {
+                        if let Some(pos) = preview
+                            .capture_jobs
+                            .iter()
+                            .position(|job| job.session_id == session_id)
+                        {
+                            log::debug!("capture session stopped: session={session_id}");
+                            let job = preview.capture_jobs.remove(pos);
+                            cleanup_capture_job(job, &mut client);
+                        }
+                    }
+                }
+                ShellEvent::SessionLocked
+                | ShellEvent::SessionFinished
+                | ShellEvent::LockSurfaceConfigured { .. }
+                | ShellEvent::ToplevelUpdated(_) => {}
+            }
+        }
+
+        let grace_now = Instant::now();
+        if preview_popup
+            .as_ref()
+            .and_then(|p| p.close_at)
+            .is_some_and(|deadline| grace_now >= deadline)
+        {
+            request_close_preview(
+                &mut preview_popup,
+                &mut client,
+                gpu.as_mut(),
+                &config,
+                grace_now,
+            )?;
+        }
+        if monitor_hover
+            .grace
+            .is_some_and(|deadline| grace_now >= deadline)
+        {
+            monitor_hover.grace = None;
+            if !monitor_hover.pinned && !monitor_hover.hovered_pill && !monitor_hover.hovered_popup
+            {
+                request_close_monitor(
+                    &mut monitor_popup,
+                    &mut monitor_hover,
+                    &mut collector,
+                    &mut client,
+                    gpu.as_mut(),
+                    &config,
+                    grace_now,
+                )?;
+            }
+        }
+
+        if audio.drain_wakeup() {
+            let state = audio.state();
+            for bar in &mut bars {
+                bar.view.set_audio_state(state.clone());
+                if let Some((w, h)) = bar.configured {
+                    present_bar(
+                        &mut client,
+                        gpu.as_mut(),
+                        bar,
+                        &config,
+                        tema_ipc.state(),
+                        &tray_icon_textures,
+                        None,
+                        w,
+                        h,
+                        bar.view.has_active_animations(),
+                    )?;
+                }
+            }
+            if let Some(cc) = control_center.as_mut() {
+                sync_control_center_height(cc, &state, &dbus_snap, &mut client);
+                if let Some((w, h)) = cc.configured {
+                    present_control_center(
+                        &mut client,
+                        gpu.as_mut(),
+                        cc,
+                        &config,
+                        &state,
+                        &dbus_snap,
+                        tema_ipc.state(),
+                        None,
+                        w,
+                        h,
+                        cc.view.has_active_animations(),
+                    )?;
+                }
+            }
+        }
+
+        if dbus.drain_wakeup() {
+            dbus_snap = dbus.snapshot();
+            let wakeup_now = Instant::now();
+            pending_expired.retain(|id| {
+                dbus_snap
+                    .notifications
+                    .active
+                    .iter()
+                    .any(|n| n.id == *id && n.expires_at.is_some_and(|exp| exp <= wakeup_now))
+            });
+            sync_tray_icon_textures(
+                gpu.as_mut(),
+                &dbus_snap.tray.items,
+                &mut tray_icon_textures,
+                &mut tray_icon_hashes,
+            );
+            let open_menu = dbus_snap.tray.open_menu.clone();
+            for bar in &mut bars {
+                bar.view.set_dbus_snapshot(dbus_snap.clone());
+                if let Some((w, h)) = bar.configured {
+                    present_bar(
+                        &mut client,
+                        gpu.as_mut(),
+                        bar,
+                        &config,
+                        tema_ipc.state(),
+                        &tray_icon_textures,
+                        None,
+                        w,
+                        h,
+                        bar.view.has_active_animations(),
+                    )?;
+                }
+            }
+            sync_notification_surface(
+                &mut notif_surface,
+                &dbus_snap.notifications,
+                &config,
+                &bars,
+                &mut client,
+                gpu.as_mut(),
+                wakeup_now,
+            )?;
+            sync_polkit_modal(
+                &mut polkit_modal,
+                &mut cancelled_polkit_cookie,
+                &dbus_snap.polkit,
+                &mut monitor_popup,
+                &mut monitor_hover,
+                &mut control_center,
+                &mut preview_popup,
+                &mut tray_menu_popup,
+                &mut pending_tray_menu_anchor,
+                &mut backdrop,
+                &mut collector,
+                &mut client,
+                gpu.as_mut(),
+                &config,
+                &dbus,
+            )?;
+            sync_open_tray_menu(
+                open_menu,
+                &polkit_modal,
+                &mut tray_menu_popup,
+                &mut pending_tray_menu_anchor,
+                &mut monitor_popup,
+                &mut monitor_hover,
+                &mut control_center,
+                &mut preview_popup,
+                &mut backdrop,
+                &mut collector,
+                &mut client,
+                gpu.as_mut(),
+                &config,
+                &bars,
+                &dbus,
+                wakeup_now,
+            )?;
+            if let Some(cc) = control_center.as_mut() {
+                let audio_state = audio.state();
+                sync_control_center_height(cc, &audio_state, &dbus_snap, &mut client);
+                if let Some((w, h)) = cc.configured {
+                    present_control_center(
+                        &mut client,
+                        gpu.as_mut(),
+                        cc,
+                        &config,
+                        &audio_state,
+                        &dbus_snap,
+                        tema_ipc.state(),
+                        None,
+                        w,
+                        h,
+                        cc.view.has_active_animations(),
+                    )?;
+                }
+            }
+        }
+
+        let expire_now = Instant::now();
+        for n in &dbus_snap.notifications.active {
+            if n.expires_at.is_some_and(|exp| exp <= expire_now) && pending_expired.insert(n.id) {
+                dbus.send_notification(NotificationCommand::Dismiss {
+                    id: n.id,
+                    reason: CLOSE_REASON_EXPIRED,
+                });
+            }
+        }
+
+        if watcher.drain_changed()
+            && reload_config(
+                &config_path,
+                &mut config,
+                &mut client,
+                gpu.as_mut(),
+                &mut bars,
+                &mut wallpapers,
+                &mut preview_popup,
+                &mut tray_menu_popup,
+                &mut control_center,
+                &polkit_modal,
+                &mut backdrop,
+                &dbus,
+                &mut pending_tray_menu_anchor,
+                &tray_icon_textures,
+                &mut notif_surface,
+                &audio,
+                &dbus_snap,
+                tema_ipc.state(),
+            )?
+        {
+            let now = Instant::now();
+            next_clock_tick =
+                now + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(&config)));
+            next_sample_at = now + Duration::from_millis(stats_interval_ms(&config));
+            if let Some(monitor) = monitor_popup.as_mut() {
+                if let Some((w, h)) = monitor.configured {
+                    present_monitor(
+                        &mut client,
+                        gpu.as_mut(),
+                        monitor,
+                        &config,
+                        &collector,
+                        None,
+                        w,
+                        h,
+                        monitor.view.has_active_animations(),
+                    )?;
+                }
+            }
+            if let Some(modal) = polkit_modal.as_mut() {
+                if let Some((w, h)) = modal.configured {
+                    present_polkit_modal(
+                        &mut client,
+                        gpu.as_mut(),
+                        modal,
+                        &config,
+                        None,
+                        w,
+                        h,
+                        modal.password.is_animating(),
+                    )?;
+                }
+            }
+            bars_dirty = false;
+        }
+
+        for req in ctl_server.drain_requests() {
+            match req {
+                CtlRequest::Reload => {
+                    log::info!("ctl reload requested");
+                    if reload_config(
+                        &config_path,
+                        &mut config,
+                        &mut client,
+                        gpu.as_mut(),
+                        &mut bars,
+                        &mut wallpapers,
+                        &mut preview_popup,
+                        &mut tray_menu_popup,
+                        &mut control_center,
+                        &polkit_modal,
+                        &mut backdrop,
+                        &dbus,
+                        &mut pending_tray_menu_anchor,
+                        &tray_icon_textures,
+                        &mut notif_surface,
+                        &audio,
+                        &dbus_snap,
+                        tema_ipc.state(),
+                    )? {
+                        let now = Instant::now();
+                        next_clock_tick = now
+                            + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(
+                                &config,
+                            )));
+                        next_sample_at = now + Duration::from_millis(stats_interval_ms(&config));
+                        if let Some(monitor) = monitor_popup.as_mut() {
+                            if let Some((w, h)) = monitor.configured {
+                                present_monitor(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    monitor,
+                                    &config,
+                                    &collector,
+                                    None,
+                                    w,
+                                    h,
+                                    monitor.view.has_active_animations(),
+                                )?;
+                            }
+                        }
+                        if let Some(modal) = polkit_modal.as_mut() {
+                            if let Some((w, h)) = modal.configured {
+                                present_polkit_modal(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    modal,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    modal.password.is_animating(),
+                                )?;
+                            }
+                        }
+                        bars_dirty = false;
+                    }
+                }
+                CtlRequest::ToggleStats => {
+                    if polkit_modal.is_some() {
+                        log::debug!("ignoring ctl toggle-stats while polkit modal is open");
+                        continue;
+                    }
+                    let target_output = bars
+                        .first()
+                        .map(|b| (b.output_id, b.output_name.clone()))
+                        .or_else(|| {
+                            client
+                                .outputs()
+                                .first()
+                                .map(|o| (o.wl_output_id, o.name.clone()))
+                        });
+                    toggle_monitor_popup(
+                        &mut monitor_popup,
+                        &mut monitor_hover,
+                        &mut control_center,
+                        &mut preview_popup,
+                        &mut tray_menu_popup,
+                        &mut pending_tray_menu_anchor,
+                        &mut backdrop,
+                        &polkit_modal,
+                        &mut collector,
+                        &mut client,
+                        gpu.as_mut(),
+                        &config,
+                        &dbus,
+                        target_output,
+                        &mut next_sample_at,
+                        &mut bars,
+                        &mut bars_dirty,
+                        Instant::now(),
+                    )?;
+                }
+                CtlRequest::ToggleDnd => {
+                    log::info!("ctl toggle-dnd requested");
+                    dbus.send_notification(NotificationCommand::ToggleDnd);
+                }
+                CtlRequest::ToggleControlCenter => {
+                    if polkit_modal.is_some() {
+                        log::debug!(
+                            "ignoring ctl toggle-control-center while polkit modal is open"
+                        );
+                        continue;
+                    }
+                    let target_output = bars
+                        .first()
+                        .map(|b| (b.output_id, b.output_name.clone()))
+                        .or_else(|| {
+                            client
+                                .outputs()
+                                .first()
+                                .map(|o| (o.wl_output_id, o.name.clone()))
+                        });
+                    let audio_state = audio.state();
+                    toggle_control_center(
+                        &mut control_center,
+                        &mut monitor_popup,
+                        &mut monitor_hover,
+                        &mut preview_popup,
+                        &mut tray_menu_popup,
+                        &mut pending_tray_menu_anchor,
+                        &mut backdrop,
+                        &polkit_modal,
+                        &mut collector,
+                        &mut client,
+                        gpu.as_mut(),
+                        &config,
+                        &audio_state,
+                        &dbus,
+                        &dbus_snap,
+                        tema_ipc.state(),
+                        &bars,
+                        target_output,
+                        Instant::now(),
+                    )?;
+                }
+                CtlRequest::Quit => {
+                    log::info!("ctl quit requested");
+                    break 'main_loop;
+                }
+            }
+        }
+
+        if bars_dirty {
+            for bar in &mut bars {
+                if let Some((w, h)) = bar.configured {
+                    present_bar(
+                        &mut client,
+                        gpu.as_mut(),
+                        bar,
+                        &config,
+                        tema_ipc.state(),
+                        &tray_icon_textures,
+                        None,
+                        w,
+                        h,
+                        bar.view.has_active_animations(),
+                    )?;
+                }
+            }
+        }
+    }
+
+    log::info!("shutting down");
+    close_polkit_modal(
+        &mut polkit_modal,
+        &mut backdrop,
+        &control_center,
+        &tray_menu_popup,
+        &mut client,
+    );
+    close_preview_popup(&mut preview_popup, &mut client);
+    close_control_center(
+        &mut control_center,
+        &mut backdrop,
+        &polkit_modal,
+        &tray_menu_popup,
+        &mut client,
+    );
+    close_monitor_popup(&mut monitor_popup, &mut monitor_hover, &mut collector, &mut client);
+    close_tray_menu_popup(
+        &mut tray_menu_popup,
+        &mut backdrop,
+        &polkit_modal,
+        &control_center,
+        &mut client,
+        &dbus,
+        &mut pending_tray_menu_anchor,
+        false,
+    );
+    close_notification_surface(&mut notif_surface, &mut client);
+    tray_icon_textures.clear();
+    for bar in &mut bars {
+        cleanup_bar(bar, &mut client);
+    }
+    for wp in &mut wallpapers {
+        cleanup_wallpaper(wp, &mut client);
+    }
+    let _ = client.flush();
+    drop(tray_icon_textures);
+    drop(tray_menu_popup);
+    drop(polkit_modal);
+    drop(preview_popup);
+    drop(control_center);
+    drop(monitor_popup);
+    drop(notif_surface);
+    drop(bars);
+    drop(wallpapers);
+    drop(ctl_server);
+    drop(gpu);
+    drop(audio);
+    drop(dbus);
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match parse_cli_args() {
+        Ok(CliMode::Ctl(req)) => run_ctl(req),
+        Ok(CliMode::Daemon { config_path }) => match run_daemon(config_path) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                log::error!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(err) => {
+            eprintln!("tema-shell: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bar_clock_format_prefers_seconds_and_recurses_into_pills() {
+        let mut cfg = ShellConfig::default();
+        assert_eq!(bar_clock_format(&cfg), "%H:%M");
+
+        cfg.bar.left = vec![BarModule::Pill {
+            spacing: 8,
+            children: vec![BarModule::Clock { format: "%H:%M:%S".to_string() }],
+        }];
+        assert_eq!(bar_clock_format(&cfg), "%H:%M:%S");
+
+        cfg.bar.left.clear();
+        cfg.bar.center.clear();
+        cfg.bar.right = vec![BarModule::Title];
+        assert_eq!(bar_clock_format(&cfg), "%H:%M");
+    }
+
+    #[test]
+    fn stats_interval_ms_uses_minimum_across_pills_and_clamps() {
+        let mut cfg = ShellConfig::default();
+        assert_eq!(stats_interval_ms(&cfg), 1000);
+
+        cfg.bar.left = vec![BarModule::Pill {
+            spacing: 8,
+            children: vec![BarModule::Stats {
+                interval_ms: 500,
+                show_cpu: true,
+                show_memory: true,
+                show_temp: true,
+                show_net: true,
+            }],
+        }];
+        assert_eq!(stats_interval_ms(&cfg), 500);
+
+        cfg.bar.center = vec![BarModule::Stats {
+            interval_ms: 50,
+            show_cpu: true,
+            show_memory: false,
+            show_temp: false,
+            show_net: false,
+        }];
+        assert_eq!(stats_interval_ms(&cfg), 250);
+
+        cfg.bar.left.clear();
+        cfg.bar.center.clear();
+        cfg.bar.right = vec![BarModule::Stats {
+            interval_ms: 120_000,
+            show_cpu: true,
+            show_memory: false,
+            show_temp: false,
+            show_net: false,
+        }];
+        assert_eq!(stats_interval_ms(&cfg), 60_000);
+
+        cfg.bar.right = vec![BarModule::Title];
+        assert_eq!(stats_interval_ms(&cfg), 1000);
+    }
+
+    #[test]
+    fn workspaces_preview_settings_recurses_into_pills_and_defaults() {
+        let mut cfg = ShellConfig::default();
+        assert_eq!(workspaces_preview_settings(&cfg), (true, true, 248));
+
+        cfg.bar.left.clear();
+        cfg.bar.center = vec![BarModule::Pill {
+            spacing: 6,
+            children: vec![BarModule::Workspaces {
+                count: 6,
+                preview_enabled: false,
+                preview_live: false,
+                card_width: 300,
+            }],
+        }];
+        assert_eq!(workspaces_preview_settings(&cfg), (false, false, 300));
+
+        cfg.bar.center.clear();
+        cfg.bar.right = vec![BarModule::Title];
+        assert_eq!(workspaces_preview_settings(&cfg), (true, true, 248));
+    }
+
+    #[test]
+    fn collect_preview_cards_filters_by_workspace_and_output_with_optional_bar_output() {
+        use tema_ipc::Window;
+
+        let make_win = |id: u64, ws: Option<u32>, output: Option<&str>| Window {
+            id,
+            title: format!("win-{id}"),
+            app_id: "app".to_string(),
+            workspace: ws.map(|i| format!("ws-{i}")),
+            output: output.map(str::to_string),
+            floating: false,
+            fullscreen: false,
+            tag: None,
+            description: None,
+            icon: None,
+            modal: false,
+            sandbox: None,
+            content_type: "none".to_string(),
+            workspace_index: ws,
+            foreign_toplevel_id: Some(format!("tl-{id}")),
+        };
+
+        let state = TemaState {
+            windows: vec![
+                make_win(1, Some(2), Some("DP-1")),
+                make_win(2, Some(2), Some("HDMI-A-1")),
+                make_win(3, Some(2), None),
+                make_win(4, Some(1), Some("DP-1")),
+            ],
+            focused_window: Some(make_win(3, Some(2), None)),
+            ..Default::default()
+        };
+
+        let mut aspect_ratios = HashMap::new();
+        aspect_ratios.insert("tl-1".to_string(), 16.0 / 9.0);
+
+        let dp1_cards = collect_preview_cards(&state, Some("DP-1"), 2, &aspect_ratios);
+        assert_eq!(dp1_cards.len(), 2);
+        assert_eq!(dp1_cards[0].window_id, 1);
+        assert!(!dp1_cards[0].focused);
+        assert_eq!(dp1_cards[0].aspect_ratio, Some(16.0 / 9.0));
+        assert_eq!(dp1_cards[1].window_id, 3);
+        assert!(dp1_cards[1].focused);
+        assert_eq!(dp1_cards[1].aspect_ratio, None);
+
+        let unnamed_bar_cards = collect_preview_cards(&state, None, 2, &aspect_ratios);
+        assert_eq!(unnamed_bar_cards.len(), 3);
+    }
+
+    #[test]
+    fn notification_helpers_detect_expiring_toasts_and_compute_anchor_margins() {
+        use tema_shell::notifications::Urgency;
+
+        let t0 = Instant::now();
+        let mut state = NotificationState::default();
+        assert!(!has_expiring_visible_toast(&state));
+
+        state.push_or_replace(
+            0,
+            "app".to_string(),
+            "Critical".to_string(),
+            String::new(),
+            Urgency::Critical,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+        assert!(!has_expiring_visible_toast(&state));
+
+        state.push_or_replace(
+            0,
+            "app".to_string(),
+            "Normal".to_string(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            5_000,
+            t0,
+        );
+        assert!(has_expiring_visible_toast(&state));
+
+        let mut cfg = ShellConfig::default();
+        cfg.bar.position = BarPosition::Top;
+        cfg.bar.height = 36;
+        let (pos, anchor, top_m, bottom_m) = notification_anchor_and_margins(&cfg, None);
+        assert_eq!(pos, BarPosition::Top);
+        assert_eq!(anchor, Anchor::TOP | Anchor::RIGHT);
+        assert_eq!(top_m, 8);
+        assert_eq!(bottom_m, 0);
+
+        cfg.bar.position = BarPosition::Bottom;
+        cfg.bar.height = 40;
+        let (pos, anchor, top_m, bottom_m) = notification_anchor_and_margins(&cfg, None);
+        assert_eq!(pos, BarPosition::Bottom);
+        assert_eq!(anchor, Anchor::BOTTOM | Anchor::RIGHT);
+        assert_eq!(top_m, 0);
+        assert_eq!(bottom_m, 8);
+    }
+
+    #[test]
+    fn tray_menu_and_monitor_alignment_use_snug_bar_gap_and_stats_pill_center() {
+        let (anchor, top_m, bottom_m, left_m) =
+            tray_menu_margins(BarPosition::Top, 36, 1920, 1600.0, 220);
+        assert_eq!(anchor, Anchor::LEFT | Anchor::TOP);
+        assert_eq!(top_m, 8);
+        assert_eq!(bottom_m, 0);
+        assert_eq!(left_m, 1490);
+
+        let (anchor, top_m, bottom_m, left_m) =
+            tray_menu_margins(BarPosition::Bottom, 40, 1920, 1600.0, 220);
+        assert_eq!(anchor, Anchor::LEFT | Anchor::BOTTOM);
+        assert_eq!(top_m, 0);
+        assert_eq!(bottom_m, 8);
+        assert_eq!(left_m, 1490);
+
+        // Monitor aligns under Stats pill on top bar (HiDPI scale = 2.0).
+        let (anchor, right_m, left_m) = monitor_popup_horizontal_alignment(
+            BarPosition::Top,
+            Anchor::TOP | Anchor::RIGHT,
+            Some(3000.0),
+            2.0,
+            Some(1920),
+        );
+        assert_eq!(anchor, Anchor::TOP | Anchor::LEFT);
+        assert_eq!(right_m, 0);
+        assert_eq!(left_m, 1500 - (BENTO_LOGICAL_W as i32 / 2));
+
+        // Clamps to max_left when Stats pill is near the right edge on bottom bar.
+        let (anchor, right_m, left_m) = monitor_popup_horizontal_alignment(
+            BarPosition::Bottom,
+            Anchor::BOTTOM | Anchor::RIGHT,
+            Some(1880.0),
+            1.0,
+            Some(1920),
+        );
+        assert_eq!(anchor, Anchor::BOTTOM | Anchor::LEFT);
+        assert_eq!(right_m, 0);
+        assert_eq!(left_m, 1920 - BENTO_LOGICAL_W as i32 - 12);
+
+        // Falls back to RIGHT anchor with 12 px margin when pill center or output width is missing.
+        assert_eq!(
+            monitor_popup_horizontal_alignment(
+                BarPosition::Top,
+                Anchor::TOP | Anchor::RIGHT,
+                None,
+                1.0,
+                Some(1920),
+            ),
+            (Anchor::TOP | Anchor::RIGHT, 12, 0)
+        );
+        assert_eq!(
+            monitor_popup_horizontal_alignment(
+                BarPosition::Bottom,
+                Anchor::BOTTOM | Anchor::RIGHT,
+                Some(1500.0),
+                1.0,
+                None,
+            ),
+            (Anchor::BOTTOM | Anchor::RIGHT, 12, 0)
+        );
+    }
+
+    #[test]
+    fn sync_polkit_error_ignores_stale_seq_and_triggers_only_on_increment() {
+        let mut pw = PasswordInput::new();
+        let mut polkit = PolkitState {
+            active: Some(PolkitRequest {
+                cookie: "cookie-1".to_string(),
+                action_id: "org.example.action".to_string(),
+                message: "Auth required".to_string(),
+                username: "alice".to_string(),
+            }),
+            last_error: Some("stale error".to_string()),
+            error_seq: 7,
+        };
+
+        // Initializing last_error_seq from snapshot prevents spurious shake on open.
+        let mut last_error_seq = polkit.error_seq;
+        assert!(!sync_polkit_error(&mut pw, &mut last_error_seq, &polkit));
+        assert_eq!(pw.error_message(), None);
+        assert!(!pw.is_animating());
+
+        // Incrementing error_seq triggers shake and records the new message.
+        polkit.error_seq = 8;
+        polkit.last_error = Some("Incorrect password".to_string());
+        assert!(sync_polkit_error(&mut pw, &mut last_error_seq, &polkit));
+        assert_eq!(last_error_seq, 8);
+        assert_eq!(pw.error_message(), Some("Incorrect password"));
+        assert!(pw.is_animating());
+    }
+
+    #[test]
+    fn monitor_hover_state_arms_grace_only_when_unpinned_and_outside_both_surfaces() {
+        let t0 = Instant::now();
+        let mut hover = MonitorHoverState::default();
+
+        hover.on_enter_pill();
+        assert!(hover.hovered_pill);
+        assert_eq!(hover.grace, None);
+
+        // Moving from pill to popup starts grace, then entering popup cancels it.
+        hover.on_leave_pill(true, t0);
+        assert!(!hover.hovered_pill);
+        assert_eq!(hover.grace, Some(t0 + MONITOR_GRACE_DURATION));
+
+        hover.on_enter_popup();
+        assert!(hover.hovered_popup);
+        assert_eq!(hover.grace, None);
+
+        // Leaving popup while not over pill arms grace.
+        let t1 = t0 + Duration::from_millis(50);
+        hover.on_leave_popup(true, t1);
+        assert!(!hover.hovered_popup);
+        assert_eq!(hover.grace, Some(t1 + MONITOR_GRACE_DURATION));
+
+        // Pinned monitor never arms grace when leaving pill or popup.
+        hover.grace = None;
+        hover.pinned = true;
+        hover.on_enter_popup();
+        hover.on_leave_popup(true, t1);
+        assert_eq!(hover.grace, None);
+
+        hover.reset_popup();
+        assert!(!hover.pinned);
+        assert!(!hover.hovered_popup);
+        assert_eq!(hover.grace, None);
+    }
+}

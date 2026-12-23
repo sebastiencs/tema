@@ -1,0 +1,926 @@
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+use taffy::{
+    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
+    LengthPercentage, LengthPercentageAuto, Size, Style,
+};
+
+use crate::{
+    config::{AnimationStyle, Rgba, ShellConfig, ThemeConfig},
+    notifications::{Notification, Urgency, MAX_VISIBLE_TOASTS},
+    render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
+    ui::{
+        anim::MotionFloat,
+        layout::{compute_layout, HitId, LayoutOutput, TextSpec, UiBackground, UiContent, UiNode},
+    },
+};
+
+pub const TOAST_LOGICAL_W: u32 = 360;
+
+const OPEN_DURATION: Duration = Duration::from_millis(180);
+const CLOSE_DURATION: Duration = Duration::from_millis(130);
+
+const TOAST_GAP_LOGICAL: u32 = 8;
+const CARD_PAD_X_LOGICAL: f32 = 12.0;
+const CARD_PAD_Y_LOGICAL: u32 = 10;
+const CARD_BORDER_LOGICAL: u32 = 1;
+const STRIPE_W_LOGICAL: f32 = 4.0;
+const STRIPE_GAP_LOGICAL: f32 = 10.0;
+const ICON_SIZE_LOGICAL: f32 = 32.0;
+const ICON_GAP_LOGICAL: f32 = 10.0;
+const PROGRESS_H_LOGICAL: f32 = 3.0;
+const ICON_SENTINEL_BASE: u64 = u64::MAX - 100;
+
+/// Interactive action produced when clicking inside [`NotificationStackView`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ToastAction {
+    Dismiss(u32),
+    Invoke { id: u32, key: String },
+}
+
+/// Overlay toast stack layout, icon placeholder tracker, and hit-tester.
+pub struct NotificationStackView {
+    opened: bool,
+    open_anim: MotionFloat,
+    last_layout: LayoutOutput,
+    hit_actions: HashMap<HitId, ToastAction>,
+    icon_rects: Vec<(RectF, u32)>,
+}
+
+impl Default for NotificationStackView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NotificationStackView {
+    /// Create an empty [`NotificationStackView`].
+    pub fn new() -> Self {
+        Self {
+            opened: false,
+            open_anim: MotionFloat::new(1.0, AnimationStyle::Smooth, OPEN_DURATION, CLOSE_DURATION),
+            last_layout: LayoutOutput::default(),
+            hit_actions: HashMap::new(),
+            icon_rects: Vec::new(),
+        }
+    }
+
+    /// Start opening or closing the toast stack with `style`, smoothly reversing if in flight.
+    pub fn set_open(&mut self, open: bool, style: AnimationStyle, now: Instant) {
+        self.open_anim.set_style(style);
+        if open && !self.opened {
+            self.opened = true;
+            self.open_anim.snap(0.0);
+            self.open_anim.set_target(1.0, now);
+        } else if open {
+            self.open_anim.set_target(1.0, now);
+        } else {
+            self.opened = true;
+            self.open_anim.set_target(0.0, now);
+        }
+    }
+
+    /// Advance open/close animation to `now`, returning `true` if the value changed.
+    pub fn step_animations(&mut self, now: Instant) -> bool {
+        self.open_anim.step(now)
+    }
+
+    /// Whether the open/close animation is currently active.
+    pub fn has_active_animations(&self) -> bool {
+        self.open_anim.is_active()
+    }
+
+    /// Current normalized open animation progress in `[0.0, 1.0]`.
+    pub fn open_progress(&self) -> f32 {
+        self.open_anim.value().clamp(0.0, 1.0)
+    }
+
+    /// Whether the view was closed and its close animation has fully settled at `0.0`.
+    pub fn is_fully_closed(&self) -> bool {
+        self.opened
+            && !self.open_anim.is_active()
+            && self.open_anim.target() <= 0.0
+            && self.open_anim.value() <= 0.001
+    }
+
+    /// Compute the logical stack height for up to [`MAX_VISIBLE_TOASTS`] notifications.
+    pub fn preferred_height(toasts: &[Notification]) -> u32 {
+        let visible = &toasts[..toasts.len().min(MAX_VISIBLE_TOASTS)];
+        if visible.is_empty() {
+            return 0;
+        }
+        let cards_h: u32 = visible.iter().map(toast_logical_height).sum();
+        let gaps_h = (visible.len() as u32 - 1) * TOAST_GAP_LOGICAL;
+        cards_h + gaps_h
+    }
+
+    /// Physical pixel icon placeholder rectangles paired with their notification IDs.
+    pub fn icon_rects(&self) -> &[(RectF, u32)] {
+        &self.icon_rects
+    }
+
+    /// Access the most recently computed [`LayoutOutput`].
+    pub fn last_layout(&self) -> &LayoutOutput {
+        &self.last_layout
+    }
+
+    /// Compute the `taffy` layout for `(phys_w, phys_h)` at `scale`, extracting icon
+    /// rectangles via sentinel [`HitId`]s and stripping them from `last_layout.hit_rects`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout(
+        &mut self,
+        config: &ShellConfig,
+        toasts: &[Notification],
+        now: Instant,
+        phys_w: f32,
+        phys_h: f32,
+        scale: f32,
+        text: &mut TextEngine,
+    ) {
+        self.hit_actions.clear();
+        self.icon_rects.clear();
+
+        let visible = &toasts[..toasts.len().min(MAX_VISIBLE_TOASTS)];
+        if visible.is_empty() {
+            self.last_layout = LayoutOutput::default();
+            return;
+        }
+
+        let s = scale.max(0.5);
+        let w = phys_w.max(1.0);
+        let h = phys_h.max(1.0);
+        let border_w = (CARD_BORDER_LOGICAL as f32 * s).max(1.0);
+        let theme = &config.theme;
+
+        let mut next_hit_id = 1_u64;
+        let mut cards = Vec::with_capacity(visible.len());
+
+        for (idx, notif) in visible.iter().enumerate() {
+            let card_hit_id = HitId(next_hit_id);
+            next_hit_id += 1;
+            self.hit_actions
+                .insert(card_hit_id, ToastAction::Dismiss(notif.id));
+
+            let icon_sentinel = notif
+                .icon_rgba
+                .as_ref()
+                .map(|_| HitId(ICON_SENTINEL_BASE - idx as u64));
+
+            let mut action_hits = Vec::with_capacity(notif.actions.len());
+            for action in notif.actions.iter().take(4) {
+                let btn_hit_id = HitId(next_hit_id);
+                next_hit_id += 1;
+                self.hit_actions.insert(
+                    btn_hit_id,
+                    ToastAction::Invoke { id: notif.id, key: action.key.clone() },
+                );
+                action_hits.push((btn_hit_id, action));
+            }
+
+            cards.push(build_toast_card(
+                theme,
+                notif,
+                now,
+                card_hit_id,
+                icon_sentinel,
+                &action_hits,
+                s,
+                border_w,
+            ));
+        }
+
+        let root = UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                size: Size { width: Dimension::length(w), height: Dimension::length(h) },
+                gap: Size {
+                    width: LengthPercentage::ZERO,
+                    height: LengthPercentage::length(TOAST_GAP_LOGICAL as f32 * s),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(cards),
+        };
+
+        self.last_layout = compute_layout(&root, w, h, text);
+
+        self.last_layout.hit_rects.retain(|hr| {
+            if hr.id.0 <= ICON_SENTINEL_BASE
+                && hr.id.0 > ICON_SENTINEL_BASE - MAX_VISIBLE_TOASTS as u64
+            {
+                let idx = (ICON_SENTINEL_BASE - hr.id.0) as usize;
+                if let Some(notif) = visible.get(idx) {
+                    self.icon_rects.push((hr.rect, notif.id));
+                }
+                false
+            } else {
+                true
+            }
+        });
+
+        let p = self.open_anim.value();
+        if (p - 1.0).abs() > 1e-4 {
+            let offset_x = 20.0 * s * (1.0 - p);
+            let anim_scale = (0.97 + 0.03 * p).max(0.0);
+            self.last_layout.apply_motion_transform(
+                w,
+                h,
+                offset_x,
+                0.0,
+                anim_scale,
+                p.clamp(0.0, 1.0),
+            );
+            let cx = w * 0.5;
+            let cy = h * 0.5;
+            for (rect, _) in &mut self.icon_rects {
+                rect.x = cx + (rect.x - cx) * anim_scale + offset_x;
+                rect.y = cy + (rect.y - cy) * anim_scale;
+                rect.width *= anim_scale;
+                rect.height *= anim_scale;
+            }
+        }
+    }
+
+    /// Recompute layout and paint all toast cards, urgency stripes, buttons, progress bars, and text.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_and_render(
+        &mut self,
+        config: &ShellConfig,
+        toasts: &[Notification],
+        now: Instant,
+        phys_w: f32,
+        phys_h: f32,
+        scale: f32,
+        renderer: &mut GlesRenderer,
+        text: &mut TextEngine,
+    ) {
+        self.layout(config, toasts, now, phys_w, phys_h, scale, text);
+        self.last_layout.paint(renderer, text);
+    }
+
+    /// Hit-test interactive targets at physical coordinates `(phys_x, phys_y)`.
+    ///
+    /// Action buttons are children of the card and painted after it, so reverse hit-test order
+    /// ensures [`ToastAction::Invoke`] always wins over the enclosing [`ToastAction::Dismiss`].
+    pub fn hit_test(&self, phys_x: f32, phys_y: f32) -> Option<ToastAction> {
+        let id = self.last_layout.hit_test(phys_x, phys_y)?;
+        self.hit_actions.get(&id).cloned()
+    }
+}
+
+fn toast_logical_height(notif: &Notification) -> u32 {
+    let mut inner_h = 34_u32;
+    if !notif.body.trim().is_empty() {
+        inner_h += 34;
+    }
+    if !notif.actions.is_empty() {
+        inner_h += 34;
+    }
+    if notif.expires_at.is_some() {
+        inner_h += 10;
+    }
+    CARD_PAD_Y_LOGICAL * 2 + CARD_BORDER_LOGICAL * 2 + inner_h
+}
+
+fn urgency_color(theme: &ThemeConfig, urgency: Urgency) -> Rgba {
+    match urgency {
+        Urgency::Low => theme.muted,
+        Urgency::Normal => theme.highlight,
+        Urgency::Critical => theme.danger,
+    }
+}
+
+fn rounded_style(
+    fill: Rgba,
+    radius: f32,
+    border_width: f32,
+    border_color: Rgba,
+) -> RoundedRectStyle {
+    RoundedRectStyle {
+        fill,
+        radius,
+        border_width,
+        border_color,
+        shadow_radius: 0.0,
+        shadow_offset_y: 0.0,
+        shadow_color: Rgba::new(0, 0, 0, 0),
+    }
+}
+
+fn with_alpha(color: Rgba, alpha: u8) -> Rgba {
+    Rgba::new(color.r, color.g, color.b, alpha)
+}
+
+fn text_node(
+    label: impl Into<String>,
+    theme: &ThemeConfig,
+    size_px: f32,
+    bold: bool,
+    color: Rgba,
+    max_width: Option<f32>,
+) -> UiNode {
+    UiNode {
+        style: Style {
+            max_size: Size {
+                width: max_width
+                    .map(LengthPercentageAuto::length)
+                    .unwrap_or(LengthPercentageAuto::auto()),
+                height: LengthPercentageAuto::auto(),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Text(TextSpec {
+            text: label.into(),
+            font_family: theme.font.clone(),
+            font_size_px: size_px,
+            bold,
+            color,
+        }),
+    }
+}
+
+fn sanitize_and_truncate(raw: &str, max_chars: usize) -> String {
+    let single_line: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = single_line.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let trimmed: String = head.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{trimmed}…")
+    } else {
+        head
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_toast_card(
+    theme: &ThemeConfig,
+    notif: &Notification,
+    now: Instant,
+    card_hit_id: HitId,
+    icon_sentinel: Option<HitId>,
+    action_hits: &[(HitId, &crate::notifications::NotificationAction)],
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let accent = urgency_color(theme, notif.urgency);
+    let border_color = if notif.urgency == Urgency::Critical { theme.danger } else { theme.accent };
+
+    let card_h = toast_logical_height(notif) as f32 * s;
+    let inner_w = TOAST_LOGICAL_W as f32
+        - (CARD_BORDER_LOGICAL as f32 * 2.0)
+        - (CARD_PAD_X_LOGICAL * 2.0)
+        - STRIPE_W_LOGICAL
+        - STRIPE_GAP_LOGICAL
+        - if icon_sentinel.is_some() { ICON_SIZE_LOGICAL + ICON_GAP_LOGICAL } else { 0.0 };
+    let text_max_w = (inner_w * s).max(40.0);
+    let has_icon = icon_sentinel.is_some();
+
+    let app_label = if notif.app_name.trim().is_empty() {
+        "Notification".to_string()
+    } else {
+        sanitize_and_truncate(&notif.app_name, 28)
+    };
+    let summary_label = sanitize_and_truncate(&notif.summary, if has_icon { 32 } else { 38 });
+
+    let mut text_col_children = vec![
+        text_node(app_label, theme, 10.5 * s, false, theme.muted, Some(text_max_w)),
+        text_node(summary_label, theme, 12.5 * s, true, theme.text, Some(text_max_w)),
+    ];
+
+    if !notif.body.trim().is_empty() {
+        let body_label = sanitize_and_truncate(&notif.body, if has_icon { 64 } else { 76 });
+        text_col_children.push(text_node(
+            body_label,
+            theme,
+            11.0 * s,
+            false,
+            theme.secondary_text,
+            Some(text_max_w),
+        ));
+    }
+
+    let text_col = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(2.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(text_col_children),
+    };
+
+    let mut top_row_children = Vec::new();
+    if let Some(sentinel_id) = icon_sentinel {
+        let icon_px = ICON_SIZE_LOGICAL * s;
+        top_row_children.push(UiNode {
+            style: Style {
+                size: Size {
+                    width: Dimension::length(icon_px),
+                    height: Dimension::length(icon_px),
+                },
+                flex_shrink: 0.0,
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(
+                theme.surface,
+                8.0 * s,
+                0.0,
+                Rgba::new(0, 0, 0, 0),
+            )),
+            hit_id: Some(sentinel_id),
+            content: UiContent::Container(Vec::new()),
+        });
+    }
+    top_row_children.push(text_col);
+
+    let top_row = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::FLEX_START,
+            gap: Size {
+                width: LengthPercentage::length(ICON_GAP_LOGICAL * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(top_row_children),
+    };
+
+    let mut body_col_children = vec![top_row];
+
+    if !action_hits.is_empty() {
+        let btn_nodes = action_hits
+            .iter()
+            .map(|(hit_id, action)| {
+                let label = sanitize_and_truncate(&action.label, 14);
+                UiNode {
+                    style: Style {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::CENTER,
+                        justify_content: JustifyContent::CENTER,
+                        box_sizing: BoxSizing::BorderBox,
+                        size: Size {
+                            width: Dimension::auto(),
+                            height: Dimension::length(26.0 * s),
+                        },
+                        padding: taffy::Rect {
+                            left: LengthPercentage::length(10.0 * s),
+                            right: LengthPercentage::length(10.0 * s),
+                            top: LengthPercentage::ZERO,
+                            bottom: LengthPercentage::ZERO,
+                        },
+                        border: taffy::Rect {
+                            left: LengthPercentage::length(border_w),
+                            right: LengthPercentage::length(border_w),
+                            top: LengthPercentage::length(border_w),
+                            bottom: LengthPercentage::length(border_w),
+                        },
+                        ..Default::default()
+                    },
+                    background: UiBackground::RoundedRect(rounded_style(
+                        theme.surface,
+                        6.0 * s,
+                        border_w,
+                        theme.accent,
+                    )),
+                    hit_id: Some(*hit_id),
+                    content: UiContent::Container(vec![text_node(
+                        label,
+                        theme,
+                        11.0 * s,
+                        true,
+                        theme.text,
+                        None,
+                    )]),
+                }
+            })
+            .collect();
+
+        body_col_children.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                gap: Size {
+                    width: LengthPercentage::length(6.0 * s),
+                    height: LengthPercentage::ZERO,
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(btn_nodes),
+        });
+    }
+
+    if let Some(expires_at) = notif.expires_at {
+        let total = expires_at.saturating_duration_since(notif.created_at);
+        let remaining = expires_at.saturating_duration_since(now);
+        let frac = if total.is_zero() {
+            0.0
+        } else {
+            (remaining.as_secs_f32() / total.as_secs_f32()).clamp(0.0, 1.0)
+        };
+        let track_w = (TOAST_LOGICAL_W as f32
+            - (CARD_BORDER_LOGICAL as f32 * 2.0)
+            - (CARD_PAD_X_LOGICAL * 2.0)
+            - STRIPE_W_LOGICAL
+            - STRIPE_GAP_LOGICAL)
+            * s;
+        let bar_h = PROGRESS_H_LOGICAL * s;
+        let fill_w = (track_w * frac).max(0.0);
+
+        let fill_node = UiNode {
+            style: Style {
+                size: Size {
+                    width: Dimension::length(fill_w),
+                    height: Dimension::length(bar_h),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(
+                accent,
+                bar_h * 0.5,
+                0.0,
+                Rgba::new(0, 0, 0, 0),
+            )),
+            hit_id: None,
+            content: UiContent::Container(Vec::new()),
+        };
+
+        body_col_children.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                size: Size {
+                    width: Dimension::length(track_w.max(1.0)),
+                    height: Dimension::length(bar_h),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(
+                with_alpha(theme.surface, 200),
+                bar_h * 0.5,
+                0.0,
+                Rgba::new(0, 0, 0, 0),
+            )),
+            hit_id: None,
+            content: UiContent::Container(vec![fill_node]),
+        });
+    }
+
+    let stripe_node = UiNode {
+        style: Style {
+            size: Size {
+                width: Dimension::length(STRIPE_W_LOGICAL * s),
+                height: Dimension::auto(),
+            },
+            flex_shrink: 0.0,
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            accent,
+            2.0 * s,
+            0.0,
+            Rgba::new(0, 0, 0, 0),
+        )),
+        hit_id: None,
+        content: UiContent::Container(Vec::new()),
+    };
+
+    let content_col = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(6.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(body_col_children),
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::STRETCH,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::length(TOAST_LOGICAL_W as f32 * s),
+                height: Dimension::length(card_h),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(CARD_PAD_X_LOGICAL * s),
+                right: LengthPercentage::length(CARD_PAD_X_LOGICAL * s),
+                top: LengthPercentage::length(CARD_PAD_Y_LOGICAL as f32 * s),
+                bottom: LengthPercentage::length(CARD_PAD_Y_LOGICAL as f32 * s),
+            },
+            border: taffy::Rect {
+                left: LengthPercentage::length(border_w),
+                right: LengthPercentage::length(border_w),
+                top: LengthPercentage::length(border_w),
+                bottom: LengthPercentage::length(border_w),
+            },
+            gap: Size {
+                width: LengthPercentage::length(STRIPE_GAP_LOGICAL * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            with_alpha(theme.background, 245),
+            12.0 * s,
+            border_w,
+            border_color,
+        )),
+        hit_id: Some(card_hit_id),
+        content: UiContent::Container(vec![stripe_node, content_col]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use crate::{notifications::NotificationAction, ui::layout::DrawOp};
+
+    use super::*;
+
+    #[test]
+    fn notification_stack_view_layouts_toasts_and_hit_tests_actions_and_dismiss() {
+        let config = ShellConfig::default();
+        let t0 = Instant::now();
+
+        let n1 = Notification {
+            id: 1,
+            app_name: "Chat".to_string(),
+            summary: "New message from Alex".to_string(),
+            body: "Are we still on for the Wayland demo this afternoon?".to_string(),
+            urgency: Urgency::Normal,
+            resident: false,
+            actions: vec![
+                NotificationAction { key: "reply".to_string(), label: "Reply".to_string() },
+                NotificationAction { key: "mute".to_string(), label: "Mute".to_string() },
+            ],
+            icon_rgba: Some((2, 2, vec![255; 16])),
+            created_at: t0,
+            expires_at: Some(t0 + Duration::from_secs(5)),
+        };
+
+        let n2 = Notification {
+            id: 2,
+            app_name: "Battery".to_string(),
+            summary: "Critical battery level".to_string(),
+            body: String::new(),
+            urgency: Urgency::Critical,
+            resident: true,
+            actions: vec![],
+            icon_rgba: None,
+            created_at: t0,
+            expires_at: None,
+        };
+
+        assert_eq!(NotificationStackView::preferred_height(&[]), 0);
+        let h1 = NotificationStackView::preferred_height(std::slice::from_ref(&n1));
+        let toasts = vec![n1.clone(), n2.clone()];
+        let h2 = NotificationStackView::preferred_height(&toasts);
+        assert!(h1 > 0 && h2 > h1);
+
+        // preferred_height caps at MAX_VISIBLE_TOASTS (4).
+        let five = vec![n1.clone(), n2.clone(), n1.clone(), n2.clone(), n1.clone()];
+        assert_eq!(
+            NotificationStackView::preferred_height(&five[..MAX_VISIBLE_TOASTS]),
+            NotificationStackView::preferred_height(&five)
+        );
+
+        let mut text = TextEngine::new();
+        let mut view = NotificationStackView::new();
+        let phys_w = TOAST_LOGICAL_W as f32;
+        let phys_h = h2 as f32;
+
+        // Lay out at mid-expiry (2.5 s of 5 s) so progress bar is at ~50%.
+        view.layout(
+            &config,
+            &toasts,
+            t0 + Duration::from_millis(2_500),
+            phys_w,
+            phys_h,
+            1.0,
+            &mut text,
+        );
+
+        // Icon sentinel rect extracted for n1 only and stripped from last_layout.hit_rects.
+        assert_eq!(view.icon_rects().len(), 1);
+        assert_eq!(view.icon_rects()[0].1, 1);
+        let icon_rect = view.icon_rects()[0].0;
+        assert!((icon_rect.width - ICON_SIZE_LOGICAL).abs() < 0.5);
+        assert!((icon_rect.height - ICON_SIZE_LOGICAL).abs() < 0.5);
+        assert!(view
+            .last_layout()
+            .hit_rects
+            .iter()
+            .all(|hr| hr.id.0 < ICON_SENTINEL_BASE - 10));
+
+        // 2 card rects + 2 action button rects = 4 hit_rects.
+        assert_eq!(view.last_layout().hit_rects.len(), 4);
+
+        // Action buttons are painted after card #1, so clicking their centers returns Invoke.
+        let reply_hr = &view.last_layout().hit_rects[1];
+        let mute_hr = &view.last_layout().hit_rects[2];
+        assert_eq!(
+            view.hit_test(
+                reply_hr.rect.x + reply_hr.rect.width * 0.5,
+                reply_hr.rect.y + reply_hr.rect.height * 0.5
+            ),
+            Some(ToastAction::Invoke { id: 1, key: "reply".to_string() })
+        );
+        assert_eq!(
+            view.hit_test(
+                mute_hr.rect.x + mute_hr.rect.width * 0.5,
+                mute_hr.rect.y + mute_hr.rect.height * 0.5
+            ),
+            Some(ToastAction::Invoke { id: 1, key: "mute".to_string() })
+        );
+
+        // Clicking inside toast #1 icon or header (away from action buttons) returns Dismiss(1).
+        assert_eq!(
+            view.hit_test(
+                icon_rect.x + icon_rect.width * 0.5,
+                icon_rect.y + icon_rect.height * 0.5
+            ),
+            Some(ToastAction::Dismiss(1))
+        );
+
+        // Clicking inside toast #2 card returns Dismiss(2).
+        let card2_hr = &view.last_layout().hit_rects[3];
+        assert_eq!(
+            view.hit_test(
+                card2_hr.rect.x + card2_hr.rect.width * 0.5,
+                card2_hr.rect.y + card2_hr.rect.height * 0.5
+            ),
+            Some(ToastAction::Dismiss(2))
+        );
+
+        // Clicking in the gap between toast #1 and #2 or outside bounds returns None.
+        let card1_hr = &view.last_layout().hit_rects[0];
+        let gap_y = card1_hr.rect.y + card1_hr.rect.height + (TOAST_GAP_LOGICAL as f32) * 0.5;
+        assert_eq!(view.hit_test(phys_w * 0.5, gap_y), None);
+        assert_eq!(view.hit_test(phys_w + 10.0, phys_h * 0.5), None);
+
+        // Verify all RoundedRect draw ops stay inside surface bounds and critical uses danger border.
+        let rounded: Vec<_> = view
+            .last_layout()
+            .draw_ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::RoundedRect { rect, style } => Some((*rect, *style)),
+                _ => None,
+            })
+            .collect();
+        assert!(rounded
+            .iter()
+            .any(|(_, style)| style.border_color == config.theme.danger));
+        for (rect, _) in &rounded {
+            assert!(rect.x >= 0.0 && rect.y >= 0.0);
+            assert!(rect.x + rect.width <= phys_w + 0.5);
+            assert!(rect.y + rect.height <= phys_h + 0.5);
+        }
+
+        // Progress bar fill shrinks as `now` advances toward `expires_at`.
+        let half_fill_w = rounded
+            .iter()
+            .find(|(r, s)| {
+                (r.height - PROGRESS_H_LOGICAL).abs() < 0.1 && s.fill == config.theme.highlight
+            })
+            .map(|(r, _)| r.width)
+            .expect("progress bar fill rect at 50%");
+
+        view.layout(
+            &config,
+            &toasts,
+            t0 + Duration::from_millis(4_000),
+            phys_w,
+            phys_h,
+            1.0,
+            &mut text,
+        );
+        let late_fill_w = view
+            .last_layout()
+            .draw_ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::RoundedRect { rect, style }
+                    if (rect.height - PROGRESS_H_LOGICAL).abs() < 0.1
+                        && style.fill == config.theme.highlight =>
+                {
+                    Some(rect.width)
+                }
+                _ => None,
+            })
+            .expect("progress bar fill rect at 20%");
+        assert!(late_fill_w < half_fill_w);
+    }
+
+    #[test]
+    fn notification_stack_view_open_and_close_slide_from_right() {
+        let config = ShellConfig::default();
+        let t0 = Instant::now();
+        let n1 = Notification {
+            id: 1,
+            app_name: "Chat".to_string(),
+            summary: "New message".to_string(),
+            body: "Slide animation check".to_string(),
+            urgency: Urgency::Normal,
+            resident: false,
+            actions: vec![],
+            icon_rgba: Some((2, 2, vec![255; 16])),
+            created_at: t0,
+            expires_at: None,
+        };
+        let toasts = vec![n1];
+        let phys_w = TOAST_LOGICAL_W as f32;
+        let phys_h = NotificationStackView::preferred_height(&toasts) as f32;
+        let mut text = TextEngine::new();
+        let mut view = NotificationStackView::new();
+
+        assert_eq!(view.open_progress(), 1.0);
+        assert!(!view.has_active_animations());
+        assert!(!view.is_fully_closed());
+
+        view.layout(&config, &toasts, t0, phys_w, phys_h, 1.0, &mut text);
+        let settled_icon = view.icon_rects()[0].0;
+
+        // Open animation starts at p=0.0 with +20 px right slide, 0.97 scale, 0 opacity.
+        view.set_open(true, AnimationStyle::Smooth, t0);
+        assert_eq!(view.open_progress(), 0.0);
+        assert!(view.has_active_animations());
+        view.layout(&config, &toasts, t0, phys_w, phys_h, 1.0, &mut text);
+
+        let opening_icon = view.icon_rects()[0].0;
+        assert!(opening_icon.x > settled_icon.x);
+        assert!((opening_icon.width - settled_icon.width * 0.97).abs() < 1e-3);
+        if let Some(DrawOp::RoundedRect { style, .. }) = view.last_layout().draw_ops.first() {
+            assert_eq!(style.fill.a, 0);
+        } else {
+            panic!("expected card RoundedRect");
+        }
+
+        // Mid-open and settle at 180 ms.
+        assert!(view.step_animations(t0 + Duration::from_millis(90)));
+        assert!(view.open_progress() > 0.5 && view.open_progress() < 1.0);
+        assert!(view.step_animations(t0 + Duration::from_millis(180)));
+        assert_eq!(view.open_progress(), 1.0);
+        assert!(!view.has_active_animations());
+
+        // Close animation settles at 130 ms and marks is_fully_closed().
+        let t1 = t0 + Duration::from_millis(220);
+        view.set_open(false, AnimationStyle::Smooth, t1);
+        assert!(!view.is_fully_closed());
+        assert!(view.step_animations(t1 + Duration::from_millis(130)));
+        assert_eq!(view.open_progress(), 0.0);
+        assert!(view.is_fully_closed());
+
+        // Spring overshoot above 1.0 transforms geometry while open_progress stays clamped to 1.0.
+        let t2 = t1 + Duration::from_millis(200);
+        view.set_open(true, AnimationStyle::Spring, t2);
+        let mut now = t2;
+        let mut saw_overshoot = false;
+        for _ in 0..30 {
+            now += Duration::from_millis(16);
+            view.step_animations(now);
+            if view.open_anim.value() > 1.001 {
+                saw_overshoot = true;
+                assert_eq!(view.open_progress(), 1.0);
+                view.layout(&config, &toasts, now, phys_w, phys_h, 1.0, &mut text);
+                assert!(view.icon_rects()[0].0.width > settled_icon.width);
+                break;
+            }
+        }
+        assert!(saw_overshoot, "expected spring open animation to overshoot 1.0");
+    }
+}

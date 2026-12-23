@@ -1,0 +1,1361 @@
+use std::{
+    ffi::{OsStr, OsString},
+    io::ErrorKind,
+    os::unix::io::{AsRawFd, RawFd},
+    path::{Path, PathBuf},
+};
+
+use {
+    inotify::{Inotify, WatchDescriptor, WatchMask},
+    kdl::{KdlDocument, KdlNode, KdlValue},
+};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BarPosition {
+    Top,
+    #[default]
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ThemePreset {
+    #[default]
+    ClearNavy,
+    GraphiteIce,
+    TokyoNight,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Rgba {
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b, a: 0xFF }
+    }
+
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BarModule {
+    Tray,
+    Workspaces { count: u32, preview_enabled: bool, preview_live: bool, card_width: u32 },
+    Title,
+    Media,
+    Stats { interval_ms: u32, show_cpu: bool, show_memory: bool, show_temp: bool, show_net: bool },
+    Audio { step: u32 },
+    Battery { warn_below: u32 },
+    Clock { format: String },
+    ControlCenter,
+    Pill { spacing: u32, children: Vec<BarModule> },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BarConfig {
+    pub position: BarPosition,
+    pub height: u32,
+    pub radius: u32,
+    pub left: Vec<BarModule>,
+    pub center: Vec<BarModule>,
+    pub right: Vec<BarModule>,
+}
+
+impl Default for BarConfig {
+    fn default() -> Self {
+        Self {
+            position: BarPosition::Bottom,
+            height: 38,
+            radius: 8,
+            left: vec![
+                BarModule::Tray,
+                BarModule::Workspaces {
+                    count: 5,
+                    preview_enabled: true,
+                    preview_live: true,
+                    card_width: 248,
+                },
+                BarModule::Title,
+            ],
+            center: vec![BarModule::Media],
+            right: vec![
+                BarModule::Stats {
+                    interval_ms: 1000,
+                    show_cpu: true,
+                    show_memory: true,
+                    show_temp: true,
+                    show_net: true,
+                },
+                BarModule::Pill {
+                    spacing: 12,
+                    children: vec![
+                        BarModule::Audio { step: 3 },
+                        BarModule::Battery { warn_below: 20 },
+                    ],
+                },
+                BarModule::Clock { format: "%H:%M".to_string() },
+                BarModule::ControlCenter,
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ThemeConfig {
+    pub preset: ThemePreset,
+    pub font: String,
+    pub background: Rgba,
+    pub surface: Rgba,
+    pub accent: Rgba,
+    pub text: Rgba,
+    pub secondary_text: Rgba,
+    pub muted: Rgba,
+    pub highlight: Rgba,
+    pub danger: Rgba,
+    pub success: Rgba,
+}
+
+impl ThemeConfig {
+    pub fn from_preset(preset: ThemePreset) -> Self {
+        let font = "JetBrainsMono Nerd Font".to_string();
+        match preset {
+            ThemePreset::ClearNavy => Self {
+                preset,
+                font,
+                background: Rgba::rgb(0x14, 0x19, 0x23),
+                surface: Rgba::rgb(0x1D, 0x25, 0x34),
+                accent: Rgba::rgb(0x2E, 0x3E, 0x59),
+                text: Rgba::rgb(0xE6, 0xED, 0xF7),
+                secondary_text: Rgba::rgb(0xB7, 0xC5, 0xDB),
+                muted: Rgba::rgb(0x7C, 0x8D, 0xA8),
+                highlight: Rgba::rgb(0x6B, 0xA4, 0xFF),
+                danger: Rgba::rgb(0xF0, 0x6A, 0x6A),
+                success: Rgba::rgb(0x5E, 0xD3, 0xA1),
+            },
+            ThemePreset::GraphiteIce => Self {
+                preset,
+                font,
+                background: Rgba::rgb(0x18, 0x1A, 0x1F),
+                surface: Rgba::rgb(0x22, 0x26, 0x2E),
+                accent: Rgba::rgb(0x35, 0x3D, 0x4B),
+                text: Rgba::rgb(0xE8, 0xEC, 0xF2),
+                secondary_text: Rgba::rgb(0xB9, 0xC2, 0xCF),
+                muted: Rgba::rgb(0x82, 0x8C, 0x9B),
+                highlight: Rgba::rgb(0x5B, 0x9B, 0xF8),
+                danger: Rgba::rgb(0xE0, 0x6C, 0x75),
+                success: Rgba::rgb(0x73, 0xC9, 0x91),
+            },
+            ThemePreset::TokyoNight => Self {
+                preset,
+                font,
+                background: Rgba::rgb(0x1A, 0x1B, 0x26),
+                surface: Rgba::rgb(0x24, 0x28, 0x3B),
+                accent: Rgba::rgb(0x3B, 0x42, 0x61),
+                text: Rgba::rgb(0xC0, 0xCA, 0xF5),
+                secondary_text: Rgba::rgb(0xA9, 0xB1, 0xD6),
+                muted: Rgba::rgb(0x73, 0x7A, 0xA2),
+                highlight: Rgba::rgb(0x7A, 0xA2, 0xF7),
+                danger: Rgba::rgb(0xF7, 0x76, 0x8E),
+                success: Rgba::rgb(0x73, 0xDA, 0xCA),
+            },
+        }
+    }
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self::from_preset(ThemePreset::ClearNavy)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WallpaperMode {
+    Gradient(Vec<Rgba>),
+    Image(PathBuf),
+    Directory(PathBuf),
+}
+
+impl Default for WallpaperMode {
+    fn default() -> Self {
+        Self::Gradient(vec![
+            Rgba::rgb(0x16, 0x3D, 0x57),
+            Rgba::rgb(0x0E, 0x24, 0x36),
+            Rgba::rgb(0x0A, 0x14, 0x1E),
+        ])
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OutputOverride {
+    pub name: String,
+    pub bar_position: Option<BarPosition>,
+    pub bar_height: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AnimationStyle {
+    #[default]
+    Smooth,
+    Spring,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AnimationsConfig {
+    pub style: AnimationStyle,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ShellConfig {
+    pub bar: BarConfig,
+    pub theme: ThemeConfig,
+    pub wallpaper: WallpaperMode,
+    pub outputs: Vec<OutputOverride>,
+    pub animations: AnimationsConfig,
+}
+
+impl ShellConfig {
+    pub fn bar_for_output(&self, output_name: Option<&str>) -> BarConfig {
+        let mut bar = self.bar.clone();
+        if let Some(name) = output_name {
+            for ov in &self.outputs {
+                if ov.name == name {
+                    if let Some(position) = ov.bar_position {
+                        bar.position = position;
+                    }
+                    if let Some(height) = ov.bar_height {
+                        bar.height = height;
+                    }
+                }
+            }
+        }
+        bar
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("failed to read config {}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("KDL syntax error at line {line}, column {column}: {message}")]
+    Syntax { line: usize, column: usize, message: String },
+    #[error("invalid config value for `{field}`: {message}")]
+    InvalidValue { field: String, message: String },
+}
+
+pub fn default_config_path() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".config"))
+                .unwrap_or_else(|| PathBuf::from(".config"))
+        });
+    base.join("tema-shell").join("config.kdl")
+}
+
+pub fn parse_hex_rgba(s: &str) -> Result<Rgba, ConfigError> {
+    let Some(hex) = s.strip_prefix('#') else {
+        return Err(ConfigError::InvalidValue {
+            field: "color".to_string(),
+            message: format!("invalid hex color `{s}` (expected #RRGGBB or #RRGGBBAA)"),
+        });
+    };
+
+    if (hex.len() != 6 && hex.len() != 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ConfigError::InvalidValue {
+            field: "color".to_string(),
+            message: format!("invalid hex color `{s}` (expected #RRGGBB or #RRGGBBAA)"),
+        });
+    }
+
+    let parse_byte = |range: std::ops::Range<usize>| {
+        u8::from_str_radix(&hex[range], 16).map_err(|_| ConfigError::InvalidValue {
+            field: "color".to_string(),
+            message: format!("invalid hex color `{s}`"),
+        })
+    };
+
+    let r = parse_byte(0..2)?;
+    let g = parse_byte(2..4)?;
+    let b = parse_byte(4..6)?;
+    let a = if hex.len() == 8 { parse_byte(6..8)? } else { 0xFF };
+
+    Ok(Rgba::new(r, g, b, a))
+}
+
+pub fn parse_kdl(source: &str) -> Result<ShellConfig, ConfigError> {
+    let doc = source.parse::<KdlDocument>().map_err(|err| {
+        let (offset, message) = err
+            .diagnostics
+            .iter()
+            .find(|diag| diag.span.offset() > 0)
+            .or_else(|| err.diagnostics.first())
+            .map(|diag| {
+                let msg = diag
+                    .message
+                    .clone()
+                    .or_else(|| diag.label.clone())
+                    .unwrap_or_else(|| "invalid KDL syntax".to_string());
+                (diag.span.offset(), msg)
+            })
+            .unwrap_or_else(|| (0, "invalid KDL syntax".to_string()));
+        let (line, column) = offset_to_line_col(source, offset);
+        ConfigError::Syntax { line, column, message }
+    })?;
+
+    let mut config = ShellConfig::default();
+
+    for node in doc.nodes() {
+        let name = normalize_key(node.name().value());
+        match name.as_str() {
+            "bar" => parse_bar_node(node, &mut config.bar)?,
+            "theme" => parse_theme_node(node, &mut config.theme)?,
+            "wallpaper" => config.wallpaper = parse_wallpaper_node(node)?,
+            "output" => config.outputs.push(parse_output_node(node)?),
+            "animations" => parse_animations_node(node, &mut config.animations)?,
+            _ => {
+                return Err(ConfigError::InvalidValue {
+                    field: node.name().value().to_string(),
+                    message: format!("unknown top-level node `{}`", node.name().value()),
+                });
+            }
+        }
+    }
+
+    Ok(config)
+}
+
+pub fn load_from_path(path: &Path) -> Result<ShellConfig, ConfigError> {
+    match std::fs::read_to_string(path) {
+        Ok(source) => parse_kdl(&source),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(ShellConfig::default()),
+        Err(source) => Err(ConfigError::Io { path: path.to_path_buf(), source }),
+    }
+}
+
+pub struct ConfigWatcher {
+    inotify: Inotify,
+    _watch: Option<WatchDescriptor>,
+    file_name: Option<OsString>,
+}
+
+impl ConfigWatcher {
+    pub fn new(path: PathBuf) -> std::io::Result<Self> {
+        let inotify = Inotify::init()?;
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        let file_name = path.file_name().map(OsStr::to_os_string);
+        let mask =
+            WatchMask::CLOSE_WRITE | WatchMask::MOVED_TO | WatchMask::CREATE | WatchMask::DELETE;
+
+        let watch = match inotify.watches().add(&parent, mask) {
+            Ok(wd) => Some(wd),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
+
+        Ok(Self { inotify, _watch: watch, file_name })
+    }
+
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.inotify.as_raw_fd()
+    }
+
+    pub fn drain_changed(&mut self) -> bool {
+        let mut buf = [0u8; 4096];
+        let mut changed = false;
+
+        loop {
+            match self.inotify.read_events(&mut buf) {
+                Ok(events) => {
+                    for event in events {
+                        if let (Some(target), Some(name)) = (self.file_name.as_deref(), event.name)
+                        {
+                            if name == target {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+
+        changed
+    }
+}
+
+fn offset_to_line_col(source: &str, offset: usize) -> (usize, usize) {
+    let clamped = offset.min(source.len());
+    let mut line = 1usize;
+    let mut column = 1usize;
+    for (idx, ch) in source.char_indices() {
+        if idx >= clamped {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    (line, column)
+}
+
+fn normalize_key(key: &str) -> String {
+    key.replace('-', "_")
+}
+
+fn invalid(field: impl Into<String>, message: impl Into<String>) -> ConfigError {
+    ConfigError::InvalidValue { field: field.into(), message: message.into() }
+}
+
+fn expect_string<'a>(field: &str, value: &'a KdlValue) -> Result<&'a str, ConfigError> {
+    value
+        .as_string()
+        .ok_or_else(|| invalid(field, "expected string"))
+}
+
+fn expect_bool(field: &str, value: &KdlValue) -> Result<bool, ConfigError> {
+    value
+        .as_bool()
+        .ok_or_else(|| invalid(field, "expected boolean (#true or #false)"))
+}
+
+fn expect_u32(field: &str, value: &KdlValue) -> Result<u32, ConfigError> {
+    let raw = value
+        .as_integer()
+        .ok_or_else(|| invalid(field, "expected non-negative integer"))?;
+    u32::try_from(raw).map_err(|_| invalid(field, format!("integer `{raw}` out of range for u32")))
+}
+
+fn parse_bar_position(field: &str, value: &KdlValue) -> Result<BarPosition, ConfigError> {
+    let s = expect_string(field, value)?;
+    match s {
+        "top" => Ok(BarPosition::Top),
+        "bottom" => Ok(BarPosition::Bottom),
+        _ => Err(invalid(field, format!("expected \"top\" or \"bottom\", got `{s}`"))),
+    }
+}
+
+fn ensure_no_children(node: &KdlNode, field: &str) -> Result<(), ConfigError> {
+    if node.children().is_some() {
+        return Err(invalid(field, "unexpected child block"));
+    }
+    Ok(())
+}
+
+fn parse_bar_node(node: &KdlNode, bar: &mut BarConfig) -> Result<(), ConfigError> {
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid("bar", "unexpected positional argument"));
+        };
+        match normalize_key(prop.value()).as_str() {
+            "position" => bar.position = parse_bar_position("bar.position", entry.value())?,
+            "height" => bar.height = expect_u32("bar.height", entry.value())?,
+            "radius" => bar.radius = expect_u32("bar.radius", entry.value())?,
+            other => {
+                return Err(invalid(
+                    format!("bar.{other}"),
+                    format!("unknown property `{}`", prop.value()),
+                ));
+            }
+        }
+    }
+
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            match child.name().value() {
+                "left" => bar.left = parse_bar_section(child, "bar.left")?,
+                "center" => bar.center = parse_bar_section(child, "bar.center")?,
+                "right" => bar.right = parse_bar_section(child, "bar.right")?,
+                other => {
+                    return Err(invalid(
+                        format!("bar.{other}"),
+                        format!("unknown bar child node `{other}`"),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_bar_section(node: &KdlNode, field: &str) -> Result<Vec<BarModule>, ConfigError> {
+    let mut modules = Vec::new();
+
+    for entry in node.entries() {
+        if let Some(prop) = entry.name() {
+            return Err(invalid(
+                format!("{field}.{}", prop.value()),
+                format!("unexpected property `{}`", prop.value()),
+            ));
+        }
+        let name = expect_string(field, entry.value())?;
+        modules.push(parse_bar_module_shorthand(name, field)?);
+    }
+
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            modules.push(parse_bar_module_node(child, field)?);
+        }
+    }
+
+    Ok(modules)
+}
+
+fn parse_bar_module_shorthand(name: &str, field: &str) -> Result<BarModule, ConfigError> {
+    match normalize_key(name).as_str() {
+        "tray" => Ok(BarModule::Tray),
+        "workspaces" => Ok(BarModule::Workspaces {
+            count: 5,
+            preview_enabled: true,
+            preview_live: true,
+            card_width: 248,
+        }),
+        "title" => Ok(BarModule::Title),
+        "media" => Ok(BarModule::Media),
+        "stats" => Ok(BarModule::Stats {
+            interval_ms: 1000,
+            show_cpu: true,
+            show_memory: true,
+            show_temp: true,
+            show_net: true,
+        }),
+        "audio" => Ok(BarModule::Audio { step: 3 }),
+        "battery" => Ok(BarModule::Battery { warn_below: 20 }),
+        "clock" => Ok(BarModule::Clock { format: "%H:%M".to_string() }),
+        "control_center" => Ok(BarModule::ControlCenter),
+        "pill" => Ok(BarModule::Pill { spacing: 12, children: Vec::new() }),
+        _ => Err(invalid(field, format!("unknown bar module `{name}`"))),
+    }
+}
+
+fn parse_bar_module_node(node: &KdlNode, parent_field: &str) -> Result<BarModule, ConfigError> {
+    let raw_name = node.name().value();
+    let field = format!("{parent_field}.{raw_name}");
+    match normalize_key(raw_name).as_str() {
+        "tray" => {
+            ensure_no_entries(node, &field)?;
+            ensure_no_children(node, &field)?;
+            Ok(BarModule::Tray)
+        }
+        "title" => {
+            ensure_no_entries(node, &field)?;
+            ensure_no_children(node, &field)?;
+            Ok(BarModule::Title)
+        }
+        "media" => {
+            ensure_no_entries(node, &field)?;
+            ensure_no_children(node, &field)?;
+            Ok(BarModule::Media)
+        }
+        "control_center" => {
+            ensure_no_entries(node, &field)?;
+            ensure_no_children(node, &field)?;
+            Ok(BarModule::ControlCenter)
+        }
+        "workspaces" => parse_workspaces_node(node, &field),
+        "stats" => parse_stats_node(node, &field),
+        "audio" => parse_audio_node(node, &field),
+        "battery" => parse_battery_node(node, &field),
+        "clock" => parse_clock_node(node, &field),
+        "pill" => parse_pill_node(node, &field),
+        _ => Err(invalid(field, format!("unknown bar module `{raw_name}`"))),
+    }
+}
+
+fn ensure_no_entries(node: &KdlNode, field: &str) -> Result<(), ConfigError> {
+    if !node.entries().is_empty() {
+        return Err(invalid(field, "unexpected arguments or properties"));
+    }
+    Ok(())
+}
+
+fn parse_workspaces_node(node: &KdlNode, field: &str) -> Result<BarModule, ConfigError> {
+    let mut count = 5;
+    let mut preview_enabled = true;
+    let mut preview_live = true;
+    let mut card_width = 248;
+
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid(field, "unexpected positional argument"));
+        };
+        match normalize_key(prop.value()).as_str() {
+            "count" => count = expect_u32(&format!("{field}.count"), entry.value())?,
+            other => {
+                return Err(invalid(
+                    format!("{field}.{other}"),
+                    format!("unknown property `{}`", prop.value()),
+                ));
+            }
+        }
+    }
+
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            if child.name().value() != "preview" {
+                return Err(invalid(
+                    format!("{field}.{}", child.name().value()),
+                    format!("unknown child node `{}`", child.name().value()),
+                ));
+            }
+            let preview_field = format!("{field}.preview");
+            ensure_no_children(child, &preview_field)?;
+            for entry in child.entries() {
+                let Some(prop) = entry.name() else {
+                    return Err(invalid(&preview_field, "unexpected positional argument"));
+                };
+                match normalize_key(prop.value()).as_str() {
+                    "enabled" => {
+                        preview_enabled =
+                            expect_bool(&format!("{preview_field}.enabled"), entry.value())?
+                    }
+                    "live" => {
+                        preview_live = expect_bool(&format!("{preview_field}.live"), entry.value())?
+                    }
+                    "card_width" => {
+                        card_width =
+                            expect_u32(&format!("{preview_field}.card_width"), entry.value())?
+                    }
+                    other => {
+                        return Err(invalid(
+                            format!("{preview_field}.{other}"),
+                            format!("unknown property `{}`", prop.value()),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(BarModule::Workspaces { count, preview_enabled, preview_live, card_width })
+}
+
+fn parse_stats_node(node: &KdlNode, field: &str) -> Result<BarModule, ConfigError> {
+    let mut interval_ms = 1000;
+    let mut show_cpu = true;
+    let mut show_memory = true;
+    let mut show_temp = true;
+    let mut show_net = true;
+
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid(field, "unexpected positional argument"));
+        };
+        match normalize_key(prop.value()).as_str() {
+            "interval_ms" => {
+                interval_ms = expect_u32(&format!("{field}.interval_ms"), entry.value())?
+            }
+            other => {
+                return Err(invalid(
+                    format!("{field}.{other}"),
+                    format!("unknown property `{}`", prop.value()),
+                ));
+            }
+        }
+    }
+
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            if child.name().value() != "metrics" {
+                return Err(invalid(
+                    format!("{field}.{}", child.name().value()),
+                    format!("unknown child node `{}`", child.name().value()),
+                ));
+            }
+            let metrics_field = format!("{field}.metrics");
+            ensure_no_children(child, &metrics_field)?;
+            show_cpu = false;
+            show_memory = false;
+            show_temp = false;
+            show_net = false;
+
+            for entry in child.entries() {
+                if let Some(prop) = entry.name() {
+                    return Err(invalid(
+                        format!("{metrics_field}.{}", prop.value()),
+                        format!("unexpected property `{}`", prop.value()),
+                    ));
+                }
+                let metric = expect_string(&metrics_field, entry.value())?;
+                match metric {
+                    "cpu" => show_cpu = true,
+                    "memory" => show_memory = true,
+                    "temp" => show_temp = true,
+                    "net" => show_net = true,
+                    _ => {
+                        return Err(invalid(&metrics_field, format!("unknown metric `{metric}`")));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(BarModule::Stats { interval_ms, show_cpu, show_memory, show_temp, show_net })
+}
+
+fn parse_audio_node(node: &KdlNode, field: &str) -> Result<BarModule, ConfigError> {
+    ensure_no_children(node, field)?;
+    let mut step = 3;
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid(field, "unexpected positional argument"));
+        };
+        match normalize_key(prop.value()).as_str() {
+            "step" => step = expect_u32(&format!("{field}.step"), entry.value())?,
+            other => {
+                return Err(invalid(
+                    format!("{field}.{other}"),
+                    format!("unknown property `{}`", prop.value()),
+                ));
+            }
+        }
+    }
+    Ok(BarModule::Audio { step })
+}
+
+fn parse_battery_node(node: &KdlNode, field: &str) -> Result<BarModule, ConfigError> {
+    ensure_no_children(node, field)?;
+    let mut warn_below = 20;
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid(field, "unexpected positional argument"));
+        };
+        match normalize_key(prop.value()).as_str() {
+            "warn_below" => warn_below = expect_u32(&format!("{field}.warn_below"), entry.value())?,
+            other => {
+                return Err(invalid(
+                    format!("{field}.{other}"),
+                    format!("unknown property `{}`", prop.value()),
+                ));
+            }
+        }
+    }
+    Ok(BarModule::Battery { warn_below })
+}
+
+fn parse_clock_node(node: &KdlNode, field: &str) -> Result<BarModule, ConfigError> {
+    ensure_no_children(node, field)?;
+    let mut format = "%H:%M".to_string();
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid(field, "unexpected positional argument"));
+        };
+        match normalize_key(prop.value()).as_str() {
+            "format" => {
+                format = expect_string(&format!("{field}.format"), entry.value())?.to_string()
+            }
+            other => {
+                return Err(invalid(
+                    format!("{field}.{other}"),
+                    format!("unknown property `{}`", prop.value()),
+                ));
+            }
+        }
+    }
+    Ok(BarModule::Clock { format })
+}
+
+fn parse_pill_node(node: &KdlNode, field: &str) -> Result<BarModule, ConfigError> {
+    let mut spacing = 12;
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid(field, "unexpected positional argument"));
+        };
+        match normalize_key(prop.value()).as_str() {
+            "spacing" => spacing = expect_u32(&format!("{field}.spacing"), entry.value())?,
+            other => {
+                return Err(invalid(
+                    format!("{field}.{other}"),
+                    format!("unknown property `{}`", prop.value()),
+                ));
+            }
+        }
+    }
+
+    let mut children_mods = Vec::new();
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            children_mods.push(parse_bar_module_node(child, field)?);
+        }
+    }
+
+    Ok(BarModule::Pill { spacing, children: children_mods })
+}
+
+fn parse_theme_node(node: &KdlNode, theme: &mut ThemeConfig) -> Result<(), ConfigError> {
+    let mut preset_override = None;
+    let mut font_override = None;
+
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid("theme", "unexpected positional argument"));
+        };
+        match normalize_key(prop.value()).as_str() {
+            "preset" => {
+                let s = expect_string("theme.preset", entry.value())?;
+                let preset = match normalize_key(s).as_str() {
+                    "clear_navy" => ThemePreset::ClearNavy,
+                    "graphite_ice" => ThemePreset::GraphiteIce,
+                    "tokyo_night" => ThemePreset::TokyoNight,
+                    _ => {
+                        return Err(invalid("theme.preset", format!("unknown theme preset `{s}`")));
+                    }
+                };
+                preset_override = Some(preset);
+            }
+            "font" => {
+                font_override = Some(expect_string("theme.font", entry.value())?.to_string());
+            }
+            other => {
+                return Err(invalid(
+                    format!("theme.{other}"),
+                    format!("unknown property `{}`", prop.value()),
+                ));
+            }
+        }
+    }
+
+    if let Some(preset) = preset_override {
+        let prev_font = theme.font.clone();
+        *theme = ThemeConfig::from_preset(preset);
+        theme.font = prev_font;
+    }
+    if let Some(font) = font_override {
+        theme.font = font;
+    }
+
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            let child_name = child.name().value();
+            let field = format!("theme.{child_name}");
+            ensure_no_children(child, &field)?;
+
+            let mut arg_iter = child.entries().iter();
+            let Some(first) = arg_iter.next() else {
+                return Err(invalid(&field, "expected hex color argument"));
+            };
+            if first.name().is_some() || arg_iter.next().is_some() {
+                return Err(invalid(&field, "expected single positional hex color argument"));
+            }
+            let color_str = expect_string(&field, first.value())?;
+            let color = parse_hex_rgba(color_str).map_err(|err| match err {
+                ConfigError::InvalidValue { message, .. } => invalid(&field, message),
+                other => other,
+            })?;
+
+            match normalize_key(child_name).as_str() {
+                "background" => theme.background = color,
+                "surface" => theme.surface = color,
+                "accent" => theme.accent = color,
+                "text" => theme.text = color,
+                "secondary_text" => theme.secondary_text = color,
+                "muted" => theme.muted = color,
+                "highlight" => theme.highlight = color,
+                "danger" => theme.danger = color,
+                "success" => theme.success = color,
+                _ => {
+                    return Err(invalid(field, format!("unknown theme child node `{child_name}`")));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_wallpaper_node(node: &KdlNode) -> Result<WallpaperMode, ConfigError> {
+    let mut mode: Option<String> = None;
+    let mut path: Option<PathBuf> = None;
+
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid("wallpaper", "unexpected positional argument"));
+        };
+        match normalize_key(prop.value()).as_str() {
+            "mode" => {
+                mode = Some(expect_string("wallpaper.mode", entry.value())?.to_string());
+            }
+            "path" => {
+                let p = expect_string("wallpaper.path", entry.value())?;
+                if p.is_empty() {
+                    return Err(invalid("wallpaper.path", "path cannot be empty"));
+                }
+                path = Some(PathBuf::from(p));
+            }
+            other => {
+                return Err(invalid(
+                    format!("wallpaper.{other}"),
+                    format!("unknown property `{}`", prop.value()),
+                ));
+            }
+        }
+    }
+
+    let mode_str = mode.as_deref().unwrap_or("gradient");
+    match mode_str {
+        "gradient" => {
+            if path.is_some() {
+                return Err(invalid(
+                    "wallpaper.path",
+                    "`path` is not valid when mode is \"gradient\"",
+                ));
+            }
+            let mut colors = Vec::new();
+            let mut has_colors_node = false;
+            if let Some(children) = node.children() {
+                for child in children.nodes() {
+                    if child.name().value() != "colors" {
+                        return Err(invalid(
+                            format!("wallpaper.{}", child.name().value()),
+                            format!("unknown child node `{}`", child.name().value()),
+                        ));
+                    }
+                    has_colors_node = true;
+                    ensure_no_children(child, "wallpaper.colors")?;
+                    for entry in child.entries() {
+                        if let Some(prop) = entry.name() {
+                            return Err(invalid(
+                                format!("wallpaper.colors.{}", prop.value()),
+                                format!("unexpected property `{}`", prop.value()),
+                            ));
+                        }
+                        let s = expect_string("wallpaper.colors", entry.value())?;
+                        let color = parse_hex_rgba(s).map_err(|err| match err {
+                            ConfigError::InvalidValue { message, .. } => {
+                                invalid("wallpaper.colors", message)
+                            }
+                            other => other,
+                        })?;
+                        colors.push(color);
+                    }
+                    if colors.is_empty() {
+                        return Err(invalid(
+                            "wallpaper.colors",
+                            "at least one gradient color is required",
+                        ));
+                    }
+                }
+            }
+            if has_colors_node {
+                Ok(WallpaperMode::Gradient(colors))
+            } else {
+                Ok(WallpaperMode::default())
+            }
+        }
+        "image" => {
+            ensure_no_children(node, "wallpaper")?;
+            let path = path
+                .ok_or_else(|| invalid("wallpaper.path", "missing `path` for image wallpaper"))?;
+            Ok(WallpaperMode::Image(path))
+        }
+        "directory" => {
+            ensure_no_children(node, "wallpaper")?;
+            let path = path.ok_or_else(|| {
+                invalid("wallpaper.path", "missing `path` for directory wallpaper")
+            })?;
+            Ok(WallpaperMode::Directory(path))
+        }
+        other => Err(invalid("wallpaper.mode", format!("unknown wallpaper mode `{other}`"))),
+    }
+}
+
+fn parse_output_node(node: &KdlNode) -> Result<OutputOverride, ConfigError> {
+    let mut entries = node.entries().iter();
+    let Some(first) = entries.next() else {
+        return Err(invalid("output", "expected output connector name"));
+    };
+    if first.name().is_some() || entries.next().is_some() {
+        return Err(invalid("output", "expected a single positional connector name argument"));
+    }
+    let name = expect_string("output", first.value())?;
+    if name.is_empty() {
+        return Err(invalid("output", "connector name cannot be empty"));
+    }
+
+    let mut bar_position = None;
+    let mut bar_height = None;
+
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            if child.name().value() != "bar" {
+                return Err(invalid(
+                    format!("output.{name}.{}", child.name().value()),
+                    format!("unknown child node `{}`", child.name().value()),
+                ));
+            }
+            let bar_field = format!("output.{name}.bar");
+            ensure_no_children(child, &bar_field)?;
+            for entry in child.entries() {
+                let Some(prop) = entry.name() else {
+                    return Err(invalid(&bar_field, "unexpected positional argument"));
+                };
+                match normalize_key(prop.value()).as_str() {
+                    "position" => {
+                        bar_position = Some(parse_bar_position(
+                            &format!("{bar_field}.position"),
+                            entry.value(),
+                        )?);
+                    }
+                    "height" => {
+                        bar_height =
+                            Some(expect_u32(&format!("{bar_field}.height"), entry.value())?);
+                    }
+                    other => {
+                        return Err(invalid(
+                            format!("{bar_field}.{other}"),
+                            format!("unknown property `{}`", prop.value()),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(OutputOverride { name: name.to_string(), bar_position, bar_height })
+}
+
+fn parse_animations_node(
+    node: &KdlNode,
+    animations: &mut AnimationsConfig,
+) -> Result<(), ConfigError> {
+    ensure_no_children(node, "animations")?;
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid("animations", "unexpected positional argument"));
+        };
+        match normalize_key(prop.value()).as_str() {
+            "style" => {
+                let s = expect_string("animations.style", entry.value())?;
+                match s.trim().to_ascii_lowercase().as_str() {
+                    "smooth" => animations.style = AnimationStyle::Smooth,
+                    "spring" => animations.style = AnimationStyle::Spring,
+                    _ => {
+                        log::warn!("unknown animations.style `{s}`, keeping `smooth`");
+                        animations.style = AnimationStyle::Smooth;
+                    }
+                }
+            }
+            other => {
+                return Err(invalid(
+                    format!("animations.{other}"),
+                    format!("unknown property `{}`", prop.value()),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        std::{
+            fs,
+            time::{SystemTime, UNIX_EPOCH},
+        },
+    };
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("tema-shell-{label}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn default_config_matches_clear_navy_palette() {
+        let cfg = ShellConfig::default();
+
+        assert_eq!(cfg.theme.preset, ThemePreset::ClearNavy);
+        assert_eq!(cfg.theme.font, "JetBrainsMono Nerd Font");
+        assert_eq!(cfg.animations.style, AnimationStyle::Smooth);
+        assert_eq!(cfg.theme.background, Rgba::rgb(0x14, 0x19, 0x23));
+        assert_eq!(cfg.theme.surface, Rgba::rgb(0x1D, 0x25, 0x34));
+        assert_eq!(cfg.theme.accent, Rgba::rgb(0x2E, 0x3E, 0x59));
+        assert_eq!(cfg.theme.text, Rgba::rgb(0xE6, 0xED, 0xF7));
+        assert_eq!(cfg.theme.secondary_text, Rgba::rgb(0xB7, 0xC5, 0xDB));
+        assert_eq!(cfg.theme.muted, Rgba::rgb(0x7C, 0x8D, 0xA8));
+        assert_eq!(cfg.theme.highlight, Rgba::rgb(0x6B, 0xA4, 0xFF));
+        assert_eq!(cfg.theme.danger, Rgba::rgb(0xF0, 0x6A, 0x6A));
+        assert_eq!(cfg.theme.success, Rgba::rgb(0x5E, 0xD3, 0xA1));
+
+        assert_eq!(cfg.bar.position, BarPosition::Bottom);
+        assert_eq!(cfg.bar.height, 38);
+        assert_eq!(cfg.bar.radius, 8);
+        assert_eq!(
+            cfg.wallpaper,
+            WallpaperMode::Gradient(vec![
+                Rgba::rgb(0x16, 0x3D, 0x57),
+                Rgba::rgb(0x0E, 0x24, 0x36),
+                Rgba::rgb(0x0A, 0x14, 0x1E),
+            ])
+        );
+    }
+
+    #[test]
+    fn parse_kdl_shorthand_and_nested_bar_modules() {
+        let kdl = r##"
+            bar position="top" height=42 radius=12 {
+                left "tray" "title"
+                center {
+                    workspaces count=8 {
+                        preview enabled=#true live=#false card-width=300
+                    }
+                }
+                right {
+                    stats interval_ms=500 {
+                        metrics "cpu" "temp"
+                    }
+                    pill spacing=8 {
+                        audio step=5
+                        battery warn-below=15
+                    }
+                    clock format="%Y-%m-%d %H:%M"
+                    control-center
+                }
+            }
+        "##;
+
+        let cfg = parse_kdl(kdl).expect("valid KDL");
+        assert_eq!(cfg.bar.position, BarPosition::Top);
+        assert_eq!(cfg.bar.height, 42);
+        assert_eq!(cfg.bar.radius, 12);
+        assert_eq!(cfg.bar.left, vec![BarModule::Tray, BarModule::Title]);
+        assert_eq!(
+            cfg.bar.center,
+            vec![BarModule::Workspaces {
+                count: 8,
+                preview_enabled: true,
+                preview_live: false,
+                card_width: 300,
+            }]
+        );
+        assert_eq!(
+            cfg.bar.right,
+            vec![
+                BarModule::Stats {
+                    interval_ms: 500,
+                    show_cpu: true,
+                    show_memory: false,
+                    show_temp: true,
+                    show_net: false,
+                },
+                BarModule::Pill {
+                    spacing: 8,
+                    children: vec![
+                        BarModule::Audio { step: 5 },
+                        BarModule::Battery { warn_below: 15 },
+                    ],
+                },
+                BarModule::Clock { format: "%Y-%m-%d %H:%M".to_string() },
+                BarModule::ControlCenter,
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_kdl_theme_preset_with_color_override() {
+        let kdl = r##"
+            theme preset="tokyo_night" font="Inter" {
+                background "#11223380"
+                secondary-text "#ABCDEF"
+            }
+            wallpaper mode="gradient" {
+                colors "#010203" "#040506FF"
+            }
+        "##;
+
+        let cfg = parse_kdl(kdl).expect("valid KDL");
+        assert_eq!(cfg.theme.preset, ThemePreset::TokyoNight);
+        assert_eq!(cfg.theme.font, "Inter");
+        assert_eq!(cfg.theme.background, Rgba::new(0x11, 0x22, 0x33, 0x80));
+        assert_eq!(cfg.theme.secondary_text, Rgba::rgb(0xAB, 0xCD, 0xEF));
+        // Unmodified colors match TokyoNight preset.
+        assert_eq!(cfg.theme.surface, Rgba::rgb(0x24, 0x28, 0x3B));
+        assert_eq!(cfg.theme.highlight, Rgba::rgb(0x7A, 0xA2, 0xF7));
+        assert_eq!(
+            cfg.wallpaper,
+            WallpaperMode::Gradient(
+                vec![Rgba::rgb(0x01, 0x02, 0x03), Rgba::rgb(0x04, 0x05, 0x06),]
+            )
+        );
+    }
+
+    #[test]
+    fn parse_kdl_output_override_applies_to_matching_connector() {
+        let kdl = r#"
+            bar position="bottom" height=38
+            output "eDP-1" {
+                bar position="top" height=44
+            }
+            output "DP-1" {
+                bar height=32
+            }
+        "#;
+
+        let cfg = parse_kdl(kdl).expect("valid KDL");
+        let edp = cfg.bar_for_output(Some("eDP-1"));
+        assert_eq!(edp.position, BarPosition::Top);
+        assert_eq!(edp.height, 44);
+
+        let dp1 = cfg.bar_for_output(Some("DP-1"));
+        assert_eq!(dp1.position, BarPosition::Bottom);
+        assert_eq!(dp1.height, 32);
+
+        let other = cfg.bar_for_output(Some("HDMI-A-1"));
+        assert_eq!(other.position, BarPosition::Bottom);
+        assert_eq!(other.height, 38);
+
+        let none = cfg.bar_for_output(None);
+        assert_eq!(none, cfg.bar);
+    }
+
+    #[test]
+    fn parse_kdl_reports_line_and_column_on_syntax_error() {
+        let kdl = "bar position=\"top\"\n  theme {\n";
+        let err = parse_kdl(kdl).expect_err("syntax error expected");
+        match err {
+            ConfigError::Syntax { line, column, message } => {
+                assert_eq!(line, 2);
+                assert_eq!(column, 9);
+                assert!(!message.is_empty());
+            }
+            other => panic!("expected ConfigError::Syntax, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_kdl_rejects_invalid_color_and_unknown_node() {
+        let bad_color = r##"
+            theme {
+                background "#12345"
+            }
+        "##;
+        assert!(matches!(parse_kdl(bad_color), Err(ConfigError::InvalidValue { .. })));
+        assert!(matches!(parse_hex_rgba("#+12233"), Err(ConfigError::InvalidValue { .. })));
+
+        let unknown_node = r#"
+            unknown-section foo="bar"
+        "#;
+        assert!(matches!(parse_kdl(unknown_node), Err(ConfigError::InvalidValue { .. })));
+    }
+
+    #[test]
+    fn config_watcher_detects_direct_write_and_atomic_rename() {
+        let dir = unique_temp_dir("watcher");
+        let cfg_path = dir.join("config.kdl");
+        fs::write(&cfg_path, "bar position=\"bottom\"\n").expect("write initial");
+
+        let mut watcher = ConfigWatcher::new(cfg_path.clone()).expect("init watcher");
+        assert!(watcher.as_raw_fd() >= 0);
+        assert!(!watcher.drain_changed());
+
+        // Unrelated file change must not trigger.
+        let other = dir.join("unrelated.txt");
+        fs::write(&other, "ignore me").expect("write other");
+        assert!(!watcher.drain_changed());
+
+        // Direct write to target file triggers CLOSE_WRITE.
+        fs::write(&cfg_path, "bar position=\"top\"\n").expect("direct write");
+        assert!(watcher.drain_changed());
+        assert!(!watcher.drain_changed());
+
+        // Atomic editor save (write temp file + rename over target) triggers MOVED_TO.
+        let tmp_path = dir.join(".config.kdl.tmp");
+        fs::write(&tmp_path, "bar position=\"bottom\"\n").expect("write temp");
+        fs::rename(&tmp_path, &cfg_path).expect("atomic rename");
+        assert!(watcher.drain_changed());
+        assert!(!watcher.drain_changed());
+
+        // Relative single-segment path normalizes empty parent to "." without error,
+        // and missing parent dir succeeds without watch descriptor.
+        let rel_watcher = ConfigWatcher::new(PathBuf::from("config.kdl"));
+        assert!(rel_watcher.is_ok());
+
+        let missing_watcher = ConfigWatcher::new(dir.join("missing-subdir").join("config.kdl"));
+        assert!(missing_watcher.is_ok());
+        assert!(!missing_watcher.unwrap().drain_changed());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_from_path_returns_default_when_missing() {
+        let missing = PathBuf::from("/nonexistent-tema-shell-test-dir/config.kdl");
+        let cfg = load_from_path(&missing).expect("missing file falls back to default");
+        assert_eq!(cfg, ShellConfig::default());
+    }
+
+    #[test]
+    fn parse_kdl_wallpaper_modes_and_preset_variants() {
+        let img_kdl = r#"
+            theme preset="graphite-ice"
+            wallpaper mode="image" path="/usr/share/wallpapers/bg.png"
+            bar {
+                left "workspaces" "stats" "audio" "battery" "clock" "media" "control_center"
+            }
+        "#;
+        let cfg = parse_kdl(img_kdl).expect("valid image wallpaper KDL");
+        assert_eq!(cfg.theme.preset, ThemePreset::GraphiteIce);
+        assert_eq!(cfg.theme.background, Rgba::rgb(0x18, 0x1A, 0x1F));
+        assert_eq!(
+            cfg.wallpaper,
+            WallpaperMode::Image(PathBuf::from("/usr/share/wallpapers/bg.png"))
+        );
+        assert_eq!(cfg.bar.left.len(), 7);
+        assert_eq!(cfg.bar.left.last(), Some(&BarModule::ControlCenter));
+
+        let dir_kdl = r#"
+            wallpaper mode="directory" path="/usr/share/wallpapers"
+        "#;
+        let dir_cfg = parse_kdl(dir_kdl).expect("valid directory wallpaper KDL");
+        assert_eq!(
+            dir_cfg.wallpaper,
+            WallpaperMode::Directory(PathBuf::from("/usr/share/wallpapers"))
+        );
+
+        let missing_path = r#"wallpaper mode="image""#;
+        assert!(matches!(parse_kdl(missing_path), Err(ConfigError::InvalidValue { .. })));
+    }
+
+    #[test]
+    fn config_parses_animations_style_smooth_and_spring() {
+        assert_eq!(ShellConfig::default().animations.style, AnimationStyle::Smooth);
+
+        let smooth_cfg = parse_kdl(r#"animations style="smooth""#).expect("smooth KDL");
+        assert_eq!(smooth_cfg.animations.style, AnimationStyle::Smooth);
+
+        let spring_cfg = parse_kdl(r#"animations style="spring""#).expect("spring KDL");
+        assert_eq!(spring_cfg.animations.style, AnimationStyle::Spring);
+
+        let unknown_cfg =
+            parse_kdl(r#"animations style="elastic""#).expect("unknown style falls back");
+        assert_eq!(unknown_cfg.animations.style, AnimationStyle::Smooth);
+    }
+}

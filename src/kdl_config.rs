@@ -2457,7 +2457,7 @@ mod tests {
 
     #[test]
     fn include_overlays_scalars_maps_outputs_animations_idle_and_seats() {
-        let dir = mktemp::Temp::new_dir().unwrap();
+        let dir = crate::test_support::Temp::new_dir().unwrap();
         let root_dir = dir.to_path_buf();
         let base_path = root_dir.join("base.kdl");
         let hooks_path = root_dir.join("idle-hooks.kdl");
@@ -2734,7 +2734,7 @@ mod tests {
 
     #[test]
     fn include_optional_missing_file_is_skipped_and_recorded_for_watching() {
-        let dir = mktemp::Temp::new_dir().unwrap();
+        let dir = crate::test_support::Temp::new_dir().unwrap();
         let root_dir = dir.to_path_buf();
         let root_path = root_dir.join("config.kdl");
         let missing_one = root_dir.join("missing.kdl");
@@ -2761,7 +2761,7 @@ mod tests {
         let no_path_err = parse_config_file("include \"base.kdl\"").unwrap_err();
         assert!(no_path_err.to_string().contains("file path"));
 
-        let dir = mktemp::Temp::new_dir().unwrap();
+        let dir = crate::test_support::Temp::new_dir().unwrap();
         let root_dir = dir.to_path_buf();
         let root_path = root_dir.join("config.kdl");
 
