@@ -40,7 +40,7 @@ use tema_shell::{
     telemetry::{ProcessSort, TelemetryCollector},
     tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem},
     ui::{
-        layout::HitId, BarAction, BarView, BentoMonitorView, ControlCenterAction,
+        fade_rgba, layout::HitId, BarAction, BarView, BentoMonitorView, ControlCenterAction,
         ControlCenterView, MonitorAction, NotificationStackView, PasswordEvent, PasswordInput,
         PolkitModalAction, PolkitModalView, PopupBackdrop, PreviewAction, PreviewCardData,
         ToastAction, TrayMenuAction, TrayMenuView, WallpaperRenderer, WorkspacePreviewView,
@@ -58,6 +58,7 @@ use tema_shell::{
 };
 
 const PREVIEW_GRACE_DURATION: Duration = Duration::from_millis(180);
+const MONITOR_GRACE_DURATION: Duration = Duration::from_millis(180);
 const DEFAULT_PREVIEW_CARD_WIDTH: u32 = 248;
 const NOTIF_MARGIN_GAP: i32 = 12;
 
@@ -349,6 +350,46 @@ struct WallpaperSurface {
     swapchain_generation: u64,
 }
 
+#[derive(Default)]
+struct MonitorHoverState {
+    grace: Option<Instant>,
+    hovered_pill: bool,
+    hovered_popup: bool,
+    pinned: bool,
+}
+
+impl MonitorHoverState {
+    fn on_enter_pill(&mut self) {
+        self.grace = None;
+        self.hovered_pill = true;
+    }
+
+    fn on_leave_pill(&mut self, popup_open: bool, now: Instant) {
+        self.hovered_pill = false;
+        if popup_open && !self.pinned && !self.hovered_pill && !self.hovered_popup {
+            self.grace.get_or_insert(now + MONITOR_GRACE_DURATION);
+        }
+    }
+
+    fn on_enter_popup(&mut self) {
+        self.grace = None;
+        self.hovered_popup = true;
+    }
+
+    fn on_leave_popup(&mut self, popup_open: bool, now: Instant) {
+        self.hovered_popup = false;
+        if popup_open && !self.pinned && !self.hovered_pill && !self.hovered_popup {
+            self.grace.get_or_insert(now + MONITOR_GRACE_DURATION);
+        }
+    }
+
+    fn reset_popup(&mut self) {
+        self.grace = None;
+        self.hovered_popup = false;
+        self.pinned = false;
+    }
+}
+
 struct MonitorSurface {
     output_id: Option<u32>,
     ids: LayerSurfaceIds,
@@ -362,6 +403,8 @@ struct MonitorSurface {
     pointer_enter_serial: Option<u32>,
     last_cursor_shape: Option<u32>,
     pointer_pos: Option<(f64, f64)>,
+    frame_pending: bool,
+    closing: bool,
 }
 
 struct CaptureJob {
@@ -394,6 +437,8 @@ struct TrayMenuSurface {
     pointer_enter_serial: Option<u32>,
     last_cursor_shape: Option<u32>,
     pointer_pos: Option<(f64, f64)>,
+    frame_pending: bool,
+    closing: bool,
 }
 
 struct TrayMenuAnchor {
@@ -431,6 +476,7 @@ struct PreviewSurface {
     pointer_pos: Option<(f64, f64)>,
     pointer_inside: bool,
     frame_pending: bool,
+    closing: bool,
     close_at: Option<Instant>,
     capture_jobs: Vec<CaptureJob>,
 }
@@ -449,6 +495,7 @@ struct NotificationSurface {
     swapchain_generation: u64,
     shm_buffers: Vec<ShmBuffer>,
     view: NotificationStackView,
+    last_toasts: Vec<Notification>,
     pointer_enter_serial: Option<u32>,
     last_cursor_shape: Option<u32>,
     pointer_pos: Option<(f64, f64)>,
@@ -489,6 +536,8 @@ struct ControlCenterSurface {
     pointer_enter_serial: Option<u32>,
     last_cursor_shape: Option<u32>,
     pointer_pos: Option<(f64, f64)>,
+    frame_pending: bool,
+    closing: bool,
 }
 
 fn cleanup_bar(bar: &mut BarSurface, client: &mut WaylandClient) {
@@ -548,6 +597,33 @@ fn close_preview_popup(preview_popup: &mut Option<PreviewSurface>, client: &mut 
     }
 }
 
+fn request_close_preview(
+    preview_popup: &mut Option<PreviewSurface>,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    now: Instant,
+) -> Result<(), String> {
+    let Some(preview) = preview_popup.as_mut() else {
+        return Ok(());
+    };
+    preview.close_at = None;
+    let Some((w, h)) = preview.configured else {
+        close_preview_popup(preview_popup, client);
+        return Ok(());
+    };
+    if preview.closing {
+        return Ok(());
+    }
+    preview.closing = true;
+    preview.view.set_open(false, config.animations.style, now);
+    if preview.view.is_fully_closed() {
+        close_preview_popup(preview_popup, client);
+        return Ok(());
+    }
+    present_preview(client, gpu, preview, config, None, w, h, preview.view.has_active_animations())
+}
+
 fn cleanup_notifications(notif: &mut NotificationSurface, client: &mut WaylandClient) {
     notif.icon_textures.clear();
     notif.targets.clear();
@@ -567,17 +643,71 @@ fn close_notification_surface(
     }
 }
 
+fn close_backdrop_if_unused(
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    control_center: &Option<ControlCenterSurface>,
+    tray_menu_popup: &Option<TrayMenuSurface>,
+    client: &mut WaylandClient,
+) {
+    if polkit_modal.is_none() && control_center.is_none() && tray_menu_popup.is_none() {
+        backdrop.close(client);
+    }
+}
+
 fn close_monitor_popup(
     monitor_popup: &mut Option<MonitorSurface>,
-    backdrop: &mut PopupBackdrop,
+    monitor_hover: &mut MonitorHoverState,
     collector: &mut TelemetryCollector,
     client: &mut WaylandClient,
 ) {
     if let Some(mut monitor) = monitor_popup.take() {
         cleanup_monitor(&mut monitor, client);
     }
-    backdrop.close(client);
+    monitor_hover.reset_popup();
     collector.set_full_mode(false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_close_monitor(
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    collector: &mut TelemetryCollector,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    now: Instant,
+) -> Result<(), String> {
+    monitor_hover.grace = None;
+    monitor_hover.pinned = false;
+    let Some(monitor) = monitor_popup.as_mut() else {
+        return Ok(());
+    };
+    monitor.view.set_pinned(false);
+    let Some((w, h)) = monitor.configured else {
+        close_monitor_popup(monitor_popup, monitor_hover, collector, client);
+        return Ok(());
+    };
+    if monitor.closing {
+        return Ok(());
+    }
+    monitor.closing = true;
+    monitor.view.set_open(false, config.animations.style, now);
+    if monitor.view.is_fully_closed() {
+        close_monitor_popup(monitor_popup, monitor_hover, collector, client);
+        return Ok(());
+    }
+    present_monitor(
+        client,
+        gpu,
+        monitor,
+        config,
+        collector,
+        None,
+        w,
+        h,
+        monitor.view.has_active_animations(),
+    )
 }
 
 fn cleanup_tray_menu(menu: &mut TrayMenuSurface, client: &mut WaylandClient) {
@@ -589,9 +719,12 @@ fn cleanup_tray_menu(menu: &mut TrayMenuSurface, client: &mut WaylandClient) {
     client.destroy_layer_surface(&menu.ids);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn close_tray_menu_popup(
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    control_center: &Option<ControlCenterSurface>,
     client: &mut WaylandClient,
     dbus: &DbusRuntime,
     pending_anchor: &mut Option<TrayMenuAnchor>,
@@ -600,7 +733,7 @@ fn close_tray_menu_popup(
     let had_pending = pending_anchor.take().is_some();
     let had_menu = if let Some(mut menu) = tray_menu_popup.take() {
         cleanup_tray_menu(&mut menu, client);
-        backdrop.close(client);
+        close_backdrop_if_unused(backdrop, polkit_modal, control_center, tray_menu_popup, client);
         true
     } else {
         false
@@ -608,6 +741,67 @@ fn close_tray_menu_popup(
     if notify_dbus && (had_menu || had_pending) {
         dbus.send_tray(TrayCommand::CloseMenu);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_close_tray_menu(
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    control_center: &Option<ControlCenterSurface>,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    dbus: &DbusRuntime,
+    pending_anchor: &mut Option<TrayMenuAnchor>,
+    notify_dbus: bool,
+    now: Instant,
+) -> Result<(), String> {
+    let had_pending = pending_anchor.take().is_some();
+    let Some(menu) = tray_menu_popup.as_mut() else {
+        if notify_dbus && had_pending {
+            dbus.send_tray(TrayCommand::CloseMenu);
+        }
+        return Ok(());
+    };
+    let Some((w, h)) = menu.configured else {
+        close_tray_menu_popup(
+            tray_menu_popup,
+            backdrop,
+            polkit_modal,
+            control_center,
+            client,
+            dbus,
+            pending_anchor,
+            notify_dbus,
+        );
+        return Ok(());
+    };
+    if menu.closing {
+        if notify_dbus && had_pending {
+            dbus.send_tray(TrayCommand::CloseMenu);
+        }
+        return Ok(());
+    }
+    if notify_dbus {
+        dbus.send_tray(TrayCommand::CloseMenu);
+    }
+    menu.closing = true;
+    menu.view.set_open(false, config.animations.style, now);
+    if menu.view.is_fully_closed() {
+        close_tray_menu_popup(
+            tray_menu_popup,
+            backdrop,
+            polkit_modal,
+            control_center,
+            client,
+            dbus,
+            pending_anchor,
+            false,
+        );
+        return Ok(());
+    }
+    present_tray_menu(client, gpu, menu, config, None, w, h, menu.view.has_active_animations())
 }
 
 fn pixmap_hash(w: u32, h: u32, rgba: &[u8]) -> u64 {
@@ -688,11 +882,13 @@ fn cleanup_polkit_modal(modal: &mut PolkitModalSurface, client: &mut WaylandClie
 fn close_polkit_modal(
     polkit_modal: &mut Option<PolkitModalSurface>,
     backdrop: &mut PopupBackdrop,
+    control_center: &Option<ControlCenterSurface>,
+    tray_menu_popup: &Option<TrayMenuSurface>,
     client: &mut WaylandClient,
 ) {
     if let Some(mut modal) = polkit_modal.take() {
         cleanup_polkit_modal(&mut modal, client);
-        backdrop.close(client);
+        close_backdrop_if_unused(backdrop, polkit_modal, control_center, tray_menu_popup, client);
     }
 }
 
@@ -708,35 +904,80 @@ fn cleanup_control_center(cc: &mut ControlCenterSurface, client: &mut WaylandCli
 fn close_control_center(
     control_center: &mut Option<ControlCenterSurface>,
     backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    tray_menu_popup: &Option<TrayMenuSurface>,
     client: &mut WaylandClient,
 ) {
     if let Some(mut cc) = control_center.take() {
         cleanup_control_center(&mut cc, client);
-        backdrop.close(client);
+        close_backdrop_if_unused(backdrop, polkit_modal, control_center, tray_menu_popup, client);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
+fn request_close_control_center(
+    control_center: &mut Option<ControlCenterSurface>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    tray_menu_popup: &Option<TrayMenuSurface>,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    audio: &tema_shell::audio::AudioState,
+    dbus_snap: &tema_shell::dbus::DbusSnapshot,
+    tema: &TemaState,
+    now: Instant,
+) -> Result<(), String> {
+    let Some(cc) = control_center.as_mut() else {
+        return Ok(());
+    };
+    let Some((w, h)) = cc.configured else {
+        close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+        return Ok(());
+    };
+    if cc.closing {
+        return Ok(());
+    }
+    cc.closing = true;
+    cc.view.set_open(false, config.animations.style, now);
+    if cc.view.is_fully_closed() {
+        close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+        return Ok(());
+    }
+    present_control_center(
+        client,
+        gpu,
+        cc,
+        config,
+        audio,
+        dbus_snap,
+        tema,
+        None,
+        w,
+        h,
+        cc.view.has_active_animations(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn close_backdrop_popups(
-    monitor_popup: &mut Option<MonitorSurface>,
     control_center: &mut Option<ControlCenterSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     backdrop: &mut PopupBackdrop,
-    collector: &mut TelemetryCollector,
+    polkit_modal: &Option<PolkitModalSurface>,
     client: &mut WaylandClient,
     dbus: &DbusRuntime,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
 ) {
-    if monitor_popup.is_some() {
-        close_monitor_popup(monitor_popup, backdrop, collector, client);
-    }
     if control_center.is_some() {
-        close_control_center(control_center, backdrop, client);
+        close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
     }
     if tray_menu_popup.is_some() || pending_tray_menu_anchor.is_some() {
         close_tray_menu_popup(
             tray_menu_popup,
             backdrop,
+            polkit_modal,
+            control_center,
             client,
             dbus,
             pending_tray_menu_anchor,
@@ -746,6 +987,56 @@ fn close_backdrop_popups(
     if backdrop.is_open() {
         backdrop.close(client);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_close_backdrop_popups(
+    control_center: &mut Option<ControlCenterSurface>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    client: &mut WaylandClient,
+    mut gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    audio: &tema_shell::audio::AudioState,
+    dbus: &DbusRuntime,
+    dbus_snap: &tema_shell::dbus::DbusSnapshot,
+    tema: &TemaState,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    now: Instant,
+) -> Result<(), String> {
+    if control_center.is_some() {
+        request_close_control_center(
+            control_center,
+            backdrop,
+            polkit_modal,
+            tray_menu_popup,
+            client,
+            gpu.as_deref_mut(),
+            config,
+            audio,
+            dbus_snap,
+            tema,
+            now,
+        )?;
+    }
+    if tray_menu_popup.is_some() || pending_tray_menu_anchor.is_some() {
+        request_close_tray_menu(
+            tray_menu_popup,
+            backdrop,
+            polkit_modal,
+            control_center,
+            client,
+            gpu,
+            config,
+            dbus,
+            pending_tray_menu_anchor,
+            true,
+            now,
+        )?;
+    }
+    close_backdrop_if_unused(backdrop, polkit_modal, control_center, tray_menu_popup, client);
+    Ok(())
 }
 
 fn spawn_lock_screen() {
@@ -1089,6 +1380,7 @@ fn present_monitor(
     serial: Option<u32>,
     logical_w: u32,
     logical_h: u32,
+    request_frame: bool,
 ) -> Result<(), String> {
     let logical_w = logical_w.max(1);
     let logical_h = logical_h.max(1);
@@ -1129,6 +1421,11 @@ fn present_monitor(
         );
         gpu.renderer.end_frame();
 
+        if request_frame && !monitor.frame_pending {
+            client.request_frame(monitor.ids.surface_id);
+            monitor.frame_pending = true;
+        }
+
         let wl_buffer_id = monitor.swapchain.slot(slot_idx).wl_buffer_id;
         client.present_buffer(
             &monitor.ids,
@@ -1140,6 +1437,10 @@ fn present_monitor(
             phys_h,
         );
     } else {
+        if request_frame && !monitor.frame_pending {
+            client.request_frame(monitor.ids.surface_id);
+            monitor.frame_pending = true;
+        }
         let buf = client
             .ack_and_present_solid(
                 &monitor.ids,
@@ -1277,6 +1578,7 @@ fn present_control_center(
     serial: Option<u32>,
     logical_w: u32,
     logical_h: u32,
+    request_frame: bool,
 ) -> Result<(), String> {
     let logical_w = logical_w.max(1);
     let logical_h = logical_h.max(1);
@@ -1318,9 +1620,18 @@ fn present_control_center(
         );
         gpu.renderer.end_frame();
 
+        if request_frame && !cc.frame_pending {
+            client.request_frame(cc.ids.surface_id);
+            cc.frame_pending = true;
+        }
+
         let wl_buffer_id = cc.swapchain.slot(slot_idx).wl_buffer_id;
         client.present_buffer(&cc.ids, serial, wl_buffer_id, logical_w, logical_h, phys_w, phys_h);
     } else {
+        if request_frame && !cc.frame_pending {
+            client.request_frame(cc.ids.surface_id);
+            cc.frame_pending = true;
+        }
         let buf = client
             .ack_and_present_solid(
                 &cc.ids,
@@ -1410,15 +1721,11 @@ fn present_notifications(
             &mut gpu.renderer,
             &mut gpu.text,
         );
+        let icon_tint = fade_rgba(Rgba::new(255, 255, 255, 255), notif.view.open_progress());
         for &(rect, id) in notif.view.icon_rects() {
             if let Some(n) = visible.iter().find(|n| n.id == id) {
                 if let Some(tex) = notif.icon_textures.get(&(n.id, n.created_at)) {
-                    gpu.renderer.draw_texture(
-                        rect,
-                        8.0 * scale,
-                        tex,
-                        Rgba::new(255, 255, 255, 255),
-                    );
+                    gpu.renderer.draw_texture(rect, 8.0 * scale, tex, icon_tint);
                 }
             }
         }
@@ -1559,15 +1866,44 @@ fn sync_notification_surface(
     now: Instant,
 ) -> Result<(), String> {
     if notifs.dnd || notifs.active.is_empty() {
-        close_notification_surface(notif_surface, client);
+        if let Some(notif) = notif_surface.as_mut() {
+            let Some((w, h)) = notif.configured else {
+                close_notification_surface(notif_surface, client);
+                return Ok(());
+            };
+            if notif.last_toasts.is_empty() {
+                close_notification_surface(notif_surface, client);
+                return Ok(());
+            }
+            notif.view.set_open(false, config.animations.style, now);
+            if notif.view.is_fully_closed() {
+                close_notification_surface(notif_surface, client);
+                return Ok(());
+            }
+            let toasts = notif.last_toasts.clone();
+            present_notifications(
+                client,
+                gpu,
+                notif,
+                config,
+                &toasts,
+                now,
+                None,
+                w,
+                h,
+                notif.view.has_active_animations(),
+            )?;
+        }
         return Ok(());
     }
 
     let logical_w = TOAST_LOGICAL_W;
     let logical_h = NotificationStackView::preferred_height(&notifs.active).max(1);
-    let request_frame = has_expiring_visible_toast(notifs);
+    let expiring = has_expiring_visible_toast(notifs);
 
     if let Some(notif) = notif_surface.as_mut() {
+        notif.last_toasts = notifs.active.clone();
+        notif.view.set_open(true, config.animations.style, now);
         if notif.logical_size != (logical_w, logical_h) {
             notif.logical_size = (logical_w, logical_h);
             client.set_layer_size(notif.ids.layer_surface_id, logical_w, logical_h);
@@ -1586,7 +1922,7 @@ fn sync_notification_surface(
                 None,
                 w,
                 h,
-                request_frame,
+                expiring || notif.view.has_active_animations(),
             )?;
         }
         return Ok(());
@@ -1623,6 +1959,8 @@ fn sync_notification_surface(
 
     let swapchain = DmabufSwapchain::new();
     let swapchain_generation = swapchain.generation();
+    let mut view = NotificationStackView::new();
+    view.set_open(true, config.animations.style, now);
     *notif_surface = Some(NotificationSurface {
         output_id,
         output_name,
@@ -1636,7 +1974,8 @@ fn sync_notification_surface(
         swapchain,
         swapchain_generation,
         shm_buffers: Vec::new(),
-        view: NotificationStackView::new(),
+        view,
+        last_toasts: notifs.active.clone(),
         pointer_enter_serial: None,
         last_cursor_shape: None,
         pointer_pos: None,
@@ -1678,6 +2017,7 @@ fn sync_polkit_modal(
     cancelled_polkit_cookie: &mut Option<String>,
     polkit: &PolkitState,
     monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
@@ -1691,7 +2031,7 @@ fn sync_polkit_modal(
 ) -> Result<(), String> {
     let Some(req) = polkit.active.as_ref() else {
         *cancelled_polkit_cookie = None;
-        close_polkit_modal(polkit_modal, backdrop, client);
+        close_polkit_modal(polkit_modal, backdrop, control_center, tray_menu_popup, client);
         return Ok(());
     };
 
@@ -1705,13 +2045,15 @@ fn sync_polkit_modal(
         .is_some_and(|m| m.request.cookie == req.cookie);
 
     if !same_cookie {
-        close_polkit_modal(polkit_modal, backdrop, client);
+        close_polkit_modal(polkit_modal, backdrop, control_center, tray_menu_popup, client);
         close_preview_popup(preview_popup, client);
-        close_control_center(control_center, backdrop, client);
-        close_monitor_popup(monitor_popup, backdrop, collector, client);
+        close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+        close_monitor_popup(monitor_popup, monitor_hover, collector, client);
         close_tray_menu_popup(
             tray_menu_popup,
             backdrop,
+            polkit_modal,
+            control_center,
             client,
             dbus,
             pending_tray_menu_anchor,
@@ -1909,7 +2251,7 @@ fn handle_bar_hover(
 
     let (Some(hit_id), Some(ws_idx)) = (hit, ws_idx) else {
         if let Some(preview) = preview_popup.as_mut() {
-            if !preview.pointer_inside {
+            if !preview.pointer_inside && !preview.closing {
                 preview.close_at.get_or_insert(now + PREVIEW_GRACE_DURATION);
             }
         }
@@ -1918,7 +2260,7 @@ fn handle_bar_hover(
 
     let cards = collect_preview_cards(tema, bar.output_name.as_deref(), ws_idx);
     if cards.is_empty() {
-        close_preview_popup(preview_popup, client);
+        request_close_preview(preview_popup, client, gpu, config, now)?;
         return Ok(());
     }
 
@@ -1935,10 +2277,28 @@ fn handle_bar_hover(
 
     if let Some(preview) = preview_popup.as_mut() {
         preview.close_at = None;
+        preview.view.set_animation_style(config.animations.style);
         if preview.workspace_index == ws_idx {
+            if preview.closing {
+                preview.closing = false;
+                preview.view.set_open(true, config.animations.style, now);
+                if let Some((w, h)) = preview.configured {
+                    present_preview(
+                        client,
+                        gpu,
+                        preview,
+                        config,
+                        None,
+                        w,
+                        h,
+                        preview.view.has_active_animations(),
+                    )?;
+                }
+            }
             return Ok(());
         }
 
+        preview.closing = false;
         for job in preview.capture_jobs.drain(..) {
             cleanup_capture_job(job, client);
         }
@@ -1981,6 +2341,7 @@ fn handle_bar_hover(
     };
 
     let mut view = WorkspacePreviewView::new();
+    view.set_animation_style(config.animations.style);
     view.open_or_glide(target_x, now);
 
     let ids = client
@@ -2022,6 +2383,7 @@ fn handle_bar_hover(
         pointer_pos: None,
         pointer_inside: false,
         frame_pending: false,
+        closing: false,
         close_at: None,
         capture_jobs: Vec::new(),
     };
@@ -2033,64 +2395,161 @@ fn handle_bar_hover(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn toggle_monitor_popup(
+fn handle_bar_monitor_hover(
+    bar_idx: usize,
+    hit: Option<HitId>,
+    now: Instant,
+    config: &ShellConfig,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
     monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    collector: &mut TelemetryCollector,
+    dbus: &DbusRuntime,
+    next_sample_at: &mut Instant,
+    bars: &mut [BarSurface],
+    bars_dirty: &mut bool,
+) -> Result<(), String> {
+    let over_stats = hit.is_some_and(|id| bars[bar_idx].view.is_stats_hit(id));
+    if over_stats && polkit_modal.is_none() {
+        let was_hovered_pill = monitor_hover.hovered_pill;
+        monitor_hover.on_enter_pill();
+        if !was_hovered_pill {
+            let pinned = monitor_hover.pinned;
+            let target_output = Some((bars[bar_idx].output_id, bars[bar_idx].output_name.clone()));
+            open_monitor_popup(
+                monitor_popup,
+                monitor_hover,
+                control_center,
+                preview_popup,
+                tray_menu_popup,
+                pending_tray_menu_anchor,
+                backdrop,
+                polkit_modal,
+                collector,
+                client,
+                gpu,
+                config,
+                dbus,
+                target_output,
+                next_sample_at,
+                bars,
+                bars_dirty,
+                pinned,
+                now,
+            )?;
+        }
+    } else if monitor_hover.hovered_pill {
+        monitor_hover.on_leave_pill(monitor_popup.as_ref().is_some_and(|m| !m.closing), now);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_monitor_popup(
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    control_center: &mut Option<ControlCenterSurface>,
+    preview_popup: &mut Option<PreviewSurface>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
     collector: &mut TelemetryCollector,
     client: &mut WaylandClient,
+    mut gpu: Option<&mut GpuState>,
     config: &ShellConfig,
     dbus: &DbusRuntime,
     target_output: Option<(u32, Option<String>)>,
     next_sample_at: &mut Instant,
     bars: &mut [BarSurface],
     bars_dirty: &mut bool,
+    pinned: bool,
+    now: Instant,
 ) -> Result<(), String> {
-    if monitor_popup.is_some() {
-        close_monitor_popup(monitor_popup, backdrop, collector, client);
+    if polkit_modal.is_some() {
         return Ok(());
     }
 
-    close_preview_popup(preview_popup, client);
-    close_control_center(control_center, backdrop, client);
-    close_tray_menu_popup(tray_menu_popup, backdrop, client, dbus, pending_tray_menu_anchor, true);
+    if preview_popup.is_some() {
+        request_close_preview(preview_popup, client, gpu.as_deref_mut(), config, now)?;
+    }
+    close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
+    close_tray_menu_popup(
+        tray_menu_popup,
+        backdrop,
+        polkit_modal,
+        control_center,
+        client,
+        dbus,
+        pending_tray_menu_anchor,
+        true,
+    );
 
     let (output_id, output_name) = match target_output {
         Some((id, name)) => (Some(id), name),
         None => (None, None),
     };
 
-    backdrop
-        .open(client, output_id)
-        .map_err(|e| format!("open monitor backdrop: {e}"))?;
+    if monitor_popup
+        .as_ref()
+        .is_some_and(|m| m.output_id != output_id)
+    {
+        close_monitor_popup(monitor_popup, monitor_hover, collector, client);
+    }
+
+    if let Some(monitor) = monitor_popup.as_mut() {
+        let was_closing = monitor.closing;
+        let pin_changed = monitor_hover.pinned != pinned;
+        monitor_hover.grace = None;
+        monitor_hover.pinned = pinned;
+        monitor.closing = false;
+        monitor.view.set_pinned(pinned);
+        monitor.view.set_open(true, config.animations.style, now);
+        collector.set_full_mode(true);
+        if was_closing || pin_changed {
+            if let Some((w, h)) = monitor.configured {
+                present_monitor(
+                    client,
+                    gpu,
+                    monitor,
+                    config,
+                    collector,
+                    None,
+                    w,
+                    h,
+                    monitor.view.has_active_animations(),
+                )?;
+            }
+        }
+        return Ok(());
+    }
 
     let (_, anchor, top_margin, bottom_margin) =
         notification_anchor_and_margins(config, output_name.as_deref());
     let margin_gap = NOTIF_MARGIN_GAP;
 
-    let ids = match client.create_layer_surface(
-        output_id,
-        zwlr_layer_shell_v1::LAYER_OVERLAY,
-        "tema-shell-monitor",
-        BENTO_LOGICAL_W,
-        BENTO_LOGICAL_H,
-        anchor,
-        0,
-        zwlr_layer_surface_v1::KB_NONE,
-    ) {
-        Ok(ids) => ids,
-        Err(err) => {
-            backdrop.close(client);
-            return Err(format!("create_layer_surface monitor: {err}"));
-        }
-    };
+    let ids = client
+        .create_layer_surface(
+            output_id,
+            zwlr_layer_shell_v1::LAYER_OVERLAY,
+            "tema-shell-monitor",
+            BENTO_LOGICAL_W,
+            BENTO_LOGICAL_H,
+            anchor,
+            0,
+            zwlr_layer_surface_v1::KB_NONE,
+        )
+        .map_err(|e| format!("create_layer_surface monitor: {e}"))?;
 
     client.set_layer_margins(ids.layer_surface_id, top_margin, margin_gap, bottom_margin, 0);
 
-    let now = Instant::now();
     collector.set_full_mode(true);
     collector.sample(now);
     *next_sample_at = now + Duration::from_millis(stats_interval_ms(config));
@@ -2100,25 +2559,37 @@ fn toggle_monitor_popup(
     }
     *bars_dirty = true;
 
+    let initial_scale_120 = output_id
+        .and_then(|id| bars.iter().find(|b| b.output_id == id))
+        .map(|b| b.scale_120)
+        .unwrap_or(120);
     let swapchain = DmabufSwapchain::new();
     let swapchain_generation = swapchain.generation();
+    let mut view = BentoMonitorView::new();
+    view.set_pinned(pinned);
+    view.set_open(true, config.animations.style, now);
+    monitor_hover.grace = None;
+    monitor_hover.pinned = pinned;
+
     *monitor_popup = Some(MonitorSurface {
         output_id,
         ids,
         configured: None,
-        scale_120: 120,
+        scale_120: initial_scale_120,
         shm_buffers: Vec::new(),
         targets: Vec::new(),
         swapchain,
         swapchain_generation,
-        view: BentoMonitorView::new(),
+        view,
         pointer_enter_serial: None,
         last_cursor_shape: None,
         pointer_pos: None,
+        frame_pending: false,
+        closing: false,
     });
 
     log::info!(
-        "opened Bento system monitor on output={:?} ({:?}) {}x{}",
+        "opened Bento system monitor on output={:?} ({:?}) {}x{} pinned={pinned}",
         output_id,
         output_name,
         BENTO_LOGICAL_W,
@@ -2129,30 +2600,155 @@ fn toggle_monitor_popup(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn toggle_control_center(
-    control_center: &mut Option<ControlCenterSurface>,
+fn toggle_monitor_popup(
     monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
     backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
     collector: &mut TelemetryCollector,
     client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
     config: &ShellConfig,
     dbus: &DbusRuntime,
+    target_output: Option<(u32, Option<String>)>,
+    next_sample_at: &mut Instant,
+    bars: &mut [BarSurface],
+    bars_dirty: &mut bool,
+    now: Instant,
+) -> Result<(), String> {
+    if monitor_popup.as_ref().is_some_and(|m| !m.closing) {
+        monitor_hover.grace = None;
+        monitor_hover.pinned = !monitor_hover.pinned;
+        if monitor_hover.pinned {
+            let monitor = monitor_popup.as_mut().expect("checked");
+            monitor.view.set_pinned(true);
+            if let Some((w, h)) = monitor.configured {
+                present_monitor(
+                    client,
+                    gpu,
+                    monitor,
+                    config,
+                    collector,
+                    None,
+                    w,
+                    h,
+                    monitor.view.has_active_animations(),
+                )?;
+            }
+        } else {
+            request_close_monitor(
+                monitor_popup,
+                monitor_hover,
+                collector,
+                client,
+                gpu,
+                config,
+                now,
+            )?;
+        }
+        return Ok(());
+    }
+
+    open_monitor_popup(
+        monitor_popup,
+        monitor_hover,
+        control_center,
+        preview_popup,
+        tray_menu_popup,
+        pending_tray_menu_anchor,
+        backdrop,
+        polkit_modal,
+        collector,
+        client,
+        gpu,
+        config,
+        dbus,
+        target_output,
+        next_sample_at,
+        bars,
+        bars_dirty,
+        true,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toggle_control_center(
+    control_center: &mut Option<ControlCenterSurface>,
+    monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
+    preview_popup: &mut Option<PreviewSurface>,
+    tray_menu_popup: &mut Option<TrayMenuSurface>,
+    pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
+    backdrop: &mut PopupBackdrop,
+    polkit_modal: &Option<PolkitModalSurface>,
+    collector: &mut TelemetryCollector,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    audio: &tema_shell::audio::AudioState,
+    dbus: &DbusRuntime,
+    dbus_snap: &tema_shell::dbus::DbusSnapshot,
+    tema: &TemaState,
     bars: &[BarSurface],
     target_output: Option<(u32, Option<String>)>,
+    now: Instant,
 ) -> Result<(), String> {
-    if control_center.is_some() {
-        close_control_center(control_center, backdrop, client);
-        return Ok(());
+    if control_center.as_ref().is_some_and(|cc| !cc.closing) {
+        return request_close_control_center(
+            control_center,
+            backdrop,
+            polkit_modal,
+            tray_menu_popup,
+            client,
+            gpu,
+            config,
+            audio,
+            dbus_snap,
+            tema,
+            now,
+        );
     }
 
     close_preview_popup(preview_popup, client);
     if monitor_popup.is_some() {
-        close_monitor_popup(monitor_popup, backdrop, collector, client);
+        close_monitor_popup(monitor_popup, monitor_hover, collector, client);
     }
-    close_tray_menu_popup(tray_menu_popup, backdrop, client, dbus, pending_tray_menu_anchor, true);
+    close_tray_menu_popup(
+        tray_menu_popup,
+        backdrop,
+        polkit_modal,
+        control_center,
+        client,
+        dbus,
+        pending_tray_menu_anchor,
+        true,
+    );
+
+    if let Some(cc) = control_center.as_mut() {
+        cc.closing = false;
+        cc.view.set_open(true, config.animations.style, now);
+        if let Some((w, h)) = cc.configured {
+            present_control_center(
+                client,
+                gpu,
+                cc,
+                config,
+                audio,
+                dbus_snap,
+                tema,
+                None,
+                w,
+                h,
+                cc.view.has_active_animations(),
+            )?;
+        }
+        return Ok(());
+    }
 
     dbus.send_system(SystemCommand::RefreshBrightness);
     dbus.send_network(NetworkCommand::Refresh);
@@ -2183,7 +2779,13 @@ fn toggle_control_center(
     ) {
         Ok(ids) => ids,
         Err(err) => {
-            backdrop.close(client);
+            close_backdrop_if_unused(
+                backdrop,
+                polkit_modal,
+                control_center,
+                tray_menu_popup,
+                client,
+            );
             return Err(format!("create_layer_surface control center: {err}"));
         }
     };
@@ -2196,6 +2798,8 @@ fn toggle_control_center(
         .unwrap_or(120);
     let swapchain = DmabufSwapchain::new();
     let swapchain_generation = swapchain.generation();
+    let mut view = ControlCenterView::new();
+    view.set_open(true, config.animations.style, now);
     *control_center = Some(ControlCenterSurface {
         output_id,
         output_name: output_name.clone(),
@@ -2207,10 +2811,12 @@ fn toggle_control_center(
         targets: Vec::new(),
         swapchain,
         swapchain_generation,
-        view: ControlCenterView::new(),
+        view,
         pointer_enter_serial: None,
         last_cursor_shape: None,
         pointer_pos: None,
+        frame_pending: false,
+        closing: false,
     });
 
     log::info!(
@@ -2233,6 +2839,7 @@ fn present_tray_menu(
     serial: Option<u32>,
     logical_w: u32,
     logical_h: u32,
+    request_frame: bool,
 ) -> Result<(), String> {
     let logical_w = logical_w.max(1);
     let logical_h = logical_h.max(1);
@@ -2272,6 +2879,11 @@ fn present_tray_menu(
         );
         gpu.renderer.end_frame();
 
+        if request_frame && !menu.frame_pending {
+            client.request_frame(menu.ids.surface_id);
+            menu.frame_pending = true;
+        }
+
         let wl_buffer_id = menu.swapchain.slot(slot_idx).wl_buffer_id;
         client.present_buffer(
             &menu.ids,
@@ -2283,6 +2895,10 @@ fn present_tray_menu(
             phys_h,
         );
     } else {
+        if request_frame && !menu.frame_pending {
+            client.request_frame(menu.ids.surface_id);
+            menu.frame_pending = true;
+        }
         let buf = client
             .ack_and_present_solid(
                 &menu.ids,
@@ -2339,6 +2955,7 @@ fn sync_open_tray_menu(
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     pending_anchor: &mut Option<TrayMenuAnchor>,
     monitor_popup: &mut Option<MonitorSurface>,
+    monitor_hover: &mut MonitorHoverState,
     control_center: &mut Option<ControlCenterSurface>,
     preview_popup: &mut Option<PreviewSurface>,
     backdrop: &mut PopupBackdrop,
@@ -2348,17 +2965,31 @@ fn sync_open_tray_menu(
     config: &ShellConfig,
     bars: &[BarSurface],
     dbus: &DbusRuntime,
+    now: Instant,
 ) -> Result<(), String> {
     if polkit_modal.is_some() {
         return Ok(());
     }
     let Some(open_menu) = open_menu else {
-        close_tray_menu_popup(tray_menu_popup, backdrop, client, dbus, pending_anchor, false);
-        return Ok(());
+        return request_close_tray_menu(
+            tray_menu_popup,
+            backdrop,
+            polkit_modal,
+            control_center,
+            client,
+            gpu,
+            config,
+            dbus,
+            pending_anchor,
+            false,
+            now,
+        );
     };
 
     if let Some(menu) = tray_menu_popup.as_mut() {
         if menu.bus_name == open_menu.bus_name && menu.menu_path == open_menu.menu_path {
+            menu.closing = false;
+            menu.view.set_open(true, config.animations.style, now);
             menu.items = open_menu.items;
             let (popup_w, popup_h) = TrayMenuView::preferred_size(&menu.items);
             if menu.logical_size != (popup_w, popup_h) {
@@ -2370,17 +3001,35 @@ fn sync_open_tray_menu(
                 apply_tray_menu_margins(menu, client);
             }
             if let Some((w, h)) = menu.configured {
-                present_tray_menu(client, gpu.as_deref_mut(), menu, config, None, w, h)?;
+                present_tray_menu(
+                    client,
+                    gpu.as_deref_mut(),
+                    menu,
+                    config,
+                    None,
+                    w,
+                    h,
+                    menu.view.has_active_animations(),
+                )?;
             }
             return Ok(());
         }
     }
 
-    close_tray_menu_popup(tray_menu_popup, backdrop, client, dbus, &mut None, false);
+    close_tray_menu_popup(
+        tray_menu_popup,
+        backdrop,
+        polkit_modal,
+        control_center,
+        client,
+        dbus,
+        &mut None,
+        false,
+    );
     close_preview_popup(preview_popup, client);
-    close_control_center(control_center, backdrop, client);
+    close_control_center(control_center, backdrop, polkit_modal, tray_menu_popup, client);
     if monitor_popup.is_some() {
-        close_monitor_popup(monitor_popup, backdrop, collector, client);
+        close_monitor_popup(monitor_popup, monitor_hover, collector, client);
     }
 
     let anchor = pending_anchor
@@ -2431,7 +3080,13 @@ fn sync_open_tray_menu(
     ) {
         Ok(ids) => ids,
         Err(err) => {
-            backdrop.close(client);
+            close_backdrop_if_unused(
+                backdrop,
+                polkit_modal,
+                control_center,
+                tray_menu_popup,
+                client,
+            );
             return Err(format!("create_layer_surface tray menu: {err}"));
         }
     };
@@ -2445,6 +3100,8 @@ fn sync_open_tray_menu(
         .find(|b| b.output_id == anchor.output_id)
         .map(|b| b.scale_120)
         .unwrap_or(120);
+    let mut view = TrayMenuView::new();
+    view.set_open(true, config.animations.style, now);
 
     *tray_menu_popup = Some(TrayMenuSurface {
         output_id: anchor.output_id,
@@ -2463,11 +3120,13 @@ fn sync_open_tray_menu(
         targets: Vec::new(),
         swapchain,
         swapchain_generation,
-        view: TrayMenuView::new(),
+        view,
         items: open_menu.items,
         pointer_enter_serial: None,
         last_cursor_shape: None,
         pointer_pos: None,
+        frame_pending: false,
+        closing: false,
     });
 
     Ok(())
@@ -2484,6 +3143,7 @@ fn reload_config(
     preview_popup: &mut Option<PreviewSurface>,
     tray_menu_popup: &mut Option<TrayMenuSurface>,
     control_center: &mut Option<ControlCenterSurface>,
+    polkit_modal: &Option<PolkitModalSurface>,
     backdrop: &mut PopupBackdrop,
     dbus: &DbusRuntime,
     pending_tray_menu_anchor: &mut Option<TrayMenuAnchor>,
@@ -2552,6 +3212,7 @@ fn reload_config(
                         }
                     }
                     preview.card_width = card_width;
+                    preview.view.set_animation_style(config.animations.style);
                     let (popup_w, popup_h) =
                         WorkspacePreviewView::preferred_size(preview.cards.len(), card_width);
                     if preview.logical_size != (popup_w, popup_h) {
@@ -2582,6 +3243,8 @@ fn reload_config(
                     close_tray_menu_popup(
                         tray_menu_popup,
                         backdrop,
+                        polkit_modal,
+                        control_center,
                         client,
                         dbus,
                         pending_tray_menu_anchor,
@@ -2591,7 +3254,16 @@ fn reload_config(
                     menu.bar_height = bar_cfg.height;
                     apply_tray_menu_margins(menu, client);
                     if let Some((w, h)) = menu.configured {
-                        present_tray_menu(client, gpu.as_deref_mut(), menu, config, None, w, h)?;
+                        present_tray_menu(
+                            client,
+                            gpu.as_deref_mut(),
+                            menu,
+                            config,
+                            None,
+                            w,
+                            h,
+                            menu.view.has_active_animations(),
+                        )?;
                     }
                 }
             }
@@ -2618,17 +3290,26 @@ fn reload_config(
                         0,
                     );
                     if let Some((w, h)) = notif.configured {
+                        let closing = dbus_snap.notifications.dnd
+                            || dbus_snap.notifications.active.is_empty();
+                        let toasts = if !closing {
+                            dbus_snap.notifications.active.clone()
+                        } else {
+                            notif.last_toasts.clone()
+                        };
+                        let expiring =
+                            !closing && has_expiring_visible_toast(&dbus_snap.notifications);
                         present_notifications(
                             client,
                             gpu.as_deref_mut(),
                             notif,
                             config,
-                            &dbus_snap.notifications.active,
+                            &toasts,
                             Instant::now(),
                             None,
                             w,
                             h,
-                            has_expiring_visible_toast(&dbus_snap.notifications),
+                            expiring || notif.view.has_active_animations(),
                         )?;
                     }
                 }
@@ -2637,7 +3318,13 @@ fn reload_config(
                 let (bar_position, _, top_margin, bottom_margin) =
                     notification_anchor_and_margins(config, cc.output_name.as_deref());
                 if bar_position != cc.bar_position {
-                    close_control_center(control_center, backdrop, client);
+                    close_control_center(
+                        control_center,
+                        backdrop,
+                        polkit_modal,
+                        tray_menu_popup,
+                        client,
+                    );
                 } else {
                     client.set_layer_margins(
                         cc.ids.layer_surface_id,
@@ -2659,6 +3346,7 @@ fn reload_config(
                             None,
                             w,
                             h,
+                            cc.view.has_active_animations(),
                         )?;
                     }
                 }
@@ -2716,6 +3404,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut bars = Vec::new();
     let mut backdrop = PopupBackdrop::new();
     let mut monitor_popup: Option<MonitorSurface> = None;
+    let mut monitor_hover = MonitorHoverState::default();
     let mut control_center: Option<ControlCenterSurface> = None;
     let mut preview_popup: Option<PreviewSurface> = None;
     let mut tray_menu_popup: Option<TrayMenuSurface> = None;
@@ -2799,6 +3488,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         if let Some(close_at) = preview_popup.as_ref().and_then(|p| p.close_at) {
             timeout_ms = timeout_ms.min(ms_until_deadline(close_at, now));
         }
+        if let Some(deadline) = monitor_hover.grace {
+            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+        }
         if let Some(expiry) = dbus_snap.notifications.next_expiry(&pending_expired) {
             timeout_ms = timeout_ms.min(ms_until_deadline(expiry, now));
         }
@@ -2881,6 +3573,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         None,
                         w,
                         h,
+                        cc.view.has_active_animations(),
                     )?;
                 }
             }
@@ -2909,6 +3602,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         None,
                         w,
                         h,
+                        monitor.view.has_active_animations(),
                     )?;
                 }
             }
@@ -2967,7 +3661,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     {
                         close_monitor_popup(
                             &mut monitor_popup,
-                            &mut backdrop,
+                            &mut monitor_hover,
                             &mut collector,
                             &mut client,
                         );
@@ -2976,7 +3670,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .as_ref()
                         .is_some_and(|cc| cc.output_id == Some(wl_output_id))
                     {
-                        close_control_center(&mut control_center, &mut backdrop, &mut client);
+                        close_control_center(
+                            &mut control_center,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &tray_menu_popup,
+                            &mut client,
+                        );
                     }
                     if preview_popup
                         .as_ref()
@@ -2991,6 +3691,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         close_tray_menu_popup(
                             &mut tray_menu_popup,
                             &mut backdrop,
+                            &polkit_modal,
+                            &control_center,
                             &mut client,
                             &dbus,
                             &mut pending_tray_menu_anchor,
@@ -3078,16 +3780,27 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         let w = if width == 0 { BENTO_LOGICAL_W } else { width };
                         let h = if height == 0 { BENTO_LOGICAL_H } else { height };
                         monitor.configured = Some((w, h));
-                        present_monitor(
-                            &mut client,
-                            gpu.as_mut(),
-                            monitor,
-                            &config,
-                            &collector,
-                            Some(serial),
-                            w,
-                            h,
-                        )?;
+                        monitor.view.step_animations(Instant::now());
+                        if monitor.view.is_fully_closed() {
+                            close_monitor_popup(
+                                &mut monitor_popup,
+                                &mut monitor_hover,
+                                &mut collector,
+                                &mut client,
+                            );
+                        } else {
+                            present_monitor(
+                                &mut client,
+                                gpu.as_mut(),
+                                monitor,
+                                &config,
+                                &collector,
+                                Some(serial),
+                                w,
+                                h,
+                                monitor.view.has_active_animations(),
+                            )?;
+                        }
                     } else if let Some(cc) = control_center
                         .as_mut()
                         .filter(|c| c.ids.surface_id == surface_id)
@@ -3095,19 +3808,31 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         let w = if width == 0 { CC_LOGICAL_W } else { width };
                         let h = if height == 0 { CC_LOGICAL_H } else { height };
                         cc.configured = Some((w, h));
-                        let audio_state = audio.state();
-                        present_control_center(
-                            &mut client,
-                            gpu.as_mut(),
-                            cc,
-                            &config,
-                            &audio_state,
-                            &dbus_snap,
-                            tema_ipc.state(),
-                            Some(serial),
-                            w,
-                            h,
-                        )?;
+                        cc.view.step_animations(Instant::now());
+                        if cc.view.is_fully_closed() {
+                            close_control_center(
+                                &mut control_center,
+                                &mut backdrop,
+                                &polkit_modal,
+                                &tray_menu_popup,
+                                &mut client,
+                            );
+                        } else {
+                            let audio_state = audio.state();
+                            present_control_center(
+                                &mut client,
+                                gpu.as_mut(),
+                                cc,
+                                &config,
+                                &audio_state,
+                                &dbus_snap,
+                                tema_ipc.state(),
+                                Some(serial),
+                                w,
+                                h,
+                                cc.view.has_active_animations(),
+                            )?;
+                        }
                     } else if let Some(menu) = tray_menu_popup
                         .as_mut()
                         .filter(|m| m.ids.surface_id == surface_id)
@@ -3115,15 +3840,30 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         let w = if width == 0 { menu.logical_size.0 } else { width };
                         let h = if height == 0 { menu.logical_size.1 } else { height };
                         menu.configured = Some((w, h));
-                        present_tray_menu(
-                            &mut client,
-                            gpu.as_mut(),
-                            menu,
-                            &config,
-                            Some(serial),
-                            w,
-                            h,
-                        )?;
+                        menu.view.step_animations(Instant::now());
+                        if menu.view.is_fully_closed() {
+                            close_tray_menu_popup(
+                                &mut tray_menu_popup,
+                                &mut backdrop,
+                                &polkit_modal,
+                                &control_center,
+                                &mut client,
+                                &dbus,
+                                &mut pending_tray_menu_anchor,
+                                false,
+                            );
+                        } else {
+                            present_tray_menu(
+                                &mut client,
+                                gpu.as_mut(),
+                                menu,
+                                &config,
+                                Some(serial),
+                                w,
+                                h,
+                                menu.view.has_active_animations(),
+                            )?;
+                        }
                     } else if let Some(preview) = preview_popup
                         .as_mut()
                         .filter(|p| p.ids.surface_id == surface_id)
@@ -3132,17 +3872,21 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         let h = if height == 0 { preview.logical_size.1 } else { height };
                         preview.configured = Some((w, h));
                         preview.view.step_animations(Instant::now());
-                        sync_preview_margins(preview, &mut client);
-                        present_preview(
-                            &mut client,
-                            gpu.as_mut(),
-                            preview,
-                            &config,
-                            Some(serial),
-                            w,
-                            h,
-                            preview.view.has_active_animations(),
-                        )?;
+                        if preview.view.is_fully_closed() {
+                            close_preview_popup(&mut preview_popup, &mut client);
+                        } else {
+                            sync_preview_margins(preview, &mut client);
+                            present_preview(
+                                &mut client,
+                                gpu.as_mut(),
+                                preview,
+                                &config,
+                                Some(serial),
+                                w,
+                                h,
+                                preview.view.has_active_animations(),
+                            )?;
+                        }
                     } else if let Some(notif) = notif_surface
                         .as_mut()
                         .filter(|n| n.ids.surface_id == surface_id)
@@ -3150,18 +3894,34 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         let w = if width == 0 { notif.logical_size.0 } else { width };
                         let h = if height == 0 { notif.logical_size.1 } else { height };
                         notif.configured = Some((w, h));
-                        present_notifications(
-                            &mut client,
-                            gpu.as_mut(),
-                            notif,
-                            &config,
-                            &dbus_snap.notifications.active,
-                            Instant::now(),
-                            Some(serial),
-                            w,
-                            h,
-                            has_expiring_visible_toast(&dbus_snap.notifications),
-                        )?;
+                        let cfg_now = Instant::now();
+                        notif.view.step_animations(cfg_now);
+                        let closing = dbus_snap.notifications.dnd
+                            || dbus_snap.notifications.active.is_empty();
+                        if closing && notif.view.is_fully_closed() {
+                            close_notification_surface(&mut notif_surface, &mut client);
+                        } else {
+                            let toasts = if !closing {
+                                notif.last_toasts = dbus_snap.notifications.active.clone();
+                                dbus_snap.notifications.active.clone()
+                            } else {
+                                notif.last_toasts.clone()
+                            };
+                            let expiring =
+                                !closing && has_expiring_visible_toast(&dbus_snap.notifications);
+                            present_notifications(
+                                &mut client,
+                                gpu.as_mut(),
+                                notif,
+                                &config,
+                                &toasts,
+                                cfg_now,
+                                Some(serial),
+                                w,
+                                h,
+                                expiring || notif.view.has_active_animations(),
+                            )?;
+                        }
                     } else if let Some(modal) = polkit_modal
                         .as_mut()
                         .filter(|m| m.ids.surface_id == surface_id)
@@ -3190,17 +3950,22 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             let cookie = modal.request.cookie.clone();
                             dbus.send_polkit(PolkitCommand::Cancel { cookie: cookie.clone() });
                             cancelled_polkit_cookie = Some(cookie);
-                            close_polkit_modal(&mut polkit_modal, &mut backdrop, &mut client);
+                            close_polkit_modal(
+                                &mut polkit_modal,
+                                &mut backdrop,
+                                &control_center,
+                                &tray_menu_popup,
+                                &mut client,
+                            );
                             continue;
                         }
                     }
                     if backdrop.surface_id() == Some(surface_id) {
                         close_backdrop_popups(
-                            &mut monitor_popup,
                             &mut control_center,
                             &mut tray_menu_popup,
                             &mut backdrop,
-                            &mut collector,
+                            &polkit_modal,
                             &mut client,
                             &dbus,
                             &mut pending_tray_menu_anchor,
@@ -3213,7 +3978,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     {
                         close_monitor_popup(
                             &mut monitor_popup,
-                            &mut backdrop,
+                            &mut monitor_hover,
                             &mut collector,
                             &mut client,
                         );
@@ -3223,7 +3988,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .as_ref()
                         .is_some_and(|cc| cc.ids.surface_id == surface_id)
                     {
-                        close_control_center(&mut control_center, &mut backdrop, &mut client);
+                        close_control_center(
+                            &mut control_center,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &tray_menu_popup,
+                            &mut client,
+                        );
                         continue;
                     }
                     if tray_menu_popup
@@ -3233,6 +4004,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         close_tray_menu_popup(
                             &mut tray_menu_popup,
                             &mut backdrop,
+                            &polkit_modal,
+                            &control_center,
                             &mut client,
                             &dbus,
                             &mut pending_tray_menu_anchor,
@@ -3317,6 +4090,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 None,
                                 w,
                                 h,
+                                monitor.view.has_active_animations(),
                             )?;
                         }
                     } else if let Some(cc) = control_center
@@ -3337,6 +4111,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 None,
                                 w,
                                 h,
+                                cc.view.has_active_animations(),
                             )?;
                         }
                     } else if let Some(menu) = tray_menu_popup
@@ -3353,6 +4128,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 None,
                                 w,
                                 h,
+                                menu.view.has_active_animations(),
                             )?;
                         }
                     } else if let Some(preview) = preview_popup
@@ -3378,17 +4154,26 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     {
                         notif.scale_120 = scale_120;
                         if let Some((w, h)) = notif.configured {
+                            let closing = dbus_snap.notifications.dnd
+                                || dbus_snap.notifications.active.is_empty();
+                            let toasts = if !closing {
+                                dbus_snap.notifications.active.clone()
+                            } else {
+                                notif.last_toasts.clone()
+                            };
+                            let expiring =
+                                !closing && has_expiring_visible_toast(&dbus_snap.notifications);
                             present_notifications(
                                 &mut client,
                                 gpu.as_mut(),
                                 notif,
                                 &config,
-                                &dbus_snap.notifications.active,
+                                &toasts,
                                 Instant::now(),
                                 None,
                                 w,
                                 h,
-                                has_expiring_visible_toast(&dbus_snap.notifications),
+                                expiring || notif.view.has_active_animations(),
                             )?;
                         }
                     } else if let Some(modal) = polkit_modal
@@ -3413,6 +4198,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 ShellEvent::BufferReleased { buffer_id } => {
                     let mut handled = false;
                     let mut released_bar_idx = None;
+                    let mut released_monitor = false;
+                    let mut released_cc = false;
+                    let mut released_menu = false;
                     let mut released_preview = false;
                     let mut released_notif = false;
                     let mut released_polkit = false;
@@ -3436,6 +4224,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             if let Some(monitor) = monitor_popup.as_mut() {
                                 if monitor.swapchain.mark_released(buffer_id) {
                                     handled = true;
+                                    released_monitor = true;
                                 }
                             }
                         }
@@ -3443,6 +4232,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             if let Some(cc) = control_center.as_mut() {
                                 if cc.swapchain.mark_released(buffer_id) {
                                     handled = true;
+                                    released_cc = true;
                                 }
                             }
                         }
@@ -3450,6 +4240,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             if let Some(menu) = tray_menu_popup.as_mut() {
                                 if menu.swapchain.mark_released(buffer_id) {
                                     handled = true;
+                                    released_menu = true;
                                 }
                             }
                         }
@@ -3517,6 +4308,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 monitor.shm_buffers.remove(pos);
                                 client.destroy_buffer(buffer_id);
                                 handled = true;
+                                released_monitor = true;
                             }
                         }
                     }
@@ -3530,6 +4322,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 cc.shm_buffers.remove(pos);
                                 client.destroy_buffer(buffer_id);
                                 handled = true;
+                                released_cc = true;
                             }
                         }
                     }
@@ -3543,6 +4336,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 menu.shm_buffers.remove(pos);
                                 client.destroy_buffer(buffer_id);
                                 handled = true;
+                                released_menu = true;
                             }
                         }
                     }
@@ -3610,24 +4404,138 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             }
                         }
                     }
+                    if released_monitor {
+                        if let Some(monitor) = monitor_popup.as_mut() {
+                            if (monitor.view.has_active_animations() || monitor.closing)
+                                && !monitor.frame_pending
+                            {
+                                let changed = monitor.view.step_animations(Instant::now());
+                                if monitor.view.is_fully_closed() {
+                                    close_monitor_popup(
+                                        &mut monitor_popup,
+                                        &mut monitor_hover,
+                                        &mut collector,
+                                        &mut client,
+                                    );
+                                } else {
+                                    let active = monitor.view.has_active_animations();
+                                    if changed || active {
+                                        if let Some((w, h)) = monitor.configured {
+                                            present_monitor(
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                monitor,
+                                                &config,
+                                                &collector,
+                                                None,
+                                                w,
+                                                h,
+                                                active,
+                                            )?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if released_cc {
+                        if let Some(cc) = control_center.as_mut() {
+                            if (cc.view.has_active_animations() || cc.closing) && !cc.frame_pending
+                            {
+                                let changed = cc.view.step_animations(Instant::now());
+                                if cc.view.is_fully_closed() {
+                                    close_control_center(
+                                        &mut control_center,
+                                        &mut backdrop,
+                                        &polkit_modal,
+                                        &tray_menu_popup,
+                                        &mut client,
+                                    );
+                                } else {
+                                    let active = cc.view.has_active_animations();
+                                    if changed || active {
+                                        if let Some((w, h)) = cc.configured {
+                                            let audio_state = audio.state();
+                                            present_control_center(
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                cc,
+                                                &config,
+                                                &audio_state,
+                                                &dbus_snap,
+                                                tema_ipc.state(),
+                                                None,
+                                                w,
+                                                h,
+                                                active,
+                                            )?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if released_menu {
+                        if let Some(menu) = tray_menu_popup.as_mut() {
+                            if (menu.view.has_active_animations() || menu.closing)
+                                && !menu.frame_pending
+                            {
+                                let changed = menu.view.step_animations(Instant::now());
+                                if menu.view.is_fully_closed() {
+                                    close_tray_menu_popup(
+                                        &mut tray_menu_popup,
+                                        &mut backdrop,
+                                        &polkit_modal,
+                                        &control_center,
+                                        &mut client,
+                                        &dbus,
+                                        &mut pending_tray_menu_anchor,
+                                        false,
+                                    );
+                                } else {
+                                    let active = menu.view.has_active_animations();
+                                    if changed || active {
+                                        if let Some((w, h)) = menu.configured {
+                                            present_tray_menu(
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                menu,
+                                                &config,
+                                                None,
+                                                w,
+                                                h,
+                                                active,
+                                            )?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if released_preview {
                         if let Some(preview) = preview_popup.as_mut() {
-                            if preview.view.has_active_animations() && !preview.frame_pending {
+                            if (preview.view.has_active_animations() || preview.closing)
+                                && !preview.frame_pending
+                            {
                                 let changed = preview.view.step_animations(Instant::now());
-                                let active = preview.view.has_active_animations();
-                                if changed || active {
-                                    sync_preview_margins(preview, &mut client);
-                                    if let Some((w, h)) = preview.configured {
-                                        present_preview(
-                                            &mut client,
-                                            gpu.as_mut(),
-                                            preview,
-                                            &config,
-                                            None,
-                                            w,
-                                            h,
-                                            active,
-                                        )?;
+                                if preview.view.is_fully_closed() {
+                                    close_preview_popup(&mut preview_popup, &mut client);
+                                } else {
+                                    let active = preview.view.has_active_animations();
+                                    if changed || active {
+                                        sync_preview_margins(preview, &mut client);
+                                        if let Some((w, h)) = preview.configured {
+                                            present_preview(
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                preview,
+                                                &config,
+                                                None,
+                                                w,
+                                                h,
+                                                active,
+                                            )?;
+                                        }
                                     }
                                 }
                             }
@@ -3635,23 +4543,38 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     }
                     if released_notif {
                         if let Some(notif) = notif_surface.as_mut() {
-                            if !dbus_snap.notifications.dnd
-                                && has_expiring_visible_toast(&dbus_snap.notifications)
-                                && !notif.frame_pending
-                            {
-                                if let Some((w, h)) = notif.configured {
-                                    present_notifications(
-                                        &mut client,
-                                        gpu.as_mut(),
-                                        notif,
-                                        &config,
-                                        &dbus_snap.notifications.active,
-                                        Instant::now(),
-                                        None,
-                                        w,
-                                        h,
-                                        true,
-                                    )?;
+                            if !notif.frame_pending {
+                                let release_now = Instant::now();
+                                let anim_changed = notif.view.step_animations(release_now);
+                                if notif.view.is_fully_closed() {
+                                    close_notification_surface(&mut notif_surface, &mut client);
+                                } else {
+                                    let anim_active = notif.view.has_active_animations();
+                                    let closing = dbus_snap.notifications.dnd
+                                        || dbus_snap.notifications.active.is_empty();
+                                    let expiring = !closing
+                                        && has_expiring_visible_toast(&dbus_snap.notifications);
+                                    if anim_changed || anim_active || expiring {
+                                        if let Some((w, h)) = notif.configured {
+                                            let toasts = if !closing {
+                                                dbus_snap.notifications.active.clone()
+                                            } else {
+                                                notif.last_toasts.clone()
+                                            };
+                                            present_notifications(
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                notif,
+                                                &config,
+                                                &toasts,
+                                                release_now,
+                                                None,
+                                                w,
+                                                h,
+                                                anim_active || expiring,
+                                            )?;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -3729,10 +4652,52 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             gpu.as_mut(),
                             &mut preview_popup,
                         )?;
+                        handle_bar_monitor_hover(
+                            bar_idx,
+                            hit,
+                            enter_now,
+                            &config,
+                            &mut client,
+                            gpu.as_mut(),
+                            &mut monitor_popup,
+                            &mut monitor_hover,
+                            &mut control_center,
+                            &mut preview_popup,
+                            &mut tray_menu_popup,
+                            &mut pending_tray_menu_anchor,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &mut collector,
+                            &dbus,
+                            &mut next_sample_at,
+                            &mut bars,
+                            &mut bars_dirty,
+                        )?;
                     } else if let Some(monitor) = monitor_popup
                         .as_mut()
                         .filter(|m| m.ids.surface_id == surface_id)
                     {
+                        let enter_now = Instant::now();
+                        monitor_hover.on_enter_popup();
+                        if monitor.closing && !monitor_hover.pinned {
+                            monitor.closing = false;
+                            monitor
+                                .view
+                                .set_open(true, config.animations.style, enter_now);
+                            if let Some((w, h)) = monitor.configured {
+                                present_monitor(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    monitor,
+                                    &config,
+                                    &collector,
+                                    None,
+                                    w,
+                                    h,
+                                    monitor.view.has_active_animations(),
+                                )?;
+                            }
+                        }
                         monitor.pointer_enter_serial = Some(serial);
                         monitor.pointer_pos = Some((x, y));
                         let scale = effective_scale(&monitor.ids, monitor.scale_120);
@@ -3787,6 +4752,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     None,
                                     w,
                                     h,
+                                    menu.view.has_active_animations(),
                                 )?;
                             }
                         }
@@ -3796,6 +4762,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     {
                         preview.pointer_inside = true;
                         preview.close_at = None;
+                        if preview.closing {
+                            preview.closing = false;
+                            preview
+                                .view
+                                .set_open(true, config.animations.style, Instant::now());
+                            if let Some((w, h)) = preview.configured {
+                                present_preview(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    preview,
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    preview.view.has_active_animations(),
+                                )?;
+                            }
+                        }
                         preview.pointer_enter_serial = Some(serial);
                         preview.pointer_pos = Some((x, y));
                         let scale = effective_scale(&preview.ids, preview.scale_120);
@@ -3869,12 +4853,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             }
                         }
                         if let Some(preview) = preview_popup.as_mut() {
-                            if !preview.pointer_inside {
+                            if !preview.pointer_inside && !preview.closing {
                                 preview
                                     .close_at
                                     .get_or_insert(leave_now + PREVIEW_GRACE_DURATION);
                             }
                         }
+                        monitor_hover.on_leave_pill(
+                            monitor_popup.as_ref().is_some_and(|m| !m.closing),
+                            leave_now,
+                        );
                     } else if let Some(monitor) = monitor_popup
                         .as_mut()
                         .filter(|m| m.ids.surface_id == surface_id)
@@ -3882,6 +4870,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         monitor.pointer_enter_serial = None;
                         monitor.last_cursor_shape = None;
                         monitor.pointer_pos = None;
+                        monitor_hover.on_leave_popup(!monitor.closing, leave_now);
                     } else if let Some(cc) = control_center
                         .as_mut()
                         .filter(|c| c.ids.surface_id == surface_id)
@@ -3906,6 +4895,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     None,
                                     w,
                                     h,
+                                    menu.view.has_active_animations(),
                                 )?;
                             }
                         }
@@ -3917,9 +4907,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         preview.pointer_enter_serial = None;
                         preview.last_cursor_shape = None;
                         preview.pointer_pos = None;
-                        preview
-                            .close_at
-                            .get_or_insert(leave_now + PREVIEW_GRACE_DURATION);
+                        if !preview.closing {
+                            preview
+                                .close_at
+                                .get_or_insert(leave_now + PREVIEW_GRACE_DURATION);
+                        }
                     } else if let Some(notif) = notif_surface
                         .as_mut()
                         .filter(|n| n.ids.surface_id == surface_id)
@@ -3979,6 +4971,27 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut client,
                             gpu.as_mut(),
                             &mut preview_popup,
+                        )?;
+                        handle_bar_monitor_hover(
+                            bar_idx,
+                            hit,
+                            motion_now,
+                            &config,
+                            &mut client,
+                            gpu.as_mut(),
+                            &mut monitor_popup,
+                            &mut monitor_hover,
+                            &mut control_center,
+                            &mut preview_popup,
+                            &mut tray_menu_popup,
+                            &mut pending_tray_menu_anchor,
+                            &mut backdrop,
+                            &polkit_modal,
+                            &mut collector,
+                            &dbus,
+                            &mut next_sample_at,
+                            &mut bars,
+                            &mut bars_dirty,
                         )?;
                     } else if let Some(monitor) = monitor_popup
                         .as_mut()
@@ -4047,6 +5060,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     None,
                                     w,
                                     h,
+                                    menu.view.has_active_animations(),
                                 )?;
                             }
                         }
@@ -4120,18 +5134,30 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             let cookie = modal.request.cookie.clone();
                             dbus.send_polkit(PolkitCommand::Cancel { cookie: cookie.clone() });
                             cancelled_polkit_cookie = Some(cookie);
-                            close_polkit_modal(&mut polkit_modal, &mut backdrop, &mut client);
+                            close_polkit_modal(
+                                &mut polkit_modal,
+                                &mut backdrop,
+                                &control_center,
+                                &tray_menu_popup,
+                                &mut client,
+                            );
                         } else {
-                            close_backdrop_popups(
-                                &mut monitor_popup,
+                            let audio_state = audio.state();
+                            request_close_backdrop_popups(
                                 &mut control_center,
                                 &mut tray_menu_popup,
                                 &mut backdrop,
-                                &mut collector,
+                                &polkit_modal,
                                 &mut client,
+                                gpu.as_mut(),
+                                &config,
+                                &audio_state,
                                 &dbus,
+                                &dbus_snap,
+                                tema_ipc.state(),
                                 &mut pending_tray_menu_anchor,
-                            );
+                                Instant::now(),
+                            )?;
                         }
                     } else if pressed {
                         if let Some(modal) = polkit_modal
@@ -4154,6 +5180,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             close_polkit_modal(
                                                 &mut polkit_modal,
                                                 &mut backdrop,
+                                                &control_center,
+                                                &tray_menu_popup,
                                                 &mut client,
                                             );
                                         }
@@ -4190,39 +5218,77 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             .as_mut()
                             .filter(|m| m.ids.surface_id == surface_id)
                         {
-                            if button == wl_pointer::BTN_LEFT {
+                            if button == wl_pointer::BTN_LEFT && !monitor.closing {
                                 if let Some((x, y)) = monitor.pointer_pos {
                                     let scale = effective_scale(&monitor.ids, monitor.scale_120);
                                     if let Some(action) = monitor
                                         .view
                                         .hit_test((x as f32) * scale, (y as f32) * scale)
                                     {
-                                        let sort = match action {
-                                            MonitorAction::SortCpu => ProcessSort::Cpu,
-                                            MonitorAction::SortRam => ProcessSort::Memory,
-                                            MonitorAction::TogglePin => continue,
-                                        };
-                                        let now = Instant::now();
-                                        collector.set_process_sort(sort);
-                                        collector.sample(now);
-                                        next_sample_at =
-                                            now + Duration::from_millis(stats_interval_ms(&config));
-                                        let snap = collector.snapshot();
-                                        for bar in &mut bars {
-                                            bar.view.set_telemetry(snap.clone());
-                                        }
-                                        bars_dirty = true;
-                                        if let Some((w, h)) = monitor.configured {
-                                            present_monitor(
-                                                &mut client,
-                                                gpu.as_mut(),
-                                                monitor,
-                                                &config,
-                                                &collector,
-                                                None,
-                                                w,
-                                                h,
-                                            )?;
+                                        match action {
+                                            MonitorAction::SortCpu | MonitorAction::SortRam => {
+                                                let sort = match action {
+                                                    MonitorAction::SortCpu => ProcessSort::Cpu,
+                                                    MonitorAction::SortRam => ProcessSort::Memory,
+                                                    MonitorAction::TogglePin => unreachable!(),
+                                                };
+                                                let now = Instant::now();
+                                                collector.set_process_sort(sort);
+                                                collector.sample(now);
+                                                next_sample_at = now
+                                                    + Duration::from_millis(stats_interval_ms(
+                                                        &config,
+                                                    ));
+                                                let snap = collector.snapshot();
+                                                for bar in &mut bars {
+                                                    bar.view.set_telemetry(snap.clone());
+                                                }
+                                                bars_dirty = true;
+                                                if let Some((w, h)) = monitor.configured {
+                                                    present_monitor(
+                                                        &mut client,
+                                                        gpu.as_mut(),
+                                                        monitor,
+                                                        &config,
+                                                        &collector,
+                                                        None,
+                                                        w,
+                                                        h,
+                                                        monitor.view.has_active_animations(),
+                                                    )?;
+                                                }
+                                            }
+                                            MonitorAction::TogglePin => {
+                                                let click_now = Instant::now();
+                                                monitor_hover.grace = None;
+                                                monitor_hover.pinned = !monitor_hover.pinned;
+                                                monitor.view.set_pinned(monitor_hover.pinned);
+                                                if monitor_hover.pinned {
+                                                    if let Some((w, h)) = monitor.configured {
+                                                        present_monitor(
+                                                            &mut client,
+                                                            gpu.as_mut(),
+                                                            monitor,
+                                                            &config,
+                                                            &collector,
+                                                            None,
+                                                            w,
+                                                            h,
+                                                            monitor.view.has_active_animations(),
+                                                        )?;
+                                                    }
+                                                } else {
+                                                    request_close_monitor(
+                                                        &mut monitor_popup,
+                                                        &mut monitor_hover,
+                                                        &mut collector,
+                                                        &mut client,
+                                                        gpu.as_mut(),
+                                                        &config,
+                                                        click_now,
+                                                    )?;
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -4231,7 +5297,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             .as_ref()
                             .filter(|c| c.ids.surface_id == surface_id)
                         {
-                            if button == wl_pointer::BTN_LEFT {
+                            if button == wl_pointer::BTN_LEFT && !cc.closing {
                                 if let Some((x, y)) = cc.pointer_pos {
                                     let scale = effective_scale(&cc.ids, cc.scale_120);
                                     if let Some(action) =
@@ -4317,6 +5383,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 close_control_center(
                                                     &mut control_center,
                                                     &mut backdrop,
+                                                    &polkit_modal,
+                                                    &tray_menu_popup,
                                                     &mut client,
                                                 );
                                                 spawn_lock_screen();
@@ -4325,6 +5393,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 close_control_center(
                                                     &mut control_center,
                                                     &mut backdrop,
+                                                    &polkit_modal,
+                                                    &tray_menu_popup,
                                                     &mut client,
                                                 );
                                                 dbus.send_system(SystemCommand::Power(act));
@@ -4337,7 +5407,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             .as_ref()
                             .filter(|m| m.ids.surface_id == surface_id)
                         {
-                            if button == wl_pointer::BTN_LEFT {
+                            if button == wl_pointer::BTN_LEFT && !menu.closing {
                                 if let Some((x, y)) = menu.pointer_pos {
                                     let scale = effective_scale(&menu.ids, menu.scale_120);
                                     if let Some(TrayMenuAction::ClickItem(id)) =
@@ -4348,14 +5418,19 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             menu_path: menu.menu_path.clone(),
                                             id,
                                         });
-                                        close_tray_menu_popup(
+                                        request_close_tray_menu(
                                             &mut tray_menu_popup,
                                             &mut backdrop,
+                                            &polkit_modal,
+                                            &control_center,
                                             &mut client,
+                                            gpu.as_mut(),
+                                            &config,
                                             &dbus,
                                             &mut pending_tray_menu_anchor,
                                             false,
-                                        );
+                                            Instant::now(),
+                                        )?;
                                     }
                                 }
                             }
@@ -4363,16 +5438,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             .as_ref()
                             .filter(|p| p.ids.surface_id == surface_id)
                         {
-                            if let Some((x, y)) = preview.pointer_pos {
-                                let scale = effective_scale(&preview.ids, preview.scale_120);
-                                if let Some(PreviewAction::FocusWindow(id)) = preview
-                                    .view
-                                    .hit_test((x as f32) * scale, (y as f32) * scale)
-                                {
-                                    if let Err(e) = tema_ipc.focus_window(id) {
-                                        log::warn!("focus_window({id}) failed: {e}");
+                            if !preview.closing {
+                                if let Some((x, y)) = preview.pointer_pos {
+                                    let scale = effective_scale(&preview.ids, preview.scale_120);
+                                    if let Some(PreviewAction::FocusWindow(id)) = preview
+                                        .view
+                                        .hit_test((x as f32) * scale, (y as f32) * scale)
+                                    {
+                                        if let Err(e) = tema_ipc.focus_window(id) {
+                                            log::warn!("focus_window({id}) failed: {e}");
+                                        }
+                                        request_close_preview(
+                                            &mut preview_popup,
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            &config,
+                                            Instant::now(),
+                                        )?;
                                     }
-                                    close_preview_popup(&mut preview_popup, &mut client);
                                 }
                             }
                         } else if let Some(notif) = notif_surface
@@ -4495,12 +5578,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 close_control_center(
                                                     &mut control_center,
                                                     &mut backdrop,
+                                                    &polkit_modal,
+                                                    &tray_menu_popup,
                                                     &mut client,
                                                 );
                                                 if monitor_popup.is_some() {
                                                     close_monitor_popup(
                                                         &mut monitor_popup,
-                                                        &mut backdrop,
+                                                        &mut monitor_hover,
                                                         &mut collector,
                                                         &mut client,
                                                     );
@@ -4508,6 +5593,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 close_tray_menu_popup(
                                                     &mut tray_menu_popup,
                                                     &mut backdrop,
+                                                    &polkit_modal,
+                                                    &control_center,
                                                     &mut client,
                                                     &dbus,
                                                     &mut pending_tray_menu_anchor,
@@ -4549,38 +5636,50 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 }
                                                 toggle_monitor_popup(
                                                     &mut monitor_popup,
+                                                    &mut monitor_hover,
                                                     &mut control_center,
                                                     &mut preview_popup,
                                                     &mut tray_menu_popup,
                                                     &mut pending_tray_menu_anchor,
                                                     &mut backdrop,
+                                                    &polkit_modal,
                                                     &mut collector,
                                                     &mut client,
+                                                    gpu.as_mut(),
                                                     &config,
                                                     &dbus,
                                                     Some((output_id, output_name)),
                                                     &mut next_sample_at,
                                                     &mut bars,
                                                     &mut bars_dirty,
+                                                    Instant::now(),
                                                 )?;
                                             }
                                             BarAction::ToggleControlCenter => {
                                                 if polkit_modal.is_some() {
                                                     continue;
                                                 }
+                                                let audio_state = audio.state();
                                                 toggle_control_center(
                                                     &mut control_center,
                                                     &mut monitor_popup,
+                                                    &mut monitor_hover,
                                                     &mut preview_popup,
                                                     &mut tray_menu_popup,
                                                     &mut pending_tray_menu_anchor,
                                                     &mut backdrop,
+                                                    &polkit_modal,
                                                     &mut collector,
                                                     &mut client,
+                                                    gpu.as_mut(),
                                                     &config,
+                                                    &audio_state,
                                                     &dbus,
+                                                    &dbus_snap,
+                                                    tema_ipc.state(),
                                                     &bars,
                                                     Some((output_id, output_name)),
+                                                    Instant::now(),
                                                 )?;
                                             }
                                         }
@@ -4609,7 +5708,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             let cookie = modal.request.cookie.clone();
                             dbus.send_polkit(PolkitCommand::Cancel { cookie: cookie.clone() });
                             cancelled_polkit_cookie = Some(cookie);
-                            close_polkit_modal(&mut polkit_modal, &mut backdrop, &mut client);
+                            close_polkit_modal(
+                                &mut polkit_modal,
+                                &mut backdrop,
+                                &control_center,
+                                &tray_menu_popup,
+                                &mut client,
+                            );
                             continue;
                         }
                         match modal.password.handle_key(keysym, &utf8, pressed) {
@@ -4650,18 +5755,42 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     }
                     log::info!("key: keysym=0x{keysym:04x} utf8={utf8:?} pressed={pressed}");
                     if pressed && keysym == 0xff1b {
-                        close_backdrop_popups(
-                            &mut monitor_popup,
+                        let esc_now = Instant::now();
+                        let audio_state = audio.state();
+                        request_close_backdrop_popups(
                             &mut control_center,
                             &mut tray_menu_popup,
                             &mut backdrop,
-                            &mut collector,
+                            &polkit_modal,
                             &mut client,
+                            gpu.as_mut(),
+                            &config,
+                            &audio_state,
                             &dbus,
+                            &dbus_snap,
+                            tema_ipc.state(),
                             &mut pending_tray_menu_anchor,
-                        );
+                            esc_now,
+                        )?;
+                        if monitor_popup.is_some() {
+                            request_close_monitor(
+                                &mut monitor_popup,
+                                &mut monitor_hover,
+                                &mut collector,
+                                &mut client,
+                                gpu.as_mut(),
+                                &config,
+                                esc_now,
+                            )?;
+                        }
                         if preview_popup.is_some() {
-                            close_preview_popup(&mut preview_popup, &mut client);
+                            request_close_preview(
+                                &mut preview_popup,
+                                &mut client,
+                                gpu.as_mut(),
+                                &config,
+                                esc_now,
+                            )?;
                         }
                     }
                 }
@@ -4686,26 +5815,134 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 )?;
                             }
                         }
+                    } else if let Some(monitor) = monitor_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        monitor.frame_pending = false;
+                        let frame_now = Instant::now();
+                        let changed = monitor.view.step_animations(frame_now);
+                        if monitor.view.is_fully_closed() {
+                            close_monitor_popup(
+                                &mut monitor_popup,
+                                &mut monitor_hover,
+                                &mut collector,
+                                &mut client,
+                            );
+                        } else {
+                            let active = monitor.view.has_active_animations();
+                            if changed || active {
+                                if let Some((w, h)) = monitor.configured {
+                                    present_monitor(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        monitor,
+                                        &config,
+                                        &collector,
+                                        None,
+                                        w,
+                                        h,
+                                        active,
+                                    )?;
+                                }
+                            }
+                        }
+                    } else if let Some(cc) = control_center
+                        .as_mut()
+                        .filter(|c| c.ids.surface_id == surface_id)
+                    {
+                        cc.frame_pending = false;
+                        let frame_now = Instant::now();
+                        let changed = cc.view.step_animations(frame_now);
+                        if cc.view.is_fully_closed() {
+                            close_control_center(
+                                &mut control_center,
+                                &mut backdrop,
+                                &polkit_modal,
+                                &tray_menu_popup,
+                                &mut client,
+                            );
+                        } else {
+                            let active = cc.view.has_active_animations();
+                            if changed || active {
+                                if let Some((w, h)) = cc.configured {
+                                    let audio_state = audio.state();
+                                    present_control_center(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        cc,
+                                        &config,
+                                        &audio_state,
+                                        &dbus_snap,
+                                        tema_ipc.state(),
+                                        None,
+                                        w,
+                                        h,
+                                        active,
+                                    )?;
+                                }
+                            }
+                        }
+                    } else if let Some(menu) = tray_menu_popup
+                        .as_mut()
+                        .filter(|m| m.ids.surface_id == surface_id)
+                    {
+                        menu.frame_pending = false;
+                        let frame_now = Instant::now();
+                        let changed = menu.view.step_animations(frame_now);
+                        if menu.view.is_fully_closed() {
+                            close_tray_menu_popup(
+                                &mut tray_menu_popup,
+                                &mut backdrop,
+                                &polkit_modal,
+                                &control_center,
+                                &mut client,
+                                &dbus,
+                                &mut pending_tray_menu_anchor,
+                                false,
+                            );
+                        } else {
+                            let active = menu.view.has_active_animations();
+                            if changed || active {
+                                if let Some((w, h)) = menu.configured {
+                                    present_tray_menu(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        menu,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        active,
+                                    )?;
+                                }
+                            }
+                        }
                     } else if let Some(preview) = preview_popup
                         .as_mut()
                         .filter(|p| p.ids.surface_id == surface_id)
                     {
                         preview.frame_pending = false;
-                        let changed = preview.view.step_animations(Instant::now());
-                        let active = preview.view.has_active_animations();
-                        if changed || active {
-                            sync_preview_margins(preview, &mut client);
-                            if let Some((w, h)) = preview.configured {
-                                present_preview(
-                                    &mut client,
-                                    gpu.as_mut(),
-                                    preview,
-                                    &config,
-                                    None,
-                                    w,
-                                    h,
-                                    active,
-                                )?;
+                        let frame_now = Instant::now();
+                        let changed = preview.view.step_animations(frame_now);
+                        if preview.view.is_fully_closed() {
+                            close_preview_popup(&mut preview_popup, &mut client);
+                        } else {
+                            let active = preview.view.has_active_animations();
+                            if changed || active {
+                                sync_preview_margins(preview, &mut client);
+                                if let Some((w, h)) = preview.configured {
+                                    present_preview(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        preview,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        active,
+                                    )?;
+                                }
                             }
                         }
                     } else if let Some(notif) = notif_surface
@@ -4713,22 +5950,36 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .filter(|n| n.ids.surface_id == surface_id)
                     {
                         notif.frame_pending = false;
-                        if !dbus_snap.notifications.dnd
-                            && has_expiring_visible_toast(&dbus_snap.notifications)
-                        {
-                            if let Some((w, h)) = notif.configured {
-                                present_notifications(
-                                    &mut client,
-                                    gpu.as_mut(),
-                                    notif,
-                                    &config,
-                                    &dbus_snap.notifications.active,
-                                    Instant::now(),
-                                    None,
-                                    w,
-                                    h,
-                                    true,
-                                )?;
+                        let frame_now = Instant::now();
+                        let anim_changed = notif.view.step_animations(frame_now);
+                        if notif.view.is_fully_closed() {
+                            close_notification_surface(&mut notif_surface, &mut client);
+                        } else {
+                            let anim_active = notif.view.has_active_animations();
+                            let closing = dbus_snap.notifications.dnd
+                                || dbus_snap.notifications.active.is_empty();
+                            let expiring =
+                                !closing && has_expiring_visible_toast(&dbus_snap.notifications);
+                            if anim_changed || anim_active || expiring {
+                                if let Some((w, h)) = notif.configured {
+                                    let toasts = if !closing {
+                                        dbus_snap.notifications.active.clone()
+                                    } else {
+                                        notif.last_toasts.clone()
+                                    };
+                                    present_notifications(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        notif,
+                                        &config,
+                                        &toasts,
+                                        frame_now,
+                                        None,
+                                        w,
+                                        h,
+                                        anim_active || expiring,
+                                    )?;
+                                }
                             }
                         }
                     } else if let Some(modal) = polkit_modal
@@ -4913,7 +6164,31 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             .and_then(|p| p.close_at)
             .is_some_and(|deadline| grace_now >= deadline)
         {
-            close_preview_popup(&mut preview_popup, &mut client);
+            request_close_preview(
+                &mut preview_popup,
+                &mut client,
+                gpu.as_mut(),
+                &config,
+                grace_now,
+            )?;
+        }
+        if monitor_hover
+            .grace
+            .is_some_and(|deadline| grace_now >= deadline)
+        {
+            monitor_hover.grace = None;
+            if !monitor_hover.pinned && !monitor_hover.hovered_pill && !monitor_hover.hovered_popup
+            {
+                request_close_monitor(
+                    &mut monitor_popup,
+                    &mut monitor_hover,
+                    &mut collector,
+                    &mut client,
+                    gpu.as_mut(),
+                    &config,
+                    grace_now,
+                )?;
+            }
         }
 
         if audio.drain_wakeup() {
@@ -4948,6 +6223,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         None,
                         w,
                         h,
+                        cc.view.has_active_animations(),
                     )?;
                 }
             }
@@ -5001,6 +6277,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut cancelled_polkit_cookie,
                 &dbus_snap.polkit,
                 &mut monitor_popup,
+                &mut monitor_hover,
                 &mut control_center,
                 &mut preview_popup,
                 &mut tray_menu_popup,
@@ -5018,6 +6295,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut tray_menu_popup,
                 &mut pending_tray_menu_anchor,
                 &mut monitor_popup,
+                &mut monitor_hover,
                 &mut control_center,
                 &mut preview_popup,
                 &mut backdrop,
@@ -5027,6 +6305,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &config,
                 &bars,
                 &dbus,
+                wakeup_now,
             )?;
             if let Some(cc) = control_center.as_mut() {
                 if let Some((w, h)) = cc.configured {
@@ -5042,6 +6321,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         None,
                         w,
                         h,
+                        cc.view.has_active_animations(),
                     )?;
                 }
             }
@@ -5068,6 +6348,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut preview_popup,
                 &mut tray_menu_popup,
                 &mut control_center,
+                &polkit_modal,
                 &mut backdrop,
                 &dbus,
                 &mut pending_tray_menu_anchor,
@@ -5093,6 +6374,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         None,
                         w,
                         h,
+                        monitor.view.has_active_animations(),
                     )?;
                 }
             }
@@ -5127,6 +6409,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut preview_popup,
                         &mut tray_menu_popup,
                         &mut control_center,
+                        &polkit_modal,
                         &mut backdrop,
                         &dbus,
                         &mut pending_tray_menu_anchor,
@@ -5153,6 +6436,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     None,
                                     w,
                                     h,
+                                    monitor.view.has_active_animations(),
                                 )?;
                             }
                         }
@@ -5189,19 +6473,23 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         });
                     toggle_monitor_popup(
                         &mut monitor_popup,
+                        &mut monitor_hover,
                         &mut control_center,
                         &mut preview_popup,
                         &mut tray_menu_popup,
                         &mut pending_tray_menu_anchor,
                         &mut backdrop,
+                        &polkit_modal,
                         &mut collector,
                         &mut client,
+                        gpu.as_mut(),
                         &config,
                         &dbus,
                         target_output,
                         &mut next_sample_at,
                         &mut bars,
                         &mut bars_dirty,
+                        Instant::now(),
                     )?;
                 }
                 CtlRequest::ToggleDnd => {
@@ -5224,19 +6512,27 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 .first()
                                 .map(|o| (o.wl_output_id, o.name.clone()))
                         });
+                    let audio_state = audio.state();
                     toggle_control_center(
                         &mut control_center,
                         &mut monitor_popup,
+                        &mut monitor_hover,
                         &mut preview_popup,
                         &mut tray_menu_popup,
                         &mut pending_tray_menu_anchor,
                         &mut backdrop,
+                        &polkit_modal,
                         &mut collector,
                         &mut client,
+                        gpu.as_mut(),
                         &config,
+                        &audio_state,
                         &dbus,
+                        &dbus_snap,
+                        tema_ipc.state(),
                         &bars,
                         target_output,
+                        Instant::now(),
                     )?;
                 }
                 CtlRequest::Quit => {
@@ -5267,13 +6563,27 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     }
 
     log::info!("shutting down");
-    close_polkit_modal(&mut polkit_modal, &mut backdrop, &mut client);
+    close_polkit_modal(
+        &mut polkit_modal,
+        &mut backdrop,
+        &control_center,
+        &tray_menu_popup,
+        &mut client,
+    );
     close_preview_popup(&mut preview_popup, &mut client);
-    close_control_center(&mut control_center, &mut backdrop, &mut client);
-    close_monitor_popup(&mut monitor_popup, &mut backdrop, &mut collector, &mut client);
+    close_control_center(
+        &mut control_center,
+        &mut backdrop,
+        &polkit_modal,
+        &tray_menu_popup,
+        &mut client,
+    );
+    close_monitor_popup(&mut monitor_popup, &mut monitor_hover, &mut collector, &mut client);
     close_tray_menu_popup(
         &mut tray_menu_popup,
         &mut backdrop,
+        &polkit_modal,
+        &control_center,
         &mut client,
         &dbus,
         &mut pending_tray_menu_anchor,
@@ -5530,5 +6840,42 @@ mod tests {
         assert_eq!(last_error_seq, 8);
         assert_eq!(pw.error_message(), Some("Incorrect password"));
         assert!(pw.is_animating());
+    }
+
+    #[test]
+    fn monitor_hover_state_arms_grace_only_when_unpinned_and_outside_both_surfaces() {
+        let t0 = Instant::now();
+        let mut hover = MonitorHoverState::default();
+
+        hover.on_enter_pill();
+        assert!(hover.hovered_pill);
+        assert_eq!(hover.grace, None);
+
+        // Moving from pill to popup starts grace, then entering popup cancels it.
+        hover.on_leave_pill(true, t0);
+        assert!(!hover.hovered_pill);
+        assert_eq!(hover.grace, Some(t0 + MONITOR_GRACE_DURATION));
+
+        hover.on_enter_popup();
+        assert!(hover.hovered_popup);
+        assert_eq!(hover.grace, None);
+
+        // Leaving popup while not over pill arms grace.
+        let t1 = t0 + Duration::from_millis(50);
+        hover.on_leave_popup(true, t1);
+        assert!(!hover.hovered_popup);
+        assert_eq!(hover.grace, Some(t1 + MONITOR_GRACE_DURATION));
+
+        // Pinned monitor never arms grace when leaving pill or popup.
+        hover.grace = None;
+        hover.pinned = true;
+        hover.on_enter_popup();
+        hover.on_leave_popup(true, t1);
+        assert_eq!(hover.grace, None);
+
+        hover.reset_popup();
+        assert!(!hover.pinned);
+        assert!(!hover.hovered_popup);
+        assert_eq!(hover.grace, None);
     }
 }
