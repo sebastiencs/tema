@@ -205,31 +205,63 @@ impl ShmCaptureBuffer {
     pub fn read_rgba(&self) -> Vec<u8> {
         let src = unsafe { std::slice::from_raw_parts(self.ptr, self.len) };
         let mut rgba = Vec::with_capacity(self.len);
+        let is_xrgb = self.format == proto::wl_shm::FORMAT_XRGB8888;
 
-        if self.format == proto::wl_shm::FORMAT_XRGB8888 {
-            for px in src.chunks_exact(4) {
-                rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
-            }
-        } else {
-            for px in src.chunks_exact(4) {
-                let b = px[0];
-                let g = px[1];
-                let r = px[2];
-                let a = px[3];
-                if a == 0 {
-                    rgba.extend_from_slice(&[0, 0, 0, 0]);
-                } else if a == 255 {
-                    rgba.extend_from_slice(&[r, g, b, 255]);
-                } else {
-                    let a32 = a as u32;
-                    let unpremul =
-                        |c: u8| -> u8 { ((c as u32 * 255 + (a32 / 2)) / a32).min(255) as u8 };
-                    rgba.extend_from_slice(&[unpremul(r), unpremul(g), unpremul(b), a]);
-                }
-            }
+        for px in src.chunks_exact(4) {
+            rgba.extend_from_slice(&decode_shm_pixel(px, is_xrgb));
         }
 
         rgba
+    }
+
+    /// Read and convert the captured SHM buffer to straight RGBA8, downsampling
+    /// directly from mapped SHM memory if larger than `(max_w, max_h)`.
+    pub fn read_rgba_downsampled(&self, max_w: u32, max_h: u32) -> (u32, u32, Vec<u8>) {
+        if max_w == 0 || max_h == 0 || (self.width <= max_w && self.height <= max_h) {
+            return (self.width, self.height, self.read_rgba());
+        }
+
+        let scale = (max_w as f64 / self.width as f64).min(max_h as f64 / self.height as f64);
+        let dst_w = ((self.width as f64 * scale).round() as u32).clamp(1, max_w);
+        let dst_h = ((self.height as f64 * scale).round() as u32).clamp(1, max_h);
+
+        let src = unsafe { std::slice::from_raw_parts(self.ptr, self.len) };
+        let stride = self.width as usize * 4;
+        let is_xrgb = self.format == proto::wl_shm::FORMAT_XRGB8888;
+        let mut rgba = Vec::with_capacity(dst_w as usize * dst_h as usize * 4);
+
+        for y in 0..dst_h {
+            let src_y = ((y as u64 * self.height as u64) / dst_h as u64) as usize;
+            let row_off = src_y * stride;
+            for x in 0..dst_w {
+                let src_x = ((x as u64 * self.width as u64) / dst_w as u64) as usize;
+                let off = row_off + src_x * 4;
+                rgba.extend_from_slice(&decode_shm_pixel(&src[off..off + 4], is_xrgb));
+            }
+        }
+
+        (dst_w, dst_h, rgba)
+    }
+}
+
+#[inline]
+fn decode_shm_pixel(px: &[u8], is_xrgb: bool) -> [u8; 4] {
+    if is_xrgb {
+        [px[2], px[1], px[0], 255]
+    } else {
+        let b = px[0];
+        let g = px[1];
+        let r = px[2];
+        let a = px[3];
+        if a == 0 {
+            [0, 0, 0, 0]
+        } else if a == 255 {
+            [r, g, b, 255]
+        } else {
+            let a32 = a as u32;
+            let unpremul = |c: u8| -> u8 { ((c as u32 * 255 + (a32 / 2)) / a32).min(255) as u8 };
+            [unpremul(r), unpremul(g), unpremul(b), a]
+        }
     }
 }
 
@@ -348,5 +380,97 @@ mod tests {
         let msgs = server.read_messages().unwrap();
         assert_eq!(msgs.len(), 6);
         assert!(ShmCaptureBuffer::create(&mut client, 5, 1, 1, 99).is_err());
+    }
+
+    #[test]
+    fn shm_capture_buffer_downsamples_large_xrgb_and_argb_frames() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let mut client = WaylandSocket::from_stream(a);
+
+        // 1. Passthrough when within bounds or when max bounds are zero.
+        let small =
+            ShmCaptureBuffer::create(&mut client, 5, 4, 2, proto::wl_shm::FORMAT_XRGB8888).unwrap();
+        unsafe {
+            let pixels = std::slice::from_raw_parts_mut(small.ptr, small.len);
+            for (i, chunk) in pixels.chunks_exact_mut(4).enumerate() {
+                chunk.copy_from_slice(&[i as u8, (i * 2) as u8, (i * 3) as u8, 0x77]);
+            }
+        }
+        let full = small.read_rgba();
+        assert_eq!(small.read_rgba_downsampled(680, 400), (4, 2, full.clone()));
+        assert_eq!(small.read_rgba_downsampled(0, 400), (4, 2, full.clone()));
+        assert_eq!(small.read_rgba_downsampled(680, 0), (4, 2, full));
+
+        // 2. Large 1920x1080 XRGB8888 frame downsampled into (680, 400) -> 680x383.
+        let xrgb =
+            ShmCaptureBuffer::create(&mut client, 5, 1920, 1080, proto::wl_shm::FORMAT_XRGB8888)
+                .unwrap();
+        unsafe {
+            let pixels = std::slice::from_raw_parts_mut(xrgb.ptr, xrgb.len);
+            for y in 0..1080usize {
+                for x in 0..1920usize {
+                    let off = (y * 1920 + x) * 4;
+                    pixels[off] = (x & 0xFF) as u8;
+                    pixels[off + 1] = (y & 0xFF) as u8;
+                    pixels[off + 2] = ((x ^ y) & 0xFF) as u8;
+                    pixels[off + 3] = 0x33;
+                }
+            }
+        }
+        let (dw, dh, xrgb_out) = xrgb.read_rgba_downsampled(680, 400);
+        assert_eq!((dw, dh), (680, 383));
+        assert_eq!(xrgb_out.len(), 680 * 383 * 4);
+        for y in 0..dh as usize {
+            let src_y = (y * 1080) / dh as usize;
+            for x in 0..dw as usize {
+                let src_x = (x * 1920) / dw as usize;
+                let off = (y * dw as usize + x) * 4;
+                assert_eq!(
+                    &xrgb_out[off..off + 4],
+                    &[
+                        ((src_x ^ src_y) & 0xFF) as u8,
+                        (src_y & 0xFF) as u8,
+                        (src_x & 0xFF) as u8,
+                        255
+                    ]
+                );
+            }
+        }
+
+        // 3. Portrait 800x1200 ARGB8888 frame downsampled into (680, 400) -> 267x400,
+        // verifying alpha == 0, alpha == 255, and translucent un-premultiplication.
+        let argb =
+            ShmCaptureBuffer::create(&mut client, 5, 800, 1200, proto::wl_shm::FORMAT_ARGB8888)
+                .unwrap();
+        unsafe {
+            let pixels = std::slice::from_raw_parts_mut(argb.ptr, argb.len);
+            for y in 0..1200usize {
+                for x in 0..800usize {
+                    let off = (y * 800 + x) * 4;
+                    let px = match (x + y) % 3 {
+                        0 => [0x10, 0x20, 0x30, 0x00],
+                        1 => [0x11, 0x22, 0x33, 0xFF],
+                        _ => [0x20, 0x40, 0x80, 0x80],
+                    };
+                    pixels[off..off + 4].copy_from_slice(&px);
+                }
+            }
+        }
+        let (adw, adh, argb_out) = argb.read_rgba_downsampled(680, 400);
+        assert_eq!((adw, adh), (267, 400));
+        assert_eq!(argb_out.len(), 267 * 400 * 4);
+        for y in 0..adh as usize {
+            let src_y = (y * 1200) / adh as usize;
+            for x in 0..adw as usize {
+                let src_x = (x * 800) / adw as usize;
+                let off = (y * adw as usize + x) * 4;
+                let expected = match (src_x + src_y) % 3 {
+                    0 => [0x00, 0x00, 0x00, 0x00],
+                    1 => [0x33, 0x22, 0x11, 0xFF],
+                    _ => [0xFF, 0x80, 0x40, 0x80],
+                };
+                assert_eq!(&argb_out[off..off + 4], &expected);
+            }
+        }
     }
 }

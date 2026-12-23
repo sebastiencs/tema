@@ -7197,11 +7197,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 }
                             }
                             if let Some(gpu_state) = gpu.as_mut() {
-                                let rgba = buf.read_rgba();
-                                match gpu_state
-                                    .renderer
-                                    .upload_rgba_texture(buf.width, buf.height, &rgba)
-                                {
+                                let (tw, th, rgba) = buf.read_rgba_downsampled(680, 400);
+                                match gpu_state.renderer.upload_rgba_texture(tw, th, &rgba) {
                                     Ok(tex) => {
                                         preview.textures.insert(job.toplevel_id.clone(), tex);
                                     }

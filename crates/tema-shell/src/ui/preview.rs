@@ -1,5 +1,6 @@
 use std::{
-    collections::HashMap,
+    collections::{hash_map::DefaultHasher, HashMap},
+    hash::{Hash, Hasher},
     time::{Duration, Instant},
 };
 
@@ -53,6 +54,60 @@ pub enum PreviewAction {
     FocusWindow(u64),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PreviewLayoutCacheKey(u64);
+
+impl PreviewLayoutCacheKey {
+    fn compute(
+        config: &ShellConfig,
+        workspace_index: u32,
+        cards: &[PreviewCardData],
+        card_width: u32,
+        phys_w: f32,
+        phys_h: f32,
+        scale: f32,
+    ) -> Self {
+        let mut hasher = DefaultHasher::new();
+        workspace_index.hash(&mut hasher);
+        card_width.hash(&mut hasher);
+        phys_w.to_bits().hash(&mut hasher);
+        phys_h.to_bits().hash(&mut hasher);
+        scale.to_bits().hash(&mut hasher);
+        match config.bar.position {
+            BarPosition::Top => 0u8.hash(&mut hasher),
+            BarPosition::Bottom => 1u8.hash(&mut hasher),
+        }
+
+        let theme = &config.theme;
+        theme.font.hash(&mut hasher);
+        for color in [
+            theme.background,
+            theme.surface,
+            theme.accent,
+            theme.text,
+            theme.secondary_text,
+            theme.muted,
+            theme.highlight,
+            theme.danger,
+            theme.success,
+        ] {
+            [color.r, color.g, color.b, color.a].hash(&mut hasher);
+        }
+
+        cards.len().hash(&mut hasher);
+        for card in cards {
+            card.window_id.hash(&mut hasher);
+            card.title.hash(&mut hasher);
+            card.app_id.hash(&mut hasher);
+            card.foreign_toplevel_id.hash(&mut hasher);
+            card.focused.hash(&mut hasher);
+            card.aspect_ratio.map(f32::to_bits).hash(&mut hasher);
+        }
+
+        Self(hasher.finish())
+    }
+}
+
 /// Animated workspace preview popup layout, thumbnail card painter, and hit-tester.
 pub struct WorkspacePreviewView {
     opened: bool,
@@ -62,6 +117,12 @@ pub struct WorkspacePreviewView {
     last_layout: LayoutOutput,
     hit_actions: HashMap<HitId, PreviewAction>,
     thumb_rects: Vec<(RectF, Option<String>)>,
+    cache_key: Option<PreviewLayoutCacheKey>,
+    base_layout: LayoutOutput,
+    base_thumb_rects: Vec<(RectF, Option<String>)>,
+    base_hit_actions: HashMap<HitId, PreviewAction>,
+    #[cfg(test)]
+    layout_recompute_count: usize,
 }
 
 impl Default for WorkspacePreviewView {
@@ -81,6 +142,12 @@ impl WorkspacePreviewView {
             last_layout: LayoutOutput::default(),
             hit_actions: HashMap::new(),
             thumb_rects: Vec::new(),
+            cache_key: None,
+            base_layout: LayoutOutput::default(),
+            base_thumb_rects: Vec::new(),
+            base_hit_actions: HashMap::new(),
+            #[cfg(test)]
+            layout_recompute_count: 0,
         }
     }
 
@@ -195,102 +262,124 @@ impl WorkspacePreviewView {
         scale: f32,
         text: &mut TextEngine,
     ) {
-        self.hit_actions.clear();
-        self.thumb_rects.clear();
-
         let s = scale.max(0.5);
         let w = phys_w.max(1.0);
         let h = phys_h.max(1.0);
-        let pad = OUTER_PAD_LOGICAL as f32 * s;
-        let gap = HEADER_GAP_LOGICAL as f32 * s;
-        let border_w = (1.0 * s).max(1.0);
-        let theme = &config.theme;
+        let cache_key = PreviewLayoutCacheKey::compute(
+            config,
+            workspace_index,
+            cards,
+            card_width,
+            phys_w,
+            phys_h,
+            scale,
+        );
 
-        let header = build_header(theme, workspace_index, cards.len(), s);
-        let visible_cards = &cards[..cards.len().min(MAX_PREVIEW_CARDS)];
+        if self.cache_key != Some(cache_key) {
+            self.base_hit_actions.clear();
+            self.base_thumb_rects.clear();
 
-        let body = if visible_cards.is_empty() {
-            build_empty_state(theme, s)
-        } else {
-            let thumb_h = THUMB_HEIGHT_LOGICAL as f32 * s;
-            let mut card_nodes = Vec::with_capacity(visible_cards.len());
-            for (idx, card) in visible_cards.iter().enumerate() {
-                let hit_id = HitId(idx as u64 + 1);
-                let sentinel_id = HitId(THUMB_SENTINEL_BASE - idx as u64);
-                self.hit_actions
-                    .insert(hit_id, PreviewAction::FocusWindow(card.window_id));
-                let cw_logical =
-                    card_thumb_width_logical(card.aspect_ratio, card_width) + CARD_PAD_LOGICAL * 2;
-                let card_w = cw_logical as f32 * s;
-                card_nodes.push(build_card_node(
-                    theme,
-                    card,
-                    cw_logical,
-                    card_w,
-                    thumb_h,
-                    hit_id,
-                    sentinel_id,
-                    s,
-                ));
-            }
-            UiNode {
+            let pad = OUTER_PAD_LOGICAL as f32 * s;
+            let gap = HEADER_GAP_LOGICAL as f32 * s;
+            let border_w = (1.0 * s).max(1.0);
+            let theme = &config.theme;
+
+            let header = build_header(theme, workspace_index, cards.len(), s);
+            let visible_cards = &cards[..cards.len().min(MAX_PREVIEW_CARDS)];
+
+            let body = if visible_cards.is_empty() {
+                build_empty_state(theme, s)
+            } else {
+                let thumb_h = THUMB_HEIGHT_LOGICAL as f32 * s;
+                let mut card_nodes = Vec::with_capacity(visible_cards.len());
+                for (idx, card) in visible_cards.iter().enumerate() {
+                    let hit_id = HitId(idx as u64 + 1);
+                    let sentinel_id = HitId(THUMB_SENTINEL_BASE - idx as u64);
+                    self.base_hit_actions
+                        .insert(hit_id, PreviewAction::FocusWindow(card.window_id));
+                    let cw_logical = card_thumb_width_logical(card.aspect_ratio, card_width)
+                        + CARD_PAD_LOGICAL * 2;
+                    let card_w = cw_logical as f32 * s;
+                    card_nodes.push(build_card_node(
+                        theme,
+                        card,
+                        cw_logical,
+                        card_w,
+                        thumb_h,
+                        hit_id,
+                        sentinel_id,
+                        s,
+                    ));
+                }
+                UiNode {
+                    style: Style {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::STRETCH,
+                        flex_grow: 1.0,
+                        gap: Size {
+                            width: LengthPercentage::length(CARD_GAP_LOGICAL as f32 * s),
+                            height: LengthPercentage::ZERO,
+                        },
+                        ..Default::default()
+                    },
+                    background: UiBackground::None,
+                    hit_id: None,
+                    content: UiContent::Container(card_nodes),
+                }
+            };
+
+            let root = UiNode {
                 style: Style {
                     display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::STRETCH,
-                    flex_grow: 1.0,
+                    flex_direction: FlexDirection::Column,
+                    box_sizing: BoxSizing::BorderBox,
+                    size: Size { width: Dimension::length(w), height: Dimension::length(h) },
+                    padding: uniform_padding(pad),
+                    border: uniform_padding(border_w),
                     gap: Size {
-                        width: LengthPercentage::length(CARD_GAP_LOGICAL as f32 * s),
-                        height: LengthPercentage::ZERO,
+                        width: LengthPercentage::ZERO,
+                        height: LengthPercentage::length(gap),
                     },
                     ..Default::default()
                 },
-                background: UiBackground::None,
+                background: UiBackground::RoundedRect(rounded_style(
+                    theme.background,
+                    14.0 * s,
+                    border_w,
+                    theme.accent,
+                )),
                 hit_id: None,
-                content: UiContent::Container(card_nodes),
-            }
-        };
+                content: UiContent::Container(vec![header, body]),
+            };
 
-        let root = UiNode {
-            style: Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Column,
-                box_sizing: BoxSizing::BorderBox,
-                size: Size { width: Dimension::length(w), height: Dimension::length(h) },
-                padding: uniform_padding(pad),
-                border: uniform_padding(border_w),
-                gap: Size {
-                    width: LengthPercentage::ZERO,
-                    height: LengthPercentage::length(gap),
-                },
-                ..Default::default()
-            },
-            background: UiBackground::RoundedRect(rounded_style(
-                theme.background,
-                14.0 * s,
-                border_w,
-                theme.accent,
-            )),
-            hit_id: None,
-            content: UiContent::Container(vec![header, body]),
-        };
+            self.base_layout = compute_layout(&root, w, h, text);
 
-        self.last_layout = compute_layout(&root, w, h, text);
+            self.base_layout.hit_rects.retain(|hr| {
+                if hr.id.0 <= THUMB_SENTINEL_BASE
+                    && hr.id.0 > THUMB_SENTINEL_BASE - MAX_PREVIEW_CARDS as u64
+                {
+                    let idx = (THUMB_SENTINEL_BASE - hr.id.0) as usize;
+                    let toplevel_id = visible_cards
+                        .get(idx)
+                        .and_then(|c| c.foreign_toplevel_id.clone());
+                    self.base_thumb_rects.push((hr.rect, toplevel_id));
+                    false
+                } else {
+                    true
+                }
+            });
 
-        self.last_layout.hit_rects.retain(|hr| {
-            if hr.id.0 <= THUMB_SENTINEL_BASE
-                && hr.id.0 > THUMB_SENTINEL_BASE - MAX_PREVIEW_CARDS as u64
+            self.cache_key = Some(cache_key);
+            #[cfg(test)]
             {
-                let idx = (THUMB_SENTINEL_BASE - hr.id.0) as usize;
-                let toplevel_id = visible_cards
-                    .get(idx)
-                    .and_then(|c| c.foreign_toplevel_id.clone());
-                self.thumb_rects.push((hr.rect, toplevel_id));
-                false
-            } else {
-                true
+                self.layout_recompute_count += 1;
             }
-        });
+        }
+
+        self.last_layout = self.base_layout.clone();
+        self.thumb_rects = self.base_thumb_rects.clone();
+        self.hit_actions = self.base_hit_actions.clone();
 
         let p = self.open_anim.value();
         if (p - 1.0).abs() > 1e-4 {
@@ -1080,5 +1169,126 @@ mod tests {
                         && (style.shadow_radius - 8.0).abs() < 1e-3
             )
         }));
+    }
+
+    fn assert_rect_eq(a: RectF, b: RectF) {
+        assert_eq!(a.x.to_bits(), b.x.to_bits());
+        assert_eq!(a.y.to_bits(), b.y.to_bits());
+        assert_eq!(a.width.to_bits(), b.width.to_bits());
+        assert_eq!(a.height.to_bits(), b.height.to_bits());
+    }
+
+    fn assert_layouts_identical(a: &LayoutOutput, b: &LayoutOutput) {
+        assert_eq!(a.draw_ops.len(), b.draw_ops.len());
+        for (op_a, op_b) in a.draw_ops.iter().zip(b.draw_ops.iter()) {
+            match (op_a, op_b) {
+                (
+                    DrawOp::RoundedRect { rect: ra, style: sa },
+                    DrawOp::RoundedRect { rect: rb, style: sb },
+                ) => {
+                    assert_rect_eq(*ra, *rb);
+                    assert_eq!(sa.fill, sb.fill);
+                    assert_eq!(sa.radius.to_bits(), sb.radius.to_bits());
+                    assert_eq!(sa.border_width.to_bits(), sb.border_width.to_bits());
+                    assert_eq!(sa.border_color, sb.border_color);
+                    assert_eq!(sa.shadow_radius.to_bits(), sb.shadow_radius.to_bits());
+                    assert_eq!(sa.shadow_offset_y.to_bits(), sb.shadow_offset_y.to_bits());
+                    assert_eq!(sa.shadow_color, sb.shadow_color);
+                }
+                (
+                    DrawOp::Text { x: xa, y: ya, shaped: sa, color: ca },
+                    DrawOp::Text { x: xb, y: yb, shaped: sb, color: cb },
+                ) => {
+                    assert_eq!(xa.to_bits(), xb.to_bits());
+                    assert_eq!(ya.to_bits(), yb.to_bits());
+                    assert_eq!(ca, cb);
+                    assert_eq!(sa.width.to_bits(), sb.width.to_bits());
+                    assert_eq!(sa.height.to_bits(), sb.height.to_bits());
+                    assert_eq!(sa.quads.len(), sb.quads.len());
+                    for (qa, qb) in sa.quads.iter().zip(sb.quads.iter()) {
+                        assert_eq!(qa.x.to_bits(), qb.x.to_bits());
+                        assert_eq!(qa.y.to_bits(), qb.y.to_bits());
+                        assert_eq!(qa.width.to_bits(), qb.width.to_bits());
+                        assert_eq!(qa.height.to_bits(), qb.height.to_bits());
+                    }
+                }
+                _ => panic!("mismatched DrawOp variants: {op_a:?} vs {op_b:?}"),
+            }
+        }
+
+        assert_eq!(a.hit_rects.len(), b.hit_rects.len());
+        for (ha, hb) in a.hit_rects.iter().zip(b.hit_rects.iter()) {
+            assert_eq!(ha.id, hb.id);
+            assert_rect_eq(ha.rect, hb.rect);
+        }
+    }
+
+    #[test]
+    fn preview_view_reuses_cached_base_layout_across_animation_frames() {
+        let config = ShellConfig::default();
+        let mut cards = sample_cards();
+        let card_width = 248_u32;
+        let (log_w, log_h) = WorkspacePreviewView::preferred_size_for_cards(&cards, card_width);
+        let scale = 1.5_f32;
+        let phys_w = log_w as f32 * scale;
+        let phys_h = log_h as f32 * scale;
+
+        let mut text_cached = TextEngine::new();
+        let mut cached_view = WorkspacePreviewView::new();
+        let t0 = Instant::now();
+        cached_view.open_or_glide(120.0, t0);
+
+        for elapsed_ms in [0_u64, 16, 48, 96, 144, 180] {
+            let now = t0 + Duration::from_millis(elapsed_ms);
+            cached_view.step_animations(now);
+            cached_view.layout(
+                &config,
+                2,
+                &cards,
+                card_width,
+                phys_w,
+                phys_h,
+                scale,
+                &mut text_cached,
+            );
+            assert_eq!(
+                cached_view.layout_recompute_count, 1,
+                "expected base layout cache hit at {elapsed_ms}ms"
+            );
+
+            let mut text_uncached = TextEngine::new();
+            let mut uncached_view = WorkspacePreviewView::new();
+            uncached_view.open_or_glide(120.0, t0);
+            uncached_view.step_animations(now);
+            uncached_view.layout(
+                &config,
+                2,
+                &cards,
+                card_width,
+                phys_w,
+                phys_h,
+                scale,
+                &mut text_uncached,
+            );
+
+            assert_layouts_identical(cached_view.last_layout(), uncached_view.last_layout());
+            assert_eq!(cached_view.thumb_rects().len(), uncached_view.thumb_rects().len());
+            for ((ra, ida), (rb, idb)) in cached_view
+                .thumb_rects()
+                .iter()
+                .zip(uncached_view.thumb_rects().iter())
+            {
+                assert_rect_eq(*ra, *rb);
+                assert_eq!(ida, idb);
+                let cx = ra.x + ra.width * 0.5;
+                let cy = ra.y + ra.height * 0.5;
+                assert_eq!(cached_view.hit_test(cx, cy), uncached_view.hit_test(cx, cy));
+            }
+        }
+
+        // Changing card metadata invalidates the cached base layout.
+        cards[0].title = "Alacritty — updated".to_string();
+        cached_view.layout(&config, 2, &cards, card_width, phys_w, phys_h, scale, &mut text_cached);
+        assert_eq!(cached_view.layout_recompute_count, 2);
     }
 }
