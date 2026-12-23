@@ -510,6 +510,72 @@ impl WaylandClient {
         self.socket.send(wl_surface::commit(ids.surface_id));
     }
 
+    pub fn set_layer_margins(
+        &mut self,
+        layer_surface_id: u32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        left: i32,
+    ) {
+        self.socket.send(zwlr_layer_surface_v1::set_margin(
+            layer_surface_id,
+            top,
+            right,
+            bottom,
+            left,
+        ));
+    }
+
+    pub fn set_input_region(&mut self, surface_id: u32, rects: &[(i32, i32, i32, i32)]) {
+        let Some(compositor_id) = self.compositor_id else {
+            return;
+        };
+        let region_id = self.socket.alloc_id();
+        self.socket
+            .send(proto::wl_compositor::create_region(compositor_id, region_id));
+        for &(x, y, w, h) in rects {
+            self.socket
+                .send(proto::wl_region::add(region_id, x, y, w, h));
+        }
+        self.socket
+            .send(wl_surface::set_input_region(surface_id, Some(region_id)));
+        self.socket.send(proto::wl_region::destroy(region_id));
+    }
+
+    pub fn create_solid_shm_buffer(
+        &mut self,
+        width: u32,
+        height: u32,
+        color: Rgba,
+    ) -> Result<ShmBuffer, WireError> {
+        let shm_id = self
+            .shm_id
+            .ok_or_else(|| WireError::InvalidMessage("missing wl_shm".into()))?;
+        let buffer = ShmBuffer::create_solid(&mut self.socket, shm_id, width, height, color)?;
+        self.objects.insert(buffer.buffer_id, ObjectKind::Buffer);
+        Ok(buffer)
+    }
+
+    pub fn destroy_layer_surface(&mut self, ids: &LayerSurfaceIds) {
+        if let Some(viewport_id) = ids.viewport_id {
+            self.socket.send(wp_viewport::destroy(viewport_id));
+            self.objects.remove(&viewport_id);
+        }
+        if let Some(fs_id) = ids.fractional_scale_id {
+            self.socket.send(wp_fractional_scale_v1::destroy(fs_id));
+            self.objects.remove(&fs_id);
+        }
+        self.socket
+            .send(zwlr_layer_surface_v1::destroy(ids.layer_surface_id));
+        self.objects.remove(&ids.layer_surface_id);
+        self.socket.send(wl_surface::destroy(ids.surface_id));
+        self.objects.remove(&ids.surface_id);
+        if self.pointer_surface_id == Some(ids.surface_id) {
+            self.pointer_surface_id = None;
+        }
+    }
+
     pub fn destroy_buffer(&mut self, buffer_id: u32) {
         self.socket.send(wl_buffer::destroy(buffer_id));
     }
@@ -1563,5 +1629,200 @@ mod tests {
         .unwrap();
         assert!(decode_dmabuf_format_table(trunc_fd, 16).is_err());
         assert!(decode_dev_t(&[1, 2, 3]).is_err());
+    }
+
+    #[test]
+    fn client_input_region_margins_and_destroy_layer_surface() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut server = WaylandSocket::from_stream(server_stream);
+
+            let mut registry_id = None;
+            let mut sync1_id = None;
+            while registry_id.is_none() || sync1_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::GET_REGISTRY {
+                        registry_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync1_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let registry_id = registry_id.unwrap();
+            let sync1_id = sync1_id.unwrap();
+
+            send_evt(&mut server, evt_global(registry_id, 1, "wl_compositor", 4));
+            send_evt(&mut server, evt_global(registry_id, 2, "wl_shm", 1));
+            send_evt(&mut server, evt_global(registry_id, 3, "wl_seat", 5));
+            send_evt(&mut server, evt_global(registry_id, 4, "wp_viewporter", 1));
+            send_evt(&mut server, evt_global(registry_id, 5, "wp_fractional_scale_manager_v1", 1));
+            send_evt(&mut server, evt_global(registry_id, 6, "zwlr_layer_shell_v1", 4));
+            send_evt(&mut server, evt_callback_done(sync1_id));
+
+            let mut compositor_id = None;
+            let mut seat_id = None;
+            let mut sync2_id = None;
+            while sync2_id.is_none() || compositor_id.is_none() || seat_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == registry_id && m.opcode == wl_registry::req::BIND {
+                        let mut r = MsgReader::new(&m.payload);
+                        let _name = r.u32().unwrap();
+                        let iface = r.str().unwrap();
+                        let _ver = r.u32().unwrap();
+                        let new_id = r.u32().unwrap();
+                        if iface == "wl_compositor" {
+                            compositor_id = Some(new_id);
+                        } else if iface == "wl_seat" {
+                            seat_id = Some(new_id);
+                        }
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync2_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let compositor_id = compositor_id.unwrap();
+            let seat_id = seat_id.unwrap();
+            let sync2_id = sync2_id.unwrap();
+
+            let mut m = MsgBuilder::new();
+            m.u32(SeatCapabilities::POINTER.bits());
+            send_evt(&mut server, m.finish(seat_id, wl_seat::evt::CAPABILITIES));
+            send_evt(&mut server, evt_callback_done(sync2_id));
+
+            (server, compositor_id, seat_id)
+        });
+
+        let mut client =
+            WaylandClient::connect_with_socket(WaylandSocket::from_stream(client_stream)).unwrap();
+        let (mut server, compositor_id, seat_id) = server_thread.join().unwrap();
+
+        let ids = client
+            .create_layer_surface(
+                None,
+                zwlr_layer_shell_v1::LAYER_OVERLAY,
+                "tema-shell-backdrop",
+                0,
+                0,
+                Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+                -1,
+                zwlr_layer_surface_v1::KB_ON_DEMAND,
+            )
+            .unwrap();
+        assert!(ids.viewport_id.is_some());
+        assert!(ids.fractional_scale_id.is_some());
+        client.flush().unwrap();
+        let initial_msgs = server.read_messages().unwrap();
+        let ptr_id = initial_msgs
+            .iter()
+            .find(|m| m.object_id == seat_id && m.opcode == wl_seat::req::GET_POINTER)
+            .map(|m| MsgReader::new(&m.payload).u32().unwrap())
+            .unwrap();
+
+        // Simulate pointer enter on this surface to verify destroy_layer_surface clears pointer_surface_id.
+        let mut enter = MsgBuilder::new();
+        enter.u32(10).u32(ids.surface_id).i32(0).i32(0);
+        send_evt(&mut server, enter.finish(ptr_id, wl_pointer::evt::ENTER));
+        client.dispatch_pending().unwrap();
+        assert_eq!(client.pointer_surface_id, Some(ids.surface_id));
+
+        // 1. Empty input region (click-through)
+        client.set_input_region(ids.surface_id, &[]);
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0].object_id, compositor_id);
+        assert_eq!(msgs[0].opcode, proto::wl_compositor::req::CREATE_REGION);
+        let region_empty = MsgReader::new(&msgs[0].payload).u32().unwrap();
+        assert_eq!(msgs[1].object_id, ids.surface_id);
+        assert_eq!(msgs[1].opcode, wl_surface::req::SET_INPUT_REGION);
+        assert_eq!(MsgReader::new(&msgs[1].payload).u32().unwrap(), region_empty);
+        assert_eq!(msgs[2].object_id, region_empty);
+        assert_eq!(msgs[2].opcode, proto::wl_region::req::DESTROY);
+
+        // 2. Non-empty input region
+        client.set_input_region(ids.surface_id, &[(10, 20, 100, 40), (150, 0, 50, 30)]);
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        assert_eq!(msgs.len(), 5);
+        assert_eq!(msgs[0].object_id, compositor_id);
+        assert_eq!(msgs[0].opcode, proto::wl_compositor::req::CREATE_REGION);
+        let region_rects = MsgReader::new(&msgs[0].payload).u32().unwrap();
+        assert_eq!(msgs[1].object_id, region_rects);
+        assert_eq!(msgs[1].opcode, proto::wl_region::req::ADD);
+        let mut r1 = MsgReader::new(&msgs[1].payload);
+        assert_eq!(
+            (r1.i32().unwrap(), r1.i32().unwrap(), r1.i32().unwrap(), r1.i32().unwrap()),
+            (10, 20, 100, 40)
+        );
+        assert_eq!(msgs[2].object_id, region_rects);
+        assert_eq!(msgs[2].opcode, proto::wl_region::req::ADD);
+        let mut r2 = MsgReader::new(&msgs[2].payload);
+        assert_eq!(
+            (r2.i32().unwrap(), r2.i32().unwrap(), r2.i32().unwrap(), r2.i32().unwrap()),
+            (150, 0, 50, 30)
+        );
+        assert_eq!(msgs[3].object_id, ids.surface_id);
+        assert_eq!(msgs[3].opcode, wl_surface::req::SET_INPUT_REGION);
+        assert_eq!(MsgReader::new(&msgs[3].payload).u32().unwrap(), region_rects);
+        assert_eq!(msgs[4].object_id, region_rects);
+        assert_eq!(msgs[4].opcode, proto::wl_region::req::DESTROY);
+
+        // 3. Layer margins
+        client.set_layer_margins(ids.layer_surface_id, 8, 12, 4, 16);
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].object_id, ids.layer_surface_id);
+        assert_eq!(msgs[0].opcode, zwlr_layer_surface_v1::req::SET_MARGIN);
+        let mut rm = MsgReader::new(&msgs[0].payload);
+        assert_eq!(
+            (rm.i32().unwrap(), rm.i32().unwrap(), rm.i32().unwrap(), rm.i32().unwrap()),
+            (8, 12, 4, 16)
+        );
+
+        // 4. Solid SHM buffer
+        let shm_buf = client
+            .create_solid_shm_buffer(4, 4, Rgba::new(0x10, 0x20, 0x30, 0x00))
+            .unwrap();
+        assert_eq!(shm_buf.width, 4);
+        assert_eq!(shm_buf.height, 4);
+        assert!(!shm_buf.busy);
+        assert_eq!(client.objects.get(&shm_buf.buffer_id), Some(&ObjectKind::Buffer));
+        client.present_buffer(&ids, None, shm_buf.buffer_id, 4, 4, 4, 4);
+        client.destroy_buffer(shm_buf.buffer_id);
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| m.opcode == wl_shm::req::CREATE_POOL));
+        assert!(msgs
+            .iter()
+            .any(|m| m.object_id == ids.surface_id && m.opcode == wl_surface::req::ATTACH));
+        assert!(msgs
+            .iter()
+            .any(|m| m.object_id == shm_buf.buffer_id && m.opcode == wl_buffer::req::DESTROY));
+
+        // 5. Destroy layer surface in exact order: viewport -> fractional_scale -> layer_surface -> surface
+        let vp_id = ids.viewport_id.unwrap();
+        let fs_id = ids.fractional_scale_id.unwrap();
+        client.destroy_layer_surface(&ids);
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!((msgs[0].object_id, msgs[0].opcode), (vp_id, wp_viewport::req::DESTROY));
+        assert_eq!(
+            (msgs[1].object_id, msgs[1].opcode),
+            (fs_id, wp_fractional_scale_v1::req::DESTROY)
+        );
+        assert_eq!(
+            (msgs[2].object_id, msgs[2].opcode),
+            (ids.layer_surface_id, zwlr_layer_surface_v1::req::DESTROY)
+        );
+        assert_eq!((msgs[3].object_id, msgs[3].opcode), (ids.surface_id, wl_surface::req::DESTROY));
+
+        assert!(!client.objects.contains_key(&vp_id));
+        assert!(!client.objects.contains_key(&fs_id));
+        assert!(!client.objects.contains_key(&ids.layer_surface_id));
+        assert!(!client.objects.contains_key(&ids.surface_id));
+        assert_eq!(client.pointer_surface_id, None);
     }
 }
