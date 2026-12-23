@@ -11,7 +11,7 @@ use taffy::{
 use crate::{
     audio::AudioState,
     battery::BatteryStatus,
-    config::{AnimationStyle, BarConfig, BarModule, Rgba, ShellConfig},
+    config::{AnimationStyle, BarConfig, BarModule, BarPosition, Rgba, ShellConfig},
     dbus::DbusSnapshot,
     ipc::TemaState,
     mpris::{format_media_label, PlaybackStatus},
@@ -266,6 +266,10 @@ impl BarView {
         self.audio_hit_steps = audio_hit_steps;
 
         let pad_x = 12.0 * scale;
+        let (pad_top, pad_bottom) = match bar_cfg.position {
+            BarPosition::Bottom => (LengthPercentage::ZERO, LengthPercentage::length(8.0 * scale)),
+            BarPosition::Top => (LengthPercentage::length(8.0 * scale), LengthPercentage::ZERO),
+        };
         let root = UiNode {
             style: Style {
                 display: Display::Flex,
@@ -280,8 +284,8 @@ impl BarView {
                 padding: taffy::Rect {
                     left: LengthPercentage::length(pad_x),
                     right: LengthPercentage::length(pad_x),
-                    top: LengthPercentage::ZERO,
-                    bottom: LengthPercentage::ZERO,
+                    top: pad_top,
+                    bottom: pad_bottom,
                 },
                 ..Default::default()
             },
@@ -2051,5 +2055,42 @@ mod tests {
         assert!(bar.last_layout().hit_rects.is_empty());
         assert!(bar.tray_icon_rects().is_empty());
         assert_eq!(bar.tray_item_for_hit(hit0), None);
+    }
+
+    #[test]
+    fn bar_view_positions_pills_with_asymmetric_edge_padding() {
+        let config = ShellConfig::default();
+        let mut bar_cfg = config.bar_for_output(Some("eDP-1"));
+        bar_cfg.left = vec![BarModule::Title];
+        bar_cfg.center.clear();
+        bar_cfg.right.clear();
+
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let mut bar = BarView::new();
+
+        bar_cfg.position = BarPosition::Bottom;
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        let bottom_pill = bar.last_layout().hit_rects[0].rect;
+        assert_eq!(bottom_pill.y, 0.0);
+        assert_eq!(bottom_pill.height, 30.0);
+
+        bar_cfg.position = BarPosition::Top;
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        let top_pill = bar.last_layout().hit_rects[0].rect;
+        assert_eq!(top_pill.y, 8.0);
+        assert_eq!(top_pill.height, 30.0);
+
+        bar_cfg.position = BarPosition::Bottom;
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 2560.0, 76.0, 2.0, &mut text);
+        let scaled_bottom = bar.last_layout().hit_rects[0].rect;
+        assert_eq!(scaled_bottom.y, 0.0);
+        assert_eq!(scaled_bottom.height, 60.0);
+
+        bar_cfg.position = BarPosition::Top;
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 2560.0, 76.0, 2.0, &mut text);
+        let scaled_top = bar.last_layout().hit_rects[0].rect;
+        assert_eq!(scaled_top.y, 16.0);
+        assert_eq!(scaled_top.height, 60.0);
     }
 }

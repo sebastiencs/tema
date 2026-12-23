@@ -14,6 +14,7 @@ pub mod notifications;
 pub mod pam;
 pub mod polkit;
 pub mod render;
+pub mod screenshot;
 pub mod system;
 pub mod telemetry;
 pub mod tray;
