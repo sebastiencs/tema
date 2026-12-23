@@ -6,20 +6,27 @@ use std::{
         fd::{AsRawFd, OwnedFd, RawFd},
         unix::net::UnixStream,
     },
+    time::{Duration, Instant},
 };
 
 use dbus_message_parser::encode::EncodeError;
 
 use crate::{
+    config::CompositorAction,
     io_uring::{
         model::IoUringAction,
         ring::{ReadWriteCompleted, RecvmsgCompleted, RingId},
     },
+    process::{ProcessEvent, ProcessManagerAction, SpawnRequest},
     runner::{
         isolate_session_fault, session_shutdown, Dispatcher, Model, ModelAction, Redispatcher,
         SessionFault, ShutdownReason,
     },
-    scheduler::{output_scheduler_id, OutputSchedulerAction},
+    scheduler::{
+        idle_scheduler::{IdleDeadlineId, IdleSchedulerAction},
+        output_scheduler_id, OutputSchedulerAction,
+    },
+    seats::SeatId,
     state::State,
     udev::{DevicePauseKind, UdevAction},
 };
@@ -67,6 +74,7 @@ pub enum DbusError {
 
 const BUS_NAME: &str = "org.freedesktop.DBus";
 const LOGIN_NAME: &str = "org.freedesktop.login1";
+const BEFORE_SLEEP_SAFETY_CAP: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 enum Pending {
@@ -76,6 +84,7 @@ enum Pending {
     GetSessionActive,
     GetSessionVt,
     SwitchVt { vt: u32 },
+    InhibitSleep,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -106,6 +115,10 @@ pub struct Dbus {
     login_owner: Option<String>,
     /// VT number of this logind session (`VTNr`), once queried.
     session_vt: Option<u32>,
+    sleep_inhibitor_fd: Option<OwnedFd>,
+    sleep_inhibitor_pending: bool,
+    before_sleep_token: u64,
+    active_before_sleep_token: Option<u64>,
 }
 
 fn session_ownership_lost(error_name: Option<&str>) -> bool {
@@ -496,6 +509,10 @@ pub fn init() -> Result<Dbus, DbusError> {
         released_control: false,
         login_owner: None,
         session_vt: None,
+        sleep_inhibitor_fd: None,
+        sleep_inhibitor_pending: false,
+        before_sleep_token: 0,
+        active_before_sleep_token: None,
     })
 }
 
@@ -592,6 +609,18 @@ impl Dbus {
                         }
                     }
                     Pending::SwitchVt { .. } => {}
+                    Pending::InhibitSleep => {
+                        self.sleep_inhibitor_pending = false;
+                        if !fds.is_empty()
+                            && matches!(msg.get_body(), [UnixFD(_)])
+                            && state.config.idle.before_sleep.is_some()
+                            && self.active_before_sleep_token.is_none()
+                        {
+                            self.sleep_inhibitor_fd = Some(fds.remove(0));
+                        } else {
+                            drop(fds);
+                        }
+                    }
                 }
             }
             Error => {
@@ -618,6 +647,10 @@ impl Dbus {
                         Some(Pending::SwitchVt { vt }) => {
                             log::warn!("could not switch to VT {vt}: {error_name:?}");
                             crate::drm::rearm_outputs_after_vt_switch_error(state, dispatcher);
+                        }
+                        Some(Pending::InhibitSleep) => {
+                            self.sleep_inhibitor_pending = false;
+                            log::warn!("logind Inhibit(sleep) failed: {error_name:?}");
                         }
                         pending => {
                             log::warn!("dbus error pending={pending:?} name={error_name:?}");
@@ -675,7 +708,7 @@ impl Dbus {
         // sender, so only the owner of the logind name is believed.
         let sender = msg.get_sender().map(|sender| sender.as_ref().to_string());
         if sender.as_deref() == Some(BUS_NAME) {
-            self.handle_name_owner_changed(&msg);
+            self.handle_name_owner_changed(state, &msg, dispatcher);
             return;
         }
         if sender.is_none() || sender != self.login_owner {
@@ -693,12 +726,30 @@ impl Dbus {
             Some("ResumeDevice") if self.is_login_session_signal(&msg) => {
                 self.handle_resume_device(&msg, fds, dispatcher);
             }
+            Some("PrepareForSleep") if self.is_login_manager_signal(&msg) => {
+                self.handle_prepare_for_sleep(state, &msg, dispatcher);
+            }
+            Some("Lock") if self.is_login_session_signal(&msg) => {
+                if let Some(action) = state.config.idle.on_lock.clone() {
+                    crate::config::execute_action(state, dispatcher, SeatId::SEAT0, action);
+                }
+            }
+            Some("Unlock") if self.is_login_session_signal(&msg) => {
+                if let Some(action) = state.config.idle.on_unlock.clone() {
+                    crate::config::execute_action(state, dispatcher, SeatId::SEAT0, action);
+                }
+            }
             _ => {}
         }
     }
 
     /// `NameOwnerChanged` from the bus itself: logind restarted or went away.
-    fn handle_name_owner_changed(&mut self, msg: &Message) {
+    fn handle_name_owner_changed(
+        &mut self,
+        state: &State,
+        msg: &Message,
+        dispatcher: &mut Dispatcher,
+    ) {
         let is_owner_change = msg
             .get_path()
             .is_some_and(|path| path.as_ref() == "/org/freedesktop/DBus")
@@ -718,7 +769,15 @@ impl Dbus {
         if name != LOGIN_NAME {
             return;
         }
+        self.sleep_inhibitor_fd = None;
+        self.sleep_inhibitor_pending = false;
+        self.active_before_sleep_token = None;
+        dispatcher
+            .dispatch(IdleSchedulerAction::ClearDeadline { id: IdleDeadlineId::SleepDelayCap });
         self.login_owner = (!new_owner.is_empty()).then(|| new_owner.clone());
+        if self.login_owner.is_some() {
+            self.sync_sleep_inhibitor(state, dispatcher);
+        }
     }
 
     fn is_login_session_signal(&self, msg: &Message) -> bool {
@@ -727,6 +786,92 @@ impl Dbus {
             && msg
                 .get_interface()
                 .is_some_and(|interface| interface.as_ref() == "org.freedesktop.login1.Session")
+    }
+
+    fn is_login_manager_signal(&self, msg: &Message) -> bool {
+        msg.get_path()
+            .is_some_and(|path| path.as_ref() == "/org/freedesktop/login1")
+            && msg
+                .get_interface()
+                .is_some_and(|interface| interface.as_ref() == "org.freedesktop.login1.Manager")
+    }
+
+    fn sync_sleep_inhibitor(&mut self, state: &State, dispatcher: &mut Dispatcher) {
+        if state.config.idle.before_sleep.is_some() {
+            if self.sleep_inhibitor_fd.is_none()
+                && !self.sleep_inhibitor_pending
+                && self.active_before_sleep_token.is_none()
+            {
+                self.sleep_inhibitor_pending = true;
+                let mut msg = make_method_call(MethodCallParams {
+                    destination: LOGIN_NAME.into(),
+                    object_path: "/org/freedesktop/login1".into(),
+                    interface: "org.freedesktop.login1.Manager".into(),
+                    member: "Inhibit".into(),
+                });
+                msg.set_serial(self.next_serial().as_u32());
+                msg.add_value(Value::String("sleep".into()));
+                msg.add_value(Value::String("tema".into()));
+                msg.add_value(Value::String("Run before_sleep hook".into()));
+                msg.add_value(Value::String("delay".into()));
+                self.send_message(msg, Pending::InhibitSleep, dispatcher);
+            }
+        } else {
+            self.sleep_inhibitor_fd = None;
+            self.active_before_sleep_token = None;
+            dispatcher
+                .dispatch(IdleSchedulerAction::ClearDeadline { id: IdleDeadlineId::SleepDelayCap });
+        }
+    }
+
+    fn handle_prepare_for_sleep(
+        &mut self,
+        state: &mut State,
+        msg: &Message,
+        dispatcher: &mut Dispatcher,
+    ) {
+        let [Value::Boolean(sleeping)] = msg.get_body() else {
+            return;
+        };
+        if *sleeping {
+            if let Some(action) = state.config.idle.before_sleep.clone() {
+                if let CompositorAction::Spawn { command } = action {
+                    self.before_sleep_token += 1;
+                    let token = self.before_sleep_token;
+                    self.active_before_sleep_token = Some(token);
+                    dispatcher.dispatch(ProcessManagerAction::Spawn(SpawnRequest {
+                        program: "sh".into(),
+                        args: vec!["-lc".into(), command],
+                        env: Vec::new(),
+                        fds: Vec::new(),
+                        notify: Some(Redispatcher::to::<Dbus>(move |event| match event {
+                            ProcessEvent::Spawned { .. } => DbusAction::BeforeSleepSpawned,
+                            ProcessEvent::Exited { .. }
+                            | ProcessEvent::Failed { .. }
+                            | ProcessEvent::Lost => DbusAction::BeforeSleepFinished { token },
+                        })),
+                    }));
+                    dispatcher.dispatch(IdleSchedulerAction::SetDeadline {
+                        id: IdleDeadlineId::SleepDelayCap,
+                        at: Instant::now() + BEFORE_SLEEP_SAFETY_CAP,
+                    });
+                } else {
+                    crate::config::execute_action(state, dispatcher, SeatId::SEAT0, action);
+                    self.sleep_inhibitor_fd = None;
+                }
+            } else {
+                self.sleep_inhibitor_fd = None;
+            }
+        } else {
+            self.active_before_sleep_token = None;
+            dispatcher
+                .dispatch(IdleSchedulerAction::ClearDeadline { id: IdleDeadlineId::SleepDelayCap });
+            if let Some(action) = state.config.idle.after_sleep.clone() {
+                crate::config::execute_action(state, dispatcher, SeatId::SEAT0, action);
+            }
+            crate::idle_policy::on_activity(state, dispatcher, Instant::now());
+            self.sync_sleep_inhibitor(state, dispatcher);
+        }
     }
 
     fn handle_properties_changed(
@@ -1062,6 +1207,19 @@ impl Dbus {
             self.session_path
         )));
         self.send_message(devices, Pending::SubscribeSessionSignals, dispatcher);
+
+        let mut sleep = make_method_call(MethodCallParams {
+            destination: "org.freedesktop.DBus".into(),
+            object_path: "/org/freedesktop/DBus".into(),
+            interface: "org.freedesktop.DBus".into(),
+            member: "AddMatch".into(),
+        });
+        sleep.set_serial(self.next_serial().as_u32());
+        sleep.add_value(Value::String(
+            "type='signal',sender='org.freedesktop.login1',path='/org/freedesktop/login1',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'"
+                .into(),
+        ));
+        self.send_message(sleep, Pending::SubscribeSessionSignals, dispatcher);
     }
 
     fn request_session_active(&mut self, dispatcher: &mut Dispatcher) {
@@ -1170,6 +1328,12 @@ pub enum DbusAction {
     SwitchVt {
         vt: u32,
     },
+    SyncSleepInhibitor,
+    BeforeSleepSpawned,
+    BeforeSleepFinished {
+        token: u64,
+    },
+    BeforeSleepSafetyTimeout,
 }
 
 impl ModelAction for DbusAction {}
@@ -1193,6 +1357,7 @@ impl Model for Dbus {
                 dispatcher.start_model(DBUS_READER_ID, DbusReader::new(fd));
                 self.track_login_owner(dispatcher);
                 self.subscribe_session_signals(dispatcher);
+                self.sync_sleep_inhibitor(state, dispatcher);
                 self.request_session_active(dispatcher);
                 self.request_session_vt(dispatcher);
             }
@@ -1209,6 +1374,24 @@ impl Model for Dbus {
             DevicePauseQuiesced { devnum } => self.finish_device_pause(devnum, dispatcher),
             SetLockedHint { locked } => self.set_locked_hint(locked, dispatcher),
             SwitchVt { vt } => self.switch_vt(state, vt, dispatcher),
+            SyncSleepInhibitor => self.sync_sleep_inhibitor(state, dispatcher),
+            BeforeSleepSpawned => {}
+            BeforeSleepFinished { token } => {
+                if self.active_before_sleep_token == Some(token) {
+                    self.active_before_sleep_token = None;
+                    self.sleep_inhibitor_fd = None;
+                    dispatcher.dispatch(IdleSchedulerAction::ClearDeadline {
+                        id: IdleDeadlineId::SleepDelayCap,
+                    });
+                }
+            }
+            BeforeSleepSafetyTimeout => {
+                if self.active_before_sleep_token.is_some() {
+                    log::warn!("before_sleep hook timed out after 5s; releasing sleep inhibitor");
+                    self.active_before_sleep_token = None;
+                    self.sleep_inhibitor_fd = None;
+                }
+            }
             PauseAckFinished { devnum, error } => {
                 if let Some(error) = error {
                     isolate_session_fault(
@@ -1512,6 +1695,10 @@ mod session_release_tests {
                 released_control: false,
                 login_owner: Some(LOGIN_OWNER.into()),
                 session_vt: None,
+                sleep_inhibitor_fd: None,
+                sleep_inhibitor_pending: false,
+                before_sleep_token: 0,
+                active_before_sleep_token: None,
             },
             peer,
         )
@@ -2526,5 +2713,364 @@ mod session_release_tests {
         dispatcher.test_count_queued_action(|action: &DrmAction| {
             matches!(action, DrmAction::RenderFrame { .. })
         })
+    }
+
+    fn prepare_for_sleep_signal(
+        sender: &str,
+        sleeping: bool,
+    ) -> dbus_message_parser::message::Message {
+        use dbus_message_parser::value::Value;
+
+        let mut message = signal_from(
+            sender,
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
+        );
+        message.add_value(Value::Boolean(sleeping));
+        message
+    }
+
+    fn nonblocking_pipe_is_closed(reader: &std::os::fd::OwnedFd) -> bool {
+        use {
+            nix::fcntl::{fcntl, FcntlArg, OFlag},
+            std::os::fd::AsFd,
+        };
+
+        let flags = OFlag::from_bits_truncate(fcntl(reader.as_fd(), FcntlArg::F_GETFL).unwrap());
+        fcntl(reader.as_fd(), FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).unwrap();
+        let borrowed = std::os::fd::AsRawFd::as_raw_fd(reader);
+        // SAFETY: borrowed only for the non-blocking read without taking ownership.
+        let mut file = unsafe { std::os::fd::BorrowedFd::borrow_raw(borrowed) };
+        let mut buf = [0u8; 1];
+        match nix::unistd::read(&mut file, &mut buf) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(nix::errno::Errno::EAGAIN) => false,
+            Err(err) => panic!("unexpected pipe read error: {err}"),
+        }
+    }
+
+    fn acquire_sleep_inhibitor(
+        session: &mut super::Dbus,
+        state: &mut crate::state::State,
+        dispatcher: &mut crate::runner::Dispatcher,
+    ) -> std::os::fd::OwnedFd {
+        use dbus_message_parser::{message::Message, value::Value};
+
+        session
+            .process(state, super::DbusAction::SyncSleepInhibitor, dispatcher)
+            .expect("sync sleep inhibitor");
+        assert!(session.sleep_inhibitor_pending);
+
+        let (&serial, _) = session
+            .pending
+            .iter()
+            .find(|(_, pending)| matches!(pending, super::Pending::InhibitSleep))
+            .expect("InhibitSleep pending call");
+
+        let mut call = Message::method_call(
+            "org.freedesktop.login1".try_into().unwrap(),
+            "/org/freedesktop/login1".try_into().unwrap(),
+            "org.freedesktop.login1.Manager".try_into().unwrap(),
+            "Inhibit".try_into().unwrap(),
+        );
+        call.set_serial(serial.as_u32());
+        let mut reply = call.method_return().unwrap();
+        reply.add_value(Value::UnixFD(0));
+
+        let (reader, writer) = nix::unistd::pipe().unwrap();
+        session.handle_message(state, reply, vec![writer], dispatcher);
+        assert!(!session.sleep_inhibitor_pending);
+        assert!(session.sleep_inhibitor_fd.is_some());
+        reader
+    }
+
+    #[test]
+    fn prepare_for_sleep_spawn_holds_inhibitor_until_exit_or_safety_cap() {
+        use crate::{
+            config::CompositorAction,
+            process::{ProcessEvent, ProcessManagerAction},
+            scheduler::idle_scheduler::{IdleDeadlineId, IdleSchedulerAction},
+        };
+
+        let mut session = dbus_for_tests();
+        let mut state = crate::test_support::state_for_tests();
+        state.config.idle.before_sleep =
+            Some(CompositorAction::Spawn { command: "swaylock -f".into() });
+        let mut dispatcher = crate::runner::Dispatcher::default();
+
+        let reader1 = acquire_sleep_inhibitor(&mut session, &mut state, &mut dispatcher);
+        assert!(!nonblocking_pipe_is_closed(&reader1));
+        let _ = dispatcher.test_take_queued_actions::<crate::io_uring::model::IoUringAction>();
+
+        session.handle_message(
+            &mut state,
+            prepare_for_sleep_signal(LOGIN_OWNER, true),
+            Vec::new(),
+            &mut dispatcher,
+        );
+
+        let spawns = dispatcher.test_take_queued_actions::<ProcessManagerAction>();
+        assert_eq!(spawns.len(), 1);
+        let notify = match spawns.into_iter().next().unwrap() {
+            ProcessManagerAction::Spawn(req) => {
+                assert_eq!(req.program, "sh");
+                assert_eq!(req.args, vec!["-lc", "swaylock -f"]);
+                req.notify.expect("before_sleep spawn notify")
+            }
+            _ => panic!("unexpected ProcessManagerAction"),
+        };
+
+        assert!(dispatcher.test_has_queued_action(|action: &IdleSchedulerAction| {
+            matches!(
+                action,
+                IdleSchedulerAction::SetDeadline { id: IdleDeadlineId::SleepDelayCap, .. }
+            )
+        }));
+        let _ = dispatcher.test_take_queued_actions::<IdleSchedulerAction>();
+
+        let token = session
+            .active_before_sleep_token
+            .expect("active before_sleep token");
+        assert!(session.sleep_inhibitor_fd.is_some());
+        assert!(!nonblocking_pipe_is_closed(&reader1));
+
+        // Stale token is ignored and keeps the inhibitor held.
+        session
+            .process(
+                &mut state,
+                super::DbusAction::BeforeSleepFinished { token: token + 1 },
+                &mut dispatcher,
+            )
+            .expect("stale finish");
+        assert_eq!(session.active_before_sleep_token, Some(token));
+        assert!(session.sleep_inhibitor_fd.is_some());
+        assert!(!nonblocking_pipe_is_closed(&reader1));
+
+        // Matching token via ProcessEvent drops the inhibitor and clears SleepDelayCap.
+        dispatcher.redispatch_to(
+            notify,
+            ProcessEvent::Exited { exit: crate::process::ChildExit::Code(0) },
+        );
+        let actions = dispatcher.test_take_queued_actions::<super::DbusAction>();
+        assert_eq!(actions.len(), 1);
+        let action = actions.into_iter().next().unwrap();
+        session
+            .process(&mut state, action, &mut dispatcher)
+            .expect("matching finish");
+        assert!(session.active_before_sleep_token.is_none());
+        assert!(session.sleep_inhibitor_fd.is_none());
+        assert!(nonblocking_pipe_is_closed(&reader1));
+        assert!(dispatcher.test_has_queued_action(|action: &IdleSchedulerAction| {
+            matches!(
+                action,
+                IdleSchedulerAction::ClearDeadline { id: IdleDeadlineId::SleepDelayCap }
+            )
+        }));
+
+        // Safety cap timeout also drops the inhibitor when the child is still running.
+        let reader2 = acquire_sleep_inhibitor(&mut session, &mut state, &mut dispatcher);
+        session.handle_message(
+            &mut state,
+            prepare_for_sleep_signal(LOGIN_OWNER, true),
+            Vec::new(),
+            &mut dispatcher,
+        );
+        assert!(session.active_before_sleep_token.is_some());
+        assert!(session.sleep_inhibitor_fd.is_some());
+        assert!(!nonblocking_pipe_is_closed(&reader2));
+
+        session
+            .process(&mut state, super::DbusAction::BeforeSleepSafetyTimeout, &mut dispatcher)
+            .expect("safety timeout");
+        assert!(session.active_before_sleep_token.is_none());
+        assert!(session.sleep_inhibitor_fd.is_none());
+        assert!(nonblocking_pipe_is_closed(&reader2));
+    }
+
+    #[test]
+    fn prepare_for_sleep_non_spawn_runs_and_releases_inhibitor_immediately() {
+        use crate::{
+            config::CompositorAction,
+            state::{BackendOutputRef, DrmId},
+            test_support::test_output,
+        };
+
+        let mut session = dbus_for_tests();
+        let mut state = crate::test_support::state_for_tests();
+        let output_id = state.insert_output(test_output(
+            BackendOutputRef::new(DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "eDP-1",
+        ));
+        state.config.idle.before_sleep = Some(CompositorAction::PowerOffOutputs);
+        let mut dispatcher = crate::runner::Dispatcher::default();
+
+        let reader = acquire_sleep_inhibitor(&mut session, &mut state, &mut dispatcher);
+        assert!(state.outputs.try_get(output_id).unwrap().powered);
+
+        session.handle_message(
+            &mut state,
+            prepare_for_sleep_signal(LOGIN_OWNER, true),
+            Vec::new(),
+            &mut dispatcher,
+        );
+
+        assert!(!state.outputs.try_get(output_id).unwrap().powered);
+        assert!(session.sleep_inhibitor_fd.is_none());
+        assert!(session.active_before_sleep_token.is_none());
+        assert!(nonblocking_pipe_is_closed(&reader));
+    }
+
+    #[test]
+    fn prepare_for_sleep_false_runs_after_sleep_resets_idle_and_reacquires_inhibitor() {
+        use {
+            crate::{
+                config::{CompositorAction, IdleTimeoutConfig},
+                night_light::NightBrightness,
+                process::ProcessManagerAction,
+                scheduler::idle_scheduler::{IdleDeadlineId, IdleSchedulerAction},
+            },
+            std::time::{Duration, Instant},
+        };
+
+        let mut session = dbus_for_tests();
+        let mut state = crate::test_support::state_for_tests();
+        state.config.idle.before_sleep =
+            Some(CompositorAction::Spawn { command: "lock-before".into() });
+        state.config.idle.after_sleep =
+            Some(CompositorAction::Spawn { command: "after-wake".into() });
+        state.config.idle.timeouts = vec![IdleTimeoutConfig {
+            timeout_secs: 60,
+            on_timeout: CompositorAction::Dim {
+                brightness: NightBrightness::from_f32(0.3).unwrap(),
+            },
+            on_resume: Some(CompositorAction::Undim),
+            ignore_inhibitors: false,
+        }];
+
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        let t0 = Instant::now();
+        crate::idle_policy::sync_config(&mut state, &mut dispatcher, t0);
+        crate::idle_policy::evaluate(&mut state, &mut dispatcher, t0 + Duration::from_secs(60));
+        assert!(state.dim_brightness.is_some());
+
+        session.active_before_sleep_token = Some(1);
+        let _ = dispatcher.test_take_queued_actions::<IdleSchedulerAction>();
+        let _ = dispatcher.test_take_queued_actions::<ProcessManagerAction>();
+
+        session.handle_message(
+            &mut state,
+            prepare_for_sleep_signal(LOGIN_OWNER, false),
+            Vec::new(),
+            &mut dispatcher,
+        );
+
+        assert!(session.active_before_sleep_token.is_none());
+        assert!(state.dim_brightness.is_none());
+        assert!(dispatcher.test_has_queued_action(|action: &IdleSchedulerAction| {
+            matches!(
+                action,
+                IdleSchedulerAction::ClearDeadline { id: IdleDeadlineId::SleepDelayCap }
+            )
+        }));
+        assert!(dispatcher.test_has_queued_action(|action: &IdleSchedulerAction| {
+            matches!(
+                action,
+                IdleSchedulerAction::SetDeadline { id: IdleDeadlineId::PolicyTimeout(0), .. }
+            )
+        }));
+        let spawns = dispatcher.test_take_queued_actions::<ProcessManagerAction>();
+        assert_eq!(spawns.len(), 1);
+        match spawns.into_iter().next().unwrap() {
+            ProcessManagerAction::Spawn(req) => {
+                assert_eq!(req.args, vec!["-lc", "after-wake"]);
+            }
+            _ => panic!("unexpected ProcessManagerAction"),
+        }
+        assert!(session.sleep_inhibitor_pending);
+        assert!(session
+            .pending
+            .values()
+            .any(|pending| matches!(pending, super::Pending::InhibitSleep)));
+    }
+
+    #[test]
+    fn session_lock_and_unlock_signals_execute_configured_hooks() {
+        use crate::{config::CompositorAction, process::ProcessManagerAction};
+
+        let mut session = dbus_for_tests();
+        let mut state = crate::test_support::state_for_tests();
+        state.config.idle.on_lock = Some(CompositorAction::Spawn { command: "on-lock".into() });
+        state.config.idle.on_unlock = Some(CompositorAction::Spawn { command: "on-unlock".into() });
+        let mut dispatcher = crate::runner::Dispatcher::default();
+
+        // Non-login_owner sender is ignored.
+        let intruder_lock = signal_from(
+            ":1.99",
+            "/org/freedesktop/login1/session/self",
+            "org.freedesktop.login1.Session",
+            "Lock",
+        );
+        let intruder_unlock = signal_from(
+            ":1.99",
+            "/org/freedesktop/login1/session/self",
+            "org.freedesktop.login1.Session",
+            "Unlock",
+        );
+        session.handle_message(&mut state, intruder_lock, Vec::new(), &mut dispatcher);
+        session.handle_message(&mut state, intruder_unlock, Vec::new(), &mut dispatcher);
+        assert!(dispatcher
+            .test_take_queued_actions::<ProcessManagerAction>()
+            .is_empty());
+
+        session.handle_message(&mut state, session_signal("Lock"), Vec::new(), &mut dispatcher);
+        session.handle_message(&mut state, session_signal("Unlock"), Vec::new(), &mut dispatcher);
+        let spawns = dispatcher.test_take_queued_actions::<ProcessManagerAction>();
+        assert_eq!(spawns.len(), 2);
+        let cmds: Vec<Vec<String>> = spawns
+            .into_iter()
+            .map(|action| match action {
+                ProcessManagerAction::Spawn(req) => req.args,
+                _ => panic!("unexpected ProcessManagerAction"),
+            })
+            .collect();
+        assert_eq!(cmds, vec![vec!["-lc", "on-lock"], vec!["-lc", "on-unlock"]]);
+    }
+
+    #[test]
+    fn sync_sleep_inhibitor_drops_fd_when_before_sleep_removed() {
+        use crate::{
+            config::CompositorAction,
+            scheduler::idle_scheduler::{IdleDeadlineId, IdleSchedulerAction},
+        };
+
+        let mut session = dbus_for_tests();
+        let mut state = crate::test_support::state_for_tests();
+        state.config.idle.before_sleep = Some(CompositorAction::PowerOffOutputs);
+        let mut dispatcher = crate::runner::Dispatcher::default();
+
+        let reader = acquire_sleep_inhibitor(&mut session, &mut state, &mut dispatcher);
+        assert!(!nonblocking_pipe_is_closed(&reader));
+
+        state.config.idle.before_sleep = None;
+        session
+            .process(&mut state, super::DbusAction::SyncSleepInhibitor, &mut dispatcher)
+            .expect("sync removal");
+
+        assert!(session.sleep_inhibitor_fd.is_none());
+        assert!(session.active_before_sleep_token.is_none());
+        assert!(nonblocking_pipe_is_closed(&reader));
+        assert!(dispatcher.test_has_queued_action(|action: &IdleSchedulerAction| {
+            matches!(
+                action,
+                IdleSchedulerAction::ClearDeadline { id: IdleDeadlineId::SleepDelayCap }
+            )
+        }));
     }
 }

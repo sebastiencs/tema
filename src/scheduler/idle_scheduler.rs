@@ -122,7 +122,11 @@ impl IdleScheduler {
         self.timer_fd.get().ok().flatten().is_some()
     }
 
-    fn expire(&mut self, now: Instant) {
+    fn expire(&mut self, now: Instant, dispatcher: &mut Dispatcher) {
+        let sleep_cap_expired = self
+            .deadlines
+            .get(&IdleDeadlineId::SleepDelayCap)
+            .is_some_and(|&at| at <= now);
         #[cfg(test)]
         {
             let mut due: Vec<(Instant, IdleDeadlineId)> = self
@@ -131,17 +135,19 @@ impl IdleScheduler {
                 .filter(|(_, at)| **at <= now)
                 .map(|(id, at)| (*at, *id))
                 .collect();
-            if due.is_empty() {
-                return;
+            if !due.is_empty() {
+                due.sort_unstable();
+                for (_, id) in &due {
+                    self.deadlines.remove(id);
+                }
+                self.fired.extend(due.into_iter().map(|(_, id)| id));
             }
-            due.sort_unstable();
-            for (_, id) in &due {
-                self.deadlines.remove(id);
-            }
-            self.fired.extend(due.into_iter().map(|(_, id)| id));
         }
         #[cfg(not(test))]
         self.deadlines.retain(|_, at| *at > now);
+        if sleep_cap_expired {
+            dispatcher.dispatch(crate::dbus::DbusAction::BeforeSleepSafetyTimeout);
+        }
     }
 
     /// Arm the soonest remaining deadline. A zero `it_value` disarms a
@@ -156,7 +162,7 @@ impl IdleScheduler {
             };
             let now = Instant::now();
             if deadline <= now {
-                self.expire(now);
+                self.expire(now, dispatcher);
                 continue;
             }
             self.armed_deadline = Some(deadline);
@@ -217,7 +223,7 @@ impl Model for IdleScheduler {
                 self.arm(dispatcher);
             }
             IdleSchedulerAction::Evaluate { now } => {
-                self.expire(now);
+                self.expire(now, dispatcher);
                 self.arm(dispatcher);
                 crate::wayland_objects::ext_idle_notification_v1::evaluate(state, dispatcher, now);
                 crate::idle_policy::evaluate(state, dispatcher, now);
@@ -225,7 +231,7 @@ impl Model for IdleScheduler {
             IdleSchedulerAction::Fired => {
                 self.read_op_id = None;
                 let now = Instant::now();
-                self.expire(now);
+                self.expire(now, dispatcher);
                 self.arm(dispatcher);
                 crate::wayland_objects::ext_idle_notification_v1::evaluate(state, dispatcher, now);
                 crate::idle_policy::evaluate(state, dispatcher, now);
@@ -491,5 +497,35 @@ mod tests {
         assert!(state
             .globals
             .contains_interface("zwp_idle_inhibit_manager_v1"));
+    }
+
+    #[test]
+    fn sleep_delay_cap_expiry_dispatches_safety_timeout() {
+        let mut state = state_for_tests();
+        let mut scheduler = IdleScheduler::new();
+        let mut dispatcher = Dispatcher::default();
+
+        let cap = later(5);
+        scheduler
+            .process(
+                &mut state,
+                IdleSchedulerAction::SetDeadline { id: IdleDeadlineId::SleepDelayCap, at: cap },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(!dispatcher.test_has_queued_action(|action: &crate::dbus::DbusAction| {
+            matches!(action, crate::dbus::DbusAction::BeforeSleepSafetyTimeout)
+        }));
+
+        scheduler
+            .process(&mut state, IdleSchedulerAction::Evaluate { now: cap }, &mut dispatcher)
+            .unwrap();
+        assert_eq!(
+            dispatcher.test_count_queued_action(|action: &crate::dbus::DbusAction| {
+                matches!(action, crate::dbus::DbusAction::BeforeSleepSafetyTimeout)
+            }),
+            1
+        );
+        assert_eq!(scheduler.deadline(IdleDeadlineId::SleepDelayCap), None);
     }
 }

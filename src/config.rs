@@ -1998,6 +1998,8 @@ pub fn reload_from_disk(
     let previous_blur = state.config.effects.blur;
     let night_light_changed = next.night_light != state.config.night_light;
     let idle_timeouts_changed = state.config.idle.timeouts != next.idle.timeouts;
+    let before_sleep_presence_changed =
+        state.config.idle.before_sleep.is_some() != next.idle.before_sleep.is_some();
     let changed = state.config != next;
     let previous_config = state.config.clone();
     state.config = next;
@@ -2028,6 +2030,9 @@ pub fn reload_from_disk(
     }
     if idle_timeouts_changed {
         crate::idle_policy::sync_config(state, dispatcher, std::time::Instant::now());
+    }
+    if before_sleep_presence_changed {
+        dispatcher.dispatch(crate::dbus::DbusAction::SyncSleepInhibitor);
     }
     crate::seats::apply_seat_config(state, dispatcher, previous_config.seats != state.config.seats);
     if fullscreen_layer_changed {
@@ -6374,5 +6379,61 @@ mod tests {
             let err = RuntimeConfig::parse_for_test(non_dim, &xkb).unwrap_err();
             assert!(err.to_string().contains("brightness"), "{err:#}");
         }
+    }
+
+    #[test]
+    fn idle_config_reload_dispatches_sync_sleep_inhibitor_on_presence_change() {
+        let temp_dir = mktemp::Temp::new_dir().unwrap();
+        let path = temp_dir.to_path_buf().join("config.toml");
+        fs::write(&path, "[general]\nouter_gap = 4\n").unwrap();
+
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
+        let mut state = state_for_tests_with_config(config);
+        state.config.path = path.clone();
+        let mut dispatcher = Dispatcher::default();
+
+        fs::write(
+            &path,
+            r#"
+            [idle]
+            before_sleep = { action = "spawn", command = "swaylock -f" }
+            "#,
+        )
+        .unwrap();
+        reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
+        assert_eq!(
+            dispatcher.test_count_queued_action::<crate::dbus::DbusAction>(|action| {
+                matches!(action, crate::dbus::DbusAction::SyncSleepInhibitor)
+            }),
+            1
+        );
+
+        let _ = dispatcher.test_take_queued_actions::<crate::dbus::DbusAction>();
+        fs::write(
+            &path,
+            r#"
+            [idle]
+            before_sleep = { action = "power-off-outputs" }
+            "#,
+        )
+        .unwrap();
+        reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
+        assert_eq!(
+            dispatcher.test_count_queued_action::<crate::dbus::DbusAction>(|action| {
+                matches!(action, crate::dbus::DbusAction::SyncSleepInhibitor)
+            }),
+            0
+        );
+
+        let _ = dispatcher.test_take_queued_actions::<crate::dbus::DbusAction>();
+        fs::write(&path, "[idle]\n").unwrap();
+        reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
+        assert_eq!(
+            dispatcher.test_count_queued_action::<crate::dbus::DbusAction>(|action| {
+                matches!(action, crate::dbus::DbusAction::SyncSleepInhibitor)
+            }),
+            1
+        );
     }
 }
