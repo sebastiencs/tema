@@ -1,1 +1,331 @@
+use std::time::{Duration, Instant};
 
+use crate::config::Rgba;
+
+/// Cubic-Bezier timing function from `(0, 0)` to `(1, 1)`.
+#[derive(Clone, Copy, Debug)]
+pub struct CubicBezier {
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+}
+
+impl CubicBezier {
+    /// Matches StatsPill / WorkspacePreview easing curve.
+    pub const EASE_OUT_EXPO: Self = Self { x1: 0.16, y1: 1.0, x2: 0.3, y2: 1.0 };
+    pub const EASE_OUT_CUBIC: Self = Self { x1: 0.33, y1: 1.0, x2: 0.68, y2: 1.0 };
+
+    #[inline]
+    fn sample_axis(p1: f32, p2: f32, u: f32) -> f32 {
+        let c = 3.0 * p1;
+        let b = 3.0 * (p2 - p1) - c;
+        let a = 1.0 - c - b;
+        ((a * u + b) * u + c) * u
+    }
+
+    #[inline]
+    fn sample_axis_derivative(p1: f32, p2: f32, u: f32) -> f32 {
+        let c = 3.0 * p1;
+        let b = 3.0 * (p2 - p1) - c;
+        let a = 1.0 - c - b;
+        (3.0 * a * u + 2.0 * b) * u + c
+    }
+
+    /// Evaluate the curve at normalized time `t` (clamped to `[0.0, 1.0]`).
+    pub fn sample(&self, t: f32) -> f32 {
+        if !t.is_finite() {
+            return if t.is_infinite() && t.is_sign_positive() { 1.0 } else { 0.0 };
+        }
+        let t = t.clamp(0.0, 1.0);
+        if t == 0.0 {
+            return 0.0;
+        }
+        if t == 1.0 {
+            return 1.0;
+        }
+
+        let mut lo = 0.0_f32;
+        let mut hi = 1.0_f32;
+        let mut u = t;
+
+        for _ in 0..16 {
+            let err = Self::sample_axis(self.x1, self.x2, u) - t;
+            if err.abs() < 1e-6 || (hi - lo) < 1e-6 {
+                break;
+            }
+            if err < 0.0 {
+                lo = u;
+            } else {
+                hi = u;
+            }
+
+            let dx = Self::sample_axis_derivative(self.x1, self.x2, u);
+            let next_u = if dx.abs() >= 1e-6 { u - err / dx } else { f32::NAN };
+            if next_u > lo && next_u < hi {
+                u = next_u;
+            } else {
+                u = 0.5 * (lo + hi);
+            }
+        }
+
+        Self::sample_axis(self.y1, self.y2, u)
+    }
+}
+
+/// Time-based scalar interpolator paced by external frame timestamps.
+#[derive(Clone, Copy, Debug)]
+pub struct AnimFloat {
+    from: f32,
+    to: f32,
+    current: f32,
+    start: Option<Instant>,
+    duration: Duration,
+    curve: CubicBezier,
+}
+
+impl AnimFloat {
+    /// Create a settled `AnimFloat` at `initial`.
+    pub fn new(initial: f32, duration: Duration, curve: CubicBezier) -> Self {
+        Self {
+            from: initial,
+            to: initial,
+            current: initial,
+            start: None,
+            duration,
+            curve,
+        }
+    }
+
+    /// Animate smoothly from the current value to `target` starting at `now`.
+    /// No-op if `target == self.to`.
+    pub fn set_target(&mut self, target: f32, now: Instant) {
+        if target == self.to {
+            return;
+        }
+        if self.start.is_some() {
+            let _ = self.step(now);
+        }
+        if self.duration.is_zero() || self.current == target {
+            self.from = target;
+            self.to = target;
+            self.current = target;
+            self.start = None;
+            return;
+        }
+        self.from = self.current;
+        self.to = target;
+        self.start = Some(now);
+    }
+
+    /// Immediately jump to `value` and cancel any active transition.
+    pub fn snap(&mut self, value: f32) {
+        self.from = value;
+        self.to = value;
+        self.current = value;
+        self.start = None;
+    }
+
+    /// Current interpolated value.
+    pub fn value(&self) -> f32 {
+        self.current
+    }
+
+    /// Whether a transition is currently in flight.
+    pub fn is_active(&self) -> bool {
+        self.start.is_some()
+    }
+
+    /// Advance the transition to `now`, returning `true` if [`Self::value`] changed.
+    pub fn step(&mut self, now: Instant) -> bool {
+        let Some(start) = self.start else {
+            return false;
+        };
+
+        let elapsed = now.saturating_duration_since(start);
+        if self.duration.is_zero() || elapsed >= self.duration {
+            let changed = self.current != self.to;
+            self.current = self.to;
+            self.from = self.to;
+            self.start = None;
+            return changed;
+        }
+
+        let t = elapsed.as_secs_f32() / self.duration.as_secs_f32();
+        let next = self.from + (self.to - self.from) * self.curve.sample(t);
+        let changed = next != self.current;
+        self.current = next;
+        changed
+    }
+}
+
+/// Critically damped (or tunable) spring scalar interpolator.
+#[derive(Clone, Copy, Debug)]
+pub struct SpringFloat {
+    value: f32,
+    velocity: f32,
+    target: f32,
+    stiffness: f32,
+    damping: f32,
+}
+
+impl SpringFloat {
+    const SETTLE_EPS: f32 = 0.001;
+    const MAX_DT_SECS: f32 = 0.05;
+    const SUBSTEP_DT_SECS: f32 = 0.005;
+
+    /// Create a settled `SpringFloat` at `initial`.
+    pub fn new(initial: f32, stiffness: f32, damping: f32) -> Self {
+        Self {
+            value: initial,
+            velocity: 0.0,
+            target: initial,
+            stiffness,
+            damping,
+        }
+    }
+
+    /// Update the spring target position.
+    pub fn set_target(&mut self, target: f32) {
+        self.target = target;
+        if !self.is_active() {
+            self.value = target;
+            self.velocity = 0.0;
+        }
+    }
+
+    /// Current spring position.
+    pub fn value(&self) -> f32 {
+        self.value
+    }
+
+    /// Whether the spring has not yet settled at `target`.
+    pub fn is_active(&self) -> bool {
+        (self.value - self.target).abs() >= Self::SETTLE_EPS
+            || self.velocity.abs() >= Self::SETTLE_EPS
+    }
+
+    /// Advance the spring by `dt_secs` (clamped to `<= 0.05` s), returning `true` if `value` changed.
+    pub fn step(&mut self, dt_secs: f32) -> bool {
+        if !self.is_active() || !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return false;
+        }
+
+        let prev = self.value;
+        let clamped_dt = dt_secs.min(Self::MAX_DT_SECS);
+        let substeps = (clamped_dt / Self::SUBSTEP_DT_SECS).ceil().max(1.0) as u32;
+        let h = clamped_dt / substeps as f32;
+
+        for _ in 0..substeps {
+            let accel = -self.stiffness * (self.value - self.target) - self.damping * self.velocity;
+            self.velocity += accel * h;
+            self.value += self.velocity * h;
+        }
+
+        if !self.is_active() {
+            self.value = self.target;
+            self.velocity = 0.0;
+        }
+
+        self.value != prev
+    }
+}
+
+/// Linearly interpolate two [`Rgba`] colors with `t` clamped to `[0.0, 1.0]`.
+pub fn lerp_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let t = if !t.is_finite() {
+        if t.is_infinite() && t.is_sign_positive() {
+            1.0
+        } else {
+            0.0
+        }
+    } else {
+        t.clamp(0.0, 1.0)
+    };
+    let lerp_ch = |c0: u8, c1: u8| -> u8 {
+        let v = f32::from(c0) + (f32::from(c1) - f32::from(c0)) * t;
+        v.round().clamp(0.0, 255.0) as u8
+    };
+    Rgba::new(lerp_ch(a.r, b.r), lerp_ch(a.g, b.g), lerp_ch(a.b, b.b), lerp_ch(a.a, b.a))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cubic_bezier_endpoints_and_monotonic_progression() {
+        for curve in [CubicBezier::EASE_OUT_EXPO, CubicBezier::EASE_OUT_CUBIC] {
+            assert_eq!(curve.sample(-0.5), 0.0);
+            assert_eq!(curve.sample(0.0), 0.0);
+            assert_eq!(curve.sample(1.0), 1.0);
+            assert_eq!(curve.sample(2.0), 1.0);
+
+            let mut prev = 0.0_f32;
+            for step in 1..=20 {
+                let t = step as f32 / 20.0;
+                let v = curve.sample(t);
+                assert!(v >= prev, "non-monotonic at t={t}: {v} < {prev}");
+                assert!((0.0..=1.0).contains(&v), "out of range at t={t}: {v}");
+                prev = v;
+            }
+            assert!(curve.sample(0.5) > 0.5, "ease-out curve should exceed linear midpoint");
+        }
+    }
+
+    #[test]
+    fn anim_float_and_spring_float_converge_to_target_and_become_inactive() {
+        let t0 = Instant::now();
+        let mut anim = AnimFloat::new(0.0, Duration::from_millis(100), CubicBezier::EASE_OUT_CUBIC);
+        assert!(!anim.is_active());
+        assert_eq!(anim.value(), 0.0);
+
+        anim.set_target(10.0, t0);
+        assert!(anim.is_active());
+        // No-op when target equals current target.
+        anim.set_target(10.0, t0 + Duration::from_millis(20));
+
+        assert!(anim.step(t0 + Duration::from_millis(50)));
+        assert!(anim.value() > 5.0 && anim.value() < 10.0);
+        assert!(anim.is_active());
+
+        assert!(anim.step(t0 + Duration::from_millis(100)));
+        assert_eq!(anim.value(), 10.0);
+        assert!(!anim.is_active());
+        assert!(!anim.step(t0 + Duration::from_millis(150)));
+
+        anim.snap(3.0);
+        assert_eq!(anim.value(), 3.0);
+        assert!(!anim.is_active());
+
+        // Critically damped spring: k=250, c=2*sqrt(250) ~= 31.62.
+        let mut spring = SpringFloat::new(0.0, 250.0, 31.62);
+        assert!(!spring.is_active());
+        spring.set_target(1.0);
+        assert!(spring.is_active());
+
+        // Large dt is clamped safely without exploding.
+        assert!(spring.step(1.0));
+        assert!(spring.value().is_finite() && spring.value() > 0.0);
+
+        for _ in 0..120 {
+            spring.step(1.0 / 60.0);
+        }
+        assert!(!spring.is_active());
+        assert_eq!(spring.value(), 1.0);
+        assert!(!spring.step(1.0 / 60.0));
+    }
+
+    #[test]
+    fn lerp_rgba_interpolates_channels_and_clamps_t() {
+        let a = Rgba::new(0, 100, 200, 0);
+        let b = Rgba::new(100, 200, 0, 255);
+
+        assert_eq!(lerp_rgba(a, b, -1.0), a);
+        assert_eq!(lerp_rgba(a, b, 0.0), a);
+        assert_eq!(lerp_rgba(a, b, 1.0), b);
+        assert_eq!(lerp_rgba(a, b, 2.5), b);
+
+        assert_eq!(lerp_rgba(a, b, 0.5), Rgba::new(50, 150, 100, 128));
+    }
+}
