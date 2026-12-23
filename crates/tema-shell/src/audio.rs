@@ -216,6 +216,33 @@ impl ThreadAudioState {
             .find(|d| d.id == node_id)
     }
 
+    fn find_device_mut(&mut self, node_id: u32) -> Option<&mut AudioDevice> {
+        self.state
+            .sinks
+            .iter_mut()
+            .chain(self.state.sources.iter_mut())
+            .find(|d| d.id == node_id)
+    }
+
+    fn set_device_volume_optimistic(&mut self, node_id: u32, volume_pct: u8) {
+        let clamped = volume_pct.min(150);
+        if let Some(dev) = self.find_device_mut(node_id) {
+            if dev.volume_pct != clamped {
+                dev.volume_pct = clamped;
+                self.publish();
+            }
+        }
+    }
+
+    fn set_device_mute_optimistic(&mut self, node_id: u32, muted: bool) {
+        if let Some(dev) = self.find_device_mut(node_id) {
+            if dev.muted != muted {
+                dev.muted = muted;
+                self.publish();
+            }
+        }
+    }
+
     fn upsert_device(&mut self, dev: AudioDevice) {
         let list = if dev.is_sink { &mut self.state.sinks } else { &mut self.state.sources };
         if let Some(existing) = list.iter_mut().find(|d| d.id == dev.id) {
@@ -308,10 +335,24 @@ impl ThreadAudioState {
     }
 }
 
+// Field declaration order matters: Rust drops fields top-to-bottom, so `_listener`
+// must precede the proxy (`node` / `metadata`) to unhook before `pw_proxy` is destroyed.
+struct BoundNode {
+    _listener: NodeListener,
+    node: Node,
+}
+
+struct BoundMetadata {
+    id: u32,
+    _listener: MetadataListener,
+    metadata: Metadata,
+}
+
 pub struct AudioBackend {
     state: Arc<Mutex<AudioState>>,
     tx: pipewire::channel::Sender<AudioCommand>,
     wakeup_read: Option<OwnedFd>,
+    wakeup_closed: AtomicBool,
     alive: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -342,14 +383,27 @@ impl AudioBackend {
             alive.store(false, Ordering::Release);
         }
 
-        Self { state, tx, wakeup_read, alive, thread }
+        Self {
+            state,
+            tx,
+            wakeup_read,
+            wakeup_closed: AtomicBool::new(false),
+            alive,
+            thread,
+        }
     }
 
     pub fn wakeup_fd(&self) -> Option<RawFd> {
+        if self.wakeup_closed.load(Ordering::Acquire) {
+            return None;
+        }
         self.wakeup_read.as_ref().map(AsRawFd::as_raw_fd)
     }
 
     pub fn drain_wakeup(&self) -> bool {
+        if self.wakeup_closed.load(Ordering::Acquire) {
+            return false;
+        }
         let Some(ref fd) = self.wakeup_read else {
             return false;
         };
@@ -360,6 +414,7 @@ impl AudioBackend {
             if n > 0 {
                 drained = true;
             } else if n == 0 {
+                self.wakeup_closed.store(true, Ordering::Release);
                 break;
             } else {
                 let err = std::io::Error::last_os_error();
@@ -439,10 +494,8 @@ fn run_pipewire_thread(
     thread_state.borrow_mut().state.available = true;
     thread_state.borrow().publish();
 
-    let nodes: Rc<RefCell<HashMap<u32, (Node, NodeListener)>>> =
-        Rc::new(RefCell::new(HashMap::new()));
-    let default_metadata: Rc<RefCell<Option<(u32, Metadata, MetadataListener)>>> =
-        Rc::new(RefCell::new(None));
+    let nodes: Rc<RefCell<HashMap<u32, BoundNode>>> = Rc::new(RefCell::new(HashMap::new()));
+    let default_metadata: Rc<RefCell<Option<BoundMetadata>>> = Rc::new(RefCell::new(None));
 
     let _core_listener = {
         let ml = mainloop.clone();
@@ -454,7 +507,7 @@ fn run_pipewire_thread(
                     log::warn!("PipeWire core fatal error ({res}): {message}");
                     alive_err.store(false, Ordering::Release);
                     let mut st = ts.borrow_mut();
-                    st.state.available = false;
+                    st.state = AudioState::default();
                     st.publish();
                     ml.quit();
                 } else {
@@ -542,7 +595,9 @@ fn run_pipewire_thread(
 
                         node.subscribe_params(&[ParamType::Props]);
                         node.enum_params(0, Some(ParamType::Props), 0, u32::MAX);
-                        nodes_add.borrow_mut().insert(global.id, (node, listener));
+                        nodes_add
+                            .borrow_mut()
+                            .insert(global.id, BoundNode { _listener: listener, node });
                     }
                     ObjectType::Metadata => {
                         if props.get("metadata.name") != Some("default") {
@@ -562,7 +617,10 @@ fn run_pipewire_thread(
                         let ts_meta = Rc::clone(&ts_add);
                         let listener = metadata
                             .add_listener_local()
-                            .property(move |_subject, key, _type_, value| {
+                            .property(move |subject, key, _type_, value| {
+                                if subject != pipewire::core::PW_ID_CORE {
+                                    return 0;
+                                }
                                 if let Some(key) = key {
                                     ts_meta.borrow_mut().set_metadata_property(key, value);
                                 } else {
@@ -572,7 +630,8 @@ fn run_pipewire_thread(
                             })
                             .register();
 
-                        *meta_add.borrow_mut() = Some((global.id, metadata, listener));
+                        *meta_add.borrow_mut() =
+                            Some(BoundMetadata { id: global.id, _listener: listener, metadata });
                     }
                     _ => {}
                 }
@@ -581,10 +640,7 @@ fn run_pipewire_thread(
                 if nodes_remove.borrow_mut().remove(&id).is_some() {
                     ts_remove.borrow_mut().remove_device(id);
                 }
-                let remove_meta = meta_remove
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|(mid, _, _)| *mid == id);
+                let remove_meta = meta_remove.borrow().as_ref().is_some_and(|m| m.id == id);
                 if remove_meta {
                     *meta_remove.borrow_mut() = None;
                     ts_remove.borrow_mut().clear_metadata();
@@ -601,29 +657,34 @@ fn run_pipewire_thread(
 
         rx.attach(mainloop.loop_(), move |cmd| match cmd {
             AudioCommand::SetVolume { node_id, volume_pct } => {
+                let clamped_pct = volume_pct.min(150);
                 let channels = ts
                     .borrow()
                     .find_device(node_id)
                     .map(|d| d.channels)
                     .unwrap_or(2);
-                if let Some((node, _)) = nodes.borrow().get(&node_id) {
-                    let vols = vec![pct_to_linear(volume_pct); channels.max(1)];
+                if let Some(bound) = nodes.borrow().get(&node_id) {
+                    let vols = vec![pct_to_linear(clamped_pct); channels.max(1)];
                     let bytes = build_props_pod(None, Some(&vols));
                     if let Some(pod) = Pod::from_bytes(&bytes) {
-                        node.set_param(ParamType::Props, 0, pod);
+                        bound.node.set_param(ParamType::Props, 0, pod);
+                        ts.borrow_mut()
+                            .set_device_volume_optimistic(node_id, clamped_pct);
                     }
                 }
             }
             AudioCommand::StepDefaultSinkVolume { delta_pct } => {
                 let target = ts.borrow().state.default_sink().cloned();
                 if let Some(dev) = target {
-                    if let Some((node, _)) = nodes.borrow().get(&dev.id) {
+                    if let Some(bound) = nodes.borrow().get(&dev.id) {
                         let new_pct =
                             (dev.volume_pct as i16 + delta_pct as i16).clamp(0, 150) as u8;
                         let vols = vec![pct_to_linear(new_pct); dev.channels.max(1)];
                         let bytes = build_props_pod(None, Some(&vols));
                         if let Some(pod) = Pod::from_bytes(&bytes) {
-                            node.set_param(ParamType::Props, 0, pod);
+                            bound.node.set_param(ParamType::Props, 0, pod);
+                            ts.borrow_mut()
+                                .set_device_volume_optimistic(dev.id, new_pct);
                         }
                     }
                 }
@@ -631,18 +692,21 @@ fn run_pipewire_thread(
             AudioCommand::ToggleDefaultSinkMute => {
                 let target = ts.borrow().state.default_sink().cloned();
                 if let Some(dev) = target {
-                    if let Some((node, _)) = nodes.borrow().get(&dev.id) {
-                        let bytes = build_props_pod(Some(!dev.muted), None);
+                    if let Some(bound) = nodes.borrow().get(&dev.id) {
+                        let new_muted = !dev.muted;
+                        let bytes = build_props_pod(Some(new_muted), None);
                         if let Some(pod) = Pod::from_bytes(&bytes) {
-                            node.set_param(ParamType::Props, 0, pod);
+                            bound.node.set_param(ParamType::Props, 0, pod);
+                            ts.borrow_mut()
+                                .set_device_mute_optimistic(dev.id, new_muted);
                         }
                     }
                 }
             }
             AudioCommand::SetDefaultSink { name } => {
-                if let Some((_, ref metadata, _)) = *meta.borrow() {
+                if let Some(ref bound) = *meta.borrow() {
                     let json = serde_json::json!({ "name": name }).to_string();
-                    metadata.set_property(
+                    bound.metadata.set_property(
                         0,
                         "default.configured.audio.sink",
                         Some("Spa:String:JSON"),
@@ -651,9 +715,9 @@ fn run_pipewire_thread(
                 }
             }
             AudioCommand::SetDefaultSource { name } => {
-                if let Some((_, ref metadata, _)) = *meta.borrow() {
+                if let Some(ref bound) = *meta.borrow() {
                     let json = serde_json::json!({ "name": name }).to_string();
-                    metadata.set_property(
+                    bound.metadata.set_property(
                         0,
                         "default.configured.audio.source",
                         Some("Spa:String:JSON"),
@@ -756,5 +820,97 @@ mod tests {
         assert_eq!(parse_props_pod(pod), (Some(false), None));
 
         assert_eq!(Pod::from_bytes(&[1, 2, 3]).map(parse_props_pod), None);
+    }
+
+    #[test]
+    fn wakeup_pipe_eof_disables_wakeup_fd_without_spinning() {
+        let (read_fd, write_fd) = create_nonblocking_pipe().expect("pipe2 should succeed");
+        let (tx, _rx) = pipewire::channel::channel();
+        let backend = AudioBackend {
+            state: Arc::new(Mutex::new(AudioState::default())),
+            tx,
+            wakeup_read: Some(read_fd),
+            wakeup_closed: AtomicBool::new(false),
+            alive: Arc::new(AtomicBool::new(false)),
+            thread: None,
+        };
+
+        assert!(backend.wakeup_fd().is_some());
+        notify_wakeup(Some(&write_fd));
+        drop(write_fd);
+
+        // Drains the pending byte and observes EOF on the second read.
+        assert!(backend.drain_wakeup());
+        assert_eq!(backend.wakeup_fd(), None);
+        assert!(!backend.drain_wakeup());
+    }
+
+    #[test]
+    fn wakeup_pipe_immediate_eof_marks_closed() {
+        let (read_fd, write_fd) = create_nonblocking_pipe().expect("pipe2 should succeed");
+        let (tx, _rx) = pipewire::channel::channel();
+        let backend = AudioBackend {
+            state: Arc::new(Mutex::new(AudioState::default())),
+            tx,
+            wakeup_read: Some(read_fd),
+            wakeup_closed: AtomicBool::new(false),
+            alive: Arc::new(AtomicBool::new(false)),
+            thread: None,
+        };
+
+        drop(write_fd);
+        assert!(!backend.drain_wakeup());
+        assert_eq!(backend.wakeup_fd(), None);
+    }
+
+    #[test]
+    fn thread_audio_state_optimistic_updates_accumulate_and_param_overrides() {
+        let shared = Arc::new(Mutex::new(AudioState::default()));
+        let mut ts = ThreadAudioState::new(Arc::clone(&shared), None);
+        ts.state.available = true;
+        ts.upsert_device(AudioDevice {
+            id: 42,
+            name: "sink".into(),
+            description: "Speakers".into(),
+            is_sink: true,
+            volume_pct: 50,
+            muted: false,
+            channels: 2,
+        });
+
+        // Simulate rapid scroll steps in one batch before PipeWire replies.
+        for delta in [5_i8, 5, 5] {
+            let dev = ts.state.default_sink().cloned().unwrap();
+            let next = (dev.volume_pct as i16 + delta as i16).clamp(0, 150) as u8;
+            ts.set_device_volume_optimistic(dev.id, next);
+        }
+        assert_eq!(shared.lock().unwrap().default_sink().unwrap().volume_pct, 65);
+
+        // Clamped SetVolume
+        ts.set_device_volume_optimistic(42, 200);
+        assert_eq!(shared.lock().unwrap().default_sink().unwrap().volume_pct, 150);
+
+        // Toggle mute twice in one batch
+        let muted1 = !ts.state.default_sink().unwrap().muted;
+        ts.set_device_mute_optimistic(42, muted1);
+        assert!(shared.lock().unwrap().default_sink().unwrap().muted);
+        let muted2 = !ts.state.default_sink().unwrap().muted;
+        ts.set_device_mute_optimistic(42, muted2);
+        assert!(!shared.lock().unwrap().default_sink().unwrap().muted);
+
+        // Authoritative PipeWire param callback overrides optimistic state.
+        ts.update_device_props(42, true, Some(true), Some(vec![pct_to_linear(70); 2]));
+        let snap = shared.lock().unwrap().clone();
+        let dev = snap.default_sink().unwrap();
+        assert_eq!(dev.volume_pct, 70);
+        assert!(dev.muted);
+
+        // Fatal core error reset clears stale sinks/sources.
+        ts.state = AudioState::default();
+        ts.publish();
+        let cleared = shared.lock().unwrap().clone();
+        assert!(!cleared.available);
+        assert!(cleared.sinks.is_empty());
+        assert!(cleared.sources.is_empty());
     }
 }
